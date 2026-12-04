@@ -179,8 +179,13 @@ impl HandlersHandler {
         //   absent  → derive from resource (already done above)
         //   matches → use (no error)
         //   disagrees → 400 manifest_pattern_mismatch
-        if let Some(mp) = data_str(manifest, "pattern") {
-            if !mp.is_empty() && mp != pattern {
+        //
+        // ⛔ **"Differs" is byte inequality, and `""` is present** (`-41-C` F4
+        // DRAFT 2; `-41-A` Z6). This skipped an empty `pattern` and read a
+        // non-text one as absent, so both installed at the resource's pattern
+        // over a manifest naming something else. Null is absent (§1.3).
+        if let Some(mp) = manifest.get("pattern").filter(|v| !v.is_null()) {
+            if mp.as_text() != Some(pattern.as_str()) {
                 return Ok(HandlerResult::error(
                     STATUS_BAD_REQUEST,
                     error_entity(
@@ -1598,6 +1603,59 @@ mod tests {
             data_str(&manifest_data, "interface"),
             Some(format!("system/handler/{}", pattern))
         );
+    }
+
+    /// ⛔ **`-41-C` F4: a present `manifest.pattern` that differs from the
+    /// resource's `{pattern}` by a single byte is `400
+    /// manifest_pattern_mismatch`, and nothing is installed** — F4-a's
+    /// `"system/tree"`, and the two this skipped: `""` (present, `-41-A` Z6)
+    /// and a non-text value. **Controls:** `pattern: null` and no `pattern`
+    /// are absent and install at the resource's pattern (F4-a arm (b)).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_present_manifest_pattern_that_differs_by_a_byte_is_refused() {
+        let with_pattern = |value: Option<Value>| -> Entity {
+            let req = build_register_request("app/echo", true, None);
+            let mut data = decode_data(&req).unwrap();
+            let Value::Map(top) = &mut data else {
+                panic!("a map")
+            };
+            let Value::Map(manifest) = &mut top[0].1 else {
+                panic!("a manifest map")
+            };
+            manifest.retain(|(k, _)| k.as_text() != Some("pattern"));
+            if let Some(v) = value {
+                manifest.push((Value::Text("pattern".into()), v));
+            }
+            Entity::new("system/handler/register-request", entity_ecf::to_ecf(&data)).unwrap()
+        };
+        for (label, value) in [
+            ("F4-a \"system/tree\"", entity_ecf::text("system/tree")),
+            ("\"\"", entity_ecf::text("")),
+            ("a non-text pattern", Value::Integer(5.into())),
+        ] {
+            let handler = test_handler();
+            let ctx = ctx_with_params(with_pattern(Some(value)), "register", "app/echo");
+            let result = handler.handle(&ctx).await.unwrap();
+            let data = decode_data(&result.result).unwrap();
+            assert_eq!(
+                (result.status, data_str(&data, "code")),
+                (STATUS_BAD_REQUEST, Some("manifest_pattern_mismatch".into())),
+                "{label}"
+            );
+            assert!(
+                handler
+                    .location_index
+                    .get(&format!("/{}/system/handler/app/echo", TEST_PID))
+                    .is_none(),
+                "{label}: nothing is installed"
+            );
+        }
+        for (label, value) in [("null", Some(Value::Null)), ("absent", None)] {
+            let handler = test_handler();
+            let ctx = ctx_with_params(with_pattern(value), "register", "app/echo");
+            let result = handler.handle(&ctx).await.unwrap();
+            assert_eq!(result.status, 200, "CONTROL: `pattern` {label} installs");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

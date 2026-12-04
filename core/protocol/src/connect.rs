@@ -146,22 +146,34 @@ impl HelloData {
         let mut timestamp = None;
         let mut skew_ms: Option<u64> = None;
 
-        let str_array = |v: &ciborium::Value| -> Vec<String> {
+        // A mistyped declaration is not an empty one (as `authenticate`'s:
+        // §4.7 step 4, `-41-A` Z6). Null is absent (§1.3).
+        let str_array = |v: &ciborium::Value| -> Result<Option<Vec<String>>, ProtocolError> {
+            if v.is_null() {
+                return Ok(None);
+            }
             v.as_array()
-                .map(|arr| {
+                .and_then(|arr| {
                     arr.iter()
-                        .filter_map(|v| v.as_text().map(|s| s.to_string()))
-                        .collect()
+                        .map(|v| v.as_text().map(|s| s.to_string()))
+                        .collect::<Option<Vec<_>>>()
                 })
-                .unwrap_or_default()
+                .map(Some)
+                .ok_or_else(|| {
+                    ProtocolError::Invalid(
+                        "hello's `protocols`, `hash_formats` and `key_types` are arrays of \
+                         strings (§3.8)"
+                            .into(),
+                    )
+                })
         };
 
         for (k, v) in map {
             match k.as_text() {
                 Some("peer_id") => peer_id = v.as_text().map(|s| s.to_string()),
-                Some("protocols") => protocols = str_array(v),
-                Some("hash_formats") => hash_formats = Some(str_array(v)),
-                Some("key_types") => key_types = Some(str_array(v)),
+                Some("protocols") => protocols = str_array(v)?.unwrap_or_default(),
+                Some("hash_formats") => hash_formats = str_array(v)?,
+                Some("key_types") => key_types = str_array(v)?,
                 Some("timestamp") => {
                     timestamp = v.as_integer().and_then(|i| u64::try_from(i).ok());
                 }
@@ -420,27 +432,47 @@ impl AuthenticateData {
         let mut key_types: Option<Vec<String>> = None;
         let mut grant = None;
 
-        let str_array = |v: &ciborium::Value| -> Vec<String> {
+        // ⛔ **A declaration of the wrong type is `400 invalid_request`, never
+        // an empty one** (§4.7 step 4: *"any declared field not of its
+        // declared type"*; `-41-A` Z6: `[]` is a present value that intersects
+        // nothing, so reading garbage as `[]` gave a type error a value's
+        // meaning). This filtered non-text elements and read a non-array as
+        // `[]`, and a mistyped `key_type` read as absent, i.e. `"ed25519"`.
+        // Null is absent (§1.3).
+        let str_array = |v: &ciborium::Value| -> Result<Option<Vec<String>>, ProtocolError> {
+            if v.is_null() {
+                return Ok(None);
+            }
             v.as_array()
-                .map(|arr| {
+                .and_then(|arr| {
                     arr.iter()
-                        .filter_map(|v| v.as_text().map(|s| s.to_string()))
-                        .collect()
+                        .map(|v| v.as_text().map(|s| s.to_string()))
+                        .collect::<Option<Vec<_>>>()
                 })
-                .unwrap_or_default()
+                .map(Some)
+                .ok_or(ProtocolError::InvalidRequest(
+                    "authenticate's `protocols`, `hash_formats` and `key_types` are arrays \
+                     of strings (§3.8, §4.7 step 4)",
+                ))
         };
 
         for (k, v) in map {
             match k.as_text() {
                 Some("peer_id") => peer_id = v.as_text().map(|s| s.to_string()),
                 Some("public_key") => public_key = v.as_bytes().map(|b| b.to_vec()),
-                Some("key_type") => key_type = v.as_text().map(|s| s.to_string()),
-                Some("protocols") => protocols = str_array(v),
+                Some("key_type") if !v.is_null() => {
+                    key_type = Some(v.as_text().map(|s| s.to_string()).ok_or(
+                        ProtocolError::InvalidRequest(
+                            "authenticate.key_type is a string (§3.8, §4.7 step 4)",
+                        ),
+                    )?)
+                }
+                Some("protocols") => protocols = str_array(v)?.unwrap_or_default(),
                 Some("timestamp") => {
                     timestamp = v.as_integer().and_then(|i| u64::try_from(i).ok());
                 }
-                Some("hash_formats") => hash_formats = Some(str_array(v)),
-                Some("key_types") => key_types = Some(str_array(v)),
+                Some("hash_formats") => hash_formats = str_array(v)?,
+                Some("key_types") => key_types = str_array(v)?,
                 // ⛔ **`grant` IS A BARE RECORD `{token}`, AND A PRESENT ONE
                 // THAT IS NOT IS `400 invalid_request` `[MUST]`** (§3.8;
                 // `ENTITY-NATIVE-TYPE-SYSTEM` §2.8: *a named `type_ref` is
@@ -465,10 +497,13 @@ impl AuthenticateData {
                 // optional field that is present, and an envelope wrapper is
                 // not a `system/capability/grant`.
                 //
-                // ⛔ **A ZERO `token` IS NOT A WELL-FORMED REFERENCE EITHER**
-                // (§3.9; go's `session_amend_zero_authenticate_grant_token_400`,
-                // G-I-3): it names no entity at any peer, and admitting it is
-                // the same *read it as nothing* move one level down.
+                // ⛔ **`-41-A` Z-h (CSF-14): a `ZERO_HASH` `token` ESTABLISHES.**
+                // It decodes as a `system/hash`, and nothing at `authenticate`
+                // resolves `token` (§4.4), so there is no site to refuse it at
+                // — the grant confers nothing. This refused it (G-I-3, ruled
+                // the other way before `ZERO_HASH` had one spelling). A token
+                // that does not decode (`h''`, Z-i) is still §4.7 step 4's
+                // `400 invalid_request`, below.
                 Some("grant") => {
                     let token = v
                         .as_map()
@@ -484,12 +519,6 @@ impl AuthenticateData {
                              it is a bare record `{token: system/hash}`, never an entity \
                              wrapper (§3.8, NTS §2.8; §4.7 step 4)",
                         ))?;
-                    if token == Hash::zero() {
-                        return Err(ProtocolError::InvalidRequest(
-                            "authenticate.grant.token is the all-zero hash, which references \
-                             no entity at any peer (§3.9; §4.7 step 4)",
-                        ));
-                    }
                     grant = Some(token);
                 }
                 _ => {}
@@ -2048,6 +2077,9 @@ mod connect_error_contract_tests {
         /// the value verbatim, so a row can write the envelope form or a zero
         /// token.
         grant: Option<entity_ecf::Value>,
+        /// Members written verbatim over whatever the axes above wrote — a
+        /// value of the wrong type, which the typed axes cannot spell.
+        raw: Vec<(&'static str, entity_ecf::Value)>,
     }
 
     impl<'a> Authenticate<'a> {
@@ -2068,6 +2100,7 @@ mod connect_error_contract_tests {
                 key_types: vec!["ed25519".to_string(), "ed448".to_string()],
                 format: FMT,
                 grant: None,
+                raw: vec![],
             }
         }
 
@@ -2109,6 +2142,10 @@ mod connect_error_contract_tests {
             }
             if let Some(ref g) = self.grant {
                 entries.push((entity_ecf::text("grant"), g.clone()));
+            }
+            for (k, v) in &self.raw {
+                entries.retain(|(key, _)| key.as_text() != Some(k));
+                entries.push((entity_ecf::text(*k), v.clone()));
             }
             Entity::new_with_format(
                 TYPE_AUTHENTICATE,
@@ -2361,8 +2398,10 @@ mod connect_error_contract_tests {
     ///
     /// ⚠ **Four shapes, because *read it as nothing* has four doors**: the
     /// envelope wrapper, a map with no `token`, a `token` that is not a
-    /// `system/hash`, and the all-zero token (go's
-    /// `session_amend_zero_authenticate_grant_token_400`, G-I-3).
+    /// `system/hash`, and a `token` of bytes that do not decode as one
+    /// (`h''`, `-41-A` Z-i). ⛔ **The all-zero token is NOT one of them**
+    /// (Z-h): it decodes, nothing resolves it, so it establishes — a control
+    /// below. This row refused it until `-41-A` (G-I-3).
     #[test]
     fn a_present_authenticate_grant_is_a_bare_record_or_400() {
         let remote = kp(2);
@@ -2398,10 +2437,10 @@ mod connect_error_contract_tests {
                 )]),
             ),
             (
-                "the ALL-ZERO token, which references no entity at any peer (G-I-3)",
+                "a `token` of bytes that do not decode as a `system/hash` (Z-i)",
                 entity_ecf::Value::Map(vec![(
                     entity_ecf::text("token"),
-                    entity_ecf::Value::Bytes(Hash::zero().to_bytes().to_vec()),
+                    entity_ecf::Value::Bytes(vec![]),
                 )]),
             ),
         ];
@@ -2432,6 +2471,62 @@ mod connect_error_contract_tests {
         let mut conn = responder();
         conn.process_authenticate(&Authenticate::good(&remote).envelope())
             .expect("control: an absent `grant` is absent — `optional: true` means this");
+
+        // ⛔ Z-h: the `ZERO_HASH` token decodes and nothing resolves it, so it
+        // establishes; the grant confers nothing.
+        let mut a = Authenticate::good(&remote);
+        a.grant = Some(entity_ecf::Value::Map(vec![(
+            entity_ecf::text("token"),
+            entity_ecf::Value::Bytes(Hash::zero().to_bytes().to_vec()),
+        )]));
+        let mut conn = responder();
+        conn.process_authenticate(&a.envelope())
+            .expect("Z-h: a `ZERO_HASH` `grant.token` establishes (`-41-A`, CSF-14)");
+    }
+
+    /// ⛔ **`-41-A` Z6 with §4.7 step 4: a declaration of the WRONG TYPE is
+    /// `400 invalid_request`, never an empty or absent one.** `str_array` read
+    /// a non-array `hash_formats` / `key_types` / `protocols` as `[]` and
+    /// dropped non-text elements, and a non-text `key_type` read as absent
+    /// (`"ed25519"`). `[]` is a present value that intersects nothing (Z-j),
+    /// so a type error borrowed a value's meaning. **Controls:** the good
+    /// declaration establishes, and so does each list member null (absent,
+    /// §1.3) — `key_types` and `hash_formats` absent take §4.5's defaults.
+    #[test]
+    fn a_mistyped_declaration_is_400_not_an_empty_one() {
+        let remote = kp(2);
+        let shapes: Vec<(&'static str, entity_ecf::Value)> = vec![
+            ("hash_formats", entity_ecf::text("ecfv1-sha256")),
+            (
+                "hash_formats",
+                entity_ecf::Value::Array(vec![
+                    entity_ecf::text("ecfv1-sha256"),
+                    entity_ecf::integer(0),
+                ]),
+            ),
+            ("key_types", entity_ecf::integer(7)),
+            ("protocols", entity_ecf::Value::Map(vec![])),
+            ("key_type", entity_ecf::integer(0)),
+        ];
+        for (key, value) in shapes {
+            let mut a = Authenticate::good(&remote);
+            a.raw = vec![(key, value.clone())];
+            assert_eq!(
+                pair_for(&a.envelope()),
+                (400, "invalid_request".to_string()),
+                "`{key}: {value:?}` is not of its declared type (§4.7 step 4)"
+            );
+        }
+        let mut conn = responder();
+        conn.process_authenticate(&Authenticate::good(&remote).envelope())
+            .expect("control: the well-typed declaration establishes");
+        for key in ["hash_formats", "key_types"] {
+            let mut a = Authenticate::good(&remote);
+            a.raw = vec![(key, entity_ecf::Value::Null)];
+            let mut conn = responder();
+            conn.process_authenticate(&a.envelope())
+                .unwrap_or_else(|e| panic!("control: `{key}: null` is absent (§1.3): {e}"));
+        }
     }
 
     /// §4.7's proof-signature row — an `authenticate` whose proof signature does

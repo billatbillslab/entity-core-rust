@@ -6981,6 +6981,13 @@ search returns — it is in `EXTENSION-SUBSTITUTE` and `EXTENSION-NETWORK`. Corr
 
 ## `A-R14-1` — §4.2's *"anything else ends the session with no frame"* and §4.7 step 2's *"in any state"* both reach an UNIMPLEMENTED connect operation before establishment, and they disagree
 
+> **Resolved by `PROPOSAL-POST-0.8.3.41-B-THE-ROWS-FOLLOW-THEIR-HOMES-AND-SIX-INPUTS-GET-ONE-ANSWER`
+> G1 (DRAFT 5, 6), built 2026-11-30.** Before establishment exactly an `authenticate` — by its
+> `uri` and `operation` — is answered; *every other frame* ends the session with no byte, an
+> unimplemented connect operation included. The interim choice below (`501`) is withdrawn: the
+> pre-establishment `501` arm is gone from `handle_connection`, and go's implementation reads G1
+> the same way (`isSessionAuthenticate` → `endNoByte`). Kept for the record.
+
 **Passages.** Both are `[MUST]` and both are in `0.8.3.26`.
 
 §4.2, first bullet: *"**Before establishment the responder accepts only `authenticate` and what
@@ -7858,3 +7865,16 @@ admits nothing there.
 
 **Interim choice.** As built: row 2 is the peer's own act and `-L` §3 does not judge it. No inbound wire road reaches
 row 2, so no row can see the difference.
+
+## `A-TG-1` — what `tree:get` with `mode: "hash"` answers
+
+**Spec:** core §3.9 `system/tree/get-request.mode` (*`"entity"` (default) | `"hash"`*); §1.7's FETCH example
+(*`mode:"hash"` ⇒ H (the pointer)*); §4.5's *`system/hash` is a 33-byte bstr wherever it appears*.
+**Status:** found 2026-11-30 building `-41-A` Z-k (go `-30-n` R-30n-1); built, routed to arch as a recommendation.
+
+**Ambiguity.** The text says the answer is the hash and never gives the result entity's shape. The three seats
+answer three ways: go a `system/hash` entity whose `data` is `{content_hash: <bytes>}`, py the same type with
+`{hash: <bytes>}`, and this peer, until now, the bound entity itself (it read no params).
+
+**Interim choice.** A `system/hash` entity whose `data` is the 33-byte bstr: the type's own encoding, as every other
+`system/hash` is, and neither map is that type. No row drives the shape.

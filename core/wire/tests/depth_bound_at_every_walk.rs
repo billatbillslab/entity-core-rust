@@ -108,3 +108,66 @@ fn ordinary_nesting_still_decodes() {
         );
     }
 }
+
+/// §4.10(d)'s depth: array, map and tag heads, the outermost being 1.
+fn container_depth(v: &ciborium::Value) -> usize {
+    match v {
+        ciborium::Value::Array(a) => 1 + a.iter().map(container_depth).max().unwrap_or(0),
+        ciborium::Value::Map(m) => {
+            1 + m
+                .iter()
+                .map(|(k, v)| container_depth(k).max(container_depth(v)))
+                .max()
+                .unwrap_or(0)
+        }
+        ciborium::Value::Tag(_, inner) => 1 + container_depth(inner),
+        _ => 0,
+    }
+}
+
+/// ⛔ **The bound is 64, counted as §4.10(d) counts, at both walkers**
+/// (`-41-B` G1-d, 2026-11-30). It was 128 and declared nowhere, so go's row
+/// sent a 65-deep `authenticate` and we answered it as ordinary traffic. A
+/// real envelope is swept across the boundary: every frame whose §4.10(d)
+/// depth is ≤ 64 decodes, every one past it is refused by both walkers and is
+/// [`entity_wire::is_nesting_bound_error`] — and the sweep must actually reach
+/// 64 and 65, or it measured nothing.
+#[test]
+fn the_bound_is_sixty_four_counted_as_section_4_10_d_counts() {
+    let (mut saw_64, mut saw_65) = (false, false);
+    for nest in 50usize..75 {
+        let mut data = vec![0x80u8];
+        for _ in 0..nest {
+            let mut next = vec![0x81u8];
+            next.extend_from_slice(&data);
+            data = next;
+        }
+        let entity = entity_entity::Entity::new("test/nested", data).expect("entity");
+        let frame = entity_wire::encode_envelope(&entity_entity::Envelope::new(entity));
+        let v: ciborium::Value = ciborium::from_reader(frame.as_slice()).unwrap();
+        let depth = container_depth(&v);
+        saw_64 |= depth == 64;
+        saw_65 |= depth == 65;
+        let canonical = entity_wire::require_canonical_ecf(&frame);
+        let decoded = entity_wire::decode_envelope(&frame);
+        if depth <= 64 {
+            assert!(
+                canonical.is_ok(),
+                "depth {depth}: within the bound, admissible"
+            );
+            assert!(decoded.is_ok(), "depth {depth}: within the bound, decodes");
+        } else {
+            let e = canonical.expect_err("past the bound: the canonical walk refuses");
+            assert!(
+                entity_wire::is_nesting_bound_error(&e),
+                "depth {depth}: the refusal is recognisably §4.10(d)'s: {e:?}"
+            );
+            let e = decoded.expect_err("past the bound: decode refuses");
+            assert!(
+                entity_wire::is_nesting_bound_error(&e),
+                "depth {depth}: {e:?}"
+            );
+        }
+    }
+    assert!(saw_64 && saw_65, "the sweep crossed the boundary");
+}

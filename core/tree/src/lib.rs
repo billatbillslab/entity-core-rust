@@ -460,6 +460,7 @@ impl TreeHandler {
         &self,
         ctx: &HandlerContext,
         prefix: &str,
+        page: &GetParams,
     ) -> Result<HandlerResult, HandlerError> {
         let entries = match entity_store::scan_all(self.location_index.as_ref(), prefix).await {
             Ok(entries) => entries,
@@ -470,7 +471,7 @@ impl TreeHandler {
                 ))
             }
         };
-        self.listing_of(prefix, entries, ctx)
+        self.listing_of(prefix, entries, ctx, page)
     }
 
     fn listing_of(
@@ -478,6 +479,7 @@ impl TreeHandler {
         prefix: &str,
         entries: Vec<LocationEntry>,
         ctx: &HandlerContext,
+        page: &GetParams,
     ) -> Result<HandlerResult, HandlerError> {
         // Group by immediate child name (matching Go handler.go:192-227)
         struct ChildInfo {
@@ -541,9 +543,17 @@ impl TreeHandler {
 
         let count = children.len();
 
-        // Build entries map: {name: {hash: bytes|null, has_children: bool}}
+        // §6.3: `offset` and `limit` page the FILTERED set, ordered by segment
+        // (the `BTreeMap`); `count` stays the filtered total. ⛔ **`limit: 0`
+        // returns no entries** (`-41-A` Z6 DRAFT 5) — it was never read, and
+        // neither was `offset`.
         let entry_pairs: Vec<(entity_ecf::Value, entity_ecf::Value)> = children
             .iter()
+            .skip(usize::try_from(page.offset).unwrap_or(usize::MAX))
+            .take(
+                page.limit
+                    .map_or(usize::MAX, |l| usize::try_from(l).unwrap_or(usize::MAX)),
+            )
             .map(|(name, info)| {
                 let hash_val = match info.hash {
                     Some(h) => entity_ecf::Value::Bytes(h.to_bytes().to_vec()),
@@ -566,7 +576,10 @@ impl TreeHandler {
                 entity_ecf::text("entries"),
                 entity_ecf::Value::Map(entry_pairs),
             ),
-            (entity_ecf::text("offset"), entity_ecf::integer(0)),
+            (
+                entity_ecf::text("offset"),
+                entity_ecf::integer(i64::try_from(page.offset).unwrap_or(i64::MAX)),
+            ),
             (entity_ecf::text("path"), entity_ecf::text(prefix)),
         ]));
 
@@ -579,6 +592,74 @@ impl TreeHandler {
 // ---------------------------------------------------------------------------
 // Helper functions
 // ---------------------------------------------------------------------------
+
+/// `system/tree/get-request`'s three read members (§3.9). `tree_id` has no
+/// defined value (`-41-A` Z6 DRAFT 5) and is not read.
+struct GetParams {
+    /// `mode: "hash"`; absent and `"entity"` are the entity.
+    hash_mode: bool,
+    limit: Option<u64>,
+    offset: u64,
+}
+
+/// ⛔ **A present member is judged by its definition, never read as the
+/// absent default** (`-41-A` Z6, §1.3): `mode` outside `"entity" | "hash"`,
+/// `""` included, and a `limit`/`offset` that is not a `primitive/uint`, are
+/// `400 invalid_params`. Null is absent (§1.3). No params at all is the
+/// all-defaults request.
+/// `Err` is the `400 invalid_params` message.
+fn get_params(ctx: &HandlerContext) -> Result<GetParams, String> {
+    let refuse = |msg: String| Err(msg);
+    let mut page = GetParams {
+        hash_mode: false,
+        limit: None,
+        offset: 0,
+    };
+    if ctx.params.data.is_empty() {
+        return Ok(page);
+    }
+    let Some(value) = decode_params(ctx) else {
+        return refuse("get-request params do not decode".into());
+    };
+    let map = match &value {
+        ciborium::Value::Map(m) => m.as_slice(),
+        // Null is absent (§1.3): the all-defaults request.
+        ciborium::Value::Null => return Ok(page),
+        _ => return refuse("get-request params are not a map".into()),
+    };
+    let uint = |key: &str| -> Result<Option<u64>, String> {
+        match cbor_map_get(map, key) {
+            None | Some(ciborium::Value::Null) => Ok(None),
+            Some(v) => v
+                .as_integer()
+                .and_then(|i| u64::try_from(i).ok())
+                .map(Some)
+                .ok_or_else(|| format!("get-request `{key}` is not a primitive/uint")),
+        }
+    };
+    match cbor_map_get(map, "mode") {
+        None | Some(ciborium::Value::Null) => {}
+        Some(v) => match v.as_text() {
+            Some("entity") => {}
+            Some("hash") => page.hash_mode = true,
+            other => {
+                return refuse(format!(
+                    "get-request mode {other:?} is not \"entity\" or \"hash\" (-41-A Z6: a \
+                     present value is never the default)"
+                ))
+            }
+        },
+    }
+    page.limit = match uint("limit") {
+        Ok(l) => l,
+        Err(m) => return refuse(m),
+    };
+    page.offset = match uint("offset") {
+        Ok(o) => o.unwrap_or(0),
+        Err(m) => return refuse(m),
+    };
+    Ok(page)
+}
 
 /// Decode params data from ctx.params (pre-extracted by dispatch layer).
 fn decode_params(ctx: &HandlerContext) -> Option<ciborium::Value> {
@@ -1292,6 +1373,14 @@ impl Handler for TreeHandler {
 
 impl TreeHandler {
     async fn handle_get(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+        // ⛔ **`system/tree/get-request` is READ** (`-41-A` Z6 DRAFT 5; go
+        // `-30-n` R-30n-1). This handler took its path from the resource and
+        // never decoded its params, so `mode`, `limit` and `offset` were all
+        // ignored: `mode: ""` answered `200`, `limit: 0` every entry.
+        let page = match get_params(ctx) {
+            Ok(p) => p,
+            Err(msg) => return error_result(STATUS_BAD_REQUEST, "invalid_params", &msg),
+        };
         // §5.2's subject rule (0.8.2.20): the subject is `effective_targets[0]`,
         // never `resource.targets[0]`.
         //
@@ -1375,7 +1464,7 @@ impl TreeHandler {
         // Trailing slash or empty path → listing
         if target_path.is_empty() || target_path.ends_with('/') {
             tracing::debug!(path = %target_path, "tree get: listing");
-            return self.handle_listing_filtered(ctx, &target_path).await;
+            return self.handle_listing_filtered(ctx, &target_path, &page).await;
         }
 
         // `load`, not `get`: the body may be a large one the store keeps on
@@ -1399,6 +1488,20 @@ impl TreeHandler {
             None => None,
         };
         match loaded {
+            // `mode: "hash"` answers the pointer, not the body (§1.7's FETCH
+            // example). ⚠ **The result's shape is ours to pick and is logged**
+            // (`docs/SPEC-AMBIGUITIES.md`, *tree `get` `mode: "hash"`*): a
+            // `system/hash` is a 33-byte bstr wherever it appears, so the
+            // entity's `data` is that bstr — not go's `{content_hash}` map nor
+            // py's `{hash}`.
+            Some(entity) if page.hash_mode => {
+                let data = entity_ecf::to_ecf(&entity_ecf::Value::Bytes(
+                    entity.content_hash.to_bytes().to_vec(),
+                ));
+                let pointer = Entity::new(entity_types::TYPE_HASH, data)
+                    .map_err(|e| HandlerError::Internal(e.to_string()))?;
+                Ok(HandlerResult::ok(pointer))
+            }
             Some(entity) => {
                 tracing::debug!(
                     path = %target_path,
@@ -1462,28 +1565,53 @@ impl TreeHandler {
         });
 
         // Decode optional expected_hash (ENTITY-CORE-PROTOCOL §3.9).
-        let expected_hash =
-            match params.as_ref().and_then(|p| {
-                let map = p.as_map()?;
-                map.iter()
-                    .find(|(k, _)| k.as_text() == Some("expected_hash"))
-                    .map(|(_, v)| v)
-            }) {
-                None => None,
-                Some(v) if v.is_null() => None,
-                Some(v) => match v.as_bytes() {
-                    Some(bytes) => Some(Hash::from_bytes(bytes).map_err(|e| {
-                        HandlerError::InvalidParams(format!("expected_hash: {}", e))
-                    })?),
-                    None => {
+        let expected_hash = match params.as_ref().and_then(|p| {
+            let map = p.as_map()?;
+            map.iter()
+                .find(|(k, _)| k.as_text() == Some("expected_hash"))
+                .map(|(_, v)| v)
+        }) {
+            None => None,
+            // ⛔ **`-41-A` Z2/Z3: a PRESENT null is CAS-create, never
+            // absent.** Reading it as absent made it an unconditional put,
+            // and the normative mirror recipe sends exactly this on every
+            // created event (a `select` whose source misses yields null):
+            // the lost update the CAS exists to prevent (go's Z-c, FAIL
+            // here). The key's presence is the condition.
+            Some(v) if v.is_null() => Some(Hash::zero()),
+            Some(v) => match v.as_bytes() {
+                // Z2: malformed → `400 invalid_params` (`params.data` is
+                // the handler's to judge); a format this peer does not run
+                // → the named `400`. Malformed wins (`Hash::from_bytes`).
+                Some(bytes) => match Hash::from_bytes(bytes) {
+                    Ok(h) => Some(h),
+                    Err(
+                        e @ (entity_hash::HashError::UnsupportedAlgorithm(_)
+                        | entity_hash::HashError::ReservedFormat(_)),
+                    ) => {
+                        return error_result(
+                            STATUS_BAD_REQUEST,
+                            "unsupported_content_hash_format",
+                            &format!("expected_hash: {e}"),
+                        );
+                    }
+                    Err(e) => {
                         return error_result(
                             STATUS_BAD_REQUEST,
                             "invalid_params",
-                            "expected_hash must be bytes",
+                            &format!("expected_hash: {e}"),
                         );
                     }
                 },
-            };
+                None => {
+                    return error_result(
+                        STATUS_BAD_REQUEST,
+                        "invalid_params",
+                        "expected_hash must be bytes",
+                    );
+                }
+            },
+        };
 
         let is_remove = match entity_value {
             None => true,
@@ -4955,6 +5083,93 @@ mod tests {
                 .unwrap()
                 .content_hash,
             h1
+        );
+    }
+
+    /// ⛔ **`-41-A` Z-c and Z-d: a PRESENT `expected_hash` is always a
+    /// condition.** Null is CAS-create: `409 hash_mismatch` at a bound path,
+    /// the binding unchanged — this answered `200` and moved the binding (the
+    /// lost update the mirror recipe's created event sends). Z-d: the other
+    /// zero spellings do not decode, `400 invalid_params` each (malformed wins,
+    /// `h'00'` included), binding unchanged; a format this peer does not run is
+    /// the named `400`. **Control:** null at an UNBOUND path creates.
+    #[tokio::test]
+    async fn z_c_a_present_null_expected_hash_is_cas_create_never_an_overwrite() {
+        let tree = make_tree();
+        let e1 = make_entity("test", "v1");
+        let h1 = tree.put_async(&qp("cas/z"), e1).await.unwrap().0;
+        let e2 = make_entity("test", "v2");
+        let with_raw = |entity: &Entity, raw: entity_ecf::Value| {
+            let mut v = put_params_with_expected(Some(entity), None);
+            if let entity_ecf::Value::Map(m) = &mut v {
+                m.push((entity_ecf::text("expected_hash"), raw));
+            }
+            v
+        };
+        let code = |r: &HandlerResult| {
+            let val = decode_cbor(&r.result.data);
+            cbor_map_get(val.as_map().unwrap(), "code")
+                .as_text()
+                .map(str::to_string)
+        };
+
+        let ctx = make_handler_context(
+            "put",
+            Some(with_raw(&e2, entity_ecf::Value::Null)),
+            Some(vec![qp("cas/z")]),
+        );
+        let r = tree.handle(&ctx).await.unwrap();
+        assert_eq!(
+            (r.status, code(&r).as_deref()),
+            (STATUS_CONFLICT, Some("hash_mismatch")),
+            "Z-c: null is CAS-create, never absent"
+        );
+        assert_eq!(
+            tree.load(&qp("cas/z")).await.unwrap().unwrap().content_hash,
+            h1,
+            "Z-c: the binding is unchanged"
+        );
+
+        let mut short = vec![0u8];
+        short.extend([0u8; 31]);
+        for (label, bytes, want) in [
+            ("h''", vec![], "invalid_params"),
+            ("h'00'", vec![0u8], "invalid_params"),
+            ("0x00 ‖ 0x00×31", short, "invalid_params"),
+            ("h'02' (a code with no digest)", vec![2u8], "invalid_params"),
+            (
+                "0x02 ‖ 32 bytes (unrun)",
+                [vec![2u8], vec![0u8; 32]].concat(),
+                "unsupported_content_hash_format",
+            ),
+        ] {
+            let ctx = make_handler_context(
+                "put",
+                Some(with_raw(&e2, entity_ecf::Value::Bytes(bytes))),
+                Some(vec![qp("cas/z")]),
+            );
+            let r = tree.handle(&ctx).await.unwrap();
+            assert_eq!(
+                (r.status, code(&r).as_deref()),
+                (STATUS_BAD_REQUEST, Some(want)),
+                "Z-d {label}"
+            );
+            assert_eq!(
+                tree.load(&qp("cas/z")).await.unwrap().unwrap().content_hash,
+                h1,
+                "Z-d {label}: binding unchanged"
+            );
+        }
+
+        let ctx = make_handler_context(
+            "put",
+            Some(with_raw(&e2, entity_ecf::Value::Null)),
+            Some(vec![qp("cas/z-fresh")]),
+        );
+        let r = tree.handle(&ctx).await.unwrap();
+        assert_eq!(
+            r.status, STATUS_OK,
+            "CONTROL: null at an unbound path creates"
         );
     }
 

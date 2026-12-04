@@ -983,6 +983,44 @@ impl CapabilityHandler {
             }
         }
 
+        // ⛔ **F2 (`-41-C`, a new MUST): `configure` IS AUTHORIZED ON THE PATH
+        // IT WRITES**, `system/capability/policy/{peer_pattern}` as written,
+        // whatever `EXECUTE.resource` carries — `revoke`'s rule, for the same
+        // reason (`handle_revoke`): the target is in `params`, so the
+        // dispatcher's resource dimension saw nothing and a caller holding
+        // `configure` for one entry wrote any other, `default` and the
+        // owner's included. **Order:** classification's `400`s and the grants'
+        // shape `400`s above (the caller's own bytes, judged before authority,
+        // the reason F2 gives for classification), this `403`, then S-15
+        // rule 1's `scope_exceeds_authority`. §6.8 ROW 1, as
+        // at `revoke`; a peer-root dispatch takes no check.
+        let path = format!(
+            "/{}/system/capability/policy/{}",
+            self.local_peer_id, peer_pattern
+        );
+        if !ctx.peer_root {
+            if let Err(denial) =
+                ctx.check_caller_path("configure", &path, &ctx.pattern, &self.local_peer_id)
+            {
+                tracing::debug!(
+                    path = %path,
+                    refusal = ?denial,
+                    "configure refused at §6.8 row 1 (F2, -41-C)"
+                );
+                return Ok(HandlerResult::error(
+                    STATUS_FORBIDDEN,
+                    error_entity(
+                        "capability_denied",
+                        &format!(
+                            "a configure writes `{path}` and the presented capability \
+                             does not cover it (§6.2, F2): {}",
+                            denial.message()
+                        ),
+                    ),
+                ));
+            }
+        }
+
         // ⛔ **S-15 — THE ENTRY IS BOUNDED BY THE CALLER'S TOKEN IN SCOPE, TIME
         // AND REVOCATION, AND THE PEER SETS THE LAST TWO `[MUST]`** (revision
         // 14, §6.2's *Mints at a caller's request*; `configure`'s bullet).
@@ -1165,10 +1203,6 @@ impl CapabilityHandler {
                 ));
             }
         };
-        let path = format!(
-            "/{}/system/capability/policy/{}",
-            self.local_peer_id, peer_pattern
-        );
         // ⛔ **The authority `configure` stores at a caller's request is HELD
         // while its entry is bound, and released when it is not** (post-
         // `0.8.3.30` C DRAFT 10 item 3c). Persisted above (S-10) and retained

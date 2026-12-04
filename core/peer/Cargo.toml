@@ -37,7 +37,7 @@ local-files = ["dep:entity-local-files", "content"]
 sqlite = ["entity-store/sqlite", "entity-query?/sqlite"]
 wasm-persist = ["entity-store/wasm-persist"]
 wasm-idb-persist = ["entity-store/wasm-idb-persist"]
-websocket = ["dep:tokio-tungstenite", "dep:futures-util"]
+websocket = ["dep:tokio-tungstenite"]
 # The `tls13` channel binding (§4.0a). ⚠ **Default-ON, matching go's
 # `-accept-tls13 true`**: it is a SECURE binding, so serving it beside `ecs`
 # costs nothing a reader of §4.2 would object to, and a cohort where one seat
@@ -86,7 +86,10 @@ entity-type-system = { workspace = true, optional = true }
 entity-content = { workspace = true, optional = true }
 entity-local-files = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
-futures-util = { version = "0.3", optional = true }
+# Not optional: the outbound reader task is stopped through
+# `future::abortable` on BOTH targets (K-75), so the native rows witness the
+# mechanism the browser arm relies on.
+futures-util = "0.3"
 ciborium.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_bytes.workspace = true

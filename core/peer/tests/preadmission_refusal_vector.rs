@@ -346,66 +346,49 @@ async fn offer_at_the_first_byte_is_not_a_frame() {
     );
 }
 
-/// Arm (c) — an oversize frame is `413 payload_too_large`, coded, before the
-/// close (§4.10(a) + §4.11).
+/// Arm (c) — an oversize frame BEFORE ESTABLISHMENT ends the session with no
+/// byte (§4.10(a); ⛔ **RE-TAKEN under `-41-B` G1, DRAFT 6**).
 ///
-/// The prefix claims 32 MiB against `DEFAULT_MAX_FRAME_SIZE`'s 16 MiB and the
-/// body is four bytes: the whole point of §4.10(a) is that the refusal happens
-/// **at the length prefix**, before anything is buffered, so a fixture that
-/// actually sent 32 MiB would be testing a different sentence (and allocating
-/// 32 MiB to do it).
-///
-/// ⭐ **This is the row that holds the per-cause table honest.** Every other arm
-/// in this file answers `400 invalid_request`, so a peer that collapsed §4.11
-/// into a single class-wide code would pass all of them. Only this row fails.
+/// This row was `an_oversize_frame_is_answered_413_before_the_close`, and its
+/// failure message asserted that silence here is *"the bare close this peer
+/// shipped until 0.8.2.25"*. G1 DRAFT 6 rules the opposite before
+/// establishment: a frame refused for its size is refused at the length prefix,
+/// before its `uri` and `operation` can be read, so it is not known to be an
+/// `authenticate` and ends the session with no byte, whatever it is. The `413`
+/// is unchanged on an ESTABLISHED session, where
+/// `an_oversize_frame_on_an_established_connection_is_answered_413` keeps the
+/// per-cause table honest. The no-BYTE half is go's
+/// `session_preauth_size_or_depth_no_byte` on raw TCP.
 #[tokio::test]
-async fn an_oversize_frame_is_answered_413_before_the_close() {
+async fn an_oversize_frame_before_establishment_ends_the_session_with_no_frame() {
     let (shared, _pid) = server();
     let mut bytes = (32u32 * 1024 * 1024).to_be_bytes().to_vec();
     bytes.extend_from_slice(b"\x00\x00\x00\x00");
 
-    let got = raw_in_session(bytes, shared).await.expect(
-        "§4.11: an oversize frame MUST be answered with a coded frame. Nothing \
-         came back, which is the bare close this peer shipped until 0.8.2.25 — \
-         indistinguishable to the caller from a network fault, and the two \
-         remedies are opposite",
-    );
-    assert_eq!(
-        got,
-        Coded {
-            status: 413,
-            code: "payload_too_large".to_string()
-        },
-        "§4.10(a) names this code, and §4.11 requires it rather than the \
-         class's generic one: `413` tells the caller to shrink the payload, \
-         which is a different instruction from `400 invalid_request`'s fix \
-         your bytes"
+    let got = raw_in_session(bytes, shared).await;
+    assert!(
+        got.is_none(),
+        "G1 (DRAFT 6): an oversize frame before establishment ends the session with no \
+         frame — a `413` here is an answer to a frame nobody established; got {got:?}"
     );
 }
 
-/// Arm (a') — a frame that starts and does not finish is `400 invalid_request`,
-/// coded, before the close.
+/// Arm (a') — a frame that starts and does not finish, BEFORE ESTABLISHMENT,
+/// ends the session with no byte (⛔ **RE-TAKEN under `-41-B` G1**).
 ///
-/// ⚠ **The fixture's second half is load-bearing: the write half must be
-/// DROPPED.** Without it the server's payload read simply pends, nothing is
-/// refused, and the row would time out against a perfectly conformant peer. The
-/// input this arm is about is *EOF part-way through a frame*, not *a slow
-/// sender* — §4.10's own text keeps those apart, and the §6.11(c) deadline is
-/// what answers the second.
+/// This row was `a_truncated_frame_is_answered_400_invalid_request`. G1: bytes
+/// that do not decode, before establishment, are not an `authenticate` by
+/// their `uri` and `operation` (neither can be read), so the session ends with
+/// no byte. The `400` is unchanged on an ESTABLISHED session
+/// (`a_truncated_frame_on_an_established_connection_is_answered_400`).
 ///
-/// ⭐ **And this row is why `read_frame` had to change.** `read_exact` reports
-/// "the peer hung up between frames" and "the peer sent three bytes and
-/// vanished" as the same `UnexpectedEof`, so the phase — the only thing that
-/// distinguishes an ordinary disconnect from a §4.11 member — is unavailable to
-/// the caller. The clean-disconnect control below is the other half of that
-/// claim.
-///
-/// ⚠ **The EOF is now delivered by dropping the SESSION, not by half-closing a
-/// socket**, and the two are not interchangeable: the session's reader reports
-/// transport EOF as a read of zero bytes (§4.0 step 4's *truncated* transport),
-/// which is what `read_frame` then sees mid-payload.
+/// ⚠ **The fixture's second half is still load-bearing: the write half must
+/// be CLOSED.** Without it the server's payload read pends and nothing is
+/// refused, so the silence would be a pending read and the row would pass for
+/// the wrong reason. The `send_close` mid-frame is the input; the clean
+/// disconnect control below is the other half.
 #[tokio::test]
-async fn a_truncated_frame_is_answered_400_invalid_request() {
+async fn a_truncated_frame_before_establishment_ends_the_session_with_no_frame() {
     use tokio::io::AsyncWriteExt as _;
     let (shared, _pid) = server();
     let (mut dialed, handshake) = dialed_session(shared).await;
@@ -418,36 +401,24 @@ async fn a_truncated_frame_is_answered_400_invalid_request() {
         .await
         .expect("partial frame");
     dialed.writer.flush().await.expect("flush");
-
-    // EOF mid-frame — the input this arm exists for. ⚠ **`send_close`, not a
-    // bare drop.** §4.0 step 3's `CLOSE` ends this direction and the acceptor
-    // reads it as end-of-stream mid-payload; dropping the writer while the
-    // reader half is still alive signals nothing, which is the same trap the
-    // pre-`.26` fixture documented one layer down (`tokio::io::split` keeps the
-    // duplex alive through the other half).
     dialed
         .writer
         .send_close()
         .await
         .expect("close this direction");
 
-    let got = answer_within(&mut dialed, 5)
-        .await
-        .expect("§4.11: a truncated frame MUST be answered, not silently dropped or bare-closed");
-    handshake.abort();
-
-    assert_eq!(
-        got,
-        Coded {
-            status: 400,
-            code: "invalid_request".to_string()
-        },
-        "§4.11's framing row: truncated bytes are `invalid_request`. NOT \
-         `non_canonical_ecf` — that is `ENTITY-CBOR-ENCODING` §6.3's code for a \
-         tag on a data field, which `0.8.2.26` `DR-3` partitions away from this \
-         arm rather than merely forbidding here (see the arm-(5a) rows at the \
-         end of this file) — and NOT `413`, which would send the caller to \
-         shrink a payload that was the right size"
+    let got = answer_within(&mut dialed, 5).await;
+    // The server ended rather than pending: its task finishes on its own.
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), handshake).await;
+    assert!(
+        got.is_none(),
+        "G1: a truncated frame before establishment ends the session with no frame; \
+         got {got:?}"
+    );
+    assert!(
+        ended.is_ok(),
+        "and the responder ENDED the session — a read still pending would also have \
+         answered nothing, for the wrong reason"
     );
 }
 

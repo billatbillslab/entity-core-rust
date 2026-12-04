@@ -395,13 +395,15 @@ impl PeerContext {
                 Some(owner_cap),
                 entity_peer::connection::DispatchCeiling::PeerRoot,
             );
-            // ⛔ Each install CARRIES its dispatch_capability: the handler
-            // admits it from `included` only (core §6.5, `-L` L5;
-            // CONTINUATION §3.2 step 4), never from the store.
-            let install = |path: String, body: Entity, dispatch_cap: Entity| {
+            // ⛔ Each install CARRIES its dispatch_capability AND ITS CHAIN:
+            // the handler admits the leaf from `included` only (core §6.5,
+            // `-L` L5; CONTINUATION §3.2 step 4), and since `-41-B` G7 / E2
+            // it walks the chain from `included` only too. The links stay in
+            // THIS peer's store, so the sender bundles them (§5.8).
+            let install = |path: String, body: Entity, carried: Vec<Entity>| {
                 let typecheck = crate::continuation::check_install_body_type(&body);
                 let mut opts = crate::continuation::path_resource_opts(path);
-                opts.included.push(dispatch_cap);
+                opts.included.extend(carried);
                 let fut = execute_fn("system/continuation".into(), "install".into(), body, opts);
                 async move {
                     typecheck?;
@@ -445,8 +447,10 @@ impl PeerContext {
 
             // Install merge first (its inbox must exist before extract delivers
             // to it), then the cross-peer extract, then the trigger subscribe.
-            install(merge_path.clone(), merge_body, owner_cap_entity).await?;
-            install(extract_path.clone(), extract_body, cross_cap_entity).await?;
+            let owner_chain = crate::sdk::carried_chain(&shared, owner_cap_entity).await?;
+            let cross_chain = crate::sdk::carried_chain(&shared, cross_cap_entity).await?;
+            install(merge_path.clone(), merge_body, owner_chain).await?;
+            install(extract_path.clone(), extract_body, cross_chain).await?;
             let raw_sub = subscribe.await?;
 
             // Bootstrap: seed initial state with one synchronous extract(remote)

@@ -840,7 +840,9 @@ pub struct DelegationCaveats {
     pub max_delegation_depth: Option<u64>,
     pub max_delegation_ttl: Option<u64>,
     /// ⛔ **Keys inside `delegation_caveats` that this verifier does not
-    /// understand — and a link carrying ANY of them is DENIED `[MUST]`**
+    /// understand — a key it does not know, a defined caveat whose value is
+    /// not of its declared type, or a container that is not a map (F1,
+    /// `-41-C`) — and a link carrying ANY of them is DENIED `[MUST]`**
     /// (S-13, post-`0.8.3.25`; §2.10, §5.7).
     ///
     /// §5.7 said *"Unknown fields in the `delegation_caveats` block follow
@@ -2218,7 +2220,18 @@ fn grants_admit_path(
     grants.iter().any(|grant| {
         // §6.3 inherits `grant_readable` (0.8.3.24) — and so does every listing
         // that reaches a tree walk through here.
+        //
+        // ⛔ **`-41-C` F8: and §5.6's skip — an entry carrying a `constraints`
+        // key the target handler does not declare is unreadable for it.** This
+        // loop never applied it, so a `get` refused at dispatch (where
+        // `check_permission` skips the entry) was LISTED here, and a row-1
+        // path check admitted on it. Every caller frames a handler that
+        // declares no constraint keys — `system/tree` (a tree access reached
+        // through query, compute, history or subscription spends the tree's
+        // authority) or a built-in running a row-1 check on its own path — so
+        // the declaration is the empty one, which fails closed (§2.10).
         grant_readable(grant)
+            && ConstraintDeclaration::keys_only(NO_DECLARED_CONSTRAINT_KEYS).enforceable(grant)
             && matches_scope(
                 handler_pattern,
                 &grant.handlers.include,
@@ -3366,7 +3379,9 @@ impl CapabilityToken {
                     not_before = decode_temporal_field(v, "not_before")?;
                 }
                 Some("delegation_caveats") => {
-                    delegation_caveats = Some(decode_delegation_caveats(v)?);
+                    if !v.is_null() {
+                        delegation_caveats = Some(decode_delegation_caveats(v));
+                    }
                 }
                 // -K §3.6: `primitive/bytes`, optional. Kept as carried so the
                 // token re-encodes to its own bytes; `null` is absent (our
@@ -3966,46 +3981,80 @@ impl<'a> ConstraintDeclaration<'a> {
     }
 }
 
-fn decode_delegation_caveats(
-    value: &ciborium::Value,
-) -> Result<DelegationCaveats, CapabilityError> {
-    let map = value
-        .as_map()
-        .ok_or_else(|| CapabilityError::Invalid("delegation_caveats must be a map".into()))?;
-
+fn decode_delegation_caveats(value: &ciborium::Value) -> DelegationCaveats {
     let mut no_delegation = None;
     let mut max_delegation_depth = None;
     let mut max_delegation_ttl = None;
     let mut unknown_keys = Vec::new();
 
+    // ⛔ **F1 (`-41-C`): a container that is not a map, or a defined caveat
+    // that is not of its declared type, DENIES the link — `403
+    // capability_denied`, as an unknown key does.** A typed read that returns
+    // `None` on `no_delegation: 1` reads the restriction as absent, the one
+    // reading that widens. Recorded in `unknown_keys`, the field the chain
+    // walk and `caveats_hold` already refuse on; never a decode error, which
+    // would answer `400` for a refusal §5.7 places at the link. Null is
+    // absent (§1.3), for the container and for each caveat.
+    let Some(map) = value.as_map() else {
+        unknown_keys.push("<delegation_caveats is not a map>".to_string());
+        return DelegationCaveats {
+            no_delegation,
+            max_delegation_depth,
+            max_delegation_ttl,
+            unknown_keys,
+        };
+    };
+
+    let uint = |v: &ciborium::Value| v.as_integer().and_then(|i| u64::try_from(i).ok());
     for (k, v) in map {
-        match k.as_text() {
-            Some("no_delegation") => no_delegation = v.as_bool(),
+        let defined = matches!(
+            k.as_text(),
+            Some("no_delegation" | "max_delegation_depth" | "max_delegation_ttl")
+        );
+        if defined && v.is_null() {
+            continue;
+        }
+        let mistyped = match k.as_text() {
+            Some("no_delegation") => {
+                no_delegation = v.as_bool();
+                no_delegation.is_none()
+            }
             Some("max_delegation_depth") => {
-                max_delegation_depth = v.as_integer().and_then(|i| u64::try_from(i).ok());
+                max_delegation_depth = uint(v);
+                max_delegation_depth.is_none()
             }
             Some("max_delegation_ttl") => {
-                max_delegation_ttl = v.as_integer().and_then(|i| u64::try_from(i).ok());
+                max_delegation_ttl = uint(v);
+                max_delegation_ttl.is_none()
             }
             // ⛔ **S-13: recorded, not dropped.** `delegation_caveats` is a
             // restriction-bearing container, so *every* key inside it is a
             // restriction and an unknown one denies the whole link. A
             // non-text key is unknown too — it is a restriction whose name
             // this verifier cannot even read.
-            other => unknown_keys.push(
-                other
-                    .map(str::to_string)
-                    .unwrap_or_else(|| "<non-text key>".to_string()),
-            ),
+            other => {
+                unknown_keys.push(
+                    other
+                        .map(str::to_string)
+                        .unwrap_or_else(|| "<non-text key>".to_string()),
+                );
+                false
+            }
+        };
+        if mistyped {
+            unknown_keys.push(format!(
+                "{} (not of its declared type)",
+                k.as_text().unwrap_or_default()
+            ));
         }
     }
 
-    Ok(DelegationCaveats {
+    DelegationCaveats {
         no_delegation,
         max_delegation_depth,
         max_delegation_ttl,
         unknown_keys,
-    })
+    }
 }
 
 impl DelegationCaveats {

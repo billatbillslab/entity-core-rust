@@ -24,22 +24,31 @@ use crate::PeerError;
 
 // ---------------------------------------------------------------------------
 // Platform shims for the multiplexed reader task (Class G / F-WB28).
-// Native: tokio::spawn + JoinHandle (abortable on Drop) + tokio::time::timeout.
-// WASM:  wasm_bindgen_futures::spawn_local (no abort; rely on stream EOF) +
-//        gloo_timers TimeoutFuture for per-request deadlines.
+// Both targets: the task is `future::abortable`, aborted on Drop (K-75).
+// Native: tokio::spawn + tokio::time::timeout.
+// WASM:  wasm_bindgen_futures::spawn_local + gloo_timers TimeoutFuture for
+//        per-request deadlines.
 // ---------------------------------------------------------------------------
 
-#[cfg(not(target_arch = "wasm32"))]
-type ReaderTaskHandle = tokio::task::JoinHandle<()>;
-#[cfg(target_arch = "wasm32")]
-type ReaderTaskHandle = ();
+/// ⛔ **ONE STOP, BOTH TARGETS** (K-75, `entity-browser-rust`
+/// `ROUTING-2026-11-30-b-entity-core-rust-K-75-ON-WASM-AN-EVICTED-CONNECTION-IS-NEVER-CLOSED`).
+/// The reader task holds the read half AND a clone of the write half (it
+/// answers §5.1 pings), so it is what keeps a transport open. On wasm this was
+/// `()` — "the loop ends at stream EOF" — but the far end sends no EOF to a
+/// socket we never close, so an evicted connection kept its WebSocket and its
+/// task for the life of the page: 199 sockets to one peer, then the browser's
+/// cap refused every new one. An `AbortHandle` is target-free, so the native
+/// rows drive the same stop the browser relies on; only the spawner differs.
+type ReaderTaskHandle = futures_util::future::AbortHandle;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_reader_task<F>(f: F) -> ReaderTaskHandle
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    tokio::spawn(f)
+    let (task, handle) = futures_util::future::abortable(f);
+    tokio::spawn(task);
+    handle
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -47,7 +56,11 @@ fn spawn_reader_task<F>(f: F) -> ReaderTaskHandle
 where
     F: std::future::Future<Output = ()> + 'static,
 {
-    wasm_bindgen_futures::spawn_local(f);
+    let (task, handle) = futures_util::future::abortable(f);
+    wasm_bindgen_futures::spawn_local(async move {
+        let _ = task.await;
+    });
+    handle
 }
 
 /// Await `fut` with a per-request deadline. Returns `Err(())` on timeout.
@@ -83,7 +96,9 @@ async fn until_deadline<F: std::future::Future>(
     fut: F,
 ) -> Result<F::Output, ()> {
     let left = deadline.saturating_duration_since(web_time::Instant::now());
-    tokio::time::timeout(left, Box::pin(fut)).await.map_err(|_| ())
+    tokio::time::timeout(left, Box::pin(fut))
+        .await
+        .map_err(|_| ())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -423,12 +438,10 @@ pub struct RemoteConnection {
     pub remote_peer_id: String,
     /// Remote peer's identity entity hash (content hash of their system/peer entity).
     pub remote_identity_hash: Hash,
-    /// Reader-task handle. On native, a `tokio::task::JoinHandle<()>`
-    /// aborted on `Drop`. On WASM, `()` — there's no abort primitive for
-    /// `wasm_bindgen_futures::spawn_local`; the reader loop terminates
-    /// naturally when `read_frame` errors (the duplex closes when the
-    /// write half is dropped).
-    #[allow(dead_code)]
+    /// Reader-task handle, aborted on `Drop` on both targets. The task owns
+    /// the read half and a clone of the write half, so until it ends the
+    /// transport stays open however many `Arc`s to this connection are gone
+    /// (K-75: see [`ReaderTaskHandle`]).
     reader_task: ReaderTaskHandle,
     /// Set by the reader task as it exits — this connection's read half is
     /// finished, so it can never answer another request.
@@ -499,7 +512,6 @@ pub struct RemoteConnection {
     close_received: Arc<AtomicBool>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Drop for RemoteConnection {
     fn drop(&mut self) {
         self.reader_task.abort();
@@ -1363,7 +1375,8 @@ impl RemoteState {
     /// Remove an endpoint from the pool (e.g., on error). The dropped
     /// `Arc` may keep the endpoint alive for any in-flight callers;
     /// transport-specific resources (e.g., the stream's reader task)
-    /// are released when the last `Arc` drops.
+    /// are released when the last `Arc` drops — on both targets (K-75; gate
+    /// `an_evicted_connection_releases_its_transport.rs`).
     pub fn remove(&self, peer_id: &str) {
         self.conns.lock().unwrap().remove(peer_id);
     }
@@ -3591,11 +3604,7 @@ async fn perform_connect_granting_unbounded(
     // unconditionally — see `spawn_reader_loop`'s `writer` parameter: answering a
     // §5.0 ping needs a writer and no handler stack, and a context-free dialer
     // owes that pong like any other.
-    // `ReaderTaskHandle` is a `JoinHandle` natively but `()` on wasm32 (no
-    // abort — the reader ends at stream EOF), so this binding is a unit value
-    // there; it is still stored as the `reader_task` field on both targets.
     let discarded_responses = Arc::new(AtomicU64::new(0));
-    #[allow(clippy::let_unit_value)]
     let reader_task = spawn_reader_loop(
         reader,
         pending.clone(),

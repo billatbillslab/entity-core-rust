@@ -2181,3 +2181,41 @@ would refuse and check that no gated value is in it. Rows (`extensions/revision`
 (five gate sites, each mutation red at its own row only), `diff_answers_per_path_under_an_exclude`,
 `status_answers_per_path_under_an_exclude`. ⚠ **Fixture trap:** a commit writes a deletion marker for an unbound
 path, so a forward diff reports it as `changed`. Only the reverse diff produces `removed`. Drive both.
+
+## ⛔ Removing a store arm breaks every SENDER that leaned on it, and every read of THIS peer's own facts (G7, 2026-11-30)
+
+**Mechanism.** `-41-B` G7: a request's chain is what it carries. Taking the store out of
+`check_creator_authority` and subscribe's provenance closed the probe (`403` against `404` told a writer whether
+we held a chain under a hash it named). It broke two things go's rows could not see, because go's rows carry
+everything:
+
+1. **Our own senders.** The SDK's `follow` and `ContinuationOps::install` carried the leaf alone and leaned on the
+   receiver's store, so every install with a delegated capability became `404 chain_unreachable`. `make test`
+   saw it (two `follow` rows); the cohort A/B did not. Fixed at the sender: `execute_carrying` bundles each
+   carried capability's chain from the sender's own store (`sdk::carried_chain`, §5.8).
+2. **Reads of our OWN facts.** A deliver token's leaf grantee is this peer, and the chain step resolves its
+   `system/peer`. `included`-only refused an honest subscriber that did not carry our identity. py had kept the
+   read; we found it in py's packet, not in any row (`676aecd`).
+
+**The test is the KEY, not the store.** A read keyed by a hash the CALLER chose is a probe and goes. A read keyed by
+this peer's own hash, or by a path this peer constructs from facts it verified (markers, issuance records), says
+nothing a caller can choose to learn, and stays.
+
+**Enforcement.** Rows: `the SDK follow tests` (red before the bundling), `a_subscriber_need_not_carry_this_peers_own_identity`
+(red with the own-identity read skipped), `an_uncarried_chain_link_at_install_is_unreachable_whatever_the_store_holds`
+(held, held-unreadable, not held → one pair). **Grep before removing any store read:** every caller of the function
+(is a SENDER leaning on it?), and every key the read takes (is it a caller's hash or ours?).
+
+## ⛔ A write scope commits what its body wrote even when the body returns `Err` — a multi-write step owes its own order and undo (R-29c-2, 2026-11-30)
+
+**Mechanism.** `entity_store::scope::run` commits at the end whatever the future's output was. Its *"nothing
+landed"* is about a refused COMMIT, not a failed body. The handshake mint wrote record → revoke the replaced token
+→ slot, so a slot write that failed left the remote's live token revoked and the fresh record bound (arch `-29-h`:
+*"revoke-then-fail does not conform"*). go and py had the same order. Now: record → slot → revoke LAST, with the
+slot restored as read and the fresh record dropped on any failure (`mint_or_reuse_handshake_token`, `191d3ca`).
+
+**Enforcement.** `a_mint_that_fails_leaves_the_state_before_it` (`a_token_a_new_mint_replaces_is_revoked.rs`): an
+index that refuses one path's WRITE (its previous-binding `lookup`) while `probe` answers, so the mint's own reads
+pass. Two arms, each red at the old order, **run separately**: a loop that stops at the first failing arm cannot
+witness the second. **Before writing a step that makes more than one binding:** name the destructive write, put it
+last, and give each earlier write an undo.

@@ -1927,3 +1927,32 @@ our own code. **Enforcement:** none mechanical. The check is the packet citing t
 PEER-QUALIFIED"* as a standing fact. BR-26d-1 made it false. The row stayed green, because a qualified pattern
 still works. **A fix that widens what is accepted leaves every row written for the narrow rule green and every comment
 explaining the narrow rule wrong.** Grep the old rule's wording when you widen.
+
+## ⚠ A rule that starts READING a fact fails every fixture that never had it (2026-11-30, `-41-C` F9)
+
+**What happened:** F9 made a persisted chain's check read the root's issuance record. Sixteen IDENTITY rows, one
+policy-entry row and one marker row went red at their **controls**, never at their refusals. Each had hand-minted
+a root with `store.put` and no record, which no real mint does: the dispatcher's root trust needs the record
+before any of these chains can be presented. py hit the same thing on the same day (four fixtures).
+**Rule (candidate):** when a check starts reading a fact, a wave of red controls means the fixtures are short of
+what production has. Give the fixture the fact through the production road (`record_issuance_async`, or the
+binding its reader checks), then add the negative arm that removes it. Never narrow the check to fit them.
+**Enforcement:** the negative arm (`a_policy_entry_whose_root_record_was_dropped_grants_nothing`,
+`a_minted_under_grant_re_reads_every_link_and_the_root_record`), mutation-red.
+
+**Same session, the in-process shape of a vacuous row** (an instance of *a mutation that does not apply…*): the
+first dispatch-level G7-a row stayed green with the pointer lookup restored, because the in-process fixture never
+stored the caller's identity, which a session's `authenticate` does. With nothing to resolve, the lookup found
+nothing either way. **An in-process row lacks what the session would have left; run the mutation before you
+trust the row.**
+
+## ⚠ Moving a check across the order flips another seat's row whose input fails two steps (2026-11-30, G12-a)
+
+**What happened:** `-41-C` G12 moved future-dating to validity's step, after scope. go's G12-a, which passed here
+the hour before, failed. Its link also outlived its parent (`expires_at` two days out under a minutes-long
+connection grant), so it failed attenuation in the chain step, which we now answer first. The row's description
+says nothing about the parent: it was a two-step input by construction, not by intent.
+**Rule (candidate):** when an order change turns a sibling's row red, read the row's input for a second failing
+step before reverting. If there is one, the row measures order, and the fix is its input (route it) or a ruling
+(route that). **Enforcement:** none mechanical. The A/B sweep (`CONFORMANCE-GATES.md`) is what surfaces it, and
+the peer's own refusal log names the step that answered.

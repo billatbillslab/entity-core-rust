@@ -222,7 +222,7 @@ impl SubscriptionHandler {
             Err(e) => {
                 return Ok(entity_handler::store_refusal_result(
                     &e,
-                    "subscription:subscribe: the deliver_token's chain",
+                    "subscription:subscribe: this peer's own identity",
                 ))
             }
         }
@@ -252,30 +252,13 @@ impl SubscriptionHandler {
         // `None` is reserved for direct-context tests / bootstrap fixtures that
         // bypass dispatch — those code paths are out of SB1's scope.
         if let Some(author) = ctx.author {
-            // ⛔ A link this peer could not READ is `500`/`507`, never
-            // `chain_unreachable` or *not in the chain* (`404`/`403`).
-            let walked = entity_store::load_for_sync_walk(
-                self.content_store.as_ref(),
+            // ⛔ G7 / E2: the chain is read from this request's `included`
+            // only, so the answer says nothing about this peer's store.
+            let walked = entity_protocol::check_creator_authority(
+                &sub_req.deliver_token,
+                &author,
                 &ctx.included,
-                |resolve| {
-                    entity_protocol::check_creator_authority(
-                        &sub_req.deliver_token,
-                        &author,
-                        &ctx.included,
-                        |h: &Hash| resolve(h),
-                    )
-                },
-            )
-            .await;
-            let walked = match walked {
-                Ok(w) => w,
-                Err(e) => {
-                    return Ok(entity_handler::store_refusal_result(
-                        &e,
-                        "subscription:subscribe: the deliver_token's chain",
-                    ))
-                }
-            };
+            );
             let auth_result = match walked {
                 Ok(r) => r,
                 Err(_) => {
@@ -660,9 +643,23 @@ impl SubscriptionHandler {
 
     /// ⛔ **DRAFT 2 §2's provenance: the peer `deliver_uri` names minted
     /// `token` for this peer** — `entity_protocol::minted_for`, the predicate
-    /// the outbound gate asks too, over the chain `collect_chain_bundle`
-    /// assembles from `included` and the store. `Err` when a link could not be
-    /// READ (`500`/`507`, never *not minted*).
+    /// the outbound gate asks too, over **what the request carries**.
+    ///
+    /// ⛔ **G7 (`-41-B` DRAFT 6): no store read.** This assembled the chain
+    /// with `collect_chain_bundle` over `included` **and the store** (links,
+    /// identities, signatures by their §3.5 pointers), then merged `included`.
+    /// It runs before SB1, so a held parent passed it where an unheld one
+    /// stopped at `deliver_token_insufficient`: the same probe as
+    /// `check_creator_authority`'s store arm, one step sooner — go found its
+    /// own copy of exactly this. A subscriber that means the token to be used
+    /// carries its chain.
+    ///
+    /// ⚠ **One store read stays: THIS peer's own identity**, the token's leaf
+    /// `grantee`, which the chain step resolves. It is read by our own hash, a
+    /// key no caller chooses, so it says nothing about what the store holds —
+    /// py's reading too (py `-30-a` §3 item 1). Without it an honest subscriber
+    /// that did not carry our `system/peer` was refused. `Err` when it could
+    /// not be READ (`500`/`507`, never *not minted*).
     async fn deliver_token_provenance(
         &self,
         token: &Entity,
@@ -679,30 +676,14 @@ impl SubscriptionHandler {
         let canonical = entity_capability::canonicalize(deliver_uri, &self.local_peer_id);
         let inbox_peer = entity_entity::EntityUri::extract_peer(&canonical, &self.local_peer_id);
         let leaf = token.content_hash;
-        #[allow(clippy::disallowed_methods)]
-        let walked =
-            entity_store::load_for_sync_walk(self.content_store.as_ref(), included, |resolve| {
-                entity_protocol::collect_chain_bundle(
-                    &leaf,
-                    |h: &Hash| {
-                        if *h == leaf {
-                            Some(token.clone())
-                        } else {
-                            resolve(h)
-                        }
-                    },
-                    |p| self.location_index.get(p),
-                )
-            })
-            .await?;
-        let Ok(walked) = walked else {
-            return Ok(false);
-        };
-        let mut bundle: std::collections::BTreeMap<Hash, Entity> = walked.into_iter().collect();
-        for (h, e) in included {
-            bundle.entry(*h).or_insert_with(|| e.clone());
-        }
+        let mut bundle: std::collections::BTreeMap<Hash, Entity> =
+            included.iter().map(|(h, e)| (*h, e.clone())).collect();
         bundle.entry(leaf).or_insert_with(|| token.clone());
+        if let std::collections::btree_map::Entry::Vacant(slot) = bundle.entry(local_identity) {
+            if let Some(me) = self.content_store.load(&local_identity).await? {
+                slot.insert(me);
+            }
+        }
         Ok(entity_protocol::minted_for(
             &leaf,
             &bundle,
@@ -2586,6 +2567,53 @@ mod tests {
             .await
             .unwrap();
         (r.status, error_code(&r))
+    }
+
+    /// ⛔ **G7 (`86a8a59`) took the store out of provenance, and this row is
+    /// the one honest input that leaned on it**: the subscriber carries the
+    /// deliver token's chain but not THIS peer's `system/peer`, the leaf
+    /// grantee. Our own identity is read by our own hash (py `-30-a` §3 item
+    /// 1), so the subscribe is admitted. **Control:** with our identity in no
+    /// store either, provenance cannot resolve the grantee and refuses — the
+    /// arm the fix moved.
+    #[tokio::test]
+    async fn a_subscriber_need_not_carry_this_peers_own_identity() {
+        let me = local_identity();
+        let (author, token, mut included) = deliver_chain(0x6a);
+        included.remove(&me.content_hash);
+
+        let (handler, _) = make_handler();
+        handler.content_store.put(me.clone()).unwrap();
+        let r = handler
+            .handle(&make_subscribe_ctx(
+                author,
+                token,
+                "system/inbox/p",
+                included.clone(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            (r.status, error_code(&r)),
+            (STATUS_OK, None),
+            "our identity is our own fact: an honest subscriber does not carry it"
+        );
+
+        let (handler, _) = make_handler();
+        let r = handler
+            .handle(&make_subscribe_ctx(
+                author,
+                token,
+                "system/inbox/p",
+                included,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            (r.status, error_code(&r)),
+            (STATUS_FORBIDDEN, Some("deliver_token_insufficient".into())),
+            "CONTROL: held nowhere, the grantee does not resolve"
+        );
     }
 
     /// ⛔ **DRAFT 2 §2.4's hole, at subscribe**: a remote subscriber names an

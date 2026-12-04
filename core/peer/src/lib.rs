@@ -5359,6 +5359,128 @@ mod tests {
         );
     }
 
+    /// ⛔ **`-41-A` Z6 DRAFT 5, row Z-k, and the rest of `get-request`: its
+    /// params are READ** (go `-30-n` R-30n-1). `handle_get` never decoded
+    /// them, so `mode: ""` answered `200` and `limit: 0` every entry. Rows:
+    /// `mode` outside `"entity" | "hash"` (`""` included) and a mistyped
+    /// `limit` are `400 invalid_params`; `limit: 0` is `200` with no entries
+    /// and the filtered `count` unchanged; `offset`/`limit` page the listing in
+    /// segment order; `mode: "hash"` answers the bound hash as a `system/hash`
+    /// whose `data` is the 33-byte bstr. **Control:** no params is the full
+    /// listing.
+    #[tokio::test]
+    async fn get_request_params_are_read_z6() {
+        let peer = PeerBuilder::new().keypair(test_keypair()).build().unwrap();
+        let get = |path: String, members: Vec<(&str, entity_ecf::Value)>| {
+            let params = entity_entity::Entity::new(
+                entity_types::TYPE_TREE_GET_REQ,
+                entity_ecf::to_ecf(&entity_ecf::Value::Map(
+                    members
+                        .into_iter()
+                        .map(|(k, v)| (entity_ecf::text(k), v))
+                        .collect(),
+                )),
+            )
+            .unwrap();
+            let peer = &peer;
+            async move {
+                peer.execute_with_options(
+                    "system/tree",
+                    "get",
+                    params,
+                    entity_handler::ExecuteOptions {
+                        resource: Some(entity_capability::ResourceTarget {
+                            targets: vec![path],
+                            exclude: vec![],
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let listing = |r: &entity_handler::HandlerResult| -> (i128, Vec<String>) {
+            assert_eq!(r.status, 200);
+            let v: ciborium::Value = ciborium::from_reader(r.result.data.as_slice()).unwrap();
+            let m = v.as_map().unwrap();
+            let field = |k: &str| {
+                m.iter()
+                    .find(|(key, _)| key.as_text() == Some(k))
+                    .unwrap()
+                    .1
+                    .clone()
+            };
+            // ECF orders a map's keys by encoded length first; the listing
+            // pages in segment order, so compare in that order.
+            let mut names: Vec<String> = field("entries")
+                .as_map()
+                .unwrap()
+                .iter()
+                .map(|(k, _)| k.as_text().unwrap().to_string())
+                .collect();
+            names.sort();
+            (i128::from(field("count").as_integer().unwrap()), names)
+        };
+        let code = |r: &entity_handler::HandlerResult| {
+            entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c)
+        };
+
+        let prefix = qp("system/type/");
+        let (count, all) = listing(&get(prefix.clone(), vec![]).await);
+        assert!(all.len() >= 3, "CONTROL: no params lists every entry");
+
+        for (label, members) in [
+            ("mode \"\"", vec![("mode", entity_ecf::text(""))]),
+            ("mode \"bogus\"", vec![("mode", entity_ecf::text("bogus"))]),
+            ("limit as text", vec![("limit", entity_ecf::text("2"))]),
+        ] {
+            let r = get(qp("system/type/system/peer"), members).await;
+            assert_eq!(
+                (r.status, code(&r)),
+                (400, Some("invalid_params".to_string())),
+                "{label}"
+            );
+        }
+
+        let (zero_count, zero) =
+            listing(&get(prefix.clone(), vec![("limit", entity_ecf::integer(0))]).await);
+        assert!(zero.is_empty(), "limit: 0 returned entries");
+        assert_eq!(
+            zero_count, count,
+            "count is the filtered total, not the page"
+        );
+
+        let (_, page) = listing(
+            &get(
+                prefix,
+                vec![
+                    ("offset", entity_ecf::integer(1)),
+                    ("limit", entity_ecf::integer(2)),
+                ],
+            )
+            .await,
+        );
+        assert_eq!(page, all[1..3].to_vec(), "offset 1, limit 2");
+
+        let path = qp("system/type/system/peer");
+        let bound = peer
+            .tree()
+            .load(&path)
+            .await
+            .unwrap()
+            .expect("bound")
+            .content_hash;
+        let r = get(path, vec![("mode", entity_ecf::text("hash"))]).await;
+        assert_eq!(r.status, 200);
+        assert_eq!(r.result.entity_type, entity_types::TYPE_HASH);
+        assert_eq!(
+            ciborium::from_reader::<ciborium::Value, _>(r.result.data.as_slice()).unwrap(),
+            ciborium::Value::Bytes(bound.to_bytes().to_vec()),
+            "mode: hash answers the bound hash as a bstr"
+        );
+    }
+
     #[test]
     #[cfg(all(feature = "inbox", feature = "continuation", feature = "subscription"))]
     fn test_peer_extension_handlers_registered() {
@@ -11846,6 +11968,178 @@ mod tests {
         assert_eq!(status_and_code(&reply).0, 200, "the read answers as it is");
     }
 
+    /// ⛔ **`-41-B` G7-a's multi-signature arm, at the dispatcher: a
+    /// co-signature KEPT here is not counted toward `threshold` unless the
+    /// request carries it** (DRAFT 7; go
+    /// `multisig_signature_kept_at_responder_not_carried_403`).
+    ///
+    /// A recorded 2-of-3 root over {this peer, the caller, a third}, signed by
+    /// this peer and the caller, with the caller's signature bound at the
+    /// caller's §3.5 pointer in this peer's store. Presented with it omitted
+    /// from `included`, one signature is carried: `403 capability_denied`.
+    /// **Control:** carried, admitted. Driven through
+    /// `dispatch_request_on_session`, because the defect was the dispatcher
+    /// handing the walk a pointer lookup — a row calling `verify_request`
+    /// directly could not see it (F159 put it there; G7 withdrew it).
+    #[tokio::test]
+    async fn a_kept_co_signature_is_not_counted_unless_the_request_carries_it() {
+        fn status_and_code(env: &entity_entity::Envelope) -> (u32, Option<String>) {
+            let r = entity_protocol::parse_execute_response(env).expect("an EXECUTE_RESPONSE");
+            let code = entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c);
+            (r.status, code)
+        }
+        fn signed(
+            kp: &Keypair,
+            signer: entity_hash::Hash,
+            target: entity_hash::Hash,
+        ) -> entity_entity::Entity {
+            entity_types::SignatureData {
+                target,
+                signer,
+                signature: kp.sign(&target.to_bytes()).to_vec(),
+            }
+            .to_entity()
+            .unwrap()
+        }
+
+        let server_kp = Keypair::from_seed([113u8; 32]);
+        let peer = PeerBuilder::new()
+            .keypair(Keypair::from_seed([113u8; 32]))
+            .build()
+            .unwrap();
+        let shared = peer.shared();
+        let local_pid = shared.peer_id.as_str().to_string();
+        let server_identity = shared
+            .content_store
+            .load(&shared.identity_hash)
+            .await
+            .unwrap()
+            .expect("the peer holds its own identity");
+        let caller_kp = Keypair::from_seed([114u8; 32]);
+        let caller = IdentityKeypair::from(Keypair::from_seed([114u8; 32]));
+        let caller_identity = caller.peer_entity().expect("caller identity");
+        let third = Keypair::from_seed([115u8; 32]).peer_entity().unwrap();
+
+        let root = entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: vec![entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
+                resources: entity_capability::PathScope::new(vec!["/*/*".into()]),
+                operations: entity_capability::IdScope::new(vec!["get".into()]),
+                peers: Some(entity_capability::IdScope::all()),
+                constraints: None,
+                allowances: None,
+            }],
+            granter: entity_capability::Granter::Multi(entity_capability::MultiGranter {
+                signers: vec![
+                    shared.identity_hash,
+                    caller_identity.content_hash,
+                    third.content_hash,
+                ],
+                threshold: 2,
+                audience: Some(shared.identity_hash),
+            }),
+            grantee: caller_identity.content_hash,
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+            nonce: None,
+        }
+        .to_entity()
+        .unwrap();
+        let server_sig = signed(&server_kp, shared.identity_hash, root.content_hash);
+        let caller_sig = signed(&caller_kp, caller_identity.content_hash, root.content_hash);
+        entity_handler::record_issuance_async(
+            &local_pid,
+            &root,
+            shared.content_store.as_ref(),
+            shared.pipeline.as_ref(),
+        )
+        .await
+        .unwrap();
+        // The caller's signature, kept at the caller's §3.5 pointer here — and
+        // the caller's identity held, as `authenticate` leaves it, so the
+        // pointer RESOLVES (without it the mutation that restores the lookup
+        // stayed green: the row measured an unresolvable signer, not G7).
+        shared.content_store.put(caller_identity.clone()).unwrap();
+        entity_handler::keep_with_identity_async(
+            &caller_sig,
+            &caller_identity,
+            shared.content_store.as_ref(),
+            shared.pipeline.as_ref(),
+            &shared.retentions,
+        )
+        .await
+        .expect("the caller keeps its co-signature here");
+
+        let get_path = format!("/{local_pid}/system/type/system/peer");
+        let send = |carry: bool, rid: &str| {
+            let mut bundle: std::collections::HashMap<entity_hash::Hash, entity_entity::Entity> = [
+                server_identity.clone(),
+                caller_identity.clone(),
+                third.clone(),
+                server_sig.clone(),
+            ]
+            .into_iter()
+            .map(|e| (e.content_hash, e))
+            .collect();
+            if carry {
+                bundle.insert(caller_sig.content_hash, caller_sig.clone());
+            }
+            remote::build_authenticated_execute(
+                &caller,
+                &root,
+                &bundle,
+                &std::collections::HashMap::new(),
+                rid,
+                &format!("/{local_pid}/system/tree"),
+                local_pid.as_str(),
+                "get",
+                &entity_entity::Entity::new(
+                    entity_types::TYPE_TREE_GET_REQ,
+                    entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![])),
+                )
+                .unwrap(),
+                Some(&entity_capability::ResourceTarget {
+                    targets: vec![get_path.clone()],
+                    exclude: vec![],
+                }),
+                None,
+                None,
+                entity_hash::default_hash_format(),
+            )
+            .expect("the caller can author the frame")
+        };
+
+        let reply = connection::dispatch_request_on_session(
+            &send(true, "g7a-carried"),
+            shared.clone(),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            status_and_code(&reply).0,
+            200,
+            "CONTROL: both co-signatures carried — the row cannot discriminate"
+        );
+        let reply = connection::dispatch_request_on_session(
+            &send(false, "g7a-kept"),
+            shared.clone(),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            status_and_code(&reply),
+            (403, Some("capability_denied".to_string())),
+            "a co-signature kept at its pointer and not carried was counted (-41-B G7)"
+        );
+    }
+
     /// ⛔ **EXTENSION-DURABILITY IS RETIRED: `durability_request` IS AN UNKNOWN
     /// EXECUTE MEMBER, AND IT IS IGNORED** (ADR-0002 MUST-ignore; arch
     /// `ROUTING-2026-11-17-f` §2 — *"the builders' durability policy and its
@@ -12405,22 +12699,40 @@ mod tests {
             );
         }
 
-        // --- Row 2: the control. An operation this handler does not implement
-        //     is `501`, and specifically not a nonce failure — it never named
-        //     one. This is the row that fails if FM-1's discrimination is
-        //     re-keyed on connection *state* instead of on the frame's
-        //     *operation*, and it lives on the UNGATED path deliberately so the
-        //     guard exists in every feature configuration. ---
+        // --- Row 2: ⛔ **RE-TAKEN under `-41-B` G1 (DRAFT 5): an UNIMPLEMENTED
+        //     connect operation before establishment ends the session with NO
+        //     FRAME.** This row asserted §4.7 step 2's `501`, *"in any state"*
+        //     — the interim choice `A-R14-1` logged against §4.2's silence. G1
+        //     rules it: before establishment exactly an `authenticate` is
+        //     answered, so the `501` arm is gone and the operation-keyed
+        //     discrimination FM-1 taught now lives in `envelope_is_authenticate`.
+        //     The `501` is still answered on an ESTABLISHED session (§4.7 step 2
+        //     there is unchanged). The no-BYTE half (no `CLOSE` either) is go's
+        //     `session_preauth_non_authenticate_no_byte`, which reads raw TCP;
+        //     this reader cannot tell a `CLOSE` from an end. ---
         {
-            let (status, retired, invalid_request, _) =
-                pair_of(&over_tcp(unimplemented_op.clone(), shared.clone()).await);
+            let (client, server) = crate::transport::memory_transport_pair();
+            let sh = shared.clone();
+            let handshake = tokio::spawn(async move {
+                let _ = connection::handle_connection(server, sh).await;
+            });
+            let mut dialed = crate::session_link::dial_session(client)
+                .await
+                .expect("the exchange and the first frame");
+            write_frame(
+                &mut dialed.writer,
+                &entity_wire::encode_envelope(&unimplemented_op),
+            )
+            .await
+            .expect("the dialer can send");
+            let got = read_frame(&mut dialed.reader, DEFAULT_MAX_FRAME_SIZE).await;
             assert!(
-                status == 501 && !retired && !invalid_request,
-                "TCP: §4.7 step 2 — a well-formed connect operation the responder does \
-                 not implement is `501 unsupported_operation`, **in any state**. \
-                 `!invalid_request` keeps the control sharp: a well-formed call to an \
-                 unimplemented operation is not malformed (0.8.2.30)"
+                got.is_err(),
+                "G1: an unimplemented connect operation before establishment is not an \
+                 `authenticate`, so it ends the session with no frame — a `501` would \
+                 come back decodable and redden this row"
             );
+            let _ = handshake.await;
         }
 
         // --- Rows 3+4: the http-live path. ⚠ **A FENCE now** — this binding
@@ -12527,7 +12839,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pre_establishment_execute_is_401_authentication_failed_on_both_transports() {
+    /// ⛔ **RE-TAKEN under `-41-B` G1 (DRAFT 5).** This row was
+    /// `pre_establishment_execute_is_401_authentication_failed_on_both_transports`:
+    /// a non-connect EXECUTE before establishment was §6.5's CE-1 ladder's `401
+    /// authentication_failed`, and a foreign-namespace one `400 invalid_request`.
+    /// G1: before establishment exactly an `authenticate` (by its `uri` and
+    /// `operation`) is answered, and every other frame ends the session with no
+    /// byte. So rows 1–3 now assert silence, and their old assertions are gone
+    /// rather than ported. CE-1's rungs still judge an `authenticate` addressed
+    /// to a path that fails them. Row 4, a real `authenticate` establishing,
+    /// is the control that stops "no frame" passing for a peer that answers
+    /// nothing at all. The no-BYTE half is go's
+    /// `session_preauth_non_authenticate_no_byte` on raw TCP.
+    async fn pre_establishment_non_authenticate_ends_the_session_with_no_frame() {
         use entity_wire::{read_frame, write_frame, DEFAULT_MAX_FRAME_SIZE};
 
         fn pair_of(env: &entity_entity::Envelope) -> (u32, bool, bool, bool) {
@@ -12653,62 +12977,36 @@ mod tests {
             write_frame(&mut dialed.writer, &frame)
                 .await
                 .expect("the dialer can send on the session");
-            let response = read_frame(&mut dialed.reader, DEFAULT_MAX_FRAME_SIZE)
-                .await
-                .expect(
-                    "§4.1/§4.6: the refusal MUST surface as a wire \
-                     EXECUTE_RESPONSE, not a bare close",
-                );
-            // ⛔ **Drop the dialer BEFORE awaiting the server task.** Most
-            // probes here make `handle_connection` write a refusal and return,
-            // so the await terminates — but a probe that ESTABLISHES leaves the
-            // server in its message loop blocked on `read_frame`, and awaiting
-            // it while this scope still holds the client is a deadlock. That is
-            // exactly what the overlapping-`protocols` control does, and it is
-            // the shape CE-1's row 4 already carried a paragraph about.
+            let response = read_frame(&mut dialed.reader, DEFAULT_MAX_FRAME_SIZE).await;
+            // ⛔ **Drop the dialer BEFORE awaiting the server task** (a probe
+            // that establishes leaves the server blocked on `read_frame`).
             drop(dialed);
             let _ = handshake.await;
-            entity_wire::decode_envelope(&response).expect("a decodable response")
+            // `None`: the session ended with no frame (G1).
+            response
+                .ok()
+                .map(|r| entity_wire::decode_envelope(&r).expect("a decodable response"))
         };
 
-        // --- Row 1: TCP, peer-relative. The routed input. ---
-        assert_eq!(
-            pair_of(&over_tcp(execute_relative("ce1-tcp-rel"), shared.clone()).await),
-            (401, true, false, false),
-            "TCP: a non-connect EXECUTE before establishment is auth-class — \
-             no handshake has run, so there is no verified signer (§4.2 rule 3, \
-             §5.2a). We answered `400 handshake_failed`: the frame is not a \
-             connect frame, so none of the connect refusals claimed it and it \
-             fell through to `build_hello_response_envelope`"
-        );
-
-        // --- Row 2: TCP, the same request fully qualified at our own peer-id.
-        //     §4.3 permits both spellings; a refusal that reads only one of
-        //     them is half a refusal. ---
-        assert_eq!(
-            pair_of(&over_tcp(execute_qualified("ce1-tcp-qual"), shared.clone()).await),
-            (401, true, false, false),
-            "TCP: `/{{local}}/system/tree` is the same request as `system/tree` \
-             (§4.3). A check keyed on the peer-relative spelling alone would \
-             pass row 1 and leave the qualified form on the old catch-all"
-        );
-
-        // --- Row 3: THE CONTROL. Foreign namespace → refused as an ADDRESS. ---
-        let (status, auth_failed, invalid_request, _) =
-            pair_of(&over_tcp(execute_foreign("ce1-tcp-foreign"), shared.clone()).await);
-        assert!(
-            status == 400 && invalid_request && !auth_failed,
-            "TCP: a foreign-namespace EXECUTE is `400 invalid_request` — refused \
-             as an address before it can become an authorization question (§6.5 \
-             step 3 calls this a gate, not an ordering preference; §4.7's \
-             `invalid_request` paragraph names it in the class). This is the row \
-             that fails if CE-1 is 'fixed' by relabelling the pre-establishment \
-             catch-all to `authentication_failed`, which passes every other row \
-             here. It also covers the escalation shape: the three connect \
-             refusals re-qualify the path onto OUR peer-id, so only a check that \
-             reads the authority can see this frame at all. Got status {status}, \
-             auth_failed={auth_failed}, invalid_request={invalid_request}"
-        );
+        // --- Rows 1-3: G1. A non-connect EXECUTE (peer-relative, and fully
+        //     qualified at our own peer-id — §4.3 permits both, and a check that
+        //     reads one spelling is half a check), and a foreign-namespace one:
+        //     none is an `authenticate`, so each ends the session with no frame.
+        //     Any coded answer — the old `401` or `400` — comes back as `Some`
+        //     and reddens the row. ---
+        for (label, probe) in [
+            ("peer-relative", execute_relative("g1-tcp-rel")),
+            ("qualified at our peer-id", execute_qualified("g1-tcp-qual")),
+            ("foreign namespace", execute_foreign("g1-tcp-foreign")),
+        ] {
+            let got = over_tcp(probe, shared.clone()).await;
+            assert!(
+                got.is_none(),
+                "TCP, {label}: G1 — a frame that is not `authenticate`, before \
+                 establishment, ends the session with no frame; got {:?}",
+                got.as_ref().map(pair_of)
+            );
+        }
 
         // --- Row 4: THE OTHER CONTROL. A real `authenticate` still
         //     ESTABLISHES. A refusal added to the handshake's own entry point
@@ -13300,16 +13598,36 @@ mod tests {
              EXECUTE, as some other failure"
         );
 
-        // --- Row 10, TCP: an operation we do not implement, §4.7 step 2. ---
-        assert_eq!(
-            pair_of(&over_tcp(|_| unknown_op.clone(), shared.clone()).await),
-            (501, "unsupported_operation".to_string()),
-            "§4.7 step 2 / §3.3's 501 row (0.8.3.10, reasoned at 0.8.2.30): the connect \
-             handler IS registered at this path and the named operation is not \
-             implemented. We answered `400 handshake_failed`, a code in no spec \
-             document, by handing the frame to the hello path and failing it there as a \
-             non-hello"
-        );
+        // --- Row 10, TCP: ⛔ **RE-TAKEN under `-41-B` G1.** An operation we
+        //     do not implement, BEFORE establishment, is not an `authenticate`,
+        //     so it ends the session with no frame. It was §4.7 step 2's `501`
+        //     *"in any state"* (`A-R14-1`'s interim choice), which G1 retires
+        //     before establishment; on an established session the `501` stands
+        //     and is rowed in `fold_refusal_order.rs` (row 9). ---
+        {
+            let (client, server) = crate::transport::memory_transport_pair();
+            let sh = shared.clone();
+            let handshake = tokio::spawn(async move {
+                let _ = connection::handle_connection(server, sh).await;
+            });
+            let mut dialed = crate::session_link::dial_session(client)
+                .await
+                .expect("the exchange and the first frame");
+            write_frame(
+                &mut dialed.writer,
+                &entity_wire::encode_envelope(&unknown_op),
+            )
+            .await
+            .expect("send");
+            let got = read_frame(&mut dialed.reader, DEFAULT_MAX_FRAME_SIZE).await;
+            drop(dialed);
+            let _ = handshake.await;
+            assert!(
+                got.is_err(),
+                "G1: an unimplemented connect operation before establishment ends the \
+                 session with no frame; a `501` would come back decodable"
+            );
+        }
 
         // --- Row 1b: the EMPTY set, which is a different code (0.8.2.4 /
         //     SA-PY-31). The pair is the whole assertion: refusing the empty

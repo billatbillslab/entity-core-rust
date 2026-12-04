@@ -579,16 +579,9 @@ fn vec15_creator_authority_single_sig_writer_match() {
         nonce: None,
     };
     let cap = make_cap_entity(&token);
-    let store: HashMap<Hash, Entity> = [
-        (cap.content_hash, cap.clone()),
-        (alice.entity.content_hash, alice.entity.clone()),
-    ]
-    .into();
-    let included = included_hash(vec![]);
-    let res = check_creator_authority(&cap.content_hash, &alice.hash, &included, |h| {
-        store.get(h).cloned()
-    })
-    .unwrap();
+    // G7: what the request carries, and nothing else.
+    let included = included_hash(vec![cap.clone(), alice.entity.clone()]);
+    let res = check_creator_authority(&cap.content_hash, &alice.hash, &included).unwrap();
     assert!(res.found);
 }
 
@@ -619,18 +612,16 @@ fn vec16_creator_authority_multisig_in_signers_and_signed_found() {
     let cap = make_cap_entity(&token);
     let s_alice = sign_entity(&alice.keypair, alice.hash, cap.content_hash);
     let s_bob = sign_entity(&bob.keypair, bob.hash, cap.content_hash);
-    // ctx.included carries the cap + signatures (envelope-scoped lookups).
-    let included = included_hash(vec![cap.clone(), s_alice, s_bob]);
-    // Resolver looks up identity entities (envelope first, store fallback).
-    let store: HashMap<Hash, Entity> = [
-        (alice.entity.content_hash, alice.entity.clone()),
-        (bob.entity.content_hash, bob.entity.clone()),
-    ]
-    .into();
-    let res = check_creator_authority(&cap.content_hash, &alice.hash, &included, |h| {
-        included.get(h).cloned().or_else(|| store.get(h).cloned())
-    })
-    .unwrap();
+    // G7: the cap, the signatures and the writer's identity are all what
+    // the request carries — the store fallback this row once read is gone.
+    let included = included_hash(vec![
+        cap.clone(),
+        s_alice,
+        s_bob,
+        alice.entity.clone(),
+        bob.entity.clone(),
+    ]);
+    let res = check_creator_authority(&cap.content_hash, &alice.hash, &included).unwrap();
     assert!(res.found);
 }
 
@@ -662,17 +653,17 @@ fn vec17_creator_authority_multisig_in_signers_didnt_sign_not_found() {
     // Only bob and carol sign.
     let s_bob = sign_entity(&bob.keypair, bob.hash, cap.content_hash);
     let s_carol = sign_entity(&carol.keypair, carol.hash, cap.content_hash);
-    let included = included_hash(vec![cap.clone(), s_bob, s_carol]);
-    let store: HashMap<Hash, Entity> = [
-        (alice.entity.content_hash, alice.entity.clone()),
-        (bob.entity.content_hash, bob.entity.clone()),
-        (carol.entity.content_hash, carol.entity.clone()),
-    ]
-    .into();
-    let res = check_creator_authority(&cap.content_hash, &alice.hash, &included, |h| {
-        included.get(h).cloned().or_else(|| store.get(h).cloned())
-    })
-    .unwrap();
+    // Every identity carried, so the row measures *did not sign*, never
+    // *identity not carried* (G7).
+    let included = included_hash(vec![
+        cap.clone(),
+        s_bob,
+        s_carol,
+        alice.entity.clone(),
+        bob.entity.clone(),
+        carol.entity.clone(),
+    ]);
+    let res = check_creator_authority(&cap.content_hash, &alice.hash, &included).unwrap();
     assert!(
         !res.found,
         "alice in signers but didn't sign — strict-with-sig rejects"
@@ -1333,6 +1324,111 @@ fn chain_no_delegation_denied() {
     );
 }
 
+/// The token's ECF with its `delegation_caveats` member replaced by raw CBOR —
+/// a value `DelegationCaveats` cannot express, which is the point.
+fn with_raw_caveats(token: &CapabilityToken, caveats: ciborium::Value) -> Entity {
+    let base = token.to_entity().unwrap();
+    let v: ciborium::Value = ciborium::from_reader(base.data.as_slice()).unwrap();
+    let mut map = v.into_map().unwrap();
+    map.retain(|(k, _)| k.as_text() != Some("delegation_caveats"));
+    map.push((ciborium::Value::Text("delegation_caveats".into()), caveats));
+    Entity::new(
+        TYPE_CAP_TOKEN,
+        entity_ecf::to_ecf(&ciborium::Value::Map(map)),
+    )
+    .unwrap()
+}
+
+/// ⛔ **F1 (`-41-C`, row F1-a): a caveat not of its declared type, or a
+/// container that is not a map, DENIES the link.** `no_delegation: 1` is not
+/// `true`, so a typed read that returns `None` delegates — the one reading
+/// that widens. Each arm through the chain walk, as a presented chain reaches
+/// it; the control (`no_delegation: false`) verifies, so the denial is the
+/// value's type and not the container's presence.
+#[test]
+fn a_caveat_of_the_wrong_type_denies_the_link_as_an_unknown_one_does() {
+    use ciborium::Value;
+    let alice = make_identity_from_seed(1);
+    let bob = make_identity_from_seed(2);
+    let root_token = CapabilityToken {
+        minted_under: None,
+        grants: ms_grants(),
+        granter: Granter::Single(alice.hash),
+        grantee: alice.hash,
+        parent: None,
+        created_at: 0,
+        expires_at: None,
+        not_before: None,
+        delegation_caveats: None,
+        nonce: None,
+    };
+    let nd = |v: Value| Value::Map(vec![(Value::Text("no_delegation".into()), v)]);
+    let arms: Vec<(&str, Value, bool)> = vec![
+        ("{no_delegation: 1}", nd(Value::Integer(1.into())), false),
+        ("{no_delegation: 5}", nd(Value::Integer(5.into())), false),
+        ("[true]", Value::Array(vec![Value::Bool(true)]), false),
+        (
+            "{max_delegation_depth: -1}",
+            Value::Map(vec![(
+                Value::Text("max_delegation_depth".into()),
+                Value::Integer((-1).into()),
+            )]),
+            false,
+        ),
+        (
+            "{max_delegation_ttl: \"1h\"}",
+            Value::Map(vec![(
+                Value::Text("max_delegation_ttl".into()),
+                Value::Text("1h".into()),
+            )]),
+            false,
+        ),
+        (
+            "control {no_delegation: false}",
+            nd(Value::Bool(false)),
+            true,
+        ),
+        ("control {no_delegation: null}", nd(Value::Null), true),
+    ];
+    for (label, caveats, verifies) in arms {
+        let root = with_raw_caveats(&root_token, caveats);
+        let s_root = sign_entity(&alice.keypair, alice.hash, root.content_hash);
+        let child_token = CapabilityToken {
+            minted_under: None,
+            grants: ms_grants(),
+            granter: Granter::Single(alice.hash),
+            grantee: bob.hash,
+            parent: Some(root.content_hash),
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+            nonce: None,
+        };
+        let child = make_cap_entity(&child_token);
+        let s_child = sign_entity(&alice.keypair, alice.hash, child.content_hash);
+        let included = included_btree(vec![
+            alice.entity.clone(),
+            bob.entity.clone(),
+            root,
+            child.clone(),
+            s_root,
+            s_child,
+        ]);
+        let got = verify_capability_chain(&child.content_hash, &included, &frame(&alice));
+        if verifies {
+            assert!(got.is_ok(), "{label}: the control must verify, got {got:?}");
+        } else {
+            assert!(
+                matches!(got, Err(ProtocolError::CapabilityInvalid(_))),
+                "{label}: MUST deny the link as `403 capability_denied` \
+                 (CapabilityInvalid), never delegate and never a `400` decode error; \
+                 got {got:?}"
+            );
+        }
+    }
+}
+
 /// F: a child whose lifetime exceeds the parent's `max_delegation_ttl` MUST
 /// deny. The child is itself temporally valid (expires in the future) so the
 /// only thing rejecting it is the caveat.
@@ -1469,11 +1565,18 @@ fn a_sender_measures_a_forward_dated_link_from_its_own_bytes() {
         "-A A-b: the sender reads no clock — a forward-dated link the target minted \
          is sent, and the target refuses it"
     );
+    // ⛔ **RE-TAKEN (`-41-C` G12).** The future-dating refusal is validity's
+    // now, after the chain step, and this link fails the chain step too: its
+    // parent's `max_delegation_ttl`, measured at the verifier from `now + S`
+    // (§5.7's clamp), is an hour short. §5.2's first failing step decides, so
+    // the target refuses it `403 capability_denied` — it answered
+    // `capability_not_yet_valid` while future-dating sat in the chain step.
     let err = verify_capability_chain(&child, &bundle, &frame(&alice))
         .expect_err("-A A-b: the target still refuses a forward-dated link on arrival");
-    assert!(
-        matches!(err, ProtocolError::CapabilityNotYetValid),
-        "got {err:?}"
+    assert_eq!(
+        (err.wire_status_code(), err.wire_error_code_or_default()),
+        (403, "capability_denied"),
+        "the chain step's caveat precedes validity; got {err:?}"
     );
 
     // A-b's control: the same link dated now passes at both ends.

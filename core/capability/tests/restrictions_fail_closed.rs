@@ -42,9 +42,9 @@
 use std::collections::BTreeMap;
 
 use entity_capability::{
-    check_permission, check_permission_with_declared_constraint_keys, declared_constraint_keys,
-    grant_constraints_enforceable, CapabilityToken, DelegationCaveats, GrantEntry, Granter,
-    IdScope, PathScope, NO_DECLARED_CONSTRAINT_KEYS,
+    check_path_permission, check_permission, check_permission_with_declared_constraint_keys,
+    declared_constraint_keys, grant_constraints_enforceable, CapabilityToken, DelegationCaveats,
+    GrantEntry, Granter, IdScope, PathScope, NO_DECLARED_CONSTRAINT_KEYS,
 };
 use entity_ecf::{text, to_ecf, Value};
 use entity_entity::Entity;
@@ -107,6 +107,55 @@ fn a_lone_entry_whose_constraint_key_is_undeclared_authorizes_nothing() {
     assert!(
         check_permission("get", "system/tree", LOCAL, None, &plain, LOCAL),
         "control: an entry with no `constraints` is unaffected"
+    );
+}
+
+/// ⛔ **`-41-C` F8: the skip is in the PATH loop too** — `check_path_permission`,
+/// which every listing reaches through `check_caller_path`. The dispatch check
+/// above skipped the entry while the path loop admitted on it, so a `get` the
+/// dispatcher refused was LISTED (go's
+/// `restriction_undeclared_constraint_path_permission_and_listing`). The
+/// listing arm: a second, unconstrained entry covers the prefix and not P, so
+/// P is admitted only through the constrained entry, which must not count.
+/// **Control:** the same entry without `constraints` admits P.
+#[test]
+fn the_path_loop_skips_an_entry_whose_constraint_key_is_undeclared() {
+    let p = format!("/{LOCAL}/data/secret");
+    let constrained = GrantEntry {
+        resources: PathScope::new(vec![p.clone()]),
+        ..grant(Some(constraint("k")))
+    };
+    let prefix_only = GrantEntry {
+        resources: PathScope::new(vec![format!("/{LOCAL}/data/")]),
+        ..grant(None)
+    };
+    let cap = token(vec![constrained.clone(), prefix_only.clone()]);
+    assert!(
+        !check_path_permission("get", &p, &cap, "system/tree", LOCAL, LOCAL),
+        "F8: P is admitted only by an entry the tree handler cannot enforce, so the \
+         path loop must skip it as dispatch does"
+    );
+    assert!(
+        check_path_permission(
+            "get",
+            &format!("/{LOCAL}/data/"),
+            &cap,
+            "system/tree",
+            LOCAL,
+            LOCAL
+        ),
+        "and the sibling still covers the listing prefix — skip, not deny"
+    );
+    let plain = token(vec![
+        GrantEntry {
+            constraints: None,
+            ..constrained
+        },
+        prefix_only,
+    ]);
+    assert!(
+        check_path_permission("get", &p, &plain, "system/tree", LOCAL, LOCAL),
+        "CONTROL: without `constraints` the entry admits P"
     );
 }
 

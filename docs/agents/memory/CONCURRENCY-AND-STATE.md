@@ -577,3 +577,19 @@ reopened, `make test-browser`); `bindings/sdk/tests/snapshot_listing_sites.rs` (
 grep). Each was red with its fix reverted (2026-11-21). ⚠ **Not covered:** the subscription callback's own
 `lookup.get_by_hash` for a `Change` (a just-written body, hot in practice) and godot's `list_entities_async`, which
 calls the synchronous form on a native store.
+
+## ⛔ A task's STOP is one mechanism on every target, or the target without it leaks what the task holds (2026-11-30, K-75)
+
+*Candidate (first occurrence).* `RemoteConnection`'s reader task holds the read half **and a clone of the write
+half** (it answers §5.1 pings), so the transport lives exactly as long as the task. Native aborted it in a
+`#[cfg(not(target_arch = "wasm32"))] impl Drop`. Wasm's handle was `()`, with a comment saying *"the loop ends at
+stream EOF"*, but no EOF comes on a socket we never close. Every eviction leaked one WebSocket until the browser's
+cap (≈200) refused every new one, across all windows. **Every native row was green, because the stop they drove was
+not the one the browser ran.** Fix: `futures_util::future::abortable` on both targets; only the spawner is `cfg`'d.
+**When a task owns a resource, ask what stops it on EACH target, and prefer a target-free stop so the native rows
+witness it.** Grep: `cfg(not(target_arch = "wasm32"))` on an `impl Drop`.
+
+**Enforcement:** `core/peer/tests/an_evicted_connection_releases_its_transport.rs` (both rows red with the `Drop`
+body removed, 2026-11-30). ⚠ **Not covered:** a browser run. No lane runs `entity-peer` under wasm; browser-rust's
+socket count is the measurement. `server.rs`'s wasm accept tasks still have no stop ("live until Worker
+termination"). That is the inbound side, not measured.

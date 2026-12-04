@@ -87,11 +87,9 @@ impl IncludedLookup for HashMap<Hash, Entity> {
 /// The §5.1 reads over what an async caller read ahead
 /// (`entity_store::read_ahead`), and this request's `included`.
 ///
-/// `included` is the envelope's, so a chain that arrives in-band resolves —
-/// §5.1's convention is **store-first, then `included`**, and both halves
-/// matter: store-first so a locally-bound marker or identity wins over anything
-/// the wire supplies, `included` at all so a references-only frame can be
-/// walked.
+/// With `included` (a request's), links resolve from it **alone** (`-41-B`
+/// G7); without it (a caller walking what it holds), from the store. Markers
+/// are always the store's.
 ///
 /// ⛔ **The view reads no store itself** (step 5): the durable half is
 /// [`entity_protocol::ReadAheadRevocationView`] over the caller's
@@ -135,9 +133,16 @@ impl RevocationView for PeerRevocationView<'_, '_> {
         if let Some(e) = self.extra.iter().find(|e| &e.content_hash == h) {
             return Some(e.clone());
         }
-        self.durable
-            .resolve(h)
-            .or_else(|| self.included.and_then(|m| m.get_included(h)))
+        // ⛔ **A request's chain is walked over what it carries, and nowhere
+        // else** (`-41-B` G7 DRAFT 5: *"`is_revoked` walks the links of the
+        // chain it is given: for a request, that collection … Its marker reads
+        // do not move"*). This was store-first, so a link the request carried
+        // answered `500 storage_error` when this peer's own copy could not be
+        // read. Markers (`locate`) still read the store.
+        match self.included {
+            Some(included) => included.get_included(h),
+            None => self.durable.resolve(h),
+        }
     }
 
     fn locate(&self, path: &str) -> Option<Hash> {

@@ -402,3 +402,163 @@ async fn b1_concurrent_authenticates_for_one_identity_leave_one_token_honored() 
     );
     server.task.abort();
 }
+
+/// An index whose waiting `lookup`s under one prefix are refused once `allow`
+/// of them have answered; `probe` and the synchronous reads always answer. A
+/// write's previous-binding read is a `lookup` (§6.7.6 item 3: a binding the
+/// index cannot read is refused before the write), so this refuses the WRITE
+/// at that path while the mint's own earlier reads still answer.
+struct RefusesUnder {
+    inner: entity_store::MemoryLocationIndex,
+    rule: std::sync::Mutex<Option<(String, usize)>>,
+}
+
+impl RefusesUnder {
+    fn new() -> Self {
+        Self {
+            inner: entity_store::MemoryLocationIndex::new(),
+            rule: std::sync::Mutex::new(None),
+        }
+    }
+    fn arm(&self, prefix: String, allow: usize) {
+        *self.rule.lock().unwrap() = Some((prefix, allow));
+    }
+}
+
+impl LocationIndex for RefusesUnder {
+    fn set(&self, path: &str, hash: Hash) {
+        self.inner.set(path, hash)
+    }
+    fn get(&self, path: &str) -> Option<Hash> {
+        self.inner.get(path)
+    }
+    fn has(&self, path: &str) -> bool {
+        self.inner.has(path)
+    }
+    fn remove(&self, path: &str) -> Option<Hash> {
+        self.inner.remove(path)
+    }
+    fn list(&self, prefix: &str) -> Vec<entity_store::LocationEntry> {
+        self.inner.list(prefix)
+    }
+    fn len_prefix(&self, prefix: &str) -> usize {
+        self.inner.len_prefix(prefix)
+    }
+    fn lookup<'a>(&'a self, path: &'a str) -> entity_store::IndexFuture<'a, Option<Hash>> {
+        let refused = {
+            let mut rule = self.rule.lock().unwrap();
+            match rule.as_mut() {
+                Some((prefix, allow)) if path.starts_with(prefix.as_str()) => {
+                    if *allow == 0 {
+                        true
+                    } else {
+                        *allow -= 1;
+                        false
+                    }
+                }
+                _ => false,
+            }
+        };
+        let answer = if refused {
+            Err(entity_store::StoreError::Internal(
+                "refused under the armed prefix (a test double)".into(),
+            ))
+        } else {
+            Ok(self.inner.get(path))
+        };
+        Box::pin(async move { answer })
+    }
+    fn probe<'a>(&'a self, path: &'a str) -> entity_store::IndexFuture<'a, bool> {
+        self.inner.probe(path)
+    }
+    fn scan<'a>(
+        &'a self,
+        prefix: &'a str,
+        after: Option<&'a str>,
+        limit: usize,
+    ) -> entity_store::IndexFuture<'a, entity_store::ScanPage> {
+        self.inner.scan(prefix, after, limit)
+    }
+}
+
+fn issued(server: &Server) -> usize {
+    server
+        .shared
+        .location_index
+        .list(&format!("/{}/system/capability/issued/", server.pid))
+        .len()
+}
+
+/// ⛔ **`-29-h` (K-29b-2): a mint whose step fails leaves the state before
+/// it** — go `-29-c` §2, R-29c-2. The remote holds T1; its entry is narrowed,
+/// so the next connect mints. Two arms, each a write refused at one path:
+///
+/// - **the marker revoking T1** (the mint's last write): the slot is put back
+///   on T1, and T2's issuance record is dropped;
+/// - **the slot** (before the marker now): T2's record is dropped, and T1 was
+///   never revoked.
+///
+/// Each asserts the three facts the ruling names: the slot still names T1, T1
+/// carries no marker, and no fresh issuance record stays bound. Red at the
+/// parent's order (record → revoke → slot): the slot arm left T1 REVOKED, the
+/// marker arm left T2's record bound.
+#[tokio::test]
+async fn a_mint_that_fails_leaves_the_state_before_it() {
+    for (label, prefix_of, allow) in [
+        (
+            "the marker fails",
+            Box::new(|pid: &str, _: &IdentityKeypair| {
+                format!("/{pid}/system/capability/revocations/")
+            }) as Box<dyn Fn(&str, &IdentityKeypair) -> String>,
+            0usize,
+        ),
+        (
+            "the slot write fails",
+            Box::new(|pid: &str, kp: &IdentityKeypair| {
+                format!(
+                    "/{pid}/{}",
+                    entity_peer::session_entity::PeerSession::relative_path(
+                        &kp.peer_entity().unwrap().content_hash
+                    )
+                )
+            }),
+            1usize,
+        ),
+    ] {
+        let index = Arc::new(RefusesUnder::new());
+        let server = start_on(0xe1, Some(index.clone())).await;
+        let kp = client(0xe2);
+        let (t1, _) = token_of(&connect(&server, &kp).await);
+        bind_policy(
+            &server.shared,
+            &kp.peer_entity().unwrap().content_hash.to_hex(),
+            narrow(),
+            None,
+        );
+        let records_before = issued(&server);
+        index.arm(prefix_of(&server.pid, &kp), allow);
+
+        let dial = MemoryConnector::new(server.registry.clone())
+            .connect(&format!("memory://{}", server.pid))
+            .await
+            .expect("transport");
+        let refused = remote::perform_connect(dial, &kp, entity_hash::HASH_ALGORITHM_SHA256).await;
+        assert!(
+            refused.is_err(),
+            "{label}: the mint fails, nothing delivered"
+        );
+
+        assert_eq!(
+            slot(&server, &kp).await,
+            Some(t1.content_hash),
+            "{label}: the slot still names T1"
+        );
+        assert!(!marked(&server, &t1), "{label}: T1 is not revoked");
+        assert_eq!(
+            issued(&server),
+            records_before,
+            "{label}: no fresh issuance record stays bound"
+        );
+        server.task.abort();
+    }
+}

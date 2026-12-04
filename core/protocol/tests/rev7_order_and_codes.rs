@@ -279,14 +279,61 @@ fn a_future_dated_link_whose_not_before_is_in_the_past_is_not_yet_valid() {
     );
     let ctx = entity_protocol::VerifyContext::new(frame);
 
-    // The future-dating refusal is STRUCTURAL (it is about who chose the clock,
-    // not what time it is), so it fires in the chain step, not the pending one.
-    let err = entity_protocol::verify_request_staged(&env, &ctx)
-        .map(|_| ())
+    // ⛔ **RE-TAKEN (`-41-C` G12): the refusal is VALIDITY's, after scope** —
+    // *"§5.5 Validity gains §5.7's rule at the same step"*. It fired in the
+    // chain step, which this row asserted, so it answered ahead of a missing
+    // signature and of scope; the order row below drives that.
+    let (_v, pending) = entity_protocol::verify_request_staged(&env, &ctx)
+        .expect("G12: the chain step does not judge the clock");
+    let err = pending
+        .validity()
         .expect_err("a future-dated link MUST be refused (§5.7, S-8)");
     assert!(
         matches!(err, ProtocolError::CapabilityNotYetValid),
         "rev 7 G-2: `capability_not_yet_valid`, because it heals as `F` advances; got {err:?}"
+    );
+}
+
+/// ⛔ **`-41-C` G12's order: a future-dated link whose signature is also
+/// missing fails TWO steps, and the chain step's `403 capability_denied` is
+/// the first.** With the future-dating test in the structure step this
+/// answered `capability_not_yet_valid`. **Control:** the same link with its
+/// signature carried is validity's `capability_not_yet_valid` (the row above),
+/// so the `capability_denied` is the order and not the input.
+#[test]
+fn a_future_dated_link_with_no_signature_is_the_chain_steps_refusal() {
+    let local = id(9);
+    let holder = id(10);
+    let now = now_ms();
+    let token = root(
+        &local,
+        &holder,
+        now + 10_000_000,
+        Some(now + 20_000_000),
+        Some(now - 1_000),
+    );
+    let (mut env, cap_hash) = envelope_for(&local, &holder, &token);
+    let removed = env
+        .included
+        .remove(&sign(&local.kp, local.hash, cap_hash).content_hash);
+    assert!(
+        removed.is_some(),
+        "the root's signature was carried, and is now not"
+    );
+
+    let frame = LocalPeer::new(
+        &local.peer_id,
+        local.hash,
+        entity_protocol::Issuance::Records,
+    );
+    let ctx = entity_protocol::VerifyContext::new(frame);
+    let err = entity_protocol::verify_request_staged(&env, &ctx)
+        .map(|_| ())
+        .expect_err("an unsigned root is refused at the chain step");
+    assert_eq!(
+        (err.wire_status_code(), err.wire_error_code_or_default()),
+        (403, "capability_denied"),
+        "the chain step precedes validity (§5.2, `-41-C` G12); got {err:?}"
     );
 }
 

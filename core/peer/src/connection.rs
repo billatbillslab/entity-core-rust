@@ -279,22 +279,6 @@ async fn write_preadmission_refusal<W: tokio::io::AsyncWrite + Unpin>(
 /// deliberately **absent**: §5.2a's arm is only reachable post-handshake and
 /// carries a real `request_id`, so it is answered at its own site with the
 /// correlation this function cannot supply.
-/// Is this the one read failure §4.11 does **not** reach — EOF at a frame
-/// boundary?
-///
-/// ⚠ **The distinction is made in `read_frame` and can only be made there.**
-/// `read_exact` reports "the peer hung up between frames" and "the peer sent
-/// three bytes of a length prefix and vanished" as the same `UnexpectedEof`, and
-/// once the error is in the caller's hands the phase is gone. So `read_frame`
-/// returns [`entity_wire::WireError::TruncatedFrame`] for the second and a plain
-/// `Io(UnexpectedEof)` only for the first, and this predicate reads that
-/// verdict rather than re-deriving it. Widening it to *"any `UnexpectedEof`"*
-/// would silently restore the bare close on every truncated frame, which is the
-/// mutation the truncation row exists to catch.
-fn is_clean_eof(e: &entity_wire::WireError) -> bool {
-    matches!(e, entity_wire::WireError::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof)
-}
-
 fn preadmission_disposition(e: &entity_wire::WireError) -> (u32, &'static str) {
     match e {
         // §4.10(a). Detected at the length prefix — nothing was buffered.
@@ -471,46 +455,37 @@ pub async fn handle_connection(
 
     // --- §4.6: receive authenticate → send the grant ---
     tracing::debug!("awaiting remote authenticate");
-    // §4.11: both halves of this read are pre-admission refusals and both
-    // bare-closed before. A clean EOF at the frame boundary is NOT one — that
-    // is a caller that connected and went away, and it owes nothing — which is
-    // the distinction `read_frame` makes for us via `TruncatedFrame`.
-    // `AwaitingAuthenticate` is still pre-`Established`, so the initiator is in
-    // a state where a silent close is indistinguishable from the peer being
-    // down.
+    // ⛔ **`-41-B` G1 (DRAFT 5, 6): before establishment only an
+    // `authenticate` — by its `uri` and `operation` — is answered.** A frame
+    // this read refuses (its size past §4.10(a), or bytes cut off mid-frame) is
+    // refused before its `uri` and `operation` can be read, so it ends the
+    // session with **no byte: no frame and no `CLOSE`**. This arm answered a
+    // coded §4.11 refusal and a `CLOSE`; a `CLOSE` is a byte.
     let frame = match read_frame(&mut reader, DEFAULT_MAX_FRAME_SIZE).await {
         Ok(f) => f,
         Err(e) => {
-            if !is_clean_eof(&e) {
-                let (status, code) = preadmission_disposition(&e);
-                // §4.11's uncorrelated refusal: nothing was read, so there is
-                // no request to name (§3a's first excepted case).
-                write_preadmission_refusal(
-                    &mut writer,
-                    &shared,
-                    None,
-                    "",
-                    status,
-                    code,
-                    &e.to_string(),
-                    conn.active_hash_format,
-                )
-                .await;
-                // §4.2's close, for the same reason as the coded refusals
-                // below: nothing has been admitted on this session, so the
-                // assertion `CLOSE` makes is true by construction. ⚠ Omitted on
-                // the clean-EOF arm above — a caller that left at a frame
-                // boundary has nothing to be told.
-                let _ = writer.send_close().await;
-            }
             return Err(PeerError::ConnectionError(format!(
-                "read authenticate: {}",
-                e
+                "read authenticate: {e} (ended with no byte, -41-B G1)"
             )));
         }
     };
     let auth_envelope = match decode_envelope(&frame) {
         Ok(e) => e,
+        // ⛔ G1 (DRAFT 6): a frame past §4.10(d)'s nesting bound ends the
+        // session with no byte, WHATEVER the frame — depth is judged before
+        // `uri` and `operation` can be read, so a coded answer would depend on
+        // how far a decoder had got. Every other frame that fails the
+        // boundary is answered only if it is an `authenticate` (§4.11's scope
+        // sentence; G1-c), read leniently off the raw bytes.
+        Err(e)
+            if entity_wire::is_nesting_bound_error(&e)
+                || !raw_frame_is_authenticate(&frame, shared.keypair.peer_id().as_str()) =>
+        {
+            return Err(PeerError::ConnectionError(format!(
+                "decode the first frame: {e} (not an answerable authenticate; ended with no \
+                 byte, -41-B G1)"
+            )));
+        }
         Err(e) => {
             let (status, code) = preadmission_disposition(&e);
             // The frame arrived whole and did not decode as an envelope, so
@@ -574,6 +549,23 @@ pub async fn handle_connection(
         }};
     }
 
+    // ⛔ **G1 (`-41-B` DRAFT 5): a frame that is not an `authenticate`, by its
+    // `uri` and `operation`, ends the session with NO BYTE** — an authored
+    // EXECUTE at a non-connect path, an EXECUTE_RESPONSE root, a connect whose
+    // operation is not text, an implemented connect operation other than
+    // `authenticate`, and an unimplemented one. That last settles `A-R14-1`
+    // (`docs/SPEC-AMBIGUITIES.md`: §4.7 step 2's *"in any state"* `501`
+    // against §4.2's silence) the way G1 rules it: before establishment only
+    // an `authenticate` is answered. CE-1's three rungs, member types and the
+    // `501` row below now judge only an `authenticate`.
+    if !envelope_is_authenticate(&auth_envelope, shared.keypair.peer_id().as_str()) {
+        return Err(PeerError::ConnectionError(
+            "a frame that is not `authenticate` before establishment: ended with no byte \
+             (§4.2, -41-B G1)"
+                .into(),
+        ));
+    }
+
     // CE-1 (§4.2 / §5.2a, restated by 0.8.2.5): a frame that is not a connect
     // EXECUTE at all. FIRST, because it is the only one of these that looks at
     // the URI's AUTHORITY — the checks below read a re-qualified path and so
@@ -631,49 +623,6 @@ pub async fn handle_connection(
         refuse_and_close!(&mut writer, refusal);
         return Err(PeerError::ConnectionError(format!(
             "authenticate refused at member types (§4.7 step 1a): {msg}"
-        )));
-    }
-
-    // §4.7 step 2 — an operation this connect handler does not implement is
-    // refused by NAME, **in any state**, `501 unsupported_operation`. Ahead of
-    // everything below: *"it exists in no state"*, so it is not a sequencing
-    // failure, and this is the arm that would otherwise report a nonsense
-    // operation name as `401 authentication_failed`.
-    if let Some(refusal) =
-        unknown_connect_operation_refusal(&auth_envelope, shared.keypair.peer_id().as_str())
-    {
-        refuse_and_close!(&mut writer, refusal);
-        return Err(PeerError::ConnectionError(
-            "unknown connect operation where authenticate was expected".into(),
-        ));
-    }
-    // ⛔ **An IMPLEMENTED connect operation that is not `authenticate` ends the
-    // session with no frame `[MUST]` (§4.2, 0.8.3.26)** — and this replaced a
-    // `409 connection_sequence_error`, which the revision **forbids emitting**
-    // (§4.7 *Retired*).
-    //
-    // ⚠ **The refusal did not change code, it stopped being a refusal.** §4.2:
-    // *"Before establishment the responder accepts only `authenticate` and what
-    // is pipelined behind it. **Anything else ends the session with no
-    // frame.**"* A `hello` or a `ping` arriving here is exactly *anything else*.
-    // The pre-`.26` row answered `409 connection_sequence_error` and the one
-    // before that `400 authentication_failed`; this one answers nothing, which
-    // is a weaker-looking behaviour and the conformant one — before
-    // establishment there is no authenticated peer to owe an answer to.
-    //
-    // ⚠ **`A-R14-1` is logged against this**: §4.2's *"anything else"* and
-    // §4.7 step 2's *"in any state"* both reach an **unimplemented** name
-    // before establishment, and they disagree — silence versus `501`. We take
-    // step 2, because its row is in the MUST-emit table and names the state
-    // scope twice; `docs/SPEC-AMBIGUITIES.md` carries it.
-    if let Some(op) = implemented_connect_operation_other_than(
-        &auth_envelope,
-        shared.keypair.peer_id().as_str(),
-        "authenticate",
-    ) {
-        return Err(PeerError::ConnectionError(format!(
-            "connect operation {op:?} before establishment: §4.2 admits only `authenticate`, \
-             and anything else ends the session with no frame"
         )));
     }
 
@@ -1777,6 +1726,66 @@ fn pre_establishment_execute_refusal(envelope: &Envelope, local_pid: &str) -> Op
 /// scheme — matches the first and **silently misses the second**, so the
 /// post-Established arm would have refused nothing at all. Found by probing
 /// whether a real `ping` reached this function, not by reading it.
+/// ⛔ **`-41-B` G1: before establishment, is this frame an `authenticate`?**
+/// By its `uri` and `operation` (§4.7 step 1a), and nothing else: an EXECUTE
+/// root whose handler path is this peer's connect surface and whose operation
+/// is the text `authenticate`. The authority is not judged here — CE-1's
+/// rungs answer an `authenticate` addressed to another namespace — because
+/// the question is what the frame is, not whether it is well addressed.
+fn envelope_is_authenticate(envelope: &Envelope, local_pid: &str) -> bool {
+    if envelope.root.entity_type != entity_types::TYPE_EXECUTE {
+        return false;
+    }
+    execute_data_names_authenticate(&envelope.root.data, local_pid)
+}
+
+/// The one statement of *"its `uri` and `operation` say `authenticate`"*, for
+/// both predicates above and below.
+fn execute_data_names_authenticate(data: &[u8], local_pid: &str) -> bool {
+    let Ok(fields) = entity_protocol::decode_execute_fields(data) else {
+        return false;
+    };
+    let qualified =
+        EntityUri::qualify_path(EntityUri::extract_handler_path(&fields.uri), local_pid);
+    qualified == format!("/{}/{}", local_pid, entity_protocol::CONNECT_PATH)
+        && fields.operation == "authenticate"
+}
+
+/// [`envelope_is_authenticate`] over a frame that did not decode as an
+/// envelope — a wrapper defect (§3.1), a non-canonical encoding — read
+/// leniently, because G1-c answers such a frame (`400 invalid_request`, no
+/// `request`) only when it is an `authenticate`, and ends every other with no
+/// byte. Bytes that do not parse as CBOR, a root that is not an entity
+/// wrapper, or a `data` that is not a map: not an `authenticate`.
+fn raw_frame_is_authenticate(frame: &[u8], local_pid: &str) -> bool {
+    let Ok(v) = ciborium::from_reader::<ciborium::Value, _>(frame) else {
+        return false;
+    };
+    let field = |m: &ciborium::Value, k: &str| {
+        m.as_map()
+            .and_then(|m| m.iter().find(|(key, _)| key.as_text() == Some(k)))
+            .map(|(_, v)| v.clone())
+    };
+    let Some(root) = field(&v, "root") else {
+        return false;
+    };
+    if field(&root, "type").as_ref().and_then(|t| t.as_text()) != Some(entity_types::TYPE_EXECUTE) {
+        return false;
+    }
+    let data = match field(&root, "data") {
+        Some(ciborium::Value::Bytes(b)) => b,
+        Some(m @ ciborium::Value::Map(_)) => {
+            let mut out = Vec::new();
+            if ciborium::into_writer(&m, &mut out).is_err() {
+                return false;
+            }
+            out
+        }
+        _ => return false,
+    };
+    execute_data_names_authenticate(&data, local_pid)
+}
+
 fn unknown_connect_operation_refusal(envelope: &Envelope, local_pid: &str) -> Option<Envelope> {
     let fields = entity_protocol::decode_execute_fields(&envelope.root.data).ok()?;
     let qualified =
@@ -1799,49 +1808,6 @@ fn unknown_connect_operation_refusal(envelope: &Envelope, local_pid: &str) -> Op
         )
         .unwrap_or_else(|_| Envelope::new(envelope.root.clone())),
     )
-}
-
-/// §4.2's *"anything else"* — the name of an **implemented** connect operation
-/// that is not the one this pre-establishment state accepts, or `None`.
-///
-/// ⛔ **This returns a NAME, not a refusal envelope, and that is the rule
-/// `[MUST]` (§4.2, 0.8.3.26).** *"Before establishment the responder accepts
-/// only `authenticate` and what is pipelined behind it. **Anything else ends
-/// the session with no frame.**"* There is nothing to build: the caller closes.
-///
-/// ⛔ **It replaced `out_of_order_connect_operation_refusal`, which emitted
-/// `409 connection_sequence_error` — a code §4.7 now forbids outright** (*"The
-/// session's binding `h` replaces the issued nonce, and before establishment
-/// nothing but `authenticate` is admitted and nothing else is answered.
-/// Implementations MUST NOT emit either."*). That row cost this tree real work
-/// to get right — 0.8.2.4 split the old out-of-order row in two and moved the
-/// status 400 → 409, and we found it by recomputing the fold against our own
-/// tree rather than from the delta we were handed — and `.26` deleted the whole
-/// surface. **Both facts are true at once**, and the second does not retire the
-/// first: the reason we had it right was that we read the fold ourselves.
-///
-/// Membership is `CONNECT_OPERATIONS`, the same single inventory
-/// `unknown_connect_operation_refusal` and `bootstrap_handler` read, so *"an
-/// operation the responder implements"* has one spelling in this tree.
-///
-/// `local_pid` is taken rather than assumed for the same reason as the row-2
-/// helper: a connect EXECUTE reaches this in two spellings (§4.3), and testing
-/// with `Connection::is_connect_path` silently misses the fully qualified one.
-fn implemented_connect_operation_other_than(
-    envelope: &Envelope,
-    local_pid: &str,
-    expected: &str,
-) -> Option<String> {
-    let fields = entity_protocol::decode_execute_fields(&envelope.root.data).ok()?;
-    let qualified =
-        EntityUri::qualify_path(EntityUri::extract_handler_path(&fields.uri), local_pid);
-    if qualified != format!("/{}/{}", local_pid, entity_protocol::CONNECT_PATH)
-        || fields.operation == expected
-        || !entity_protocol::CONNECT_OPERATIONS.contains(&fields.operation.as_str())
-    {
-        return None;
-    }
-    Some(fields.operation)
 }
 
 /// §6.5 mutual minting: validate an inbound `reentry-grant` and install the
@@ -2501,7 +2467,10 @@ pub(crate) async fn mint_or_reuse_handshake_token(
     // identity each read the same prior and revoked only it, and both fresh
     // tokens stayed live (go's `B1-a`, 2 honored of 6). `crate::session_slot`.
     let _slot = crate::session_slot::lock(&session_path).await;
-    let existing_session = shared.tree.load(&session_path).await?.and_then(|e| {
+    // The slot's bytes as read, kept so a mint that fails after writing the
+    // slot can put it back exactly (`-29-h`: both or neither).
+    let prior_slot = shared.tree.load(&session_path).await?;
+    let existing_session = prior_slot.clone().and_then(|e| {
         match crate::session_entity::PeerSession::from_entity(&e) {
             Ok(s) => Some(s),
             Err(err) => {
@@ -2719,42 +2688,6 @@ pub(crate) async fn mint_or_reuse_handshake_token(
             shared.pipeline.as_ref(),
         )
         .await?;
-        // ⛔ **-P: A TOKEN A FRESH MINT REPLACES IS REVOKED `[MUST]`**
-        // (post-`0.8.3.33` -P DRAFT 2 §4, arch `-24-a` §2.2). Nothing ended the
-        // replaced token, and a handshake token with no `ttl_ms` has no
-        // `expires_at`: after the operator narrowed a remote's entry and then
-        // withdrew it as CAP-4 says (revoking the token the slot named), the
-        // remote presented the one before and was admitted, wide. Revoked as
-        // the new one is recorded, the slot names the one live token, so CAP-4's
-        // withdrawal ends everything outstanding. An expired or already-revoked
-        // prior owes no marker. ⚠ A marker that does not land fails the mint:
-        // a token is never delivered beside a live one it replaced.
-        if let Some(prior) = prior_cap.as_ref() {
-            if prior.content_hash != cap_entity.content_hash
-                && cap_is_live(prior, now_ms)
-                && !minted_cap_marked
-            {
-                let prior_expiry = entity_capability::CapabilityToken::from_entity(prior)
-                    .ok()
-                    .and_then(|t| t.expires_at);
-                entity_handler::write_revocation_marker_async(
-                    shared.peer_id.as_str(),
-                    &prior.content_hash,
-                    local_identity.content_hash,
-                    prior_expiry,
-                    now_ms,
-                    shared.content_store.as_ref(),
-                    shared.pipeline.as_ref(),
-                )
-                .await?;
-                tracing::debug!(
-                    grantee = %remote_peer_id,
-                    replaced = %prior.content_hash,
-                    by = %cap_entity.content_hash,
-                    "-P: revoked the handshake token this mint replaces"
-                );
-            }
-        }
         // Build the minted-cap reference (root cap ⇒ chain length 1).
         let minted_ref = crate::session_entity::CapabilityRef {
             hash: cap_entity.content_hash,
@@ -2796,11 +2729,83 @@ pub(crate) async fn mint_or_reuse_handshake_token(
                     "-P: the session slot naming the minted token was not written; \
                      refusing to deliver a token no slot names"
                 );
+                // `-29-h`: a failed step leaves the state before it — the fresh
+                // token's record goes too (a recorded, unrevoked token is one
+                // this peer MAY return later), and nothing was revoked yet.
+                let _ = entity_handler::drop_issuance_record_async(
+                    shared.peer_id.as_str(),
+                    &cap_entity.content_hash,
+                    shared.pipeline.as_ref(),
+                )
+                .await;
                 return Err(PeerError::ConnectionError(format!(
                     "the handshake token's slot was not written: {e}"
                 )));
             }
         }
+        // ⛔ **-P: A TOKEN A FRESH MINT REPLACES IS REVOKED `[MUST]`**
+        // (post-`0.8.3.33` -P DRAFT 2 §4, arch `-24-a` §2.2). Nothing ended the
+        // replaced token, and a handshake token with no `ttl_ms` has no
+        // `expires_at`: after the operator narrowed a remote's entry and then
+        // withdrew it as CAP-4 says (revoking the token the slot named), the
+        // remote presented the one before and was admitted, wide. Revoked as
+        // the new one is recorded, the slot names the one live token, so CAP-4's
+        // withdrawal ends everything outstanding. An expired or already-revoked
+        // prior owes no marker. ⚠ A marker that does not land fails the mint:
+        // a token is never delivered beside a live one it replaced.
+        //
+        // ⛔ **And it is the LAST write, undone with the rest on failure**
+        // (`-29-h`, K-29b-2: *"in the same step"* is both or neither). It ran
+        // between the record and the slot, so a slot write that failed left
+        // the remote's live token REVOKED and the fresh record bound — a
+        // refused `renew` changing the remote's authority. Now: record, slot,
+        // then this; a marker that does not land puts the slot back as it was
+        // read and drops the fresh record. go (`553644cd`) and py (`-30-a`
+        // §2) had the same order and fixed it the same way.
+        if let Some(prior) = prior_cap.as_ref() {
+            if prior.content_hash != cap_entity.content_hash
+                && cap_is_live(prior, now_ms)
+                && !minted_cap_marked
+            {
+                let prior_expiry = entity_capability::CapabilityToken::from_entity(prior)
+                    .ok()
+                    .and_then(|t| t.expires_at);
+                if let Err(e) = entity_handler::write_revocation_marker_async(
+                    shared.peer_id.as_str(),
+                    &prior.content_hash,
+                    local_identity.content_hash,
+                    prior_expiry,
+                    now_ms,
+                    shared.content_store.as_ref(),
+                    shared.pipeline.as_ref(),
+                )
+                .await
+                {
+                    let _ = match prior_slot.clone() {
+                        Some(before) => shared
+                            .tree
+                            .put_async(&session_path, before)
+                            .await
+                            .map(|_| ()),
+                        None => shared.tree.remove_async(&session_path).await.map(|_| ()),
+                    };
+                    let _ = entity_handler::drop_issuance_record_async(
+                        shared.peer_id.as_str(),
+                        &cap_entity.content_hash,
+                        shared.pipeline.as_ref(),
+                    )
+                    .await;
+                    return Err(e.into());
+                }
+                tracing::debug!(
+                    grantee = %remote_peer_id,
+                    replaced = %prior.content_hash,
+                    by = %cap_entity.content_hash,
+                    "-P: revoked the handshake token this mint replaces"
+                );
+            }
+        }
+
         // ⛔ B1: committed before the slot is released — a deferred store's
         // pending write is invisible to the next holder, which would read the
         // prior again. A commit that fails delivers nothing (`507`/`500`).
@@ -3930,51 +3935,32 @@ async fn dispatch_request_unsaved(
     // `system/peer` hash — M6 compares `audience` against the hash.
     let store = shared.content_store.clone();
     let li = shared.location_index.clone();
-    // ⛔ **§5.5 M4's count needs the §3.5 INVARIANT POINTER, and the dispatcher
-    // is the only caller that can supply it `[MUST]`.**
+    // ⛔ **§5.5 M4 COUNTS WHAT THE REQUEST CARRIES, AND NOTHING ELSE** (`-41-B`
+    // G7 DRAFT 5, its multi-signature arm DRAFT 7). This dispatcher used to
+    // hand the walk a §3.5 INVARIANT POINTER lookup (F159, `0.8.3.29`), so a
+    // co-signature some signer had `keep`-ed here counted toward `threshold`
+    // without being presented — measured as go's
+    // `multisig_signature_kept_at_responder_not_carried_403` answering `200`.
+    // G7: *"the signatures over its links are read from the request's
+    // `included`, and from nowhere else"* — this peer's own co-signature
+    // included; a client carries it like any other. **The pointer lookup
+    // stays only for stored authority** (§6.8 row 2,
+    // `entity_protocol::standing`), which verifies what was persisted.
     //
-    // A multi-granter root the **local peer co-signed** carries our signature
-    // at `system/signature/{hex(root)}` under our own namespace, and a client
-    // cannot carry it — so a count reading `included` alone never reaches
-    // `threshold` for exactly the roots this peer helped grant. Measured by
-    // `entity-core-go`'s `multisig.valid_2of3_peer_signed_accepted`, which took
-    // two of its own positive controls down with it.
-    //
-    // ⚠ **It resolves ANY signer's pointer, not only ours.** Narrowing it to
-    // the local identity would read as "the only signature a client cannot
-    // carry is ours" — true today and not a property of the rule; a chain
-    // bundle that omits one co-signer's signature is the same situation and
-    // §3.5 answers it the same way. Both are verified against the signer's key
-    // either way (`peer_data_sig_ok`), so locating one is evidence of nothing
-    // on its own.
-    //
-    // ⛔ **Both callbacks read through a [`entity_store::ReadAhead`]** (step 5):
+    // ⛔ **The walk reads through a [`entity_store::ReadAhead`]** (step 5):
     // `entity_protocol`'s verification walk is synchronous, so it runs under
-    // `entity_store::read_ahead` from here — every identity, pointer and
-    // issuance record it asks for is read with the reads that wait, and the
-    // walk runs again over them. ⛔ **A read that fails is `500
-    // storage_error`** (the read-ahead's `Err`), never a signature
-    // M4 does not count and never a root with no record.
-    let verify_pass = |env: &Envelope, ra: &entity_store::ReadAhead<'_>| {
-        let signature_from_pointer = |target: &entity_hash::Hash,
-                                      signer: &entity_hash::Hash|
-         -> Option<entity_entity::Entity> {
-            let identity = ra.entity(signer)?;
-            let peer = entity_types::PeerData::from_entity(&identity).ok()?;
-            let signer_pid = peer.canonical_peer_id()?;
-            let h = ra.locate(&entity_hash::invariant_signature_path(&signer_pid, target))?;
-            ra.entity(&h)
-        };
+    // `entity_store::read_ahead` from here — every issuance record it asks
+    // for is read with the reads that wait, and the walk runs again over
+    // them. ⛔ **A read that fails is `500 storage_error`** (the read-ahead's
+    // `Err`), never a root with no record.
+    let verify_pass = |env: &Envelope, _ra: &entity_store::ReadAhead<'_>| {
         // -K §5.5: a root this peer signed owes its issuance record, read as
         // its own step after revocation (DRAFT 3; the record step below).
-        let verify_ctx = entity_protocol::VerifyContext::new(
-            entity_protocol::LocalPeer::new(
-                &pid_string,
-                shared.identity_hash,
-                entity_protocol::Issuance::Records,
-            )
-            .with_signature_lookup(&signature_from_pointer),
-        )
+        let verify_ctx = entity_protocol::VerifyContext::new(entity_protocol::LocalPeer::new(
+            &pid_string,
+            shared.identity_hash,
+            entity_protocol::Issuance::Records,
+        ))
         // ⛔ **THE AUTHOR'S DEADLINE STEP — this is the wire boundary, so this is
         // where it is judged** (carried-request DRAFT 3 §3, F110). Inside
         // verification, after the signature and before the chain; `with_...` rather
@@ -4892,6 +4878,12 @@ async fn dispatch_request_unsaved(
                     "the grant for the handler at {} records the registrant's token as its \
                      `parent`, and that token is outside its validity interval — a \
                      one-hour token no longer leaves a permanent handler (S-15 rule 3)",
+                    resolved.pattern
+                ),
+                GrantRefusal::RootUnrecorded => format!(
+                    "the grant for the handler at {} records the registrant's token as its \
+                     `parent`, and that chain's root has no issuance record here (-K §5.5, \
+                     -41-C F9)",
                     resolved.pattern
                 ),
             },
@@ -6248,8 +6240,12 @@ pub(crate) enum GrantRefusal {
     Structural,
     /// S-15 rule 3: the grant's `parent` is revoked or does not resolve.
     ParentRevoked,
-    /// S-15 rule 3: the grant's `parent` is outside its validity interval.
+    /// S-15 rule 3: the grant's `parent` is outside its validity interval —
+    /// or, `-41-C` F9 DRAFT 5, any persisted link above it is.
     ParentExpired,
+    /// `-41-C` F9 DRAFT 5: the persisted chain's root has no issuance record
+    /// here (-K §5.5 root trust). A dropped record is not revocation.
+    RootUnrecorded,
 }
 
 impl GrantRefusal {
@@ -6270,9 +6266,11 @@ impl GrantRefusal {
     /// may say which half refused; only the code is one value.
     pub(crate) fn code(self) -> &'static str {
         match self {
-            Self::Missing | Self::Structural | Self::ParentRevoked | Self::ParentExpired => {
-                "permission_denied"
-            }
+            Self::Missing
+            | Self::Structural
+            | Self::ParentRevoked
+            | Self::ParentExpired
+            | Self::RootUnrecorded => "permission_denied",
         }
     }
 }
@@ -6375,11 +6373,11 @@ struct GrantReads {
     cap_entity: Option<entity_entity::Entity>,
     sig_hash: Option<entity_hash::Hash>,
     sig_entity: Option<entity_entity::Entity>,
-    /// The grant's `minted_under` link, when it names one and it is held.
-    minted_under: Option<entity_entity::Entity>,
-    /// §5.1 `is_revoked` of that link over durable state, read ahead — `Some`
-    /// exactly when `minted_under` is.
-    minted_under_revoked: Option<bool>,
+    /// ⛔ **`-41-C` F9: the persisted chain from the grant's `minted_under`
+    /// up**, judged by `entity_protocol::persisted_chain_async` — the one
+    /// statement of what that check re-reads. `Some` exactly when the grant
+    /// names one.
+    minted_under_chain: Option<entity_protocol::PersistedChain>,
 }
 
 /// The `minted_under` a grant entity names, if it decodes.
@@ -6423,19 +6421,17 @@ async fn load_local_handler_grant(
             reads.sig_entity = content_store.load(&sig_hash).await?;
         }
         if let Some(parent) = grant_minted_under(reads.cap_entity.as_ref()) {
-            reads.minted_under = content_store.load(&parent).await?;
-            if reads.minted_under.is_some() {
-                // Durable state, NOT the request's view (see the judge).
-                reads.minted_under_revoked = Some(
-                    entity_protocol::DurableRevocationView {
+            reads.minted_under_chain = Some(
+                entity_protocol::persisted_chain_async(
+                    &parent,
+                    &entity_protocol::DurableRevocationView {
                         local_peer_id: local_pid,
                         content_store,
                         location_index,
-                    }
-                    .is_revoked_async(&parent)
-                    .await?,
-                );
-            }
+                    },
+                )
+                .await?,
+            );
         }
     }
     Ok(judge_local_handler_grant(
@@ -6615,60 +6611,30 @@ fn judge_local_handler_grant(
     // walked it as a chain sees a root token signed by this peer — which is why
     // a presented capability carrying `minted_under` is refused at every link
     // (`verify_capability_chain_structure`).
+    // ⛔ **S-15 rule 3 / `-41-C` F9: a grant carrying `minted_under` lives
+    // only while the persisted chain it names does** — still held, no link
+    // revoked, every link inside its interval, the root recorded. All four
+    // are `permission_denied` (`GrantRefusal::code`); the variant is the log.
     if let Some(parent_hash) = token.minted_under {
-        match reads.minted_under.take() {
-            None => {
-                tracing::warn!(
-                    grant_path = %grant_path,
-                    minted_under = %parent_hash,
-                    "handler grant rejected: its `minted_under` does not resolve from \
-                     durable state — S-15 rule 3, `capability_revoked` (K-38)"
-                );
-                return (None, None, GrantRefusal::ParentRevoked);
+        use entity_protocol::PersistedChain;
+        let refusal = match reads.minted_under_chain {
+            Some(PersistedChain::Live) => None,
+            Some(PersistedChain::OutsideInterval) => Some(GrantRefusal::ParentExpired),
+            Some(PersistedChain::RootUnrecorded) => Some(GrantRefusal::RootUnrecorded),
+            Some(PersistedChain::NotHeld | PersistedChain::Revoked) | None => {
+                Some(GrantRefusal::ParentRevoked)
             }
-            Some(parent_entity) => {
-                if reads.minted_under_revoked != Some(false) {
-                    tracing::warn!(
-                        grant_path = %grant_path,
-                        minted_under = %parent_hash,
-                        "handler grant rejected: its `minted_under` is revoked — revoking \
-                         the caller's token revokes what it minted (S-15 rule 3, B C-10)"
-                    );
-                    return (None, None, GrantRefusal::ParentRevoked);
-                }
-                // ⛔ **A link that is held and does not DECODE refuses; it never
-                // skips the validity check** (go `-20-c` §3 item 4). This was
-                // `if let Ok(..)`, so an undecodable `minted_under` passed the
-                // interval check by not being read: an expired caller's token
-                // could not end the grant it minted if its bytes did not parse.
-                let Ok(parent_token) =
-                    entity_capability::CapabilityToken::from_entity(&parent_entity)
-                else {
-                    tracing::warn!(
-                        grant_path = %grant_path,
-                        minted_under = %parent_hash,
-                        "handler grant rejected: its `minted_under` does not decode as a \
-                         capability — S-15 rule 3 cannot judge it, so it is unresolvable"
-                    );
-                    return (None, None, GrantRefusal::ParentRevoked);
-                };
-                let verdict = entity_capability::capability_validity(
-                    parent_token.created_at,
-                    parent_token.not_before,
-                    parent_token.expires_at,
-                    &clocks,
-                );
-                if !verdict.is_valid() {
-                    tracing::warn!(
-                        grant_path = %grant_path,
-                        minted_under = %parent_hash,
-                        "handler grant rejected: its `minted_under` is outside its \
-                         validity interval — S-15 rule 3 (`capability_expired` under \
-                         K-38)"
-                    );
-                    return (None, None, GrantRefusal::ParentExpired);
-                }
-            }
+        };
+        if let Some(refusal) = refusal {
+            tracing::warn!(
+                grant_path = %grant_path,
+                minted_under = %parent_hash,
+                chain = ?reads.minted_under_chain,
+                "handler grant rejected: the persisted chain its `minted_under` names is \
+                 not live — revoking or expiring the caller's token ends what it minted \
+                 (S-15 rule 3, B C-10, -41-C F9)"
+            );
+            return (None, None, refusal);
         }
     }
 
@@ -9792,50 +9758,85 @@ mod marker_injection_tests {
 }
 
 #[cfg(test)]
-mod handler_grant_link_decode_tests {
+mod handler_grant_persisted_chain_tests {
     use super::*;
 
-    /// ⛔ **A handler grant whose `minted_under` link is held and does not
-    /// DECODE is refused, never passed unjudged** (go `-20-c` §3 item 4; S-15
-    /// rule 3). Control: the same grant over a decodable, live link is
-    /// admitted — so the refusal is the link's decode and not the grant.
-    #[test]
-    fn a_minted_under_link_that_does_not_decode_refuses_the_grant() {
-        let kp = entity_crypto::Keypair::from_seed([0x5d; 32]);
-        let pid = kp.peer_id().as_str().to_string();
-        let identity = kp.peer_entity().unwrap().content_hash;
+    /// ⛔ **`-41-C` F9 DRAFT 5: the dispatch check of a grant carrying
+    /// `minted_under` re-reads the PERSISTED CHAIN's mutable facts** — every
+    /// link's validity interval and the root's issuance record, besides
+    /// revocation. This read only the `minted_under` link's own interval, so a
+    /// handler outlived an expired ancestor and a dropped root record. Driven
+    /// through `load_local_handler_grant`, the reads, over a peer's store: a
+    /// row on the judge alone could not see what the loader never read.
+    /// **Control:** a live, recorded chain admits the grant.
+    ///
+    /// ⛔ **The fourth arm is a RE-TAKEN row** (go `-20-c` §3 item 4): a held
+    /// `minted_under` that does not DECODE refuses the grant, never passes
+    /// unjudged. It drove `judge_local_handler_grant` with the link in hand;
+    /// that judgment now lives in `entity_protocol::persisted_chain_async`,
+    /// so the row drives the read.
+    #[tokio::test]
+    async fn a_minted_under_grant_re_reads_every_link_and_the_root_record() {
+        let kp = entity_crypto::Keypair::from_seed([0x5e; 32]);
         let now = entity_capability::wall_clock_ms();
-        let live_link = entity_capability::CapabilityToken {
-            minted_under: None,
-            grants: vec![],
-            granter: entity_capability::Granter::Single(identity),
-            grantee: identity,
-            parent: None,
-            created_at: now - 1_000,
-            expires_at: None,
-            not_before: None,
-            delegation_caveats: None,
-            nonce: None,
-        }
-        .to_entity()
-        .unwrap();
-        // A map with no `granter`: held, and not a token.
-        let garbled = entity_entity::Entity::new("system/capability/token", vec![0xa0]).unwrap();
-        for (link, admitted) in [(live_link, true), (garbled, false)] {
-            let grant = entity_capability::CapabilityToken {
-                minted_under: Some(link.content_hash),
-                grants: vec![],
-                granter: entity_capability::Granter::Single(identity),
-                grantee: identity,
-                parent: None,
-                created_at: now - 1_000,
-                expires_at: None,
-                not_before: None,
-                delegation_caveats: None,
-                nonce: None,
-            }
-            .to_entity()
-            .unwrap();
+        for (label, root_expires, record, garble, want) in [
+            ("CONTROL", None, true, false, None),
+            (
+                "an expired root above `minted_under`",
+                // An hour past: beyond the skew tolerance S.
+                Some(now - 3_600_000),
+                true,
+                false,
+                Some(GrantRefusal::ParentExpired),
+            ),
+            (
+                "a root whose issuance record was dropped",
+                None,
+                false,
+                false,
+                Some(GrantRefusal::RootUnrecorded),
+            ),
+            (
+                "a `minted_under` link that does not decode",
+                None,
+                true,
+                true,
+                Some(GrantRefusal::ParentRevoked),
+            ),
+        ] {
+            let peer = crate::PeerBuilder::new()
+                .keypair(entity_crypto::Keypair::from_seed([0x5e; 32]))
+                .build()
+                .unwrap();
+            let shared = peer.shared();
+            let pid = shared.peer_id.as_str().to_string();
+            let identity = shared.identity_hash;
+            let token = |parent: Option<entity_hash::Hash>,
+                         minted_under: Option<entity_hash::Hash>,
+                         expires_at: Option<u64>| {
+                entity_capability::CapabilityToken {
+                    minted_under,
+                    grants: vec![],
+                    granter: entity_capability::Granter::Single(identity),
+                    grantee: identity,
+                    parent,
+                    created_at: now - 7_200_000,
+                    expires_at,
+                    not_before: None,
+                    delegation_caveats: None,
+                    nonce: None,
+                }
+                .to_entity()
+                .unwrap()
+            };
+            let root = token(None, None, root_expires);
+            let link = if garble {
+                // A map with no `granter`: held, and not a token.
+                entity_entity::Entity::new("system/capability/token", vec![0xa0]).unwrap()
+            } else {
+                token(Some(root.content_hash), None, None)
+            };
+            let grant = token(None, Some(link.content_hash), None);
             let sig = entity_types::SignatureData {
                 target: grant.content_hash,
                 signer: identity,
@@ -9843,27 +9844,60 @@ mod handler_grant_link_decode_tests {
             }
             .to_entity()
             .unwrap();
-            let reads = GrantReads {
-                cap_hash: Some(grant.content_hash),
-                cap_entity: Some(grant.clone()),
-                sig_hash: Some(sig.content_hash),
-                sig_entity: Some(sig),
-                minted_under: Some(link),
-                minted_under_revoked: Some(false),
-            };
-            let (token, _, refusal) = judge_local_handler_grant(
-                "test/grant",
-                reads,
+            if record {
+                entity_handler::record_issuance_async(
+                    &pid,
+                    &root,
+                    shared.content_store.as_ref(),
+                    shared.pipeline.as_ref(),
+                )
+                .await
+                .unwrap();
+            } else {
+                shared.content_store.put(root.clone()).unwrap();
+            }
+            shared.content_store.put(link.clone()).unwrap();
+            let gh = shared.content_store.put(grant.clone()).unwrap();
+            let bound = shared
+                .pipeline
+                .set_async(
+                    &handler_grant_path(&pid, "app/f9"),
+                    gh,
+                    entity_store::EmitContext::default(),
+                )
+                .await;
+            entity_handler::refused_as_store_error(&bound, "the grant binds").unwrap();
+            // The grant's signature, through `keep` — the one road to a §3.5
+            // pointer (`signature_bind_sites.rs`), its target now held.
+            let local_identity = shared.content_store.load(&identity).await.unwrap().unwrap();
+            entity_handler::keep_with_identity_async(
+                &sig,
+                &local_identity,
+                shared.content_store.as_ref(),
+                shared.pipeline.as_ref(),
+                &shared.retentions,
+            )
+            .await
+            .expect("the grant's signature is kept");
+
+            let (admitted, _, refusal) = load_local_handler_grant(
+                "app/f9",
+                shared.location_index.as_ref(),
+                shared.content_store.as_ref(),
                 &pid,
                 identity,
                 entity_crypto::KeyType::Ed25519,
                 &kp.public_key_bytes(),
-            );
-            if admitted {
-                assert!(token.is_some(), "control: a live link admits the grant");
-            } else {
-                assert!(token.is_none(), "an undecodable link was passed unjudged");
-                assert!(matches!(refusal, GrantRefusal::ParentRevoked));
+            )
+            .await
+            .unwrap();
+            match want {
+                None => assert!(admitted.is_some(), "{label}: refused {refusal:?}"),
+                Some(w) => {
+                    assert!(admitted.is_none(), "{label}: admitted");
+                    assert_eq!(refusal, w, "{label}");
+                    assert_eq!(refusal.code(), "permission_denied", "{label}");
+                }
             }
         }
     }
@@ -10106,6 +10140,7 @@ mod revision_15_and_b_c9_tests {
             GrantRefusal::Structural,
             GrantRefusal::ParentRevoked,
             GrantRefusal::ParentExpired,
+            GrantRefusal::RootUnrecorded,
         ] {
             assert_eq!(
                 refusal.code(),

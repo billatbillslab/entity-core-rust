@@ -15,6 +15,13 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 mod canonical;
 pub use canonical::require_canonical_ecf;
 
+/// Whether `e` is a §4.10(d) nesting-depth refusal. Before establishment that
+/// refusal ends the session with no byte whatever the frame (`-41-B` G1,
+/// DRAFT 6), so a caller must tell it from every other decode failure.
+pub fn is_nesting_bound_error(e: &WireError) -> bool {
+    matches!(e, WireError::CborDecode(m) if m.starts_with(canonical::NESTING_BOUND_MSG))
+}
+
 /// Default maximum frame size: 16 MiB (spec recommendation).
 pub const DEFAULT_MAX_FRAME_SIZE: u32 = 16 * 1024 * 1024;
 
@@ -1262,11 +1269,15 @@ fn cbor_item_end(data: &[u8], offset: usize) -> Result<usize, WireError> {
 fn cbor_item_end_at(data: &[u8], offset: usize, depth: usize) -> Result<usize, WireError> {
     if depth > canonical::MAX_DEPTH {
         return Err(WireError::CborDecode(format!(
-            "CBOR nesting deeper than {} (§4.10(d) depth bound)",
+            "{} of {}",
+            canonical::NESTING_BOUND_MSG,
             canonical::MAX_DEPTH
         )));
     }
     let (major, value, head_size) = parse_cbor_head(data, offset)?;
+    if let Some(e) = canonical::container_too_deep(major, depth) {
+        return Err(e);
+    }
     let after_head = offset + head_size;
     match major {
         0 | 1 => Ok(after_head), // uint / negative integer — head only

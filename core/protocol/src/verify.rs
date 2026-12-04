@@ -92,32 +92,16 @@ pub struct LocalPeer<'a> {
     /// The content hash of **this peer's own `system/peer` entity**.
     pub identity: Hash,
     /// ⛔ **`(target, signer) → signature`, through the §3.5 INVARIANT POINTER
-    /// — and §5.5 M4's count is wrong without it `[MUST]`.**
+    /// — for STORED authority only** (§6.8 row 2: `crate::standing`, which
+    /// verifies what was persisted). ⛔ **A request's verification never
+    /// supplies it** (`-41-B` G7 DRAFT 5/7): its signatures are read from its
+    /// `included` *"and from nowhere else"*, this peer's own co-signature
+    /// included, and a kept co-signature counted here answered `200` on go's
+    /// `multisig_signature_kept_at_responder_not_carried_403`. F159
+    /// (`0.8.3.29`) had required the pointer on the request path; G7 withdrew it.
     ///
-    /// ⛔ **This is a regression this seat shipped and `entity-core-go`'s
-    /// validator caught, and the comment predicting it was already in the
-    /// tree.** Revision 14 took the multi-granter liveness count out of
-    /// `is_revoked`, and that count resolved each constituent signature through
-    /// a [`RevocationView`] — `included` **first, then the §3.5 pointer**. The
-    /// surviving count in `verify_capability_chain_structure` reads
-    /// `included` alone. So a 2-of-3 root the **local peer co-signed** stopped
-    /// reaching `threshold`: the peer's own signature is at its invariant
-    /// pointer and a client cannot carry it. Measured as
-    /// `multisig.valid_2of3_peer_signed_accepted`, which took
-    /// `local_listed_not_signed_rejected` and
-    /// `multisig_root_forged_local_signature_binds_nothing` down with it —
-    /// both use that root as their positive control.
-    ///
-    /// ⭐ **`RevocationView::signature_for`'s own doc comment says this will
-    /// happen**: *"revision 14 moved the count out, so the same gap now
-    /// presents at chain verification instead. The resolution defect is
-    /// identical and so is the fix."* **Writing the prediction down is not the
-    /// same as acting on it** — the comment landed in the same commit as the
-    /// deletion, and only an outside measurement closed the loop.
-    ///
-    /// `None` is **`included`-only**, which is correct for every caller with no
-    /// store in hand (an install-time creator check, a unit fixture building its
-    /// own map). The dispatcher, which has one, supplies it.
+    /// `None` is **`included`-only**, the request path's and every caller's
+    /// with no persisted authority in hand.
     pub signature_for: Option<&'a SignatureFromPointer<'a>>,
     /// ⛔ **-K §5.5: whether root trust owes this peer's issuance record**
     /// (post-`0.8.3.33`). Required at construction, never defaulted: a record
@@ -240,8 +224,8 @@ impl<'a> LocalPeer<'a> {
         }
     }
 
-    /// Carry the §3.5 pointer lookup §5.5 M4's count needs for a signature the
-    /// request cannot have carried — the local peer's own.
+    /// Carry the §3.5 pointer lookup — **stored authority only** (see the
+    /// field): never on a request's verification (`-41-B` G7).
     pub fn with_signature_lookup(mut self, f: &'a SignatureFromPointer<'a>) -> Self {
         self.signature_for = Some(f);
         self
@@ -367,12 +351,27 @@ pub fn verify_request_judging(
     // 2. Extract author and capability hashes from execute data
     let execute_data = decode_execute_fields(&execute.data)?;
 
-    let author_hash = execute_data
-        .author
-        .ok_or(ProtocolError::AuthenticationFailed("missing author"))?;
-    let capability_hash = execute_data
-        .capability
-        .ok_or(ProtocolError::MissingCapability)?;
+    // ⛔ **`-41-B` G4: an `author` or `capability` under a format this peer
+    // does not run is refused NAMED, `400 unsupported_content_hash_format`, at
+    // the step that resolves it** — `author` here, at the signature step;
+    // `capability` at the chain step, below the signature and the deadline.
+    // `decode_execute_fields` reads such a hash as absent, which was `401
+    // missing author` (G4's reading (c), a lookup and a miss) — §1.2 forbids
+    // reading an unrun format as a miss. Member types passed it: it decodes.
+    let author_hash = match (
+        execute_data.author,
+        unrun_hash_format_of(&execute.data, "author"),
+    ) {
+        (Some(h), _) => h,
+        (None, Some(code)) => return Err(ProtocolError::UnsupportedContentHashFormat(code)),
+        (None, None) => return Err(ProtocolError::AuthenticationFailed("missing author")),
+    };
+    let capability_unrun = unrun_hash_format_of(&execute.data, "capability");
+    let capability_hash = match (execute_data.capability, capability_unrun) {
+        (Some(h), _) => Some(h),
+        (None, Some(_)) => None,
+        (None, None) => return Err(ProtocolError::MissingCapability),
+    };
 
     // 3. Find and verify signature. §5.2 step-2 is authentication (401),
     //    distinct from the step-3+ capability-chain signature checks (403).
@@ -473,7 +472,12 @@ pub fn verify_request_judging(
     // depends on case (b).
     let normalize = |e: ProtocolError| -> ProtocolError { e };
 
-    // 5. Verify capability
+    // 5. Verify capability — G4's chain step for `capability` itself.
+    let capability_hash = match (capability_hash, capability_unrun) {
+        (Some(h), _) => h,
+        (None, Some(code)) => return Err(ProtocolError::UnsupportedContentHashFormat(code)),
+        (None, None) => return Err(ProtocolError::MissingCapability),
+    };
     let cap_entity = envelope
         .find_included(&capability_hash)
         .ok_or_else(|| normalize(ProtocolError::MissingCapabilityEntity))?;
@@ -484,9 +488,38 @@ pub fn verify_request_judging(
         ));
     }
 
-    // Decode full capability token
-    let cap_token = CapabilityToken::from_entity(cap_entity)
-        .map_err(|e| ProtocolError::Invalid(format!("capability decode: {}", e)))?;
+    // ⛔ **`-41-C` G10/G11 and `-41-B` G4: the leaf's `grantee` is judged
+    // first, from the leaf's own bytes, in one order** — absent or does not
+    // decode `401` → under a format this peer does not run the named `400` →
+    // otherwise not well-formed (`ZERO_HASH`, a wrong width) `401` → ≠
+    // `author` `403`. Then the leaf's `parent`, which collection reaches
+    // first: under an unrun format the named `400`, one that does not decode
+    // `403` (`ChainUnreachable`). Both were inside `CapabilityToken::from_entity`,
+    // whose decode error answered `400 verification_failed` — a code §3.3 does
+    // not define (R-18-2) — for all four inputs.
+    leaf_grantee_verdict(&cap_entity.data, &author_hash)?;
+    let leaf_unrun = match decode_capability_chain_fields(&cap_entity.data) {
+        Err(ProtocolError::UnsupportedContentHashFormat(code)) => {
+            return Err(ProtocolError::UnsupportedContentHashFormat(code))
+        }
+        Err(_) => return Err(ProtocolError::MissingEntity("capability in chain")),
+        Ok(f) => f.unrun_address.is_some(),
+    };
+
+    // Decode full capability token. ⚠ **Not yet when the leaf holds an
+    // unrun-format address** (`-41-B` G4 arm (f), a leaf `granter` under
+    // `0x02`): the token decoder refuses it as `400 invalid`, ahead of the
+    // chain step that owes the named `400` in `-41-C` G11's order. The chain
+    // step below refuses that leaf, so the deferred decode is never reached.
+    let decode_token = || {
+        CapabilityToken::from_entity(cap_entity)
+            .map_err(|e| ProtocolError::Invalid(format!("capability decode: {}", e)))
+    };
+    let cap_token = if leaf_unrun {
+        None
+    } else {
+        Some(decode_token()?)
+    };
 
     // ⛔ **THE LEAF'S GRANTEE IS MATCHED BEFORE IT IS RESOLVED `[MUST]`**
     // (rev 8 R-i; S-5, §5.2).
@@ -510,17 +543,20 @@ pub fn verify_request_judging(
     // A decode that produced no well-formed hash never reaches here
     // (`CapabilityToken::from_entity` fails first); `is_zero` is the *absent*
     // spelling the wire can still carry.
-    if cap_token.grantee.is_zero() {
+    // Deferred: `leaf_grantee_verdict` has already shown the leaf's grantee
+    // is `author`.
+    let leaf_grantee = cap_token.as_ref().map_or(author_hash, |t| t.grantee);
+    if leaf_grantee.is_zero() {
         return Err(normalize(ProtocolError::UnresolvableGrantee));
     }
-    if cap_token.grantee != author_hash {
+    if leaf_grantee != author_hash {
         return Err(normalize(ProtocolError::GranteeMismatch));
     }
     // …and only now the author's own identity has to be present, which is the
     // one resolution PR-3's 401 is still for. The cohort oracle's
     // `grantee_author_mismatch` carries the grantee identity, so it fires the
     // 403 under either order; `AUTHZ-GRANTEE-1` is the row that discriminates.
-    match envelope.find_included(&cap_token.grantee) {
+    match envelope.find_included(&leaf_grantee) {
         Some(g) if g.entity_type == TYPE_PEER => {}
         _ => return Err(normalize(ProtocolError::UnresolvableGrantee)),
     }
@@ -551,7 +587,10 @@ pub fn verify_request_judging(
         VerifiedRequest {
             author_hash,
             capability_hash,
-            capability: cap_token,
+            capability: match cap_token {
+                Some(t) => t,
+                None => decode_token()?,
+            },
             request_id: execute_data.request_id,
             uri: execute_data.uri,
             operation: execute_data.operation,
@@ -652,6 +691,18 @@ pub fn chain_validity(
         return entity_capability::Validity::Valid;
     };
     for (_entity, fields) in chain.iter() {
+        // ⛔ **S-8 / §5.7 — a FUTURE-DATED link is `capability_not_yet_valid`,
+        // whatever its `not_before`** (`-41-C` G12), decided before the
+        // interval test. A delegator cannot choose the clock its own bound is
+        // measured on, so every link is tested: an intermediate's
+        // future-dating is what buys the lifetime its children inherit. Not
+        // `capability_denied`: it heals as `F` advances (rev 7 G-2). ⚠ **Not
+        // at a sender** (`-A` A2): this function is the verifier's; a sender
+        // measuring a target-minted credential runs `chain_structure` under
+        // `ClockReads::Sender` and never calls it.
+        if entity_capability::link_is_future_dated(fields.created_at, &clocks) {
+            return entity_capability::Validity::NotYetValid;
+        }
         let v = entity_capability::capability_validity(
             fields.created_at,
             fields.not_before,
@@ -789,6 +840,13 @@ pub enum ChainWalkError {
     Unreachable,
     #[error("chain too deep: exceeded MAX_CHAIN_DEPTH ({MAX_CHAIN_DEPTH})")]
     TooDeep,
+    /// A link's `parent` names a format this peer does not run (`-41-B` G4):
+    /// refused **named** where collection reaches it, never read as a miss
+    /// (§1.2). A `parent` that does not decode is [`Self::Unreachable`].
+    #[error(
+        "chain link's parent is under content_hash_format {0:#04x}, which this peer does not run"
+    )]
+    UnsupportedContentHashFormat(u8),
 }
 
 /// Walk a capability's authority chain from leaf to root and return the
@@ -824,6 +882,33 @@ pub fn collect_authority_chain<F>(
 where
     F: Fn(&Hash) -> Option<Entity>,
 {
+    // ⛔ **An unrun-format address inside a link is refused named, AFTER
+    // collection** (`-41-B` G4 DRAFT 7), so a collection error still wins
+    // (`-41-C` G11) and no caller ever reads the link's placeholder
+    // `granter`/`grantee`. The request's chain step alone defers it past
+    // `minted_under`, through [`collect_chain_deferring_unrun_addresses`].
+    let chain = collect_chain_deferring_unrun_addresses(leaf_hash, resolve)?;
+    match first_unrun_address(&chain) {
+        Some(code) => Err(ChainWalkError::UnsupportedContentHashFormat(code)),
+        None => Ok(chain),
+    }
+}
+
+/// The first link, from the leaf, holding an address under a format this peer
+/// does not run (`CapabilityChainFields::unrun_address`).
+fn first_unrun_address(chain: &[(Entity, CapabilityChainFields)]) -> Option<u8> {
+    chain.iter().find_map(|(_, f)| f.unrun_address)
+}
+
+/// [`collect_authority_chain`] without its unrun-address refusal: **only for a
+/// caller that runs the test itself, at its place in `-41-C` G11's order.**
+fn collect_chain_deferring_unrun_addresses<F>(
+    leaf_hash: &Hash,
+    resolve: F,
+) -> Result<Vec<(Entity, CapabilityChainFields)>, ChainWalkError>
+where
+    F: Fn(&Hash) -> Option<Entity>,
+{
     let mut chain = Vec::new();
     let mut current_hash = *leaf_hash;
     let mut depth: u64 = 0;
@@ -838,6 +923,9 @@ where
         };
         let fields = match decode_capability_chain_fields(&entity.data) {
             Ok(f) => f,
+            Err(ProtocolError::UnsupportedContentHashFormat(code)) => {
+                return Err(ChainWalkError::UnsupportedContentHashFormat(code))
+            }
             // Malformed cap entity at any chain level is treated as a
             // reachability failure: we couldn't resolve a usable cap there.
             Err(_) => return Err(ChainWalkError::Unreachable),
@@ -1173,9 +1261,82 @@ pub async fn stored_authority_live_async(
         return Ok(false);
     }
     match minted_under {
-        Some(m) => Ok(view.content_store.has(&m) && !view.is_revoked_async(&m).await?),
+        Some(m) => Ok(persisted_chain_async(&m, view).await? == PersistedChain::Live),
         None => Ok(true),
     }
+}
+
+/// What [`persisted_chain_async`] found, in the order it asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PersistedChain {
+    /// Every fact the check re-reads holds.
+    Live,
+    /// A link is not held here, does not decode, or the walk is past
+    /// [`MAX_CHAIN_DEPTH`]: *"a chain that is no longer held is not valid"*.
+    NotHeld,
+    /// §5.1 `is_revoked` over any link.
+    Revoked,
+    /// A link is outside its validity interval (§5.5).
+    OutsideInterval,
+    /// The root has no issuance record here (-K §5.5 root trust). Not
+    /// revocation: a peer MAY drop a record.
+    RootUnrecorded,
+}
+
+/// ⛔ **The ONE statement of what a check of a PERSISTED chain re-reads**
+/// (`-41-C` F9 DRAFT 5, core §6.2 rule 3 / §6.8 item 5): *"the facts about
+/// that chain that can change after the mint: that it is still held, every
+/// link's revocation (§5.1 `is_revoked`), every link's validity interval, and
+/// the root's issuance record"*, from `link` to its root, over durable state.
+/// Signatures and linkage were verified when it was persisted and cannot
+/// change (every link is named by its content hash), so they are not re-read.
+///
+/// Two consumers: [`stored_authority_live_async`] (a policy entry, IDENTITY's
+/// `peer_config`) and the dispatcher's handler-grant check. Before this, the
+/// first read held-and-unrevoked and the second added only the first link's
+/// interval; neither re-read an ancestor's interval or the root's record.
+///
+/// ⛔ **`Err` when a read could not be done** — never a verdict.
+pub async fn persisted_chain_async(
+    link: &Hash,
+    view: &DurableRevocationView<'_>,
+) -> Result<PersistedChain, entity_store::StoreError> {
+    let mut links = Vec::new();
+    let mut next = Some(*link);
+    let mut root = *link;
+    while let Some(h) = next {
+        if links.len() > MAX_CHAIN_DEPTH as usize {
+            return Ok(PersistedChain::NotHeld);
+        }
+        let Some(entity) = view.content_store.load(&h).await? else {
+            return Ok(PersistedChain::NotHeld);
+        };
+        let Ok(fields) = decode_capability_chain_fields(&entity.data) else {
+            return Ok(PersistedChain::NotHeld);
+        };
+        if fields.unrun_address.is_some() {
+            return Ok(PersistedChain::NotHeld);
+        }
+        root = h;
+        next = fields.parent;
+        links.push(fields);
+    }
+    if view.is_revoked_async(link).await? {
+        return Ok(PersistedChain::Revoked);
+    }
+    let clocks = entity_capability::Clocks::now();
+    if links.iter().any(|f| {
+        !entity_capability::capability_validity(f.created_at, f.not_before, f.expires_at, &clocks)
+            .is_valid()
+    }) {
+        return Ok(PersistedChain::OutsideInterval);
+    }
+    if !entity_handler::holds_issuance_record_async(view.local_peer_id, &root, view.location_index)
+        .await?
+    {
+        return Ok(PersistedChain::RootUnrecorded);
+    }
+    Ok(PersistedChain::Live)
 }
 
 /// §5.1 `is_revoked` — **a chain is revoked if ANY link is `[MUST]`**
@@ -1258,10 +1419,12 @@ pub fn is_revoked<V: RevocationView + ?Sized>(leaf_hash: &Hash, view: &V) -> boo
         }
 
         let fields = match decode_capability_chain_fields(&current.data) {
-            Ok(f) => f,
+            // An unrun-format address keeps the posture it had when it failed
+            // the decode (G4's `400` is the chain step's, which ran first).
+            Ok(f) if f.unrun_address.is_none() => f,
             // A link that does not decode is a link we cannot show is
             // unrevoked. Same posture as `collect_authority_chain`'s.
-            Err(_) => return true,
+            _ => return true,
         };
 
         let parent_hash = match fields.parent {
@@ -1338,16 +1501,25 @@ pub struct CreatorAuthorityResult {
 /// - `Err(Unreachable)` or `Err(TooDeep)` → 404 `chain_unreachable`
 /// - `Ok({found: false, ..})` → 403 `embedded_cap_unauthorized`
 /// - `Ok({found: true, chain})` → 200 + persist `chain` to content store
-pub fn check_creator_authority<F>(
+///
+/// ⛔ **G7 (`-41-B` DRAFT 6) and E1–E3: the embedded capability's chain and a
+/// multi-sig writer's identity are what the request CARRIES, and nothing
+/// else.** This took a resolver, and every caller passed
+/// `included[h] ?? content_store.get(h)`. With `ChainUnreachable` ahead of the
+/// writer test, a writer naming any `parent` P learned whether this peer holds
+/// a chain under P: `403 embedded_cap_unauthorized` if it did, `404
+/// chain_unreachable` if not (P-13). **The parameter is gone, not narrowed at
+/// the call sites:** a store-backed resolver handed to a helper is how the
+/// probe got in, and the type is the enforcement point. A writer that installs
+/// twice carries its chain twice. Persisted authority a handler re-checks for
+/// its own dispatch is §6.8 row 2 and does not come through here.
+pub fn check_creator_authority(
     cap_hash: &Hash,
     identity: &Hash,
     included: &std::collections::HashMap<Hash, Entity>,
-    resolve: F,
-) -> Result<CreatorAuthorityResult, ChainWalkError>
-where
-    F: Fn(&Hash) -> Option<Entity>,
-{
-    let chain = collect_authority_chain(cap_hash, &resolve)?;
+) -> Result<CreatorAuthorityResult, ChainWalkError> {
+    let resolve = |h: &Hash| included.get(h).cloned();
+    let chain = collect_authority_chain(cap_hash, resolve)?;
     let mut found = false;
     for (entity, fields) in &chain {
         match &fields.granter {
@@ -1362,10 +1534,8 @@ where
             // AND have actually signed at this link. A peer listed but never
             // signing did not participate.
             //
-            // Identity-entity lookup uses `resolve` (which by convention encodes
-            // `ctx.included[h] ?? ctx.content_store.get(h)` per V7 §5.5 line
-            // 1986–1988). Signature lookup is scoped to envelope `included`
-            // only — signatures are wire artifacts, not persistent state.
+            // The writer's identity and its signature are read from the
+            // request's `included` only (G7).
             Granter::Multi(multi) => {
                 if !multi.signers.iter().any(|s| s == identity) {
                     continue;
@@ -1515,12 +1685,15 @@ fn chain_structure(
 
     // 1. Collect the full chain. Reachability errors fire here, before any
     //    per-level validation runs. Fields are decoded once during the walk.
-    let chain = collect_authority_chain(capability_hash, |h| included.get(h).cloned()).map_err(
-        |e| match e {
-            ChainWalkError::TooDeep => ProtocolError::ChainTooDeep,
-            ChainWalkError::Unreachable => ProtocolError::MissingEntity("capability in chain"),
-        },
-    )?;
+    let chain =
+        collect_chain_deferring_unrun_addresses(capability_hash, |h| included.get(h).cloned())
+            .map_err(|e| match e {
+                ChainWalkError::TooDeep => ProtocolError::ChainTooDeep,
+                ChainWalkError::Unreachable => ProtocolError::MissingEntity("capability in chain"),
+                ChainWalkError::UnsupportedContentHashFormat(code) => {
+                    ProtocolError::UnsupportedContentHashFormat(code)
+                }
+            })?;
 
     // 1b. V7 §5.5 v7.66 cap-chain format-code freeze (Reading A). All
     //     chain links MUST share the same `content_hash_format` for the
@@ -1580,6 +1753,18 @@ fn chain_structure(
         }
     }
 
+    // ⛔ **2-G4. EVERY ADDRESS INSIDE THE CHAIN UNDER A FORMAT THIS PEER DOES
+    //    NOT RUN IS `400 unsupported_content_hash_format`, NAMED** (`-41-B` G4
+    //    DRAFT 7, arms (f)–(h)): a single-sig `granter` (the leaf's included),
+    //    an interior `grantee`, and **every listed multi-granter signer,
+    //    whatever count the threshold has reached**. Here, after collection and
+    //    `minted_under` and before every other link test (`-41-C` G11). It was
+    //    a decode failure — the walker's `Unreachable`, `403` — so an unrun
+    //    address read as a miss, which §1.2 forbids.
+    if let Some(code) = first_unrun_address(&chain) {
+        return Err(ProtocolError::UnsupportedContentHashFormat(code));
+    }
+
     // 2a. Per-link grantee resolution (PROPOSAL-ROLE-V2.0-PRODUCTION-READINESS
     //     PR-3 / V7 v7.39 §3.6 + §5.5). Every cap in the chain MUST have a
     //     `grantee` that resolves to a present `system/peer` entity in
@@ -1598,53 +1783,11 @@ fn chain_structure(
         }
     }
 
-    // 2c. Per-link temporal validity (V7 §5.5, pseudocode lines 2280-2283).
-    //     Every cap in the chain — not just the leaf — MUST be temporally
-    //     valid at verification time. A chain with a not-yet-valid or
-    //     expired intermediate link is denied NOW, even if the leaf itself
-    //     is currently valid. Mirrors the leaf check in `verify_request`.
-    // ⚠ **S-8's per-link predicate has MOVED to [`chain_validity`]** (rev 7
-    // G-1): it is step 3, and scope runs before it. What stays here is the
-    // future-dating refusal, which is a **structural** property of the link —
-    // it is about who chose the clock, not about what time it is now.
-    // ⚠ **Not at a sender** (`-A` A2): the target refuses it on arrival.
-    let clocks = entity_capability::Clocks::now();
-    for (_entity, fields) in chain.iter().filter(|_| clock_reads == ClockReads::Verifier) {
-        // ⛔ **S-8 / §5.7 — a FUTURE-DATED link is refused `[MUST]`.**
-        //
-        // §5.7 measured a delegated lifetime against a `created_at` the
-        // **delegator writes**, and nothing refused a future-dated one — so a
-        // delegate set `created_at = expires_at − max_delegation_ttl` and got
-        // any lifetime it liked. *"A bound is a bound only if the party it
-        // constrains cannot choose the clock it is measured on."*
-        //
-        // Every link, not just the leaf: an intermediate's future-dating is
-        // what buys the lifetime its children inherit.
-        if entity_capability::link_is_future_dated(fields.created_at, &clocks) {
-            // ⛔ **`capability_not_yet_valid`, not `capability_denied` (rev 7
-            // G-2).** *"It is the predicate's own not-yet-valid inequality,
-            // applied to `created_at`, and it heals as `F` advances"* — which
-            // is what that code tells a caller and `capability_denied` does
-            // not. Four of keystone's five generated peers answered
-            // `capability_denied` here; the one that read the text right
-            // answered this.
-            //
-            // ⚠ **This arm is reached only when `not_before` is BELOW
-            // `created_at`.** With `not_before` absent, `start = created_at`
-            // and S-8's predicate answers `NotYetValid` first — which is why
-            // this seat already passed go's
-            // `validity_future_dated_link_not_yet_valid` row while the code
-            // here said otherwise. The row measured the predicate, not this
-            // line; a green row is not evidence for the line below it.
-            tracing::debug!(
-                created_at = fields.created_at,
-                ceiling = clocks.f_ms.saturating_add(clocks.s_ms),
-                "future-dated link refused (§5.7, S-8): a delegator cannot choose the \
-                 clock its own bound is measured on"
-            );
-            return Err(ProtocolError::CapabilityNotYetValid);
-        }
-    }
+    // 2c. ⛔ **THE FUTURE-DATING REFUSAL HAS MOVED TO [`chain_validity`]**
+    //     (`-41-C` G12: *"§5.5 Validity gains §5.7's rule at the same step"*).
+    //     It sat here as a structural test, so a future-dated link answered
+    //     `capability_not_yet_valid` ahead of a missing signature, an
+    //     unmatchable pattern and SCOPE — all of which §5.2 orders first.
 
     // 2d. ⛔ Unmatchable scope patterns (§5.4 — 0.8.2.21). A capability ANY of
     //     whose scope patterns canonicalizes to `NEVER_MATCH` is INVALID, at
@@ -1974,29 +2117,14 @@ fn chain_structure(
                         Ok(i) => i,
                         Err(_) => continue,
                     };
-                    // ⛔ **`included` AND THE §3.5 INVARIANT POINTER, and every
-                    // candidate from both `[MUST]`** (F159, `0.8.3.29`). A
-                    // signature the request could not have carried (the local
-                    // peer's own, over a client-built root) lives only at the
-                    // pointer, and reading `included` alone made every 2-of-3
-                    // root this peer co-signed fall short of `threshold` — see
-                    // `LocalPeer::signature_for`.
-                    //
-                    // ⭐ **The ORDER between the two is no longer a question,
-                    // and F159 is what dissolved it.** This used to read
-                    // `included` first *and take that one*, with a note
-                    // explaining why the fresher statement should outrank the
-                    // durable one. Under *any candidate that verifies* there is
-                    // nothing left to prefer: a non-verifying signature in
-                    // `included` no longer suppresses a verified binding at the
-                    // pointer, which is exactly the suppression S-10 closed at
-                    // the write side and this closes at the read side.
-                    //
-                    // ⚠ **A planted signature naming a constituent used to
-                    // remove that constituent from the count** — first-match by
-                    // signer, then verify, then `continue`. Below `threshold`
-                    // the root is `403 capability_denied`, so the attack is a
-                    // denial that reads as a grant still being assembled.
+                    // ⛔ **`included`, and the §3.5 pointer ONLY for stored
+                    // authority** (`-41-B` G7: a request's signatures are what
+                    // it carries; `local.signature_for` is `None` on the
+                    // request path — see the field). Every candidate from both
+                    // places counts if it verifies: a non-verifying signature
+                    // in `included` must not suppress a verified binding at the
+                    // pointer, and a planted signature naming a constituent
+                    // must not remove that constituent from the count.
                     let from_pointer: Vec<Entity> = local
                         .signature_for
                         .and_then(|f| f(&current_hash, candidate))
@@ -2320,6 +2448,101 @@ pub struct CapabilityChainFields {
     /// a `CapabilityToken`; this walk's fields decode for every link the chain
     /// has, and C-10's refusal is about *presentation*, not about grants.
     pub minted_under: Option<Hash>,
+    /// ⛔ **`-41-B` G4 (DRAFT 7): an address inside the link — a single-sig
+    /// `granter`, any listed multi-granter signer, the `grantee` — under a
+    /// format this peer does not run.** Recorded here, never refused here:
+    /// `-41-C` G11 orders collection, then `minted_under`, then every other
+    /// link test, and failing the decode would have put this `400` ahead of a
+    /// deeper `ChainUnreachable`. When it is `Some`, `granter`/`grantee` are
+    /// placeholders that no reader may act on, so [`collect_authority_chain`]
+    /// refuses the chain once collection completes and only the request's
+    /// chain step defers the test to its place in the order.
+    pub(crate) unrun_address: Option<u8>,
+}
+
+/// The format code of a `system/hash` bstr that decodes under a format this
+/// peer does not run, else `None` (a hash that does not decode is not this).
+fn unrun_format_of_bytes(b: &[u8]) -> Option<u8> {
+    match Hash::from_bytes(b) {
+        Err(
+            entity_hash::HashError::UnsupportedAlgorithm(code)
+            | entity_hash::HashError::ReservedFormat(code),
+        ) => Some(code),
+        _ => None,
+    }
+}
+
+/// The first unrun-format address in a `granter` value: the single-sig hash,
+/// else every listed signer, in list order — **every one, whatever count a
+/// threshold would reach** (`-41-B` G4 DRAFT 7: M4's loop `break`s, so a test
+/// made on lookup would answer one root two ways by list order).
+fn unrun_format_in_granter(v: &ciborium::Value) -> Option<u8> {
+    if let Some(b) = v.as_bytes() {
+        return unrun_format_of_bytes(b);
+    }
+    v.as_map()?
+        .iter()
+        .find(|(k, _)| k.as_text() == Some("signers"))?
+        .1
+        .as_array()?
+        .iter()
+        .find_map(|s| s.as_bytes().and_then(|b| unrun_format_of_bytes(b)))
+}
+
+/// The format code of `data`'s `key` member when it is a `system/hash` that
+/// decodes under a format this peer does not run (`-41-B` G4), else `None`.
+fn unrun_hash_format_of(data: &[u8], key: &str) -> Option<u8> {
+    let v: ciborium::Value = ciborium::from_reader(data).ok()?;
+    let b = v
+        .as_map()?
+        .iter()
+        .find(|(k, _)| k.as_text() == Some(key))?
+        .1
+        .as_bytes()?
+        .clone();
+    match Hash::from_bytes(&b) {
+        Err(
+            entity_hash::HashError::UnsupportedAlgorithm(code)
+            | entity_hash::HashError::ReservedFormat(code),
+        ) => Some(code),
+        _ => None,
+    }
+}
+
+/// ⛔ **The leaf's `grantee`, in `-41-C` G11's order, before anything is
+/// resolved** (§5.2): absent or does not decode → `401
+/// unresolvable_grantee`; `ZERO_HASH` → `401`, recognized by value (`-41-A`
+/// Z1); under a format this peer does not run → `400
+/// unsupported_content_hash_format` (G4); a wrong width → `401`; ≠ `author` →
+/// `403 capability_denied`.
+///
+/// ⚠ **`ZERO_HASH` is tested before the format** (Z1). G11's text puts the
+/// format test first; the two differ only at a peer that does not run `0x00`,
+/// which this peer does, and the disagreement is filed with arch
+/// (`ROUTING-2026-11-30-c`, A-30c-1).
+fn leaf_grantee_verdict(leaf_data: &[u8], author: &Hash) -> Result<(), ProtocolError> {
+    let v: ciborium::Value =
+        ciborium::from_reader(leaf_data).map_err(|_| ProtocolError::UnresolvableGrantee)?;
+    let raw = v
+        .as_map()
+        .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("grantee")))
+        .and_then(|(_, g)| g.as_bytes().cloned())
+        .ok_or(ProtocolError::UnresolvableGrantee)?;
+    if raw == Hash::zero().to_bytes() {
+        return Err(ProtocolError::UnresolvableGrantee);
+    }
+    let grantee = match Hash::from_bytes(&raw) {
+        Ok(h) => h,
+        Err(
+            entity_hash::HashError::UnsupportedAlgorithm(code)
+            | entity_hash::HashError::ReservedFormat(code),
+        ) => return Err(ProtocolError::UnsupportedContentHashFormat(code)),
+        Err(_) => return Err(ProtocolError::UnresolvableGrantee),
+    };
+    if grantee != *author {
+        return Err(ProtocolError::GranteeMismatch);
+    }
+    Ok(())
 }
 
 pub(crate) fn decode_capability_chain_fields(
@@ -2338,10 +2561,16 @@ pub(crate) fn decode_capability_chain_fields(
     let mut created_at: u64 = 0;
     let mut not_before = None;
     let mut expires_at = None;
+    let mut unrun_address = None;
 
     for (k, v) in map {
         match k.as_text() {
             Some("granter") => {
+                if let Some(code) = unrun_format_in_granter(v) {
+                    unrun_address = unrun_address.or(Some(code));
+                    granter = Some(Granter::Single(Hash::zero()));
+                    continue;
+                }
                 granter = Some(
                     entity_capability::decode_granter(v)
                         .map_err(|e| ProtocolError::Invalid(e.to_string()))?,
@@ -2349,14 +2578,37 @@ pub(crate) fn decode_capability_chain_fields(
             }
             Some("grantee") => {
                 if let Some(b) = v.as_bytes() {
-                    grantee = Hash::from_bytes(b).ok();
+                    if let Some(code) = unrun_format_of_bytes(b) {
+                        unrun_address = unrun_address.or(Some(code));
+                        grantee = Some(Hash::zero());
+                    } else {
+                        grantee = Hash::from_bytes(b).ok();
+                    }
                 }
             }
-            Some("parent") => {
-                if let Some(b) = v.as_bytes() {
-                    parent = Hash::from_bytes(b).ok();
-                }
-            }
+            // ⛔ **`-41-B` G4 / `-41-C` G11: a `parent` is an address
+            // collection resolves, so it never reads as absent.** This was
+            // `from_bytes(b).ok()`: a `parent` that did not decode became
+            // `None`, and the link read as a ROOT. Now one that does not decode
+            // is a decode error (the walker's `Unreachable`, `403`), and one
+            // under a format this peer does not run is the named `400`. Null
+            // is absent (§1.3).
+            Some("parent") => match v {
+                ciborium::Value::Null => {}
+                ciborium::Value::Bytes(b) => match Hash::from_bytes(b) {
+                    Ok(h) => parent = Some(h),
+                    Err(
+                        entity_hash::HashError::UnsupportedAlgorithm(code)
+                        | entity_hash::HashError::ReservedFormat(code),
+                    ) => return Err(ProtocolError::UnsupportedContentHashFormat(code)),
+                    Err(e) => {
+                        return Err(ProtocolError::Invalid(format!(
+                            "parent does not decode: {e}"
+                        )))
+                    }
+                },
+                _ => return Err(ProtocolError::Invalid("parent is not a system/hash".into())),
+            },
             Some("minted_under") => {
                 if let Some(b) = v.as_bytes() {
                     minted_under = Hash::from_bytes(b).ok();
@@ -2391,5 +2643,6 @@ pub(crate) fn decode_capability_chain_fields(
         not_before,
         expires_at,
         minted_under,
+        unrun_address,
     })
 }

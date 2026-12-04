@@ -260,10 +260,16 @@ async fn an_unreadable_marker_refuses_the_dispatch_revocation_step() {
     server.task.abort();
 }
 
-/// ⛔ **The revocation walk is store-first, and a held link it could not READ
-/// is `(500, storage_error)`** — never the envelope's copy standing in for it.
+/// ⛔ **RE-TAKEN (`-41-B` G7 DRAFT 5): a request's revocation walk reads the
+/// links the request CARRIES, so this peer's own copy being unreadable moves
+/// nothing.** This row asserted the opposite — *"store-first … never the
+/// envelope's copy standing in for it"*, `(500, storage_error)` — which G7
+/// withdrew: *"`is_revoked` walks the links of the chain it is given: for a
+/// request, that collection"*. The marker reads stay on the store, and
+/// `an_unreadable_marker_refuses_the_dispatch_revocation_step` still holds
+/// them to `500`.
 #[tokio::test]
-async fn an_unreadable_held_link_refuses_the_dispatch_revocation_step() {
+async fn an_unreadable_held_copy_of_a_carried_link_moves_no_verdict() {
     let store = Arc::new(ColdBodiesStore::new());
     let server = start(Some(store.clone()), None).await;
     let link = connect(&server).await.expect("handshake");
@@ -284,12 +290,8 @@ async fn an_unreadable_held_link_refuses_the_dispatch_revocation_step() {
     let (status, code, message) = get_seeded(&server, &link, "d1-link-unreadable").await;
     assert_eq!(
         (status, code.as_deref()),
-        (500, Some("storage_error")),
-        "a held link the revocation walk could not read was resolved elsewhere: {message}"
-    );
-    assert!(
-        message.starts_with("revocation:"),
-        "the revocation step's own refusal, not another site's: {message}"
+        (200, None),
+        "the request carries the link; this peer's own copy was read anyway: {message}"
     );
     server.task.abort();
 }
@@ -438,6 +440,12 @@ async fn an_unreadable_marker_on_a_handler_grants_link_refuses_the_grant_step() 
     .to_entity()
     .unwrap();
     let link_hash = server.shared.content_store.put(link).unwrap();
+    // The link is a root this peer granted, and its mint left the issuance
+    // record `-41-C` F9's re-read asks for.
+    server.shared.location_index.set(
+        &entity_hash::issuance_record_path(&server.pid, &link_hash),
+        link_hash,
+    );
     rebind_tree_grant_under(&server.shared, &server.pid, link_hash).await;
     let control = local_get(&server.peer, &server.pid).await;
     assert_eq!(

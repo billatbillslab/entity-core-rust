@@ -52,6 +52,18 @@ Each line links to the area that describes it. Every item there carries **Breaki
   peer, and no longer judges what the token covers. A delivery into an inbox on the publishing peer presents
   the deliver token and is checked there like any arriving request; a refused delivery binds a `lost`
   marker. ([Authorization](#authorization-and-capabilities), [SDK](#sdk-and-bindings))
+- **Authority:** an embedded capability's chain is read only from the request that carries it. Continuation
+  `install`, `subscribe` and compute's install audit no longer complete a chain from the peer's store, so a
+  writer that installs twice carries its chain twice; `entity_protocol::check_creator_authority` loses its
+  resolver parameter. ([Authorization](#authorization-and-capabilities))
+- **Authority:** a multi-signature root counts only the signatures the request carries, this peer's own
+  co-signature included; a signature kept at its pointer here is not counted.
+  ([Authorization](#authorization-and-capabilities))
+- **Authority:** a grant or policy entry minted under a caller's token lives only while that token's stored
+  chain does: every link inside its interval and the root's issuance record held.
+  ([Authorization](#authorization-and-capabilities))
+- **Wire:** `system/tree:get` reads its params: `mode`, `limit` and `offset` apply, and a value outside
+  their definitions is `400 invalid_params`. ([Tree](#revision-tree-and-history))
 - **Wire:** a subscriber without tree `get` over its pattern is told only that something changed: its
   notifications carry `subscription_id` and `event`, with no `uri` and no hash, and `uri` is optional in
   the published descriptor. `L1SubscriptionEvent.path` is an `Option`.
@@ -190,6 +202,24 @@ with `PeerError::ConnectionError`.
 
 #### Breaking
 
+**Breaking: yes. A connect declaration of the wrong type is refused.** An `authenticate` whose `protocols`,
+`hash_formats` or `key_types` is not an array of strings, or whose `key_type` is not a string, is `400
+invalid_request`. A wrong-typed list read as an empty one, which intersects nothing, and a wrong-typed
+`key_type` read as `"ed25519"`. A null member is absent. An initiator refuses a responder's first frame of
+that shape the same way.
+
+**Breaking: yes. Before a session is established, only an `authenticate` is answered.** A frame is an
+`authenticate` when its `uri` and `operation` say so. Every other frame received before establishment
+ends the session with no byte, neither a refusal nor a `CLOSE`: a request at any other path (it was `401
+authentication_failed`, or `400 invalid_request` for a foreign namespace), a response root, a connect
+operation other than `authenticate` (an unimplemented one was `501 unsupported_operation`), a frame that
+does not decode, and a truncated frame. A frame past the size bound or the nesting-depth bound ends the
+session with no byte whatever it is, an `authenticate` included, because neither can be judged after its
+`uri` and `operation` are read. An `authenticate` that fails the receive boundary is still answered `400
+invalid_request` with no `request`. On an established session nothing changes. **The declared nesting
+bound is 64**, §4.10(d)'s recommended default, counted over array, map and tag heads with the outermost
+item at depth 1; it was an undeclared 128. API: `entity_wire::is_nesting_bound_error` (new).
+
 - **The wire surface is authored under the connection's negotiated hash format, not the peer's home format**
   (`ENTITY-CORE-PROTOCOL` §4.5a items 1 and 1b). A SHA-384 peer that negotiates down to SHA-256 now hashes
   the EXECUTE and EXECUTE_RESPONSE roots it sends, and the signatures over them, under SHA-256. Before, it
@@ -279,6 +309,10 @@ struct literal needs it.
 
 #### Fixed
 
+- **A handshake mint that fails leaves the state it found.** A failed write while minting a session token
+  (at `authenticate`, `renew` or the dialer's grant) left the token it replaced revoked, or the new token's
+  issuance record bound. The replaced token is now revoked last, and on any failure the session slot is put
+  back as it was read and the new token's record is dropped.
 - **Concurrent handshakes for one identity leave one live token.** Recording a fresh handshake token
   revokes the one it replaces in the same step (core `PROPOSAL-POST-0.8.3.39-B` B1): the session record
   naming the live token is now read, revoked against, written and committed under one per-record lock,
@@ -290,7 +324,7 @@ struct literal needs it.
   `suspect`. The connection and the remote's liveness are now left alone. **Breaking: yes.**
 - **A dial into a counterpart that stops answering ends.** Opening a connection — the transport connect
   and the handshake over it — now completes or fails within `remote::DEFAULT_ESTABLISH_TIMEOUT` (10 s,
-  new), on every road that dials: a dispatch's lazy dial, `connect_to`, the handshake after a traversal,
+  new; this peer's declared establishment bound), on every road that dials: a dispatch's lazy dial, `connect_to`, the handshake after a traversal,
   and `perform_connect*`. Before, a counterpart that accepted the connection and never answered held the
   dial forever, and every later dispatch to that peer waited behind it on the per-peer dial gate. A
   dispatch queued behind a dial that fails now fails with it, rather than starting a dial of its own; a
@@ -302,6 +336,19 @@ struct literal needs it.
 ### Requests, responses and the receive boundary
 
 #### Breaking
+
+**Breaking: yes. A present `expected_hash` is always a condition, and the zero hash has one spelling.**
+`tree:put` reads a present `expected_hash: null` as CAS-create, as it reads the zero hash: `409
+hash_mismatch` at a bound path, the binding unchanged. It was read as absent, an unconditional overwrite,
+which is what the subscription mirror recipe sends on a created event. The zero hash is exactly `0x00`
+followed by 32 zero bytes; an `expected_hash` that does not decode as a hash (an empty string, `h'00'`, a
+wrong width) is `400 invalid_params`, and one under a format this peer does not run is `400
+unsupported_content_hash_format`. A hash that is a format code with no digest (`h'02'`) does not decode,
+whatever the code, so it is malformed everywhere this peer reads one (`400 invalid_request` on a `put`'s
+entity and at the receive boundary), never `unsupported_content_hash_format`. An `authenticate` whose
+`grant.token` is the zero hash now establishes: nothing at `authenticate` resolves the token, and the
+grant confers nothing. API: `entity_hash::Hash::from_bytes` returns `HashError::InvalidFormat` for a
+format code with no digest.
 
 **Breaking: yes.** Requests (§4.2a, §5.2):
 - **An EXECUTE carrying `author` must carry `audience`**, and a peer refuses one that does not name it:
@@ -382,6 +429,62 @@ struct literal needs it.
 ### Authorization and capabilities
 
 #### Breaking
+
+**Breaking: yes. A path check skips a grant entry whose `constraints` the target handler does not
+declare, as dispatch already did.** A listing, and every check of a path a caller named, read every
+readable grant entry, so an entry the dispatcher skipped as unenforceable still admitted a path in a
+listing. It is skipped there too; its siblings are unaffected.
+
+**Breaking: yes. A capability chain's addresses answer in one order, and a hash under a format this peer
+does not run is refused by name where it is resolved.** An `author` or `capability` under such a format is
+`400 unsupported_content_hash_format`, at the signature step and the chain step respectively; it was `400
+invalid_request` at member types, which now passes any hash that decodes. The leaf's `grantee` is judged
+before anything is resolved: absent, not decodable or the zero hash is `401 unresolvable_grantee`, under an
+unrun format the named `400`, not the author `403 capability_denied`. A link's `parent` under an unrun
+format is the named `400` where collection reaches it, and a `parent` that does not decode is `403
+capability_denied`; it was read as no parent, which made the link a root. These inputs answered `400
+verification_failed` before. API: `entity_protocol::ChainWalkError` gains `UnsupportedContentHashFormat(u8)`.
+
+**Breaking: yes. Every address inside a capability chain is tested for its format, whatever else the chain
+does.** A single-signature `granter` (the leaf's included), an interior `grantee` and every signer a
+multi-signature root lists are `400 unsupported_content_hash_format` when they are under a format this peer
+does not run, even when the other signers already meet the threshold. They were read as undecodable links,
+`403 capability_denied`. The test follows collection and the `minted_under` refusal, so an unreachable
+link or a `minted_under` still answers first. `entity_protocol::collect_authority_chain` refuses such a chain
+with `ChainWalkError::UnsupportedContentHashFormat` once the walk completes.
+
+**Breaking: yes. A multi-signature root counts only the signatures the request carries.** The count also
+read each signer's signature pointer in this peer's store, so a co-signature kept here satisfied the
+threshold without being presented. A request now carries every co-signature it relies on, this peer's own
+included. Verifying a capability this peer stored for later still reads what was stored.
+
+**Breaking: yes. A link dated in the future is refused at the validity step.** A link whose `created_at` is
+later than now plus the clock tolerance is `403 capability_not_yet_valid`, decided with the other validity
+tests, after the chain's structure and the scope check. It was decided before the chain's signatures, so a
+link that also failed one of those, or a request outside the grant's scope, answered
+`capability_not_yet_valid` rather than `403 capability_denied`. A sender measuring a credential its
+target minted still does not apply it.
+
+**Breaking: yes. A grant or policy entry minted at a caller's request lives only while the caller's stored
+chain does.** A handler's grant and a capability policy entry (and IDENTITY's peer configuration) that name
+the caller's token in `minted_under` are checked against the chain stored with them: every link still held,
+none revoked, every link inside its validity interval, and the root's issuance record held. Only the named
+token's own interval and the chain's revocation were checked before. A refusal is `403 permission_denied`
+for a handler grant; a dead policy entry still matches and grants nothing. API: `entity_protocol` gains
+`persisted_chain_async` and `PersistedChain`.
+
+**Breaking: yes. An embedded capability's chain is what the request carries.** Continuation `install`
+(`dispatch_capability`), `subscribe` (`deliver_token`) and compute's install audit (a literal
+`compute/apply` capability) read the capability's chain, a multi-signature writer's identity and the
+signatures over its links from the request's `included`, and from nowhere else. Before, a link missing from
+the request was looked up in the peer's store, so `403 embedded_cap_unauthorized` against `404
+chain_unreachable` told a writer whether the peer held a chain under a hash the writer named. A link the
+request does not carry is now `404 chain_unreachable` whatever the store holds, and a stored link that
+cannot be read is no longer a `500` here, because it is not read. `subscribe`'s check that the deliver token
+was minted for this peer reads the same way, except for this peer's own identity, which it reads from its own store. A writer that installs or subscribes again carries its chain
+again. Authority a handler stored for its own later dispatch is unchanged. API:
+- `entity_protocol::check_creator_authority(cap_hash, identity, included)`: the `resolve` parameter is
+  removed.
 
 **Breaking: yes. A root capability this peer signed is honoured only while it holds the root's issuance
 record.** Every root this peer signs is recorded at `system/capability/issued/{hex(hash)}` before it leaves
@@ -558,6 +661,10 @@ past `expires_at` plus its clock-skew allowance, at start and every ten minutes;
   sub-dispatch gate. `entity_subscription::delivery_refused` is added. **Breaking: yes** (behaviour).
 
 #### Changed
+
+- **A request's revocation walk reads the links the request carries.** It read each link from this peer's
+  store first, so a link the request carried answered `500 storage_error` when the stored copy could not be
+  read. Revocation markers are still read from the store.
 
 - **An outbound sub-dispatch no longer judges a target-minted credential's own scope or validity.** It
   checks that the chain is well formed, that its root is a single-signature root granted by the target, and
@@ -1070,6 +1177,11 @@ handler or installing a subgraph admits no node by itself.
 #### Breaking
 
 **Breaking: yes.**
+- **`system/tree:get` reads `system/tree/get-request`.** It ignored its params. `mode` is `"entity"` (the
+  default) or `"hash"`, which answers the bound hash as a `system/hash` entity whose `data` is that hash;
+  any other value, the empty string included, is `400 invalid_params`. `offset` and `limit` page a listing
+  in segment order after the scope filter, `limit: 0` returns no entries, and `count` stays the filtered
+  total. A `limit` or `offset` that is not an unsigned integer is `400 invalid_params`.
 - **A revision or tracking prefix is its absolute path in every engine.** `/` is every namespace this peer
   holds, with fully qualified trie keys; this peer's own subtree is `/{peer_id}/`. A tracked root is stored
   at `system/tree/root/{absolute prefix}`. A prefix in another peer's namespace is tracked and
@@ -1374,6 +1486,11 @@ Development lands on `dev`; `master` carries the last release.
 went away, and refusals that a peer can observe changed their `status`/`code` pair. This
 section had said *Documentation* and nothing else, which was a false summary of the
 tree: read it as the correction, not as a late addition.
+
+**`system/handler:register` refuses a manifest `pattern` that differs from the resource's by any byte.**
+An empty `pattern` and a `pattern` that is not text were treated as absent, and the handler was installed at
+the resource's pattern. Both are now `400 manifest_pattern_mismatch`, and nothing is installed. A null
+`pattern` is absent.
 
 **A published file is gone.** `conformance/vectors-v1.cbor` has been in every release
 since `v0.8.0` and is **not** in this one. The corpus it carried was superseded and

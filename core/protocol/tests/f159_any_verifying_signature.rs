@@ -458,11 +458,8 @@ fn the_writer_check_is_not_defeated_by_a_decoy_naming_the_writer() {
         all.insert(d.content_hash, d);
     }
 
-    let resolver = all.clone();
-    let result = check_creator_authority(&cap.content_hash, &cold1.hash, &all, |h| {
-        resolver.get(h).cloned()
-    })
-    .expect("chain reachable");
+    let result =
+        check_creator_authority(&cap.content_hash, &cold1.hash, &all).expect("chain reachable");
     assert!(
         result.found,
         "F159: cold1 signed this root. A decoy naming cold1 that does not verify made M7 \

@@ -629,7 +629,7 @@ fn build_ctx_with_grants(
         handler.max_scope(),
         &token(Vec::new()),
     ));
-    arm_principal(&mut ctx, &broad);
+    arm_principal(h, &mut ctx, &broad);
     // Row 1 resolves the principal's granter from the envelope (PR-8).
     let granter = h.local_keypair.peer_entity().unwrap();
     ctx.included.insert(granter.content_hash, granter);
@@ -653,8 +653,25 @@ fn own_ctx(
 /// Arm `token` as the presented capability the way the dispatcher does: the
 /// principal, its content hash, and the entity in `included` — a `configure` at
 /// a caller's request records the hash as `peer_config.minted_under` (§7.6).
-fn arm_principal(ctx: &mut HandlerContext, token: &entity_capability::CapabilityToken) {
+/// Arm the dispatcher's two capability slots with `token`, and — as the mint
+/// that issued it did — hold its issuance record here when it is a root this
+/// peer granted (-K §5.5): a stored record minted under it is live only while
+/// that record is held (`-41-C` F9, `entity_protocol::persisted_chain_async`).
+fn arm_principal(
+    h: &Harness,
+    ctx: &mut HandlerContext,
+    token: &entity_capability::CapabilityToken,
+) {
     let e = token.to_entity().unwrap();
+    if token.parent.is_none()
+        && token.granter == entity_capability::Granter::Single(h.local_identity_hash)
+    {
+        h.content_store.put(e.clone()).unwrap();
+        h.location_index.set(
+            &entity_hash::issuance_record_path(&h.local_peer_id, &e.content_hash),
+            e.content_hash,
+        );
+    }
     ctx.capability_hash = Some(e.content_hash);
     ctx.included.insert(e.content_hash, e);
     ctx.principal_capability = Some(token.clone());
@@ -1207,7 +1224,7 @@ async fn s15_controller_grants_beyond_the_callers_capability_is_refused() {
         delegation_caveats: None,
         nonce: None,
     };
-    arm_principal(&mut ctx, &narrow);
+    arm_principal(&h, &mut ctx, &narrow);
 
     let result = handler.handle(&ctx).await.expect("handle ok");
     assert_eq!(
@@ -5633,7 +5650,7 @@ async fn s76_a_callers_record_carries_the_link_and_a_revoked_one_mints_nothing()
         nonce: None,
     };
     let mut ctx = build_ctx_as_caller(&h, &handler, "configure", Some(&pc_path), params);
-    arm_principal(&mut ctx, &presented);
+    arm_principal(&h, &mut ctx, &presented);
     let r = handler.handle(&ctx).await.expect("handle ok");
     assert_eq!(status_code(&r), (STATUS_OK, String::new()), "configure");
 
@@ -5779,7 +5796,7 @@ async fn s76_configure_as_caller(
     ]));
     let pc_path = h.qualify(crate::paths::PATH_PEER_CONFIG);
     let mut ctx = build_ctx_as_caller(h, handler, "configure", Some(&pc_path), params);
-    arm_principal(&mut ctx, presented);
+    arm_principal(h, &mut ctx, presented);
     handler.handle(&ctx).await.expect("handle ok")
 }
 
@@ -6881,7 +6898,7 @@ async fn x12_configure_reads_the_presented_capability_in_its_granters_frame() {
             nonce: None,
         };
         ctx.included.insert(x_entity.content_hash, x_entity);
-        arm_principal(&mut ctx, &presented);
+        arm_principal(&h, &mut ctx, &presented);
         let result = handler.handle(&ctx).await.expect("handle ok");
         let data: Value = ciborium::from_reader(result.result.data.as_slice()).unwrap();
         let code = data

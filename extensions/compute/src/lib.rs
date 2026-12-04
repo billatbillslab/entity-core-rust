@@ -599,27 +599,12 @@ impl ComputeHandler {
             let included_ref = &ctx.included;
             let mut chains_to_persist: Vec<Vec<Entity>> = Vec::new();
             for cap_hash in &auditor.static_literal_capabilities {
-                // ⛔ A link this peer cannot READ is `500`, never `404
-                // chain_unreachable` (K-41).
+                // ⛔ G7 / E3: the literal capability and its chain are read
+                // from this request's `included` only. E3's gated store arm
+                // opens only under `content_store_access`, which this peer
+                // does not honour, so it is never open here.
                 let walked =
-                    load_for_sync_walk(self.content_store.as_ref(), included_ref, |resolve| {
-                        entity_protocol::check_creator_authority(
-                            cap_hash,
-                            &author,
-                            included_ref,
-                            resolve,
-                        )
-                    })
-                    .await;
-                let walked = match walked {
-                    Ok(w) => w,
-                    Err(e) => {
-                        return Ok(entity_handler::store_refusal_result(
-                            &e,
-                            "system/compute:install: a compute/apply.capability chain",
-                        ))
-                    }
-                };
+                    entity_protocol::check_creator_authority(cap_hash, &author, included_ref);
                 let auth_result = match walked {
                     Ok(r) => r,
                     Err(_) => {

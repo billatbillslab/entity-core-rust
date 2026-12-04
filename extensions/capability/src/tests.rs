@@ -240,6 +240,34 @@ fn capability_serve_bound(local_pid: &str) -> entity_capability::ServeBound {
     entity_capability::ServeBound::for_handler(None, &grant)
 }
 
+/// ⛔ **F2 (`-41-C`): a `configure` at a caller's request is authorized on
+/// the path it writes, `system/capability/policy/{peer_pattern}`, as `revoke`
+/// is on its marker.** So a configure fixture owes what a revoke fixture owes:
+/// row 1's ceiling, and the granter's `system/peer` in `included` (PR-8's
+/// frame; see `revoke_ctx`). Without them the row refuses with `NoCeiling` or
+/// an unresolvable granter, which reads as a scope problem.
+fn as_configurer(mut ctx: HandlerContext, local_pid: &str, kp: &Keypair) -> HandlerContext {
+    ctx.serve_bound = Some(capability_serve_bound(local_pid));
+    let me = kp.peer_entity().unwrap();
+    ctx.included.insert(me.content_hash, me);
+    ctx
+}
+
+/// `cap` plus `configure` on every policy entry of this peer — the authority
+/// F2 asks of a caller that means to write one.
+fn plus_configure(mut cap: CapabilityToken, local_pid: &str) -> CapabilityToken {
+    cap.grants.push(GrantEntry {
+        readable: true,
+        handlers: PathScope::new(vec!["system/capability".into()]),
+        resources: PathScope::new(vec![format!("/{local_pid}/system/capability/policy/*")]),
+        operations: IdScope::new(vec!["configure".into()]),
+        peers: None,
+        constraints: None,
+        allowances: None,
+    });
+    cap
+}
+
 /// A `revoke` context carrying row 1's two authorities and an optional
 /// `included` set.
 ///
@@ -2832,6 +2860,76 @@ async fn p2_readability_outranks_the_peers_value_code() {
     );
 }
 
+/// ⛔ **F2 (`-41-C`, row F2-b): `configure` IS AUTHORIZED ON THE PATH IT
+/// WRITES.** A caller whose `configure` grant covers only `policy/{X}` wrote
+/// any entry, `default` and the owner's included, because the target rides in
+/// `params` and the dispatcher's resource dimension saw nothing — `revoke`'s
+/// F94, at the operation that sets every later mint's ceiling. Three arms:
+/// `Y` is `403 capability_denied` and `Y` stays unbound; a pattern
+/// classification refuses is its `400` first (it names no path); the control,
+/// `X`, is written — so the refusal is the path, not the caller.
+#[tokio::test]
+async fn f2_configure_is_authorized_on_the_entry_it_writes() {
+    let (handler, kp, identity_hash, pid, _store) = make_handler();
+    let x = "00".to_string() + &"ab".repeat(32);
+    let y = "00".to_string() + &"cd".repeat(32);
+    let mut only_x = caller_cap_tree_get_all(&pid, identity_hash);
+    only_x.grants.push(GrantEntry {
+        readable: true,
+        handlers: PathScope::new(vec!["system/capability".into()]),
+        resources: PathScope::new(vec![format!("/{pid}/system/capability/policy/{x}")]),
+        operations: IdScope::new(vec!["configure".into()]),
+        peers: None,
+        constraints: None,
+        allowances: None,
+    });
+    let grants = vec![GrantEntry {
+        readable: true,
+        handlers: PathScope::new(vec!["system/tree".into()]),
+        resources: PathScope::new(vec![canonicalize("data/*", &pid)]),
+        operations: IdScope::new(vec!["get".into()]),
+        peers: None,
+        constraints: None,
+        allowances: None,
+    }];
+    let configure = |pattern: &str| {
+        as_configurer(
+            make_ctx(
+                "configure",
+                policy_entry_params(pattern, &grants),
+                Some(only_x.clone()),
+                caller_author_hash(),
+                None,
+            ),
+            &pid,
+            &kp,
+        )
+    };
+    let at = |pattern: &str| format!("/{pid}/system/capability/policy/{pattern}");
+
+    let res = handler.handle(&configure(&y)).await.unwrap();
+    assert_eq!(
+        (res.status, result_code(&res).as_str()),
+        (403, "capability_denied"),
+        "F2: a grant covering policy/X does not write policy/Y"
+    );
+    assert!(
+        handler.location_index.get(&at(&y)).is_none(),
+        "and Y stays unbound: the bytes, not only the status"
+    );
+
+    let res = handler.handle(&configure("00abc*")).await.unwrap();
+    assert_eq!(
+        (res.status, result_code(&res).as_str()),
+        (400, "invalid_request"),
+        "classification first: a pattern it refuses names no path to authorize"
+    );
+
+    let res = handler.handle(&configure(&x)).await.unwrap();
+    assert_eq!(res.status, STATUS_OK, "CONTROL: policy/X is written");
+    assert!(handler.location_index.get(&at(&x)).is_some());
+}
+
 /// ⛔ **S-15 RULE 1 AT `configure` — AN ENTRY BEYOND THE CONFIGURER'S TOKEN IS
 /// `403 scope_exceeds_authority`** (revision 14; K-37's
 /// `s15_configure_beyond_caller_refused`).
@@ -2843,9 +2941,10 @@ async fn p2_readability_outranks_the_peers_value_code() {
 /// which is the opposite of how the two read at a glance.
 #[tokio::test]
 async fn s15_configure_beyond_the_callers_capability_is_refused() {
-    let (handler, _kp, identity_hash, pid, _store) = make_handler();
-    // The configurer holds `system/tree get/put` on `data/*` and nothing else.
-    let narrow = caller_cap_tree_get_all(&pid, identity_hash);
+    let (handler, kp, identity_hash, pid, _store) = make_handler();
+    // The configurer holds `system/tree get/put` on `data/*`, and `configure`
+    // on the entry it writes (F2) — so rule 1, not F2, is what refuses.
+    let narrow = plus_configure(caller_cap_tree_get_all(&pid, identity_hash), &pid);
     // …and tries to write an entry granting the whole store.
     let wide = entity_capability::unrestricted_handler_scope();
     let ctx = make_ctx(
@@ -2855,6 +2954,7 @@ async fn s15_configure_beyond_the_callers_capability_is_refused() {
         caller_author_hash(),
         None,
     );
+    let ctx = as_configurer(ctx, &pid, &kp);
     let res = handler.handle(&ctx).await.unwrap();
     assert_eq!(
         res.status, 403,
@@ -2890,7 +2990,7 @@ async fn s15_configure_beyond_the_callers_capability_is_refused() {
 /// writes by default.
 #[tokio::test]
 async fn s15_configure_stamps_the_entry_and_drops_the_callers_values() {
-    let (handler, _kp, identity_hash, pid, store) = make_handler();
+    let (handler, kp, identity_hash, pid, store) = make_handler();
     let expiry = 1_900_000_000_000u64;
     let mut presented = wide_caller_cap(identity_hash);
     presented.expires_at = Some(expiry);
@@ -2930,6 +3030,7 @@ async fn s15_configure_stamps_the_entry_and_drops_the_callers_values() {
         caller_author_hash(),
         None,
     );
+    let ctx = as_configurer(ctx, &pid, &kp);
     let res = handler.handle(&ctx).await.unwrap();
     assert_eq!(res.status, STATUS_OK, "{:?}", res.result);
 
@@ -2978,7 +3079,7 @@ async fn s15_configure_stamps_the_entry_and_drops_the_callers_values() {
 /// outright.
 #[tokio::test]
 async fn p2_a_readable_grant_and_an_absent_grants_key_both_still_configure() {
-    let (handler, _kp, identity_hash, pid, _store) = make_handler();
+    let (handler, kp, identity_hash, pid, _store) = make_handler();
     let author = caller_author_hash();
 
     let ok = make_ctx(
@@ -2995,6 +3096,7 @@ async fn p2_a_readable_grant_and_an_absent_grants_key_both_still_configure() {
         author,
         None,
     );
+    let ok = as_configurer(ok, &pid, &kp);
     let res = handler.handle(&ok).await.unwrap();
     assert_eq!(
         res.status,
@@ -3015,10 +3117,14 @@ async fn p2_a_readable_grant_and_an_absent_grants_key_both_still_configure() {
                 entity_ecf::text(POLICY_FALLBACK_SEGMENT),
             )],
         ),
-        Some(caller_cap_tree_get_all(&pid, identity_hash)),
+        Some(plus_configure(
+            caller_cap_tree_get_all(&pid, identity_hash),
+            &pid,
+        )),
         author,
         None,
     );
+    let absent = as_configurer(absent, &pid, &kp);
     let res = handler.handle(&absent).await.unwrap();
     assert_eq!(
         res.status,
@@ -3042,10 +3148,14 @@ async fn p2_a_readable_grant_and_an_absent_grants_key_both_still_configure() {
                 entity_ecf::text(POLICY_FALLBACK_SEGMENT),
             )],
         ),
-        Some(caller_cap_tree_get_all(&pid, identity_hash)),
+        Some(plus_configure(
+            caller_cap_tree_get_all(&pid, identity_hash),
+            &pid,
+        )),
         author,
         None,
     );
+    let withdrawal = as_configurer(withdrawal, &pid, &kp);
     let res = handler.handle(&withdrawal).await.unwrap();
     assert_eq!(
         res.status,
@@ -3166,6 +3276,8 @@ async fn a_policy_entrys_retention_ends_at_removal_and_replacement() {
             .chain(carried.iter().copied())
             .map(|e| (e.content_hash, e.clone()))
             .collect();
+        // F2: row 1's ceiling, as at `revoke` (`as_configurer`).
+        ctx.serve_bound = Some(capability_serve_bound(&pid));
         ctx
     };
     let held = async || {
@@ -3313,7 +3425,9 @@ async fn x12_request_reads_the_presented_leaf_in_its_granters_frame() {
 async fn x12_configure_reads_the_presented_leaf_in_its_granters_frame() {
     let (handler, _kp, _identity_hash, pid, _store) = make_handler();
     let (x_entity, x_pid) = x12_foreign_granter();
-    let leaf = x12_leaf(x_entity.content_hash, "*", "data/*", "*");
+    // F2: the leaf also covers the entry it writes, so rule 1's frame — this
+    // row's subject — is what decides, not F2's path check.
+    let leaf = plus_configure(x12_leaf(x_entity.content_hash, "*", "data/*", "*"), &pid);
     let entry_at = format!(
         "/{}/system/capability/policy/{}",
         pid, POLICY_FALLBACK_SEGMENT
@@ -3327,6 +3441,8 @@ async fn x12_configure_reads_the_presented_leaf_in_its_granters_frame() {
             None,
         );
         ctx.included.insert(x_entity.content_hash, x_entity.clone());
+        // F2: row 1's ceiling, as at `revoke` (`as_configurer`).
+        ctx.serve_bound = Some(capability_serve_bound(&pid));
         ctx
     };
 
@@ -3572,9 +3688,14 @@ async fn a_policy_entry_whose_minted_under_cannot_be_read_is_a_storage_error_not
         constraints: None,
         allowances: None,
     };
-    // The configurer's token the entry was minted under, held here.
+    // The configurer's token the entry was minted under, held here — a root
+    // this peer granted, with the issuance record its mint left (-K §5.5).
     let configurer = wide_caller_cap(identity_hash).to_entity().unwrap();
     let minted_under = store.put(configurer).unwrap();
+    li.set(
+        &entity_hash::issuance_record_path(&pid, &minted_under),
+        minted_under,
+    );
     let entry = stamp_policy_entry(
         &policy_entry_params(&author_hex, std::slice::from_ref(&get)),
         None,
@@ -3613,6 +3734,79 @@ async fn a_policy_entry_whose_minted_under_cannot_be_read_is_a_storage_error_not
         res.included.is_empty(),
         "nothing is minted on a failed read"
     );
+}
+
+/// ⛔ **`-41-C` F9 on the policy-entry road: an entry minted under a token is
+/// live only while that token's persisted chain is — its root's issuance
+/// record included** (`entity_protocol::persisted_chain_async`, the one
+/// statement `stored_authority_live_async` and the handler-grant check share).
+/// It read held-and-unrevoked only, so an entry outlived a dropped record.
+/// Dead, it still matches and grants nothing: `request` mints nothing.
+/// **Control:** the record held, the same entry mints.
+#[tokio::test]
+async fn a_policy_entry_whose_root_record_was_dropped_grants_nothing() {
+    for recorded in [true, false] {
+        let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let kp = Keypair::generate();
+        let identity_entity = kp.peer_entity().unwrap();
+        let identity_hash = Hash::compute(entity_crypto::TYPE_PEER, &identity_entity.data);
+        let pid = kp.peer_id().as_str().to_string();
+        let handler = CapabilityHandler::new(
+            store.clone(),
+            li.clone(),
+            pid.clone(),
+            identity_hash,
+            identity_entity,
+            entity_crypto::IdentityKeypair::Ed25519(kp.clone_inner()),
+        );
+        let author = caller_author_hash();
+        let author_hex = hex_of(&author);
+        let get = GrantEntry {
+            readable: true,
+            handlers: PathScope::new(vec!["system/tree".into()]),
+            resources: PathScope::new(vec![canonicalize("data/*", &pid)]),
+            operations: IdScope::new(vec!["get".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        };
+        let configurer = wide_caller_cap(identity_hash).to_entity().unwrap();
+        let minted_under = store.put(configurer).unwrap();
+        if recorded {
+            li.set(
+                &entity_hash::issuance_record_path(&pid, &minted_under),
+                minted_under,
+            );
+        }
+        let entry = stamp_policy_entry(
+            &policy_entry_params(&author_hex, std::slice::from_ref(&get)),
+            None,
+            Some(minted_under),
+        )
+        .unwrap();
+        let entry_hash = store.put(entry).unwrap();
+        li.set(
+            &format!("/{pid}/system/capability/policy/{author_hex}"),
+            entry_hash,
+        );
+        let res = handler
+            .handle(&make_ctx(
+                "request",
+                request_params(std::slice::from_ref(&get)),
+                Some(wide_caller_cap(identity_hash)),
+                author,
+                None,
+            ))
+            .await
+            .unwrap();
+        if recorded {
+            assert_eq!(res.status, STATUS_OK, "control: a live entry mints");
+        } else {
+            assert_eq!(res.status, 403, "a dropped root record left the entry live");
+            assert!(res.included.is_empty(), "a dead entry mints nothing");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

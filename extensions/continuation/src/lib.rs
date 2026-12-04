@@ -375,8 +375,6 @@ fn capture_failure_timestamp_ms() -> u64 {
         .unwrap_or(0)
 }
 
-use entity_store::load_for_sync_walk;
-
 impl ContinuationHandler {
     pub fn new(
         content_store: Arc<dyn ContentStore>,
@@ -2612,22 +2610,10 @@ impl ContinuationHandler {
                 ));
             }
         };
-        // ⛔ A chain link this peer holds and cannot READ is `500`, never
-        // `404 chain_unreachable` (K-41). The walk's resolver is synchronous,
-        // so the links it asks for are loaded first (`load_for_sync_walk`).
-        let walked = load_for_sync_walk(self.content_store.as_ref(), &ctx.included, |resolve| {
-            entity_protocol::check_creator_authority(&dispatch_cap, &author, &ctx.included, resolve)
-        })
-        .await;
-        let walked = match walked {
-            Ok(w) => w,
-            Err(e) => {
-                return Ok(entity_handler::store_refusal_result(
-                    &e,
-                    "system/continuation:install: the dispatch_capability chain",
-                ))
-            }
-        };
+        // ⛔ G7 / E2: the chain is read from this request's `included` only,
+        // so the answer says nothing about what this peer's store holds.
+        let walked =
+            entity_protocol::check_creator_authority(&dispatch_cap, &author, &ctx.included);
         let auth_result = match walked {
             Ok(r) => r,
             Err(_) => {
@@ -9771,14 +9757,18 @@ mod tests {
         );
     }
 
-    /// ⛔ A chain link this peer holds and cannot read is not an unreachable
-    /// one. The installer's authority is at the ROOT, which is held in the
-    /// store and not carried: read with `get`, the walk stopped there and
-    /// answered `404 chain_unreachable`. Now `(500, storage_error)`. The
-    /// control installs the same chain with the root readable: `200`, so the
-    /// waiting walk (`load_for_sync_walk`) does reach a link it must load.
+    /// ⛔ **G7-c (`-41-B` DRAFT 6, E2): an uncarried chain link is unreachable
+    /// WHATEVER THE STORE HOLDS.** The installer's authority is at the ROOT,
+    /// which is not carried. This row asserted the opposite rule (K-41): the
+    /// root held → the walk read it → `200`, and held-but-unreadable → `500`.
+    /// That store read is the probe G7 closes (`403 embedded_cap_unauthorized`
+    /// against `404 chain_unreachable` told a writer whether this peer held a
+    /// chain under a hash it named), so the row is re-taken, not ported: held
+    /// and readable, held and unreadable, and not held all answer the same
+    /// pair, and the store is never asked. **Control:** the root carried →
+    /// `200`, so the `404`s are the carriage and not the chain.
     #[tokio::test]
-    async fn an_unreadable_chain_link_at_install_is_a_storage_error_not_chain_unreachable() {
+    async fn an_uncarried_chain_link_at_install_is_unreachable_whatever_the_store_holds() {
         let a = Hash::compute("test", b"identity-A");
         let b = Hash::compute("test", b"identity-B");
         let c = Hash::compute("test", b"identity-C");
@@ -9787,27 +9777,43 @@ mod tests {
         let cap_hash = child.content_hash;
         let path = format!("/{}/system/continuation/suspended/c1", test_peer_id());
 
-        for unreadable in [false, true] {
+        for (label, held, unreadable) in [
+            ("held and readable", true, false),
+            ("held and unreadable", true, true),
+            ("not held", false, false),
+        ] {
             let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
             let h = cold_handler(store.clone());
-            h.content_store.put(root.clone()).unwrap();
+            if held {
+                h.content_store.put(root.clone()).unwrap();
+            }
             if unreadable {
                 store.make_unreadable(root.content_hash);
             }
             let params = make_install_params("app/handler", "process", cap_hash, None, None);
-            // Only the leaf is carried; the root (author A's grant) is held.
             let ctx = make_install_ctx(a, &path, params, [(cap_hash, child.clone())].into());
             let r = h.handle(&ctx).await.unwrap();
-            if unreadable {
-                assert_eq!(
-                    pair(&r),
-                    (500, Some("storage_error".into())),
-                    "an unreadable chain link was answered as unreachable"
-                );
-            } else {
-                assert_eq!(r.status, STATUS_OK, "control: the held root is reached");
-            }
+            assert_eq!(
+                pair(&r),
+                (404, Some("chain_unreachable".into())),
+                "{label}: the verdict MUST NOT say whether this peer holds the root (G7-c)"
+            );
         }
+
+        let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let h = cold_handler(store);
+        let params = make_install_params("app/handler", "process", cap_hash, None, None);
+        let ctx = make_install_ctx(
+            a,
+            &path,
+            params,
+            [(cap_hash, child.clone()), (root.content_hash, root.clone())].into(),
+        );
+        assert_eq!(
+            h.handle(&ctx).await.unwrap().status,
+            STATUS_OK,
+            "CONTROL: the root carried, the installer is found at it"
+        );
     }
 
     /// ⛔ `abandon` of a suspended continuation that cannot be read: `404

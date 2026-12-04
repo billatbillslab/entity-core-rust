@@ -98,11 +98,32 @@ use crate::WireError;
 /// (`ROUTING-2026-10-01-b`): cheap to send, fatal to receive, and reachable
 /// pre-authentication.
 ///
-/// 128 is far above any legitimate frame — the deepest shape the protocol
-/// defines is an envelope → `included` → entity → `data` → a handler's own
-/// nesting, which is single digits — and far below the ~10k frames that
-/// threaten an 8 MiB stack.
-pub(crate) const MAX_DEPTH: usize = 128;
+/// ⛔ **64, §4.10(d)'s recommended default, and THIS IS OUR DECLARED BOUND**
+/// (`-41-B` G1-d, 2026-11-30). It was 128 and declared nowhere, so a checker
+/// that reads the table (64) sent a 65-deep `authenticate` that we answered as
+/// ordinary traffic. Matching the table is the declaration an outside checker
+/// can measure without being told a number. Legitimate frames are single
+/// digits deep — envelope → `included` → entity → `data` → a handler's own
+/// nesting — and 64 is far below the ~10k frames that threaten an 8 MiB stack.
+///
+/// ⚠ **Depth counts array, map and tag HEADS, the outermost being 1**
+/// (§4.10(d)); a scalar adds none. Both walkers carry a 0-based `depth` for
+/// the item they are at, so a container at `depth` d is at §4.10(d) depth
+/// `d + 1`, and the refusal is [`container_too_deep`].
+pub(crate) const MAX_DEPTH: usize = 64;
+
+/// The message every §4.10(d) refusal carries, so
+/// [`crate::is_nesting_bound_error`] can tell it from any other `CborDecode`
+/// without a new `WireError` variant (the enum is matched exhaustively
+/// downstream, and a variant is a breaking change).
+pub(crate) const NESTING_BOUND_MSG: &str = "CBOR nesting deeper than the §4.10(d) bound";
+
+/// A container or tag head (major 4, 5, 6) at 0-based `depth` exceeds the
+/// bound when its §4.10(d) depth, `depth + 1`, does.
+pub(crate) fn container_too_deep(major: u8, depth: usize) -> Option<WireError> {
+    (matches!(major, 4..=6) && depth + 1 > MAX_DEPTH)
+        .then(|| WireError::CborDecode(format!("{NESTING_BOUND_MSG} of {MAX_DEPTH}")))
+}
 
 /// Refuse any frame that is not canonical ECF — the whole class, at every
 /// position in the frame `[MUST]` (§1.11; ECF §9.2).
@@ -233,10 +254,13 @@ fn read_be(data: &[u8], offset: usize, n: usize) -> Result<u64, WireError> {
 fn walk(data: &[u8], offset: usize, depth: usize) -> Result<usize, WireError> {
     if depth > MAX_DEPTH {
         return Err(WireError::CborDecode(format!(
-            "CBOR nesting deeper than {MAX_DEPTH} levels"
+            "{NESTING_BOUND_MSG} of {MAX_DEPTH}"
         )));
     }
     let h = head(data, offset)?;
+    if let Some(e) = container_too_deep(h.major, depth) {
+        return Err(e);
+    }
     let after_head = offset + h.size;
 
     match h.major {

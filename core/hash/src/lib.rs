@@ -326,8 +326,22 @@ impl Hash {
     /// LEB128 format varint (multi-byte capable per v7.67 §5.4), looks up
     /// the digest length for the format, and is length-strict. Rejects the
     /// `0xFF` reservation and unallocated codes with `UnsupportedAlgorithm`.
+    ///
+    /// ⛔ **Malformed wins, whatever the code** (`-41-C` G9, `-41-B` G4 DRAFT
+    /// 6, §4.11): a format code with no digest after it (`h'00'`, `h'02'`,
+    /// `h'ff'`) does not decode, so it is `InvalidFormat` — never
+    /// `UnsupportedAlgorithm` or `ReservedFormat`, which a caller answers with
+    /// the named `400 unsupported_content_hash_format`. The format test reaches
+    /// only a hash that decodes. Every caller maps those two variants to the
+    /// named code and every other to its malformed code, so this is the one
+    /// place the order is decided.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, HashError> {
         let (format_value, consumed) = read_varint_u32(bytes)?;
+        if bytes.len() == consumed {
+            return Err(HashError::InvalidFormat(
+                "a format code with no digest does not decode".into(),
+            ));
+        }
         if format_value == HASH_ALGORITHM_RESERVED_FF as u32 {
             return Err(HashError::ReservedFormat(HASH_ALGORITHM_RESERVED_FF));
         }

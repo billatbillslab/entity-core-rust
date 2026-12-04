@@ -57,12 +57,13 @@ pub use session_proof::{
 pub use standing::stored_capability_verifies;
 pub use verify::{
     capability_path_for_scan, chain_validity, check_creator_authority, collect_authority_chain,
-    collect_chain_bundle, decode_execute_fields, is_revoked, minted_for, revocation_marker_path,
-    stored_authority_live_async, verify_capability_chain, verify_capability_chain_structure,
-    verify_request, verify_request_staged, verify_request_with_ctx, ChainWalkError,
-    CreatorAuthorityResult, DurableRevocationView, ExecuteFields, Issuance, IssuanceStep,
-    LocalPeer, PendingChecks, ReadAheadRevocationView, RevocationView, VerifiedRequest,
-    VerifyContext, MAX_CHAIN_DEPTH, REVOCATIONS_PREFIX,
+    collect_chain_bundle, decode_execute_fields, is_revoked, minted_for, persisted_chain_async,
+    revocation_marker_path, stored_authority_live_async, verify_capability_chain,
+    verify_capability_chain_structure, verify_request, verify_request_staged,
+    verify_request_with_ctx, ChainWalkError, CreatorAuthorityResult, DurableRevocationView,
+    ExecuteFields, Issuance, IssuanceStep, LocalPeer, PendingChecks, PersistedChain,
+    ReadAheadRevocationView, RevocationView, VerifiedRequest, VerifyContext, MAX_CHAIN_DEPTH,
+    REVOCATIONS_PREFIX,
 };
 
 #[derive(Debug, Error)]
@@ -1451,10 +1452,7 @@ mod tests {
         // A verifier reconstructing the chain from ONLY the bundle must find
         // the installer in-chain (single-sig granter of the leaf).
         let result =
-            check_creator_authority(&leaf.content_hash, &inst_id.content_hash, &bundle, |h| {
-                bundle.get(h).cloned()
-            })
-            .unwrap();
+            check_creator_authority(&leaf.content_hash, &inst_id.content_hash, &bundle).unwrap();
         assert!(
             result.found,
             "installer must be in-chain when verifying from the bundle alone"
@@ -1777,13 +1775,9 @@ mod tests {
         let local = Hash::compute("test", b"local-peer-identity");
         let grantee = Hash::compute("test", b"grantee-identity");
         let root = make_cap_entity(local, grantee, None);
-        let store: std::collections::HashMap<Hash, Entity> =
+        let included: std::collections::HashMap<Hash, Entity> =
             [(root.content_hash, root.clone())].into();
-        let included = std::collections::HashMap::new();
-        let res = check_creator_authority(&root.content_hash, &local, &included, |h| {
-            store.get(h).cloned()
-        })
-        .unwrap();
+        let res = check_creator_authority(&root.content_hash, &local, &included).unwrap();
         assert!(res.found);
         assert_eq!(res.chain.len(), 1);
     }
@@ -1796,16 +1790,12 @@ mod tests {
         let c = Hash::compute("test", b"C");
         let root = make_cap_entity(a, b, None);
         let child = make_cap_entity(b, c, Some(root.content_hash));
-        let store: std::collections::HashMap<Hash, Entity> = [
+        let included: std::collections::HashMap<Hash, Entity> = [
             (root.content_hash, root.clone()),
             (child.content_hash, child.clone()),
         ]
         .into();
-        let included = std::collections::HashMap::new();
-        let res = check_creator_authority(&child.content_hash, &b, &included, |h| {
-            store.get(h).cloned()
-        })
-        .unwrap();
+        let res = check_creator_authority(&child.content_hash, &b, &included).unwrap();
         assert!(res.found);
         assert_eq!(res.chain.len(), 2);
     }
@@ -1818,16 +1808,12 @@ mod tests {
         let stranger = Hash::compute("test", b"stranger");
         let root = make_cap_entity(a, b, None);
         let child = make_cap_entity(b, c, Some(root.content_hash));
-        let store: std::collections::HashMap<Hash, Entity> = [
+        let included: std::collections::HashMap<Hash, Entity> = [
             (root.content_hash, root.clone()),
             (child.content_hash, child.clone()),
         ]
         .into();
-        let included = std::collections::HashMap::new();
-        let res = check_creator_authority(&child.content_hash, &stranger, &included, |h| {
-            store.get(h).cloned()
-        })
-        .unwrap();
+        let res = check_creator_authority(&child.content_hash, &stranger, &included).unwrap();
         assert!(!res.found);
         // Chain still returned even when identity not found — caller decides
         // whether to use it (per proposal: persist only on found=true).
@@ -1842,35 +1828,41 @@ mod tests {
         let writer = Hash::compute("test", b"writer");
         let phantom = Hash::compute("test", b"fabricated-admin-cap");
         let leaf = make_cap_entity(writer, writer, Some(phantom));
-        let store: std::collections::HashMap<Hash, Entity> =
+        let included: std::collections::HashMap<Hash, Entity> =
             [(leaf.content_hash, leaf.clone())].into();
-        let included = std::collections::HashMap::new();
-        let err = check_creator_authority(&leaf.content_hash, &writer, &included, |h| {
-            store.get(h).cloned()
-        })
-        .unwrap_err();
+        let err = check_creator_authority(&leaf.content_hash, &writer, &included).unwrap_err();
         assert_eq!(err, ChainWalkError::Unreachable);
     }
 
+    /// ⛔ **G7 (`-41-B` DRAFT 6): a parent the request does not carry is
+    /// unreachable, whoever else holds it.** This row replaced
+    /// `..._resolver_composition`, which asserted the store fallback G7
+    /// removes (*"envelope first, store fallback"*): it found the writer in a
+    /// root only the store held. Re-taken, not ported: the same chain with the
+    /// root left out of `included` is `Unreachable` — the `404` that says
+    /// nothing about this peer's store. The wire half is go's G7-c and
+    /// `creator_authority_reads_no_store.rs`.
     #[test]
-    fn test_check_creator_authority_resolver_composition() {
-        // Resolver pattern: envelope first, store fallback.
+    fn test_check_creator_authority_an_uncarried_parent_is_unreachable() {
         let a = Hash::compute("test", b"A");
         let b = Hash::compute("test", b"B");
         let c = Hash::compute("test", b"C");
         let root = make_cap_entity(a, b, None);
         let child = make_cap_entity(b, c, Some(root.content_hash));
-        let envelope: std::collections::HashMap<Hash, Entity> =
+        let carried: std::collections::HashMap<Hash, Entity> =
             [(child.content_hash, child.clone())].into();
-        let store: std::collections::HashMap<Hash, Entity> =
-            [(root.content_hash, root.clone())].into();
-        let included = std::collections::HashMap::new();
-        let res = check_creator_authority(&child.content_hash, &a, &included, |h| {
-            envelope.get(h).cloned().or_else(|| store.get(h).cloned())
-        })
-        .unwrap();
-        assert!(res.found);
-        assert_eq!(res.chain.len(), 2);
+        assert_eq!(
+            check_creator_authority(&child.content_hash, &a, &carried).unwrap_err(),
+            ChainWalkError::Unreachable,
+            "the root is not carried, so the chain does not reach the writer"
+        );
+        let mut both = carried.clone();
+        both.insert(root.content_hash, root.clone());
+        let res = check_creator_authority(&child.content_hash, &a, &both).unwrap();
+        assert!(
+            res.found,
+            "CONTROL: carried, the writer is found at the root"
+        );
     }
 
     /// The error-entity payload itself must be well-formed CBOR with the

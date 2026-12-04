@@ -3828,12 +3828,26 @@ impl PeerContext {
         let handler = handler.into();
         let operation = operation.into();
         async move {
+            // ⛔ **Each capability is carried WITH ITS CHAIN** (`-41-B` G7,
+            // E2): the receiver walks an embedded capability's chain from
+            // what the request carries and nothing else, so a leaf carried
+            // alone is `404 chain_unreachable` there whenever it has a parent.
             for h in carry {
                 if opts.included.iter().any(|e| e.content_hash == h) {
                     continue;
                 }
                 match shared.content_store.load(&h).await {
-                    Ok(Some(entity)) => opts.included.push(entity),
+                    Ok(Some(entity)) => {
+                        for e in carried_chain(&shared, entity).await? {
+                            if !opts
+                                .included
+                                .iter()
+                                .any(|x| x.content_hash == e.content_hash)
+                            {
+                                opts.included.push(e);
+                            }
+                        }
+                    }
                     Ok(None) => {}
                     Err(e) => {
                         return Err(SdkError::HandlerError(format!(
@@ -3859,6 +3873,37 @@ impl PeerContext {
     }
 
     // -- L1: Dispatched tree operations (async, capability-checked) --
+}
+
+/// `leaf` and the chain a receiver needs to verify it: every link, each
+/// granter's and grantee's `system/peer`, and the signatures bound over the
+/// links, read from THIS peer's store, which holds them (`-41-B` G7: a
+/// receiver reads a request's chain from what it carries, and nothing else;
+/// the sender carries it, §5.8). A capability whose chain this peer cannot
+/// walk is carried alone, and the receiver refuses it as it would.
+pub(crate) async fn carried_chain(
+    shared: &std::sync::Arc<entity_peer::PeerShared>,
+    leaf: Entity,
+) -> Result<Vec<Entity>, SdkError> {
+    let leaf_hash = leaf.content_hash;
+    let seed: std::collections::HashMap<Hash, Entity> = [(leaf_hash, leaf.clone())].into();
+    #[allow(clippy::disallowed_methods)]
+    let walked =
+        entity_store::load_for_sync_walk(shared.content_store.as_ref(), &seed, |resolve| {
+            entity_protocol::collect_chain_bundle(&leaf_hash, resolve, |p| {
+                shared.location_index.get(p)
+            })
+        })
+        .await
+        .map_err(|e| SdkError::HandlerError(format!("the capability's chain: {e}")))?;
+    let mut carried: Vec<Entity> = match walked {
+        Ok(bundle) => bundle.into_values().collect(),
+        Err(_) => Vec::new(),
+    };
+    if !carried.iter().any(|e| e.content_hash == leaf_hash) {
+        carried.push(leaf);
+    }
+    Ok(carried)
 }
 
 /// `PeerContext` as the outer-caller / cross-peer side of the

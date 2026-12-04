@@ -73,11 +73,27 @@ fn is_uint(v: &ciborium::Value) -> bool {
         .unwrap_or(false)
 }
 
-/// A `system/hash` is **always a 33-byte CBOR bstr** (`algorithm || digest`) —
+/// A `system/hash` is **always a CBOR bstr** (`format varint || digest`) —
 /// never a record and never a map (§4.5's bstr extension overrides §2.8).
+///
+/// ⛔ **`-41-B` G4 (DRAFT 4–6): member types judges whether a hash DECODES,
+/// whatever its format.** A hash under a format this peer does not run decodes
+/// (a code and a digest), so it passes here and is refused **named**, `400
+/// unsupported_content_hash_format`, at the step that resolves it — `author`
+/// at the signature step, `capability` at the chain step. Refusing it here was
+/// `400 invalid_request`, which no sentence of `0.8.3.41` gives. A hash that
+/// does not decode (`h''`, `h'02'`, a wrong width under a run format) is still
+/// refused here: malformed wins (`Hash::from_bytes`).
 fn is_hash(v: &ciborium::Value) -> bool {
     v.as_bytes()
-        .map(|b| Hash::from_bytes(b).is_ok())
+        .map(|b| {
+            matches!(
+                Hash::from_bytes(b),
+                Ok(_)
+                    | Err(entity_hash::HashError::UnsupportedAlgorithm(_)
+                        | entity_hash::HashError::ReservedFormat(_))
+            )
+        })
         .unwrap_or(false)
 }
 
