@@ -11,6 +11,40 @@ commit; that is provenance, not session narration).
 **An entry that could become a check SHOULD become one — and is then deleted
 from here.** Memory is where a finding waits while it is still only prose.
 
+## What the outside measurement sees that a green local suite cannot
+
+- **Four of five defects in one build were in code that was green, reviewed and covered by
+  passing tests written minutes earlier.** *(Ratified: a second shape of the
+  cohort-blindness class, 2026-10-07, building step 1 of the post-`0.8.3.25` proposal.)* Step 1 of the post-`0.8.3.25` proposal
+  went from 19 F to 0 F only after `validate-complete.sh rust` ran twice; the first run
+  measured 15 F, of which **10 rows were regressions the build had introduced**. The five
+  causes, each with why nothing here could see it:
+
+  | cause | why the local suite was blind |
+  |---|---|
+  | `is_revoked` runs **before** §6.5's signature ingest, so a multi-granter root's signatures were not bound yet and the count read it as revoked | the ordering is a property of the **dispatcher**; every unit test hands `is_revoked` a store that already holds everything |
+  | a hand-rolled `params` decoder read a shape the sibling does not send | **the fixture was wrong the same way**, so encoder and decoder agreed — the canonical instance of `AGENTS.md`'s *"same-side round-trip tests pass with the wrong shape too"* |
+  | a guard that evaluated to a constant (see `TESTING-AND-EVIDENCE.md`) | the row that drives its own subject passes under both readings |
+  | `tree:put` straight at a signature slot bypassed the S-10 choke point | the choke point and its nine tests were green; the sixth way in was an ordinary tree write with a capability |
+  | S-13's `constraint_keys` is owed by **compiled** handlers, which have no stored manifest | the item's text says *"the stored `system/handler`"*, and a registry-resolved built-in has none |
+
+  ⭐ **The pattern across all five: each was a property of a SEAM** — dispatch ordering, an
+  encoder/decoder pair, a collection's indexing, a write path, a resolution source — and a
+  unit test that owns both sides of a seam cannot measure it. Enforcement: for a wire-shape
+  or authority change, the measurement is the sibling's validator and nothing else counts;
+  and **run it before you believe a green suite**, not after.
+
+- **Measure with `-category` first, not with the full script.** *(Same day.)*
+  `validate-peer -addr <a> -category security` is ~12 ms against ~70 s for
+  `validate-complete.sh`, gives the same per-arm detail line, and does not hold the
+  fixed ports another seat may be waiting for. With `peer-manager start --name <n> --type
+  rust --debug` and `peer-manager logs <n>`, a `tracing::debug!` at each arm of a refusal
+  predicate turns *"the row is red"* into *"the predicate declined at step 1 because the
+  params did not decode"* in one cycle. ⚠ **A predicate that returns "not applicable" and a
+  predicate that was never written produce the identical observable**, so a declined arm
+  that logs nothing costs a whole measurement cycle to distinguish — which is what it cost
+  here. The full nine-pass run is for the *claim*, not for the *search*.
+
 ## A ledger's adjective is not a severity
 
 - **A ledger's description of an item is not evidence about its severity — a "one-line

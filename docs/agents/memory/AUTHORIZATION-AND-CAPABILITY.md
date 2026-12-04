@@ -11,6 +11,40 @@ commit; that is provenance, not session narration).
 **An entry that could become a check SHOULD become one — and is then deleted
 from here.** Memory is where a finding waits while it is still only prose.
 
+## An alternative authorization case has to be decided BEFORE the ordinary one
+
+- **An authorization fork placed after the ordinary checks is code that never runs, and
+  its tests pass if they drive only the ordinary case.** *(Candidate: bit us once, 2026-10-07, building S-7
+  case (b); the gate is `revocation_case_b.rs`.)* S-7 case (b) — *a granter may revoke a link it granted, with no
+  capability* — is decided **from the request's form**, before verification. The ordinary
+  §5.2 path checks `grantee == author` and the target's expiry, and **either one refuses a
+  granter's revoke first**: a delegator is not the grantee of the link it granted, and
+  revoking an already-expired link is the common real case. `entity-core-go` hit this at
+  its own seat and said so (`-07-c` §3.1). Enforcement: `revocation_case_b.rs`'s
+  `a_granter_may_revoke_an_expired_link` is the row that reddens on a fork placed late;
+  the stranger and holder-own-token rows are the controls that stop the fork becoming
+  *"every revoke is case (b)"*.
+
+- **A verdict established in one layer must be CARRIED to the next, or the layer above
+  overrules it silently.** *(Same day.)* Case (b) needs no capability, so the
+  dispatcher's `check_permission` must be skipped — and the `capability` a case-(b) revoke
+  carries is the **target**, not an authority, so running the ordinary scope check against
+  it asks whether the revoked link grants `system/capability:revoke` and answers `403
+  capability_denied`. ⚠ **That is the identical observable to never having implemented
+  case (b)**, which is why `VerifiedRequest::case_b_revoke` exists as one bit rather than
+  as a re-derivation: a second copy of a predicate is a second predicate.
+
+- **"Any other failure is `403 capability_denied`" is a statement about the CODE, not only
+  the verdict.** *(Same day, measured by go.)* A revoke carried in case (b)'s form that
+  case (a) then refuses was answering whichever ordinary check failed first — `401
+  unresolvable_grantee` for a constituent revoking below a K-of-N root. The refusal was
+  right, the link survived, every security property held, and the only thing broken was
+  the branch the caller takes. **A wrong-but-legal code is the expensive half**: it reads
+  as conformant at every seat and no token census can see it. Enforcement: the case-(a)
+  tail normalizes its error when the request had case-(b) carriage — **and it is not a
+  blanket refusal on form**, because a holder presenting its own token is still authorized
+  at 200.
+
 ## What a guard's own comment owes, and content-addressed keys
 
 - **A guard's own comment is an INVENTORY of the checks it owes — read it as a checklist

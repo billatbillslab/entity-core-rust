@@ -25,24 +25,20 @@ use std::collections::BTreeMap;
 
 use entity_crypto::TYPE_PEER;
 use entity_entity::{Entity, TYPE_SIGNATURE};
-use entity_hash::{invariant_signature_path, Hash};
+use entity_hash::Hash;
 use entity_store::{ContentStore, LocationIndex};
-use entity_types::{PeerData, SignatureData};
+use entity_types::SignatureData;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum IngestError {
-    /// V7 §6.5 — path conflict (existing binding has different
-    /// content_hash). MUST surface as status 400 and short-circuit
-    /// dispatch.
-    #[error(
-        "signature_path_conflict: path={path} existing={existing_hex} incoming={incoming_hex}"
-    )]
-    SignaturePathConflict {
-        path: String,
-        existing_hex: String,
-        incoming_hex: String,
-    },
+    // ⛔ **`SignaturePathConflict` is DELETED with the rule it reported**
+    // (S-10; §5's removal rule). §6.5's *"on path conflict … return
+    // `IngestError::SignaturePathConflict` (rejects the envelope with status
+    // 400, no handler dispatch)"* made an attacker's squatted slot a denial of
+    // service on every later envelope carrying the genuine signature. S-10
+    // resolves a collision by **verification** instead, so there is no
+    // conflict left to report and `signature_path_conflict` is a retired code.
     /// V7 §6.5 — transient I/O during content_store.put or entity_tree.put.
     /// MUST surface as status 500 and short-circuit dispatch.
     #[error("ingest_io_error: {0}")]
@@ -84,7 +80,27 @@ pub fn ingest_envelope_signatures(
         }
     }
 
-    // Phase 2: persist + bind each signature at its canonical path.
+    // Phase 2: **verify**, then persist + bind, each signature at its
+    // canonical path.
+    //
+    // ⛔ **S-10 changed what this loop does, and deleted its conflict error
+    // `[MUST]`** (post-`0.8.3.25`, §3.5 *Signature storage*). It used to bind
+    // first-writer-wins and refuse a second, different binding with
+    // `IngestError::SignaturePathConflict` → `400`. Both halves were wrong:
+    //
+    // - **binding without verifying** let any peer that learned a target hash
+    //   plant junk in a signer's slot and *suppress the genuine signature* —
+    //   and once statements count only when signed, suppressing a signed
+    //   revocation revives what it revoked;
+    // - **refusing the conflict** then made the attacker's junk a denial of
+    //   service on the whole envelope: the genuine signature arrived, hit the
+    //   squatted slot, and the request was refused `400`.
+    //
+    // S-10 resolves the collision by verification instead: *a slot holding a
+    // signature that does not verify is reclaimed by one that does; a verified
+    // binding is never displaced.* There is no conflict left to report, so
+    // `SignaturePathConflict` is gone and `signature_path_conflict` is a
+    // retired code.
     let mut count = 0;
     for entity in included.values() {
         if entity.entity_type != TYPE_SIGNATURE {
@@ -92,12 +108,7 @@ pub fn ingest_envelope_signatures(
         }
         let sig = match SignatureData::from_entity(entity) {
             Ok(s) => s,
-            // Malformed signature entity in included — skip silently.
-            // verify_request already structurally validated included
-            // entities; SignatureData decode failure here means the
-            // signer/target encoding is non-standard. Per spec §6.5 the
-            // ingestion is best-effort on signature parse; conflict is
-            // the only fail-closed condition.
+            // A malformed signature entity is not a statement; skip it.
             Err(_) => continue,
         };
         // ⛔ **The envelope's OWN signature is not ingested `[MUST]` (§6.5,
@@ -113,84 +124,33 @@ pub fn ingest_envelope_signatures(
         if root_content_hash == Some(sig.target) {
             continue;
         }
-        // Resolve signer → peer_id via the identity entity. Try local
-        // store first (already-known signers); fall back to envelope.
-        let identity_entity = match content_store.get(&sig.signer) {
-            Some(e) => e,
-            None => match included.get(&sig.signer) {
-                Some(e) => {
-                    content_store
-                        .put(e.clone())
-                        .map_err(|err| IngestError::Io(err.to_string()))?;
-                    e.clone()
-                }
-                // Signer identity not findable → cannot bind. Skip per
-                // spec §6.5 algorithm ("if signer_identity is null:
-                // continue ; cannot bind; skip").
-                None => continue,
-            },
-        };
-        if identity_entity.entity_type != TYPE_PEER {
-            continue;
+        // ⭐ **One rule, one implementation** (`entity_handler::signature_bind`).
+        // go's lesson from building S-10: *"Put it where every bind passes, not
+        // only at ingest."* This is the wire path; the five in-tree sites call
+        // the same function, and `signature_bind_sites.rs` is the gate that
+        // keeps a sixth from appearing beside it.
+        let outcome = entity_handler::bind_verified_signature(
+            entity,
+            content_store,
+            location_index,
+            // §5.1's convention, which §6.5's ingest shares: store-first, then
+            // this envelope's `included` — the signer's identity routinely
+            // arrives in the same envelope as the signature.
+            |h| content_store.get(h).or_else(|| included.get(h).cloned()),
+        );
+        if outcome.bound_something() {
+            count += 1;
         }
-        let peer_id = match peer_id_from_identity_entity(&identity_entity) {
-            Some(p) => p,
-            None => continue,
-        };
-        let sig_hash = entity.content_hash;
-        if !content_store.has(&sig_hash) {
-            content_store
-                .put(entity.clone())
-                .map_err(|e| IngestError::Io(e.to_string()))?;
-        }
-        let path = invariant_signature_path(&peer_id, &sig.target);
-        if let Some(existing) = location_index.get(&path) {
-            if existing != sig_hash {
-                return Err(IngestError::SignaturePathConflict {
-                    path,
-                    existing_hex: hex_segment(&existing),
-                    incoming_hex: hex_segment(&sig_hash),
-                });
-            }
-            continue;
-        }
-        location_index.set(&path, sig_hash);
-        count += 1;
     }
     Ok(count)
-}
-
-/// Lowercase hex of the full `system/hash` byte sequence (algorithm
-/// prefix + digest). Thin alias over the single-source `Hash::to_hex`
-/// (V7 §3.5 v7.45); retained only for the diagnostic `*_hex` error
-/// fields below. Path construction goes through `invariant_signature_path`.
-fn hex_segment(h: &Hash) -> String {
-    h.to_hex()
-}
-
-/// Recover the canonical `peer_id` (Base58 PeerID string) from a
-/// `system/peer` entity for signature-path binding.
-///
-/// Derives `(public_key, key_type)` → canonical PeerID via the SAME
-/// [`PeerData::canonical_peer_id`] the verify-side chain-bundle collector
-/// uses ([`entity_protocol::collect_chain_bundle`]). Store-side and
-/// lookup-side MUST agree on the form, else the bound path and the queried
-/// path diverge and the signature is silently dropped from the bundle.
-///
-/// The pre-v7.67 implementation hand-decoded the entity and fell back to a
-/// hardcoded `[u8; 32]` Ed25519 public key, which returned `None` for an
-/// Ed448 signer's 57-byte key — so Ed448-granted cap-chain signatures were
-/// never bound, and any cross-peer dispatch whose authority chain rooted at
-/// an Ed448 peer failed verification with `missing signature`.
-fn peer_id_from_identity_entity(entity: &Entity) -> Option<String> {
-    PeerData::from_entity(entity).ok()?.canonical_peer_id()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use entity_crypto::Keypair;
+    use entity_crypto::{Ed448Keypair, Keypair};
     use entity_ecf::{text, to_ecf, Value};
+    use entity_hash::invariant_signature_path;
     use entity_store::{MemoryContentStore, MemoryLocationIndex};
     use std::sync::Arc;
 
@@ -199,7 +159,7 @@ mod tests {
         let sig_data = SignatureData {
             target,
             signer,
-            algorithm: "ed25519".into(),
+            algorithm: kp.key_type().label().to_string(),
             signature: sig_bytes.to_vec(),
         };
         sig_data.to_entity().unwrap()
@@ -219,25 +179,20 @@ mod tests {
         included.insert(sig_entity.content_hash, sig_entity);
         let n = ingest_envelope_signatures(None, &included, cs.as_ref(), li.as_ref()).unwrap();
         assert_eq!(n, 1);
-        let path = format!(
-            "/{}/system/signature/{}",
-            kp.peer_id(),
-            hex_segment(&target)
-        );
+        let path = invariant_signature_path(kp.peer_id().as_str(), &target);
         assert!(li.get(&path).is_some(), "signature bound at canonical path");
     }
 
     /// v7.67 Phase 2 regression: an Ed448 signer's `system/peer` entity
-    /// carries a 57-byte public key. The signature MUST bind at the
+    /// carries a 57-byte public key, and the signature MUST bind at the
     /// canonical Ed448 PeerID (SHA-256-form) path — the same form
-    /// `collect_chain_bundle` queries. Pre-fix, `peer_id_from_identity_entity`
+    /// `collect_chain_bundle` queries. Pre-fix, the peer-id derivation
     /// hand-decoded the entity into a `[u8; 32]` and returned `None` for the
-    /// 57-byte key, so the signature was silently never bound and any
-    /// cross-peer authority chain rooted at an Ed448 peer failed remote
+    /// 57-byte key, so Ed448-granted chain signatures were silently never
+    /// bound and any cross-peer chain rooted at an Ed448 peer failed remote
     /// verification with `missing signature`.
     #[test]
     fn ingest_binds_ed448_signer_at_canonical_path() {
-        use entity_crypto::Ed448Keypair;
         let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
         let kp = Ed448Keypair::from_seed(&[7u8; 57]).unwrap();
@@ -262,14 +217,7 @@ mod tests {
             n, 1,
             "Ed448 signature MUST bind (was silently dropped pre-fix)"
         );
-
-        // Path uses the canonical SHA-256-form PeerID — the exact form the
-        // verify-side chain-bundle collector derives via canonical_peer_id().
-        let path = format!(
-            "/{}/system/signature/{}",
-            kp.peer_id(),
-            hex_segment(&target)
-        );
+        let path = invariant_signature_path(kp.peer_id().as_str(), &target);
         assert!(
             li.get(&path).is_some(),
             "Ed448 signature bound at canonical SHA-256-form path"
@@ -310,8 +258,21 @@ mod tests {
         assert!(cs.get(&id_hash).is_some());
     }
 
+    /// ⛔ **S-10 replaced `ingest_fails_closed_on_path_conflict`, and the
+    /// replacement asserts the opposite outcome `[MUST]`** (§5's removal rule).
+    ///
+    /// That test planted a foreign hash at a signer's canonical path and
+    /// asserted the genuine signature's arrival was `IngestError::SignaturePathConflict`
+    /// → **`400`, envelope rejected, no handler dispatch**. §6.5 did say so,
+    /// and S-10 names it a defect twice over: the squatted slot *suppresses
+    /// the genuine signature*, and refusing the conflict turns the squat into
+    /// a **denial of service on every later envelope** carrying it.
+    ///
+    /// *"A slot holding a signature that does not verify is reclaimed by one
+    /// that does."* So the genuine signature now **takes the slot**, and the
+    /// envelope is admitted.
     #[test]
-    fn ingest_fails_closed_on_path_conflict() {
+    fn a_squatted_slot_is_reclaimed_by_the_genuine_signature_rather_than_refused() {
         let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
         let kp = Keypair::from_seed([45u8; 32]);
@@ -319,27 +280,65 @@ mod tests {
         let id_hash = id_entity.content_hash;
         cs.put(id_entity).unwrap();
         let target = Hash::zero();
-        let path = format!(
-            "/{}/system/signature/{}",
-            kp.peer_id(),
-            hex_segment(&target)
-        );
-        // Pre-bind a different hash at the canonical path.
+        let path = invariant_signature_path(kp.peer_id().as_str(), &target);
+
+        // The squat: an entity that is not a verifying signature by this
+        // signer, at this signer's slot.
         let bogus = Entity::new(
             "system/error",
             to_ecf(&Value::Map(vec![(text("x"), text("y"))])),
         )
         .unwrap();
-        let bogus_hash = bogus.content_hash;
-        cs.put(bogus).unwrap();
-        li.set(&path, bogus_hash);
-        // Now ingest the real signature → conflict.
+        cs.put(bogus.clone()).unwrap();
+        li.set(&path, bogus.content_hash);
+
         let sig_entity = build_signed(target, &kp, id_hash);
+        let sig_hash = sig_entity.content_hash;
         let mut included: BTreeMap<Hash, Entity> = BTreeMap::new();
-        included.insert(sig_entity.content_hash, sig_entity);
-        let err =
-            ingest_envelope_signatures(None, &included, cs.as_ref(), li.as_ref()).unwrap_err();
-        assert!(matches!(err, IngestError::SignaturePathConflict { .. }));
+        included.insert(sig_hash, sig_entity);
+
+        let n = ingest_envelope_signatures(None, &included, cs.as_ref(), li.as_ref())
+            .expect("S-10: a squatted slot is no longer an error — the envelope is admitted");
+        assert_eq!(n, 1);
+        assert_eq!(
+            li.get(&path),
+            Some(sig_hash),
+            "the genuine signature reclaimed the slot"
+        );
+    }
+
+    /// The other half: a signature that does **not** verify binds nothing, so
+    /// the slot stays available to the genuine one.
+    #[test]
+    fn a_signature_that_does_not_verify_is_not_bound_by_ingest() {
+        let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let kp = Keypair::from_seed([46u8; 32]);
+        let id_entity = kp.peer_entity().unwrap();
+        let id_hash = id_entity.content_hash;
+        cs.put(id_entity).unwrap();
+        let target = Hash::zero();
+
+        let junk = SignatureData {
+            target,
+            signer: id_hash,
+            algorithm: "ed25519".into(),
+            signature: vec![0x5a; 64],
+        }
+        .to_entity()
+        .unwrap();
+        let mut included: BTreeMap<Hash, Entity> = BTreeMap::new();
+        included.insert(junk.content_hash, junk.clone());
+
+        let n = ingest_envelope_signatures(None, &included, cs.as_ref(), li.as_ref()).unwrap();
+        assert_eq!(n, 0, "nothing verified, nothing bound");
+        assert!(li
+            .get(&invariant_signature_path(kp.peer_id().as_str(), &target))
+            .is_none());
+        assert!(
+            !cs.has(&junk.content_hash),
+            "nor is it persisted — storage an attacker chose for us"
+        );
     }
 
     /// §6.5 / 0.8.3.18 `[MUST]` — **the envelope's own signature is not
@@ -357,7 +356,7 @@ mod tests {
     fn the_envelopes_own_signature_is_not_bound_and_an_included_cap_signature_still_is() {
         let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
-        let kp = Keypair::from_seed([46u8; 32]);
+        let kp = Keypair::from_seed([47u8; 32]);
         let id_entity = kp.peer_entity().unwrap();
         let id_hash = id_entity.content_hash;
         cs.put(id_entity).unwrap();
@@ -385,16 +384,8 @@ mod tests {
             .unwrap();
         assert_eq!(n, 1, "exactly one of the two signatures binds");
 
-        let own_path = format!(
-            "/{}/system/signature/{}",
-            kp.peer_id(),
-            hex_segment(&root_hash)
-        );
-        let cap_path = format!(
-            "/{}/system/signature/{}",
-            kp.peer_id(),
-            hex_segment(&cap_hash)
-        );
+        let own_path = invariant_signature_path(kp.peer_id().as_str(), &root_hash);
+        let cap_path = invariant_signature_path(kp.peer_id().as_str(), &cap_hash);
         assert!(
             li.get(&own_path).is_none(),
             "0.8.3.18: the envelope's own signature MUST NOT be bound in the tree"

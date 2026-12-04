@@ -460,6 +460,7 @@ fn build_ctx(
         bounds: None,
         is_external: false,
         reactive_trigger: false,
+        case_b_revoke: false,
         session_peer_id: None,
     }
 }
@@ -2332,7 +2333,7 @@ async fn pi5_process_attestation_emits_failure_observation_on_handler_failure() 
 // ===========================================================================
 
 #[tokio::test]
-async fn pi13_revoke_attestation_cascades_cap_and_signature() {
+async fn pi13_revoke_attestation_writes_a_marker_and_keeps_the_signature() {
     let mut h = Harness::new();
     h.add_peer("k1", 10);
     h.add_peer("k2", 11);
@@ -2400,14 +2401,41 @@ async fn pi13_revoke_attestation_cascades_cap_and_signature() {
     let revoke_result = handler.handle(&revoke_ctx).await.expect("revoke ok");
     assert_eq!(revoke_result.status, STATUS_OK, "revoke must succeed");
 
-    // PI-13: cap entity AND signature MUST be unbound.
+    // ⛔ **The MARKER is the revocation, and the signature STAYS `[MUST]`**
+    // (S-7, S-10; post-`0.8.3.25`).
+    //
+    // This test used to assert the opposite of its second half — *"revoke MUST
+    // cascade-unbind the cap signature"* — and that assertion was load-bearing
+    // under the old §5.1, where unbinding the cap's path WAS the revocation.
+    // S-7 deletes that rule (*"a missing or rebound path is not evidence
+    // either way"*), so a cascade that only unbinds **revokes nothing**, and
+    // S-7's `unregister` ruling settles the signature half: *"a signature is
+    // not authority (markers are), and an orphaned signature is harmless"*,
+    // while S-10 forbids displacing a verified binding at all.
+    //
+    // So the assertions invert: the marker must be there, and the signature
+    // must still be there. (`entity-core-go` `-06-g` §2.1 warned every seat
+    // that this exact test would have to change, and that nothing would notice
+    // if it did not: *"no existing test noticed until go added
+    // `TestRoleSweepWritesMarker_*`"*.)
     assert!(
-        h.location_index.get(&cap_path).is_none(),
-        "PI-13: revoke MUST cascade-unbind the cap entity"
+        h.location_index
+            .get(&entity_hash::revocation_marker_path(
+                &h.local_peer_id,
+                &cap_hash
+            ))
+            .is_some(),
+        "S-7: the identity cascade MUST write a revocation marker — unbinding the cap's \
+         path is not a revocation, and without the marker the cascade is a silent no-op"
     );
     assert!(
-        h.location_index.get(&sig_path).is_none(),
-        "PI-13: revoke MUST cascade-unbind the cap signature at the invariant pointer path"
+        h.location_index.get(&cap_path).is_none(),
+        "the index entry is still unbound — housekeeping, not the authority"
+    );
+    assert!(
+        h.location_index.get(&sig_path).is_some(),
+        "S-10: a verified signature binding is never displaced, and an orphaned \
+         signature is harmless"
     );
 }
 

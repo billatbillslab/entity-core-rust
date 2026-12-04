@@ -2021,7 +2021,7 @@ async fn register_replay_rejected() {
     let map = decode_result(&replay);
     assert_eq!(
         result_field(&map, "code").and_then(|v| v.as_text()),
-        Some("replay")
+        Some("replay_detected")
     );
 }
 
@@ -2902,7 +2902,7 @@ async fn renew_replay_same_nonce_rejected() {
     assert_eq!(replayed.status, 409);
     assert_eq!(
         result_field(&decode_result(&replayed), "code").and_then(|v| v.as_text()),
-        Some("replay")
+        Some("replay_detected")
     );
 }
 

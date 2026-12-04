@@ -29,7 +29,7 @@ use entity_handler::{
     error_entity, Handler, HandlerContext, HandlerError, HandlerResult, STATUS_BAD_REQUEST,
     STATUS_FORBIDDEN, STATUS_NOT_FOUND, STATUS_NOT_SUPPORTED, STATUS_OK,
 };
-use entity_hash::{invariant_signature_path, Hash};
+use entity_hash::Hash;
 use entity_store::{ContentStore, LocationIndex};
 use entity_types::{TYPE_ROLE, TYPE_ROLE_ASSIGN_RESULT, TYPE_ROLE_EXCLUDE_RESULT};
 
@@ -477,10 +477,37 @@ impl RoleHandler {
         Ok(unassign_result(&path, &revoked))
     }
 
+    /// ⛔ **S-7: every operation that revokes writes a marker `[MUST]`.**
+    ///
+    /// `EXTENSION-ROLE`'s unassign, exclude and re-derive are named in S-7's
+    /// list beside `revoke` and `EXTENSION-IDENTITY`'s cascade. Before this,
+    /// all three revoked **only by unbinding the token's path** — which the
+    /// *old* `is_revoked` honoured through the path-binding rule S-7 deletes.
+    /// So landing S-7's chain walk without this would have made every one of
+    /// them accept its request and revoke nothing, with the whole suite still
+    /// green (`entity-core-go` `-06-g` §2.1; it found the same four paths at
+    /// its own seat and nothing noticed until it added a marker test).
+    fn write_revocation_marker_for(&self, token: Hash, revoked_by: Option<Hash>) {
+        let expires_at = entity_handler::earliest_chain_expiry(&token, self.content_store.as_ref());
+        entity_handler::write_revocation_marker(
+            &self.local_peer_id,
+            &token,
+            revoked_by,
+            expires_at,
+            web_time::SystemTime::now()
+                .duration_since(web_time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+        );
+    }
+
     /// SI-5 + IA12: read the linkage entity for `(context, peer, role)`,
-    /// remove the bound role-derived cap at the R4 path, and remove the
-    /// linkage entity itself. Returns the revoked cap hash if a token
-    /// was actually unbound. Silent no-op if no linkage exists.
+    /// **write a revocation marker for the bound role-derived cap** (S-7),
+    /// unbind it at the R4 path, and remove the linkage entity itself. Returns
+    /// the revoked cap hash if a token was actually unbound. Silent no-op if no
+    /// linkage exists.
     fn revoke_via_linkage(
         &self,
         context: &str,
@@ -508,13 +535,15 @@ impl RoleHandler {
             peer_id_hex,
             &hex_segment(&link.token_hash),
         ));
+        // ⛔ **The MARKER is the revocation; the unbind is housekeeping.**
+        // S-7 deletes the path-binding rule, so removing `token_path` alone
+        // revokes nothing — see `write_revocation_marker_for`.
+        self.write_revocation_marker_for(link.token_hash, None);
         let removed = self.location_index.remove(&token_path);
-        // V7 §3.5 v7.44: the cap's signature is bound at the invariant
-        // pointer path (keyed by the cap hash) — unbind it there.
-        self.location_index.remove(&invariant_signature_path(
-            &self.local_peer_id,
-            &link.token_hash,
-        ));
+        // ⚠ **The signature is NOT unbound.** S-10: *a verified binding is
+        // never displaced*, and S-7's `unregister` ruling settles the question
+        // this site used to answer the other way — *"a signature is not
+        // authority (markers are), and an orphaned signature is harmless"*.
         self.location_index.remove(&link_path);
         removed
     }
@@ -674,10 +703,6 @@ impl RoleHandler {
             ),
         ]));
         let sig_entity = Entity::new(TYPE_SIGNATURE, sig_data).map_err(|e| e.to_string())?;
-        let sig_hash = self
-            .content_store
-            .put(sig_entity)
-            .map_err(|e| e.to_string())?;
 
         let cap_path = self.qualify(&path_role_derived_token(
             context,
@@ -693,10 +718,22 @@ impl RoleHandler {
         // signature path and delegates chain verification to V7, so the
         // invariant pointer is the sole canonical location; no sibling
         // copy (no Rust production reader; matches the Go reference).
-        self.location_index.set(
-            &invariant_signature_path(&self.local_peer_id, &cap_hash),
-            sig_hash,
-        );
+        // ⭐ **Through S-10's single choke point.** A site that calls
+        // `location_index.set()` at an `invariant_signature_path` directly is
+        // a site verify-before-bind does not reach — and go's build of S-10
+        // *"immediately refused four of go's own flows"*, each filing a
+        // signature under the wrong signer's pointer. `signature_bind_sites.rs`
+        // is the gate that keeps a new one from appearing.
+        if !entity_handler::bind_verified_signature(
+            &sig_entity,
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+            |h| self.content_store.get(h),
+        )
+        .counts()
+        {
+            return Err("role-derived cap signature did not verify at bind (S-10)".into());
+        }
 
         // SI-5 v1.6: write the linkage entity at the sibling subtree.
         let link = RoleDerivedTokenLinkData {
@@ -736,10 +773,11 @@ impl RoleHandler {
             peer_id_hex,
             &hex_segment(&cap_hash),
         ));
+        // A rollback the caller may already hold is a revocation, so it gets
+        // a marker too: the race this undoes is *the cap landed after an
+        // `:exclude` swept*, and by then it has been returned.
+        self.write_revocation_marker_for(cap_hash, None);
         self.location_index.remove(&cap_path);
-        // V7 §3.5 v7.44: signature lives at the invariant pointer path.
-        self.location_index
-            .remove(&invariant_signature_path(&self.local_peer_id, &cap_hash));
         if delete_link {
             let link_path = self.qualify(&path_role_derived_link(context, peer_id_hex, role_name));
             self.location_index.remove(&link_path);
@@ -1184,10 +1222,6 @@ impl RoleHandler {
                 ))
             }
         };
-        let sig_hash = match self.content_store.put(sig_entity) {
-            Ok(h) => h,
-            Err(e) => return Ok(error(STATUS_BAD_REQUEST, "store_failed", &e.to_string())),
-        };
 
         let cap_path = self.qualify(&path_role_derived_token(
             &context,
@@ -1198,10 +1232,26 @@ impl RoleHandler {
         // V7 §3.5 (v7.44 MUST): delegated role-derived caps are
         // transportable chain links — signature at the invariant pointer
         // path (sole canonical location; no sibling — matches Go).
-        self.location_index.set(
-            &invariant_signature_path(&self.local_peer_id, &cap_hash),
-            sig_hash,
-        );
+        // ⭐ **Through S-10's single choke point.** A site that calls
+        // `location_index.set()` at an `invariant_signature_path` directly is
+        // a site verify-before-bind does not reach — and go's build of S-10
+        // *"immediately refused four of go's own flows"*, each filing a
+        // signature under the wrong signer's pointer. `signature_bind_sites.rs`
+        // is the gate that keeps a new one from appearing.
+        if !entity_handler::bind_verified_signature(
+            &sig_entity,
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+            |h| self.content_store.get(h),
+        )
+        .counts()
+        {
+            return Ok(error(
+                STATUS_BAD_REQUEST,
+                "store_failed",
+                "delegated role-derived cap signature did not verify at bind (S-10)",
+            ));
+        }
 
         // PR-2 (SEC-2 atomicity, §6.6): post-issue exclusion re-check.
         // A concurrent `:exclude` against the delegate may have landed
@@ -1428,9 +1478,13 @@ impl RoleHandler {
                     .unwrap_or(false);
                 if let Some(h) = self.location_index.remove(&prior.path) {
                     if is_cap {
+                        // ⚠ **Re-derive writes `T_old`'s marker, and this is
+                        // the one easiest to miss**: the old token may be
+                        // **wider** than the one replacing it, so rebinding
+                        // without marking the predecessor leaves the wider
+                        // authority live (go `-06-g` §2.1).
+                        self.write_revocation_marker_for(h, None);
                         summary.revoked_token_hashes.push(h);
-                        self.location_index
-                            .remove(&invariant_signature_path(&self.local_peer_id, &h));
                     }
                 }
             }
@@ -1448,11 +1502,11 @@ impl RoleHandler {
         let entries = self.location_index.list(&prefix);
         let mut revoked = Vec::new();
         for entry in entries {
-            // Only count caps in the returned revoked list. Signatures live
-            // at the invariant pointer path (V7 §3.5 v7.44), not under this
-            // prefix, so each swept cap's sig is unbound there explicitly
-            // (orphaned sigs are harmless — chain validation gates on the
-            // cap path — but we clean up for tree hygiene, matching Go).
+            // Only count caps in the returned revoked list. Each swept cap
+            // gets a **marker** (S-7); its signature stays bound, because
+            // *"a signature is not authority (markers are), and an orphaned
+            // signature is harmless"* and S-10 forbids displacing a verified
+            // binding. This site used to unbind it "for tree hygiene".
             let is_cap = self
                 .content_store
                 .get(&entry.hash)
@@ -1460,9 +1514,8 @@ impl RoleHandler {
                 .unwrap_or(false);
             if let Some(h) = self.location_index.remove(&entry.path) {
                 if is_cap {
+                    self.write_revocation_marker_for(h, None);
                     revoked.push(h);
-                    self.location_index
-                        .remove(&invariant_signature_path(&self.local_peer_id, &h));
                 }
             }
         }

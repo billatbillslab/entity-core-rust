@@ -11,6 +11,33 @@ commit; that is provenance, not session narration).
 **An entry that could become a check SHOULD become one — and is then deleted
 from here.** Memory is where a finding waits while it is still only prose.
 
+## A second decoder for a shape that already has one
+
+- **An inline entity is decoded by `entity_wire::decode_entity` and by nothing else — a
+  hand-rolled read of `params.data` reads one of its forms and misses the others.**
+  *(Ratified: this is the second time — the first deleted
+  `decode_entity_from_value`; 2026-10-07, in `revoke_request_token`.)* S-7 case (b) needs the
+  `token` out of a `revoke`'s `params`, and the first implementation pulled `data` out as
+  a `bstr` from a `ciborium::Value` map. `entity-core-go` sends the form `decode_entity`
+  reads, so **three `security.revocation_by_granter_*` rows stayed `403 capability_denied`
+  while the predicate, its thirteen tests and its dispatcher bypass were all correct and
+  green.**
+
+  ⚠ **`core/protocol` had already written this lesson in its own margin**, two hundred
+  lines from the new defect: when `decode_entity_from_value` was deleted for being a
+  second decoder it left *"a helper that exists is a helper the next
+  decode-an-inline-entity site will reach for."* That next site reached for a hand-rolled
+  read instead. Enforcement: `grep -rn 'cbor_map_field_raw(.*"params"' --include=*.rs` —
+  every hit must be followed by `decode_entity`, never by a `Value` walk into `data`.
+
+- **A fixture that hand-builds a wire shape agrees with an implementation that hand-reads
+  it, and both can be wrong.** *(Same day.)* `revocation_case_b.rs` built `params` as
+  `{type, data, content_hash}` exactly as the implementation read it, and thirteen rows
+  passed over a predicate that never fired on a real wire. Enforcement: **a fixture goes
+  through the ENCODER (`entity_wire::encode_entity`, `cbor_map_set_raw`) and the
+  implementation through the DECODER.** Any other arrangement makes the test evidence
+  about itself.
+
 ## One representation carrying two meanings
 
 - **One representation carrying two meanings is the bug — split it so the distinction

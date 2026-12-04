@@ -393,6 +393,95 @@ pub fn invariant_signature_path(signer_peer_id: &str, target: &Hash) -> String {
     format!("/{}/system/signature/{}", signer_peer_id, target.to_hex())
 }
 
+// ---------------------------------------------------------------------------
+// S-7 / S-9 / S-14 — the grow-only reserved subtrees, and their paths
+// ---------------------------------------------------------------------------
+
+/// §5.1 `marker_exists` — revocation markers, the **sole revocation
+/// authority** under S-7 (post-`0.8.3.25`).
+pub const REVOCATIONS_PREFIX: &str = "system/capability/revocations/";
+
+/// S-7 rev 5 — a constituent's withdrawal of its own signature from a
+/// multi-granter root.
+pub const WITHDRAWALS_PREFIX: &str = "system/capability/withdrawals/";
+
+/// S-9 §7.7 — a key's own signed revocation.
+pub const PEER_REVOCATIONS_PREFIX: &str = "system/peer/revocations/";
+
+/// S-9 §7.7 — the operator's local deny entry.
+pub const PEER_DENY_PREFIX: &str = "system/peer/deny/";
+
+/// S-14 rev 5 — a counted succession; holding one revokes `from`.
+pub const PEER_SUCCESSIONS_PREFIX: &str = "system/peer/successions/";
+
+/// Every prefix S-7's grow-only reservation covers.
+///
+/// ⭐ **One home, and this crate is it, for the same reason
+/// [`invariant_signature_path`] lives here: bind and resolve cannot be allowed
+/// to drift.** Four layers read these strings — the location index's
+/// reservation (`core/store`), the revocation walk (`core/protocol`), the
+/// `revoke` handler (`extensions/capability`) and the revision/merge
+/// exclusions — and `core/hash` is the one crate all four already depend on.
+/// A second copy anywhere is a subtree that is reserved in one layer and open
+/// in another, which is a reservation with a hole rather than a typo.
+pub const GROW_ONLY_PREFIXES: &[&str] = &[
+    REVOCATIONS_PREFIX,
+    WITHDRAWALS_PREFIX,
+    PEER_REVOCATIONS_PREFIX,
+    PEER_SUCCESSIONS_PREFIX,
+];
+
+/// `/{peer}/system/capability/revocations/{hex(target)}` — §5.1's marker path.
+pub fn revocation_marker_path(local_peer_id: &str, target: &Hash) -> String {
+    format!(
+        "/{}/{}{}",
+        local_peer_id,
+        REVOCATIONS_PREFIX,
+        target.to_hex()
+    )
+}
+
+/// `/{peer}/system/capability/withdrawals/{hex(token)}/{hex(signer)}` (rev 5).
+pub fn withdrawal_path(local_peer_id: &str, token: &Hash, signer: &Hash) -> String {
+    format!(
+        "/{}/{}{}/{}",
+        local_peer_id,
+        WITHDRAWALS_PREFIX,
+        token.to_hex(),
+        signer.to_hex()
+    )
+}
+
+/// `/{peer}/system/peer/revocations/{hex(peer_entity)}` (S-9 §7.7).
+pub fn peer_revocation_path(local_peer_id: &str, peer_entity: &Hash) -> String {
+    format!(
+        "/{}/{}{}",
+        local_peer_id,
+        PEER_REVOCATIONS_PREFIX,
+        peer_entity.to_hex()
+    )
+}
+
+/// `/{peer}/system/peer/deny/{hex(peer_entity)}` (S-9 §7.7).
+pub fn peer_deny_path(local_peer_id: &str, peer_entity: &Hash) -> String {
+    format!(
+        "/{}/{}{}",
+        local_peer_id,
+        PEER_DENY_PREFIX,
+        peer_entity.to_hex()
+    )
+}
+
+/// `/{peer}/system/peer/successions/{hex(from)}` (S-14 rev 5).
+pub fn peer_succession_path(local_peer_id: &str, from: &Hash) -> String {
+    format!(
+        "/{}/{}{}",
+        local_peer_id,
+        PEER_SUCCESSIONS_PREFIX,
+        from.to_hex()
+    )
+}
+
 impl std::fmt::Debug for Hash {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Hash({})", self)
@@ -423,6 +512,12 @@ fn push_varint_u32(out: &mut Vec<u8>, mut value: u32) {
 /// LEB128 varint decoder for u32 (V7 §7.3 / v7.67 §5.4). Returns
 /// `(value, bytes_consumed)`. Multi-byte capable even though no current
 /// allocation exceeds `0x7F`.
+///
+/// ⛔ **One encoding per varint `[MUST]` (Y-2, post-`0.8.3.25` §3).** In a
+/// `content_hash` a non-minimal varint *"is not a hash: 400
+/// `invalid_request`"* — a format code with two encodings gives one content
+/// hash two byte strings, and every map key, invariant pointer and tree path
+/// keyed on `Hash::to_bytes` then has two spellings for one entity.
 fn read_varint_u32(bytes: &[u8]) -> Result<(u32, usize), HashError> {
     let mut value: u32 = 0;
     let mut shift: u32 = 0;
@@ -434,6 +529,14 @@ fn read_varint_u32(bytes: &[u8]) -> Result<(u32, usize), HashError> {
         }
         value |= ((b & 0x7F) as u32) << shift;
         if (b & 0x80) == 0 {
+            // Y-2: more than one byte and the final byte is `0x00` — the
+            // continuation bytes before it contributed nothing, so this is a
+            // second encoding of a value that already had one.
+            if consumed > 1 && b == 0x00 {
+                return Err(HashError::InvalidFormat(
+                    "non-minimal varint (final byte 0x00) — one encoding per varint (Y-2)".into(),
+                ));
+            }
             return Ok((value, consumed));
         }
         shift += 7;

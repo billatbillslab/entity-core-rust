@@ -56,6 +56,12 @@ pub const TYPE_CAP_PATH_SCOPE: &str = "system/capability/path-scope";
 pub const TYPE_CAP_ID_SCOPE: &str = "system/capability/id-scope";
 pub const TYPE_CAP_REQUEST: &str = "system/capability/request";
 pub const TYPE_CAP_REVOCATION: &str = "system/capability/revocation";
+/// S-7 rev 5 — a constituent's withdrawal of its own signature from a
+/// multi-granter root. **Its own type, not a `revocation`**: it removes one
+/// signature from a `threshold` count, never the token, so the two are read
+/// differently and a `system/capability/revocation` is never written at a
+/// withdrawal path.
+pub const TYPE_CAP_WITHDRAWAL: &str = "system/capability/withdrawal";
 /// Multi-sig granter helper (PROPOSAL-MULTISIG-CORE-PRIMITIVE §M2).
 pub const TYPE_CAP_MULTI_GRANTER: &str = "system/capability/multi-granter";
 /// Input to `system/capability:revoke` (V7 §3.6, §6.2).

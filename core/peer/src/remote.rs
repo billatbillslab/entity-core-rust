@@ -1038,6 +1038,32 @@ impl RemoteState {
         }
         false
     }
+
+    /// ⛔ **S-9 §7.7 — *"Binding a revocation, or a deny entry without
+    /// `before`, ends every session with that key"* `[MUST]`** (rev 4, L-10).
+    ///
+    /// Returns how many pooled endpoints were dropped.
+    ///
+    /// > *"its sessions close as truncated (§4.0), and a `connect:renew` from
+    /// > it is `401 peer_revoked`. A key that is revoked mid-session
+    /// > authenticates nothing more on that session than on a new one."*
+    ///
+    /// ⚠ **Both registries, and the asymmetry is the bug waiting to happen.**
+    /// `conns` holds endpoints we dialed and `inbound` holds §6.11(b) reentry
+    /// endpoints over connections dialed *at* us — a revoked key is as
+    /// dangerous on the one it opened as on the one we opened to it, and
+    /// clearing only the pool we happened to think of leaves the other live
+    /// with no symptom at all.
+    pub fn end_sessions_with(&self, peer_id: &str) -> usize {
+        let mut dropped = 0;
+        if self.conns.lock().unwrap().remove(peer_id).is_some() {
+            dropped += 1;
+        }
+        if self.inbound.lock().unwrap().remove(peer_id).is_some() {
+            dropped += 1;
+        }
+        dropped
+    }
 }
 
 /// Dial `addr`, perform the handshake, and rebind the result as the pooled
@@ -3241,6 +3267,7 @@ pub fn generate_deliver_token(
             max_delegation_depth: Some(0), // no delegation per INBOX §5.2
             max_delegation_ttl: None,
             no_delegation: Some(true),
+            unknown_keys: Vec::new(),
         }),
     };
 

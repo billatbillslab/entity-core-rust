@@ -521,8 +521,6 @@ fn write_handler_grant(
     ]));
     let sig_entity =
         Entity::new(entity_entity::TYPE_SIGNATURE, sig_data).map_err(|e| e.to_string())?;
-    let sig_hash = content_store.put(sig_entity).map_err(|e| e.to_string())?;
-
     location_index.set(grant_path, cap_hash);
 
     // ⛔ **Bind the signature at the §3.5 invariant-pointer path, or the grant is
@@ -542,10 +540,21 @@ fn write_handler_grant(
     // This mirrors `create_handler_grant` in `core/peer`, which has always bound
     // both — the two writers of the same tree shape had diverged, and only one of
     // them was exercised by a dispatch that checked.
-    location_index.set(
-        &entity_hash::invariant_signature_path(keypair.peer_id().as_str(), &cap_hash),
-        sig_hash,
-    );
+    // ⭐ Through S-10's choke point (`entity_handler::bind_verified_signature`),
+    // so verify-before-bind reaches this writer too. The two writers of this
+    // tree shape — here and `core/peer`'s `create_handler_grant` — had already
+    // diverged once (see above); routing both through one function is what
+    // stops them diverging again.
+    if !entity_handler::bind_verified_signature(
+        &sig_entity,
+        content_store.as_ref(),
+        location_index.as_ref(),
+        |h| content_store.get(h),
+    )
+    .counts()
+    {
+        return Err("handler grant signature did not verify at bind (S-10)".to_string());
+    }
     Ok(())
 }
 

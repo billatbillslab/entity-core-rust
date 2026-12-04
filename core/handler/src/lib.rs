@@ -7,6 +7,13 @@
 //! reviewed ceiling rather than a hard limit. See CLAUDE.md anti-pattern #1.
 //! Dispatch resolves handlers by longest prefix match.
 
+/// S-10's signature bind choke point — see [`signature_bind`].
+pub mod signature_bind;
+pub use signature_bind::{bind_verified_signature, signature_verifies, BindOutcome};
+/// S-7's *"every operation that revokes writes a marker"* — see [`revoke_marker`].
+pub mod revoke_marker;
+pub use revoke_marker::{earliest_chain_expiry, write_revocation_marker};
+
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
@@ -202,6 +209,41 @@ pub trait Handler: Send + Sync {
 
     /// Operations this handler supports.
     fn operations(&self) -> &[&str];
+
+    /// ⛔ **S-13 — the `constraints` keys this handler ENFORCES `[MUST]`**
+    /// (post-`0.8.3.25`; §5.6, §6.13's `constraint_keys`).
+    ///
+    /// A `constraints` key the target handler does not declare makes that
+    /// grant entry unreadable *for that handler*, so `check_permission` skips
+    /// it and tries the next. **Absent means none**, which is the default
+    /// here and correct for every handler that reads no constraints.
+    ///
+    /// ⚠ **This exists because the tree manifest is not always there, and the
+    /// gap was measured.** S-13 says *"the dispatcher reads it from the stored
+    /// `system/handler`"* — and a **compiled** built-in resolved from the
+    /// registry has no tree manifest at all (`ResolvedHandler::manifest` is
+    /// `None` for a registry-only resolution). So the declaration came back
+    /// empty for `system/query`, whose `max_results` and `type_scope` it has
+    /// always enforced, and four `entity-core-go` rows went red:
+    /// `query.deleg_add_constraint_key` (*"adding constraint key should be
+    /// valid"*, 403), `deleg_narrowed_ops_find`, `deleg_remove_allowance` and
+    /// `deleg_max_results_enforced`.
+    ///
+    /// **A compiled declaration satisfies S-13's rule for the same reason the
+    /// stored one does: neither is caller-supplied.** What the rule forbids is
+    /// reading the declaration out of a manifest *in the request*, which would
+    /// let a caller declare its own keys enforced. The dispatcher takes the
+    /// **union** of this and the stored manifest's: both are the peer's own
+    /// statement, they should agree, and a union fails toward availability
+    /// rather than silently narrowing a grant a handler does honour.
+    ///
+    /// ⚠ **If you add a `constraints.get("…")` read, add the key here in the
+    /// same edit** — a key enforced and not declared makes every grant
+    /// carrying it unusable at this handler, and the symptom is a `403` on a
+    /// capability that looks correct.
+    fn constraint_keys(&self) -> &[&str] {
+        &[]
+    }
 
     /// Internal scope declaring what this handler needs for its own operations (§6.9).
     ///
@@ -491,6 +533,27 @@ pub struct HandlerContext {
     /// says so in-band, rather than an impl inferring it from the dispatch
     /// path. Per-dispatch, not inherited onto the continuation's onward chain.
     pub reactive_trigger: bool,
+    /// ⛔ **S-7 case (b): the dispatcher decided this is a granter revoking a
+    /// link it granted `[MUST]`.**
+    ///
+    /// The handler needs it for two decisions it cannot make from
+    /// `capability_hash` alone, because in a case-(b) revoke that field is the
+    /// **target** rather than an authority:
+    ///
+    /// 1. whether to write a marker at all (case (a) is the operator's own
+    ///    revoke and takes a capability check; case (b) took none);
+    /// 2. whether the write is a **withdrawal** rather than a marker, which it
+    ///    is when the author is a constituent of a multi-granter root
+    ///    (rev 5: *"a constituent's case-(b) revoke whose target is the root
+    ///    writes a withdrawal, never a marker"*).
+    ///
+    /// ⚠ **This is a field on the reviewed-ceiling context, and it is here
+    /// rather than re-derived on purpose.** The handler *could* re-run the
+    /// chain predicate — and then the rule would have two implementations that
+    /// agree by coincidence, which is the defect this proposal's S-9, S-10 and
+    /// S-7 are each a different instance of. One bit carrying a verdict across
+    /// a layer is cheaper than a second copy of the verdict.
+    pub case_b_revoke: bool,
 }
 
 /// Why a §6.8 Level-2 path check refused.
@@ -684,6 +747,7 @@ impl HandlerContext {
             is_external: false,
             peer_root: false,
             reactive_trigger: false,
+            case_b_revoke: false,
         }
     }
 }
@@ -714,6 +778,9 @@ pub struct HandlerContextBuilder {
     is_external: bool,
     peer_root: bool,
     reactive_trigger: bool,
+    /// S-7 case (b) — see [`HandlerContext::case_b_revoke`]. Defaults false:
+    /// every dispatch but a granter's own revoke is case (a).
+    case_b_revoke: bool,
 }
 
 impl HandlerContextBuilder {
@@ -811,6 +878,12 @@ impl HandlerContextBuilder {
         self
     }
 
+    /// S-7 case (b) — see [`HandlerContext::case_b_revoke`].
+    pub fn case_b_revoke(mut self, v: bool) -> Self {
+        self.case_b_revoke = v;
+        self
+    }
+
     pub fn build(self) -> HandlerContext {
         HandlerContext {
             handler_grant: self.handler_grant,
@@ -835,6 +908,7 @@ impl HandlerContextBuilder {
             is_external: self.is_external,
             peer_root: self.peer_root,
             reactive_trigger: self.reactive_trigger,
+            case_b_revoke: self.case_b_revoke,
         }
     }
 }

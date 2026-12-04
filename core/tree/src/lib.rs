@@ -648,6 +648,30 @@ fn first_illegal_path_byte(path: &str) -> Option<u8> {
 
 fn build_partial_result(cr: CascadeResult) -> HandlerResult {
     use entity_ecf::{bool_val, text, Value};
+    // ⛔ **A pre-write rejection is NOT a partial success, and 207 was the
+    // wrong class for it** (C-1). `207 Multi-Status` says *the binding
+    // committed and some consumer did not finish*; `binding_committed: false`
+    // says *nothing happened*. The §3.2 depth bound is the live instance: it
+    // refuses before the write and used to answer `207` with a nested `500`,
+    // so a caller reading the status saw a partial write that never occurred.
+    //
+    // The halt carries its own status and code (`CascadeHalt::error_code` /
+    // `error_message`), and a rejection answers with **those**. Only the
+    // `rejected()` constructor sets `binding_committed: false`, so the two
+    // arms cannot drift: a consumer halt after a committed write still gets
+    // the 207 below.
+    if !cr.binding_committed {
+        if let Some(halt) = cr.consumers_halted.first().or(cr.consumers_errored.first()) {
+            let message = format!(
+                "write refused by {} at cascade depth {}",
+                halt.consumer_name, cr.cascade_depth
+            );
+            let detail = format!("{message}: {}", halt.error_message);
+            let entity = error_entity(&halt.wire_code, &detail)
+                .unwrap_or_else(|_| error_entity("internal_error", &detail).unwrap());
+            return HandlerResult::error(halt.error_code, entity);
+        }
+    }
     let halted_entries: Vec<Value> = cr
         .consumers_halted
         .iter()
@@ -657,7 +681,7 @@ fn build_partial_result(cr: CascadeResult) -> HandlerResult {
                 (
                     text("error"),
                     Value::Map(vec![
-                        (text("code"), text(&h.error_message)),
+                        (text("code"), text(&h.wire_code)),
                         (text("status"), Value::Integer(h.error_code.into())),
                     ]),
                 ),
@@ -1009,6 +1033,102 @@ impl TreeHandler {
         }
     }
 
+    /// S-10 at a §3.5 invariant signature pointer — `Some(refusal)` to refuse.
+    ///
+    /// Three ways a write here is refused, and the third is the one the rule
+    /// is named for:
+    ///
+    /// 1. the submitted entity is not a `system/signature` at all — the slot
+    ///    is an invariant pointer and holds nothing else;
+    /// 2. it does not verify against the signer the path names;
+    /// 3. the slot already holds a signature that **does** verify — *"a
+    ///    verified binding is never displaced"*.
+    ///
+    /// A slot holding something that does not verify is **reclaimed**, which
+    /// is why this is not the grow-only reservation.
+    #[allow(clippy::type_complexity)]
+    fn refuse_unverified_signature_write(
+        &self,
+        path: &str,
+        entity: &Entity,
+    ) -> Result<Option<HandlerResult>, HandlerError> {
+        // `/{peer_id}/system/signature/{hex}` — the only shape this applies to.
+        let Some(rest) = path.strip_prefix('/') else {
+            return Ok(None);
+        };
+        let Some((signer_pid, tail)) = rest.split_once('/') else {
+            return Ok(None);
+        };
+        let Some(target_hex) = tail.strip_prefix("system/signature/") else {
+            return Ok(None);
+        };
+        if target_hex.is_empty() || target_hex.contains('/') {
+            return Ok(None);
+        }
+
+        let refuse = |why: &str| -> Result<Option<HandlerResult>, HandlerError> {
+            Ok(Some(HandlerResult::error(
+                STATUS_FORBIDDEN,
+                error_entity("permission_denied", why)?,
+            )))
+        };
+
+        if entity.entity_type != entity_entity::TYPE_SIGNATURE {
+            return refuse(
+                "a §3.5 invariant signature pointer holds a system/signature and nothing                  else (S-10)",
+            );
+        }
+        let Ok(sig) = entity_types::SignatureData::from_entity(entity) else {
+            return refuse("the submitted system/signature does not decode (S-10)");
+        };
+
+        // The signer the PATH names must be the signer the signature claims,
+        // and the signature must verify against that key. Resolving the
+        // signer from the signature's own `signer` field and then deriving its
+        // peer-id is what ties the two together — a signature filed under
+        // another signer's pointer is go's F-1 class.
+        let Some(identity) = self.content_store.get(&sig.signer) else {
+            return refuse(
+                "the signature's signer identity is not resolvable, so the signature                  cannot be verified (S-10)",
+            );
+        };
+        let Ok(peer) = entity_types::PeerData::from_entity(&identity) else {
+            return refuse("the signature's signer is not a system/peer (S-10)");
+        };
+        if peer.canonical_peer_id().as_deref() != Some(signer_pid) {
+            return refuse(
+                "the signature's signer is not the peer whose invariant pointer this                  path is (§3.5, S-10)",
+            );
+        }
+        if !entity_handler::signature_verifies(&peer, &sig) {
+            return refuse(
+                "a signature is bound at its invariant pointer only after it verifies                  (S-10, §3.5)",
+            );
+        }
+
+        // *"A verified binding is never displaced."* A slot holding one that
+        // does NOT verify is reclaimed, so the check is on the occupant.
+        if let Some(existing) = self.location_index.get(path) {
+            if existing != entity.content_hash {
+                let occupant_verifies = self
+                    .content_store
+                    .get(&existing)
+                    .and_then(|e| entity_types::SignatureData::from_entity(&e).ok())
+                    .is_some_and(|occupant| {
+                        occupant.signer == sig.signer
+                            && occupant.target == sig.target
+                            && entity_handler::signature_verifies(&peer, &occupant)
+                    });
+                if occupant_verifies {
+                    return refuse(
+                        "this slot already holds a signature that verifies, and a                          verified binding is never displaced (S-10, §3.5)",
+                    );
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn handle_put(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         // §3.3 + §5.2's subject rule (0.8.2.20). `targets.first()` here was the
         // WRITE half of `F68`/`CP-12a` and the most expensive instance of it:
@@ -1124,6 +1244,24 @@ impl TreeHandler {
             };
 
             match outcome {
+                // ⛔ **A REFUSED remove is answered before the not-found arm**
+                // (S-7). The reservation's guard returns `(None, rejected)`,
+                // and `Ok((None, _))` below means *"nothing was bound"* — so
+                // without this arm a refused marker delete answered `404
+                // not_found` about an entry that is, in fact, bound and that
+                // the peer is refusing to unbind. Measured by
+                // `entity-core-go`'s `security.revocation_marker_delete_refused`
+                // as a WARN: *"marker delete refused and the token stays
+                // revoked, but answered 404; S-7 names 403
+                // permission_denied."*
+                //
+                // ⚠ **The behaviour was already right and only the code was
+                // wrong, which is the expensive half** — the token stayed
+                // revoked, so every security property held and the only thing
+                // broken was what a peer branches on.
+                Ok((None, cascade)) if !cascade.binding_committed => {
+                    Ok(build_partial_result(cascade))
+                }
                 Ok((Some(old_hash), cascade)) => {
                     tracing::debug!(path = %path, old_hash = %old_hash, "tree put: binding removed");
                     if !cascade.is_complete() {
@@ -1231,6 +1369,40 @@ impl TreeHandler {
                     _ => ("invalid_request", "entity is structurally invalid"),
                 };
                 return error_result(STATUS_BAD_REQUEST, code, &format!("{}: {}", what, e));
+            }
+
+            // ⛔ **S-10 at the `tree:put` path `[MUST]`** (post-`0.8.3.25`,
+            // §3.5 *Signature storage*).
+            //
+            // > *"A signature is bound at its invariant pointer only after it
+            // > verifies. A slot holding a signature that does not verify is
+            // > reclaimed by one that does; a verified binding is never
+            // > displaced."*
+            //
+            // ⚠ **This arm is here because `bind_verified_signature` was not
+            // enough, and the reason is go's own lesson arriving a second
+            // time.** Routing the *wire-ingest* path and the five in-tree
+            // minters through the choke point left a sixth way in:
+            // `tree:put` straight at `/{peer}/system/signature/{hex}`, which
+            // is an ordinary tree write any caller with a capability on the
+            // path can make. `entity-core-go`'s
+            // `security.signature_junk_does_not_suppress_genuine` drives
+            // exactly that and measured *"the junk signature displaced the
+            // verified one … (200)"* — **after** the choke point had landed.
+            //
+            // ⚠ **Why not at the location index, where the grow-only
+            // reservation lives?** Because a signature slot is **not**
+            // grow-only: S-10's reclaim is a legitimate overwrite, and
+            // deciding which overwrites are legitimate needs the content
+            // store, which `LocationIndex` does not have. So the lowest layer
+            // that can enforce this rule is the one holding both — here.
+            // ⚠ **Residual, stated rather than implied:** a path that writes
+            // the index directly without passing a handler (revision
+            // checkout/revert, merge) is not covered by this arm. Those are
+            // named in S-7's *"the reservation binds every write path"* list
+            // and are routed with this report.
+            if let Some(verdict) = self.refuse_unverified_signature_write(&path, &entity)? {
+                return Ok(verdict);
             }
 
             // Store and bind
@@ -2343,6 +2515,7 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
+            case_b_revoke: false,
         }
     }
 

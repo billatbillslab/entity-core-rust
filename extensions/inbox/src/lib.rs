@@ -450,6 +450,7 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
+            case_b_revoke: false,
         }
     }
 

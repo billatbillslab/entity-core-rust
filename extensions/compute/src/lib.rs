@@ -804,6 +804,15 @@ impl Handler for ComputeHandler {
     fn operations(&self) -> &[&str] {
         &["eval", "install", "uninstall"]
     }
+
+    /// S-13: `system/compute` is a nested constraint map
+    /// (`max_compute_operations`, `max_compute_depth`) this handler reads at
+    /// `extract_compute_constraints`. The declared key is the **container**,
+    /// because that is the key a grant entry carries — S-13's rule is keyed on
+    /// the container, never on the field inside it.
+    fn constraint_keys(&self) -> &[&str] {
+        &["system/compute"]
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1297,6 +1306,7 @@ mod entity_native_tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
+            case_b_revoke: false,
         }
     }
 
@@ -2049,6 +2059,7 @@ mod entity_native_tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
+            case_b_revoke: false,
         };
 
         let dispatch =

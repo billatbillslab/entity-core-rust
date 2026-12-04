@@ -663,6 +663,14 @@ impl Handler for QueryHandler {
     fn operations(&self) -> &[&str] {
         &["find", "count"]
     }
+
+    /// S-13: this handler enforces both of these, and has since QUERY §5.5 —
+    /// so under S-13 it has to say so, or every grant carrying one becomes
+    /// unusable here. `max_results` bounds a result set; `type_scope` narrows
+    /// which types a query may reach.
+    fn constraint_keys(&self) -> &[&str] {
+        &["max_results", "type_scope"]
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -855,6 +863,7 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
+            case_b_revoke: false,
             session_peer_id: None,
         }
     }
@@ -1910,6 +1919,7 @@ mod sqlite_handler_tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
+            case_b_revoke: false,
             session_peer_id: None,
         }
     }

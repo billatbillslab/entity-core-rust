@@ -15,8 +15,12 @@
 //!   4. `{pattern}` — the handler manifest entity (dispatch target).
 //!   5. `system/type/{name}` — any type definitions provided in the request.
 //!
-//! `unregister` removes 1-3 (interface, grant, signature); type definitions
-//! are left in place since they may be shared by other handlers.
+//! `unregister` removes the manifest, the interface and the grant — **never
+//! the signature** (S-7 rev 5; §6.2, §6.13(a)). Type definitions are left in
+//! place too, since they may be shared by other handlers. The landed form
+//! removed the signature over *whatever token `grants/{pattern}` named at the
+//! time*, and that path is writable by anyone holding a capability on it: see
+//! `handle_unregister`.
 //!
 //! `system/*` patterns are refused by register/unregister with `403
 //! forbidden_pattern` — as **deployment policy**, not as a protocol MUST. See
@@ -491,15 +495,31 @@ impl HandlersHandler {
 
         let interface_qualified = self.qualify(&format!("system/handler/{}", pattern));
         let grant_qualified = self.qualify(&format!("system/capability/grants/{}", pattern));
-        // v7.74 §3.4: the grant signature is keyed by the grant's content
-        // hash at system/signature/{grant_hash} — read the bound grant hash
-        // before unbinding the grant so the signature path is derivable.
-        if let Some(grant_hash) = self.location_index.get(&grant_qualified) {
-            let sig_qualified =
-                entity_hash::invariant_signature_path(&self.local_peer_id, &grant_hash);
-            self.location_index.remove(&sig_qualified);
-        }
-
+        // ⛔ **`unregister` removes NO signature `[MUST]`** (S-7 rev 5; §6.2,
+        // §6.13(a), ruling Q-33).
+        //
+        // *"`unregister` unbinds the manifest, the interface and the grant at
+        // `system/capability/grants/{pattern}`. **It removes no signature**: a
+        // signature is not authority (markers are, S-7), and a verified
+        // signature binding is never displaced (S-10). An orphaned signature
+        // is harmless."*
+        //
+        // ⛔ **What the removed code actually did.** It read whatever token
+        // `grants/{pattern}` named *at the time* and deleted the signature at
+        // that token's slot — and **that path is writable by anyone holding a
+        // capability on it**. So: rebind `grants/{pattern}` to another token
+        // this peer had signed, then `unregister`, and **that** token's
+        // verified signature was deleted. The caller never named the token it
+        // destroyed. Keystone's M1 found this class in itself (rev 5 §11.2,
+        // keystone C-1/C-2), and K-23 now drives it:
+        // *"`grants/{pattern}` rebound to another signed token, then
+        // `unregister` → that token's signature still bound."*
+        //
+        // ⚠ **Not changed:** `unregister` at a `system/*` pattern stays
+        // authorized by the capability check alone. Q-33's `system/*` half was
+        // **not taken** — landed `0.8.2.13` withdrew the prefix rule on
+        // purpose, and reinstating it here would be a seat acting on half a
+        // finding arch declined.
         self.location_index.remove(&qualified_pattern);
         self.location_index.remove(&interface_qualified);
         self.location_index.remove(&grant_qualified);
@@ -821,6 +841,7 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
+            case_b_revoke: false,
             session_peer_id: None,
         }
     }

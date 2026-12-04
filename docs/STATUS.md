@@ -1,6 +1,6 @@
 # entity-core-rust — status
 
-_Updated: 2026-10-02 · public: v0.8.0 (master)_
+_Updated: 2026-10-07 · public: v0.8.0 (master)_
 
 > **A note on the citations below.** Entries name the routing packet, handoff or
 > validation report that produced them — files under `docs/outbox/`,
@@ -44,6 +44,40 @@ and tree semantics are interop-validated against the Go and Python peers, not
 just self-tested.
 
 ## Where we left off
+
+_2026-10-07: **Step 1 of the connection-security round is built — seven items — and the
+theme was checks that were correct and never ran.** The protocol authenticated
+*requests* and never *connections*: the peer answering a dial proved nothing, responses
+were unsigned, signed requests named no receiver and carried no lifetime, nothing was
+confidential, revoking a delegated capability was a no-op, and there was no way to stop
+trusting a peer's key at all. This round closes the local half of that — revocation,
+validity, key revocation, when a signature counts, who may sign, and what a restriction
+a verifier cannot understand must do. The encrypted session itself is next and is
+described at the end of this entry._
+
+_⛔ **The item worth reading first is the one that was a no-op.** Revoking a delegated
+capability wrote its marker, answered success, and changed nothing: the check walked to
+the chain's root and read **only the root's** marker. So every delegated token and every
+intermediate link was unrevokable, by design, in a mechanism that reported success.
+Checking every link is the fix — and landing it alone would have **broken four other
+revocation paths silently**, because role unassign, role exclude, role re-derive and the
+identity cascade all revoked by *unbinding a storage path*, which the old root-only check
+honoured and the new one correctly ignores. **Every existing test for those four would
+still have passed**, because they assert that the index entry disappeared, which is true
+of a revocation that revoked nothing. The sibling Go implementation hit the same four
+paths at its own seat and sent one sentence — "grep your role and identity revocation
+paths for an unbind with no marker write" — which was the most valuable thing either seat
+exchanged this round._
+
+_⚠ **And the outside measurement found five more defects in code that was green.** Four
+of the five were covered by tests written minutes earlier, and each was a property of a
+**seam** a single-implementation test cannot reach: a check that ran before the step that
+supplies its input; a decoder whose test fixture was wrong in the same way, so the two
+agreed; a guard that read like a guard and evaluated to a constant; a sixth way into a
+slot five writers had been routed away from; and an obligation that falls on handlers
+compiled into the binary, which have no stored manifest to read it from. **Zero failures
+on both hash types, all nine passes** — but the local suite had said that too, twice,
+while ten rows were red._
 
 _2026-10-05: **Built to `ENTITY-CORE-PROTOCOL` 0.8.3.24 and the revision after it, and the
 theme of the round was predicates that answered the wrong question.** Six items landed. The one

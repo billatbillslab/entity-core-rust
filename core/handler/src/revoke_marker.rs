@@ -1,0 +1,187 @@
+//! ⛔ **Every operation that revokes writes a MARKER `[MUST]`** (S-7,
+//! post-`0.8.3.25`).
+//!
+//! > *"Markers are the sole revocation authority. A capability's storage path
+//! > is an index: a missing or rebound path is not evidence either way. Every
+//! > operation that revokes — `revoke`, `EXTENSION-ROLE`'s unassign and
+//! > exclude, `EXTENSION-IDENTITY`'s cascade — writes a marker."*
+//!
+//! ⛔ **This module exists because deleting the path check first turns four
+//! revocation paths into silent no-ops.** `entity-core-go` found it building
+//! S-7 and warned every seat in the same sentence (`-06-g` §2.1):
+//!
+//! > *"Write markers before you go markers-only (S-7). At go, role unassign,
+//! > exclude and re-derive, and the identity cascade revoked **only by
+//! > unbinding a path**. Deleting the path check first would have turned them
+//! > into silent no-ops, and no existing test noticed until go added
+//! > `TestRoleSweepWritesMarker_*`. **Grep your role and identity revocation
+//! > paths for an unbind with no marker write.**"*
+//!
+//! The grep was run here and the answer was the same: neither
+//! `extensions/role` nor `extensions/identity` mentioned
+//! `system/capability/revocations/` anywhere. Both revoked by unbinding the
+//! cap path and its signature — which the *old* `is_revoked` honoured, through
+//! the path-binding rule S-7 deletes. **So landing S-7's walk without this
+//! module would have made role unassign, role exclude, role re-derive and the
+//! identity controller cascade accept their requests and revoke nothing**, with
+//! every existing test still green.
+//!
+//! ⚠ **Re-derive writes `T_old`'s marker, and that one is easy to miss**: the
+//! old token may be **wider** than the new one, so replacing a binding without
+//! marking the predecessor leaves the wider authority live.
+
+use entity_ecf::{text, to_ecf, uinteger, Value};
+use entity_entity::Entity;
+use entity_hash::{revocation_marker_path, Hash};
+use entity_store::{ContentStore, LocationIndex};
+
+/// `system/capability/revocation`.
+pub const TYPE_REVOCATION: &str = "system/capability/revocation";
+
+/// Write a revocation marker for `token`, idempotently.
+///
+/// Returns `true` when a marker is in place afterwards (whether this call
+/// wrote it or found it). `false` only on a store failure.
+///
+/// - `revoked_by` is the revoking caller's `system/peer` hash (§3.6, S-7:
+///   *"the marker records who revoked"*). `None` for a peer-internal sweep
+///   with no caller — a role re-derive, say — where there is no identity to
+///   record and inventing one would be worse than omitting it.
+/// - `expires_at` is the **earliest** `expires_at` on the target's chain
+///   (*"because the chain dies when its first link does"*). `None` makes the
+///   marker permanent, which is the safe direction: a marker that expires too
+///   early resurrects a revoked capability.
+///
+/// ⭐ **Idempotent, and that is a requirement.** S-7's grow-only reservation
+/// refuses an overwrite, so a second revocation of the same token through a
+/// path that re-wrote the marker would be refused `403 permission_denied` —
+/// about a token that is, in fact, revoked. A sweep that runs twice (an
+/// exclude after an unassign) hits exactly that.
+pub fn write_revocation_marker(
+    local_peer_id: &str,
+    token: &Hash,
+    revoked_by: Option<Hash>,
+    expires_at: Option<u64>,
+    revoked_at_ms: u64,
+    content_store: &dyn ContentStore,
+    location_index: &dyn LocationIndex,
+) -> bool {
+    let path = revocation_marker_path(local_peer_id, token);
+    if location_index.get(&path).is_some() {
+        return true;
+    }
+
+    let mut fields = vec![
+        (text("token"), Value::Bytes(token.to_bytes().to_vec())),
+        (text("revoked_at"), uinteger(revoked_at_ms)),
+    ];
+    if let Some(by) = revoked_by {
+        fields.push((text("revoked_by"), Value::Bytes(by.to_bytes().to_vec())));
+    }
+    if let Some(exp) = expires_at {
+        fields.push((text("expires_at"), uinteger(exp)));
+    }
+    let Ok(entity) = Entity::new(TYPE_REVOCATION, to_ecf(&Value::Map(fields))) else {
+        return false;
+    };
+    let Ok(hash) = content_store.put(entity) else {
+        return false;
+    };
+    location_index.set(&path, hash);
+    true
+}
+
+/// The earliest `expires_at` on `token`'s chain, resolving from the store.
+///
+/// A link that does not resolve contributes nothing and the result is `None` —
+/// a **permanent** marker, which is the safe direction.
+pub fn earliest_chain_expiry(token: &Hash, content_store: &dyn ContentStore) -> Option<u64> {
+    let mut earliest: Option<u64> = None;
+    let mut current = *token;
+    for _ in 0..64 {
+        let entity = content_store.get(&current)?;
+        let decoded = entity_capability::CapabilityToken::from_entity(&entity).ok()?;
+        if let Some(exp) = decoded.expires_at {
+            earliest = Some(earliest.map_or(exp, |e: u64| e.min(exp)));
+        }
+        match decoded.parent {
+            None => return earliest,
+            Some(p) => current = p,
+        }
+    }
+    // A cycle. Permanent marker.
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use entity_store::{MemoryContentStore, MemoryLocationIndex};
+
+    const PEER: &str = "testPeerAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    #[test]
+    fn a_marker_is_written_and_a_second_call_is_a_no_op() {
+        let cs = MemoryContentStore::new();
+        let li = MemoryLocationIndex::new();
+        let token = Hash::compute("t", b"tok");
+
+        assert!(write_revocation_marker(
+            PEER, &token, None, None, 1_000, &cs, &li
+        ));
+        let bound = li
+            .get(&revocation_marker_path(PEER, &token))
+            .expect("the marker is bound");
+
+        // A second sweep — an exclude after an unassign — must not try to
+        // overwrite it, because the grow-only reservation would refuse that.
+        assert!(write_revocation_marker(
+            PEER, &token, None, None, 2_000, &cs, &li
+        ));
+        assert_eq!(
+            li.get(&revocation_marker_path(PEER, &token)),
+            Some(bound),
+            "idempotent: *the marker is never overwritten* (S-7)"
+        );
+    }
+
+    #[test]
+    fn the_marker_records_who_revoked_and_the_chains_earliest_expiry() {
+        let cs = MemoryContentStore::new();
+        let li = MemoryLocationIndex::new();
+        let token = Hash::compute("t", b"tok");
+        let by = Hash::compute("system/peer", b"operator");
+
+        write_revocation_marker(PEER, &token, Some(by), Some(42), 1_000, &cs, &li);
+        let hash = li.get(&revocation_marker_path(PEER, &token)).unwrap();
+        let entity = cs.get(&hash).unwrap();
+        let value: ciborium::Value = ciborium::from_reader(entity.data.as_slice()).unwrap();
+        let map = value.as_map().unwrap();
+        let field = |k: &str| map.iter().find(|(key, _)| key.as_text() == Some(k));
+        assert!(field("revoked_by").is_some(), "§3.6: `revoked_by`");
+        assert!(field("expires_at").is_some(), "§3.6: `expires_at`");
+        assert!(field("revoked_at").is_some());
+    }
+
+    /// A marker for a capability with no `expires_at` is **permanent** — the
+    /// absent field is the signal, not a zero.
+    #[test]
+    fn an_absent_expiry_leaves_the_marker_permanent() {
+        let cs = MemoryContentStore::new();
+        let li = MemoryLocationIndex::new();
+        let token = Hash::compute("t", b"tok");
+        write_revocation_marker(PEER, &token, None, None, 1_000, &cs, &li);
+        let hash = li.get(&revocation_marker_path(PEER, &token)).unwrap();
+        let entity = cs.get(&hash).unwrap();
+        let value: ciborium::Value = ciborium::from_reader(entity.data.as_slice()).unwrap();
+        assert!(
+            !value
+                .as_map()
+                .unwrap()
+                .iter()
+                .any(|(k, _)| k.as_text() == Some("expires_at")),
+            "absent, not zero: *a marker for a capability without `expires_at` is \
+             permanent*"
+        );
+    }
+}

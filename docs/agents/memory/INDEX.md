@@ -7,8 +7,19 @@ the one in front of you.
 
 Every entry states the **mechanism**, an **enforcement point** (a grep, a gate
 test, a lint rule — a rule with none is theatre), and its **provenance**: the
-promotion ladder is earned on our own bugs, so entries carry the commit or the
-date that earned them. That is provenance, not session narration.
+promotion ladder is earned on our own bugs, so entries carry what earned them.
+That is provenance, not session narration.
+
+⛔ **Provenance here is a DATE, a symbol or a gate-test name — never a short
+SHA.** This corpus is declared `[[doc]]`, so it **publishes**, and published
+commits are authored fresh at the release boundary ([ADR-0027]): a `dev` SHA
+resolves to nothing for the reader these files are addressed to ([ADR-0012]
+Am. 1). This paragraph used to say *"the commit or the date"*, which invited the
+SHA — and a 2026-10-07 session duly wrote four of them before the checker
+caught it. The corpus still carries 169 from before the rule existed; that is
+`docs/status/FINDING-2026-10-01-the-memory-corpus-publishes-and-is-full-of-internal-shas.md`,
+which holds the decision open. **Do not add to them.** Check with
+`python3 <arch-tools>/spec-tool/cli.py pins --root .`
 
 > ⭐ **An entry that could become a check SHOULD become one — and then it is
 > deleted from here.** Memory is where a finding waits *while it is still only

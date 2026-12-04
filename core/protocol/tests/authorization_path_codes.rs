@@ -103,7 +103,6 @@ fn the_two_403_codes_split_by_whose_authority_failed() {
         E::GranteeMismatch,
         E::NotLocalPeer,
         E::CapabilityInvalid("probe".into()),
-        E::CapabilityExpired,
         E::MissingEntity("capability in chain"),
     ];
     for e in caller_side {
@@ -113,6 +112,37 @@ fn the_two_403_codes_split_by_whose_authority_failed() {
             "`{e}` is a CALLER-side authority failure"
         );
         assert_eq!(e.wire_status_code(), 403, "`{e}` is 403");
+    }
+
+    // ⭐ **The three VALIDITY refusals are caller-side too, and each has its
+    // own code `[MUST]`** (S-6, post-`0.8.3.25`). `CapabilityExpired` was in
+    // the list above, asserting `capability_denied`, on the strength of v7.71
+    // §3.3's *"There is no separate `capability_expired` string"* — **a
+    // sentence S-6 deletes**, because the remedies differ: *renew it* for an
+    // expired link, *wait* for one not yet valid, *ask for more authority* for
+    // a scope denial. A test asserting the collapsed spelling is part of the
+    // removal (§5: *"a removal deletes its tests in the same unit"*), so it is
+    // rewritten here rather than relaxed.
+    //
+    // What must still hold is the property this test is named for: a validity
+    // refusal is the **caller's** authority, so none of the three may carry
+    // `permission_denied`.
+    for (e, expected) in [
+        (E::CapabilityExpired, "capability_expired"),
+        (E::CapabilityNotYetValid, "capability_not_yet_valid"),
+        (E::CapabilityRevoked, "capability_revoked"),
+    ] {
+        assert_eq!(
+            e.wire_error_code_or_default(),
+            expected,
+            "`{e}` carries its own §5.2 verdict-table code, not the family default"
+        );
+        assert_eq!(e.wire_status_code(), 403, "`{e}` is 403");
+        assert_ne!(
+            e.wire_error_code_or_default(),
+            "permission_denied",
+            "`{e}` is the CALLER's authority — `permission_denied` is the handler's own grant"
+        );
     }
 
     let handler_side = E::PermissionDenied("probe".into());

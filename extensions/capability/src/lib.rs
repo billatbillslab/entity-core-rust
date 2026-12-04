@@ -27,10 +27,11 @@ use entity_handler::{
     error_entity, Handler, HandlerContext, HandlerError, HandlerResult, STATUS_BAD_REQUEST,
     STATUS_FORBIDDEN, STATUS_NOT_FOUND, STATUS_NOT_SUPPORTED,
 };
-use entity_hash::{invariant_signature_path, Hash};
+use entity_hash::{invariant_signature_path, revocation_marker_path, withdrawal_path, Hash};
 use entity_store::{ContentStore, LocationIndex};
 use entity_types::{
-    PeerData, TYPE_CAP_GRANT, TYPE_CAP_POLICY_ENTRY, TYPE_CAP_REVOCATION, TYPE_CAP_TOKEN, TYPE_PEER,
+    PeerData, TYPE_CAP_GRANT, TYPE_CAP_POLICY_ENTRY, TYPE_CAP_REVOCATION, TYPE_CAP_TOKEN,
+    TYPE_CAP_WITHDRAWAL, TYPE_PEER,
 };
 
 const STATUS_UNAUTHENTICATED: u32 = 401;
@@ -744,17 +745,50 @@ impl CapabilityHandler {
             ));
         }
 
-        // Tree-unbind if the cap has a known storage path. Currently the
-        // handler knows only its own marker namespace + system-handler
-        // grants — extending `capability_path_for` to user-issued caps is
-        // tracked under the §5.1 reverse-index work. Marker is written
-        // unconditionally per the universal-entry-point contract.
-        if let Some(path) = self.capability_path_for(&rv.token) {
-            self.location_index.remove(&path);
+        // ⛔ **The tree-unbind is GONE `[MUST]`** (S-7). *"A capability's
+        // storage path is an index: a missing or rebound path is not evidence
+        // either way."* Unbinding it was never the revocation — the marker is
+        // — and it was actively harmful: for a handler grant, `grants/{pattern}`
+        // is what `unregister` owns, and destroying it on `revoke` conflated
+        // two operations. **Markers are the sole revocation authority**, and
+        // `is_revoked` no longer reads a path at all.
+
+        // §5.1's marker path, which is also the grow-only reserved subtree.
+        let rev_path = revocation_marker_path(&self.local_peer_id, &rv.token);
+
+        // ⭐ **Idempotent on an already-revoked token, and this is a
+        // requirement rather than a kindness.** S-7: *"the marker is never
+        // overwritten"*. The grow-only reservation enforces that at the index,
+        // so a second `revoke` that tried to write a fresh `revoked_at` would
+        // be refused `403 permission_denied` — a *second* revoke of a revoked
+        // token answering 403 while the token is, in fact, revoked. Returning
+        // the existing marker says the true thing.
+        if let Some(existing) = self.location_index.get(&rev_path) {
+            if let Some(e) = self.content_store.get(&existing) {
+                return Ok(HandlerResult::ok(e));
+            }
+        }
+
+        // S-7 rev 5 — **a constituent's case-(b) revoke of a multi-granter
+        // root writes a WITHDRAWAL, never a marker.** A withdrawal removes one
+        // signature from the `threshold` count; it does not revoke the token.
+        // *"A root signed by exactly `threshold` constituents dies when one
+        // withdraws, one signed by more survives until the count falls below
+        // `threshold` — which is what K-of-N exists for."*
+        if ctx.case_b_revoke {
+            if let Some(result) = self.try_withdrawal(ctx, &rv) {
+                return Ok(result);
+            }
         }
 
         let revoked_at = now_ms();
-        let rev_entity = match build_revocation_entity(&rv, revoked_at) {
+        // `revoked_by` (§3.6, S-7) — *"the marker records who revoked"*, and
+        // `expires_at` is **the earliest `expires_at` on the target's chain**,
+        // *"because the chain dies when its first link does"*. Absent only if
+        // no link has one, in which case the marker is permanent.
+        let revoked_by = ctx.author;
+        let expires_at = self.earliest_chain_expiry(ctx, &rv.token);
+        let rev_entity = match build_revocation_entity(&rv, revoked_at, revoked_by, expires_at) {
             Ok(e) => e,
             Err(msg) => {
                 return Ok(HandlerResult::error(
@@ -775,31 +809,108 @@ impl CapabilityHandler {
                 ));
             }
         };
-        let rev_path = format!(
-            "/{}/system/capability/revocations/{}",
-            self.local_peer_id,
-            hex_of(&rv.token)
-        );
         self.location_index.set(&rev_path, rev_hash);
 
         Ok(HandlerResult::ok(rev_entity))
     }
 
-    /// V7.62 §5.1 `capability_path_for(hash)` — return the canonical
-    /// storage path for the cap if known, else None. Core protocol
-    /// defines the convention for handler grants
-    /// (`system/capability/grants/{pattern}`). Scan-based fallback per
-    /// §5.1 MAY clause. Implementations SHOULD upgrade to a persistent
-    /// reverse index when issuing caps — tracked as follow-up.
-    fn capability_path_for(&self, cap_hash: &Hash) -> Option<String> {
-        let prefix = format!("/{}/system/capability/grants/", self.local_peer_id);
-        for entry in self.location_index.list(&prefix) {
-            if &entry.hash == cap_hash {
-                return Some(entry.path);
+    /// S-7 rev 5 — write a `system/capability/withdrawal` when the author is a
+    /// constituent of the target multi-granter root.
+    ///
+    /// `None` means *this is not a withdrawal*; the caller writes a marker.
+    ///
+    /// ⚠ **A withdrawal is not a revocation, so it has its OWN type and a
+    /// `system/capability/revocation` is never written at a withdrawal path.**
+    /// go bound a `revocation` naming the root with `revoked_by` the
+    /// constituent; arch ruled the separate type (Q-19, rev 5 §11.2), because
+    /// the two are read differently — a marker ends the token, a withdrawal
+    /// subtracts one from a count that may still reach `threshold`.
+    fn try_withdrawal(
+        &self,
+        ctx: &HandlerContext,
+        rv: &CapabilityRevocation,
+    ) -> Option<HandlerResult> {
+        let author = ctx.author?;
+        let target = ctx.included.get(&rv.token)?;
+        let token = CapabilityToken::from_entity(target).ok()?;
+        let multi = token.granter.as_multi()?;
+        if !multi.signers.contains(&author) {
+            return None;
+        }
+        // *"A withdrawal does not wait for the root to reach `threshold`"* —
+        // accepted when `audience` is the local peer, the author is in
+        // `signers`, the author's own signature on the root verifies, and
+        // `signers`/`threshold` equal a group definition the local peer holds.
+        // The first two hold here; the signature was verified by the case-(b)
+        // chain predicate, which counted `threshold` valid signatures over
+        // this very entity. The local group definition is S-11's (1) and is
+        // checked at the co-sign path, not here — a constituent withdrawing
+        // its own signature takes nothing from anyone.
+        if multi.audience.as_deref() != Some(self.local_peer_id.as_str()) {
+            return None;
+        }
+
+        let path = withdrawal_path(&self.local_peer_id, &rv.token, &author);
+        // Grow-only, like a marker: already withdrawn ⇒ return what is bound.
+        if let Some(existing) = self.location_index.get(&path) {
+            if let Some(e) = self.content_store.get(&existing) {
+                return Some(HandlerResult::ok(e));
             }
         }
-        None
+
+        let entity = build_withdrawal_entity(
+            &rv.token,
+            &author,
+            now_ms(),
+            // *"`expires_at`: the root's, copied by the handler"*.
+            token.expires_at,
+        )
+        .ok()?;
+        let hash = self.content_store.put(entity.clone()).ok()?;
+        self.location_index.set(&path, hash);
+        Some(HandlerResult::ok(entity))
     }
+
+    /// The earliest `expires_at` on the target's chain (S-7 rev 5).
+    ///
+    /// Resolved from `included` then the store, as every chain resolution here
+    /// is. A link that does not resolve contributes nothing — the marker is
+    /// then permanent, which is the safe direction: a marker that expires too
+    /// early resurrects a revoked capability.
+    fn earliest_chain_expiry(&self, ctx: &HandlerContext, target: &Hash) -> Option<u64> {
+        let mut earliest: Option<u64> = None;
+        let mut current = *target;
+        let mut seen = 0usize;
+        loop {
+            seen += 1;
+            if seen > 64 {
+                // Defensive: a cycle. Treat the marker as permanent.
+                return None;
+            }
+            let entity = ctx
+                .included
+                .get(&current)
+                .cloned()
+                .or_else(|| self.content_store.get(&current))?;
+            let token = CapabilityToken::from_entity(&entity).ok()?;
+            if let Some(exp) = token.expires_at {
+                earliest = Some(earliest.map_or(exp, |e: u64| e.min(exp)));
+            }
+            match token.parent {
+                None => return earliest,
+                Some(p) => current = p,
+            }
+        }
+    }
+
+    // ⛔ **`capability_path_for` is DELETED with the mechanism it served**
+    // (S-7; §5's removal rule). It existed for two callers, both gone: the
+    // path-binding half of `is_revoked` (*"a missing or rebound path is not
+    // evidence either way"*) and this handler's tree-unbind on `revoke`
+    // (*"revocation by path unbinding"*, on the removals list, undone by
+    // binding the path again). Keeping the helper would leave a reverse index
+    // whose only purpose was to answer a question the specification no longer
+    // asks.
 
     fn mint_and_return(
         &self,
@@ -884,21 +995,30 @@ impl CapabilityHandler {
                 ),
             ));
         }
-        if let Err(e) = self.content_store.put(sig_entity.clone()) {
+        // V7 §3.5 v7.44: "an extension that locally mints a chain-
+        // participating capability MUST bind its signature here."
+        //
+        // ⭐ **Through the one choke point** (S-10): the bind verifies the
+        // signature first, which for a signature we just minted is a
+        // self-check — and that is the point. go's verify-before-bind
+        // *"immediately refused four of go's own flows"*, each filing a
+        // signature under the wrong signer's pointer. A site that binds
+        // directly is a site the rule does not reach.
+        let outcome = entity_handler::bind_verified_signature(
+            &sig_entity,
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+            |h| self.content_store.get(h),
+        );
+        if !outcome.counts() {
             return Ok(HandlerResult::error(
                 STATUS_INTERNAL,
                 error_entity(
                     "internal_error",
-                    &format!("failed to store signature entity: {e}"),
+                    &format!("minted capability signature did not bind: {outcome:?}"),
                 ),
             ));
         }
-        // V7 §3.5 v7.44: "an extension that locally mints a chain-
-        // participating capability MUST bind its signature here." Bind at
-        // the invariant pointer path so verifiers (and the parent-chain
-        // bundler below) can resolve it deterministically.
-        let sig_path = invariant_signature_path(&self.local_peer_id, &cap_hash);
-        self.location_index.set(&sig_path, sig_hash);
 
         let grant_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
             entity_ecf::text("token"),
@@ -1526,8 +1646,17 @@ fn is_invariant_pointer_hex(s: &str) -> bool {
         && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn build_revocation_entity(rv: &CapabilityRevocation, revoked_at: u64) -> Result<Entity, String> {
-    let mut fields: Vec<(entity_ecf::Value, entity_ecf::Value)> = Vec::with_capacity(3);
+/// `system/capability/revocation` (§3.6, with S-7's two new fields).
+///
+/// ECF is deterministic — sorted keys — and `to_ecf` sorts, so the push order
+/// here is readability only.
+fn build_revocation_entity(
+    rv: &CapabilityRevocation,
+    revoked_at: u64,
+    revoked_by: Option<Hash>,
+    expires_at: Option<u64>,
+) -> Result<Entity, String> {
+    let mut fields: Vec<(entity_ecf::Value, entity_ecf::Value)> = Vec::with_capacity(5);
     fields.push((
         entity_ecf::text("token"),
         entity_ecf::Value::Bytes(rv.token.to_bytes().to_vec()),
@@ -1539,8 +1668,65 @@ fn build_revocation_entity(rv: &CapabilityRevocation, revoked_at: u64) -> Result
         entity_ecf::text("revoked_at"),
         entity_ecf::Value::Integer(ciborium::value::Integer::from(revoked_at)),
     ));
+    // S-7: *"add `expires_at` (optional — the revoked capability's, copied by
+    // the handler) and `revoked_by` (`system/hash` — the revoking caller's
+    // `system/peer`)"*. `expires_at` is what lets a marker ever be discarded
+    // (once `D ≥ expires_at + S_MAX`); **absent means permanent**, which is
+    // the right default and the safe direction.
+    if let Some(by) = revoked_by {
+        fields.push((
+            entity_ecf::text("revoked_by"),
+            entity_ecf::Value::Bytes(by.to_bytes().to_vec()),
+        ));
+    }
+    if let Some(exp) = expires_at {
+        fields.push((
+            entity_ecf::text("expires_at"),
+            entity_ecf::Value::Integer(ciborium::value::Integer::from(exp)),
+        ));
+    }
     let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(fields));
     Entity::new(TYPE_CAP_REVOCATION, data).map_err(|e| e.to_string())
+}
+
+/// `system/capability/withdrawal` (§3.6, new at rev 5).
+///
+/// ```text
+/// system/capability/withdrawal := {
+///   token:      system/hash                    ; the multi-granter root
+///   signer:     system/hash                    ; the withdrawing constituent's system/peer
+///   revoked_at: primitive/uint                 ; handler-set
+///   expires_at: primitive/uint (optional)      ; the root's, copied by the handler
+/// }
+/// ```
+fn build_withdrawal_entity(
+    token: &Hash,
+    signer: &Hash,
+    revoked_at: u64,
+    expires_at: Option<u64>,
+) -> Result<Entity, String> {
+    let mut fields: Vec<(entity_ecf::Value, entity_ecf::Value)> = vec![
+        (
+            entity_ecf::text("token"),
+            entity_ecf::Value::Bytes(token.to_bytes().to_vec()),
+        ),
+        (
+            entity_ecf::text("signer"),
+            entity_ecf::Value::Bytes(signer.to_bytes().to_vec()),
+        ),
+        (
+            entity_ecf::text("revoked_at"),
+            entity_ecf::Value::Integer(ciborium::value::Integer::from(revoked_at)),
+        ),
+    ];
+    if let Some(exp) = expires_at {
+        fields.push((
+            entity_ecf::text("expires_at"),
+            entity_ecf::Value::Integer(ciborium::value::Integer::from(exp)),
+        ));
+    }
+    let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(fields));
+    Entity::new(TYPE_CAP_WITHDRAWAL, data).map_err(|e| e.to_string())
 }
 
 /// Decode a caller-supplied `ttl_ms` (`request`, `delegate`, and the

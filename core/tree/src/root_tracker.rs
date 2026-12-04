@@ -487,6 +487,7 @@ impl SyncTreeHook for RootTrackerEngine {
                 return Err(entity_store::CascadeHalt {
                     consumer_name: self.name().to_string(),
                     error_code: 500,
+                    wire_code: "internal_error".to_string(),
                     error_message: format!("tracked-root update failed: {}", e),
                     is_error: false,
                 });

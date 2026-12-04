@@ -21,3 +21,9 @@ tracing.workspace = true
 # PANICS on wasm32-unknown-unknown ("time not implemented on this platform").
 # `web_time` re-exports the std types natively, so this changes nothing off-wasm.
 web-time.workspace = true
+
+[dev-dependencies]
+# `varint_minimality.rs` presents Base58 bytes an encoder would never emit
+# (Y-2's negatives), so it needs the codec directly rather than through a
+# `PeerId` constructor that only produces minimal encodings.
+bs58.workspace = true

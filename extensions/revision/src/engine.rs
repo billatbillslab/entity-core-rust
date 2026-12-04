@@ -422,6 +422,7 @@ impl SyncTreeHook for RevisionEngine {
                     return Err(entity_store::CascadeHalt {
                         consumer_name: self.name().to_string(),
                         error_code: 500,
+                        wire_code: "internal_error".to_string(),
                         error_message: format!("auto-version invariant violation: {}", e),
                         is_error: false,
                     });
@@ -965,7 +966,15 @@ impl SyncTreeHook for ConfigCoordinationHook {
                         return Err(entity_store::CascadeHalt {
                             consumer_name: self.name().to_string(),
                             error_code: e.status,
-                            error_message: format!("{}: {}", e.code, e.message),
+                            // ⛔ **The split found this one.** The halt's single
+                            // field was read as the wire `code`, so this site
+                            // put `"{code}: {message}"` — the code, a colon, a
+                            // space and a sentence — into the `code` field of
+                            // the partial-result a peer branches on. The code
+                            // was always right here and always arrived
+                            // concatenated with its own message.
+                            wire_code: e.code.to_string(),
+                            error_message: e.message.to_string(),
                             is_error: false,
                         });
                     }

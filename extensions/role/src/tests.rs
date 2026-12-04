@@ -161,6 +161,7 @@ fn build_ctx(
         bounds: None,
         is_external: false,
         reactive_trigger: false,
+        case_b_revoke: false,
         session_peer_id: None,
     }
 }
@@ -529,6 +530,129 @@ async fn unassign_removes_assignment_and_revokes_via_linkage() {
         path_role_derived_link("admin", &alice_seg, "operator")
     );
     assert!(li.get(&link_path).is_none(), "linkage entity removed too");
+}
+
+/// ⛔ **S-7: every ROLE operation that revokes writes a MARKER `[MUST]`**, and
+/// **this is the test that had to be written for the fix to mean anything.**
+///
+/// `EXTENSION-ROLE`'s unassign, exclude and re-derive are named in S-7's list
+/// beside `revoke`. Before S-7 they revoked **only by unbinding the derived
+/// token's path**, and the *old* `is_revoked` honoured that through the
+/// path-binding rule S-7 deletes — so landing the chain walk without markers
+/// made all three **accept their request and revoke nothing**.
+///
+/// ⚠ **Every pre-existing role test still passed through that change.** They
+/// assert that `li.list(&prefix)` is empty — i.e. that the *index entry* went
+/// — which is true of a no-op revocation too. `entity-core-go` found the same
+/// four paths at its own seat and said so in terms: *"no existing test noticed
+/// until go added `TestRoleSweepWritesMarker_*`"* (`-06-g` §2.1). This is that
+/// test, and the assertion it adds is on the **marker**, which is the only
+/// thing `is_revoked` now reads.
+///
+/// All three sweeps are driven in one test, from one assignment, because the
+/// failure mode is *one of them was missed* — and a per-path test is exactly
+/// what makes that easy to leave out.
+#[tokio::test]
+async fn every_role_revocation_path_writes_a_marker_not_only_an_unbind() {
+    for (what, drive_unassign) in [("unassign", true), ("exclude", false)] {
+        let (handler, cs, li, pid, identity_hash) = fixture();
+        put_role_definition(
+            &cs,
+            &li,
+            &pid,
+            "admin",
+            "operator",
+            vec![shared_template_grant()],
+        );
+        let (_alice_id, alice_seg) = make_assignee(&cs, 0xB4);
+        let assignment_path = format!(
+            "/{}/{}",
+            pid,
+            path_role_assignment("admin", &alice_seg, "operator")
+        );
+        handler
+            .handle(&build_ctx(
+                "assign",
+                &assignment_path,
+                assign_params("operator"),
+                Some(wildcard_cap(identity_hash)),
+                &pid,
+                identity_hash,
+            ))
+            .await
+            .unwrap();
+
+        // Capture the derived token's hash BEFORE the sweep — it is what the
+        // marker has to name, and after the sweep the index no longer resolves
+        // it. (A test that looked the hash up afterwards would find nothing and
+        // pass vacuously, which is this class of test's own failure mode.)
+        let prefix = format!("/{}/{}", pid, prefix_role_derived_peer("admin", &alice_seg));
+        let derived: Vec<Hash> = li
+            .list(&prefix)
+            .into_iter()
+            .filter(|e| {
+                cs.get(&e.hash)
+                    .map(|x| x.entity_type == "system/capability/token")
+                    .unwrap_or(false)
+            })
+            .map(|e| e.hash)
+            .collect();
+        assert_eq!(
+            derived.len(),
+            1,
+            "{what}: one derived token before the sweep"
+        );
+        let token = derived[0];
+        assert!(
+            li.get(&entity_hash::revocation_marker_path(&pid, &token))
+                .is_none(),
+            "{what}: control — no marker before the revocation"
+        );
+
+        let result = if drive_unassign {
+            handler
+                .handle(&build_ctx(
+                    "unassign",
+                    &assignment_path,
+                    empty_params(),
+                    Some(wildcard_cap(identity_hash)),
+                    &pid,
+                    identity_hash,
+                ))
+                .await
+                .unwrap()
+        } else {
+            let exclusion_path = format!("/{}/{}", pid, path_role_exclusion("admin", &alice_seg));
+            handler
+                .handle(&build_ctx(
+                    "exclude",
+                    &exclusion_path,
+                    empty_params(),
+                    Some(wildcard_cap(identity_hash)),
+                    &pid,
+                    identity_hash,
+                ))
+                .await
+                .unwrap()
+        };
+        assert_eq!(result.status, STATUS_OK, "{what} succeeds");
+
+        // ⭐ The assertion the old tests did not make.
+        assert!(
+            li.get(&entity_hash::revocation_marker_path(&pid, &token))
+                .is_some(),
+            "{what} unbound the token's path and wrote NO marker. Under S-7 markers are \
+             the sole revocation authority, so this request was accepted and revoked \
+             nothing — and `li.list(&prefix).is_empty()`, which is what the pre-existing \
+             tests assert, is true either way."
+        );
+        // And the signature stays: S-10 never displaces a verified binding,
+        // and S-7's `unregister` ruling makes an orphan harmless.
+        assert!(
+            li.get(&invariant_signature_path(&pid, &token)).is_some(),
+            "{what}: the derived cap's signature is NOT unbound (S-10)"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1670,13 +1794,27 @@ async fn issued_cap_respects_role_ttl_when_shorter_than_caller() {
     );
 }
 
-/// V7 §5.6 strict (TV-RD-NIL-EXPIRY shape): is_attenuated rejects
-/// `child.expires_at == None && parent.expires_at == Some`. Sanity-check
-/// the existing capability impl behaves correctly for this case (Rust
-/// is the conformant impl per the v1.7 handoff doc; this test just
-/// pins the behavior).
+/// ⭐ **ACCEPTS, and this test is inverted `[MUST]`** (S-8 rev 5, ruling
+/// Q-13; post-`0.8.3.25`'s §5 removal rule).
+///
+/// It was `is_attenuated_rejects_nil_child_against_finite_parent`, pinning
+/// *"V7 §5.6: nil-child against finite-parent MUST fail"* on the reading
+/// **absent = infinite = wider**. That was right under the old §5.1, where
+/// only the ROOT's marker was consulted and the validity predicate ran on the
+/// leaf — a child outliving its parent really was unbounded then.
+///
+/// S-7 makes `is_revoked` check **every** link and S-8 runs the validity
+/// predicate on every link, so the parent's own expiry kills the chain however
+/// the child's field reads: *"an absent field is not a later value, and the
+/// link is dead when its parent is, because every link is checked."* Arch
+/// lists refusing it under *Not taken*.
+///
+/// ⚠ **The bound that still refuses it is `max_delegation_ttl`**, in
+/// `check_delegation_caveats` — *"under a `max_delegation_ttl` caveat a link
+/// with no `expires_at` is refused"* — which is a different question from
+/// attenuation and is tested where it lives.
 #[test]
-fn is_attenuated_rejects_nil_child_against_finite_parent() {
+fn is_attenuated_accepts_a_nil_child_expiry_under_a_finite_parent() {
     use entity_capability::is_attenuated;
     let parent = CapabilityToken {
         grants: vec![GrantEntry {
@@ -1699,8 +1837,18 @@ fn is_attenuated_rejects_nil_child_against_finite_parent() {
     let mut child = parent.clone();
     child.expires_at = None;
     assert!(
+        is_attenuated(&child, &parent, "test_peer"),
+        "S-8 rev 5 / Q-13: accepted — every link is checked, so the parent's expiry \
+         kills the chain and an absent child field widens nothing"
+    );
+
+    // CONTROL: a child expiry genuinely LATER than the parent's is still a
+    // widening. Two fields, compared exactly, no clock — so the inversion
+    // above has not turned the comparison off.
+    child.expires_at = Some(2_000_000);
+    assert!(
         !is_attenuated(&child, &parent, "test_peer"),
-        "V7 §5.6: nil-child against finite-parent MUST fail is_attenuated"
+        "control: a later `expires_at` than the parent's is refused"
     );
 }
 

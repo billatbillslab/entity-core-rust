@@ -32,7 +32,7 @@ use entity_capability::{CapabilityToken, GrantEntry, Granter};
 use entity_crypto::Keypair;
 use entity_ecf::{text, to_ecf, Value};
 use entity_entity::{Entity, TYPE_SIGNATURE};
-use entity_hash::{invariant_signature_path, Hash};
+use entity_hash::Hash;
 use entity_store::{ContentStore, LocationIndex};
 
 use crate::data::{hex_segment, RoleAssignmentData, RoleData, RoleDerivedTokenLinkData};
@@ -218,9 +218,7 @@ pub fn startup_role_assignment(
     ]));
     let sig_entity =
         Entity::new(TYPE_SIGNATURE, sig_data).map_err(|e| StartupError::Encode(e.to_string()))?;
-    let sig_hash = content_store
-        .put(sig_entity)
-        .map_err(|e| StartupError::Store(e.to_string()))?;
+    let sig_entity_for_bind = sig_entity;
     let cap_path = format!(
         "{}{}",
         qualified_prefix,
@@ -229,12 +227,20 @@ pub fn startup_role_assignment(
     location_index.set(&cap_path, cap_hash);
     // V7 §3.5 (v7.44 MUST): the startup L0 role-derived cap is a
     // transportable chain root (ROLE PR-1) — bind its signature at the
-    // invariant pointer path (sole canonical location; no sibling).
-    let signer = keypair.peer_id();
-    location_index.set(
-        &invariant_signature_path(signer.as_str(), &cap_hash),
-        sig_hash,
-    );
+    // invariant pointer path (sole canonical location; no sibling), **through
+    // S-10's choke point** so the rule reaches this site too.
+    if !entity_handler::bind_verified_signature(
+        &sig_entity_for_bind,
+        content_store.as_ref(),
+        location_index.as_ref(),
+        |h| content_store.get(h),
+    )
+    .counts()
+    {
+        return Err(StartupError::Store(
+            "role-derived cap signature did not verify at bind (S-10)".into(),
+        ));
+    }
 
     // SI-5 v1.6: write the linkage entity at the sibling subtree.
     let link = RoleDerivedTokenLinkData {

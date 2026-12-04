@@ -1223,18 +1223,16 @@ impl RevisionHandler {
                 if self.location_index.get(&branch_path).is_some() {
                     return Ok(error_result(
                         STATUS_CONFLICT,
-                        // §3.3's 409 default `code` (X-10). `branch_exists` is
-                        // defined in no specification: `EXTENSION-REVISION`
-                        // defines `tag_exists` and allocates no branch code, so
-                        // there is nothing more-specific to prefer and the
-                        // default is the only conformant spelling.
-                        //
-                        // ⚠ **OPEN with arch, and `entity-core-go` emits the
-                        // same default for the same reason** (go's `-e` §0 line
-                        // 6). If arch allocates a branch code, this is where it
-                        // lands; converging on the default meanwhile keeps the
-                        // cohort reading one answer rather than three.
-                        "conflict",
+                        // **`branch_exists` — allocated, and this is where it
+                        // lands** (V-1, arch's
+                        // `PROPOSAL-A-STALE-SIGNED-STATEMENT-FAILS-AUTHENTICATION-AND-A-CREATE-NEVER-DESTROYS`
+                        // §V-1, `EXTENSION-REVISION` §11.2). The open item this
+                        // comment used to record is closed: we emitted the
+                        // `409` default because no spec allocated a branch code
+                        // and `tag_exists` is the sibling; arch allocated one,
+                        // so the *defined more-specific* code now exists and
+                        // §3.3 prefers it over the default.
+                        "branch_exists",
                         &format!("branch '{}' already exists", branch_name),
                     ));
                 }
@@ -3270,6 +3268,7 @@ fn clone_ctx_with(parent: &HandlerContext, params: Entity, operation: String) ->
         // chain); a revision inner-op clone carries the parent's value
         // unchanged — neutral, since revision ops are never reactive triggers.
         reactive_trigger: parent.reactive_trigger,
+        case_b_revoke: false,
     }
 }
 
@@ -4441,6 +4440,7 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
+            case_b_revoke: false,
         }
     }
 

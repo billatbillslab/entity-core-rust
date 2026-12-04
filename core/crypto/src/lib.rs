@@ -400,8 +400,22 @@ fn push_varint_u8(out: &mut Vec<u8>, v: u8) {
 }
 
 /// LEB128 multicodec varint decoder for u8 values. Returns `(value,
-/// bytes_consumed)`. Rejects 3+ byte sequences (overflow beyond u8) and
-/// truncated continuations.
+/// bytes_consumed)`. Rejects 3+ byte sequences (overflow beyond u8),
+/// truncated continuations, **and non-minimal encodings**.
+///
+/// ⛔ **One encoding per varint `[MUST]` (Y-2, post-`0.8.3.25` §3).** *"A
+/// varint of more than one byte whose final byte is `0x00` … is malformed. In
+/// a `peer_id` it does not decode (§7.4: 400 `invalid_request`)."*
+///
+/// This decoder accepted `0x81 0x00` as `1`, so **one identity had two
+/// `peer_id` strings** — and the damage is not cosmetic. A `peers` scope
+/// matches by byte equality (§5.2), so the second spelling fails to exclude
+/// its own peer at a verifier that compares bytes and excludes it at one that
+/// decodes first: *a cross-peer split on an exclusion*, which is the class
+/// §5.2 pins rather than leaves open. The same argument makes the rule belong
+/// in the **decoder** rather than at the `peer_id` field: a non-minimal varint
+/// that any call site decodes is a second name for an identity, wherever it
+/// was read.
 fn read_varint_u8(bytes: &[u8]) -> Result<(u8, usize), CryptoError> {
     if bytes.is_empty() {
         return Err(CryptoError::InvalidPeerId("varint: empty input".into()));
@@ -419,6 +433,17 @@ fn read_varint_u8(bytes: &[u8]) -> Result<(u8, usize), CryptoError> {
     if b1 & 0x80 != 0 {
         return Err(CryptoError::InvalidPeerId(
             "varint: value exceeds u8 (3+ byte sequence)".into(),
+        ));
+    }
+    // Y-2 minimality: a continuation byte that contributes nothing is a second
+    // encoding of a value that already had one. Stated as Y-2 states it — the
+    // *final* byte is `0x00` — rather than as "the value fits in one byte", so
+    // the rule reads the same here as in a 9-byte u64 decoder.
+    if b1 == 0x00 {
+        return Err(CryptoError::InvalidPeerId(
+            "varint: non-minimal encoding (final byte 0x00) — one encoding per \
+             varint (Y-2)"
+                .into(),
         ));
     }
     let value = ((b0 & 0x7F) as u16) | ((b1 as u16) << 7);

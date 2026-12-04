@@ -12,3 +12,4 @@ entity-crypto.workspace = true
 entity-types.workspace = true
 ciborium.workspace = true
 thiserror.workspace = true
+web-time.workspace = true

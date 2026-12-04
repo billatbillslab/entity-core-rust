@@ -126,6 +126,9 @@ async fn drive(root: Root) -> Result<(u32, String), ()> {
         Root::MultiGranterIncludingTarget => Granter::Multi(MultiGranter {
             signers: vec![a_identity, c_identity],
             threshold: 2,
+            // §5.5 M6 rev 4: the root is valid at ONE peer, and these rows
+            // are about the TARGET's root shape, so the audience is A.
+            audience: Some(a_kp.peer_id().as_str().to_string()),
         }),
     };
     let cap = CapabilityToken {

@@ -10,6 +10,13 @@
 //! subtrees, `/*/pattern` is a peer wildcard. All paths are absolute after
 //! canonicalization (leading `/`).
 
+/// S-8's single validity predicate — see [`validity`].
+pub mod validity;
+pub use validity::{
+    capability_validity, child_ttl_ms, link_is_future_dated, Clocks, Validity, RECOMMENDED_SKEW_MS,
+    S_MAX_MS, W_DEFAULT_MS,
+};
+
 use entity_hash::Hash;
 use thiserror::Error;
 
@@ -408,15 +415,56 @@ pub struct ResourceTarget {
 pub struct MultiGranter {
     pub signers: Vec<Hash>,
     pub threshold: u64,
+    /// ⛔ **The one peer at which this root is valid `[MUST]`** — required,
+    /// and a member of `signers` (§3.6, §5.5 M6; S-7 rev 4).
+    ///
+    /// **Why this field exists.** Landed §5.5 accepted a K-of-N root at
+    /// **every** constituent that signed it. That contradicts the premise the
+    /// whole of S-7 rests on — *one peer verifies a chain, and so the root peer
+    /// is the only place a revocation needs to reach* — and it contradicts
+    /// §5.5's own statement that each participant holds its own capability
+    /// rooted at its own peer. A group that wants authority at several peers
+    /// issues **one root for each**.
+    ///
+    /// ⚠ **`Option` rather than a bare field, and the reason is the wire, not
+    /// convenience.** A required member is normally a non-`Option` field so the
+    /// compiler is the gate (`hello.timestamp`'s lesson). Here the decoder must
+    /// be able to *represent* an arriving root with no `audience` in order to
+    /// **refuse** it — that refusal is the live exposure
+    /// (`multisig.audience_absent_rejected`: a root with no `audience` was
+    /// admitted `200`). So the `None` state exists only between decode and
+    /// refusal, and [`Self::validate`] is where it dies. **Nothing downstream
+    /// may read `None` as "valid anywhere"**, which is exactly what landed
+    /// §5.5 did.
+    pub audience: Option<String>,
 }
 
 impl MultiGranter {
-    /// Validate M3 constraints. Called at MUST-level chain-walk entry.
+    /// Validate M3 constraints **and rev 4's `audience`**. Called at
+    /// MUST-level chain-walk entry.
     ///
     /// - N (signers count) ≥ 2 (use single-sig form for N=1)
     /// - K (threshold) ∈ [2, N] (K=0 invalid, K=1 invalid, K>N invalid)
     /// - No duplicate signers
+    /// - `audience` present (S-7 rev 4)
+    ///
+    /// ⚠ **Membership of `audience` in `signers` is NOT checked here**, and
+    /// that is deliberate: `signers` holds `system/peer` **content hashes** and
+    /// `audience` is a **peer-id**, so the comparison needs the identity
+    /// entities, which only the chain verifier has. It is checked at §5.5 M6
+    /// (`verify_capability_chain`), where the entities are in hand — and
+    /// `a_multi_granter_root_whose_audience_is_not_a_signer_is_refused` is
+    /// where that is pinned. Stated rather than omitted: an absent check reads
+    /// the same as an overlooked one.
     pub fn validate(&self) -> Result<(), CapabilityError> {
+        if self.audience.is_none() {
+            return Err(CapabilityError::Invalid(
+                "multi-granter requires `audience` — the one peer at which the root is \
+                 valid (§3.6, §5.5 M6). Landed §5.5 accepted such a root at every \
+                 constituent that signed it, which is the exposure this field closes"
+                    .into(),
+            ));
+        }
         let n = self.signers.len();
         if n < 2 {
             return Err(CapabilityError::Invalid(format!(
@@ -521,6 +569,36 @@ pub struct DelegationCaveats {
     pub no_delegation: Option<bool>,
     pub max_delegation_depth: Option<u64>,
     pub max_delegation_ttl: Option<u64>,
+    /// ⛔ **Keys inside `delegation_caveats` that this verifier does not
+    /// understand — and a link carrying ANY of them is DENIED `[MUST]`**
+    /// (S-13, post-`0.8.3.25`; §2.10, §5.7).
+    ///
+    /// §5.7 said *"Unknown fields in the `delegation_caveats` block follow
+    /// standard open type rules (§2.10): preserved on forwarding, not enforced
+    /// by peers that do not understand them."* **MUST-ignore is the right rule
+    /// for extensibility and the wrong rule for restriction, where skipping is
+    /// widening**: a delegator that writes a restriction the root verifier does
+    /// not implement has issued a link *wider than it wrote*, the narrowing
+    /// silently collapses at the verifier, and **no test at the issuer can see
+    /// it**. Macaroons fail an unrecognized caveat, Biscuit fails a check that
+    /// does not pass, X.509 rejects an unrecognized critical extension.
+    ///
+    /// ⚠ **The field exists because a typed decode is the fail-open.** This
+    /// decoder's `_ => {}` arm dropped unknown keys on the floor, so the
+    /// verifier could not have denied them if it wanted to — the information
+    /// was gone before any check ran. go hit the same thing and said so:
+    /// *"S-13 needs the raw map. A typed decode of `delegation_caveats` drops
+    /// unknown keys silently, which is exactly the fail-open"* (`-06-g` §2.7).
+    /// Keeping the names (rather than a bare `bool`) is what lets the refusal
+    /// say which restriction it could not honour.
+    pub unknown_keys: Vec<String>,
+}
+
+impl DelegationCaveats {
+    /// S-13: does this block carry a restriction this verifier cannot enforce?
+    pub fn has_unknown_restriction(&self) -> bool {
+        !self.unknown_keys.is_empty()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -986,10 +1064,63 @@ fn patterns_overlap(a: &str, b: &str) -> bool {
 // Permission checking (§5.4)
 // ---------------------------------------------------------------------------
 
+/// The declared `constraint_keys` of a handler that declares none — which is
+/// **every built-in handler today** (S-13: *"Built-in handlers declare the
+/// constraint keys the core defines for them, and today it defines none"*).
+///
+/// Named rather than written as `&[]` at each site so that the reading is
+/// explicit: this is *"this handler enforces no constraint keys"*, under which
+/// a grant entry carrying any is unenforceable and skipped. It is **not** *"we
+/// do not know"* — an unknown declaration would be a reason to fail closed,
+/// which is what this already does.
+pub const NO_DECLARED_CONSTRAINT_KEYS: &[String] = &[];
+
+/// S-13 — read `constraint_keys` from a **stored** `system/handler` (or a
+/// `system/handler/manifest`).
+///
+/// ⚠ **"The dispatcher reads it from the stored `system/handler`"**, which is
+/// S-13's wording and the load-bearing half: a declaration taken from a
+/// manifest *in the request* would let the caller declare which of its own
+/// constraint keys the handler enforces, i.e. declare them all enforced and
+/// restore the fail-open the item closes.
+///
+/// Absent means none (§6.13), so an undecodable or ill-typed field yields an
+/// empty list — fail closed, since an entry whose key cannot be shown to be
+/// enforced contributes nothing.
+pub fn declared_constraint_keys(stored_handler: Option<&entity_entity::Entity>) -> Vec<String> {
+    let Some(entity) = stored_handler else {
+        return Vec::new();
+    };
+    let Ok(value) = ciborium::from_reader::<ciborium::Value, _>(entity.data.as_slice()) else {
+        return Vec::new();
+    };
+    let Some(map) = value.as_map() else {
+        return Vec::new();
+    };
+    map.iter()
+        .find(|(k, _)| k.as_text() == Some("constraint_keys"))
+        .and_then(|(_, v)| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|i| i.as_text().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Check whether a capability authorizes an operation (§5.4).
 ///
 /// This is the Level 1 "dispatch scope" check, called after handler resolution.
 /// All four dimensions must match within the same grant entry.
+///
+/// ⚠ **S-13: this entry point assumes the target handler declares NO
+/// constraint keys**, which is correct for every built-in handler and for any
+/// call site that does not hold the handler's stored `system/handler`. The
+/// dispatcher, which does, calls
+/// [`check_permission_with_declared_constraint_keys`]. The default is the
+/// fail-closed direction — an entry whose constraint key cannot be shown to be
+/// enforced contributes nothing — so a site that *should* have passed a
+/// declaration refuses rather than widens.
 pub fn check_permission(
     operation: &str,
     handler_pattern: &str,
@@ -1006,6 +1137,39 @@ pub fn check_permission(
         capability,
         local_peer_id,
         false,
+        NO_DECLARED_CONSTRAINT_KEYS,
+    )
+}
+
+/// [`check_permission`] with the target handler's declared `constraint_keys`
+/// (S-13; §6.13's `system/handler/manifest` and `system/handler`).
+///
+/// **Which handler is "the target" (rev 5, Q-18)** is *"the handler whose
+/// operation the check authorizes: the dispatched handler at
+/// `check_permission`; **the tree handler** at `check_path_permission` and for
+/// a listing, since those authorize tree reads and writes; and at a §6.8
+/// sub-dispatch, the handler sub-dispatched to."* The dispatcher reads the
+/// declaration from the **stored** `system/handler`, not from the manifest in
+/// a request.
+#[allow(clippy::too_many_arguments)]
+pub fn check_permission_with_declared_constraint_keys(
+    operation: &str,
+    handler_pattern: &str,
+    target_peer: &str,
+    resource_target: Option<&ResourceTarget>,
+    capability: &CapabilityToken,
+    local_peer_id: &str,
+    declared_constraint_keys: &[String],
+) -> bool {
+    check_permission_inner(
+        operation,
+        handler_pattern,
+        target_peer,
+        resource_target,
+        capability,
+        local_peer_id,
+        false,
+        declared_constraint_keys,
     )
 }
 
@@ -1046,6 +1210,7 @@ pub fn check_permission_relax_peers(
         capability,
         local_peer_id,
         true,
+        NO_DECLARED_CONSTRAINT_KEYS,
     )
 }
 
@@ -1058,10 +1223,20 @@ fn check_permission_inner(
     capability: &CapabilityToken,
     local_peer_id: &str,
     relax_peers: bool,
+    declared_constraint_keys: &[String],
 ) -> bool {
     for grant in &capability.grants {
         // §3.6 / §5.2 `grant_readable` (0.8.3.24) — BEFORE any dimension.
         if !grant_readable(grant) {
+            continue;
+        }
+
+        // ⛔ **S-13, and it sits HERE for a reason**: beside `grant_readable`
+        // and before any dimension, because the rule is *"skips it and tries
+        // the next entry, as it already does for an entry that fails
+        // `grant_readable`"*. Putting it after a dimension would make the
+        // outcome depend on which dimension failed first.
+        if !grant_constraints_enforceable(grant, declared_constraint_keys) {
             continue;
         }
 
@@ -1131,6 +1306,7 @@ fn check_permission_inner(
 /// via [`resolve_granter_peer_id`]. This is the dispatch-time authorization
 /// boundary; pass the real granter so a foreign-granted bare-`*` cap cannot
 /// reach the verifier's namespace.
+#[allow(clippy::too_many_arguments)]
 pub fn check_permission_with_grant(
     operation: &str,
     handler_pattern: &str,
@@ -1139,10 +1315,25 @@ pub fn check_permission_with_grant(
     capability: &CapabilityToken,
     local_peer_id: &str,
     granter_peer_id: &str,
+    // S-13 — the target handler's declared `constraint_keys`
+    // (`NO_DECLARED_CONSTRAINT_KEYS` for a handler that declares none).
+    declared_constraint_keys: &[String],
 ) -> Option<GrantEntry> {
     for grant in &capability.grants {
         // §3.6 / §5.2 `grant_readable` (0.8.3.24) — BEFORE any dimension.
         if !grant_readable(grant) {
+            continue;
+        }
+
+        // ⛔ **S-13, in the same position as in `check_permission_inner`.**
+        // Both loops carry it, through the same predicate, for the reason the
+        // peers comment two screens down gives about its own rule: *"written
+        // as a flag threaded into one body rather than a second copy of the
+        // loop for exactly that reason — a second copy is where the two would
+        // drift apart."* These two loops ARE two copies (they return different
+        // things), so each check has to be stated in both or the dispatcher's
+        // path and the ambient path disagree about the same token.
+        if !grant_constraints_enforceable(grant, declared_constraint_keys) {
             continue;
         }
 
@@ -1914,7 +2105,30 @@ fn is_attenuated_inner(
     // Child expiration must not exceed parent's
     if let Some(parent_exp) = parent.expires_at {
         match child.expires_at {
-            None => return false, // child infinite, parent finite
+            // ⭐ **ACCEPTED, and this arm is reversed `[MUST]`** (S-8 rev 5,
+            // ruling Q-13).
+            //
+            // > *"**Outside [the `max_delegation_ttl`] caveat, a link with no
+            // > `expires_at` under a parent that has one is accepted** — an
+            // > absent field is not a later value, and the link is dead when
+            // > its parent is, because every link is checked."*
+            //
+            // The old `return false` read an absent `expires_at` as *infinite,
+            // therefore wider*, which was the right instinct under the old
+            // §5.1 where only the ROOT's marker was consulted — a child
+            // outliving its parent then really was unbounded. S-7 makes
+            // `is_revoked` check **every** link and S-8 makes the validity
+            // predicate run on every link, so the parent's own expiry already
+            // kills the chain: the child cannot outlive it however its own
+            // field reads.
+            //
+            // ⚠ **Refusing it is in arch's *Not taken* list** — *"refusing an
+            // absent `expires_at` under a parent that has one"* — so this is
+            // a filed ruling, not a judgement call. The bound that DOES refuse
+            // it is the `max_delegation_ttl` caveat, in
+            // `check_delegation_caveats`, where an infinite lifetime exceeds
+            // any finite limit.
+            None => {}
             Some(child_exp) if child_exp > parent_exp => return false,
             _ => {}
         }
@@ -2216,6 +2430,16 @@ pub fn check_delegation_caveats(
         Some(c) => c,
     };
 
+    // ⛔ **S-13: a restriction this verifier does not understand DENIES.** A
+    // parent whose caveats carry a key we cannot read may be narrowing
+    // delegation in a way we cannot honour, so we cannot authorize the
+    // delegation at all. The chain walk refuses such a link outright
+    // (`verify_capability_chain`); this arm is the mint/delegate-time half,
+    // where the granter is still present to be told.
+    if caveats.has_unknown_restriction() {
+        return false;
+    }
+
     if caveats.no_delegation == Some(true) {
         return false;
     }
@@ -2228,10 +2452,25 @@ pub fn check_delegation_caveats(
 
     if let Some(max_ttl) = caveats.max_delegation_ttl {
         match child.expires_at {
-            None => return false, // infinite lifetime exceeds any finite limit
+            // *"under a `max_delegation_ttl` caveat a link with no
+            // `expires_at` is refused"* (S-8) — an infinite lifetime exceeds
+            // any finite limit.
+            //
+            // ⚠ **This arm is correct ONLY under the caveat.** Rev 5:
+            // *"**Outside that caveat, a link with no `expires_at` under a
+            // parent that has one is accepted** — an absent field is not a
+            // later value, and the link is dead when its parent is, because
+            // every link is checked."* `is_attenuated` owns that comparison;
+            // refusing it there would be the reading arch declined (Q-13).
+            None => return false,
             Some(exp) => {
-                let child_ttl = exp.saturating_sub(child.created_at);
-                if child_ttl > max_ttl {
+                // ⛔ **Measured from `min(created_at, F + S)` `[MUST]`** (S-8).
+                // `exp - created_at` let a delegate set `created_at =
+                // expires_at − max_delegation_ttl` and take any lifetime it
+                // liked: *"a bound is a bound only if the party it constrains
+                // cannot choose the clock it is measured on."*
+                let clocks = validity::Clocks::now();
+                if validity::child_ttl_ms(child.created_at, exp, &clocks) > max_ttl {
                     return false;
                 }
             }
@@ -2589,11 +2828,14 @@ pub fn encode_granter(granter: &Granter) -> entity_ecf::Value {
                 .iter()
                 .map(|h| Value::Bytes(h.to_bytes().to_vec()))
                 .collect();
-            // ECF key order: signers, threshold (alphabetical)
-            Value::Map(vec![
-                (text("signers"), Value::Array(signers)),
-                (text("threshold"), integer(m.threshold as i64)),
-            ])
+            // ECF key order is alphabetical: audience, signers, threshold.
+            let mut entries = Vec::with_capacity(3);
+            if let Some(aud) = m.audience.as_deref() {
+                entries.push((text("audience"), text(aud)));
+            }
+            entries.push((text("signers"), Value::Array(signers)));
+            entries.push((text("threshold"), integer(m.threshold as i64)));
+            Value::Map(entries)
         }
     }
 }
@@ -2618,8 +2860,17 @@ pub fn decode_granter(value: &ciborium::Value) -> Result<Granter, CapabilityErro
     if let Some(map) = value.as_map() {
         let mut signers: Option<Vec<Hash>> = None;
         let mut threshold: Option<u64> = None;
+        let mut audience: Option<String> = None;
         for (k, v) in map {
             match k.as_text() {
+                Some("audience") => {
+                    // Decoded into `Option` so an absent one can be REFUSED by
+                    // `validate` rather than being unrepresentable here — see
+                    // the field's doc. An `audience` of the wrong CBOR type
+                    // decodes to `None` and dies at the same gate; it is not
+                    // repaired and not silently dropped.
+                    audience = v.as_text().map(|t| t.to_string());
+                }
                 Some("signers") => {
                     let arr = v.as_array().ok_or_else(|| {
                         CapabilityError::Invalid("multi-granter signers must be an array".into())
@@ -2648,7 +2899,11 @@ pub fn decode_granter(value: &ciborium::Value) -> Result<Granter, CapabilityErro
             .ok_or_else(|| CapabilityError::Invalid("multi-granter missing signers".into()))?;
         let threshold = threshold
             .ok_or_else(|| CapabilityError::Invalid("multi-granter missing threshold".into()))?;
-        return Ok(Granter::Multi(MultiGranter { signers, threshold }));
+        return Ok(Granter::Multi(MultiGranter {
+            signers,
+            threshold,
+            audience,
+        }));
     }
     Err(CapabilityError::Invalid(
         "granter must be a byte string (single-sig) or map (multi-sig)".into(),
@@ -2877,6 +3132,41 @@ pub fn grant_readable(grant: &GrantEntry) -> bool {
     grant.readable
 }
 
+/// ⛔ **S-13: a `constraints` key the target handler does not declare makes
+/// that grant entry UNREADABLE for that handler `[MUST]`**
+/// (post-`0.8.3.25`; §5.6, §6.13's manifest).
+///
+/// > *"`check_permission` skips it and tries the next entry, as it already
+/// > does for an entry that fails `grant_readable` (0.8.3.24). If no entry
+/// > authorizes the request, the result is **403 `capability_denied`**. A grant
+/// > entry is a union term: an entry that cannot be enforced contributes
+/// > nothing, and takes nothing from its siblings."*
+///
+/// ⭐ **Skip, not deny — and arch ruled against the other reading explicitly.**
+/// go implemented deny-on-match and arch moved it (rev 4 §10.2: *"go `-06-f`
+/// §4 — an undeclared constraint denies the whole request. **Not taken as
+/// read.** The entry is skipped and the next one tried … Grant entries are a
+/// union"*). The observable difference is a token with two entries, one
+/// enforceable and one not: deny refuses it, skip admits it on the sibling.
+/// `restriction_undeclared_constraint_entry_skipped` is that pair, and go
+/// notes both seats currently pass it **for the wrong reason** — by ignoring
+/// `constraints` altogether, which admits the lone-entry case too.
+///
+/// ⚠ **An empty `declared` is the correct default, not a stub.** §6.13's
+/// `constraint_keys` is optional and *"absent means none"*, and *"built-in
+/// handlers declare the constraint keys the core defines for them, and today
+/// it defines none"*. So an entry with any `constraints` key aimed at a
+/// built-in handler is unenforceable, by design: *"an entry with
+/// `handlers: ["*"]` and a handler-specific key is usable only at handlers
+/// that declare that key. That is intended: grant authors write one entry per
+/// handler."*
+pub fn grant_constraints_enforceable(grant: &GrantEntry, declared: &[String]) -> bool {
+    match &grant.constraints {
+        None => true,
+        Some(c) => c.keys().all(|k| declared.iter().any(|d| d == k)),
+    }
+}
+
 fn decode_delegation_caveats(
     value: &ciborium::Value,
 ) -> Result<DelegationCaveats, CapabilityError> {
@@ -2887,6 +3177,7 @@ fn decode_delegation_caveats(
     let mut no_delegation = None;
     let mut max_delegation_depth = None;
     let mut max_delegation_ttl = None;
+    let mut unknown_keys = Vec::new();
 
     for (k, v) in map {
         match k.as_text() {
@@ -2897,7 +3188,16 @@ fn decode_delegation_caveats(
             Some("max_delegation_ttl") => {
                 max_delegation_ttl = v.as_integer().and_then(|i| u64::try_from(i).ok());
             }
-            _ => {}
+            // ⛔ **S-13: recorded, not dropped.** `delegation_caveats` is a
+            // restriction-bearing container, so *every* key inside it is a
+            // restriction and an unknown one denies the whole link. A
+            // non-text key is unknown too — it is a restriction whose name
+            // this verifier cannot even read.
+            other => unknown_keys.push(
+                other
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "<non-text key>".to_string()),
+            ),
         }
     }
 
@@ -2905,6 +3205,7 @@ fn decode_delegation_caveats(
         no_delegation,
         max_delegation_depth,
         max_delegation_ttl,
+        unknown_keys,
     })
 }
 
@@ -3470,6 +3771,7 @@ mod tests {
             &with_peers(Some(IdScope::new(vec![FOREIGN_PEER.into()]))),
             LOCAL_PEER,
             LOCAL_PEER,
+            NO_DECLARED_CONSTRAINT_KEYS,
         )
         .is_some());
         assert!(
@@ -3481,6 +3783,7 @@ mod tests {
                 &with_peers(None),
                 LOCAL_PEER,
                 LOCAL_PEER,
+                NO_DECLARED_CONSTRAINT_KEYS,
             )
             .is_none(),
             "the dispatch boundary must deny the absent-peers escalation too"
@@ -3832,6 +4135,7 @@ mod tests {
                 &peers_token(peers),
                 LOCAL_PEER,
                 LOCAL_PEER,
+                NO_DECLARED_CONSTRAINT_KEYS,
             )
         };
         assert!(
@@ -4206,6 +4510,7 @@ mod tests {
                     &token,
                     LOCAL_PEER,
                     REMOTE_GRANTER,
+                    NO_DECLARED_CONSTRAINT_KEYS,
                 )
                 .is_none(),
                 "peer-relative resource {:?} on a FOREIGN-granted cap authorized \
@@ -4228,6 +4533,7 @@ mod tests {
                 &open,
                 LOCAL_PEER,
                 REMOTE_GRANTER,
+                NO_DECLARED_CONSTRAINT_KEYS,
             )
             .is_some(),
             "explicit cross-peer /*/* form must still authorize — §5.5a mandates \
@@ -4250,6 +4556,7 @@ mod tests {
                 &token,
                 LOCAL_PEER,
                 REMOTE_GRANTER,
+                NO_DECLARED_CONSTRAINT_KEYS,
             )
             .is_some(),
             "a granter-local resource must cover the GRANTER's own namespace",
@@ -5577,10 +5884,32 @@ mod tests {
         assert!(is_attenuated(&child, &parent, LOCAL_PEER));
 
         child.expires_at = Some(2000);
-        assert!(!is_attenuated(&child, &parent, LOCAL_PEER));
+        assert!(
+            !is_attenuated(&child, &parent, LOCAL_PEER),
+            "a LATER `expires_at` than the parent's is still a widening — two fields, \
+             compared exactly, no clock"
+        );
 
-        child.expires_at = None; // infinite child, finite parent
-        assert!(!is_attenuated(&child, &parent, LOCAL_PEER));
+        // ⭐ **This assertion is INVERTED `[MUST]`** (S-8 rev 5, ruling Q-13;
+        // §5's removal rule).
+        //
+        // It read `!is_attenuated(..)` for an absent child `expires_at` under
+        // a finite parent, on the reading *absent = infinite = wider*. That
+        // was right under the old §5.1, where only the ROOT's marker was
+        // consulted and a child really could outlive its parent unbounded.
+        // S-7 makes `is_revoked` read **every** link and S-8 runs the validity
+        // predicate on every link, so the parent's own expiry kills the chain
+        // regardless of how the child's field reads: *"an absent field is not
+        // a later value, and the link is dead when its parent is, because
+        // every link is checked."* Arch lists refusing it under *Not taken*.
+        child.expires_at = None;
+        assert!(
+            is_attenuated(&child, &parent, LOCAL_PEER),
+            "S-8 rev 5: accepted OUTSIDE a `max_delegation_ttl` caveat. The bound that \
+             still refuses it is that caveat, in `check_delegation_caveats`, where an \
+             infinite lifetime exceeds any finite limit — which is where the test for \
+             it belongs."
+        );
     }
 
     #[test]
@@ -5610,6 +5939,7 @@ mod tests {
             no_delegation: Some(true),
             max_delegation_depth: None,
             max_delegation_ttl: None,
+            unknown_keys: Vec::new(),
         });
         assert!(!check_delegation_caveats(&parent, &make_token(vec![]), 0));
     }
@@ -5621,6 +5951,7 @@ mod tests {
             no_delegation: None,
             max_delegation_depth: Some(1),
             max_delegation_ttl: None,
+            unknown_keys: Vec::new(),
         });
         assert!(check_delegation_caveats(&parent, &make_token(vec![]), 0));
         assert!(!check_delegation_caveats(&parent, &make_token(vec![]), 1));
@@ -5633,6 +5964,7 @@ mod tests {
             no_delegation: None,
             max_delegation_depth: None,
             max_delegation_ttl: Some(3_600_000),
+            unknown_keys: Vec::new(),
         });
 
         let mut child = make_token(vec![]);
@@ -5697,6 +6029,7 @@ mod tests {
                 no_delegation: Some(false),
                 max_delegation_depth: Some(3),
                 max_delegation_ttl: Some(86400000),
+                unknown_keys: Vec::new(),
             }),
         };
 

@@ -157,6 +157,30 @@ pub trait SyncTreeHook: Send + Sync {
 /// Maximum cascade depth before the system refuses the write (§3.2).
 pub const CASCADE_DEPTH_LIMIT: u32 = 32;
 
+/// The §3.2 depth-32 refusal's wire `code` — **`cascade_depth_exceeded`**, as
+/// arch's `PROPOSAL-A-STALE-SIGNED-STATEMENT-FAILS-AUTHENTICATION-AND-A-CREATE-NEVER-DESTROYS`
+/// §C-1 allocates it (`SYSTEM-COMPOSITION`'s threshold-32 paragraph).
+///
+/// ⛔ **A refusal with no code has no conformant spelling, and this one reached
+/// the wire through a carrier the code-vocabulary gate cannot see.** The depth
+/// halt is not an `error_entity(..)` call: it is a [`CascadeHalt`] whose
+/// `error_message` becomes the `code` field of a `system/tree/partial-result`
+/// in `core/tree`'s `build_partial_result`. `status_code_vocabulary.rs`
+/// enumerated **three** carriers — the two refusal-builder calls and a status
+/// constant followed by its literal — and the tree has **four**, so two
+/// spellings (`cascade_depth_exceeded` and the now-deleted
+/// `cross_peer_cascade_depth_exceeded`) shipped without the gate ever asking
+/// whether a specification defined them. Naming it `CODE_*` and teaching the
+/// gate the fourth carrier is the enforcement point.
+pub const CODE_CASCADE_DEPTH_EXCEEDED: &str = "cascade_depth_exceeded";
+
+/// The status that carries [`CODE_CASCADE_DEPTH_EXCEEDED`] — **409** (C-1).
+///
+/// It was `500`, which claimed *this peer malfunctioned*. The bound is a
+/// declared refusal the caller can act on (write less deeply, or break the
+/// cycle), which is 409's class, and the write did not commit.
+pub const CASCADE_DEPTH_EXCEEDED_STATUS: u32 = 409;
+
 /// Error returned by a SyncTreeHook to intentionally halt the cascade
 /// (SYSTEM-COMPOSITION §2.7, PROPOSAL-CASCADE-SEMANTICS §4.2).
 ///
@@ -166,7 +190,26 @@ pub const CASCADE_DEPTH_LIMIT: u32 = 32;
 #[derive(Debug, Clone)]
 pub struct CascadeHalt {
     pub consumer_name: String,
+    /// The §3.3 **status** the halt answers with.
     pub error_code: u32,
+    /// The §3.3 **wire `code`** — the string a peer branches on.
+    ///
+    /// ⛔ **This is a wire member, and for as long as this struct existed it
+    /// did not exist: `error_message` was read as the code** by
+    /// `core/tree`'s `build_partial_result`, which writes it into the `code`
+    /// field of the `system/tree/partial-result` entity. So two halt sites put
+    /// `format!("invalid path: {e}")` — a sentence with a colon and a space —
+    /// into a field a peer compares for equality, and two more put a spelling
+    /// (`cross_peer_cascade_depth_exceeded`) that no specification defined.
+    /// Neither was visible to `status_code_vocabulary.rs`, whose carrier list
+    /// did not include this one.
+    ///
+    /// **Splitting the field is the enforcement point**, not a tidy-up: a
+    /// non-`Option` field makes every construction site name a code and makes
+    /// the compiler find the ones that did not — the same reason
+    /// `hello.timestamp` had to stop being an `Option`.
+    pub wire_code: String,
+    /// The human diagnostic. Never the wire `code`.
     pub error_message: String,
     /// True = internal failure (unexpected error), false = intentional halt
     /// (consumer chose to stop the cascade). Used for routing into
@@ -386,8 +429,15 @@ impl NotifyingLocationIndex {
                 return CascadeResult::rejected(
                     CascadeHalt {
                         consumer_name: "system".to_string(),
-                        error_code: 500,
-                        error_message: "cross_peer_cascade_depth_exceeded".to_string(),
+                        // C-1: `409 cascade_depth_exceeded`, the same refusal
+                        // as the local bound one arm down. The accumulated
+                        // cross-peer total and the local depth are **one
+                        // bound** (§3.2's depth-32), so they owe one code;
+                        // `cross_peer_cascade_depth_exceeded` was a second
+                        // spelling for one fact and was defined nowhere.
+                        error_code: CASCADE_DEPTH_EXCEEDED_STATUS,
+                        wire_code: CODE_CASCADE_DEPTH_EXCEEDED.to_string(),
+                        error_message: format!("cascade depth limit {CASCADE_DEPTH_LIMIT} reached"),
                         is_error: false,
                     },
                     ctx.cascade_depth,
@@ -482,6 +532,30 @@ impl NotifyingLocationIndex {
     }
 
     fn set_impl(&self, path: &str, hash: Hash, context: Option<ExecutionContext>) -> CascadeResult {
+        // ⛔ **S-7's grow-only reservation, layer 1 (caller-facing).**
+        // Refused for EVERY caller — `tree:put`, merge, revision, `unregister`
+        // and any handler that writes — because this is the choke point every
+        // bind passes. A reservation enforced in one handler is a reservation
+        // with four holes. See `grow_only_violation`.
+        if grow_only_violation(path, self.inner.get(path), Some(hash)) {
+            tracing::warn!(
+                path = %path,
+                "refusing to overwrite a grow-only reserved entry (S-7)"
+            );
+            return CascadeResult::rejected(
+                CascadeHalt {
+                    consumer_name: "system".to_string(),
+                    error_code: 403,
+                    wire_code: CODE_PERMISSION_DENIED.to_string(),
+                    error_message: format!(
+                        "{path} is in a grow-only reserved subtree: an entry there is                          never unbound or overwritten (S-7)"
+                    ),
+                    is_error: false,
+                },
+                0,
+            );
+        }
+
         if let Err(e) = entity_entity::EntityUri::validate_absolute_path(path) {
             tracing::error!(
                 path = %path,
@@ -492,6 +566,7 @@ impl NotifyingLocationIndex {
                 CascadeHalt {
                     consumer_name: "system".to_string(),
                     error_code: 400,
+                    wire_code: "invalid_path".to_string(),
                     error_message: format!("invalid path: {}", e),
                     is_error: false,
                 },
@@ -511,8 +586,9 @@ impl NotifyingLocationIndex {
                 return CascadeResult::rejected(
                     CascadeHalt {
                         consumer_name: "system".to_string(),
-                        error_code: 500,
-                        error_message: "cascade_depth_exceeded".to_string(),
+                        error_code: CASCADE_DEPTH_EXCEEDED_STATUS,
+                        wire_code: CODE_CASCADE_DEPTH_EXCEEDED.to_string(),
+                        error_message: format!("cascade depth limit {CASCADE_DEPTH_LIMIT} reached"),
                         is_error: false,
                     },
                     *depth,
@@ -660,6 +736,33 @@ impl NotifyingLocationIndex {
         path: &str,
         context: Option<ExecutionContext>,
     ) -> (Option<Hash>, CascadeResult) {
+        // S-7's grow-only reservation, the delete arm. *"deleting a marker
+        // through `tree`, or reverting past it → refused, and the token stays
+        // revoked"* (K-23). Measured red at this seat as
+        // `security.revocation_marker_delete_refused`: a `tree:put` delete of
+        // a marker answered `200`.
+        if grow_only_violation(path, self.inner.get(path), None) {
+            tracing::warn!(
+                path = %path,
+                "refusing to unbind a grow-only reserved entry (S-7)"
+            );
+            return (
+                None,
+                CascadeResult::rejected(
+                    CascadeHalt {
+                        consumer_name: "system".to_string(),
+                        error_code: 403,
+                        wire_code: CODE_PERMISSION_DENIED.to_string(),
+                        error_message: format!(
+                            "{path} is in a grow-only reserved subtree: an entry there is \
+                             never unbound or overwritten (S-7)"
+                        ),
+                        is_error: false,
+                    },
+                    0,
+                ),
+            );
+        }
         if let Err(e) = entity_entity::EntityUri::validate_absolute_path(path) {
             tracing::error!(
                 path = %path,
@@ -672,6 +775,7 @@ impl NotifyingLocationIndex {
                     CascadeHalt {
                         consumer_name: "system".to_string(),
                         error_code: 400,
+                        wire_code: "invalid_path".to_string(),
                         error_message: format!("invalid path: {}", e),
                         is_error: false,
                     },
@@ -693,8 +797,11 @@ impl NotifyingLocationIndex {
                     CascadeResult::rejected(
                         CascadeHalt {
                             consumer_name: "system".to_string(),
-                            error_code: 500,
-                            error_message: "cascade_depth_exceeded".to_string(),
+                            error_code: CASCADE_DEPTH_EXCEEDED_STATUS,
+                            wire_code: CODE_CASCADE_DEPTH_EXCEEDED.to_string(),
+                            error_message: format!(
+                                "cascade depth limit {CASCADE_DEPTH_LIMIT} reached"
+                            ),
                             is_error: false,
                         },
                         *depth,
@@ -1001,7 +1108,15 @@ pub enum CasError {
 /// `Memory` covers three backends; `Sqlite` holds its own map and is the
 /// second. A new backend that does not delegate owes this call — the
 /// enumeration is `grep -rn 'impl LocationIndex for'`, and
-/// `every_backend_refuses_a_malformed_storage_key` is where it is checked.
+/// `every_backend_refuses_a_malformed_storage_key` is where it is checked —
+/// **`tests/reserved_subtrees.rs`**, which is where S-7's grow-only sweep lives
+/// too, because the two rules have the same shape (a property of the index
+/// boundary each backend enforces for itself).
+///
+/// ⚠ **That test did not exist until 2026-10-07, and this sentence named it
+/// anyway.** A doc comment that cites a gate by name reads exactly like a
+/// gate, and the citation is what stops the next reader looking. When you name
+/// an enforcement point, write it in the same edit.
 pub fn path_is_storable(path: &str) -> bool {
     if path.is_empty() || path == entity_entity::NEVER_MATCH {
         return false;
@@ -1013,6 +1128,84 @@ pub fn path_is_storable(path: &str) -> bool {
         .split('/')
         .any(|segment| segment == "." || segment == "..")
 }
+
+/// ⛔ **The grow-only reserved subtrees `[MUST]`** (S-7, post-`0.8.3.25`;
+/// §6.3 gains this one reservation).
+///
+/// *"Markers are written only by revocation; the tree handler refuses, for
+/// **every** caller, a `put` or delete that would unbind or overwrite an entry
+/// under `system/capability/revocations/` (`403 permission_denied`)."* Revision
+/// checkout, revert and merge exclude the subtree, as they exclude
+/// `system/revision/`.
+///
+/// **Why grow-only and not "only the revocation handler writes here".** A
+/// revocation is a fact that only accumulates, and under S-7 markers are the
+/// **sole** revocation authority — so if a marker can be unbound, revocation
+/// becomes reversible by anyone holding a `tree:put` capability on the path,
+/// and the authority the whole item rests on is gone. An ownership rule would
+/// not be enough either: §5.1's old *"revocation is a tree operation:
+/// `put(path, null)`"* was undone by binding the path again, which is the
+/// defect S-7 replaces.
+///
+/// ⚠ **`[ADR-0031]`-shaped trap: the reservation binds every WRITE PATH, not
+/// one handler.** S-7 names five — `tree`, merge, revision, `system/handler`'s
+/// `unregister`, and *"every handler that writes"* — because *"a merge that
+/// writes the index directly does not bypass it"*. That is why this lives at
+/// the index rather than in `core/tree`: a reservation enforced in one handler
+/// is a reservation with four holes, each of which reads as a different
+/// feature.
+/// The reserved prefixes themselves live in `core/hash`
+/// ([`entity_hash::GROW_ONLY_PREFIXES`]) — the one crate every layer that
+/// reads them already depends on. A second copy here would be a subtree
+/// reserved at the index and open in the revocation walk.
+pub use entity_hash::GROW_ONLY_PREFIXES;
+
+/// The reserved prefix `path` falls under, if any.
+///
+/// The match is on the **peer-relative** remainder, so it holds for every
+/// peer's namespace — a path is `/{peer_id}/{relative}` here, and a reservation
+/// keyed on the local peer's id alone would leave every other namespace in the
+/// same tree unprotected. A bare (non-peer-qualified) toolkit key is matched
+/// too, by the same prefix.
+pub fn reserved_grow_only_prefix(path: &str) -> Option<&'static str> {
+    let relative = path.strip_prefix('/').unwrap_or(path);
+    // Skip the peer-id segment if there is one; also try the whole string, for
+    // the toolkit deployment where keys are not peer-qualified.
+    let after_peer = relative.split_once('/').map(|(_, rest)| rest);
+    GROW_ONLY_PREFIXES
+        .iter()
+        .copied()
+        .find(|p| relative.starts_with(p) || after_peer.is_some_and(|rest| rest.starts_with(p)))
+}
+
+/// Would this write unbind or overwrite an entry in a reserved subtree?
+///
+/// `existing` is what is bound now; `incoming` is `None` for a delete. **A
+/// first bind is permitted** — that is what "grow-only" means — and so is a
+/// rebind to the *same* hash, which is a no-op and makes the revocation
+/// handler idempotent rather than self-refusing on a second `revoke` of a
+/// token already revoked.
+pub fn grow_only_violation(path: &str, existing: Option<Hash>, incoming: Option<Hash>) -> bool {
+    if reserved_grow_only_prefix(path).is_none() {
+        return false;
+    }
+    match (existing, incoming) {
+        // Nothing bound: a first write grows the set.
+        (None, _) => false,
+        // A delete, always refused.
+        (Some(_), None) => true,
+        // An overwrite — refused unless it changes nothing.
+        (Some(old), Some(new)) => old != new,
+    }
+}
+
+/// The code the reservation refuses with. §3.3's 403 family splits by **whose**
+/// authority failed, and this is neither: it is a reservation that binds every
+/// caller including the peer's own operator, so it is `permission_denied` —
+/// *the write itself is not available here* — which is what arch confirmed
+/// (rev 4 §10.2, go `-06-f` §4: *"S-10 refusals on `tree:put` → `403
+/// permission_denied`, confirmed: the reservation's code"*).
+pub const CODE_PERMISSION_DENIED: &str = "permission_denied";
 
 pub trait LocationIndex: Send + Sync {
     /// Set a path to point to a hash.
@@ -1251,6 +1444,23 @@ impl LocationIndex for MemoryLocationIndex {
             );
             return;
         }
+        // ⛔ **S-7's grow-only reservation, layer 2 (the substrate).** Same
+        // two-layer shape as `path_is_storable`, for the same reason and in
+        // the same two call sites: layer 1 is what the *caller* is told
+        // (`403 permission_denied` through the emit pathway), and this is what
+        // makes the operation safe if a future call site writes through `set`
+        // directly — which several handlers do.
+        if grow_only_violation(
+            path,
+            self.paths.read().unwrap().get(path).copied(),
+            Some(hash),
+        ) {
+            tracing::warn!(
+                path = %path.escape_debug(),
+                "location index: refused an overwrite in a grow-only reserved subtree (S-7)"
+            );
+            return;
+        }
         self.paths.write().unwrap().insert(path.to_string(), hash);
     }
 
@@ -1263,6 +1473,13 @@ impl LocationIndex for MemoryLocationIndex {
     }
 
     fn remove(&self, path: &str) -> Option<Hash> {
+        if grow_only_violation(path, self.paths.read().unwrap().get(path).copied(), None) {
+            tracing::warn!(
+                path = %path.escape_debug(),
+                "location index: refused an unbind in a grow-only reserved subtree (S-7)"
+            );
+            return None;
+        }
         self.paths.write().unwrap().remove(path)
     }
 
@@ -1585,6 +1802,7 @@ mod tests {
             Err(CascadeHalt {
                 consumer_name: self.hook_name.clone(),
                 error_code: 500,
+                wire_code: "internal_error".to_string(),
                 error_message: "test halt".to_string(),
                 is_error: false,
             })
@@ -1680,9 +1898,17 @@ mod tests {
 
         assert!(!cr.binding_committed);
         assert!(!cr.is_complete());
+        // The §3.2 refusal's wire contract, both halves (C-1). This assertion
+        // used to read `error_message == "cascade_depth_exceeded"` — the test
+        // itself recorded that the message field *was* the code, and asserted
+        // the string while the status beside it was `500`.
         assert_eq!(
-            cr.consumers_halted[0].error_message,
-            "cascade_depth_exceeded"
+            cr.consumers_halted[0].wire_code, CODE_CASCADE_DEPTH_EXCEEDED,
+            "C-1: the refusal's `code`"
+        );
+        assert_eq!(
+            cr.consumers_halted[0].error_code, CASCADE_DEPTH_EXCEEDED_STATUS,
+            "C-1: 409, not 500 — a declared bound the caller can act on, not a malfunction"
         );
         assert!(
             index.get(&path).is_none(),
@@ -1829,6 +2055,7 @@ mod tests {
                 Err(CascadeHalt {
                     consumer_name: "halt-hook".to_string(),
                     error_code: 500,
+                    wire_code: "internal_error".to_string(),
                     error_message: "test halt".to_string(),
                     is_error: false,
                 })

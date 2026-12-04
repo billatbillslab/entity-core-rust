@@ -11,6 +11,72 @@ commit; that is provenance, not session narration).
 **An entry that could become a check SHOULD become one — and is then deleted
 from here.** Memory is where a finding waits while it is still only prose.
 
+## A gate keyed on a call-site SHAPE is only as wide as the shapes enumerated in it
+
+- **A scanner that matches call-site shapes goes blind to a carrier nobody listed, and
+  prints byte-identically to a clean run.** *(Candidate: bit us once, 2026-10-07, building `C-1`;
+  the gate is `status_code_vocabulary.rs` and the carrier was `CascadeHalt`.)* `status_code_vocabulary.rs` enumerated **three** ways this tree spells a
+  refusal (`error_entity(`, `bad_request(`, `STATUS_X, "code"`) and the tree had **four**:
+  `CascadeHalt`'s single message field was read as the wire `code` by `core/tree`'s
+  `build_partial_result`. So `cascade_depth_exceeded`, `cross_peer_cascade_depth_exceeded`
+  and two `format!("invalid path: {e}")` **sentences** were live `code` values the gate
+  never saw — one of them defined in no specification, which is precisely the class the
+  gate exists to catch. ⚠ **The `sites >= N` floor cannot detect this**: adding a carrier
+  raises the count and omitting one never lowers it, so the floor guards against the
+  extraction *breaking*, not against it being *incomplete*. Enforcement: the needle list
+  gained `error_message:`, and `CascadeHalt` gained a `wire_code` field so the compiler
+  found all eleven construction sites — the shape that also fixed two sentences and one
+  `"{code}: {message}"` concatenation reaching a peer's branch field.
+
+## An inventory beats an analysis when the rule is not greppable
+
+- **A gate that flags 15 correct sites to catch 2 is a gate somebody deletes — freeze the
+  SET and make each entry justify itself instead.** *(Candidate: bit us once, 2026-10-07, building S-11;
+  the gate is `signing_oracle.rs`.)* S-11's rule is *"a signer is never handed a bare hash: it obtains the
+  entity … recomputes its content hash."* The first gate for it looked for
+  `.sign(&<x>.content_hash.to_bytes())` and flagged **17 sites of which 15 were fine** —
+  nearly every one binds the hash a line earlier and signs the local, which no syntactic
+  rule can see without following the binding. K-16's own wording is the way out: it
+  *"enumerates the signing operations a peer **declares** it exposes."* Enforcement:
+  `signing_oracle.rs` freezes the set of files containing `.sign(`, each with (a)
+  entity-derived / (b) domain-tagged / (p) local pass-through and why; a new one fails the
+  gate and the author must answer the question. **Same trade `status_code_vocabulary.rs`
+  makes: the check moves the question from "did anyone think to ask" to "the build
+  asked."**
+
+- **A liveness floor has to be keyed on something that cannot legitimately become zero.**
+  *(Same day.)* `signature_bind_sites.rs` first asserted `total_sites >= 1` *"because it
+  must at least match the choke point itself"* — and that premise was **false**: the choke
+  point computes the path into a local and writes it later, which is exactly the shape a
+  *bypassing* site does not have. The floor fired on a correct tree. It is now a positive
+  control (`the_detector_matches_a_bypass_and_ignores_a_read`), which is a claim the
+  detector can actually be held to.
+
+- **A file that documents the shapes a scanner matches gets scanned.** *(Bit us twice:
+  `status_code_vocabulary.rs` on its own first run, then `signature_bind_sites.rs` and
+  `core/store/src/lib.rs` on 2026-10-07.)* Quoting `STATUS_X, "code"` in a doc comment
+  reported a code the tree does not emit; quoting `location_index.set()` beside
+  `invariant_signature_path` reported two offenders that were prose. ⚠ **The second time,
+  the fix was to make the SCANNER strip comments and inline `#[cfg(test)] mod tests`**
+  rather than to write the comments around it — a scanner that cannot be documented near
+  is a scanner whose documentation moves away from it.
+
+## A predicate that reads like a guard and evaluates to a constant
+
+- **`chain[0] == token` in a walk that STARTS at the token is `true` — and a guard that is
+  always true passes review, passes the row that drives its own subject, and is switched
+  off.** *(Candidate: bit us once, 2026-10-07, in
+  `try_case_b_revoke`.)* Rev 5's Q-11 (*a multi-granter
+  constituent may revoke only the root*) was implemented as
+  `target_is_this_link(&chain, &token)`, comparing the chain's **first** element to the
+  token. `collect_authority_chain` starts at the token, so every chain satisfied it, and
+  any constituent of a K-of-N root could revoke any link below it — one of N vetoing a
+  grant the threshold exists to protect. Found by `entity-core-go`'s
+  `multisig.constituent_revoke_below_root_denied` (*"ACCEPTED (200)"*), not by any local
+  test, because the test that drives the root itself passes under both readings.
+  Enforcement: compare **this** element (`entity.content_hash == token`), and when a guard
+  is an identity check over a collection, say which element and why.
+
 ## A test edited beside the behaviour witnesses nothing
 
 - **A fix that rewrites its own test's expectation has destroyed the evidence that it is a

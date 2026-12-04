@@ -27,8 +27,10 @@ pub use response::{
 pub use verify::{
     capability_path_for_scan, check_creator_authority, collect_authority_chain,
     collect_chain_bundle, decode_execute_fields, is_operator_class_for, is_revoked,
-    verify_capability_chain, verify_request, verify_request_with_ctx, ChainWalkError,
-    CreatorAuthorityResult, ExecuteFields, VerifiedRequest, VerifyContext, MAX_CHAIN_DEPTH,
+    revocation_marker_path, verify_capability_chain, verify_request, verify_request_with_ctx,
+    withdrawal_path, ChainWalkError, CreatorAuthorityResult, ExecuteFields, RevocationView,
+    VerifiedRequest, VerifyContext, MAX_CHAIN_DEPTH, PEER_DENY_PREFIX, PEER_REVOCATIONS_PREFIX,
+    PEER_SUCCESSIONS_PREFIX, REVOCATIONS_PREFIX, WITHDRAWALS_PREFIX,
 };
 
 #[derive(Debug, Error)]
@@ -267,6 +269,25 @@ pub enum ProtocolError {
 
     #[error("connection error: {0}")]
     ConnectionError(String),
+
+    /// ⛔ **S-9 §7.7 — the key is revoked, or denied `[MUST]`**
+    /// (post-`0.8.3.25`).
+    ///
+    /// > *"A key that is revoked, or denied without `before`: its
+    /// > `authenticate` is **401 `peer_revoked`**; its responder proof fails
+    /// > the initiator's check; a request it authors is **403 `peer_revoked`**;
+    /// > a chain with a link it granted or holds is revoked; a statement it
+    /// > signed does not count."*
+    ///
+    /// ⚠ **One code at TWO statuses, and that is the specification's shape,
+    /// not a collapse.** §3.3's 401 row gains `peer_revoked` and its 403
+    /// paragraph gains it too, because the two answer different questions:
+    /// *you are not who you may claim to be here* (authentication, at the
+    /// handshake) and *this authority does not hold* (authorization, on a
+    /// request). The status is therefore decided by the **call site**, not by
+    /// this variant — see `wire_status_code`'s arm.
+    #[error("peer key revoked: {0}")]
+    PeerRevoked(&'static str),
 }
 
 impl ProtocolError {
@@ -294,10 +315,19 @@ impl ProtocolError {
             Self::IncompatibleProtocol => Some("incompatible_protocol"),
             Self::InvalidRequest(_) => Some("invalid_request"),
             Self::CapabilityRevoked => Some("capability_revoked"),
-            // v7.71 §3.3 line 900: capability expiry (§5.6 / §5.2 validity)
-            // surfaces as the default `capability_denied` — there is NO
-            // separate `capability_expired` string. (Class B-Rust-2.)
-            Self::CapabilityExpired => Some("capability_denied"),
+            Self::PeerRevoked(_) => Some("peer_revoked"),
+            // ⛔ **`capability_expired`, and the sentence that forbade it is
+            // DELETED `[MUST]`** (S-6, post-`0.8.3.25`). v7.71 §3.3 said
+            // *"There is no separate `capability_expired` string"*, and this
+            // arm was that sentence. S-6 removes it and §5.2's verdict table
+            // allocates the code, **because the remedies differ**: an expired
+            // link says *renew it from whoever issued it* (`connect:renew`,
+            // S-6), a scope denial says *ask for more authority*, and
+            // `capability_denied` for both cost a holder the branch that tells
+            // them apart. `capability_not_yet_valid` is its pair and was
+            // already here — which is the tell that the collapse was an
+            // accident of one spec sentence rather than a design.
+            Self::CapabilityExpired => Some("capability_expired"),
             Self::CapabilityNotYetValid => Some("capability_not_yet_valid"),
             Self::AuthenticationFailed(_) => Some("authentication_failed"),
             // §4.7 rows 6 + 8 — the two connect-handshake failures that are 401
@@ -392,6 +422,13 @@ impl ProtocolError {
             Self::UnresolvableGrantee
             | Self::AuthenticationFailed(_)
             | Self::InvalidNonce(_)
+            // ⚠ **401 here is the HANDSHAKE arm.** §7.7's authorization arm —
+            // *"a request it authors is 403 `peer_revoked`"* — is emitted at
+            // the dispatch site with the status it owns, because this enum has
+            // one variant for one fact and the fact has two remedies. A second
+            // variant would be two names for one condition, which is the shape
+            // `0.8.3.16` collapsed in the other direction.
+            | Self::PeerRevoked(_)
             | Self::IdentityMismatch(_) => STATUS_AUTH_FAILED,
             Self::CapabilityRevoked
             | Self::MissingSignature
@@ -1619,155 +1656,305 @@ mod tests {
     }
 
     // -------------------------------------------------------------------
-    // V7.62 §5.1 is_revoked + capability_path_for_scan
+    // §5.1 `is_revoked` — S-7: a chain is revoked if ANY link is
     // -------------------------------------------------------------------
 
-    #[test]
-    fn test_is_revoked_marker_revokes_wire_only_cap() {
-        // Wire-only cap (capability_path_for returns None) is revoked iff
-        // the marker exists at /{peer}/system/capability/revocations/{hex}.
-        let local = Hash::compute("test", b"local");
-        let grantee = Hash::compute("test", b"grantee");
-        let cap = make_cap_entity(local, grantee, None);
-        let store: std::collections::HashMap<Hash, Entity> =
-            [(cap.content_hash, cap.clone())].into();
-        let marker_hash = Hash::compute("test", b"marker");
-        let mut li: std::collections::HashMap<String, Hash> = std::collections::HashMap::new();
-        li.insert(
-            format!(
-                "/peer-x/system/capability/revocations/{}",
-                cap.content_hash.to_hex()
-            ),
-            marker_hash,
-        );
+    /// A `RevocationView` over two plain maps, so these rows assert the
+    /// algorithm and nothing about a store.
+    struct TestView {
+        pid: &'static str,
+        store: std::collections::HashMap<Hash, Entity>,
+        li: std::collections::HashMap<String, Hash>,
+    }
 
-        let revoked = crate::verify::is_revoked(
-            &cap.content_hash,
-            "peer-x",
-            |h| store.get(h).cloned(),
-            |p| li.get(p).cloned(),
-            |_| None, // wire-only — no storage path
-        );
-        assert!(revoked, "marker present at canonical path ⇒ revoked");
+    impl TestView {
+        fn new(pid: &'static str) -> Self {
+            Self {
+                pid,
+                store: std::collections::HashMap::new(),
+                li: std::collections::HashMap::new(),
+            }
+        }
+        fn put(mut self, e: &Entity) -> Self {
+            self.store.insert(e.content_hash, e.clone());
+            self
+        }
+        fn marker(mut self, target: &Hash) -> Self {
+            self.li.insert(
+                crate::revocation_marker_path(self.pid, target),
+                Hash::compute("test", b"marker"),
+            );
+            self
+        }
+        fn peer_revocation(mut self, key: &Hash) -> Self {
+            self.li.insert(
+                format!("/{}/system/peer/revocations/{}", self.pid, key.to_hex()),
+                Hash::compute("test", b"peer-revocation"),
+            );
+            self
+        }
+    }
+
+    impl crate::RevocationView for TestView {
+        fn resolve(&self, h: &Hash) -> Option<Entity> {
+            self.store.get(h).cloned()
+        }
+        fn locate(&self, path: &str) -> Option<Hash> {
+            self.li.get(path).copied()
+        }
+        fn local_peer_id(&self) -> &str {
+            self.pid
+        }
     }
 
     #[test]
-    fn test_is_revoked_returns_false_for_fresh_cap() {
-        // No marker, no path-binding mismatch — cap is alive.
-        let local = Hash::compute("test", b"local");
-        let grantee = Hash::compute("test", b"grantee");
-        let cap = make_cap_entity(local, grantee, None);
-        let store: std::collections::HashMap<Hash, Entity> =
-            [(cap.content_hash, cap.clone())].into();
-        let li: std::collections::HashMap<String, Hash> = std::collections::HashMap::new();
-
-        let revoked = crate::verify::is_revoked(
-            &cap.content_hash,
-            "peer-x",
-            |h| store.get(h).cloned(),
-            |p| li.get(p).cloned(),
-            |_| None,
+    fn a_marker_on_a_wire_only_cap_revokes_it() {
+        let cap = make_cap_entity(
+            Hash::compute("test", b"local"),
+            Hash::compute("test", b"grantee"),
+            None,
         );
-        assert!(!revoked);
+        let view = TestView::new("peer-x").put(&cap).marker(&cap.content_hash);
+        assert!(crate::is_revoked(&cap.content_hash, &view));
     }
 
     #[test]
-    fn test_is_revoked_path_binding_missing_revokes() {
-        // capability_path_for returns Some(path), but locate(path) returns
-        // None → bound entity deleted → revoked.
-        let local = Hash::compute("test", b"local");
-        let grantee = Hash::compute("test", b"grantee");
-        let cap = make_cap_entity(local, grantee, None);
-        let store: std::collections::HashMap<Hash, Entity> =
-            [(cap.content_hash, cap.clone())].into();
-        let li: std::collections::HashMap<String, Hash> = std::collections::HashMap::new(); // path NOT bound
-        let cap_path = "/peer-x/system/capability/grants/local/handler".to_string();
-
-        let revoked = crate::verify::is_revoked(
-            &cap.content_hash,
-            "peer-x",
-            |h| store.get(h).cloned(),
-            |p| li.get(p).cloned(),
-            |_| Some(cap_path.clone()),
+    fn a_fresh_cap_with_no_marker_is_not_revoked() {
+        let cap = make_cap_entity(
+            Hash::compute("test", b"local"),
+            Hash::compute("test", b"grantee"),
+            None,
         );
-        assert!(
-            revoked,
-            "path-bound cap whose tree entry vanished ⇒ revoked"
-        );
+        let view = TestView::new("peer-x").put(&cap);
+        assert!(!crate::is_revoked(&cap.content_hash, &view));
     }
 
+    /// ⛔ **S-7's whole point, and the row `entity-core-go` measured RED at
+    /// this seat** (`security.revocation_leaf_link_denied`).
+    ///
+    /// The previous implementation walked to the root and checked **only the
+    /// root's** marker, so revoking the presented token itself was a no-op:
+    /// the marker was written, `revoke` answered `200`, and the next request
+    /// under that token was admitted.
     #[test]
-    fn test_is_revoked_path_binding_mismatch_revokes() {
-        // locate(path) returns a hash that doesn't match the cap → revoked
-        // (the tree binding has been overwritten with a different entity).
-        let local = Hash::compute("test", b"local");
-        let grantee = Hash::compute("test", b"grantee");
-        let cap = make_cap_entity(local, grantee, None);
-        let store: std::collections::HashMap<Hash, Entity> =
-            [(cap.content_hash, cap.clone())].into();
-        let other_hash = Hash::compute("test", b"other");
-        let cap_path = "/peer-x/system/capability/grants/local/handler".to_string();
-        let mut li: std::collections::HashMap<String, Hash> = std::collections::HashMap::new();
-        li.insert(cap_path.clone(), other_hash); // different entity bound
-
-        let revoked = crate::verify::is_revoked(
-            &cap.content_hash,
-            "peer-x",
-            |h| store.get(h).cloned(),
-            |p| li.get(p).cloned(),
-            |_| Some(cap_path.clone()),
-        );
-        assert!(revoked, "tree binding mismatch ⇒ revoked");
-    }
-
-    #[test]
-    fn test_is_revoked_unreachable_chain_fails_closed() {
-        // Leaf isn't in the store at all — the chain walk fails, and §5.1
-        // requires fail-closed (treat as revoked).
-        let phantom = Hash::compute("test", b"phantom");
-        let store: std::collections::HashMap<Hash, Entity> = std::collections::HashMap::new();
-        let li: std::collections::HashMap<String, Hash> = std::collections::HashMap::new();
-        let revoked = crate::verify::is_revoked(
-            &phantom,
-            "peer-x",
-            |h| store.get(h).cloned(),
-            |p| li.get(p).cloned(),
-            |_| None,
-        );
-        assert!(revoked, "unresolvable chain ⇒ revoked (fail-closed)");
-    }
-
-    #[test]
-    fn test_is_revoked_walks_chain_to_root_for_marker_check() {
-        // Marker is on the ROOT cap, not the leaf — is_revoked must walk
-        // to root before testing the marker path.
+    fn a_marker_on_the_presented_leaf_revokes_the_chain() {
         let a = Hash::compute("test", b"A");
         let b = Hash::compute("test", b"B");
         let c = Hash::compute("test", b"C");
         let root = make_cap_entity(a, b, None);
         let leaf = make_cap_entity(b, c, Some(root.content_hash));
-        let store: std::collections::HashMap<Hash, Entity> = [
-            (root.content_hash, root.clone()),
-            (leaf.content_hash, leaf.clone()),
-        ]
-        .into();
-        let mut li: std::collections::HashMap<String, Hash> = std::collections::HashMap::new();
-        li.insert(
-            format!(
-                "/peer-x/system/capability/revocations/{}",
-                root.content_hash.to_hex()
-            ),
-            Hash::compute("test", b"marker"),
+        let view = TestView::new("peer-x")
+            .put(&root)
+            .put(&leaf)
+            .marker(&leaf.content_hash);
+        assert!(
+            crate::is_revoked(&leaf.content_hash, &view),
+            "S-7: a chain is revoked if ANY link is — including the leaf. A root-only \
+             check made `revoke` of the presented token a silent no-op."
+        );
+    }
+
+    /// ⛔ The second half, and the second red row
+    /// (`security.revocation_intermediate_link_denied`): the marker is on
+    /// **neither** end.
+    ///
+    /// ⚠ **This row is what separates S-7 from a one-line "also check the
+    /// leaf" patch.** A fix that checked leaf-and-root — the two hashes a
+    /// root-only implementation already has in hand — passes the row above and
+    /// this one still fails, which is exactly the shape a three-link chain
+    /// catches and a two-link chain cannot. Hence B→C→D, with the marker on C.
+    #[test]
+    fn a_marker_on_an_intermediate_link_revokes_the_chain() {
+        let a = Hash::compute("test", b"A");
+        let b = Hash::compute("test", b"B");
+        let c = Hash::compute("test", b"C");
+        let d = Hash::compute("test", b"D");
+        let root = make_cap_entity(a, b, None);
+        let mid = make_cap_entity(b, c, Some(root.content_hash));
+        let leaf = make_cap_entity(c, d, Some(mid.content_hash));
+        let view = TestView::new("peer-x")
+            .put(&root)
+            .put(&mid)
+            .put(&leaf)
+            .marker(&mid.content_hash);
+        assert!(
+            crate::is_revoked(&leaf.content_hash, &view),
+            "neither the leaf nor the root is marked — only the link between them"
+        );
+    }
+
+    #[test]
+    fn a_marker_on_the_root_still_revokes_the_chain() {
+        let a = Hash::compute("test", b"A");
+        let b = Hash::compute("test", b"B");
+        let c = Hash::compute("test", b"C");
+        let root = make_cap_entity(a, b, None);
+        let leaf = make_cap_entity(b, c, Some(root.content_hash));
+        let view = TestView::new("peer-x")
+            .put(&root)
+            .put(&leaf)
+            .marker(&root.content_hash);
+        assert!(crate::is_revoked(&leaf.content_hash, &view));
+    }
+
+    #[test]
+    fn an_unresolvable_chain_fails_closed() {
+        let phantom = Hash::compute("test", b"phantom");
+        let view = TestView::new("peer-x");
+        assert!(
+            crate::is_revoked(&phantom, &view),
+            "§5.1: an unresolvable link ⇒ revoked, never fail-open"
+        );
+        // And the same for an unresolvable PARENT, which is the shape a
+        // stripped envelope actually produces.
+        let a = Hash::compute("test", b"A");
+        let b = Hash::compute("test", b"B");
+        let c = Hash::compute("test", b"C");
+        let root = make_cap_entity(a, b, None);
+        let leaf = make_cap_entity(b, c, Some(root.content_hash));
+        let view = TestView::new("peer-x").put(&leaf); // root absent
+        assert!(crate::is_revoked(&leaf.content_hash, &view));
+    }
+
+    /// §5.1 carries the cycle guard explicitly. Without it the walk does not
+    /// terminate, so `true` is the only answer a fail-closed walk can give.
+    #[test]
+    fn a_cycle_is_revoked_rather_than_looping() {
+        // A self-parenting link: `parent` is its own hash. Built by hand
+        // because no honest minter can produce one (the hash covers `parent`).
+        let a = Hash::compute("test", b"A");
+        let b = Hash::compute("test", b"B");
+        let placeholder = make_cap_entity(a, b, None);
+        let selfish = make_cap_entity(a, b, Some(placeholder.content_hash));
+        // Resolve `placeholder`'s hash to `selfish`, so the walk returns to a
+        // link it has already visited.
+        let mut view = TestView::new("peer-x").put(&selfish);
+        view.store.insert(placeholder.content_hash, selfish.clone());
+        assert!(crate::is_revoked(&selfish.content_hash, &view));
+    }
+
+    /// S-9's `any_key_revoked`, reached through the chain walk: *"a chain with
+    /// a link it granted or holds is revoked"* (§7.7's enforcement list).
+    #[test]
+    fn a_revoked_granter_or_grantee_key_revokes_the_chain() {
+        let a = Hash::compute("test", b"A");
+        let b = Hash::compute("test", b"B");
+        let c = Hash::compute("test", b"C");
+        let root = make_cap_entity(a, b, None);
+        let leaf = make_cap_entity(b, c, Some(root.content_hash));
+
+        // Control: nothing revoked.
+        let base = TestView::new("peer-x").put(&root).put(&leaf);
+        assert!(!crate::is_revoked(&leaf.content_hash, &base));
+
+        // The ROOT's granter — an upstream key, two links above the leaf.
+        let granter_revoked = TestView::new("peer-x")
+            .put(&root)
+            .put(&leaf)
+            .peer_revocation(&a);
+        assert!(
+            crate::is_revoked(&leaf.content_hash, &granter_revoked),
+            "a revoked key granted nothing"
         );
 
-        let revoked = crate::verify::is_revoked(
-            &leaf.content_hash,
-            "peer-x",
-            |h| store.get(h).cloned(),
-            |p| li.get(p).cloned(),
-            |_| None,
+        // The LEAF's grantee — the holder presenting it.
+        let holder_revoked = TestView::new("peer-x")
+            .put(&root)
+            .put(&leaf)
+            .peer_revocation(&c);
+        assert!(
+            crate::is_revoked(&leaf.content_hash, &holder_revoked),
+            "a revoked key holds nothing"
         );
-        assert!(revoked, "root marker ⇒ entire chain revoked");
+    }
+
+    /// ⭐ **A deny entry WITH `before` must not revoke a key outright.**
+    ///
+    /// It applies to links and statements whose `created_at`/`issued_at` is at
+    /// or before it, so it needs a timestamp the chain walk does not have.
+    /// Collapsing the two reads as a stricter implementation and silently
+    /// turns a dated deny entry — the lever for request-minted tokens a
+    /// granter cannot name — into a total revocation.
+    #[test]
+    fn a_dated_deny_entry_is_not_a_total_revocation() {
+        use crate::RevocationView;
+        let key = Hash::compute("test", b"K");
+        let dated = Entity::new(
+            "system/peer/deny",
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                (
+                    entity_ecf::text("peer"),
+                    entity_ecf::Value::Bytes(key.to_bytes().to_vec()),
+                ),
+                (entity_ecf::text("before"), entity_ecf::uinteger(1_000)),
+            ])),
+        )
+        .unwrap();
+        let undated = Entity::new(
+            "system/peer/deny",
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
+                entity_ecf::text("peer"),
+                entity_ecf::Value::Bytes(key.to_bytes().to_vec()),
+            )])),
+        )
+        .unwrap();
+
+        let mut view = TestView::new("peer-x").put(&dated);
+        view.li.insert(
+            format!("/peer-x/system/peer/deny/{}", key.to_hex()),
+            dated.content_hash,
+        );
+        assert!(
+            !view.key_revoked(&key),
+            "a deny entry with `before` is NOT a total revocation"
+        );
+        assert!(
+            view.key_denied_before(&key, Some(999)),
+            "a statement before the cut IS denied"
+        );
+        assert!(
+            view.key_denied_before(&key, Some(1_000)),
+            "`at or before it` — the boundary is inclusive"
+        );
+        assert!(
+            !view.key_denied_before(&key, Some(1_001)),
+            "a statement after the cut is not denied by this entry"
+        );
+        assert!(
+            view.key_denied_before(&key, None),
+            "a statement with no timestamp cannot be shown to be after the cut (arch, \
+             rev 4 §10.2)"
+        );
+
+        // And the undated form IS total — the control that shows the split is
+        // on `before`'s presence and not on anything else about the entry.
+        let mut view2 = TestView::new("peer-x").put(&undated);
+        view2.li.insert(
+            format!("/peer-x/system/peer/deny/{}", key.to_hex()),
+            undated.content_hash,
+        );
+        assert!(
+            view2.key_revoked(&key),
+            "a deny entry with no `before` is the `everything` form"
+        );
+    }
+
+    /// S-14 rev 5: *"A peer that holds [a counted succession] treats `from` as
+    /// revoked everywhere S-9 reads."*
+    #[test]
+    fn a_counted_succession_revokes_its_predecessor() {
+        use crate::RevocationView;
+        let key = Hash::compute("test", b"old-key");
+        let mut view = TestView::new("peer-x");
+        assert!(!view.key_revoked(&key), "control");
+        view.li.insert(
+            format!("/peer-x/system/peer/successions/{}", key.to_hex()),
+            Hash::compute("test", b"succession"),
+        );
+        assert!(
+            view.key_revoked(&key),
+            "once the algorithm falls, an unrevoked predecessor is the attacker's"
+        );
     }
 
     #[test]
@@ -2164,87 +2351,84 @@ mod tests {
     }
 
     // -------------------------------------------------------------------
-    // V7.62 closeout F2: is_revoked wired into verify_request
+    // §5.2 step 4: `is_revoked` wired into `verify_request`, unconditionally
     // -------------------------------------------------------------------
 
+    /// ⛔ **The opt-out is DELETED, and the test that asserted it is deleted
+    /// with it `[MUST]`** (S-7, post-`0.8.3.25`; §5's removal rule).
+    ///
+    /// `test_verify_request_with_ctx_passes_when_revocation_disabled` asserted
+    /// that `supports_revocation = false` skipped the marker check *"even if a
+    /// marker exists"*, and called that "the opt-in semantics". §5.1 did permit
+    /// it, and S-7 names it a defect: **a revocation accepted and never
+    /// applied**, since `revoke` still answered `200`. That test is replaced by
+    /// its negation — a marker is honoured with no flag to consult, because
+    /// there is no flag.
+    ///
+    /// `test_verify_request_with_ctx_rejects_bound_path_revoked_cap` is deleted
+    /// outright: it asserted the path-binding rule, which S-7 removes as
+    /// *"not evidence either way"*. Keeping it as a passing test would pin a
+    /// mechanism the specification no longer has.
     #[test]
-    fn test_verify_request_with_ctx_passes_when_revocation_disabled() {
-        // supports_revocation = false → never run the marker check, even
-        // if a marker exists. Verifies the opt-in semantics: an impl that
-        // chooses not to support revocation can still set the flag false.
+    fn every_peer_checks_every_link_and_there_is_no_flag_to_turn_it_off() {
         let author_kp = test_keypair();
         let local_kp = Keypair::from_seed([99u8; 32]);
         let local_peer_id = local_kp.peer_id();
         let envelope = build_test_execute(&author_kp, &local_kp, "system/tree", "get");
+        let ctx = VerifyContext::new(local_peer_id.as_str());
 
-        let ctx = VerifyContext::new(local_peer_id.as_str()).with_revocation(false);
-        let res = verify_request_with_ctx(&envelope, &ctx, |_| None, |_| None, |_| None);
-        assert!(res.is_ok());
-    }
+        // Control: no marker ⇒ admitted.
+        let clean = EnvelopeView {
+            pid: local_peer_id.as_str().to_string(),
+            included: envelope.included.clone(),
+            li: std::collections::HashMap::new(),
+        };
+        assert!(
+            verify_request_with_ctx(&envelope, &ctx, &clean).is_ok(),
+            "control: the revocation step does not refuse an unrevoked chain"
+        );
 
-    #[test]
-    fn test_verify_request_with_ctx_rejects_wire_only_revoked_cap() {
-        // F2's load-bearing case: wire-only cap (no storage path) is
-        // revoked iff the marker at /{peer}/system/capability/revocations/
-        // {root_hex} is present. verify_request_with_ctx MUST surface
-        // ProtocolError::CapabilityRevoked → 401.
-        let author_kp = test_keypair();
-        let local_kp = Keypair::from_seed([99u8; 32]);
-        let local_peer_id = local_kp.peer_id();
-        let envelope = build_test_execute(&author_kp, &local_kp, "system/tree", "get");
-
+        // A marker on the presented capability ⇒ `403 capability_revoked`,
+        // with nothing to disable.
         let cap_hash = decode_execute_capability(&envelope.root.data);
-        let mut li: std::collections::HashMap<String, Hash> = std::collections::HashMap::new();
+        let mut li = std::collections::HashMap::new();
         li.insert(
-            format!(
-                "/{}/system/capability/revocations/{}",
-                local_peer_id.as_str(),
-                cap_hash.to_hex()
-            ),
+            revocation_marker_path(local_peer_id.as_str(), &cap_hash),
             Hash::compute("test", b"marker"),
         );
-
-        let ctx = VerifyContext::new(local_peer_id.as_str()).with_revocation(true);
-        let included = envelope.included.clone();
-        let err = verify_request_with_ctx(
-            &envelope,
-            &ctx,
-            |h| included.get(h).cloned(),
-            |p| li.get(p).cloned(),
-            |_| None, // wire-only — no storage path
-        )
-        .unwrap_err();
+        let revoked = EnvelopeView {
+            pid: local_peer_id.as_str().to_string(),
+            included: envelope.included.clone(),
+            li,
+        };
+        let err = verify_request_with_ctx(&envelope, &ctx, &revoked).unwrap_err();
         assert!(matches!(err, ProtocolError::CapabilityRevoked));
-        assert_eq!(err.wire_status_code(), 403);
+        assert_eq!(
+            err.wire_status_code(),
+            403,
+            "revocation is `403 capability_revoked` everywhere (rev 4 deleted the ROLE \
+             §5.5 401 carve-out)"
+        );
+        assert_eq!(err.wire_error_code_or_default(), "capability_revoked");
     }
 
-    #[test]
-    fn test_verify_request_with_ctx_rejects_bound_path_revoked_cap() {
-        // Path-bound cap whose tree entry was unbound: capability_path_for
-        // returns Some(path), locate(path) returns None → revoked.
-        // Distinguishes from wire-only revocation: this works even with
-        // no marker, by the §5.1 path-binding mismatch rule.
-        let author_kp = test_keypair();
-        let local_kp = Keypair::from_seed([99u8; 32]);
-        let local_peer_id = local_kp.peer_id();
-        let envelope = build_test_execute(&author_kp, &local_kp, "system/tree", "get");
+    /// A view over an envelope's `included` plus a map of tree bindings.
+    struct EnvelopeView {
+        pid: String,
+        included: std::collections::BTreeMap<Hash, Entity>,
+        li: std::collections::HashMap<String, Hash>,
+    }
 
-        let cap_path = format!(
-            "/{}/system/capability/grants/local/handler",
-            local_peer_id.as_str()
-        );
-        let ctx = VerifyContext::new(local_peer_id.as_str()).with_revocation(true);
-        let included = envelope.included.clone();
-        let cap_path_for_closure = cap_path.clone();
-        let err = verify_request_with_ctx(
-            &envelope,
-            &ctx,
-            |h| included.get(h).cloned(),
-            |_| None, // path NOT bound — unbind already happened
-            |_| Some(cap_path_for_closure.clone()),
-        )
-        .unwrap_err();
-        assert!(matches!(err, ProtocolError::CapabilityRevoked));
+    impl crate::RevocationView for EnvelopeView {
+        fn resolve(&self, h: &Hash) -> Option<Entity> {
+            self.included.get(h).cloned()
+        }
+        fn locate(&self, path: &str) -> Option<Hash> {
+            self.li.get(path).copied()
+        }
+        fn local_peer_id(&self) -> &str {
+            &self.pid
+        }
     }
 
     /// Pull the `capability` hash from an EXECUTE entity's `data` field.

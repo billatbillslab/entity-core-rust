@@ -318,6 +318,7 @@ async fn dispatch_outbound_roundtrip_op(
         Granted::MultiGranterIncludingTarget => Granter::Multi(entity_capability::MultiGranter {
             signers: vec![a_identity_hash, c_identity_hash],
             threshold: 2,
+            audience: Some(a_pid.clone()),
         }),
     };
     let cap = CapabilityToken {

@@ -304,7 +304,9 @@ Cross-impl wire fidelity. Same-side round-trip tests pass with the **wrong** sha
 ⭐ **The outside measurement exists, it runs against US, and it is the gate for a
 wire-shape change: `../entity-core-go/scripts/validate-complete.sh rust`.** It builds this
 repo's image (`make build` first) and drives go's full check set at a live rust peer —
-~1675 checks over eight passes, and **every pass must exit 0**. Our four `make` verbs
+~1727 checks over nine passes, and **every pass must exit 0**. ⚠ **Reach for
+`validate-peer -addr <a> -category <c>` plus `peer-manager logs <name>` FIRST** — 12 ms
+and a per-arm diagnostic, against 70 s and a held port for the full script. Our four `make` verbs
 cannot see any of this: they are all same-side. Run it whenever you touch a frame shape, a
 refusal code, a handshake member or an admission rule, and quote the pass line, not a
 percentage.
@@ -364,6 +366,40 @@ naming a canonical ML-DSA-65 id (`0x03`, Allocated) **void here and honoured at 
 declared-form-but-Reserved (`0x04`–`0x0A`) are the controls that tell a real fix from a
 coincidence. `docs/agents/memory/WIRE-AND-ENCODING.md` carries the table of the five call
 sites; gate: `is_canonical_peer_id_reads_the_tables_not_what_this_peer_implements`.
+
+⛔ **Markers are the SOLE revocation authority, and an unbind is not a revocation**
+(S-7, post-`0.8.3.25`). `is_revoked` checks **every link's** marker and reads no storage
+path at all; `supports_revocation` is gone. So **every operation that revokes owes a
+marker write** — `revoke`, ROLE's unassign/exclude/re-derive, IDENTITY's cascade — and
+before this landed all four of ours revoked *only by unbinding the token's path*, which
+the old root-only `is_revoked` honoured. Landing the walk without markers would have made
+them accept their request and revoke nothing, with **every existing role test still
+green** (they assert the index entry went, which is true of a no-op). Helper:
+`entity_handler::write_revocation_marker`. Gate:
+`every_role_revocation_path_writes_a_marker_not_only_an_unbind`. **Grep before you touch a
+revocation path: an unbind with no marker write.** The four reserved subtrees
+(`capability/revocations`, `capability/withdrawals`, `peer/revocations`,
+`peer/successions`) are grow-only at the location index, in both layers
+`path_is_storable` uses; a signature slot is **not** (S-10's reclaim is a legitimate
+overwrite) and is enforced in the tree handler, which has the store.
+
+⛔ **A signature reaches its invariant pointer through ONE function** —
+`entity_handler::bind_verified_signature` (S-10 §3.5: bind only after it verifies, reclaim
+a slot holding one that does not, **never displace a verified binding**). Seven writers go
+through it; `signature_bind_sites.rs` is the gate. ⚠ **Routing the writers was not enough
+— `tree:put` straight at the slot was a sixth way in**, and go's row measured the junk
+displacing the verified signature *after* the choke point and its nine tests were green.
+Nothing unbinds a signature anywhere: *a signature is not authority (markers are), and an
+orphaned signature is harmless.*
+
+⛔ **If you add a `grant.constraints` read, declare the key in the same edit** (S-13). An
+undeclared `constraints` key makes that grant entry unreadable **for that handler** —
+skipped, next entry tried — so a key enforced and not declared makes every grant carrying
+it unusable, and the symptom is a **403 on a capability that looks correct**. Declare on
+the `Handler` trait's `constraint_keys()` *and* on the stored manifest; the dispatcher
+unions them. ⚠ **A compiled built-in has no stored manifest**, which is how four
+`query.deleg_*` rows went red on grants that were entirely right. Today's keys:
+`max_results`, `type_scope` (`system/query`), `system/compute`.
 
 - **Every `code` we emit owes a definition in a specification** (§3.3's Default-code force,
   `0.8.2.7`), and the gate is `core/handler/tests/status_code_vocabulary.rs`, which freezes the

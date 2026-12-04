@@ -377,6 +377,26 @@ fn system_capability_multi_granter() -> TypeDefinition {
     TypeDefBuilder::new("system/capability/multi-granter")
         .field("signers", arr(t("system/hash")))
         .field("threshold", t("primitive/uint"))
+        // ⛔ **S-7 rev 4: `audience` — REQUIRED, and the one peer at which
+        // this root is valid** (§3.6, §5.5 M6). It MUST be a member of
+        // `signers`.
+        //
+        // Landed §5.5 accepted a K-of-N root at **every** constituent that
+        // signed it, which contradicts the premise the whole of S-7 rests on —
+        // *one peer verifies a chain, so the root peer is the only place a
+        // revocation of it needs to reach* — and contradicts §5.5's own
+        // statement that each participant holds its own capability rooted at
+        // its own peer. A group wanting authority at several peers issues one
+        // root for each.
+        //
+        // ⚠ **Required on the TYPE even though the Rust field is `Option`:**
+        // the decoder must be able to represent an arriving root with no
+        // `audience` in order to **refuse** it (`MultiGranter::validate`), and
+        // that refusal is the live exposure
+        // (`multisig.audience_absent_rejected` measured `200`). Nothing may
+        // read the absent case as *valid anywhere*, which is exactly what
+        // landed §5.5 did.
+        .field("audience", t("system/peer-id"))
         .build()
 }
 
@@ -396,6 +416,29 @@ fn system_capability_revocation() -> TypeDefinition {
         .field("token", t("system/hash"))
         .field("reason", opt("primitive/string"))
         .field("revoked_at", t("primitive/uint"))
+        .build()
+}
+
+fn system_capability_withdrawal() -> TypeDefinition {
+    // ⛔ **S-7 rev 5 (ruling Q-19): a withdrawal is its OWN type, and a
+    // `system/capability/revocation` is never written at a withdrawal path.**
+    //
+    // > *"A withdrawal is not a revocation — it removes one signature from a
+    // > count, never the token — so it is its own type."*
+    //
+    // `entity-core-go` bound a `system/capability/revocation` naming the root
+    // with `revoked_by` the constituent; arch ruled the separate type, because
+    // the two are **read** differently: a marker ends the token, a withdrawal
+    // subtracts one from a count that may still reach `threshold`.
+    //
+    // `revoked_at` is handler-set, as the revocation type's is; `expires_at`
+    // is the root's, copied by the handler, and its absence makes the
+    // withdrawal permanent.
+    TypeDefBuilder::new("system/capability/withdrawal")
+        .field("token", t("system/hash"))
+        .field("signer", t("system/hash"))
+        .field("revoked_at", t("primitive/uint"))
+        .field("expires_at", opt("primitive/uint"))
         .build()
 }
 
@@ -719,6 +762,14 @@ fn system_signature() -> TypeDefinition {
 fn system_handler() -> TypeDefinition {
     TypeDefBuilder::new("system/handler")
         .field("interface", t("system/tree/path"))
+        // ⛔ **S-13 (post-`0.8.3.25`): `constraint_keys` — the constraint keys
+        // this handler ENFORCES; absent means none.** A `constraints` key the
+        // target handler does not declare makes that grant entry unreadable
+        // *for that handler*, so `check_permission` skips it and tries the
+        // next. The declaration is what turns §5.6's *"a named restriction
+        // interpreted by the handler"* — which said nothing about a handler
+        // that does not know one — into a decidable question.
+        .field("constraint_keys", opt_arr(t("primitive/string")))
         .field("max_scope", opt_arr(t("system/capability/grant-entry")))
         .field(
             "internal_scope",
@@ -734,6 +785,12 @@ fn system_handler_manifest() -> TypeDefinition {
         .field("pattern", t("system/tree/path"))
         .field("name", t("primitive/string"))
         .field("operations", map(t("system/handler/operation-spec")))
+        // S-13: `constraint_keys`, the same field as on `system/handler`.
+        // ⚠ **The dispatcher reads it from the STORED `system/handler`, not
+        // from a manifest in a request** — a caller that could declare which
+        // of its own constraint keys the handler enforces would declare them
+        // all enforced, restoring the fail-open the item closes.
+        .field("constraint_keys", opt_arr(t("primitive/string")))
         .field("max_scope", opt_arr(t("system/capability/grant-entry")))
         .field(
             "internal_scope",
@@ -2649,6 +2706,7 @@ pub fn all_core_types() -> Vec<TypeDefinition> {
         system_capability_multi_granter(),
         system_capability_request(),
         system_capability_revocation(),
+        system_capability_withdrawal(),
         system_capability_revoke_request(),
         system_capability_delegate_request(),
         system_capability_policy_entry(),

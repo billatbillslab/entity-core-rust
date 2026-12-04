@@ -279,10 +279,9 @@ impl IdentityHandler {
     /// PI-13 (PROPOSAL-IDENTITY-COMPOSITION-CLEANUP §PI-13, Rev 3):
     /// cascade-by-default cap cleanup on controller revocation. Walks
     /// `system/capability/grants/identity/peer-to-controller/*` and
-    /// unbinds any cap whose `grantee` matches the revoked controller's
-    /// `attested`. The granter's self-signature at the V7 invariant
-    /// pointer path `/{local_peer_id}/system/signature/{cap_hash_hex}`
-    /// (EXTENSION-IDENTITY v3.6, I-7) is unbound alongside.
+    /// **writes a revocation marker** for any cap whose `grantee` matches the
+    /// revoked controller's `attested` (S-7), unbinding the index entry
+    /// alongside. The granter's self-signature stays bound.
     ///
     /// Convergence framing: this is the local-peer ideal-state cleanup.
     /// Other peers cascade when the revocation arrives via sync. Cap
@@ -307,14 +306,31 @@ impl IdentityHandler {
             if token.grantee != *controller_attested {
                 continue;
             }
-            self.location_index.remove(&entry.path);
-            // Unbind the cap signature at the V7 invariant pointer path.
-            let sig_path = format!(
-                "/{}/system/signature/{}",
-                self.local_peer_id,
-                entity_attestation::hex_segment(&entry.hash)
+            // ⛔ **S-7: the cascade writes a MARKER `[MUST]`.** It is named in
+            // S-7's list beside `revoke` and ROLE's unassign/exclude. Before
+            // this it revoked **only by unbinding the cap's path**, which the
+            // *old* `is_revoked` honoured through the path-binding rule S-7
+            // deletes — so landing the chain walk without this would have made
+            // the controller cascade a silent no-op (`entity-core-go` `-06-g`
+            // §2.1 found the same four paths at its own seat).
+            let expires_at =
+                entity_handler::earliest_chain_expiry(&entry.hash, self.content_store.as_ref());
+            entity_handler::write_revocation_marker(
+                &self.local_peer_id,
+                &entry.hash,
+                None,
+                expires_at,
+                web_time::SystemTime::now()
+                    .duration_since(web_time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64,
+                self.content_store.as_ref(),
+                self.location_index.as_ref(),
             );
-            self.location_index.remove(&sig_path);
+            self.location_index.remove(&entry.path);
+            // ⚠ **The signature is NOT unbound.** S-10: *a verified binding is
+            // never displaced*; S-7's `unregister` ruling: *a signature is not
+            // authority (markers are), and an orphaned signature is harmless*.
         }
     }
 }

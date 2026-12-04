@@ -51,6 +51,8 @@ pub mod remote;
 /// EXTENSION-SIGNALING §7.3 socket options — native only (no sockets on wasm32).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod reuseport;
+/// S-7's chain walk and S-9's key checks, as one [`entity_protocol::RevocationView`].
+pub mod revocation;
 pub mod runtime;
 /// The keystone-owned canonical §6.9a seed-policy file format — the cross-peer
 /// operator file that desugars to [`PeerBuilder::with_seed_policy`].
@@ -322,6 +324,12 @@ pub struct PeerShared {
     /// The §6.5 (b) minted-and-delivered grant ledger — see
     /// [`MintedGrantLedger`].
     pub minted_reentry_grants: Arc<std::sync::Mutex<MintedGrantLedger>>,
+    /// S-9 §7.7 — the bounded cache of revocations for keys with no durable
+    /// authority here. Shared across every `Peer::shared()` snapshot, because
+    /// the retention decision is per-peer: a revocation held for a floor-only
+    /// key must refuse that key on every connection, not on the one that
+    /// delivered it. See [`revocation::BoundedRevocationCache`].
+    pub revocation_cache: Arc<revocation::BoundedRevocationCache>,
     /// Observe-only dispatch hooks registered via `PeerBuilder::with_dispatch_hook`.
     /// Fired in registration order at request-entry (before `handler.handle`)
     /// and request-exit (after the handler returns) per GUIDE-INSPECTABILITY
@@ -412,6 +420,10 @@ pub struct Peer {
     /// happens on the dial task and the supply happens on a spawned dispatch, so
     /// a per-snapshot ledger would record in one place and be read in another.
     minted_reentry_grants: Arc<std::sync::Mutex<MintedGrantLedger>>,
+    /// S-9 §7.7's bounded cache. Shared across every `shared()` snapshot: a
+    /// revocation held for a floor-only key must refuse that key on every
+    /// connection, not on the one that delivered it.
+    revocation_cache: Arc<revocation::BoundedRevocationCache>,
     /// `local/files` handler instance — held so reverse-write can be
     /// wired in `start_engines` and so external callers can register
     /// root mappings.
@@ -513,6 +525,7 @@ impl Peer {
             live_establish: self.live_establish.clone(),
             preserved_requests: self.preserved_requests.clone(),
             minted_reentry_grants: self.minted_reentry_grants.clone(),
+            revocation_cache: self.revocation_cache.clone(),
             dispatch_hooks: self.dispatch_hooks.clone(),
             wire_hooks: self.wire_hooks.clone(),
             last_marker_collect_ms: self.last_marker_collect_ms.clone(),
@@ -1547,6 +1560,11 @@ impl PeerBuilder {
 
         // Wrap location index with emit pathway dispatcher (SYSTEM-COMPOSITION §1.3)
         // Two-phase delivery: sync hooks (Phase 1) + broadcast (Phase 2)
+        // The remote-endpoint registry, hoisted ahead of hook registration so
+        // S-9's session-ending hook and `PeerShared` share **one** registry —
+        // a hook with its own copy would end sessions in a pool nobody reads.
+        let remote_state = Arc::new(remote::RemoteState::new());
+
         // Hooks registered after engine construction via emit_dispatcher.register_hook().
         let (event_tx, _) = broadcast::channel::<TreeChangeEvent>(256);
         let event_tx_clone = event_tx.clone();
@@ -2187,6 +2205,20 @@ impl PeerBuilder {
             ));
             emit_dispatcher.register_hook(exclusion_sweep_hook);
         }
+
+        // ⛔ **S-9 §7.7 — *"Binding a revocation, or a deny entry without
+        // `before`, ends every session with that key"* `[MUST]`** (rev 4).
+        //
+        // Registered on the emit dispatcher so it fires from **where every
+        // bind passes**, not only from envelope ingest. go's warning (`-07-c`
+        // §3.4): *"A deny entry the operator writes through `tree:put` ends
+        // sessions too"* — which is the case an ingest-only hook misses, and
+        // the case an operator reaches for when a key is known stolen.
+        emit_dispatcher.register_hook(Arc::new(revocation::PeerRevocationSessionHook::new(
+            pid.clone(),
+            content_store.clone(),
+            remote_state.clone(),
+        )));
 
         // EXTENSION-REGISTRY v1.0 — `system/registry` meta-resolver +
         // `system/registry/local-name` backend. Registered before the §6.9 step-6
@@ -2969,7 +3001,7 @@ impl PeerBuilder {
             // `set_live_establish`.
             live_establish: None,
             connector,
-            remote: Arc::new(remote::RemoteState::new()),
+            remote: remote_state.clone(),
             event_tx,
             content_event_tx,
             engines_started: std::sync::atomic::AtomicBool::new(false),
@@ -2983,6 +3015,7 @@ impl PeerBuilder {
             network_handler,
             preserved_requests: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             minted_reentry_grants: Arc::new(std::sync::Mutex::new(MintedGrantLedger::default())),
+            revocation_cache: Arc::new(revocation::BoundedRevocationCache::default()),
             #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
             local_files_handler,
             dispatch_hooks: self.dispatch_hooks,
@@ -3150,18 +3183,24 @@ fn publish_relay_self_advertise(
         .to_entity()
         .map_err(|e| PeerError::BuildError(format!("encode relay advertise signature: {e}")))?;
 
-    let signature_hash = store
-        .put(signature_entity)
-        .map_err(|e| PeerError::BuildError(e.to_string()))?;
     store
         .put(advertise_entity)
         .map_err(|e| PeerError::BuildError(e.to_string()))?;
 
-    // Signature first — referenced-before-reference.
-    index.set(
-        &entity_hash::invariant_signature_path(peer_id, &advertise_hash),
-        signature_hash,
-    );
+    // Signature first — referenced-before-reference — and through S-10's
+    // choke point, so verify-before-bind reaches this writer too.
+    if !entity_handler::bind_verified_signature(
+        &signature_entity,
+        store.as_ref(),
+        index.as_ref(),
+        |h| store.get(h),
+    )
+    .counts()
+    {
+        return Err(PeerError::BuildError(
+            "relay advertise signature did not verify at bind (S-10)".into(),
+        ));
+    }
     index.set(
         &entity_relay::advertise_path(peer_id, peer_id),
         advertise_hash,
@@ -3337,10 +3376,6 @@ fn create_handler_grant(
     ]));
     let sig_entity = entity_entity::Entity::new(entity_entity::TYPE_SIGNATURE, sig_data)
         .map_err(|e| PeerError::BuildError(format!("build grant signature: {}", e)))?;
-    let sig_hash = content_store
-        .put(sig_entity)
-        .map_err(|e| PeerError::BuildError(e.to_string()))?;
-
     // Store grant in tree
     location_index.set(
         &format!("/{}/system/capability/grants/{}", peer_id, bare_pattern),
@@ -3352,10 +3387,18 @@ fn create_handler_grant(
     // the §3.5 invariant-pointer path `system/signature/{grant_hash}`, keyed
     // by the grant entity's content hash (CONVERGENT ruling — the same
     // convention used for every other detached signature in the tree).
-    location_index.set(
-        &entity_hash::invariant_signature_path(peer_id, &cap_hash),
-        sig_hash,
-    );
+    if !entity_handler::bind_verified_signature(
+        &sig_entity,
+        content_store.as_ref(),
+        location_index.as_ref(),
+        |h| content_store.get(h),
+    )
+    .counts()
+    {
+        return Err(PeerError::BuildError(
+            "handler grant signature did not verify at bind (S-10)".into(),
+        ));
+    }
 
     tracing::debug!(
         pattern = bare_pattern,
@@ -4125,6 +4168,7 @@ mod tests {
                 bounds: None,
                 is_external: false,
                 reactive_trigger: false,
+                case_b_revoke: false,
             }
         };
 

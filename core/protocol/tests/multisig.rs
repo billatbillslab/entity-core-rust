@@ -153,6 +153,8 @@ fn vec2_multisig_2of3_two_valid_sigs_allow() {
     let multi = MultiGranter {
         signers: vec![alice.hash, cold1.hash, _cold2.hash],
         threshold: 2,
+        // §5.5 M6 rev 4: the ONE peer at which this root is valid.
+        audience: Some(alice.peer_id.clone()),
     };
     let token = CapabilityToken {
         grants: ms_grants(),
@@ -188,6 +190,8 @@ fn vec3_multisig_2of3_one_valid_sig_deny() {
     let multi = MultiGranter {
         signers: vec![alice.hash, cold1.hash, cold2.hash],
         threshold: 2,
+        // §5.5 M6 rev 4: the ONE peer at which this root is valid.
+        audience: Some(alice.peer_id.clone()),
     };
     let token = CapabilityToken {
         grants: ms_grants(),
@@ -223,6 +227,8 @@ fn vec4_multisig_2of3_three_valid_sigs_allow() {
     let multi = MultiGranter {
         signers: vec![alice.hash, cold1.hash, cold2.hash],
         threshold: 2,
+        // §5.5 M6 rev 4: the ONE peer at which this root is valid.
+        audience: Some(alice.peer_id.clone()),
     };
     let token = CapabilityToken {
         grants: ms_grants(),
@@ -260,6 +266,8 @@ fn vec14_multisig_3of3_all_signed_allow() {
     let multi = MultiGranter {
         signers: vec![alice.hash, bob.hash, carol.hash],
         threshold: 3,
+        // §5.5 M6 rev 4: the ONE peer at which this root is valid.
+        audience: Some(alice.peer_id.clone()),
     };
     let token = CapabilityToken {
         grants: ms_grants(),
@@ -320,6 +328,8 @@ fn vec5_multisig_with_parent_deny() {
     let multi = MultiGranter {
         signers: vec![alice.hash, cold1.hash, cold2.hash],
         threshold: 2,
+        // §5.5 M6 rev 4: the ONE peer at which this root is valid.
+        audience: Some(alice.peer_id.clone()),
     };
     let token = CapabilityToken {
         grants: ms_grants(),
@@ -368,6 +378,9 @@ fn vec6_multisig_k_equals_1_deny() {
     let m = MultiGranter {
         signers: vec![Hash::zero(), Hash::compute("t", b"x")],
         threshold: 1,
+        // `audience` is required (§3.6); these rows exercise M3,
+        // so it is present and never read.
+        audience: Some("audience-peer".to_string()),
     };
     assert!(m.validate().is_err());
 }
@@ -377,6 +390,9 @@ fn vec7_multisig_k_equals_0_deny() {
     let m = MultiGranter {
         signers: vec![Hash::zero(), Hash::compute("t", b"x")],
         threshold: 0,
+        // `audience` is required (§3.6); these rows exercise M3,
+        // so it is present and never read.
+        audience: Some("audience-peer".to_string()),
     };
     assert!(m.validate().is_err());
 }
@@ -386,6 +402,9 @@ fn vec8_multisig_k_greater_than_n_deny() {
     let m = MultiGranter {
         signers: vec![Hash::zero(), Hash::compute("t", b"x")],
         threshold: 3,
+        // `audience` is required (§3.6); these rows exercise M3,
+        // so it is present and never read.
+        audience: Some("audience-peer".to_string()),
     };
     assert!(m.validate().is_err());
 }
@@ -396,6 +415,9 @@ fn vec9_multisig_duplicate_signers_deny() {
     let m = MultiGranter {
         signers: vec![h, h],
         threshold: 2,
+        // `audience` is required (§3.6); these rows exercise M3,
+        // so it is present and never read.
+        audience: Some("audience-peer".to_string()),
     };
     assert!(m.validate().is_err());
 }
@@ -405,6 +427,9 @@ fn vec10_multisig_n_equals_1_deny() {
     let m = MultiGranter {
         signers: vec![Hash::zero()],
         threshold: 2,
+        // `audience` is required (§3.6); these rows exercise M3,
+        // so it is present and never read.
+        audience: Some("audience-peer".to_string()),
     };
     assert!(m.validate().is_err());
 }
@@ -427,6 +452,8 @@ fn vec11_multisig_local_peer_not_in_signers_deny() {
     let multi = MultiGranter {
         signers: vec![alice.hash, bob.hash, carol.hash],
         threshold: 2,
+        // §5.5 M6 rev 4: the ONE peer at which this root is valid.
+        audience: Some(alice.peer_id.clone()),
     };
     let token = CapabilityToken {
         grants: ms_grants(),
@@ -466,6 +493,8 @@ fn vec12_multisig_local_peer_in_signers_but_not_signed_deny() {
     let multi = MultiGranter {
         signers: vec![alice.hash, bob.hash, carol.hash],
         threshold: 2,
+        // §5.5 M6 rev 4: the ONE peer at which this root is valid.
+        audience: Some(alice.peer_id.clone()),
     };
     let token = CapabilityToken {
         grants: ms_grants(),
@@ -534,6 +563,8 @@ fn vec16_creator_authority_multisig_in_signers_and_signed_found() {
     let multi = MultiGranter {
         signers: vec![alice.hash, bob.hash, carol.hash],
         threshold: 2,
+        // §5.5 M6 rev 4: the ONE peer at which this root is valid.
+        audience: Some(alice.peer_id.clone()),
     };
     let token = CapabilityToken {
         grants: ms_grants(),
@@ -572,6 +603,8 @@ fn vec17_creator_authority_multisig_in_signers_didnt_sign_not_found() {
     let multi = MultiGranter {
         signers: vec![alice.hash, bob.hash, carol.hash],
         threshold: 2,
+        // §5.5 M6 rev 4: the ONE peer at which this root is valid.
+        audience: Some(alice.peer_id.clone()),
     };
     let token = CapabilityToken {
         grants: ms_grants(),
@@ -626,6 +659,9 @@ fn vec18b_granter_map_decodes_as_multi() {
     let m = MultiGranter {
         signers: vec![Hash::compute("t", b"a"), Hash::compute("t", b"b")],
         threshold: 2,
+        // `audience` is required (§3.6); these rows exercise M3,
+        // so it is present and never read.
+        audience: Some("audience-peer".to_string()),
     };
     let encoded = encode_granter(&Granter::Multi(m.clone()));
     let cbor = entity_ecf::to_ecf(&encoded);
@@ -666,6 +702,8 @@ fn vec19_multisig_root_with_single_sig_child_allow() {
     let multi = MultiGranter {
         signers: vec![alice.hash, cold1.hash, _cold2.hash],
         threshold: 2,
+        // §5.5 M6 rev 4: the ONE peer at which this root is valid.
+        audience: Some(alice.peer_id.clone()),
     };
     // Root grantee = alice (so alice can issue the child).
     let root_token = CapabilityToken {
@@ -728,6 +766,8 @@ fn vec19b_multisig_root_with_three_single_sig_links_allow() {
     let multi = MultiGranter {
         signers: vec![alice.hash, cold1.hash, _cold2.hash],
         threshold: 2,
+        // §5.5 M6 rev 4: the ONE peer at which this root is valid.
+        audience: Some(alice.peer_id.clone()),
     };
     let root_token = CapabilityToken {
         grants: ms_grants_xpeer(),
@@ -939,6 +979,8 @@ fn run_chain_walk_with_k_threshold(k: u64) -> ProtocolError {
     let multi = MultiGranter {
         signers: vec![alice.hash, bob.hash, carol.hash],
         threshold: k,
+        // §5.5 M6 rev 4: the ONE peer at which this root is valid.
+        audience: Some(alice.peer_id.clone()),
     };
     let token = CapabilityToken {
         grants: ms_grants(),
@@ -1015,6 +1057,8 @@ fn vec25a_m3_beats_missing_sigs() {
     let multi = MultiGranter {
         signers: vec![alice.hash, bob.hash, carol.hash],
         threshold: 99, // M3 violation: K > N
+        // §5.5 M6 rev 4: the ONE peer at which this root is valid.
+        audience: Some(alice.peer_id.clone()),
     };
     let token = CapabilityToken {
         grants: ms_grants(),
@@ -1054,6 +1098,8 @@ fn vec25b_m3_beats_invalid_sigs() {
     let multi = MultiGranter {
         signers: vec![alice.hash, bob.hash, carol.hash],
         threshold: 99, // M3 violation
+        // §5.5 M6 rev 4: the ONE peer at which this root is valid.
+        audience: Some(alice.peer_id.clone()),
     };
     let token = CapabilityToken {
         grants: ms_grants(),
@@ -1101,6 +1147,9 @@ fn token_with_multi_granter_roundtrips() {
             Hash::compute("t", b"c"),
         ],
         threshold: 2,
+        // `audience` is required (§3.6); these rows exercise M3,
+        // so it is present and never read.
+        audience: Some("audience-peer".to_string()),
     };
     let token = CapabilityToken {
         grants: ms_grants(),
@@ -1114,6 +1163,7 @@ fn token_with_multi_granter_roundtrips() {
             no_delegation: Some(true),
             max_delegation_depth: None,
             max_delegation_ttl: None,
+            unknown_keys: Vec::new(),
         }),
     };
     let entity = token.to_entity().unwrap();
@@ -1176,6 +1226,7 @@ fn chain_no_delegation_denied() {
             no_delegation: Some(true),
             max_delegation_depth: None,
             max_delegation_ttl: None,
+            unknown_keys: Vec::new(),
         }),
     };
     let root = make_cap_entity(&root_token);
@@ -1231,6 +1282,7 @@ fn chain_max_delegation_ttl_denied() {
             no_delegation: None,
             max_delegation_depth: None,
             max_delegation_ttl: Some(1_000), // 1s max
+            unknown_keys: Vec::new(),
         }),
     };
     let root = make_cap_entity(&root_token);

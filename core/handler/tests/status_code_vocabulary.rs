@@ -13,8 +13,9 @@
 //! unauthenticated`, `409 already_registered`, `429 capacity_exhausted` and
 //! `409 branch_exists` — **every one of them shipped, green, for months.**
 //! Three had a *defined* code sitting unused beside them (`authentication_failed`,
-//! `path_exists`, `rate_limited`); the fourth had no allocation at all, and
-//! still does (routed to arch). `entity-core-go` emitted seven of the same
+//! `path_exists`, `rate_limited`); the fourth had no allocation at all, **and
+//! two days after we retired it and routed the gap, arch allocated it** (V-1),
+//! so `branch_exists` is in `FROZEN` now. `entity-core-go` emitted seven of the same
 //! class and `entity-core-py` five, so this is a cohort-wide blind spot rather
 //! than one tree's sloppiness — which is the argument for a gate rather than a
 //! review habit.
@@ -32,6 +33,19 @@
 //! equality assertion is two-sided on purpose: a code that disappears means a
 //! refusal path was removed or its spelling changed, and either is worth a
 //! sentence in the commit message.
+//!
+//! ⛔ **A gate keyed on the SHAPE of a call site is only as wide as the shapes
+//! enumerated in it, and a missing carrier is SILENT.** This scan knew three
+//! carriers and the tree had four: `CascadeHalt`'s single message field was
+//! read as the wire `code` by `core/tree`'s `build_partial_result`, so
+//! `cascade_depth_exceeded`, `cross_peer_cascade_depth_exceeded` and two
+//! `format!("invalid path: {e}")` sentences were live `code` values this test
+//! never saw — one of them undefined in any specification, which is precisely
+//! the class it exists to catch. Found while building C-1, 2026-10-07.
+//! **The `sites` floor below cannot detect this**: adding a carrier raises the
+//! count and omitting one never lowers it, so the floor is a guard against the
+//! extraction breaking, not against it being incomplete. When you add a way to
+//! spell a refusal, add it to `scan`'s needle list in the same edit.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -47,7 +61,24 @@ const RETIRED: &[(&str, &str)] = &[
     ("unauthenticated", "§3.3's 401 default is `authentication_failed` (§5.2a)"),
     ("already_registered", "§3.3's 409 row defines `path_exists`"),
     ("capacity_exhausted", "§3.3's 429 default is `rate_limited`; EXTENSION-SIGNALING §8.2 uses it"),
-    ("branch_exists", "no spec allocates a branch code; §3.3's 409 default is `conflict`"),
+    // ⭐ `branch_exists` sat here, retired on 2026-10-05 for the right reason —
+    // no specification allocated it — and arch ALLOCATED it two days later
+    // (V-1), so it is in `FROZEN` now. **Routing the gap is what moved it:**
+    // the code was retired *and* reported, so the allocation came back rather
+    // than the spelling quietly returning. A retirement is a question asked
+    // upstream, not only a line removed here.
+    ("replay", "EXTENSION-REGISTRY §6a.9 allocates `replay_detected` (R-1)"),
+    // ⭐ Retired for the *opposite* reason to the others: the spelling was
+    // fine, the RULE it reported is gone. S-10 resolves a collision at a
+    // signer's invariant pointer by verification — *a slot holding a signature
+    // that does not verify is reclaimed by one that does; a verified binding
+    // is never displaced* — so there is no conflict left to report. §6.5's old
+    // `400` made an attacker's squatted slot a denial of service on every
+    // later envelope carrying the genuine signature.
+    ("signature_path_conflict", "S-10 resolves a slot collision by verification; §6.5's conflict refusal is deleted"),
+    ("cross_peer_cascade_depth_exceeded", "a second spelling for the one depth-32 bound; C-1 allocates `cascade_depth_exceeded` for both"),
+    ("decode_entity", "defined nowhere; §3.3's 502 row (Y-1) defines `bad_gateway`"),
+    ("rehash", "defined nowhere; §3.3's 502 row (Y-1) defines `bad_gateway`"),
     ("invalid_peer_pattern", "§4.7 forbids minting it — a synonym of `invalid_request` (P-8)"),
     ("unknown_operation", "§3.3's 501 row: a synonym of `unsupported_operation` and MUST NOT be emitted (0.8.2.6)"),
     ("http_status", "defined nowhere; the status decides (`not_found` / `service_unavailable`)"),
@@ -72,6 +103,7 @@ const FROZEN: &[&str] = &[
     "attestation_not_indexed",
     "authentication_failed",
     "backend_error",
+    "bad_gateway",
     "base_not_a_version",
     "base_not_found",
     "bind_already_exists",
@@ -82,6 +114,7 @@ const FROZEN: &[&str] = &[
     "binding_missing_agent_cert",
     "binding_missing_handle_cert",
     "bounds_exceeded",
+    "branch_exists",
     "branch_not_found",
     "bucket_full",
     "candidate_write_failed",
@@ -93,13 +126,11 @@ const FROZEN: &[&str] = &[
     "chain_unreachable",
     "checkout_denied_under_auto_version",
     "compromise_recovery_rejected",
-    "conflict",
     "connection_already_established",
     "connection_failed",
     "connection_sequence_error",
     "content_store_requires_type_scope",
     "controller_invalid",
-    "decode_entity",
     "delegate_excluded",
     "delegator_does_not_hold_role",
     "delegator_must_be_local_peer",
@@ -185,6 +216,7 @@ const FROZEN: &[&str] = &[
     "path_exists",
     "path_required",
     "payload_too_large",
+    "peer_revoked",
     "payload_unauthorized",
     "permission_denied",
     "policy_rejected",
@@ -194,9 +226,8 @@ const FROZEN: &[&str] = &[
     "quorum_not_found",
     "rate_limited",
     "reentry_dispatch_failed",
-    "rehash",
     "remote_fetch_failed",
-    "replay",
+    "replay_detected",
     "resolved_not_found",
     "resource_target_mismatch",
     "result_encode_failed",
@@ -207,9 +238,7 @@ const FROZEN: &[&str] = &[
     "scope_exceeds_delegator_authority",
     "scope_must_be_literal",
     "sensitive_path",
-    "service_unavailable",
     "sig_encode_failed",
-    "signature_path_conflict",
     "signer_set_failed",
     "snapshot_not_found",
     "stale_expected_hash",
@@ -293,6 +322,24 @@ fn scan() -> (BTreeSet<String>, usize) {
         for (needle, skip) in [
             ("error_entity(", "error_entity(".len()),
             ("bad_request(", "bad_request(".len()),
+            // ⛔ **The FOURTH carrier, and the gate was blind to it for as long
+            // as it has existed** (found building C-1, 2026-10-07).
+            // `CascadeHalt.error_message` is not a diagnostic string: it
+            // becomes the `code` field of the `system/tree/partial-result`
+            // entity `core/tree`'s `build_partial_result` puts on the wire. So
+            // `cascade_depth_exceeded` and `cross_peer_cascade_depth_exceeded`
+            // were live wire codes that this scan never saw, and one of the two
+            // was defined in no specification at all — exactly the class this
+            // file exists to catch, missed because the enumeration of carriers
+            // was taken as complete when it was a list of the three somebody
+            // thought of.
+            //
+            // ⚠ **The lesson generalizes past this needle:** a gate keyed on
+            // the SHAPE of a call site is only as wide as the shapes enumerated
+            // in it, and a new carrier is invisible rather than noisy. The
+            // floor assertion on `sites` cannot see this either — adding a
+            // carrier raises the count, it never lowers it.
+            ("error_message:", "error_message:".len()),
         ] {
             for (idx, _) in s.match_indices(needle) {
                 let after = &s[idx + skip..];

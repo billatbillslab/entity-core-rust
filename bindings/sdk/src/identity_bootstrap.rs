@@ -358,7 +358,7 @@ async fn run_bootstrap(
     let cert_entity = build_attestation_entity(quorum_id, identity_hash, &cert_props)?;
     let cert_hash = cert_entity.content_hash;
     content_store
-        .put(cert_entity)
+        .put(cert_entity.clone())
         .map_err(|e| SdkError::HandlerError(format!("bootstrap: store cert: {}", e)))?;
 
     // ---- 4. Sign + bind signatures (BEFORE the cert binding) ----
@@ -367,7 +367,7 @@ async fn run_bootstrap(
         location_index.as_ref(),
         &keypair,
         identity_hash,
-        cert_hash,
+        &cert_entity,
     )?;
 
     // ---- 5. Bind the cert ----
@@ -542,40 +542,70 @@ fn build_controller_cert_properties(extra: &[(String, Value)]) -> Vec<(Value, Va
     props
 }
 
-/// Sign the cert with the supplied signer keypair, persist the
-/// signature entity, and bind it at the signer's namespace.
+/// Sign the cert with the supplied signer keypair, persist the signature
+/// entity, and bind it at the signer's namespace through S-10's choke point.
 ///
-/// Path: `/{signer_peer_id}/system/signature/{hex(cert_hash)}`.
-/// Signature target is the cert's content hash (33-byte wire form).
+/// ⛔ **It takes the ENTITY, not a `cert_hash` `[MUST]`** (S-11, §7.3):
+///
+/// > *"**A signer is never handed a bare hash:** it obtains the entity,
+/// > decodes it, recomputes its content hash, checks its type, and decides
+/// > from the decoded fields, under its own policy, that it makes this
+/// > statement."*
+///
+/// ⚠ **The old signature was `cert_hash: Hash`, and the shape is the
+/// defect** — not the one caller that happened to pass a locally-built hash.
+/// `entity-core-go` hit the same class (F-2): *"Re-signing a hash read from
+/// the tree is a signing oracle. go re-signed whatever capability sat at
+/// `system/capability/grants/{pattern}` 'to reproduce' a handler grant's
+/// signature."* A function that accepts a bare hash is one refactor away from
+/// being handed one off the wire, and nothing in its type says otherwise.
+/// Taking the entity means the recompute below is the only hash it can sign.
 fn sign_and_bind_cert(
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
     signer: &Keypair,
     signer_identity: Hash,
-    cert_hash: Hash,
+    cert: &entity_entity::Entity,
 ) -> Result<(), SdkError> {
+    // Recompute, never trust the field: §7.3's *"recomputes its content
+    // hash"*. An entity whose own `content_hash` disagrees with its bytes is
+    // not a statement anybody can make.
+    cert.validate().map_err(|e| {
+        SdkError::HandlerError(format!(
+            "refusing to sign an entity whose content hash does not reproduce: {e}"
+        ))
+    })?;
+    // …and check its type, so this function cannot be made to sign an
+    // authority-bearing type (§7.3's list: a session proof, a peer
+    // revocation, an EXECUTE, an EXECUTE_RESPONSE, a capability).
+    if cert.entity_type != entity_types::TYPE_ATTESTATION {
+        return Err(SdkError::HandlerError(format!(
+            "refusing to sign a {} here: this path signs a controller cert, and S-11 \
+             requires an authority-bearing type to be signed only by its own act",
+            cert.entity_type
+        )));
+    }
+
+    let cert_hash = cert.content_hash;
     let sig_bytes = signer.sign(&cert_hash.to_bytes()).to_vec();
     let sig_entity = SignatureData {
         target: cert_hash,
         signer: signer_identity,
-        algorithm: "ed25519".to_string(),
+        algorithm: signer.key_type().label().to_string(),
         signature: sig_bytes,
     }
     .to_entity()
     .map_err(|e| SdkError::HandlerError(format!("encode signature: {}", e)))?;
 
-    let sig_hash = sig_entity.content_hash;
-    content_store
-        .put(sig_entity)
-        .map_err(|e| SdkError::HandlerError(format!("store signature: {}", e)))?;
-
-    let signer_peer_id = signer.peer_id().to_string();
-    let sig_path = format!(
-        "/{}/system/signature/{}",
-        signer_peer_id,
-        hex_segment(&cert_hash)
-    );
-    location_index.set(&sig_path, sig_hash);
+    if !entity_handler::bind_verified_signature(&sig_entity, content_store, location_index, |h| {
+        content_store.get(h)
+    })
+    .counts()
+    {
+        return Err(SdkError::HandlerError(
+            "controller cert signature did not verify at bind (S-10)".into(),
+        ));
+    }
     Ok(())
 }
 

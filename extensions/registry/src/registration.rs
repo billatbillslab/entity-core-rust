@@ -1239,8 +1239,17 @@ impl RegisterRequestHandler {
         if issued_at > now.saturating_add(REGISTER_FUTURE_SKEW_MS)
             || now > issued_at.saturating_add(REGISTER_STALE_AFTER_MS)
         {
+            // ⛔ **401, not 403, and the window is checked BEFORE the nonce**
+            // (R-1, post-`0.8.3.25` §3 Y-1). A stale signed statement fails
+            // *authentication* — §3.3's 401 row gains `stale_request` — and it
+            // is not an authorization verdict: 403 says *your authority does
+            // not cover this*, which is a different remedy (ask for more
+            // authority) from the real one (re-sign with a current
+            // `issued_at`). The ordering matters on the wire because a replay
+            // of a stale request fails both dimensions, and the first gate is
+            // the one the caller sees.
             return Some(error(
-                STATUS_FORBIDDEN,
+                STATUS_AUTH_FAILED,
                 "stale_request",
                 "issued_at outside the accepted freshness window",
             ));
@@ -1254,9 +1263,12 @@ impl RegisterRequestHandler {
             ))
             .is_some()
         {
+            // **`replay_detected`, not `replay`** (R-1). Every `code` we emit
+            // owes a definition in a specification (§3.3's Default-code
+            // force); `replay` is in none.
             return Some(error(
                 STATUS_CONFLICT,
-                "replay",
+                "replay_detected",
                 "nonce already seen for this requester",
             ));
         }

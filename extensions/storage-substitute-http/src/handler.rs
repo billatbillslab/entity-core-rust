@@ -24,7 +24,6 @@ use entity_entity::Entity;
 use entity_handler::{
     error_entity, Handler, HandlerContext, HandlerError, HandlerResult, STATUS_BAD_GATEWAY,
     STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_NOT_FOUND, STATUS_NOT_SUPPORTED,
-    STATUS_UNAVAILABLE,
 };
 use entity_hash::Hash;
 
@@ -159,19 +158,25 @@ impl HttpSubstituteHandler {
             Ok(r) => r,
             Err(e) => {
                 tracing::debug!(url = %url, error = %e, "http:try: network error");
-                // §3.3's 503 default `code` (X-10). ⚠ **`network_error` is
-                // the one code on go's X-10 list that IS in the specs** —
-                // `EXTENSION-SUBSTITUTE` uses it in three passages, one of them
-                // as `502 network_error` — but its §3.2 *"Error codes owned by
-                // this extension"* is a closed list of four and `network_error`
-                // is not among them. A code used normatively in prose and
-                // omitted from its own owning document's code table is a spec
-                // gap, not a licence; filed in `docs/SPEC-AMBIGUITIES.md` and
-                // routed. The interim is the pinned default, which is
-                // conformant under either resolution.
+                // ⛔ **`502 bad_gateway`, and the route here is the finding.**
+                // This arm was `502 network_error`; we moved it to `503
+                // service_unavailable` at `0.8.3.24` **because §3.3 had no
+                // `502` row**, so nothing emitted at that status could be
+                // conformant and there was no default to fall back to. Y-1
+                // gives `502` a row (post-`0.8.3.25` §3), and S-1 of arch's
+                // stale-statement companion retires `network_error` as a code
+                // outright — *a classification a consumer decides, not
+                // something a peer emits*. So the arm goes **back** to `502`,
+                // now with a defined spelling.
+                //
+                // ⚠ **The round trip is the lesson, not the destination.** The
+                // `503` was right under the text that existed and wrong under
+                // the text that answers the question; routing the gap is what
+                // moved it. `0.8.3.24`'s open ask (`ARCH-R2`/`ARCH-R3` on our
+                // `2026-10-05-b`) is what this closes.
                 return HandlerResult::error(
-                    STATUS_UNAVAILABLE,
-                    error_entity("service_unavailable", &e.to_string()),
+                    STATUS_BAD_GATEWAY,
+                    error_entity("bad_gateway", &e.to_string()),
                 );
             }
         };
@@ -179,26 +184,29 @@ impl HttpSubstituteHandler {
         if !status.is_success() {
             // Map HTTP status: 404 → terminal; 5xx / 429 → transient;
             // other → bad-gateway transient (conservative).
-            // ⚠ **The `else` arm used to be `502`, and 502 is not a row of
-            // §3.3** — so there was no default `code` to fall back to and no
-            // conformant spelling available at that status at all, which is
-            // X-10's defect one row over. It becomes `503`, the defined
-            // transient status, and the chain cannot tell the difference:
-            // `EXTENSION-SUBSTITUTE`'s error mapping advances on any 5xx.
+            // The `else` arm is `502` again, now that §3.3 has the row (Y-1).
+            // It was `502` before `0.8.3.24`, `503` while `502` had no row, and
+            // is `502` once more: *this peer, acting for the caller, got no
+            // usable answer* is exactly 502's remedy class, and `503` claimed
+            // the wrong one (*retry me later* rather than *my upstream is the
+            // problem*). `EXTENSION-SUBSTITUTE`'s chain mapping advances on any
+            // 5xx, so the chain's behaviour is unchanged either way — which is
+            // precisely why only the wire contract decides it.
             let mapped = if status == reqwest::StatusCode::NOT_FOUND {
                 STATUS_NOT_FOUND
             } else {
-                STATUS_UNAVAILABLE
+                STATUS_BAD_GATEWAY
             };
             // The code follows the status, because the two carry different
             // instructions to the chain: `404` is terminal for this entry and
             // `not_found` is `EXTENSION-SUBSTITUTE` §3.2's own spelling for it,
-            // while a transient takes §3.3's 503 default. `http_status` was one
-            // spelling for both and is defined in no specification (X-10).
+            // while an upstream failure takes §3.3's new 502 default.
+            // `http_status` was one spelling for both and is defined in no
+            // specification (X-10).
             let code = if mapped == STATUS_NOT_FOUND {
                 "not_found"
             } else {
-                "service_unavailable"
+                "bad_gateway"
             };
             return HandlerResult::error(
                 mapped,
@@ -209,10 +217,11 @@ impl HttpSubstituteHandler {
         let body = match response.bytes().await {
             Ok(b) => b.to_vec(),
             Err(e) => {
-                // §3.3's 503 default (X-10) — `read_body` is defined nowhere.
+                // §3.3's new 502 default (Y-1) — a body that does not finish
+                // arriving is the upstream's failure, not ours.
                 return HandlerResult::error(
-                    STATUS_UNAVAILABLE,
-                    error_entity("service_unavailable", &e.to_string()),
+                    STATUS_BAD_GATEWAY,
+                    error_entity("bad_gateway", &e.to_string()),
                 );
             }
         };
@@ -230,9 +239,17 @@ impl HttpSubstituteHandler {
                     error = %e,
                     "http:try: failed to decode fetched bytes as entity"
                 );
+                // Y-1's `502` row defines exactly two spellings — the default
+                // `bad_gateway` and §6.12's caller-side `protocol_error` — so
+                // the three origin-fault arms below all carry `bad_gateway`
+                // and put the diagnosis in `message`. `decode_entity`,
+                // `hash_mismatch` and `rehash` were each *shaped* like a code
+                // and defined at no status, let alone this one; they are the
+                // same class as the four spellings `0.8.3.25` retired, found
+                // by the same gate.
                 return HandlerResult::error(
                     STATUS_BAD_GATEWAY,
-                    error_entity("decode_entity", &e.to_string()),
+                    error_entity("bad_gateway", &format!("entity decode: {e}")),
                 );
             }
         };
@@ -254,7 +271,7 @@ impl HttpSubstituteHandler {
                 return HandlerResult::error(
                     STATUS_BAD_GATEWAY,
                     error_entity(
-                        "hash_mismatch",
+                        "bad_gateway",
                         "fetched bytes do not re-hash to the requested content hash",
                     ),
                 );
@@ -262,7 +279,7 @@ impl HttpSubstituteHandler {
             Err(e) => {
                 return HandlerResult::error(
                     STATUS_BAD_GATEWAY,
-                    error_entity("rehash", &e.to_string()),
+                    error_entity("bad_gateway", &format!("rehash: {e}")),
                 );
             }
         };
