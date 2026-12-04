@@ -766,16 +766,23 @@ cd ../entity-core-go && go build -o ~/.cache/scratch/ab/validate-peer ./cmd/vali
 
 # your build, and your commit's PARENT, on two ports
 ENTITY_HOME=~/.cache/scratch/ab/new  ./target/debug/entity peer init new  && \
-  ./target/debug/entity peer start new  -l 127.0.0.1:19777 &
+  ./target/debug/entity peer start new  -l 127.0.0.1:19777 --debug-grants --history '*' &
 git stash -u && cargo build -q -p entity-cli                 # the parent's binary
 ENTITY_HOME=~/.cache/scratch/ab/base ./target/debug/entity peer init base && \
-  ./target/debug/entity peer start base -l 127.0.0.1:19778 &
+  ./target/debug/entity peer start base -l 127.0.0.1:19778 --debug-grants --history '*' &
 git stash pop
 
 for c in session_layer security connectivity type_system; do
   ~/.cache/scratch/ab/validate-peer -addr 127.0.0.1:19777 -category $c -channel ecs   # then 19778
 done
 ```
+
+⛔ **`--history '*'` is gate posture, and without it `history` reads 23 F.** `peer-manager start`
+defaults `--history "*"`; a hand-started arm without it fails exactly 23 `history` rows (34/34 with
+it, same binary, 2026-11-27 (b)). Those 23 were carried as "predate this work" in our tracker from
+2026-11-07 to 2026-11-27 and never measured. **A FAIL present at both arms is posture until an
+arm with the gate's flags reproduces it** — read the flags in `cmd/peer-manager/start.go`'s
+`startRustPeer` before calling one a defect.
 
 ⛔ **Start each arm as a harness BACKGROUND task, not with `&`, and `TaskStop` it when done**
 (2026-11-25 (c): both arms of the LOCAL-FILES A/B stopped that way, ports confirmed free with

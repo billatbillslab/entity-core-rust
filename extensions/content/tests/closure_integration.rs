@@ -537,3 +537,134 @@ async fn ensure_closure_fetches_a_file_whose_manifest_goes_cold() {
         .unwrap();
     assert_eq!(bytes, payload);
 }
+
+/// A responder that stops at a frame budget of `per_response` entities: it
+/// serves the first ones it holds in request order, lists the rest it holds
+/// in `deferred`, and a `too_large` hash in `missing` and `too_large` (the
+/// `deferred` proposal DRAFT 2, D-1, D-5). Records every request.
+struct BudgetDispatcher {
+    remote: Arc<dyn ContentStore>,
+    per_response: usize,
+    too_large: Option<Hash>,
+    asks: std::sync::Mutex<Vec<Vec<Hash>>>,
+}
+
+#[async_trait]
+impl Dispatcher for BudgetDispatcher {
+    async fn execute(
+        &self,
+        _h: &str,
+        _op: &str,
+        params: Entity,
+        _o: ExecuteOptions,
+    ) -> Result<HandlerResult, HandlerError> {
+        let asked = decode_request_hashes(&params);
+        self.asks.lock().unwrap().push(asked.clone());
+        let (mut found, mut missing, mut deferred, mut too_large) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut included = std::collections::HashMap::new();
+        for h in asked {
+            if Some(h) == self.too_large {
+                missing.push(h);
+                too_large.push(h);
+                continue;
+            }
+            match self.remote.load(&h).await.unwrap() {
+                Some(e) if found.len() < self.per_response => {
+                    found.push(h);
+                    included.insert(h, e);
+                }
+                Some(_) => deferred.push(h),
+                None => missing.push(h),
+            }
+        }
+        let list = |hs: &[Hash]| Value::Array(hs.iter().map(hash_to_bstr).collect());
+        let mut fields = vec![
+            (entity_ecf::text("found"), list(&found)),
+            (entity_ecf::text("missing"), list(&missing)),
+        ];
+        if !deferred.is_empty() {
+            fields.push((entity_ecf::text("deferred"), list(&deferred)));
+        }
+        if !too_large.is_empty() {
+            fields.push((entity_ecf::text("too_large"), list(&too_large)));
+        }
+        let data = entity_ecf::to_ecf(&Value::Map(fields));
+        Ok(HandlerResult::ok_with_included(
+            Entity::new("system/content/content-response", data).unwrap(),
+            included,
+        ))
+    }
+}
+
+impl BudgetDispatcher {
+    fn new(remote: Arc<dyn ContentStore>, per_response: usize, too_large: Option<Hash>) -> Self {
+        Self {
+            remote,
+            per_response,
+            too_large,
+            asks: Default::default(),
+        }
+    }
+}
+
+/// ⛔ **A closure deferred one entity per response completes** (the
+/// `deferred` proposal DRAFT 2, D-2, D-4): 24 chunks over a responder that
+/// serves one per response take more rounds than the retry bound allows, and
+/// every round makes progress, so none of them counts against it.
+///
+/// Mutation run: `retries` counted on every round, as before → RED
+/// (`PendingSync` after 9 rounds).
+#[tokio::test]
+async fn ensure_closure_completes_a_set_deferred_one_entity_per_response() {
+    let remote: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+    let local: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+    let payload: Vec<u8> = (0..24 * 64 * 1024).map(|i| (i % 251) as u8).collect();
+    let blob_hash = create_blob_fixed(&remote, &payload, 64 * 1024).unwrap();
+    let (_total, chunks) = entity_content::blob_chunk_hashes_async(&remote, &blob_hash)
+        .await
+        .unwrap();
+    assert_eq!(chunks.len(), 24, "setup: 24 chunks");
+
+    let dispatcher = BudgetDispatcher::new(remote.clone(), 1, None);
+    ensure_closure(&dispatcher, &local, blob_hash, NAMESPACE)
+        .await
+        .expect("a closure whose responder defers completes by re-asking");
+    let bytes = entity_content::reassemble_async(&local, &blob_hash)
+        .await
+        .unwrap();
+    assert_eq!(bytes, payload);
+}
+
+/// ⛔ **`too_large` ends the closure and is not asked for again** (D-5): the
+/// error names the entity, and no request after the one that answered it
+/// names it.
+///
+/// Mutation run: the `too_large` check in `fetch_and_store` removed → RED
+/// (asked again, then `PendingSync`).
+#[tokio::test]
+async fn ensure_closure_says_too_large_and_does_not_ask_again() {
+    let remote: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+    let local: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+    let payload: Vec<u8> = (0..4 * 64 * 1024).map(|i| (i % 241) as u8).collect();
+    let blob_hash = create_blob_fixed(&remote, &payload, 64 * 1024).unwrap();
+    let (_total, chunks) = entity_content::blob_chunk_hashes_async(&remote, &blob_hash)
+        .await
+        .unwrap();
+    let big = chunks[1];
+
+    let dispatcher = BudgetDispatcher::new(remote.clone(), usize::MAX, Some(big));
+    let err = ensure_closure(&dispatcher, &local, blob_hash, NAMESPACE)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, EnsureClosureError::TooLarge(h) if h == big),
+        "expected TooLarge({big}), got {err:?}"
+    );
+    let asks = dispatcher.asks.lock().unwrap();
+    assert_eq!(
+        asks.iter().filter(|a| a.contains(&big)).count(),
+        1,
+        "the too-large chunk was asked for again: {asks:?}"
+    );
+}

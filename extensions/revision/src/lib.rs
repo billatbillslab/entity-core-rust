@@ -274,6 +274,9 @@ pub struct RevisionHandler {
     prefix_locks: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     local_peer_id: String,
     qualified_pattern: String,
+    /// The frame budget a `fetch-entities` response is built under (the
+    /// `deferred` proposal DRAFT 2, D-1).
+    fetch_frame_budget: u64,
 }
 
 impl RevisionHandler {
@@ -289,7 +292,15 @@ impl RevisionHandler {
             prefix_locks: Mutex::new(std::collections::HashMap::new()),
             local_peer_id,
             qualified_pattern,
+            fetch_frame_budget: entity_handler::DEFAULT_RESPONSE_FRAME_BUDGET,
         }
+    }
+
+    /// Override the frame budget `fetch-entities` responses are built under,
+    /// when the transport's configured budget differs from the default.
+    pub fn with_frame_budget(mut self, budget: u64) -> Self {
+        self.fetch_frame_budget = budget;
+        self
     }
 
     /// Bind `path → hash` through the awaited write (step 4). ⛔ A bind the
@@ -436,7 +447,7 @@ impl Handler for RevisionHandler {
     /// (§6.8, revision 14; `K-27`, found by `entity-browser-rust`).
     ///
     /// `handle_pull` (§4.4.8) reaches the remote through `ctx.execute_fn` —
-    /// `fetch` once, then `fetch-entities` for up to `PULL_MAX_ROUNDS` rounds.
+    /// `fetch` once, then `fetch-entities` in rounds while each one makes progress.
     /// Revision 14 gives a handler that declares no scope an EMPTY grant, so
     /// without this the child ceiling was `DispatchCeiling::Handler(None)` and
     /// PD-2 refused every cross-peer `pull` at the PULLING peer, before the
@@ -3340,40 +3351,86 @@ impl RevisionHandler {
 
         let mut found = Vec::new();
         let mut missing = Vec::new();
+        let mut deferred = Vec::new();
+        let mut too_large = Vec::new();
         let mut included = std::collections::HashMap::new();
+        let wire = |h: &Hash| entity_ecf::Value::Bytes(h.to_bytes().to_vec());
 
-        for h in &hashes {
-            if valid_hashes.contains(h) && servable.serves(h) {
-                // `load`: a value may be a large body the store keeps on disk.
-                match self.content_store.load(h).await {
-                    Ok(Some(entity)) => {
-                        found.push(entity_ecf::Value::Bytes(h.to_bytes().to_vec()));
-                        included.insert(*h, entity);
-                    }
-                    Ok(None) => missing.push(entity_ecf::Value::Bytes(h.to_bytes().to_vec())),
-                    // ⛔ K-41: `missing` is *"not in content store (GC'd)"*
-                    // (§4.4.7); held and unreadable is core §3.3's
-                    // `storage_error`, so a pull is not told the value is gone.
-                    Err(e) => {
-                        return Ok(error_result(
-                            STATUS_INTERNAL_ERROR,
-                            "storage_error",
-                            &format!("{h} is held and could not be read: {e}"),
-                        ))
-                    }
+        // ⛔ The frame budget (the `deferred` proposal DRAFT 2, D-1, D-2, D-5):
+        // §4.4.7 states none, and an unbounded response is one the receiver
+        // must refuse (core §4.10 (a)). Every requested hash lands in exactly
+        // one of `found`, `missing` or `deferred`; a hash not served is
+        // `missing` at every budget, and is never placed. Each is costed by
+        // its header, so a value kept on disk is read only if it is included.
+        let served: Vec<Option<u64>> = hashes
+            .iter()
+            .map(|h| {
+                (valid_hashes.contains(h) && servable.serves(h))
+                    .then(|| self.content_store.header(h))
+                    .flatten()
+                    .map(|header| entity_handler::included_entry_cost(&header))
+            })
+            .collect();
+        let placed = entity_handler::response_budget::plan(self.fetch_frame_budget, &served);
+
+        for (h, placement) in hashes.iter().zip(placed) {
+            match placement {
+                None => {
+                    missing.push(wire(h));
+                    continue;
                 }
-            } else {
-                missing.push(entity_ecf::Value::Bytes(h.to_bytes().to_vec()));
+                Some(entity_handler::Placement::Include) => {}
+                Some(entity_handler::Placement::Defer) => {
+                    deferred.push(wire(h));
+                    continue;
+                }
+                Some(entity_handler::Placement::TooLarge) => {
+                    missing.push(wire(h));
+                    too_large.push(wire(h));
+                    continue;
+                }
+            }
+            match self.content_store.load(h).await {
+                Ok(Some(entity)) => {
+                    found.push(wire(h));
+                    included.insert(*h, entity);
+                }
+                Ok(None) => missing.push(wire(h)),
+                // ⛔ K-41: `missing` is *"not in content store (GC'd)"*
+                // (§4.4.7); held and unreadable is core §3.3's
+                // `storage_error`, so a pull is not told the value is gone.
+                Err(e) => {
+                    return Ok(error_result(
+                        STATUS_INTERNAL_ERROR,
+                        "storage_error",
+                        &format!("{h} is held and could not be read: {e}"),
+                    ))
+                }
             }
         }
 
-        let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+        // `deferred` and `too_large` are optional and absent when empty (one
+        // value, one encoding).
+        let mut fields = vec![
             (entity_ecf::text("found"), entity_ecf::Value::Array(found)),
             (
                 entity_ecf::text("missing"),
                 entity_ecf::Value::Array(missing),
             ),
-        ]));
+        ];
+        if !deferred.is_empty() {
+            fields.push((
+                entity_ecf::text("deferred"),
+                entity_ecf::Value::Array(deferred),
+            ));
+        }
+        if !too_large.is_empty() {
+            fields.push((
+                entity_ecf::text("too_large"),
+                entity_ecf::Value::Array(too_large),
+            ));
+        }
+        let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(fields));
         let result = Entity::new("system/revision/fetch-entities-result", data)
             .map_err(|e| HandlerError::Internal(e.to_string()))?;
         let envelope = build_envelope_result(result, included);
@@ -3623,8 +3680,6 @@ fn decode_fetch_diff_params(data: &[u8]) -> Result<(String, Option<Hash>), Handl
 // iteration moves inside the handler).
 // ---------------------------------------------------------------------------
 
-const PULL_MAX_ROUNDS: usize = 32;
-
 impl RevisionHandler {
     async fn handle_pull(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
         let (params, strategy, deletion_resolution) = decode_pull_params(&ctx.params.data)?;
@@ -3797,8 +3852,19 @@ impl RevisionHandler {
         let history = self.history_set(&local_prefix).await?;
         let local = self.locally_readable(ctx, &local_prefix).await?;
         for root in self.versions_to_admit(head, &history).await? {
+            // ⛔ **Rounds are bounded by progress, not by a count** (the
+            // `deferred` proposal DRAFT 2, D-2 and D-4): a responder that stops
+            // at the frame budget defers the rest, so the rounds a closure
+            // takes grow with its size over the budget. Each round receives a
+            // hash it asked for or ends the transfer, and a received hash is
+            // admitted and never asked for again, so the walk over one root's
+            // trie terminates. A fixed cap failed a large closure over a small
+            // frame as `502`. This re-asks by what is still lacking, which
+            // covers `deferred` without reading it.
             let mut whole = false;
-            for round in 0..PULL_MAX_ROUNDS {
+            let mut round = 0usize;
+            loop {
+                round += 1;
                 let admitted = |h: &Hash| received.contains_key(h) || local.contains(h);
                 let missing =
                     collect_missing_pull_hashes(self.content_store.as_ref(), root, &admitted)
@@ -3824,9 +3890,7 @@ impl RevisionHandler {
                             "remote_fetch_failed",
                             &format!(
                                 "revision/fetch-entities round {} on {}: {}",
-                                round + 1,
-                                remote,
-                                e
+                                round, remote, e
                             ),
                         ));
                     }
@@ -3837,7 +3901,7 @@ impl RevisionHandler {
                         "remote_fetch_failed",
                         &format!(
                             "revision/fetch-entities round {} on {}: status={} {}",
-                            round + 1,
+                            round,
                             remote,
                             fe_resp.status,
                             remote_error_code(&fe_resp.result)
@@ -3847,7 +3911,7 @@ impl RevisionHandler {
                 if fe_resp.result.entity_type != entity_types::TYPE_ENVELOPE {
                     break;
                 }
-                let (_root, included) = match decode_envelope(&fe_resp.result.data) {
+                let (fe_root, included) = match decode_envelope(&fe_resp.result.data) {
                     Ok(p) => p,
                     Err(_) => break,
                 };
@@ -3860,6 +3924,26 @@ impl RevisionHandler {
                     {
                         got += 1;
                     }
+                }
+                // ⛔ D-5: an entity larger by itself than this connection's
+                // frame budget is terminal ON THIS CONNECTION. The trie cannot
+                // arrive whole without it, so the pull ends now and says why,
+                // rather than asking again and reporting the trie incomplete.
+                if let Some(h) = hash_list_field(&fe_root.data, "too_large")
+                    .into_iter()
+                    .find(|h| asked.contains(h))
+                {
+                    // ⛔ DRAFT 3 D-5: `502 entity_too_large`, never the
+                    // `remote_fetch_failed` a sweep retries.
+                    return Ok(error_result(
+                        STATUS_BAD_GATEWAY,
+                        entity_handler::CODE_ENTITY_TOO_LARGE,
+                        &format!(
+                            "revision/fetch-entities on {}: {} is too large to fetch over this \
+                             connection (larger by itself than its frame budget)",
+                            remote, h
+                        ),
+                    ));
                 }
                 if got == 0 {
                     // A round that receives nothing it asked for ends the
@@ -4037,6 +4121,26 @@ fn decode_fetch_result_head(data: &[u8]) -> Option<Hash> {
         }
     }
     None
+}
+
+/// The `system/hash` array at `key` of a result's CBOR map; empty when the key
+/// is absent (one value, one encoding) or not an array of hashes.
+fn hash_list_field(data: &[u8], key: &str) -> Vec<Hash> {
+    let Ok(val) = ciborium::from_reader::<ciborium::Value, _>(data) else {
+        return Vec::new();
+    };
+    let Some(map) = val.as_map() else {
+        return Vec::new();
+    };
+    map.iter()
+        .find(|(k, _)| k.as_text() == Some(key))
+        .and_then(|(_, v)| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_bytes().and_then(|b| Hash::from_bytes(b).ok()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Walk the trie at `root`, collecting trie-node hashes the local store
@@ -9137,6 +9241,283 @@ mod tests {
         }
         h7_commit(&local).await;
         (local, ll, remote)
+    }
+
+    /// Two peers that share `v0`; then the remote adds `extra` leaves and the
+    /// local edits `b`. The local's `pull` must receive every new leaf.
+    async fn deferring_two_peers(
+        extra: usize,
+    ) -> (
+        RevisionHandler,
+        Arc<MemoryLocationIndex>,
+        Arc<RevisionHandler>,
+        Vec<Hash>,
+    ) {
+        let (local, ll, remote, _rl, leaves) =
+            deferring_two_peers_at(extra, entity_handler::DEFAULT_RESPONSE_FRAME_BUDGET).await;
+        (local, ll, remote, leaves)
+    }
+
+    /// [`deferring_two_peers`], the remote's own `fetch-entities` bounded at
+    /// `budget`; the remote's index too.
+    async fn deferring_two_peers_at(
+        extra: usize,
+        budget: u64,
+    ) -> (
+        RevisionHandler,
+        Arc<MemoryLocationIndex>,
+        Arc<RevisionHandler>,
+        Arc<MemoryLocationIndex>,
+        Vec<Hash>,
+    ) {
+        let (rs, rl) = make_stores();
+        let remote = Arc::new(make_handler(rs.clone(), rl.clone()).with_frame_budget(budget));
+        let (ls, ll) = make_stores();
+        let local = make_handler(ls.clone(), ll.clone());
+        for (s, l, h) in [(&rs, &rl, remote.as_ref()), (&ls, &ll, &local)] {
+            put_entity(s.as_ref(), l.as_ref(), "data/a", "base");
+            put_entity(s.as_ref(), l.as_ref(), "data/b", "other");
+            h7_commit(h).await;
+        }
+        let leaves = (0..extra)
+            .map(|i| {
+                put_entity(
+                    rs.as_ref(),
+                    rl.as_ref(),
+                    &format!("data/n{i}"),
+                    &format!("n{i}"),
+                )
+            })
+            .collect();
+        h7_commit(&remote).await;
+        put_entity(ls.as_ref(), ll.as_ref(), "data/b", "local-edit");
+        h7_commit(&local).await;
+        (local, ll, remote, rl, leaves)
+    }
+
+    /// The remote, behind a responder that stops at a frame budget of
+    /// `per_response` entities on `fetch-entities`: what it serves past that is
+    /// listed in `deferred`, and `too_large` is answered in `missing` and
+    /// `too_large` (the `deferred` proposal DRAFT 2, D-1, D-5). Records every
+    /// `fetch-entities` request.
+    fn deferring_route(
+        remote: Arc<RevisionHandler>,
+        per_response: usize,
+        too_large: Option<Hash>,
+        asks: Arc<std::sync::Mutex<Vec<Vec<Hash>>>>,
+    ) -> entity_handler::ExecuteFn {
+        let route = h7_route_to(remote);
+        Arc::new(move |h, op, params, o| {
+            let fetch = route(h, op.clone(), params.clone(), o);
+            let asks = asks.clone();
+            Box::pin(async move {
+                let r = fetch.await?;
+                if op != "fetch-entities" || r.status != STATUS_OK {
+                    return Ok(r);
+                }
+                let (_, _, asked) = decode_fetch_entities_params(&params.data).unwrap();
+                asks.lock().unwrap().push(asked.clone());
+                let (_, included) = decode_envelope(&r.result.data).unwrap();
+                let held: std::collections::HashMap<Hash, Entity> = included.into_iter().collect();
+                let (mut found, mut missing, mut deferred, mut big) =
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                let mut served = std::collections::HashMap::new();
+                for h in asked {
+                    match held.get(&h) {
+                        _ if Some(h) == too_large => {
+                            missing.push(h);
+                            big.push(h);
+                        }
+                        Some(e) if found.len() < per_response => {
+                            found.push(h);
+                            served.insert(h, e.clone());
+                        }
+                        Some(_) => deferred.push(h),
+                        None => missing.push(h),
+                    }
+                }
+                let list = |hs: &[Hash]| {
+                    entity_ecf::Value::Array(
+                        hs.iter()
+                            .map(|h| entity_ecf::Value::Bytes(h.to_bytes().to_vec()))
+                            .collect(),
+                    )
+                };
+                let mut fields = vec![
+                    (entity_ecf::text("found"), list(&found)),
+                    (entity_ecf::text("missing"), list(&missing)),
+                ];
+                if !deferred.is_empty() {
+                    fields.push((entity_ecf::text("deferred"), list(&deferred)));
+                }
+                if !big.is_empty() {
+                    fields.push((entity_ecf::text("too_large"), list(&big)));
+                }
+                let root = Entity::new(
+                    "system/revision/fetch-entities-result",
+                    entity_ecf::to_ecf(&entity_ecf::Value::Map(fields)),
+                )
+                .unwrap();
+                Ok(HandlerResult::ok(build_envelope_result(root, served)))
+            })
+        })
+    }
+
+    /// ⛔ **A `pull` completes a closure its remote defers one entity at a
+    /// time** (the `deferred` proposal DRAFT 2, D-2, D-4): 40 new leaves over a
+    /// responder that serves one per `fetch-entities` take more than 40 rounds.
+    /// Each round makes progress, and the pull merges every leaf.
+    ///
+    /// Mutation run: the round loop bounded at 32 rounds again → RED (`502
+    /// remote_fetch_failed`, *did not arrive whole*).
+    #[tokio::test]
+    async fn a_pull_completes_a_closure_deferred_one_entity_per_response() {
+        let (local, ll, remote, leaves) = deferring_two_peers(40).await;
+        let asks = Arc::default();
+        let mut ctx = h7_pull_ctx(&[]);
+        ctx.execute_fn = Some(deferring_route(remote, 1, None, asks));
+        let r = local.handle(&ctx).await.unwrap();
+        assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+        let head = h7_head(&ll).unwrap();
+        let bound = local.get_version_bindings(head).await.unwrap();
+        for (i, h) in leaves.iter().enumerate() {
+            assert_eq!(bound.get(&format!("n{i}")), Some(h), "n{i} was not merged");
+        }
+    }
+
+    /// The remote's own answer to a `fetch-entities` for `hashes` against its
+    /// head at `data/`: the result's lists, by name.
+    async fn fetch_lists(
+        remote: &RevisionHandler,
+        rl: &MemoryLocationIndex,
+        hashes: &[Hash],
+    ) -> std::collections::HashMap<String, Vec<Hash>> {
+        let head = h7_head(rl).unwrap();
+        let version = remote.content_store.load(&head).await.unwrap().unwrap();
+        let root = decode_revision_entry(&version).unwrap().root;
+        let params = build_fetch_entities_params_entity("data/", root, hashes).unwrap();
+        let r = remote
+            .handle(&owner_ctx("fetch-entities", params))
+            .await
+            .unwrap();
+        assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+        let (root_entity, _) = decode_envelope(&r.result.data).unwrap();
+        ["found", "missing", "deferred", "too_large"]
+            .into_iter()
+            .map(|k| (k.to_string(), hash_list_field(&root_entity.data, k)))
+            .collect()
+    }
+
+    /// ⛔ **DEFER-FETCH-ENTITIES at the responder** (the `deferred` proposal
+    /// DRAFT 2, D-1): `fetch-entities` respects its frame budget. Over it, a
+    /// request-order prefix is `found`, every other servable hash `deferred`,
+    /// and nothing it serves is `missing`. And a `pull` from that bounded
+    /// remote — a real responder, not a rewritten answer — merges every leaf.
+    ///
+    /// Mutation run: the `Placement::Defer` arm in `handle_fetch_entities`
+    /// replaced by `Include` → RED (unbounded: nothing deferred); pushing to
+    /// `missing` instead → RED (the pull is short).
+    #[tokio::test]
+    async fn a_bounded_fetch_entities_defers_and_a_pull_from_it_completes() {
+        let (local, ll, remote, rl, leaves) = deferring_two_peers_at(40, 2048).await;
+        let lists = fetch_lists(&remote, &rl, &leaves).await;
+        assert!(!lists["found"].is_empty(), "progress");
+        assert!(
+            !lists["deferred"].is_empty(),
+            "control: the budget bounds it"
+        );
+        assert!(
+            lists["missing"].is_empty(),
+            "a servable hash is never missing"
+        );
+        assert_eq!(lists["found"], leaves[..lists["found"].len()], "a prefix");
+        assert_eq!(
+            lists["deferred"],
+            leaves[lists["found"].len()..],
+            "the rest"
+        );
+
+        let mut ctx = h7_pull_ctx(&[]);
+        ctx.execute_fn = Some(h7_route_to(remote));
+        let r = local.handle(&ctx).await.unwrap();
+        assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+        let bound = local
+            .get_version_bindings(h7_head(&ll).unwrap())
+            .await
+            .unwrap();
+        for (i, h) in leaves.iter().enumerate() {
+            assert_eq!(bound.get(&format!("n{i}")), Some(h), "n{i} was not merged");
+        }
+    }
+
+    /// ⛔ **DEFER-TERMINAL + DEFER-TOO-LARGE at `fetch-entities`** (D-1, D-5):
+    /// a hash not in the snapshot is `missing` and never `deferred`, before and
+    /// after the budget fills; an entity alone over the budget is `missing` +
+    /// `too_large`, and the response goes on past it.
+    #[tokio::test]
+    async fn fetch_entities_says_too_large_and_never_defers_what_it_does_not_serve() {
+        let (_local, _ll, remote, rl, leaves) = deferring_two_peers_at(12, 900).await;
+        let stranger = Entity::new("system/peer", b"\x40".to_vec())
+            .unwrap()
+            .content_hash;
+        let mut ask = vec![stranger];
+        ask.extend(&leaves);
+        ask.push(stranger);
+        let lists = fetch_lists(&remote, &rl, &ask).await;
+        assert!(!lists["deferred"].is_empty(), "control: the budget filled");
+        assert_eq!(lists["missing"], vec![stranger, stranger]);
+        assert!(!lists["deferred"].contains(&stranger));
+        assert_eq!(
+            lists["found"].len() + lists["missing"].len() + lists["deferred"].len(),
+            ask.len(),
+            "every requested hash in exactly one list"
+        );
+
+        let tiny = RevisionHandler::new(
+            remote.content_store.clone(),
+            remote.location_index.clone(),
+            test_peer_id(),
+        )
+        .with_frame_budget(64 + 2 * entity_handler::HASH_LIST_ENTRY_COST);
+        let lists = fetch_lists(&tiny, &rl, &leaves[..2]).await;
+        assert_eq!(lists["too_large"], leaves[..2], "alone over the budget");
+        assert_eq!(lists["missing"], leaves[..2]);
+        assert!(lists["found"].is_empty() && lists["deferred"].is_empty());
+    }
+
+    /// ⛔ **`too_large` ends the `pull` on this connection and says so** (D-5):
+    /// one new leaf is too large for the connection. The answer is `502
+    /// entity_too_large` (DRAFT 3) naming it, and no request after the one that
+    /// answered it names it again.
+    ///
+    /// Mutation run: the `too_large` check in `handle_pull` removed → RED
+    /// (asked twice; the message is *did not arrive whole*).
+    #[tokio::test]
+    async fn a_pull_stops_at_a_too_large_entity_and_does_not_ask_again() {
+        let (local, _ll, remote, leaves) = deferring_two_peers(3).await;
+        let big = leaves[1];
+        let asks: Arc<std::sync::Mutex<Vec<Vec<Hash>>>> = Arc::default();
+        let mut ctx = h7_pull_ctx(&[]);
+        ctx.execute_fn = Some(deferring_route(remote, usize::MAX, Some(big), asks.clone()));
+        let r = local.handle(&ctx).await.unwrap();
+        assert_eq!(
+            status_and_code(&r),
+            (STATUS_BAD_GATEWAY, Some("entity_too_large".to_string())),
+            "DRAFT 3 D-5: distinct from the `remote_fetch_failed` a caller retries"
+        );
+        let message = decode_result_field(&r.result, "message")
+            .and_then(|v| v.as_text().map(str::to_string))
+            .unwrap_or_default();
+        assert!(
+            message.contains("too large") && message.contains(&big.to_string()),
+            "the refusal does not say why: {message}"
+        );
+        let asks = asks.lock().unwrap();
+        assert_eq!(
+            asks.iter().filter(|a| a.contains(&big)).count(),
+            1,
+            "the too-large leaf was asked for again: {asks:?}"
+        );
     }
 
     /// `REV-PULL-PER-CALL-RULE` (§3c.4) and §3c.3 item 1 — **`pull` forwards

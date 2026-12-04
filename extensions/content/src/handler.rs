@@ -34,10 +34,11 @@ use ciborium::Value;
 use entity_ecf::ValueExt;
 use entity_entity::Entity;
 use entity_handler::{
-    Handler, HandlerContext, HandlerError, HandlerResult, STATUS_BAD_REQUEST, STATUS_NOT_SUPPORTED,
+    included_entry_cost, Handler, HandlerContext, HandlerError, HandlerResult, Placement,
+    STATUS_BAD_REQUEST, STATUS_NOT_SUPPORTED,
 };
 use entity_hash::Hash;
-use entity_store::{ContentStore, EmitContext, WritePipeline};
+use entity_store::{ContentStore, EmitContext, Header, WritePipeline};
 
 use crate::miss_hook::{MissOutcome, MissResolver};
 
@@ -54,7 +55,7 @@ use crate::miss_hook::{MissOutcome, MissResolver};
 /// the simplest faithful reading of "configured, not hardcoded". When
 /// per-connection budget plumbing lands, this field becomes the
 /// fallback default.
-pub const DEFAULT_GET_FRAME_BUDGET: u64 = (16 * 1024 * 1024) - (64 * 1024);
+pub const DEFAULT_GET_FRAME_BUDGET: u64 = entity_handler::DEFAULT_RESPONSE_FRAME_BUDGET;
 
 /// The optional `system/content` handler (§6).
 pub struct SystemContentHandler {
@@ -192,29 +193,16 @@ impl SystemContentHandler {
         // that driver materializes.
         let claimed_source: Option<Hash> = None;
 
-        let mut found: Vec<Hash> = Vec::new();
-        let mut missing: Vec<Hash> = Vec::new();
-        let mut included: HashMap<Hash, Entity> = HashMap::new();
-
-        // CONTENT v3.6 §6.2 / §4.2 Amendment 1 — frame-budget MUST.
-        // Accumulate the wire cost of each included entity against the
-        // configured budget; once adding the next entity would overflow,
-        // route all remaining requested hashes to `missing` regardless
-        // of local presence. The requester retries with the missing tail
-        // per the spec contract.
-        let budget = self.get_frame_budget;
-        let mut used: u64 = 0;
-        let mut budget_exhausted = false;
-
+        // Pass 1: what this peer serves, and what each costs. A body is not
+        // read here — a held one is costed by its header, which matters when
+        // reading it is a disk read (a large body kept cold,
+        // DESIGN-2026-11-15-b).
+        let mut asked: Vec<(Hash, Served)> = Vec::with_capacity(hashes_v.len());
         for entry in &hashes_v {
             let h = match decode_hash_record(entry) {
                 Ok(h) => h,
                 Err(e) => return bad_request("invalid_params", &e),
             };
-            if budget_exhausted {
-                missing.push(h);
-                continue;
-            }
 
             // ⛔ **Admission BEFORE the store and before the miss-hook** (core
             // `-L` L1–L3, Amendment 4; arch `ROUTING-2026-11-21-l` §1). A
@@ -225,73 +213,106 @@ impl SystemContentHandler {
             // and so is answered as an unheld one is, miss-hook included.
             let bound = match self.admit_leaf(ctx, &namespace_uri, &h).await {
                 Ok(Admission::Refused) => {
-                    missing.push(h);
+                    asked.push((h, Served::Not));
                     continue;
                 }
                 Ok(Admission::Unbound) => false,
                 Ok(Admission::Bound) => true,
                 Err(refused) => return refused,
             };
-
-            // The header first: a body that will not fit the frame is routed
-            // to `missing` without being read, which matters when reading it
-            // is a disk read (a large body kept cold, DESIGN-2026-11-15-b).
             let header = if bound {
                 self.content_store.header(&h)
             } else {
                 None
             };
-            let held = match header {
-                Some(header) => {
-                    let next = used.saturating_add(header_entry_cost(&header));
-                    if next > budget && !included.is_empty() {
-                        budget_exhausted = true;
-                        missing.push(h);
-                        continue;
-                    }
-                    // Decided (K-41): held and unreadable goes to `missing`, and
-                    // the miss-hook below runs — EXTENSION-CONTENT §6.2: a
-                    // receiver reads `missing` as *retry later*, with no
-                    // not-found / unavailable distinction in a batch, and a
-                    // fetch of the true bytes is how a quarantine is repaired.
-                    entity_store::error_as_absent(self.content_store.load(&h).await, &h)
-                }
-                None => None,
+            let served = match header {
+                Some(header) => Served::Held(included_entry_cost(&header)),
+                // CONTENT v3.7 miss-hook (per
+                // `PROPOSAL-CONTENT-SUBSTITUTE-SOURCES.md` §6). Offer the miss
+                // to the optional resolver; when installed it walks the
+                // substitute-source chain.
+                None => match self
+                    .try_substitute_resolve(&h, claimed_source.as_ref(), ctx)
+                    .await
+                {
+                    Some(entity) => Served::Resolved {
+                        held_now: self.content_store.has(&h),
+                        entity,
+                    },
+                    None => Served::Not,
+                },
             };
-            let resolved_entity = match held {
-                Some(entity) => Some(entity),
-                None => {
-                    // CONTENT v3.7 miss-hook (per
-                    // `PROPOSAL-CONTENT-SUBSTITUTE-SOURCES.md` §6).
-                    // Offer the miss to the optional resolver; when
-                    // installed it walks the substitute-source chain.
-                    self.try_substitute_resolve(&h, claimed_source.as_ref(), ctx)
-                        .await
-                }
-            };
+            asked.push((h, served));
+        }
 
-            match resolved_entity {
-                Some(entity) => {
-                    let cost = included_entry_cost(&entity);
-                    let next = used.saturating_add(cost);
-                    // Always include at least one entity if any fits at
-                    // all — keeps progress under the SHOULD ("as many as
-                    // fit, in request order") for first-item-larger-than-
-                    // budget pathological cases.
-                    if next > budget && !included.is_empty() {
-                        budget_exhausted = true;
-                        missing.push(h);
-                    } else {
-                        used = next;
-                        included.insert(h, entity);
-                        found.push(h);
+        // ⛔ Pass 2, the frame budget (the `deferred` proposal DRAFT 2, D-1,
+        // D-2, D-5; CONTENT §6.2). Every requested hash lands in exactly one of
+        // `found`, `missing` or `deferred`: what this peer holds and did not
+        // fit is `deferred`, an entity no response on this connection can
+        // carry is `missing` + `too_large`, and a hash not served is `missing`
+        // at every budget. The placement is `response_budget::plan`'s, never
+        // restated here.
+        let costs: Vec<Option<u64>> = asked.iter().map(|(_, s)| s.cost()).collect();
+        let placed = entity_handler::response_budget::plan(self.get_frame_budget, &costs);
+
+        let mut found: Vec<Hash> = Vec::new();
+        let mut missing: Vec<Hash> = Vec::new();
+        let mut deferred: Vec<Hash> = Vec::new();
+        let mut too_large: Vec<Hash> = Vec::new();
+        let mut included: HashMap<Hash, Entity> = HashMap::new();
+        for ((h, served), placement) in asked.into_iter().zip(placed) {
+            // ⛔ `deferred` and `too_large` name what this peer HOLDS (D-1,
+            // D-5): a resolved entity the store did not keep is not served on
+            // a re-ask, so when it is not included it is `missing`.
+            let held = !matches!(
+                served,
+                Served::Resolved {
+                    held_now: false,
+                    ..
+                }
+            );
+            match placement {
+                None => missing.push(h),
+                Some(Placement::Defer) if held => deferred.push(h),
+                Some(Placement::TooLarge) if held => {
+                    missing.push(h);
+                    too_large.push(h);
+                }
+                Some(Placement::Defer | Placement::TooLarge) => missing.push(h),
+                Some(Placement::Include) => {
+                    let entity = match served {
+                        Served::Resolved { entity, .. } => Some(entity),
+                        Served::Held(_) => {
+                            // Decided (K-41): held and unreadable goes to
+                            // `missing`, and the miss-hook runs — EXTENSION-
+                            // CONTENT §6.2: a receiver reads `missing` as *retry
+                            // later*, and a fetch of the true bytes is how a
+                            // quarantine is repaired.
+                            match entity_store::error_as_absent(
+                                self.content_store.load(&h).await,
+                                &h,
+                            ) {
+                                Some(entity) => Some(entity),
+                                None => {
+                                    self.try_substitute_resolve(&h, claimed_source.as_ref(), ctx)
+                                        .await
+                                }
+                            }
+                        }
+                        Served::Not => None,
+                    };
+                    match entity {
+                        Some(entity) => {
+                            included.insert(h, entity);
+                            found.push(h);
+                        }
+                        None => missing.push(h),
                     }
                 }
-                None => missing.push(h),
             }
         }
 
-        let result_data = encode_content_response(&found, &missing);
+        let result_data = encode_content_response(&found, &missing, &deferred, &too_large);
         let result = match Entity::new("system/content/content-response", result_data) {
             Ok(e) => e,
             Err(e) => return bad_request("encode_failed", &e.to_string()),
@@ -787,39 +808,46 @@ fn namespace_leaf(namespace_uri: &str, h: &Hash) -> String {
 // Encoders
 // ---------------------------------------------------------------------------
 
-/// Approximate the wire cost of adding `entity` to an `included` map
-/// entry, in bytes. The cost has three components:
-///
-/// - 33-byte hash bstr (CBOR algorithm-byte || 32-byte digest)
-/// - core/entity map framing: `{type: text, data: bstr}` → ~10 bytes
-///   of CBOR overhead plus the type string and data payload sizes
-/// - small per-entry padding (CBOR map entry framing in the outer
-///   `included` map) — folded into the 32-byte constant below
-///
-/// Slightly overestimates by design — the budget-MUST is one-sided
-/// (better to leave headroom than overflow the frame). Exact encoding
-/// would require pre-serializing each entity, doubling the cost of a
-/// `get` call.
-fn included_entry_cost(entity: &Entity) -> u64 {
-    header_entry_cost(&entity_store::Header::of(entity))
+/// What `get`'s first pass found for one requested hash.
+enum Served {
+    /// Not served for this request: not admitted, not held, not resolved.
+    Not,
+    /// Held here; its cost from the header, the body not yet read.
+    Held(u64),
+    /// Resolved by the substitute chain; `held_now` if the store kept it.
+    Resolved { entity: Entity, held_now: bool },
 }
 
-/// [`included_entry_cost`] from the header alone, so it is known before the
-/// body is read.
-fn header_entry_cost(header: &entity_store::Header) -> u64 {
-    // 33 (hash key) + 32 (entry framing + map overhead) + type + data
-    65u64
-        .saturating_add(header.entity_type.len() as u64)
-        .saturating_add(header.size)
+impl Served {
+    fn cost(&self) -> Option<u64> {
+        match self {
+            Served::Not => None,
+            Served::Held(cost) => Some(*cost),
+            Served::Resolved { entity, .. } => Some(included_entry_cost(&Header::of(entity))),
+        }
+    }
 }
 
-fn encode_content_response(found: &[Hash], missing: &[Hash]) -> Vec<u8> {
-    let found_arr = Value::Array(found.iter().map(hash_to_bstr).collect());
-    let missing_arr = Value::Array(missing.iter().map(hash_to_bstr).collect());
-    entity_ecf::to_ecf(&Value::Map(vec![
-        (entity_ecf::text("found"), found_arr),
-        (entity_ecf::text("missing"), missing_arr),
-    ]))
+/// `deferred` and `too_large` are optional, and absent when empty (one value,
+/// one encoding); `found` and `missing` are required and always written.
+fn encode_content_response(
+    found: &[Hash],
+    missing: &[Hash],
+    deferred: &[Hash],
+    too_large: &[Hash],
+) -> Vec<u8> {
+    let list = |l: &[Hash]| Value::Array(l.iter().map(hash_to_bstr).collect());
+    let mut fields = vec![
+        (entity_ecf::text("found"), list(found)),
+        (entity_ecf::text("missing"), list(missing)),
+    ];
+    if !deferred.is_empty() {
+        fields.push((entity_ecf::text("deferred"), list(deferred)));
+    }
+    if !too_large.is_empty() {
+        fields.push((entity_ecf::text("too_large"), list(too_large)));
+    }
+    entity_ecf::to_ecf(&Value::Map(fields))
 }
 
 fn encode_ingest_result(root: Option<&Entity>, root_hash: &Hash, count: u64) -> Vec<u8> {

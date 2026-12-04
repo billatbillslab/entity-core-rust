@@ -244,6 +244,7 @@ const FROZEN: &[&str] = &[
     "encode_failed",
     "endpoint_decode",
     "entity_not_found",
+    "entity_too_large",
     "entry_decode",
     "expired_on_arrival",
     "forbidden_pattern",

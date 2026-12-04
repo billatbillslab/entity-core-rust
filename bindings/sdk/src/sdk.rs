@@ -1193,6 +1193,29 @@ pub struct PeerContextBuilder {
     /// §10.3 is additive — so this is opt-in per deployment, never a
     /// default posture.
     live_establish: Option<Arc<dyn entity_peer::live_establish::LiveEstablish>>,
+    /// Custom handlers to register, forwarded to `PeerBuilder::handler` at
+    /// build time (registered after core handlers, before extensions).
+    ///
+    /// ⭐ **Why a consumer needs this and `register_handler` does not cover
+    /// it.** `PeerContext::register_handler` takes a `HandlerSpec` +
+    /// `HandlerBody` — the declarative app-handler shape — and is the right
+    /// road for an app-defined verb. An **extension's own** handler is a
+    /// `dyn Handler` implementation (`entity_signaling::SignalingHandler`, for
+    /// one) and there is no spec/body form of it, so a consumer composing an
+    /// extension the kernel does not install by default had no road through
+    /// the SDK at all and was forced back onto `PeerBuilder` — which costs it
+    /// the whole `PeerContext` surface, since `PeerContext`'s fields are
+    /// private and there is no `from_peer`.
+    custom_handlers: Vec<Arc<dyn entity_handler::Handler>>,
+    /// §6.9a seed-policy entries, forwarded to `PeerBuilder::with_seed_policy`.
+    ///
+    /// ⛔ **Paired with `handler` on purpose, and the pairing is the point.**
+    /// An extension that must be reachable by a remote peer needs its handler
+    /// **and** its admission grant; installing the handler alone produces a
+    /// mount that works for everyone until capabilities are enforced and then
+    /// 403s. A consumer that can add a handler but not its seed policy can
+    /// only build the broken half, which is why both land in one patch.
+    seed_policy: Vec<(String, Vec<entity_capability::GrantEntry>)>,
 }
 
 impl Default for PeerContextBuilder {
@@ -1221,7 +1244,43 @@ impl PeerContextBuilder {
             inspect_registry: None,
             grant_resolver: None,
             live_establish: None,
+            custom_handlers: Vec::new(),
+            seed_policy: Vec::new(),
         }
+    }
+
+    /// Register a custom handler on this peer — an **extension's** `dyn
+    /// Handler`, which has no `HandlerSpec`/`HandlerBody` form and so cannot
+    /// go through [`PeerContext::register_handler`].
+    ///
+    /// Forwarded verbatim to `PeerBuilder::handler`: registered after the core
+    /// handlers and before extensions, in the order added here.
+    ///
+    /// ⛔ **If the handler must be reachable by a remote peer, it needs its
+    /// admission grant too** — pass that to
+    /// [`with_seed_policy`](Self::with_seed_policy) in the same expression. A
+    /// mount with no seed policy serves everyone until capabilities are
+    /// enforced and then refuses everyone, and the refusal names the caller,
+    /// not the missing policy.
+    pub fn handler(mut self, handler: Arc<dyn entity_handler::Handler>) -> Self {
+        self.custom_handlers.push(handler);
+        self
+    }
+
+    /// Declare §6.9a seed-policy entries — the grants a peer confers at
+    /// connect, before anything of the person's is authored.
+    ///
+    /// Forwarded verbatim to `PeerBuilder::with_seed_policy`, which **extends**
+    /// rather than replaces, so several calls accumulate. Every caveat in that
+    /// method's own doc (the two opposite readings of a `default` entry above
+    /// all) applies unchanged — this is a pass-through, not a second policy
+    /// layer.
+    pub fn with_seed_policy(
+        mut self,
+        entries: Vec<(String, Vec<entity_capability::GrantEntry>)>,
+    ) -> Self {
+        self.seed_policy.extend(entries);
+        self
     }
 
     /// Install the EXTENSION-NETWORK §10.3 live-establishment seam.
@@ -1519,6 +1578,16 @@ impl PeerContextBuilder {
             storage_kind = "idb";
         }
 
+        // Composed handlers and their admission grants, in that order: a
+        // handler registered with no seed policy is reachable and then refuses,
+        // so both are forwarded on the same path or neither is.
+        for handler in self.custom_handlers {
+            builder = builder.handler(handler);
+        }
+        if !self.seed_policy.is_empty() {
+            builder = builder.with_seed_policy(self.seed_policy);
+        }
+
         // Apply registered inspectability hooks (GUIDE-INSPECTABILITY v1.2
         // §2.1). Each Arc clone shares the closure with the substrate's
         // hook registry; the closure runs there.
@@ -1657,6 +1726,16 @@ impl PeerContextBuilder {
         }
         if let Some(store) = self.content_store {
             builder = builder.content_store(store);
+        }
+
+        // Composed handlers and their admission grants, in that order: a
+        // handler registered with no seed policy is reachable and then refuses,
+        // so both are forwarded on the same path or neither is.
+        for handler in self.custom_handlers {
+            builder = builder.handler(handler);
+        }
+        if !self.seed_policy.is_empty() {
+            builder = builder.with_seed_policy(self.seed_policy);
         }
 
         // Apply registered inspectability hooks (GUIDE-INSPECTABILITY v1.2
@@ -2899,6 +2978,26 @@ pub struct EntitySDKBuilder {
     /// `PeerContextBuilder::with_grant_resolver` at build time. Per
     /// Godot ask D2.
     grant_resolver: Option<entity_peer::GrantResolver>,
+    /// Path to a SQLite database file backing the default peer's tree.
+    /// Mirrors `PeerContextBuilder::sqlite`.
+    ///
+    /// ⭐ **Its absence meant the SDK could not build a DURABLE default peer
+    /// natively at all.** `create_peer_with_sqlite` makes a sqlite peer, but
+    /// never the **default** one, and `PeerManager::load_persisted` routes
+    /// there — so a native host whose whole point is a peer that survives a
+    /// restart (a desktop backend) had to go around the SDK to
+    /// `PeerBuilder`, which costs it the `PeerContext` surface entirely.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "sqlite"))]
+    sqlite_path: Option<std::path::PathBuf>,
+    /// Custom handlers for the default peer. Mirrors
+    /// `PeerContextBuilder::handler` — see its doc for why an extension's
+    /// `dyn Handler` cannot go through `register_handler`.
+    custom_handlers: Vec<Arc<dyn entity_handler::Handler>>,
+    /// §6.9a seed-policy entries for the default peer. Mirrors
+    /// `PeerContextBuilder::with_seed_policy`, and travels with
+    /// `custom_handlers` for the reason stated there: a mount is a handler
+    /// **and** its admission grant.
+    seed_policy: Vec<(String, Vec<entity_capability::GrantEntry>)>,
     /// EXTENSION-NETWORK §10.3 live-establishment seam for the default peer.
     /// Forwarded to `PeerContextBuilder::with_live_establish` at build time.
     live_establish: Option<Arc<dyn entity_peer::live_establish::LiveEstablish>>,
@@ -2927,7 +3026,42 @@ impl EntitySDKBuilder {
             inspect_routing: false,
             grant_resolver: None,
             live_establish: None,
+            #[cfg(all(not(target_arch = "wasm32"), feature = "sqlite"))]
+            sqlite_path: None,
+            custom_handlers: Vec::new(),
+            seed_policy: Vec::new(),
         }
+    }
+
+    /// Back the default peer's tree with a SQLite database at `path`.
+    /// Forwarded to [`PeerContextBuilder::sqlite`] at build time.
+    ///
+    /// This is what makes the SDK's **default** peer durable natively — the
+    /// shape a host needs when the peer, not the window, is the thing that
+    /// outlives the session.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "sqlite"))]
+    pub fn sqlite(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.sqlite_path = Some(path.into());
+        self
+    }
+
+    /// Register a custom handler on the default peer. Forwarded to
+    /// [`PeerContextBuilder::handler`] — read that doc before using it: the
+    /// pattern must be **peer-qualified** or the registry never answers for
+    /// it.
+    pub fn handler(mut self, handler: Arc<dyn entity_handler::Handler>) -> Self {
+        self.custom_handlers.push(handler);
+        self
+    }
+
+    /// Declare §6.9a seed-policy entries on the default peer. Forwarded to
+    /// [`PeerContextBuilder::with_seed_policy`]; accumulates across calls.
+    pub fn with_seed_policy(
+        mut self,
+        entries: Vec<(String, Vec<entity_capability::GrantEntry>)>,
+    ) -> Self {
+        self.seed_policy.extend(entries);
+        self
     }
 
     /// Install the EXTENSION-NETWORK §10.3 live-establishment seam on the
@@ -3109,6 +3243,18 @@ impl EntitySDKBuilder {
         #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
         if let Some(name) = self.idb_name {
             b = b.idb(name);
+        }
+        #[cfg(all(not(target_arch = "wasm32"), feature = "sqlite"))]
+        if let Some(path) = self.sqlite_path {
+            b = b.sqlite(path);
+        }
+        // A handler and its admission grant, on the same path for the reason
+        // `PeerContextBuilder::with_seed_policy` states.
+        for handler in self.custom_handlers {
+            b = b.handler(handler);
+        }
+        if !self.seed_policy.is_empty() {
+            b = b.with_seed_policy(self.seed_policy);
         }
         for (name, hook) in self.dispatch_hooks {
             let hook = hook.clone();
@@ -4833,6 +4979,84 @@ impl PeerContext {
         }
     }
 
+    // -- `local/files`: this host's disk, as two named verbs -----------------
+    //
+    // ⛔ **Two verbs, deliberately NOT an accessor.** The handler is
+    // `Arc<LocalFilesHandler>` behind `Peer::local_files_handler()` — the
+    // kernel road — so an accessor would make every consumer that wants a
+    // directory on disk enable `kernel-access`, which the escape-hatch note
+    // above exists to prevent. Two verbs is also the whole surface: the
+    // inventory for this patch found the third one (`start_reverse_write`)
+    // already running, see the note below them.
+    //
+    // ⚠ **The `local-files` feature existed and gated nothing.** It is declared
+    // in this crate's manifest as a 1:1 pass-through to
+    // `entity-peer/local-files` (beside `inbox`, `query`, `revision`, …) and
+    // there was no local-files surface in the SDK at all — so a consumer could
+    // turn the extension on and still not reach it. Found building
+    // entity-browser-rust's desktop backend (B) through the SDK rather than
+    // `PeerBuilder` (`B-124`): B's whole reason to exist is disk, and the only
+    // road to it was the kernel's.
+
+    /// Mount a filesystem root on this peer's `local/files` handler
+    /// (`EXTENSION-LOCAL-FILES` §3.1): `cfg.prefix` is the tree prefix the
+    /// directory appears under and `cfg.filesystem_root` is the directory.
+    ///
+    /// ⚠ `cfg.read_only: false` is the **ceiling** a caller's grant is drawn
+    /// from, never the permission: which connected peer may read or write under
+    /// the prefix is decided by capability, as it is for every other handler.
+    ///
+    /// The future owns what it needs (an `Arc` clone of the handler), so a host
+    /// holding the context behind a `RefCell` can release the borrow first.
+    #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
+    pub fn add_local_root(
+        &self,
+        name: &str,
+        cfg: entity_peer::local_files::RootConfigData,
+    ) -> impl std::future::Future<Output = Result<(), SdkError>> + 'static {
+        let handler = self.peer.local_files_handler().clone();
+        let name = name.to_string();
+        async move {
+            handler
+                .add_root_async(&name, cfg)
+                .await
+                .map_err(|e| SdkError::HandlerError(format!("add_local_root({name}): {e}")))
+        }
+    }
+
+    /// **Disk → tree.** Watch the mounted root `name` and write what changes on
+    /// disk into this peer's tree; `debounce_ms` coalesces a burst of writes
+    /// into one pass.
+    #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
+    pub fn start_local_watcher(
+        &self,
+        name: &str,
+        debounce_ms: u64,
+    ) -> impl std::future::Future<Output = Result<(), SdkError>> + 'static {
+        let handler = self.peer.local_files_handler().clone();
+        let name = name.to_string();
+        async move {
+            handler
+                .start_watcher(&name, debounce_ms)
+                .await
+                .map_err(|e| SdkError::HandlerError(format!("start_local_watcher({name}): {e}")))
+        }
+    }
+
+    // ⛔ **There is deliberately no `start_reverse_write` verb here, and the
+    // reason is worth more than the verb would be: `Peer::start_engines`
+    // ALREADY starts it** (`core/peer/src/lib.rs`, the `DOMAIN-LOCAL-FILES §5
+    // reverse write` block, unconditional under `local-files` + non-wasm). So
+    // **tree → disk is live on any peer with the feature on the moment
+    // [`Self::start_engines`] is called** — and `local-files` is in
+    // `entity-peer`'s DEFAULT set, so a consumer that never named the feature
+    // has it. A verb here would have been a second road to a loop already
+    // running, i.e. two reverse writers on one handler.
+    //
+    // What is NOT automatic is the other direction: [`Self::start_local_watcher`]
+    // (disk → tree) is per-root and opt-in, because watching costs inotify
+    // handles and a debounce the caller chooses.
+
     // -- Scoped handles --
 
     /// Create a scoped handle bound to a tree prefix.
@@ -4986,7 +5210,12 @@ fn empty_params() -> Entity {
 /// authoring decoder agreed with each other. It broke only across a seat
 /// boundary, which is where core-go measured it (a strict go peer answered our
 /// SDK `400`). Same shape as the same-side round-trip pitfall in `AGENTS.md`.
-pub(crate) fn build_put_params(entity: &Entity) -> Result<Entity, SdkError> {
+///
+/// ⭐ **Public for a put at ANOTHER peer's tree** — `execute("entity://{peer}/system/tree",
+/// "put", build_put_params(&e)?, ..)` with the path as the resource, under a grant that
+/// peer's policy gives us. [`PeerContext::put`] is a put at our own tree only, and a
+/// caller that built these params by hand would be the compensating pair above.
+pub fn build_put_params(entity: &Entity) -> Result<Entity, SdkError> {
     build_put_params_expecting(entity, None)
 }
 

@@ -60,6 +60,13 @@ enum Granted {
     /// **-I.** The real granter A, and the credential expired long ago. Same
     /// rule: expiry is the target's to judge, never the sender's.
     ValidatorExpired,
+    /// **§7a.1 `reentry_ancestors`.** A two-link chain: A mints a root to C,
+    /// and C delegates it to B. The leaf is the `reentry_capability`; the root
+    /// rides in `reentry_ancestors` when `carried`, and both granters and both
+    /// signatures ride in the plural carriers either way. Not carried, the
+    /// leaf's parent resolves nowhere — the control that the carrier is what
+    /// lets a chain be presented.
+    DelegatedThroughC { carried: bool },
 }
 
 /// What B's `system/validate/dispatch-outbound` **handler grant** covers — the
@@ -373,7 +380,37 @@ async fn dispatch_outbound_roundtrip_op(
     let c_peer_entity = c_keypair.peer_entity().expect("C identity entity");
     let c_identity_hash = c_peer_entity.content_hash;
 
+    // The root of the delegated row: A grants C what the leaf passes on.
+    let delegated = matches!(granted, Granted::DelegatedThroughC { .. });
+    // ⚠ `/*/*`, never a bare `*`: a bare `*` canonicalizes against each link's
+    // own granter, so the leaf's `/{C}/*` would not attenuate the root's
+    // `/{A}/*` and the chain would fail for a reason that is not the carrier.
+    let echo_grants = vec![GrantEntry {
+        readable: true,
+        handlers: PathScope::new(vec!["system/validate/echo".into()]),
+        resources: PathScope::new(vec!["/*/*".into()]),
+        operations: IdScope::new(vec![sub_operation.to_string()]),
+        peers: Some(IdScope::all()),
+        constraints: None,
+        allowances: None,
+    }];
+    let root_entity = CapabilityToken {
+        minted_under: None,
+        grants: echo_grants,
+        granter: Granter::Single(a_identity_hash),
+        grantee: c_identity_hash,
+        parent: None,
+        created_at: 0,
+        expires_at: None,
+        not_before: None,
+        delegation_caveats: None,
+        nonce: None,
+    }
+    .to_entity()
+    .expect("root entity");
+
     let cap_granter = match granted {
+        Granted::DelegatedThroughC { .. } => Granter::Single(c_identity_hash),
         Granted::Validator | Granted::ValidatorOwnOpsDoNotCover | Granted::ValidatorExpired => {
             Granter::Single(a_identity_hash)
         }
@@ -400,7 +437,9 @@ async fn dispatch_outbound_roundtrip_op(
         grants: vec![GrantEntry {
             readable: true,
             handlers: PathScope::new(vec!["system/validate/echo".into()]),
-            resources: PathScope::new(vec!["*".into()]),
+            // The delegated row's leaf attenuates its root, so it is written in
+            // the root's frame-invariant spelling (see `echo_grants`).
+            resources: PathScope::new(vec![if delegated { "/*/*" } else { "*" }.into()]),
             // Minted over the operation actually being sub-dispatched — §7a.1's
             // probe presents a credential that DOES cover the out-of-scope
             // request, so a refusal is attributable to B's grant and to nothing
@@ -418,7 +457,7 @@ async fn dispatch_outbound_roundtrip_op(
         }],
         granter: cap_granter,
         grantee: b_identity_hash,
-        parent: None,
+        parent: delegated.then_some(root_entity.content_hash),
         created_at: 0,
         expires_at: matches!(granted, Granted::ValidatorExpired).then_some(1),
         not_before: None,
@@ -435,7 +474,7 @@ async fn dispatch_outbound_roundtrip_op(
     ) {
         entity_handler::record_issuance_async(
             &a_pid,
-            &cap_entity,
+            if delegated { &root_entity } else { &cap_entity },
             a_shared.content_store.as_ref(),
             a_shared.pipeline.as_ref(),
         )
@@ -451,7 +490,7 @@ async fn dispatch_outbound_roundtrip_op(
     // Takes the raw signature + label rather than a keypair: A and B carry
     // `IdentityKeypair` (any allocated key type) while C is a plain Ed25519
     // `Keypair`, and their `sign` return types differ.
-    let sig_entity_from = |sig_bytes: Vec<u8>, _label: &str, signer: entity_hash::Hash| -> Entity {
+    let sig_over = |sig_bytes: Vec<u8>, signer: entity_hash::Hash, target: entity_hash::Hash| {
         Entity::new(
             entity_entity::TYPE_SIGNATURE,
             entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
@@ -465,11 +504,14 @@ async fn dispatch_outbound_roundtrip_op(
                 ),
                 (
                     entity_ecf::text("target"),
-                    entity_ecf::Value::Bytes(cap_entity.content_hash.to_bytes().to_vec()),
+                    entity_ecf::Value::Bytes(target.to_bytes().to_vec()),
                 ),
             ])),
         )
         .expect("signature entity")
+    };
+    let sig_entity_from = |sig_bytes: Vec<u8>, _label: &str, signer: entity_hash::Hash| -> Entity {
+        sig_over(sig_bytes, signer, cap_entity.content_hash)
     };
 
     // The granter identities the §4.3 bundle MUST carry, and the signatures over
@@ -519,7 +561,27 @@ async fn dispatch_outbound_roundtrip_op(
                 ),
             ],
         ),
+        // Both links' granters and both links' signatures (§7a.1).
+        Granted::DelegatedThroughC { .. } => (
+            vec![a_peer_entity, c_peer_entity],
+            vec![
+                sig_over(
+                    a_shared.keypair.sign(&root_entity.content_hash.to_bytes()),
+                    a_identity_hash,
+                    root_entity.content_hash,
+                ),
+                sig_over(
+                    c_keypair.sign(&target_bytes).to_vec(),
+                    c_identity_hash,
+                    cap_entity.content_hash,
+                ),
+            ],
+        ),
         _ => (vec![a_peer_entity], vec![by_a()]),
+    };
+    let ancestors: Vec<Entity> = match granted {
+        Granted::DelegatedThroughC { carried: true } => vec![root_entity.clone()],
+        _ => Vec::new(),
     };
 
     // --- Params, exactly as the §7a.2a convention lays them out. ECF map key
@@ -527,8 +589,10 @@ async fn dispatch_outbound_roundtrip_op(
     let mut body = Vec::new();
     body.push(if matches!(granted, Granted::Absent) {
         0xA3 // 3-item map: value, target, operation
-    } else {
+    } else if ancestors.is_empty() {
         0xA6 // 6-item map: + the §7a.1 authority set (capability + 2 arrays)
+    } else {
+        0xA7 // 7-item map: + `reentry_ancestors`
     });
     put_raw(
         &mut body,
@@ -563,6 +627,11 @@ async fn dispatch_outbound_roundtrip_op(
             v
         };
         put_raw(&mut body, "reentry_granters", &array_of(&granter_entities));
+        // ECF order: 17 bytes, between `reentry_granters` (16) and
+        // `reentry_capability` (18).
+        if !ancestors.is_empty() {
+            put_raw(&mut body, "reentry_ancestors", &array_of(&ancestors));
+        }
         put_raw(
             &mut body,
             "reentry_capability",
@@ -1199,3 +1268,39 @@ async fn an_absent_authority_triple_dispatches_ambiently_and_is_refused() {
 // valid-and-covering at this seat and the granter form was the whole difference.
 // A deny-only E3 row without it would have gone green cohort-wide against a
 // credential that was simply broken (§2.4b).
+
+/// ⛔ **§7a.1 `reentry_ancestors` carries a chain** (G-26i-2; the carrier for
+/// `POST-0.8.3.37-A` rows A-b and A-d). A two-link credential — A's root to C,
+/// C's leaf to B — presented with the root in `reentry_ancestors` is sent and
+/// honoured: the inner echo answers `200` at A.
+///
+/// The control is the same request without the carrier: the leaf's parent
+/// resolves nowhere, and the reentry does not reach `200`. Without it, the green
+/// row could be a chain walk that never follows `parent`.
+///
+/// Mutation run: the `reentry_ancestors` loop in `DispatchOutboundHandler`
+/// removed → RED on the carried row, the control unchanged.
+#[tokio::test]
+async fn a_chain_presented_with_its_ancestors_is_sent_and_honoured() {
+    let carried = dispatch_outbound_roundtrip_with(
+        Granted::DelegatedThroughC { carried: true },
+        HandlerGrant::CoversOpPeersAbsent,
+    )
+    .await;
+    assert_eq!(carried.status, 200, "{:?}", carried.result);
+    let (status, body) = downstream(&carried);
+    assert_eq!(status, 200, "the delegated chain at A: {body}");
+
+    let control = dispatch_outbound_roundtrip_with(
+        Granted::DelegatedThroughC { carried: false },
+        HandlerGrant::CoversOpPeersAbsent,
+    )
+    .await;
+    let reached = control.status == 200 && downstream(&control).0 == 200;
+    assert!(
+        !reached,
+        "control: without its ancestors the leaf's parent resolves nowhere, so \
+         the chain must not be honoured; got {} {:?}",
+        control.status, control.result
+    );
+}

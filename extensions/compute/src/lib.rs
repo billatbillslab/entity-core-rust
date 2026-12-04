@@ -858,8 +858,12 @@ impl ComputeHandler {
                 .unwrap_or_else(|| entity_hash::Hash::compute("empty", b""))
         };
 
-        let metadata_fields = vec![
-            (
+        // ⛔ `authorized_data_hashes` is ABSENT when empty, never `[]` (arch
+        // `-27-a` §3.2, T-4): absent and empty are two hashes for one
+        // subgraph. `load_authorized_hashes` reads absent as empty.
+        let mut metadata_fields = Vec::new();
+        if !authorized_data_hashes.is_empty() {
+            metadata_fields.push((
                 Value::Text("authorized_data_hashes".into()),
                 Value::Array(
                     authorized_data_hashes
@@ -867,7 +871,9 @@ impl ComputeHandler {
                         .map(Value::Bytes)
                         .collect(),
                 ),
-            ),
+            ));
+        }
+        metadata_fields.extend([
             (
                 Value::Text("installation_grant".into()),
                 Value::Bytes(cap_hash.to_bytes().to_vec()),
@@ -889,7 +895,7 @@ impl ComputeHandler {
                 entity_ecf::text(&root_path),
             ),
             (Value::Text("status".into()), entity_ecf::text("active")),
-        ];
+        ]);
         let metadata_data = Value::Map(metadata_fields);
         let metadata_entity = Entity::new(TYPE_SUBGRAPH, entity_ecf::to_ecf(&metadata_data))
             .expect("subgraph metadata entity");
@@ -3002,6 +3008,17 @@ mod entity_native_tests {
             .next()
             .expect("the subgraph is bound")
             .path;
+        // ⛔ arch `-27-a` §3.2: a program that seals no data hash writes no
+        // `authorized_data_hashes` at all, never `[]`. Mutation run: the
+        // `is_empty` guard at install removed → RED.
+        let metadata = block_on(cs.load(&li.get(&subgraph).expect("bound")))
+            .unwrap()
+            .expect("held");
+        let data: ciborium::Value = ciborium::from_reader(metadata.data.as_slice()).unwrap();
+        assert!(
+            data.get("authorized_data_hashes").is_none(),
+            "an empty sealed set is absent, not written empty"
+        );
         let mut un = make_handler_context("uninstall");
         un.resource_target = Some(entity_capability::ResourceTarget {
             targets: vec![subgraph],

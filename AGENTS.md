@@ -200,9 +200,9 @@ verbs are all same-side and cannot see any of it. ⛔ **But reach for `go build
 port, and it **builds and runs with no network**, which the image build does not. ⭐ **Run it A/B
 against your commit's PARENT on a second port**, so every number is a *difference*: a bare peer
 has ~34 rows red for want of operator policy alone. ⚠ **A per-category probe needs the GATE'S
-POSTURE** — `--debug-grants`, plus `-identity framework-admin` for any row that writes under
-`system/peer/transport/*` — or it measures a bare peer and the row SKIPs. Recipe and reporting
-rules: `CONFORMANCE-GATES.md`.
+POSTURE** — `--debug-grants --history '*'`, and `-identity framework-admin` for a row writing
+`system/peer/transport/*` — or it measures a bare peer (23 `history` F for weeks). Recipe:
+`CONFORMANCE-GATES.md`.
 
 - ⚠ **The full harness binds FIXED ports host-wide; another seat's run reads as a peer
   defect.** Say so on the tracker id before a long run; `POLL_PORT`/`PI_PORT` below 32768

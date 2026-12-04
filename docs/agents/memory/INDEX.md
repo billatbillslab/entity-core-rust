@@ -53,6 +53,7 @@ Moving it is not doing it.)*
 
 | you are seeing | start at |
 |---|---|
+| **a response is refused `frame too large` while the handler's budget rows are green, or only once the peer holds large content** | `WIRE-AND-ENCODING.md` → **a budget checked on the handler's RESULT is not the FRAME**: measure at the frame, with go's row, A/B |
 | **a TREE `diff`/`merge` answers about a hash the caller named, or `502 incomplete_walk` where a `200` was expected** | `AUTHORIZATION-AND-CAPABILITY.md` → **a hash the request names admits nothing** (core -L): under a principal, the walk reads only what was supplied plus the anchor trie. Carry the nodes, or name `prefix`/`source_prefix` |
 | **a REVISION read (`diff`, `status`, a `list`, a `create` result) shows a path or a version hash the caller's grant excludes** | `AUTHORIZATION-AND-CAPABILITY.md` → **an exemption from a read gate carries a premise about the RESPONSE**: the history gate (`history_refusal`) on the capability, then `PathReader::may_read` per path; decode an exempt operation's result under a refused caller |
 | **a refusal row stays green with its fix reverted** | `TESTING-AND-EVIDENCE.md` → **a refusal row passes vacuously when an earlier step refuses**: carry everything but the thing under test, then compare against a second peer that does not hold it |

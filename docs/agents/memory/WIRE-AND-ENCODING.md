@@ -1131,3 +1131,34 @@ chunking (`bound::unchanged`), never the local default. go found the same and ke
 chunking. **Enforcement:**
 `cs_6_a_warm_stat_cache_under_another_chunking_does_not_settle_differs`,
 `unchanged_is_judged_under_the_bound_blobs_chunking_not_the_local_default`.
+
+## ⛔ A retry bound that counts every round reads PROGRESS as failure (2026-11-26, K1 step 1)
+
+**Symptom:** a large transfer fails with `502 remote_fetch_failed` (*did not arrive whole*) or
+`EnsureClosureError::PendingSync`, and the remote holds every byte. **Mechanism:** `pull`'s
+`fetch-entities` loop had a fixed cap of 32 rounds, and `ensure_closure` counted every round toward
+its bound of 8. While responders were unbounded, rounds followed trie depth and neither limit was
+ever reached. A responder that stops at the frame budget and **defers** the rest (the `deferred`
+proposal, D-1) adds rounds as the set grows past the budget. On a small-frame connection both limits
+were hit while every round was still receiving. **Rule:** bound a re-ask loop by **progress**:
+end it when a round receives nothing it asked for, and count only those rounds toward a retry
+bound. D-2 guarantees progress, so the loop still ends. An entity the responder lists as
+`too_large` is terminal **on this connection**: stop and say so, never re-ask. **Enforcement:**
+`a_pull_completes_a_closure_deferred_one_entity_per_response`,
+`ensure_closure_completes_a_set_deferred_one_entity_per_response`, and the two `too_large` rows.
+
+## ⛔ A budget checked on the handler's RESULT is not the FRAME (2026-11-27, K1 step 2)
+
+**Symptom:** go's `defer_fetch_entities` fails with `frame too large` at a peer whose in-process
+budget rows are green, or a response refused for size only once the peer holds large content.
+**Mechanism:** `fetch-entities` placed its entities exactly at the budget, and its rows asserted the
+handler's result, which was right. Below the handler, `build_execute_response_with_included` put the
+result inline **and** in the envelope's `included`, since the first release, so the frame was twice
+what the handler budgeted (31 MB for a 15.7 MB result). Content `get` hid it: its entities ride in
+the frame's `included` and its result is a small list. go and py never copied the result. Core
+§3.1 reserves the outer `included` for protocol entities. **Rule:** a size rule is a rule about the
+**frame**, so measure it at the frame: go's `validate-peer` row, or an encoded response. The
+handler's return value is not where the rule lives. This is *a row that calls the checked function
+cannot witness the call site* (`AGENTS.md`), with the encoder as the call site. **Enforcement:**
+`a_response_carries_its_result_inline_and_not_in_included` (`core/protocol`); go's
+`defer_fetch_entities` and `defer-content`, A/B against the parent (`CONFORMANCE-GATES.md`).

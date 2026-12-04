@@ -194,6 +194,20 @@ impl DispatchOutboundHandler {
                     }
                 },
             };
+        // §7a.1 `reentry_ancestors`: the credential's parent links, the leaf's
+        // parent first and up to the root, so a chain of two or more links can
+        // be presented (`POST-0.8.3.37-A` rows A-b, A-d). Absent and empty are
+        // the same fact: the leaf is a root.
+        let ancestor_raws =
+            match entity_wire::cbor_map_field_raw(&ctx.params.data, "reentry_ancestors") {
+                None => Vec::new(),
+                Some(raw) => match entity_wire::cbor_array_elements_raw(raw) {
+                    Some(v) => v,
+                    None => {
+                        return invalid("reentry_ancestors", "not a definite-length CBOR array")
+                    }
+                },
+            };
         //
         // **The set is OPTIONAL, and that is what makes PD-2 drivable here.**
         // It used to be required, and a request omitting it got `400
@@ -211,8 +225,12 @@ impl DispatchOutboundHandler {
         // **All-or-none, per §7a.1's own words**: credential + ≥1 granter + ≥1
         // signature selects the PRESENTED arm, all three absent selects the
         // AMBIENT arm, and anything in between is `400 invalid_params` — *"a
-        // partial credential is malformed, not ambient."*
-        let present = cap_raw.is_some() || !granter_raws.is_empty() || !sig_raws.is_empty();
+        // partial credential is malformed, not ambient."* Ancestors belong to
+        // the presented arm: supplied without the triple, they are partial too.
+        let present = cap_raw.is_some()
+            || !granter_raws.is_empty()
+            || !sig_raws.is_empty()
+            || !ancestor_raws.is_empty();
         let complete = cap_raw.is_some() && !granter_raws.is_empty() && !sig_raws.is_empty();
         if present && !complete {
             return HandlerResult::error(
@@ -220,9 +238,9 @@ impl DispatchOutboundHandler {
                 error_entity(
                     "invalid_params",
                     "dispatch-outbound takes reentry_capability + at least one \
-                     reentry_granters + at least one reentry_cap_signatures together \
-                     (§7a.1) or none of them (the §1.4 ambient-authority arm); a \
-                     partial set is neither",
+                     reentry_granters + at least one reentry_cap_signatures together, \
+                     with or without reentry_ancestors (§7a.1), or none of them (the \
+                     §1.4 ambient-authority arm); a partial set is neither",
                 ),
             );
         }
@@ -237,7 +255,16 @@ impl DispatchOutboundHandler {
                 Ok(e) => e,
                 Err(e) => return invalid("reentry_capability", &e),
             };
-            let mut chain = Vec::with_capacity(granter_raws.len() + sig_raws.len());
+            let mut chain =
+                Vec::with_capacity(granter_raws.len() + sig_raws.len() + ancestor_raws.len());
+            // Each ancestor is a capability link and keeps the hash it carried,
+            // as the leaf does: the leaf's `parent` names it by that hash.
+            for (i, raw) in ancestor_raws.iter().enumerate() {
+                match kept_as_carried(raw) {
+                    Ok(e) => chain.push(e),
+                    Err(e) => return invalid(&format!("reentry_ancestors[{}]", i), &e),
+                }
+            }
             for (i, raw) in granter_raws.iter().enumerate() {
                 // Each granter is a `system/peer` identity, so it is rebuilt at
                 // the **ECFv1-SHA-256 floor** rather than under this peer's home
@@ -698,6 +725,11 @@ mod tests {
                     (entity_ecf::text("reentry_granters"), empty()),
                     (entity_ecf::text("reentry_cap_signatures"), one()),
                 ],
+            ),
+            // §7a.1: ancestors belong to the presented arm, and alone are partial.
+            (
+                "ancestors only",
+                vec![(entity_ecf::text("reentry_ancestors"), one())],
             ),
             (
                 "cap + granters + empty sigs",

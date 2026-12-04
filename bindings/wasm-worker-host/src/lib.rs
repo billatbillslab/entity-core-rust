@@ -1489,26 +1489,22 @@ async fn handle_list(
     match result {
         Ok(entries) => Response::List {
             request_id,
-            // SDK's ListingEntry is `{ name, hash: Option<Hash> }`. Wire's
-            // `WireListingEntry` requires a content_hash, so we filter out
-            // hashless entries (directory-shaped listings). The proxy
-            // wants the rooted path, so prepend the prefix.
-            // Phase 1.x: extend WireListingEntry to mirror the SDK's
-            // optional-hash shape exactly, with a PROTOCOL_VERSION bump.
+            // The SDK's `ListingEntry` is `EXTENSION-TREE` §2's shape, and the
+            // wire mirrors it (v19): a directory-shaped child crosses with no
+            // hash. The proxy wants the rooted path, so prepend the prefix.
             result: Ok(entries
                 .into_iter()
-                .filter_map(|e| {
-                    e.hash.map(|h| {
-                        let full = if prefix.ends_with('/') {
-                            format!("{prefix}{}", e.name)
-                        } else {
-                            format!("{prefix}/{}", e.name)
-                        };
-                        WireListingEntry {
-                            path: full,
-                            content_hash: WireHash::from(h),
-                        }
-                    })
+                .map(|e| {
+                    let path = if prefix.ends_with('/') {
+                        format!("{prefix}{}", e.name)
+                    } else {
+                        format!("{prefix}/{}", e.name)
+                    };
+                    WireListingEntry {
+                        path,
+                        content_hash: e.hash.map(WireHash::from),
+                        has_children: e.has_children,
+                    }
                 })
                 .collect()),
         },

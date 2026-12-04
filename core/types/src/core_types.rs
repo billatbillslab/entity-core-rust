@@ -427,6 +427,9 @@ fn system_protocol_execute_response() -> TypeDefinition {
         // nothing could be read from, and a pre-admission refusal of a root
         // that did not decode, which carries `request_id` alone (F114).
         .field("request", opt("system/hash"))
+        // Core §3.3: the type carries the optional field and a peer MAY emit
+        // it; *may emit* is about the value, not the type (arch -27-a §3.2).
+        .field("budget_consumed", opt("primitive/uint"))
         .build()
 }
 
@@ -770,8 +773,10 @@ fn system_capability_policy_entry() -> TypeDefinition {
 // ============================================================================
 
 fn system_peer() -> TypeDefinition {
+    // ⛔ No `peer_id`: NATIVE §10.1, *"`peer_id` is NOT a field on this type
+    // `[MUST]`"* (arch -27-a §3.2). `PeerData` never carried it; only this
+    // descriptor did.
     TypeDefBuilder::new("system/peer")
-        .field("peer_id", t("system/peer-id"))
         .field("public_key", t("primitive/bytes"))
         .field("key_type", t("primitive/string"))
         .build()
@@ -1363,11 +1368,14 @@ fn system_content_get_request() -> TypeDefinition {
 // EXTENSION-CONTENT v3.5 §6.2 — shared response shape for
 // `system/content:get` (and for domain `<handler>:get-request` ops per
 // §4.2). Resolved entities ride in the response envelope's `included`
-// map.
+// map. `deferred` and `too_large` are the `deferred` proposal's (DRAFT 2, D-1
+// and D-5), written by the responder since K1 step 2.
 fn system_content_content_response() -> TypeDefinition {
     TypeDefBuilder::new("system/content/content-response")
         .field("found", arr(t("system/hash")))
         .field("missing", arr(t("system/hash")))
+        .field("deferred", opt_arr(t("system/hash")))
+        .field("too_large", opt_arr(t("system/hash")))
         .build()
 }
 
@@ -1629,9 +1637,11 @@ fn system_type_compatibility_report() -> TypeDefinition {
 // ============================================================================
 
 fn system_delivery_spec() -> TypeDefinition {
+    // `operation` is optional and defaults to `receive` (core §3.11, NATIVE
+    // §10.7; arch -27-a §3.2).
     TypeDefBuilder::new("system/delivery-spec")
         .field("uri", t("system/tree/path"))
-        .field("operation", t("primitive/string"))
+        .field("operation", opt("primitive/string"))
         .build()
 }
 
@@ -2051,6 +2061,17 @@ fn system_revision_merge_params() -> TypeDefinition {
 /// without naming the peer it pulls from (`400 invalid_params` here and at go),
 /// and §4.4.6's `fetch-params` — which pull-params copies — has no such member.
 /// Reported to arch as a draft that does not build as written.
+// EXTENSION-REVISION §4.4.7, plus the `deferred` proposal's two lists (DRAFT 2,
+// D-1 and D-5), written by the responder since K1 step 2.
+fn system_revision_fetch_entities_result() -> TypeDefinition {
+    TypeDefBuilder::new("system/revision/fetch-entities-result")
+        .field("found", arr(t("system/hash")))
+        .field("missing", opt_arr(t("system/hash")))
+        .field("deferred", opt_arr(t("system/hash")))
+        .field("too_large", opt_arr(t("system/hash")))
+        .build()
+}
+
 fn system_revision_pull_params() -> TypeDefinition {
     TypeDefBuilder::new("system/revision/pull-params")
         .field("prefix", t("system/tree/path"))
@@ -2273,9 +2294,11 @@ fn compute_result() -> TypeDefinition {
 }
 
 fn compute_error() -> TypeDefinition {
+    // `message` is diagnostic and optional: a materialized error's content is
+    // exactly `{code}` (COMPUTE §2.4; arch -27-a §3.2).
     TypeDefBuilder::new("compute/error")
         .field("code", t("primitive/string"))
-        .field("message", t("primitive/string"))
+        .field("message", opt("primitive/string"))
         .field("at", opt("primitive/string"))
         .field("expression", opt("system/hash"))
         .build()
@@ -3178,6 +3201,7 @@ pub fn all_core_types() -> Vec<TypeDefinition> {
         system_revision_commit_result(),
         system_revision_merge_params(),
         system_revision_merge_result(),
+        system_revision_fetch_entities_result(),
         system_revision_pull_params(),
         system_revision_ancestor_params(),
         system_revision_checkout_result(),

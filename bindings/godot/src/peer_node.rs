@@ -2327,22 +2327,20 @@ impl EntityPeer {
             })
         };
 
-        // deliver_to: both uri AND operation required when set. Spec §2.3.
+        // deliver_to: a uri, and an operation that defaults to `receive` when
+        // empty (core §3.11: `operation` is optional; go `-27-b` §2).
         let deliver_uri_s = deliver_to_uri.to_string();
         let deliver_op_s = deliver_to_operation.to_string();
         let deliver_to = if deliver_uri_s.is_empty() {
             None
         } else {
-            if deliver_op_s.is_empty() {
-                godot_error!(
-                    "EntityPeer.execute_async_with_options: deliver_to_uri set but \
-                     deliver_to_operation is empty (spec §2.3 requires both)"
-                );
-                return None;
-            }
             Some(entity_handler::DeliverySpec {
                 uri: deliver_uri_s,
-                operation: deliver_op_s,
+                operation: if deliver_op_s.is_empty() {
+                    "receive".to_string()
+                } else {
+                    deliver_op_s
+                },
             })
         };
 

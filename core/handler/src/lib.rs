@@ -21,6 +21,12 @@ pub use signature::{
     keep_ahead_async, keep_chain_async, keep_signature_async, keep_with_identity_async,
     store_kept_async,
 };
+/// The `deferred` proposal's frame budget, one rule for every bulk responder.
+pub mod response_budget;
+pub use response_budget::{
+    included_entry_cost, Placement, CODE_ENTITY_TOO_LARGE, DEFAULT_RESPONSE_FRAME_BUDGET,
+    HASH_LIST_ENTRY_COST,
+};
 /// S-7's *"every operation that revokes writes a marker"* — see [`revoke_marker`].
 pub mod revoke_marker;
 pub use revoke_marker::{load_earliest_chain_expiry, write_revocation_marker_async};

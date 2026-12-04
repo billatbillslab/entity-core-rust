@@ -160,6 +160,34 @@ impl PeerManager {
         })
     }
 
+    /// Wrap an [`EntitySDK`] the **consumer** built, as its manager.
+    ///
+    /// The same division [`EntitySDK::insert_peer`] states — *the SDK owns the
+    /// registry, metadata and lifecycle; the consumer owns construction* —
+    /// applied one level up, to the **default** peer.
+    ///
+    /// ⭐ **Why a consumer needs it.** Every other constructor here decides the
+    /// default peer's shape for you: `new`/`with_keypair` give an in-memory
+    /// peer, and the durable road (`with_keypair_idb*`) is **WASM-only**. A
+    /// native host whose peer is the durable thing — a desktop backend that
+    /// outlives its window, with a SQLite tree and a composed extension mount —
+    /// has no constructor that describes it, and adding one per combination is
+    /// the wrong shape: `EntitySDKBuilder` already expresses all of them.
+    ///
+    /// `connector_override` governs peers created *later* through this manager
+    /// (`create_new_peer`, `load_persisted`) — **not** the default peer, whose
+    /// connector came from the builder. `None` means the platform default, so a
+    /// host with exactly one peer passes `None`.
+    pub fn from_sdk(
+        sdk: EntitySDK,
+        connector_override: Option<Arc<dyn entity_peer::transport::Connector>>,
+    ) -> Self {
+        Self {
+            sdk,
+            connector_override,
+        }
+    }
+
     fn with_keypair_and_optional_connector(
         keypair: Option<Keypair>,
         connector_override: Option<Arc<dyn entity_peer::transport::Connector>>,

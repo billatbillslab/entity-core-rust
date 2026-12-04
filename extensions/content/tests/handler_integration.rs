@@ -373,7 +373,12 @@ fn get_serves_a_cold_large_body_and_does_not_read_one_that_will_not_fit() {
     );
     assert!(
         !res.included.contains_key(&second),
-        "over the frame: routed to missing"
+        "over the frame: not included"
+    );
+    assert_eq!(
+        list(&res, "deferred"),
+        vec![second],
+        "and deferred, never missing: it is held (D-1)"
     );
     assert_eq!(
         cold.loads(),
@@ -384,146 +389,190 @@ fn get_serves_a_cold_large_body_and_does_not_read_one_that_will_not_fit() {
 
 // --- frame budget (CONTENT v3.6 §6.2 / §4.2 Amendment 1) -------------
 
-#[test]
-fn get_respects_configured_frame_budget() {
-    // Stage 6 entities each ~1 KiB; configure a budget that fits 3 of
-    // them comfortably. Spec contract: response carries `found` as a
-    // strict in-request-order subset; the rest land in `missing`
-    // regardless of local presence; requester retries with `missing`.
-    let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
-    let index = bound_index();
-    let handler = SystemContentHandler::new(peer(), store.clone())
-        .with_frame_budget(4096)
-        .with_pipeline(index.clone());
-
-    let payload = vec![0u8; 1024];
-    let mut hashes: Vec<Hash> = Vec::with_capacity(6);
-    for i in 0u8..6 {
-        // Distinct entities — vary the type suffix so content-hashes differ.
-        let ent = Entity::new(
-            "system/peer",
-            entity_ecf::to_ecf(&cbor_map! {
-                "peer_id" => text(format!("p{}", i)),
-                "filler" => Value::Bytes(payload.clone())
-            }),
-        )
-        .unwrap();
-        let h = store.put(ent).unwrap();
-        bind(&index, &h);
-        hashes.push(h);
-    }
-
-    let request_hashes: Vec<Value> = hashes.iter().map(hash_record).collect();
-    let params = Entity::new(
-        "system/content/get-request",
-        entity_ecf::to_ecf(&cbor_map! {
-            "hashes" => Value::Array(request_hashes)
-        }),
-    )
-    .unwrap();
-    let res = run(&handler, "get", params, /*with_resource=*/ true);
-    assert_eq!(res.status, STATUS_OK);
-
+/// A response's list, decoded; empty when the key is absent.
+fn list(res: &HandlerResult, key: &str) -> Vec<Hash> {
     let v: Value = ciborium::from_reader(res.result.data.as_slice()).unwrap();
-    let found = v.get("found").and_then(|v| v.as_array().cloned()).unwrap();
-    let missing = v
-        .get("missing")
+    v.get(key)
         .and_then(|v| v.as_array().cloned())
-        .unwrap();
-
-    // Strict subset — at least one included, at least one moved to missing.
-    assert!(!found.is_empty(), "must include as many as fit");
-    assert!(
-        !missing.is_empty(),
-        "must move overflow to missing even when locally present"
-    );
-    assert_eq!(
-        found.len() + missing.len(),
-        hashes.len(),
-        "every requested hash accounted for exactly once"
-    );
-
-    // In-request-order: the `found` prefix matches the request prefix
-    // (spec: "include as many as fit, in request order").
-    for (i, h_in_found) in found.iter().enumerate() {
-        let req_bstr = hash_record(&hashes[i]);
-        assert_eq!(
-            h_in_found.as_bytes(),
-            req_bstr.as_bytes(),
-            "found must be a prefix of the request in order"
-        );
-    }
+        .unwrap_or_default()
+        .iter()
+        .map(|b| Hash::from_bytes(b.as_bytes().unwrap()).unwrap())
+        .collect()
 }
 
+/// Six ~1 KiB entities, held and bound, in request order.
+fn six_bound_entities(
+    store: &Arc<dyn ContentStore>,
+    index: &entity_store::NotifyingLocationIndex,
+    tag: &str,
+) -> Vec<Hash> {
+    (0u8..6)
+        .map(|i| {
+            let ent = Entity::new(
+                "system/peer",
+                entity_ecf::to_ecf(&cbor_map! {
+                    "peer_id" => text(format!("{tag}{i}")),
+                    "filler" => Value::Bytes(vec![0u8; 1024])
+                }),
+            )
+            .unwrap();
+            let h = store.put(ent).unwrap();
+            bind(index, &h);
+            h
+        })
+        .collect()
+}
+
+fn get_params(hashes: &[Hash]) -> Entity {
+    Entity::new(
+        "system/content/get-request",
+        entity_ecf::to_ecf(&cbor_map! {
+            "hashes" => Value::Array(hashes.iter().map(hash_record).collect())
+        }),
+    )
+    .unwrap()
+}
+
+/// ⛔ **DEFER-CONTENT** (the `deferred` proposal DRAFT 2, D-1): an ideal
+/// response over the budget carries a request-order prefix in `found`, every
+/// other held hash in `deferred`, and **nothing held in `missing`**.
+///
+/// Mutation run: the held `Placement::Defer` arm in `handle_get` pushing to
+/// `missing` instead → RED here.
 #[test]
-fn get_retry_with_missing_hashes_completes_closure() {
-    // First call: tight budget partitions response. Second call asks
-    // for the `missing` set with a budget that fits — every entity now
-    // delivered; closure complete from the requester's POV.
+fn get_over_the_budget_defers_what_it_holds_and_misses_nothing() {
     let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
     let index = bound_index();
     let handler = SystemContentHandler::new(peer(), store.clone())
         .with_frame_budget(4096)
         .with_pipeline(index.clone());
+    let hashes = six_bound_entities(&store, &index, "p");
 
-    let payload = vec![0u8; 1024];
-    let mut hashes: Vec<Hash> = Vec::with_capacity(6);
-    for i in 0u8..6 {
-        let ent = Entity::new(
-            "system/peer",
-            entity_ecf::to_ecf(&cbor_map! {
-                "peer_id" => text(format!("q{}", i)),
-                "filler" => Value::Bytes(payload.clone())
-            }),
-        )
-        .unwrap();
-        let h = store.put(ent).unwrap();
-        bind(&index, &h);
-        hashes.push(h);
-    }
-
-    let req1: Vec<Value> = hashes.iter().map(hash_record).collect();
-    let params1 = Entity::new(
-        "system/content/get-request",
-        entity_ecf::to_ecf(&cbor_map! { "hashes" => Value::Array(req1) }),
-    )
-    .unwrap();
-    let res1 = run(&handler, "get", params1, true);
-    assert_eq!(res1.status, STATUS_OK);
-    let v1: Value = ciborium::from_reader(res1.result.data.as_slice()).unwrap();
-    let missing1 = v1
-        .get("missing")
-        .and_then(|v| v.as_array().cloned())
-        .unwrap();
-    assert!(
-        !missing1.is_empty(),
-        "first call should partition (budget tight)"
+    let res = run(
+        &handler,
+        "get",
+        get_params(&hashes),
+        /*with_resource=*/ true,
     );
-
-    // Retry with the missing-hash bstrs verbatim — same frame budget.
-    // The smaller request fits within the budget; everything ships.
-    let params2 = Entity::new(
-        "system/content/get-request",
-        entity_ecf::to_ecf(&cbor_map! { "hashes" => Value::Array(missing1.clone()) }),
-    )
-    .unwrap();
-    let res2 = run(&handler, "get", params2, true);
-    assert_eq!(res2.status, STATUS_OK);
-    let v2: Value = ciborium::from_reader(res2.result.data.as_slice()).unwrap();
-    let found2 = v2.get("found").and_then(|v| v.as_array().cloned()).unwrap();
-    let missing2 = v2
-        .get("missing")
-        .and_then(|v| v.as_array().cloned())
-        .unwrap();
+    assert_eq!(res.status, STATUS_OK);
+    let (found, missing, deferred) = (
+        list(&res, "found"),
+        list(&res, "missing"),
+        list(&res, "deferred"),
+    );
+    assert!(!found.is_empty(), "must include as many as fit");
+    assert!(
+        missing.is_empty(),
+        "a held hash is never missing: {missing:?}"
+    );
+    assert!(list(&res, "too_large").is_empty());
     assert_eq!(
-        found2.len(),
-        missing1.len(),
-        "retry returns the requested set"
+        found,
+        hashes[..found.len()],
+        "found is a prefix of the request"
     );
-    assert!(
-        missing2.is_empty(),
-        "no further partition needed for the retry-sized request"
+    assert_eq!(
+        deferred,
+        hashes[found.len()..],
+        "the rest is deferred, in order"
     );
+    assert_eq!(res.included.len(), found.len());
+}
+
+/// ⛔ **D-4 over D-1/D-2**: a caller that re-asks only for `deferred`, at the
+/// same budget, finishes — and in fewer rounds than hashes.
+#[test]
+fn get_re_asked_for_deferred_completes_the_set() {
+    let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+    let index = bound_index();
+    let handler = SystemContentHandler::new(peer(), store.clone())
+        .with_frame_budget(4096)
+        .with_pipeline(index.clone());
+    let hashes = six_bound_entities(&store, &index, "q");
+
+    let mut ask = hashes.clone();
+    let mut got = Vec::new();
+    let mut rounds = 0;
+    while !ask.is_empty() {
+        rounds += 1;
+        assert!(rounds <= hashes.len(), "no progress: {ask:?}");
+        let res = run(&handler, "get", get_params(&ask), true);
+        assert_eq!(res.status, STATUS_OK);
+        assert!(list(&res, "missing").is_empty());
+        got.extend(list(&res, "found"));
+        ask = list(&res, "deferred");
+    }
+    assert_eq!(got, hashes, "every hash, once, in order");
+    assert!(rounds > 1, "the budget partitioned the first response");
+}
+
+/// ⛔ **DEFER-TERMINAL**: a hash this peer does not hold is `missing`, never
+/// `deferred` — before the budget fills and after it.
+///
+/// Mutation run: pass 2's `None => missing.push(h)` arm changed to `deferred`
+/// → RED here.
+#[test]
+fn a_hash_not_held_is_missing_at_every_budget() {
+    let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+    let index = bound_index();
+    let handler = SystemContentHandler::new(peer(), store.clone())
+        .with_frame_budget(4096)
+        .with_pipeline(index.clone());
+    let held = six_bound_entities(&store, &index, "t");
+    let absent_early = Entity::new("system/peer", b"\x40".to_vec())
+        .unwrap()
+        .content_hash;
+    let absent_late = Entity::new("system/peer", b"\x41\x00".to_vec())
+        .unwrap()
+        .content_hash;
+    let mut ask = vec![absent_early];
+    ask.extend(&held);
+    ask.push(absent_late);
+
+    let res = run(&handler, "get", get_params(&ask), true);
+    assert_eq!(res.status, STATUS_OK);
+    assert_eq!(list(&res, "missing"), vec![absent_early, absent_late]);
+    let deferred = list(&res, "deferred");
+    assert!(!deferred.is_empty(), "the budget did fill");
+    assert!(!deferred.contains(&absent_early) && !deferred.contains(&absent_late));
+    assert_eq!(
+        list(&res, "found").len() + deferred.len() + 2,
+        ask.len(),
+        "every requested hash in exactly one list"
+    );
+}
+
+/// ⛔ **DEFER-PROGRESS + DEFER-TOO-LARGE** (D-2, D-5): an entity that alone
+/// exceeds the budget is `missing` + `too_large`, is never carried in a frame
+/// the receiver must refuse, and the response goes on to the next hash. It is
+/// said at every position, including after the response is full.
+///
+/// Mutation run: the held `Placement::TooLarge` arm pushing to `deferred`
+/// instead → RED.
+#[test]
+fn an_entity_alone_over_the_budget_is_too_large_and_the_response_goes_on() {
+    let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+    let index = bound_index();
+    let handler = SystemContentHandler::new(peer(), store.clone())
+        .with_frame_budget(4096)
+        .with_pipeline(index.clone());
+    let big = store
+        .put(Entity::new("system/content/chunk", vec![7u8; 8192]).unwrap())
+        .unwrap();
+    bind(&index, &big);
+    let small = six_bound_entities(&store, &index, "g");
+    let mut ask = vec![big];
+    ask.extend(&small);
+    ask.push(big);
+
+    let res = run(&handler, "get", get_params(&ask), true);
+    assert_eq!(res.status, STATUS_OK);
+    assert!(!res.included.contains_key(&big), "never carried");
+    assert_eq!(list(&res, "too_large"), vec![big, big]);
+    assert_eq!(list(&res, "missing"), vec![big, big]);
+    let found = list(&res, "found");
+    assert_eq!(found.first(), Some(&small[0]), "progress past it, at once");
+    assert!(!list(&res, "deferred").contains(&big));
 }
 
 // --- step 4 (PLAN-2026-11-18-a): the §6.4.2 binding through the pipeline ---

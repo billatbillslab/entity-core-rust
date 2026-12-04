@@ -10,8 +10,8 @@ use crate::ProtocolError;
 
 /// Build an EXECUTE_RESPONSE envelope (§3.3).
 ///
-/// The `result` field contains the result entity inline (as a CBOR map),
-/// and the entity is also included in the envelope's `included` map.
+/// The `result` field contains the result entity inline (as a CBOR map), and
+/// only there.
 pub fn build_execute_response(
     request_id: &str,
     status: u32,
@@ -56,8 +56,13 @@ pub fn build_execute_response_with_included(
     let response_entity = Entity::new(TYPE_EXECUTE_RESPONSE, data)
         .map_err(|e| ProtocolError::Invalid(e.to_string()))?;
 
+    // ⛔ The result rides inline and ONLY inline: core §3.1 reserves the outer
+    // `included` for protocol entities, and a multi-entity result carries its
+    // domain entities in its own `system/envelope` (the result-carrier rule).
+    // A copy here doubled every response on the wire — a `fetch-entities`
+    // response built to the frame budget went out at twice it, and the
+    // receiver refused the frame (go's `defer_fetch_entities`, 31 MB).
     let mut envelope = Envelope::new(response_entity);
-    envelope.include(result_entity);
     for (_, entity) in extra_included {
         envelope.include(entity);
     }
@@ -537,5 +542,40 @@ pub fn verify_response(
         None => Err(ResponseRejection::NoName),
         Some(h) if h != request => Err(ResponseRejection::WrongRequest),
         Some(_) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ⛔ **A response carries its result inline and only there** (core §3.1:
+    /// the outer `included` is for protocol entities). The copy this replaced
+    /// doubled every response on the wire.
+    ///
+    /// Mutation run: `envelope.include(result_entity)` restored → RED.
+    #[test]
+    fn a_response_carries_its_result_inline_and_not_in_included() {
+        let result =
+            Entity::new("primitive/any", entity_ecf::to_ecf(&entity_ecf::text("r"))).unwrap();
+        let extra =
+            Entity::new("primitive/any", entity_ecf::to_ecf(&entity_ecf::text("x"))).unwrap();
+        let env = build_execute_response_with_included(
+            "req",
+            200,
+            result.clone(),
+            HashMap::from([(extra.content_hash, extra.clone())]),
+        )
+        .unwrap();
+        assert_eq!(
+            env.included.keys().copied().collect::<Vec<_>>(),
+            vec![extra.content_hash],
+            "only what the handler put in `included`"
+        );
+        let inline = entity_wire::cbor_map_field_raw(&env.root.data, "result").unwrap();
+        assert_eq!(
+            entity_wire::decode_entity(inline).unwrap().content_hash,
+            result.content_hash
+        );
     }
 }

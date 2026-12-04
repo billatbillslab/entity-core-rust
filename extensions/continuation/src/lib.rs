@@ -3654,14 +3654,21 @@ fn decode_on_error(v: &ciborium::Value) -> Option<DeliverySpec> {
     decode_deliver_to(v)
 }
 
+/// ⛔ An absent `operation` is `receive` (core §3.11, NATIVE §10.7; go
+/// `-27-b` §2), decided HERE, once, for `deliver_to` and `on_error` alike, so
+/// no dispatch, check or re-encode downstream ever sees `""`.
 fn decode_deliver_to(v: &ciborium::Value) -> Option<DeliverySpec> {
     let map = v.as_map()?;
     let mut uri = String::new();
-    let mut operation = String::new();
+    let mut operation = "receive".to_string();
     for (k, v) in map {
         match k.as_text() {
             Some("uri") => uri = v.as_text().unwrap_or("").to_string(),
-            Some("operation") => operation = v.as_text().unwrap_or("").to_string(),
+            Some("operation") => {
+                if let Some(op) = v.as_text() {
+                    operation = op.to_string();
+                }
+            }
             _ => {}
         }
     }
@@ -4746,6 +4753,51 @@ mod tests {
     // (`LocationIndex::{get, set, list, ...}`), which step 5 keeps.
     #![allow(clippy::disallowed_methods)]
     use super::*;
+
+    /// ⛔ **An absent delivery-spec `operation` is `receive`** at the one decode
+    /// both `deliver_to` and `on_error` go through (go `-27-b` §2): it was `""`,
+    /// and a continuation dispatched its delivery with an empty operation.
+    ///
+    /// Mutation run: the `"receive"` default back to `String::new()` → RED.
+    #[test]
+    fn an_absent_delivery_operation_decodes_as_receive() {
+        let spec = |with_op: bool| {
+            let mut m = vec![(entity_ecf::text("uri"), entity_ecf::text("/p/inbox"))];
+            if with_op {
+                m.push((entity_ecf::text("operation"), entity_ecf::text("notify")));
+            }
+            entity_ecf::Value::Map(m)
+        };
+        let cont = Entity::new(
+            "system/continuation",
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                (
+                    entity_ecf::text("target"),
+                    entity_ecf::text("/p/system/tree"),
+                ),
+                (entity_ecf::text("operation"), entity_ecf::text("get")),
+                (entity_ecf::text("deliver_to"), spec(false)),
+                (entity_ecf::text("on_error"), spec(false)),
+            ])),
+        )
+        .unwrap();
+        let decoded = decode_continuation(&cont).expect("decodes");
+        assert_eq!(
+            decoded.deliver_to.map(|d| d.operation).as_deref(),
+            Some("receive")
+        );
+        assert_eq!(
+            decoded.on_error.map(|d| d.operation).as_deref(),
+            Some("receive")
+        );
+        assert_eq!(
+            decode_deliver_to(&spec(true))
+                .map(|d| d.operation)
+                .as_deref(),
+            Some("notify"),
+            "a present operation is kept"
+        );
+    }
     use entity_store::LocationIndex;
     use entity_store::{MemoryContentStore, MemoryLocationIndex};
 

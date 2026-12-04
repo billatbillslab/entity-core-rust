@@ -36,10 +36,14 @@ use crate::verify::{blob_chunk_hashes_async, VerifyError};
 /// split, v3.6 Amendment 1) — tunable per deployment.
 pub const GET_BATCH_SIZE: usize = 16;
 
-/// Maximum retries on partial-sync `503 blob_pending_sync` per single
-/// closure-completion call. Each retry redrives only the still-missing
-/// tail. Caller-side adaptive backoff is the caller's concern; this is
-/// the local fail-fast bound.
+/// Maximum consecutive rounds that receive nothing still lacking, per
+/// closure-completion call (partial-sync `503 blob_pending_sync`, or a hash
+/// kept in `missing`). Each retry redrives only the still-missing tail. A
+/// round that receives something is progress and is not counted: a responder
+/// that stops at the frame budget defers the rest (the `deferred` proposal
+/// DRAFT 2, D-2), and its caller re-asks as many times as the set needs.
+/// Caller-side adaptive backoff is the caller's concern; this is the local
+/// fail-fast bound.
 const MAX_PENDING_SYNC_RETRIES: u32 = 8;
 
 #[derive(Debug, Error)]
@@ -59,6 +63,15 @@ pub enum EnsureClosureError {
     /// Carries the unresolved-tail hash for caller telemetry.
     #[error("blob pending sync; closure incomplete after {retries} retries")]
     PendingSync { retries: u32 },
+
+    /// The responder holds this entity and it is larger by itself than the
+    /// connection's frame budget: the response listed it in `too_large`
+    /// (the `deferred` proposal DRAFT 2, D-5). It is not asked for again on
+    /// this connection; a connection with a larger budget may carry it. An
+    /// operation that fails on it answers `502`
+    /// [`entity_handler::CODE_ENTITY_TOO_LARGE`] (DRAFT 3, D-5).
+    #[error("{0} is too large to fetch over this connection")]
+    TooLarge(Hash),
 
     /// The dispatched handler returned an unexpected status. Carries the
     /// numeric status verbatim so the caller can re-classify.
@@ -138,6 +151,7 @@ pub async fn ensure_closure(
         for window in missing_local.chunks(GET_BATCH_SIZE) {
             fetch_and_store(dispatcher, store, window, namespace).await?;
         }
+        let asked = missing_local.len();
         let still_missing: Vec<Hash> = missing_local
             .into_iter()
             .filter(|h| !store.has(h))
@@ -145,9 +159,13 @@ pub async fn ensure_closure(
         if still_missing.is_empty() {
             return Ok(());
         }
-        retries += 1;
-        if retries > MAX_PENDING_SYNC_RETRIES {
-            return Err(EnsureClosureError::PendingSync { retries });
+        if still_missing.len() < asked {
+            retries = 0;
+        } else {
+            retries += 1;
+            if retries > MAX_PENDING_SYNC_RETRIES {
+                return Err(EnsureClosureError::PendingSync { retries });
+            }
         }
         missing_local = still_missing;
     }
@@ -211,7 +229,35 @@ async fn fetch_and_store(
             .put(entity)
             .map_err(|e| EnsureClosureError::Store(e.to_string()))?;
     }
+    // ⛔ D-5: a hash this request named and the responder listed in
+    // `too_large` is terminal on this connection. Asking again cannot
+    // complete the closure, and the retry bound would report it as pending.
+    if let Some(h) = too_large(&result.result)
+        .into_iter()
+        .find(|h| hashes.contains(h))
+    {
+        return Err(EnsureClosureError::TooLarge(h));
+    }
     Ok(())
+}
+
+/// The response's `too_large` sidecar; empty when absent.
+fn too_large(response: &Entity) -> Vec<Hash> {
+    let Ok(val) = ciborium::from_reader::<Value, _>(response.data.as_slice()) else {
+        return Vec::new();
+    };
+    let Some(map) = val.as_map() else {
+        return Vec::new();
+    };
+    map.iter()
+        .find(|(k, _)| k.as_text() == Some("too_large"))
+        .and_then(|(_, v)| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_bytes().and_then(|b| Hash::from_bytes(b).ok()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn build_get_request(hashes: &[Hash]) -> Entity {

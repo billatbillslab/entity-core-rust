@@ -200,17 +200,26 @@ impl From<LocationEntry> for WireListingEntry {
     fn from(e: LocationEntry) -> Self {
         WireListingEntry {
             path: e.path,
-            content_hash: WireHash::from(e.hash),
+            content_hash: Some(WireHash::from(e.hash)),
+            has_children: false,
         }
     }
 }
 
+/// A `LocationEntry` is a binding, so a directory-shaped entry (no hash) is not
+/// one and does not convert: it is an error, never a binding with a blank hash.
 impl TryFrom<WireListingEntry> for LocationEntry {
     type Error = ConversionError;
     fn try_from(w: WireListingEntry) -> Result<Self, Self::Error> {
+        let Some(h) = w.content_hash else {
+            return Err(ConversionError::Entity(format!(
+                "{} binds no entity (directory-shaped)",
+                w.path
+            )));
+        };
         Ok(LocationEntry {
             path: w.path,
-            hash: Hash::try_from(w.content_hash)?,
+            hash: Hash::try_from(h)?,
         })
     }
 }

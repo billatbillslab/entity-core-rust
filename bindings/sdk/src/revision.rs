@@ -320,9 +320,18 @@ pub struct RevisionFetchEntities {
     /// Hashes that the handler had under the snapshot and shipped via
     /// `included`.
     pub found: Vec<Hash>,
-    /// Hashes the handler could not satisfy (either not reachable from
-    /// `snapshot` or not in its content store).
+    /// Hashes the handler does not serve for this request (not reachable
+    /// from `snapshot`, not readable by the caller, or not in its content
+    /// store). Do not ask this handler for them again with the same request.
     pub missing: Vec<Hash>,
+    /// Hashes the handler serves and left out because the response reached
+    /// the connection's frame budget: ask for them again (the `deferred`
+    /// proposal DRAFT 2, D-1, D-4). Empty when the response carries none.
+    pub deferred: Vec<Hash>,
+    /// The subset of `missing` the handler holds and left out because each
+    /// is larger by itself than the connection's frame budget: not asked
+    /// for again on this connection (D-5). Empty when absent.
+    pub too_large: Vec<Hash>,
     /// Entities keyed by content hash — the union of `found` hashes
     /// the handler had locally.
     pub included: std::collections::HashMap<Hash, Entity>,
@@ -2103,34 +2112,31 @@ pub fn decode_fetch_entities_result(entity: &Entity) -> Result<RevisionFetchEnti
 
     let mut found: Vec<Hash> = Vec::new();
     let mut missing: Vec<Hash> = Vec::new();
+    let mut deferred: Vec<Hash> = Vec::new();
+    let mut too_large: Vec<Hash> = Vec::new();
 
     for (k, v) in root_data {
-        match k.as_text() {
-            Some("found") => {
-                if let ciborium::Value::Array(arr) = v {
-                    for item in arr {
-                        if let Some(h) = decode_hash_field(&item) {
-                            found.push(h);
-                        }
-                    }
+        let list = match k.as_text() {
+            Some("found") => &mut found,
+            Some("missing") => &mut missing,
+            Some("deferred") => &mut deferred,
+            Some("too_large") => &mut too_large,
+            _ => continue,
+        };
+        if let ciborium::Value::Array(arr) = v {
+            for item in arr {
+                if let Some(h) = decode_hash_field(&item) {
+                    list.push(h);
                 }
             }
-            Some("missing") => {
-                if let ciborium::Value::Array(arr) = v {
-                    for item in arr {
-                        if let Some(h) = decode_hash_field(&item) {
-                            missing.push(h);
-                        }
-                    }
-                }
-            }
-            _ => {}
         }
     }
 
     Ok(RevisionFetchEntities {
         found,
         missing,
+        deferred,
+        too_large,
         included,
     })
 }

@@ -72,6 +72,11 @@ Each line links to the area that describes it. Every item there carries **Breaki
   same transaction as the bindings. ([Storage](#storage-contract-and-backends))
 - **Browser stores:** IndexedDB is on-disk format version 2 and cannot be rolled back; OPFS writes a new
   journal record. ([Upgrade notes](#upgrade-notes), [Storage](#storage-contract-and-backends))
+- **Wire:** an EXECUTE_RESPONSE no longer also carries its result in `included`.
+  ([Requests and responses](#requests-responses-and-the-receive-boundary))
+- **Wire:** `fetch-entities` and content `get` list what did not fit the frame budget in `deferred`,
+  never in `missing`, and an entity too large for the connection in `too_large`.
+  ([Revision](#revision-tree-and-history))
 - **Reads that fail are errors:** across every handler, a stored record that cannot be read is
   `500 storage_error`, never treated as absent; many functions became `async`.
   ([Reads](#reads-that-wait-and-fail))
@@ -341,7 +346,25 @@ struct literal needs it.
   admitted. New: `EntityUri::normalize`, `entity_entity::path_rules_hold`.
 - A `get` with no `resource` is checked on the root, and answers what `targets: [""]` answers.
 - A refusal that read no `request_id` carries `""`.
+- **Published descriptors follow the spec's blocks** (four rows ruled against every implementation):
+  `system/peer` has no `peer_id` field; `system/delivery-spec` `operation` is optional; `compute/error`
+  `message` is optional; `system/protocol/execute/response` gains the optional `budget_consumed`. No entity
+  changes: each is the published type only.
+- **A delivery spec with no `operation` delivers to `receive`.** A continuation's `deliver_to` or
+  `on_error` without one dispatched an empty operation. The Godot `execute_async_with_options` takes an
+  empty `deliver_to_operation` as `receive` instead of refusing it.
+- **An EXECUTE_RESPONSE carries its result inline only.** It also put the result entity in the envelope's
+  `included`, so every response carried its result twice; a response near the frame maximum went out over
+  it and the receiver refused the frame. The outer `included` holds only what the handler put there and the
+  response signature (core §3.1). **Breaking: yes** (wire): a consumer that read a response's result from
+  `included` must read `result`.
 - An envelope's own signature over its root is not ingested.
+
+#### Added
+
+- The conformance scaffold's `system/validate/dispatch-outbound` (`--validate`) accepts
+  `reentry_ancestors`: a presented credential's parent links, up to its root, so a delegated chain can be
+  presented. Supplied without the rest of the authority set it is `400 invalid_params`.
 
 ### Authorization and capabilities
 
@@ -1008,6 +1031,8 @@ handler or installing a subgraph admits no node by itself.
 
 #### Changed
 
+- An installed subgraph with no sealed data hashes writes no `authorized_data_hashes`, rather than an empty
+  array, so it hashes as the other implementations' does.
 - **COMPUTE uses the capability the caller presented, byte for byte.** `install` stored the decoded token
   re-encoded under the peer's home format, and an evaluation presented that re-encoding when it dispatched
   and bound it as `caller_capability`. A capability authored at another format was therefore kept and
@@ -1101,6 +1126,16 @@ handler or installing a subgraph admits no node by itself.
   `checkout`, `branch`/`tag` create and delete, `resolve`, `push`, `pull`. `config` and `merge-config`
   answered `200` and wrote. A history read with no principal and not as the peer's own act reads nothing,
   so a `pull` from this peer itself is refused at its own `fetch`.
+- **A bulk response stops at the frame budget and says what it left out** (the `deferred` proposal,
+  DRAFT 2). `system/revision` `fetch-entities` is bounded by a frame budget, as `system/content` `get`
+  already was. Both list a held hash that did not fit in a new `deferred` list, never in `missing`, so
+  `missing` means only *not served for this request*. An entity larger by itself than the budget is listed
+  in `missing` and in a new `too_large` list, and the response goes on to the next hash; `get` used to
+  carry it in a response over the budget. A caller that retried `missing` to complete a set must re-ask
+  for `deferred`. Published descriptors: `system/content/content-response` gains `deferred` and
+  `too_large`; `system/revision/fetch-entities-result` is published. Added:
+  `RevisionHandler::with_frame_budget`, `entity_handler::response_budget`.
+  **Breaking: yes** (wire).
 
 #### Added
 
@@ -1114,6 +1149,14 @@ handler or installing a subgraph admits no node by itself.
 
 #### Fixed
 
+- `pull` keeps asking `fetch-entities` while each round receives something, instead of stopping after 32
+  rounds, so a remote that answers in parts no longer fails a large pull with `502 remote_fetch_failed`.
+  An entity the remote lists as `too_large` (larger by itself than the connection's frame budget) ends
+  the pull at once with `502 entity_too_large`, a code distinct from the `remote_fetch_failed` a caller
+  retries. `entity_content::ensure_closure` counts only rounds that receive nothing toward its retry
+  bound, and stops with `EnsureClosureError::TooLarge` for a `too_large` entity.
+  `entity_sdk::revision::RevisionFetchEntities` gains `deferred` and `too_large`. **Breaking: yes** (a
+  public field and an error variant).
 - `content_remove_if_unbound` also refuses a hash any binding reaches through hash references, so a
   retained version's bytes survive.
 - Retention: a hold begun before a bind survives a concurrent write at the path, and a bind the index
@@ -1262,7 +1305,8 @@ None of these enums is `#[non_exhaustive]`, so an exhaustive `match` downstream 
   `NoUnrevokedCandidate`, `Storage`.
 - `entity_store::StoreError`: added `Full`. `entity_store::CasError`: added `Refused`.
 - `entity_tree::TreeError`: added `Refused`.
-- `entity_content::VerifyError`: added `Unreadable`.
+- `entity_content::VerifyError`: added `Unreadable`. `entity_content::EnsureClosureError`: added
+  `TooLarge`.
 - `entity_identity::VerifyCertError`: added `Confined`.
 - `entity_quorum::QuorumError`: added `ChainForked`, `NotFound`.
 - `entity_type_system::CompareError`: added `Storage`.

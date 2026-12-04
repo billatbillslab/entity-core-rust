@@ -43,6 +43,16 @@ pub mod conversions;
 
 /// Wire-protocol version. Bumped on any wire-shape change.
 ///
+/// **v19:** `WireListingEntry` mirrors the SDK's `ListingEntry`:
+/// `content_hash: Option<WireHash>` and `has_children: bool`. Until v18 the
+/// host's `List` dropped every directory-shaped child (no hash of its own)
+/// because the wire shape required one, so on the Worker arm a prefix whose
+/// children are all prefixes listed empty, and a child that is both bound and
+/// a parent read as a leaf. That is non-conformant to `EXTENSION-TREE` §2, and
+/// `entity-browser-rust` (`B-93`) had a window-state sweep and a site nav
+/// reading it. `InboxList` is unchanged in content (leaf bindings, always
+/// `Some`).
+///
 /// **v18:** `WireExecuteOptions.capability: Option<WireEntity>`. Until v17 an
 /// `ExecuteOptions.capability` was dropped at the proxy, so on the Worker arm a
 /// dispatch presenting a capability ran with none: `entity-browser-rust`'s share
@@ -260,7 +270,7 @@ pub mod conversions;
 /// `{ "Ok": null }`, the decoder rejects it. `Option<WireError>` round-trips
 /// cleanly (None = success, Some = failure). Documented in the Phase 3
 /// pilot status notes (§#1) with full hex evidence.
-pub const PROTOCOL_VERSION: u32 = 18;
+pub const PROTOCOL_VERSION: u32 = 19;
 
 /// `Request` variants that mirror an L1 SDK method. Ordering must match
 /// `entity_sdk::L1_WORKER_MIRRORED_SURFACE` — the [coverage check](crate)
@@ -1166,10 +1176,23 @@ pub struct WireStoreMemory {
     pub journal_bytes: u64,
 }
 
+/// One child of a listed prefix, in `EXTENSION-TREE` §2's shape: binding and
+/// child-existence are independent (*"implementations MUST NOT impose
+/// file-or-directory constraints on the location index"*). Mirrors the SDK's
+/// `ListingEntry { name, hash: Option<Hash>, has_children }`, with the name
+/// rooted under the listed prefix.
+///
+/// `InboxList` answers leaf bindings only, so its entries always carry a hash
+/// and `has_children: false`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireListingEntry {
     pub path: String,
-    pub content_hash: WireHash,
+    /// `Some` when an entity is bound at `path`; `None` when `path` only has
+    /// descendants (directory-shaped). Until v18 such a child was dropped.
+    pub content_hash: Option<WireHash>,
+    /// Whether `path` has descendants of its own.
+    #[serde(default)]
+    pub has_children: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -1973,5 +1996,40 @@ mod v18_wire_shape {
         let got = got.capability.expect("the capability crossed");
         assert_eq!(got.entity_type, "system/capability/token");
         assert_eq!(got.data, vec![0xa0]);
+    }
+}
+
+/// v19: `WireListingEntry` carries a directory-shaped child. Like the modules
+/// above, these run only under a wasm runner; the behaviour is gated end to end
+/// by `entity-browser-rust`'s `revision_auto_version_in_a_browser` (assertion 3c
+/// flips to `dirs=true` on the Worker arm).
+#[cfg(all(test, target_arch = "wasm32"))]
+mod v19_wire_shape {
+    use super::*;
+    use wasm_bindgen_test::*;
+
+    fn round_trip(e: &WireListingEntry) -> WireListingEntry {
+        let mut buf = Vec::new();
+        ciborium::into_writer(e, &mut buf).expect("encode");
+        ciborium::from_reader(buf.as_slice()).expect("decode")
+    }
+
+    #[wasm_bindgen_test]
+    fn a_directory_shaped_child_survives_the_wire() {
+        let got = round_trip(&WireListingEntry {
+            path: "/p/a/".into(),
+            content_hash: None,
+            has_children: true,
+        });
+        assert!(got.content_hash.is_none());
+        assert!(got.has_children);
+    }
+
+    #[wasm_bindgen_test]
+    fn the_shape_change_bumped_the_protocol_version() {
+        assert!(
+            PROTOCOL_VERSION >= 19,
+            "`WireListingEntry` changed shape at v19"
+        );
     }
 }

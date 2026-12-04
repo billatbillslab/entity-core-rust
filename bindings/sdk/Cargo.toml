@@ -99,9 +99,18 @@ wasm-bindgen-test = "0.3"
 # builds only — a dev-dependency's features never reach a consumer.
 [dev-dependencies]
 # The integration tests inspect the pool and the kernel directly.
-entity-sdk = { path = ".", default-features = false, features = ["kernel-access"] }
+# `local-files` is here and NOT in `default`: `tests/a_consumer_mounts_a_directory.rs`
+# needs the extension compiled to exercise `add_local_root` /
+# `start_local_watcher`, and a consumer that wants a directory on a peer names
+# the feature itself (as `entity-browser-rust`'s desktop backend does). A
+# dev-dependency's features never reach a consumer.
+entity-sdk = { path = ".", default-features = false, features = ["kernel-access", "local-files"] }
 entity-peer = { path = "../../core/peer", default-features = false, features = ["capability-handler"] }
 entity-store = { workspace = true, features = ["testing"] }
+# `composed_handler_and_seed_policy` builds a DURABLE default peer, so it needs
+# a real path on disk: asserting the SQLite file landed where the caller asked
+# is what separates `storage_kind() == "sqlite"` (a label) from a store.
+tempfile = "3"
 
 # ⛔ PLAN-2026-11-17-c stage 1: `ContentStore::get` is disallowed (`clippy.toml`; a body read may wait, so it
 # is `load`). This crate is NOT migrated yet. Migrating it deletes these two lines, and `make lint` then keeps
