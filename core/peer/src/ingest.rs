@@ -51,7 +51,24 @@ pub enum IngestError {
 
 /// Run §6.5 dispatcher ingestion over `envelope.included`. Idempotent
 /// re-run on the same envelope (no-op).
+///
+/// `root_content_hash` is the content hash of the envelope's **root** entity —
+/// the EXECUTE's, or the EXECUTE_RESPONSE's. **A signature targeting it is NOT
+/// ingested `[MUST]` (§6.5, 0.8.3.18).** It is consumed from `included` by
+/// `verify_request` (§5.2) and dereferenced by nothing after it, so binding it
+/// writes one tree entry per request, forever — which §4.10(b) forbids. It is
+/// skipped in the content store **and** the tree alike, so every peer holds the
+/// same post-state for one envelope.
+///
+/// The parameter is `Option` because one carrier reaches this with no root in
+/// hand: the connect/authenticate response's `auth_included` is collected during
+/// the handshake and the response root is not retained (`remote.rs`). That
+/// surface is unaffected in substance — §4.6's handshake signature targets the
+/// **authenticate params entity**, never the EXECUTE root, so it is an ordinary
+/// ingestible signature and not this rule's subject. `None` means *no root to
+/// exclude*, never *skip the rule*.
 pub fn ingest_envelope_signatures(
+    root_content_hash: Option<Hash>,
     included: &BTreeMap<Hash, Entity>,
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
@@ -83,6 +100,19 @@ pub fn ingest_envelope_signatures(
             // the only fail-closed condition.
             Err(_) => continue,
         };
+        // ⛔ **The envelope's OWN signature is not ingested `[MUST]` (§6.5,
+        // 0.8.3.18).** `verify_request` consumes it from `included` and nothing
+        // dereferences it afterwards — `find_signature_by_signer` resolves
+        // through the §3.5 invariant pointer, and no consumer looks up a
+        // request's or response's root. Binding it bound one tree entry per
+        // request, forever, which §4.10(b) forbids outright.
+        //
+        // The test is `target == root.content_hash`, never the entity's own
+        // hash: this signature is keyed in `included` by its own content hash
+        // like any other, and what identifies it is what it points AT.
+        if root_content_hash == Some(sig.target) {
+            continue;
+        }
         // Resolve signer → peer_id via the identity entity. Try local
         // store first (already-known signers); fall back to envelope.
         let identity_entity = match content_store.get(&sig.signer) {
@@ -187,7 +217,7 @@ mod tests {
         let sig_entity = build_signed(target, &kp, id_hash);
         let mut included: BTreeMap<Hash, Entity> = BTreeMap::new();
         included.insert(sig_entity.content_hash, sig_entity);
-        let n = ingest_envelope_signatures(&included, cs.as_ref(), li.as_ref()).unwrap();
+        let n = ingest_envelope_signatures(None, &included, cs.as_ref(), li.as_ref()).unwrap();
         assert_eq!(n, 1);
         let path = format!(
             "/{}/system/signature/{}",
@@ -227,7 +257,7 @@ mod tests {
         let mut included: BTreeMap<Hash, Entity> = BTreeMap::new();
         included.insert(sig.content_hash, sig);
 
-        let n = ingest_envelope_signatures(&included, cs.as_ref(), li.as_ref()).unwrap();
+        let n = ingest_envelope_signatures(None, &included, cs.as_ref(), li.as_ref()).unwrap();
         assert_eq!(
             n, 1,
             "Ed448 signature MUST bind (was silently dropped pre-fix)"
@@ -257,8 +287,8 @@ mod tests {
         let sig_entity = build_signed(Hash::zero(), &kp, id_hash);
         let mut included: BTreeMap<Hash, Entity> = BTreeMap::new();
         included.insert(sig_entity.content_hash, sig_entity);
-        ingest_envelope_signatures(&included, cs.as_ref(), li.as_ref()).unwrap();
-        let n2 = ingest_envelope_signatures(&included, cs.as_ref(), li.as_ref()).unwrap();
+        ingest_envelope_signatures(None, &included, cs.as_ref(), li.as_ref()).unwrap();
+        let n2 = ingest_envelope_signatures(None, &included, cs.as_ref(), li.as_ref()).unwrap();
         assert_eq!(n2, 0, "idempotent re-run binds nothing new");
     }
 
@@ -274,7 +304,7 @@ mod tests {
         let mut included: BTreeMap<Hash, Entity> = BTreeMap::new();
         included.insert(id_hash, id_entity);
         included.insert(sig_entity.content_hash, sig_entity);
-        let n = ingest_envelope_signatures(&included, cs.as_ref(), li.as_ref()).unwrap();
+        let n = ingest_envelope_signatures(None, &included, cs.as_ref(), li.as_ref()).unwrap();
         assert_eq!(n, 1);
         // Identity entity is now in the content store.
         assert!(cs.get(&id_hash).is_some());
@@ -307,7 +337,77 @@ mod tests {
         let sig_entity = build_signed(target, &kp, id_hash);
         let mut included: BTreeMap<Hash, Entity> = BTreeMap::new();
         included.insert(sig_entity.content_hash, sig_entity);
-        let err = ingest_envelope_signatures(&included, cs.as_ref(), li.as_ref()).unwrap_err();
+        let err =
+            ingest_envelope_signatures(None, &included, cs.as_ref(), li.as_ref()).unwrap_err();
         assert!(matches!(err, IngestError::SignaturePathConflict { .. }));
+    }
+
+    /// §6.5 / 0.8.3.18 `[MUST]` — **the envelope's own signature is not
+    /// ingested**, in the content store or the tree, and **a second signature
+    /// in the same envelope still is.**
+    ///
+    /// The control is the whole test. A skip keyed on anything coarser than
+    /// `target == root.content_hash` — "skip the first signature", "skip when
+    /// `included.len() == 1`" — passes the negative half and silently stops
+    /// binding the capability signatures every cross-peer chain resolves
+    /// through (§3.5 invariant pointer), which is a verification failure at the
+    /// far peer and reads as a capability defect. So both halves are asserted
+    /// against one envelope, with one signer, differing only in `target`.
+    #[test]
+    fn the_envelopes_own_signature_is_not_bound_and_an_included_cap_signature_still_is() {
+        let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let kp = Keypair::from_seed([46u8; 32]);
+        let id_entity = kp.peer_entity().unwrap();
+        let id_hash = id_entity.content_hash;
+        cs.put(id_entity).unwrap();
+
+        // The root of the envelope being ingested, and a second entity in it
+        // that an onward chain WOULD dereference (a capability token's hash).
+        let root = Entity::new(
+            "system/protocol/execute",
+            to_ecf(&Value::Map(vec![(text("operation"), text("put"))])),
+        )
+        .unwrap();
+        let root_hash = root.content_hash;
+        let cap_hash = Hash::zero();
+        assert_ne!(root_hash, cap_hash);
+
+        let own_sig = build_signed(root_hash, &kp, id_hash);
+        let cap_sig = build_signed(cap_hash, &kp, id_hash);
+        let own_sig_hash = own_sig.content_hash;
+        let cap_sig_hash = cap_sig.content_hash;
+        let mut included: BTreeMap<Hash, Entity> = BTreeMap::new();
+        included.insert(own_sig_hash, own_sig);
+        included.insert(cap_sig_hash, cap_sig);
+
+        let n = ingest_envelope_signatures(Some(root_hash), &included, cs.as_ref(), li.as_ref())
+            .unwrap();
+        assert_eq!(n, 1, "exactly one of the two signatures binds");
+
+        let own_path = format!(
+            "/{}/system/signature/{}",
+            kp.peer_id(),
+            hex_segment(&root_hash)
+        );
+        let cap_path = format!(
+            "/{}/system/signature/{}",
+            kp.peer_id(),
+            hex_segment(&cap_hash)
+        );
+        assert!(
+            li.get(&own_path).is_none(),
+            "0.8.3.18: the envelope's own signature MUST NOT be bound in the tree"
+        );
+        assert!(
+            !cs.has(&own_sig_hash),
+            "0.8.3.18: ...nor persisted in the content store — 'skipped in the \
+             content store and the tree alike'"
+        );
+        assert!(
+            li.get(&cap_path).is_some(),
+            "control: every OTHER signature in `included` is ingested as before"
+        );
+        assert!(cs.has(&cap_sig_hash), "control: and is persisted");
     }
 }

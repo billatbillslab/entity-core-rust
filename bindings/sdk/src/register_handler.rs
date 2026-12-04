@@ -7,7 +7,9 @@
 //! Write order (§11.5.1, post-normalization):
 //! 1. Interface entity at `/{pid}/system/handler/{bare}` — public contract.
 //! 2. Handler entity at `/{pid}/{bare}` — dispatch target with `interface` path ref.
-//! 3. Grant at `/{pid}/system/capability/grants/{bare}` (if `internal_scope` set).
+//! 3. Grant at `/{pid}/system/capability/grants/{bare}` — **always** (§6.8;
+//!    0.8.3.13). An absent `internal_scope` is an EMPTY `grants` array, never an
+//!    absent grant: the second means *not dispatched*.
 //! 4. Dispatch index entry.
 //!
 //! `RegisteredHandler::close` (also `impl Drop`) reverses the order:
@@ -131,7 +133,9 @@ pub struct RegisteredHandler {
     pattern: String,
     /// Qualified interface path: `/{peer_id}/system/handler/{bare_pattern}`.
     interface_path: String,
-    /// Qualified grant path — `Some` only if `internal_scope` was set.
+    /// Qualified grant path. Always `Some` since 0.8.3.13 — a handler is
+    /// registered WITH a grant or it is not dispatchable (§6.8). The `Option`
+    /// survives because `close` reverses whatever was written.
     grant_path: Option<String>,
     peer_handler_registry: Arc<HandlerRegistry>,
     location_index: Arc<dyn LocationIndex>,
@@ -147,6 +151,12 @@ impl RegisteredHandler {
     /// The qualified interface entity path.
     pub fn interface_path(&self) -> &str {
         &self.interface_path
+    }
+
+    /// The qualified handler-grant path. Always present since 0.8.3.13 — see the
+    /// field's doc.
+    pub fn grant_path(&self) -> Option<&str> {
+        self.grant_path.as_deref()
     }
 
     /// Explicit close. Idempotent — safe to call more than once; second
@@ -320,28 +330,41 @@ impl PeerContext {
         };
         index.set(&handler_path, handler_hash);
 
-        // 3. Grant — only if internal_scope declared. Absent scope means the
-        //    handler explicitly cannot call other handlers from its body (§11.5.3).
-        let grant_written = if let Some(scope) = &spec.internal_scope {
-            match write_handler_grant(
-                scope.clone(),
-                peer.keypair().as_ed25519().expect(
-                    "entity-sdk peers are Ed25519-only (Ed448 backends use core PeerBuilder)",
-                ),
-                &store,
-                &index,
-                &grant_path,
-            ) {
-                Ok(()) => true,
-                Err(e) => {
-                    index.remove(&handler_path);
-                    index.remove(&interface_path);
-                    return Err(internal_err(e));
-                }
-            }
-        } else {
-            false
-        };
+        // 3. Grant — **always**, and an absent `internal_scope` is an EMPTY
+        //    `grants` array rather than no grant `[MUST]` (§6.8; 0.8.3.13).
+        //
+        // ⚠ **These are two different states and this site used to encode the
+        // first as the second.** §6.8: *"Empty grants are valid. A grant with an
+        // empty `grants` array (no scope entries) is a valid, signed grant for a
+        // pure-functional handler. The handler is registered, the grant is
+        // present and verified, but the handler has no impure authority."* That
+        // is how *this handler cannot call other handlers* is written down. The
+        // ABSENCE of a grant means something else entirely — §6.8's dispatch-time
+        // validation refuses a handler with no grant `403 permission_denied` and
+        // does not invoke it — so a pure-functional handler registered here was
+        // registered un-dispatchable.
+        //
+        // It read as correct for as long as the dispatcher had a fall-through:
+        // `ctx.handler_grant` was simply `None` and a compiled body ran anyway.
+        // Landing `0.8.3.13`'s fail-closed refusal in `connection.rs` is what
+        // surfaced it, and it surfaced as eleven red SDK tests — `register_handler`,
+        // every `subscription` row, and `follow` — i.e. the entire SDK handler
+        // surface, not an edge case.
+        let scope = spec.internal_scope.clone().unwrap_or_default();
+        if let Err(e) = write_handler_grant(
+            scope,
+            peer.keypair()
+                .as_ed25519()
+                .expect("entity-sdk peers are Ed25519-only (Ed448 backends use core PeerBuilder)"),
+            &store,
+            &index,
+            &grant_path,
+        ) {
+            index.remove(&handler_path);
+            index.remove(&interface_path);
+            return Err(internal_err(e));
+        }
+        let grant_written = true;
 
         // 4. Dispatch index — final step. If this failed we would compensate
         //    the tree writes, but `HandlerRegistry::register` is infallible
@@ -498,9 +521,31 @@ fn write_handler_grant(
     ]));
     let sig_entity =
         Entity::new(entity_entity::TYPE_SIGNATURE, sig_data).map_err(|e| e.to_string())?;
-    content_store.put(sig_entity).map_err(|e| e.to_string())?;
+    let sig_hash = content_store.put(sig_entity).map_err(|e| e.to_string())?;
 
     location_index.set(grant_path, cap_hash);
+
+    // ⛔ **Bind the signature at the §3.5 invariant-pointer path, or the grant is
+    // unloadable `[MUST]`** (§6.8 check 3; v7.74 §3.4 CONVERGENT).
+    //
+    // `load_local_handler_grant` verifies the grant's signature by looking it up
+    // at `system/signature/{grant_hash}` — the tree path — and treats a grant
+    // whose signature it cannot find there as *failing validation*, which §6.8
+    // says is *"treated identically to a missing grant."* This function put the
+    // signature in the content store and bound it nowhere, so **every grant the
+    // SDK has ever written failed §6.8 validation at dispatch time** and arrived
+    // at the handler as `None`.
+    //
+    // Invisible until now for the same reason as the empty-grant conflation above:
+    // the dispatcher ignored `None` and dispatched anyway, so the only observable
+    // consequence was that an SDK handler's sub-dispatches ran with no ceiling.
+    // This mirrors `create_handler_grant` in `core/peer`, which has always bound
+    // both — the two writers of the same tree shape had diverged, and only one of
+    // them was exercised by a dispatch that checked.
+    location_index.set(
+        &entity_hash::invariant_signature_path(keypair.peer_id().as_str(), &cap_hash),
+        sig_hash,
+    );
     Ok(())
 }
 
@@ -552,17 +597,54 @@ mod tests {
         assert_eq!(handle.interface_path(), iface_path);
     }
 
+    /// §6.8 `[MUST]` (0.8.3.13) — a handler with **no `internal_scope`** gets a
+    /// grant with an **empty `grants` array**, not no grant.
+    ///
+    /// This test asserted the opposite until 0.8.3.13, and the assertion was the
+    /// defect rather than the detector of one: *"no impure authority"* and *"no
+    /// grant"* are different states, and §6.8 gives the second one a refusal —
+    /// *"If absent → 403 `permission_denied`"*, with no dispatch. Registering a
+    /// pure-functional handler without a grant registered it un-dispatchable; it
+    /// only worked because the dispatcher had a fall-through, which 0.8.3.13
+    /// closes.
     #[test]
-    fn register_handler_without_internal_scope_skips_grant() {
+    fn register_handler_without_internal_scope_still_writes_an_empty_grant() {
         let ctx = make_peer_context();
         let pid = ctx.peer_id().to_string();
-        let _h = ctx
+        let h = ctx
             .register_handler(basic_spec("app/test/nogr"), noop_body())
             .expect("register should succeed");
         let grant_path = format!("/{}/system/capability/grants/app/test/nogr", pid);
+        assert_eq!(
+            h.grant_path(),
+            Some(grant_path.as_str()),
+            "the registration reports the grant it wrote"
+        );
+        let grant = ctx
+            .store()
+            .get(&grant_path)
+            .expect("§6.8: the grant is PRESENT — an absent one is not dispatched");
+        let token = entity_capability::CapabilityToken::from_entity(&grant)
+            .expect("the grant decodes as a capability token");
         assert!(
-            ctx.store().get(&grant_path).is_none(),
-            "no grant without internal_scope"
+            token.grants.is_empty(),
+            "and it carries NO scope entries — that is how 'this handler has no \
+             impure authority' is written down (§6.8 'Empty grants are valid'). A \
+             wildcard here would be the opposite error: silently granting a \
+             pure-functional handler the run of the peer"
+        );
+
+        // And the dispatcher can actually LOAD it: the detached signature is
+        // bound at the §3.5 invariant-pointer path, which this writer omitted for
+        // its whole history — so every grant it wrote failed §6.8 check 3 and
+        // arrived at the handler as `None`.
+        let sig_path = entity_hash::invariant_signature_path(&pid, &grant.content_hash);
+        assert!(
+            ctx.store().get(&sig_path).is_some(),
+            "§6.8 check 3 / v7.74 §3.4: `load_local_handler_grant` finds the \
+             signature at the TREE path, not in the content store. A grant whose \
+             signature is bound nowhere fails validation, and §6.8 treats that \
+             identically to a missing grant"
         );
     }
 

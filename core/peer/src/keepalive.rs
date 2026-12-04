@@ -1,9 +1,28 @@
 //! EXTENSION-NETWORK §5 — application-level keepalive (Amendment 12
 //! rung 2; completes the §A3 liveness floor with rung 1).
 //!
-//! One loop per pooled outbound connection (spawned when the fresh
-//! endpoint wins its pool slot; the loop exits when the endpoint loses
-//! its binding). Each tick (§5.4): skip the ping when the connection
+//! ⛔ **§5.0 `[MUST]` (`EXTENSION-NETWORK` 1.12) — BOTH ends run the loop.**
+//! *"A peer MUST run §5.4's keepalive loop on every established connection it
+//! holds open on a full-duplex transport — inbound or outbound, whichever side
+//! dialed it — from the moment the connection is established for as long as it
+//! holds it."* The loop is owed **for holding the connection, not for using
+//! it**, so whether this peer also reuses an accepted connection for its own
+//! outbound dispatch is irrelevant to the obligation.
+//!
+//! **The accepting end used to run none, and that was the defect rather than
+//! an alternative design.** The reasoning it rested on — *the serve loop sees
+//! an inbound connection die as a read error* — is true only of a counterpart
+//! that closes. A counterpart that **stops without closing** (a dropped NAT
+//! mapping, a frozen host, a stalled event loop) produces no read error on an
+//! idle connection, so this end's `system/peer/status/{peer}` — which is its
+//! own view — stayed `connected` forever, §5.4a's escalation was never opened,
+//! and §4.1's reconnect never fired. §9.2 (*"The responder detects connection
+//! loss via keepalive failure (§5)"*) relies on this.
+//!
+//! One loop per **binding** — a pooled outbound endpoint or a registered
+//! inbound one ([`Role`]) — spawned when the endpoint takes its slot; the loop
+//! exits when the endpoint stops being the binding for that peer. Each tick
+//! (§5.4): skip the ping when the connection
 //! exchanged messages within the last interval (§12.2 adaptive
 //! suppression — any successful exchange resets the missed counter);
 //! otherwise EXECUTE `ping` on `system/protocol/connect` (§5.1) with a
@@ -49,10 +68,8 @@
 //! demotion, the demotion's evidence — the last moment we actually
 //! heard from the peer), never a cadence refresh.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
-use entity_crypto::IdentityKeypair;
 use entity_hash::Hash;
 use entity_store::{ContentStore, LocationIndex};
 
@@ -64,7 +81,7 @@ use crate::peer_status::PEER_STATUS_REASON_KEEPALIVE_MISS;
 use crate::peer_status::{
     PeerStatusData, PEER_STATUS_CONNECTED, PEER_STATUS_DISCONNECTED, PEER_STATUS_SUSPECT,
 };
-use crate::remote::{send_execute, RemoteEndpoint, RemoteState};
+use crate::remote::{RemoteEndpoint, RemoteState};
 use crate::PeerShared;
 
 /// §2.3 keepalive configuration (spec defaults; §12.4 makes effective
@@ -91,6 +108,58 @@ impl Default for KeepaliveConfig {
             enabled: true,
         }
     }
+}
+
+/// Which binding this loop watches — the two registries `RemoteState` keeps
+/// (§6.5.1b's dial/accept asymmetry), not two behaviours.
+///
+/// §5.0 makes the loop identical on both: *"inbound or outbound, whichever side
+/// dialed it."* All this selects is **which map the loop re-reads each tick to
+/// decide whether it is still the binding** — `conns` for a dialed connection,
+/// `inbound` for an accepted one. A loop that checked only `conns` would exit on
+/// its first tick when spawned for an accepted connection, which is the shape a
+/// naive "just call `spawn_keepalive` there too" produces: silently no loop, and
+/// indistinguishable from the bug it was meant to fix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// This peer dialed; the endpoint is the pooled outbound binding.
+    Dialed,
+    /// The counterpart dialed; the endpoint is the registered
+    /// `InboundReentryEndpoint` for this accepted connection (§6.11(b)).
+    Accepted,
+}
+
+/// §5.0 `[SHOULD]` — draw each sleep uniformly at random from
+/// `[0.75 × interval_ms, interval_ms]`.
+///
+/// **Why it is not cosmetic.** Two loops started together at establishment —
+/// which is exactly what both-ends keepalive produces — stay in lockstep
+/// forever on a fixed interval, so each tick has both ends pinging within
+/// microseconds of each other and the idle cost is two pings per interval
+/// indefinitely. Jitter makes them drift apart, after which the end that wakes
+/// shortly **after** answering the other's ping observes recent activity (§5.4)
+/// and sends nothing: *"typically one per interval in total once the two loops
+/// have desynchronized."*
+///
+/// **The detection bound is unchanged** (`interval_ms × max_missed +
+/// timeout_ms`, §5.4.1) — jitter only ever *shortens* a sleep, so a missed-pong
+/// escalation cannot be pushed out past the envelope §A3 promises a consumer.
+/// **The floor is clamped to 1ms for any non-zero interval**, because the
+/// arithmetic floor is not: `0.75 × 1ms` truncates to 0 in integer milliseconds,
+/// and a zero-length sleep is a hot loop — a worse failure than a cadence that is
+/// one millisecond off. The clamp cannot push a draw above `interval_ms` (it only
+/// raises a floor that is already below it), so the upper bound the detection
+/// envelope depends on is untouched.
+fn jittered_interval_ms(interval_ms: u64) -> u64 {
+    if interval_ms == 0 {
+        return 0;
+    }
+    let floor = (interval_ms.saturating_mul(3) / 4).max(1);
+    let span = interval_ms.saturating_sub(floor);
+    if span == 0 {
+        return interval_ms;
+    }
+    floor + (rand::random::<u64>() % (span + 1))
 }
 
 /// Cross-platform sleep (native tokio timer / WASM gloo timer).
@@ -130,7 +199,6 @@ struct KeepaliveCtx {
     endpoint: Weak<dyn RemoteEndpoint>,
     content_store: Arc<dyn ContentStore>,
     location_index: Arc<dyn LocationIndex>,
-    keypair: IdentityKeypair,
     local_peer_id: String,
     peer_id: String,
     /// The remote's `system/peer` content hash — the positional key of
@@ -138,17 +206,22 @@ struct KeepaliveCtx {
     /// alive, because the §5.4a escalation writes status precisely when
     /// the endpoint is gone and cannot be asked for it.
     remote_identity_hash: Hash,
+    /// Which registry holds this loop's binding (§6.5.1b). See [`Role`].
+    role: Role,
     cfg: KeepaliveConfig,
 }
 
 impl KeepaliveCtx {
-    /// Upgrade the weak pair and confirm `endpoint` is still the pooled
-    /// outbound binding for `peer_id`. `None` ⇒ the loop must exit (peer
+    /// Upgrade the weak pair and confirm `endpoint` is still the binding for
+    /// `peer_id` **in its own registry**. `None` ⇒ the loop must exit (peer
     /// dropped, endpoint dropped, or binding replaced/evicted).
     fn live_binding(&self) -> Option<(Arc<RemoteState>, Arc<dyn RemoteEndpoint>)> {
         let pool = self.pool.upgrade()?;
         let endpoint = self.endpoint.upgrade()?;
-        let bound = pool.get(&self.peer_id)?;
+        let bound = match self.role {
+            Role::Dialed => pool.get(&self.peer_id)?,
+            Role::Accepted => pool.get_inbound(&self.peer_id)?,
+        };
         if !Arc::ptr_eq(&bound, &endpoint) {
             return None;
         }
@@ -156,14 +229,28 @@ impl KeepaliveCtx {
     }
 }
 
-/// Spawn the §5 keepalive loop for a freshly-pooled outbound endpoint.
-/// Call ONLY for the endpoint that won its pool slot (the race loser's
-/// endpoint is dropped and must not ping); the loop exits by itself
-/// when the endpoint stops being the pooled binding for `peer_id`.
+/// Spawn the §5 keepalive loop for one freshly-bound endpoint — **the dialed
+/// and the accepted case alike (§5.0; `EXTENSION-NETWORK` 1.12)**.
+///
+/// For [`Role::Dialed`] call ONLY for the endpoint that won its pool slot (the
+/// race loser's endpoint is dropped and must not ping). For [`Role::Accepted`]
+/// call at `register_inbound`, once the handshake has established. Either way
+/// the loop exits by itself when the endpoint stops being the binding for
+/// `peer_id` in its registry.
+///
+/// **`http` is not a caller of this `[MUST]` (§5.0).** On a half-duplex-per-
+/// connection transport the accepting end cannot send a request on the
+/// connection it accepted, so *"the loop is run by the end that originates
+/// requests on it, and the accepting end runs none on that connection"*;
+/// `http-poll` has no session and carries no EXECUTE, so neither end runs one.
+/// This is why the accepted-side call site is `connection::handle_connection` —
+/// the stream-transport accept loop — and not a shared dispatch entry point that
+/// the http session path also reaches.
 pub(crate) fn spawn_keepalive(
     shared: &PeerShared,
     peer_id: String,
     endpoint: &Arc<dyn RemoteEndpoint>,
+    role: Role,
 ) {
     if !shared.config.keepalive.enabled {
         return;
@@ -173,13 +260,47 @@ pub(crate) fn spawn_keepalive(
         endpoint: Arc::downgrade(endpoint),
         content_store: shared.content_store.clone(),
         location_index: shared.location_index.clone(),
-        keypair: shared.keypair.clone_identity(),
         local_peer_id: shared.peer_id.as_str().to_string(),
         peer_id,
         remote_identity_hash: endpoint.remote_identity_hash(),
+        role,
         cfg: shared.config.keepalive.clone(),
     };
     crate::runtime::spawn(keepalive_loop(ctx));
+}
+
+/// §5.4 adaptive suppression — *"Any successful message exchange in the last
+/// `interval_ms` suppresses the ping and resets the missed counter"* — with the
+/// exclusion that sentence carries.
+///
+/// ⛔ **A loop's own ping is NOT activity for that loop `[MUST]` (§5.4).** *"A
+/// ping proves liveness only at the instant it is answered, and counting it
+/// would let the end that pings skip every other tick — so the end that pings
+/// keeps its cadence, and the other end, observing those pings, stays silent."*
+///
+/// `own_ping_mark` is the value `last_activity_ms` held immediately after this
+/// loop's own last ping. Every successful dispatch stamps `last_activity_ms`,
+/// and this loop's ping is one of them, so without the `!=` the loop reads its
+/// own pong back as traffic.
+///
+/// **The exclusion is load-bearing only once the sleep is jittered, which is why
+/// the two landed together.** On a fixed interval `now - last_activity` came out
+/// a hair ABOVE `interval_ms` and the suppression missed by luck; a jittered
+/// sleep is `≤ interval_ms` by construction, so EVERY tick would have suppressed
+/// and the loop would have gone permanently silent after its first ping — a
+/// keepalive that stops pinging, which is worse than the gap §5.0 closes.
+///
+/// An **inbound** ping this peer answered is activity and does suppress — §5.4
+/// names it explicitly — and reaches this through a stamp the loop did not make.
+fn should_suppress_ping(
+    last_activity_ms: u64,
+    own_ping_mark: u64,
+    now: u64,
+    interval_ms: u64,
+) -> bool {
+    last_activity_ms != 0
+        && last_activity_ms != own_ping_mark
+        && now.saturating_sub(last_activity_ms) < interval_ms
 }
 
 /// §5.4 `keepalive_loop`.
@@ -187,9 +308,11 @@ async fn keepalive_loop(ctx: KeepaliveCtx) {
     let cfg = ctx.cfg.clone();
     let mut missed: u32 = 0;
     let mut sequence: u64 = 0;
+    // The stamp this loop's own last ping left — see `should_suppress_ping`.
+    let mut own_ping_mark: u64 = 0;
 
     loop {
-        sleep_ms(cfg.interval_ms).await;
+        sleep_ms(jittered_interval_ms(cfg.interval_ms)).await;
 
         // The loop's own no-clobber discipline: only the current pooled
         // binding pings and writes liveness. Peer dropped or binding
@@ -215,8 +338,10 @@ async fn keepalive_loop(ctx: KeepaliveCtx) {
         // any successful exchange resets the missed counter. Observed
         // activity is impl-internal freshness only (§A4) — the tree
         // entity is written solely on a suspect→connected recovery.
+        //
+        // The predicate carries §5.4's exclusion — see `should_suppress_ping`.
         let last_activity = endpoint.last_activity_ms();
-        if last_activity != 0 && now_ms().saturating_sub(last_activity) < cfg.interval_ms {
+        if should_suppress_ping(last_activity, own_ping_mark, now_ms(), cfg.interval_ms) {
             missed = 0;
             recover_connected(&ctx, &endpoint, last_activity);
             continue;
@@ -225,6 +350,9 @@ async fn keepalive_loop(ctx: KeepaliveCtx) {
         sequence += 1;
         if ping(&ctx, &endpoint, sequence, cfg.timeout_ms).await {
             missed = 0;
+            // Read the stamp our own ping just left, so the next tick can tell
+            // it apart from somebody else's traffic.
+            own_ping_mark = endpoint.last_activity_ms();
             recover_connected(&ctx, &endpoint, now_ms());
             continue;
         }
@@ -403,6 +531,38 @@ fn escalate_unbound_suspect(ctx: &KeepaliveCtx) -> bool {
 
 /// One §5.1 ping EXECUTE with a `timeout_ms` deadline. Returns whether
 /// the peer demonstrated protocol-liveness (any response arrived).
+///
+/// ⛔ **The ping is sent as a BARE connect-path EXECUTE — no `author`, no
+/// `capability` `[MUST]` (§4.2; §3.3's connect exception).** Connect is
+/// pre-authorized *"in any connection state — before and after establishment"*,
+/// and the exception *"exempts the path from carrying `author` and
+/// `capability`"*. So the canonical shape of a `ping` is the bare one, and the
+/// authenticated form this function used to send was an accident of routing it
+/// through `send_execute`.
+///
+/// **It was not a harmless accident, and §5.0 is what made it fatal.**
+/// `send_execute` resolves an **originating capability** and refuses locally
+/// when the endpoint holds none. On an ACCEPTED connection that capability is
+/// the §6.5 reciprocal grant the dialer mints for us after channel-open — and a
+/// dialer that never mints one (every `perform_connect` caller: `srflx.rs`'s
+/// reflexive probes, `carrier.rs`'s signaling carrier, any conformance client)
+/// leaves the acceptor permanently unable to **construct** its ping. Every tick
+/// then failed before a byte left the host, counted as a miss, and after
+/// `max_missed` the acceptor demoted and EVICTED a connection that was alive,
+/// readable and writable in both directions.
+///
+/// That is a failure the §5.0 unit introduced and nothing in the ruling warns
+/// about: the loop was the new part, and the ping it reused had been correct for
+/// as long as only dialers ran it. Measured by
+/// `a12_a_context_free_dialer_answers_the_acceptors_ping`, which reddened at
+/// `disconnected` / `keepalive-miss` against a healthy connection.
+///
+/// One shape for both roles, rather than a bare form for acceptors and an
+/// authenticated one for dialers: a conditional here would mean the two roles
+/// send different bytes for one operation, and the cohort already has the
+/// unauthenticated form as the measured one (`entity-core-go`'s
+/// `pingServedOnceEstablished` control pings unauthenticated, and 0.8.2.6 is why
+/// we serve it).
 async fn ping(
     ctx: &KeepaliveCtx,
     endpoint: &Arc<dyn RemoteEndpoint>,
@@ -423,20 +583,15 @@ async fn ping(
     let Ok(params) = entity_entity::Entity::new("system/network/ping", data) else {
         return false;
     };
+    // The fully-qualified §4.3 spelling, which is what an established peer uses.
     let uri = format!("/{}/{}", ctx.peer_id, entity_protocol::CONNECT_PATH);
-    let no_chain = HashMap::new();
-    let sent = send_execute(
-        endpoint.as_ref(),
-        &ctx.keypair,
-        &uri,
-        "ping",
-        &params,
-        None,
-        None,
-        None,
-        &no_chain,
-        None,
-    );
+    let request_id = endpoint.next_request_id();
+    let Ok(execute) = entity_protocol::build_connect_execute_at(&uri, &request_id, "ping", &params)
+    else {
+        return false;
+    };
+    let frame = entity_wire::encode_envelope(&entity_entity::Envelope::new(execute));
+    let sent = endpoint.dispatch_raw(request_id, frame);
     match with_deadline(timeout_ms, sent).await {
         Some(Ok(resp)) => {
             if resp.status != 200 {
@@ -513,5 +668,87 @@ pub(crate) fn last_seen_snapshot(endpoint: &dyn RemoteEndpoint) -> Option<u64> {
     match endpoint.last_activity_ms() {
         0 => None,
         ms => Some(ms),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// §5.0 `[SHOULD]` — every sleep is drawn from `[0.75 × interval, interval]`,
+    /// and the **upper** bound is the half that matters for conformance.
+    ///
+    /// *"jitter only shortens a sleep"*, which is what leaves §5.4.1's detection
+    /// envelope (`interval_ms × max_missed + timeout_ms`) intact — the bound §A3
+    /// promises a consumer it may rely on. A draw that ever exceeded `interval_ms`
+    /// would push a missed-pong escalation out past that envelope, silently, on
+    /// some runs and not others.
+    #[test]
+    fn jitter_stays_inside_the_section_5_0_window() {
+        for interval in [1_000u64, 30_000, 7] {
+            let floor = interval * 3 / 4;
+            for _ in 0..512 {
+                let drawn = jittered_interval_ms(interval);
+                assert!(
+                    drawn >= floor && drawn <= interval,
+                    "§5.0: a sleep of {drawn}ms is outside [{floor}, {interval}]"
+                );
+            }
+        }
+        // A degenerate interval must still produce a usable sleep rather than 0:
+        // a zero-length sleep is a hot loop, which is a worse failure than a
+        // cadence that is one millisecond off. `0.75 × 1ms` truncates to 0 in
+        // integer milliseconds, so the floor is clamped.
+        assert_eq!(jittered_interval_ms(0), 0, "zero in, zero out — no panic");
+        assert_eq!(
+            jittered_interval_ms(1),
+            1,
+            "a 1ms interval must never sleep 0ms — the arithmetic floor truncates \
+             to 0 and that is a hot loop"
+        );
+        for _ in 0..512 {
+            assert!(jittered_interval_ms(2) >= 1, "nor a 2ms one");
+        }
+    }
+
+    /// ⛔ §5.4 `[MUST]` — **a loop's own ping is not activity for that loop**, and
+    /// an inbound ping this peer answered is.
+    ///
+    /// The four rows are the whole rule, and three of them are what a naive
+    /// `now - last_activity < interval` test gets wrong once the sleep is
+    /// jittered. Row 2 is the defect: it is the state the loop is in on **every**
+    /// tick after its first successful ping, so a peer that suppresses there pings
+    /// exactly once and then goes quiet for the life of the connection — while
+    /// reporting itself as running a keepalive.
+    #[test]
+    fn a_loops_own_ping_is_not_activity_for_that_loop() {
+        const INTERVAL: u64 = 1_000;
+        // Row 1 — nothing has ever happened: ping.
+        assert!(
+            !should_suppress_ping(0, 0, 5_000, INTERVAL),
+            "no recorded activity → ping (the always-ping path for endpoints that \
+             do not track activity at all)"
+        );
+        // Row 2 — the only activity is our OWN last ping, well inside the
+        // interval: ping anyway. This is the row.
+        assert!(
+            !should_suppress_ping(4_800, 4_800, 5_000, INTERVAL),
+            "§5.4: our own pong is not activity for this loop — suppressing here \
+             'would let the end that pings skip every other tick', and under a \
+             jittered sleep it skips EVERY tick"
+        );
+        // Row 3 — somebody else's traffic inside the interval: suppress. Includes
+        // an inbound ping this end answered, which §5.4 names explicitly.
+        assert!(
+            should_suppress_ping(4_800, 1_000, 5_000, INTERVAL),
+            "§5.4: a successful exchange this loop did not make — an answered \
+             inbound ping, or ordinary traffic — DOES suppress"
+        );
+        // Row 4 — somebody else's traffic, but stale: ping. Without this row the
+        // suppression has no time bound and an idle connection is never probed.
+        assert!(
+            !should_suppress_ping(1_000, 500, 5_000, INTERVAL),
+            "activity older than one interval does not suppress"
+        );
     }
 }

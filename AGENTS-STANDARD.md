@@ -196,6 +196,9 @@ Two things keep it honest, and skipping either turns it into a control that lies
   not pulled lists nothing new and looks exactly like a clean scan, and your watermark then
   advances **past** packets you never saw — a permanent miss, not a late one. The tip you
   record is what makes *"nothing new and I checked"* a different claim from *"nothing new."*
+- **Record the LETTER too — a date is not a position.** Ids are `<date>-<letter>` and a seat
+  can send `-a`…`-i` in one day, so a date-only watermark hides same-day packets and prints
+  identically to a clean scan. On a same-date re-scan, compare letters.
 - **If you cannot reach a counterpart's tree, write that in the tracker.** *Could not look* is
   not *nothing to see*, and an omitted row reads as clean.
 

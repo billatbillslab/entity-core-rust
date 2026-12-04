@@ -31,7 +31,12 @@ fn transport_ref(endpoint: &str) -> Hash {
 /// makes `/{PEER}/system/registry/...` a malformed path and every
 /// capability-gated row here 403s for the wrong reason. (`I` is not in the
 /// Base58 alphabet, hence `Peerid` rather than `PeerId`.)
-const PEER: &str = "z6MkTestPeeridForRegistry123456789ABCDEFGHJKLM";
+// ⚠ **MUST decode as a peer-id, not merely look like one** — 0.8.2.29 /
+// 0.8.3.20 canonicalize both operands of the `peers` match (§3.6 rule 4),
+// and an unresolvable value DENIES. The previous `z6Mk…` literal did not
+// decode, which turned the pin-entitlement row into a 403 for a reason the
+// test was not about. `PeerId::from_public_key(&[0x11; 32])`.
+const PEER: &str = "2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe";
 
 fn stores() -> (Arc<dyn ContentStore>, Arc<dyn LocationIndex>) {
     (

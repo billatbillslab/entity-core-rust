@@ -244,6 +244,7 @@ pub fn parse_execute_response(envelope: &Envelope) -> Result<ParsedResponse, Pro
         result: result_entity.ok_or(ProtocolError::MissingField("result"))?,
         durability,
         included,
+        root_content_hash: envelope.root.content_hash,
     })
 }
 
@@ -291,4 +292,12 @@ pub struct ParsedResponse {
     /// CATCHUP §2: preserved on remote dispatch so the consumer reading the
     /// result back sees what an external caller would have seen.
     pub included: std::collections::HashMap<entity_hash::Hash, Entity>,
+    /// The content hash of the EXECUTE_RESPONSE **root** entity this was parsed
+    /// from. Retained for one reason: §6.5 ingestion MUST NOT bind a signature
+    /// whose `target` is the envelope's own root (0.8.3.18), and the ingest call
+    /// on the response surface needs the value to apply that rule. Without it
+    /// the response carrier silently keeps the behaviour the revision forbids,
+    /// because the root is consumed by this parse and nothing downstream can
+    /// re-derive it (`data` does not survive a decode — see `result` above).
+    pub root_content_hash: entity_hash::Hash,
 }

@@ -205,6 +205,37 @@ impl ComputeHandler {
         }
     }
 
+    /// `install` (§3.3).
+    ///
+    /// ⛔ **Every 403 this function emits is `capability_denied`, never
+    /// `permission_denied` `[MUST]` (`EXTENSION-COMPUTE` 3.34; 0.8.3.13; §6.6
+    /// item 2 as corrected by 0.8.3.17).** The two 403 codes were one code until
+    /// 0.8.3.13 split them by **whose** authority failed, and §6.6 item 2 now
+    /// names both: a **caller** whose capability does not cover the access is
+    /// `capability_denied`; `permission_denied` is reserved for **the handler's
+    /// own grant** being absent or failing §6.8 validation. Every refusal below
+    /// is the caller's — an uncovered read, handler, result write, write, or
+    /// data-hash hint — so emitting `permission_denied` here now collides with
+    /// the code the dispatcher uses for a fact about the operator's grant, which
+    /// is exactly the ambiguity the split removed.
+    ///
+    /// **The three absent-capability arms carry it too, and that is a reading,
+    /// not a transcription.** 3.34's pseudocode rules on an *uncovered* caller
+    /// and says nothing about an **absent, undecodable or unresolvable** one —
+    /// arch holds that half open (`ROUTING-2026-10-01-d` §2.3). It is still
+    /// decided here, because the alternative is decided too: `permission_denied`
+    /// on an absent caller capability asserts a fact about the handler's grant
+    /// that is not in evidence. A caller presenting nothing is covered by
+    /// nothing, so it is the same class as the five, and we refuse it **closed**
+    /// — which `0.8.3.17` has since made the general rule (`check_path_permission`
+    /// on a null or undecodable authority is `DENY`). Routed for confirmation.
+    ///
+    /// `embedded_cap_unauthorized` (the CP1 in-chain check) and `missing_author`
+    /// are **not** this class and are unchanged: the first is COMPUTE's own code
+    /// for a distinct fact and all three seats emit it conformantly
+    /// (`ROUTING-2026-10-01-e`), the second is not an authorization verdict.
+    /// Eval-time impure-op denial stays a **200** `compute/error{permission_denied}`
+    /// **value** (§3.19c) — a different surface, and the code there is correct.
     fn handle_install(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         // §3.3: Installation requires a caller capability — it becomes the
         // installation grant that authorizes all reactive re-evaluation.
@@ -222,21 +253,21 @@ impl ComputeHandler {
                         match entity_capability::CapabilityToken::from_entity(raw) {
                             Ok(token) => (token, Some(raw.clone())),
                             Err(_) => {
-                                let err = make_error_entity("permission_denied",
+                                let err = make_error_entity("capability_denied",
                                     "Install requires a valid caller capability (installation grant)");
                                 return Ok(HandlerResult::error(STATUS_FORBIDDEN, err));
                             }
                         }
                     } else {
                         let err = make_error_entity(
-                            "permission_denied",
+                            "capability_denied",
                             "Install requires a caller capability (installation grant)",
                         );
                         return Ok(HandlerResult::error(STATUS_FORBIDDEN, err));
                     }
                 } else {
                     let err = make_error_entity(
-                        "permission_denied",
+                        "capability_denied",
                         "Install requires a caller capability (installation grant)",
                     );
                     return Ok(HandlerResult::error(STATUS_FORBIDDEN, err));
@@ -402,7 +433,7 @@ impl ComputeHandler {
                 &self.local_peer_id,
             ) {
                 let err = make_error_entity(
-                    "permission_denied",
+                    "capability_denied",
                     &format!("Capability does not cover read: {}", path),
                 );
                 return Ok(HandlerResult::error(STATUS_FORBIDDEN, err));
@@ -422,7 +453,7 @@ impl ComputeHandler {
                 &self.local_peer_id,
             ) {
                 let err = make_error_entity(
-                    "permission_denied",
+                    "capability_denied",
                     &format!(
                         "Capability does not cover handler: {}.{}",
                         target.path, target.operation
@@ -444,7 +475,7 @@ impl ComputeHandler {
             &self.local_peer_id,
         ) {
             let err = make_error_entity(
-                "permission_denied",
+                "capability_denied",
                 &format!("Capability does not cover result write: {}", result_path),
             );
             return Ok(HandlerResult::error(STATUS_FORBIDDEN, err));
@@ -463,7 +494,7 @@ impl ComputeHandler {
                 &self.local_peer_id,
             ) {
                 let err = make_error_entity(
-                    "permission_denied",
+                    "capability_denied",
                     &format!("Capability does not cover write: {}", path),
                 );
                 return Ok(HandlerResult::error(STATUS_FORBIDDEN, err));
@@ -508,7 +539,7 @@ impl ComputeHandler {
                         &self.local_peer_id,
                     ) {
                         let err = make_error_entity(
-                            "permission_denied",
+                            "capability_denied",
                             &format!("Caller grant does not cover tree GET at: {}", hint_path),
                         );
                         return Ok(HandlerResult::error(STATUS_FORBIDDEN, err));
@@ -1117,7 +1148,13 @@ mod entity_native_tests {
     use entity_store::{ContentStore, LocationIndex, MemoryContentStore, MemoryLocationIndex};
     use std::collections::HashMap;
 
-    const TEST_PID: &str = "testpeer123456789ABCDEFGHJKLMNPQRSTUVWXYZabcde";
+    // ⚠ **MUST decode as a peer-id, not merely look Base58** — 0.8.2.29 /
+    // 0.8.3.20 canonicalize both operands of the `peers` match (§3.6 rule 4), and
+    // a value that does not decode is unresolvable, which DENIES. The previous
+    // literal here was readable and decoded to nothing; it reddened 13 rows for a
+    // reason none of them was about. This is
+    // `PeerId::from_public_key(&[0x11; 32])` — re-derive, never hand-edit.
+    const TEST_PID: &str = "2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe";
 
     fn wildcard_grant() -> entity_capability::CapabilityToken {
         entity_capability::CapabilityToken {
@@ -1535,6 +1572,119 @@ mod entity_native_tests {
     ///
     /// Exercises the path with `compute/lookup/tree` on a path the supplied
     /// capability does NOT cover — eval-time denial → `200 + compute/error`.
+    /// ⛔ **`EXTENSION-COMPUTE` 3.34 `[MUST]` — an uncovered caller at `install`
+    /// is `403 capability_denied`, never `permission_denied`.**
+    ///
+    /// The two 403 codes were one code until `0.8.3.13` split them by **whose**
+    /// authority failed, and `§6.6` item 2 (as corrected by `0.8.3.17`) now names
+    /// both in one sentence: the caller's is `capability_denied`, and
+    /// `permission_denied` is reserved for the **handler's own grant** being
+    /// absent or failing §6.8 validation. Every 403 `handle_install` emits is the
+    /// caller's, so `permission_denied` here asserted a fact about the operator's
+    /// installation that was not in evidence — and collides with the code the
+    /// dispatcher now uses for exactly that fact.
+    ///
+    /// **Row 2 is the one with no spec sentence behind it, and it is marked.**
+    /// 3.34 rules on an *uncovered* caller and says nothing about an **absent**
+    /// one; arch holds that half open (`ROUTING-2026-10-01-d` §2.3). We answer it
+    /// the same way, because the alternative is also an answer and this one is
+    /// the one that does not misattribute. Flagged in the packet, not silently
+    /// decided.
+    ///
+    /// Row 3 is the control: the eval surface is a different rule and does NOT
+    /// move — an impure-op denial during evaluation stays a **200** carrying
+    /// `compute/error{permission_denied}` as a propagated *value* (§3.19c), which
+    /// is what the test directly below this one asserts.
+    #[test]
+    fn install_refuses_an_uncovered_caller_with_capability_denied() {
+        let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+
+        // A trivial expression to install, and a path for it.
+        let expr = Entity::new(
+            "compute/lookup/tree",
+            entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+                "path" => entity_ecf::text("restricted/path")
+            }),
+        )
+        .unwrap();
+        let expr_h = cs.put(expr).unwrap();
+        let root = format!("/{}/app/work/installed", TEST_PID);
+        li.set(&root, expr_h);
+
+        let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string());
+        let resource = entity_capability::ResourceTarget {
+            targets: vec!["app/work/installed".to_string()],
+            exclude: vec![],
+        };
+
+        // Row 1 — a caller capability that is PRESENT and does not cover the
+        // expression's impure reads. This is 3.34's own subject.
+        let uncovering = entity_capability::CapabilityToken {
+            grants: vec![entity_capability::GrantEntry {
+                handlers: entity_capability::PathScope::new(vec!["system/compute".into()]),
+                resources: entity_capability::PathScope::new(vec!["app/work/installed".into()]),
+                operations: entity_capability::IdScope::new(vec!["install".into()]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            }],
+            granter: entity_capability::Granter::Single(Hash::compute("test", b"g")),
+            grantee: Hash::compute("test", b"grantee"),
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+        };
+        let mut ctx = make_handler_context("install");
+        ctx.resource_target = Some(resource.clone());
+        ctx.caller_capability = Some(uncovering);
+        let result = handler
+            .handle_install(&ctx)
+            .expect("handle_install returns");
+        assert_eq!(
+            result.status, 403,
+            "an uncovered caller at install is refused"
+        );
+        let data: ciborium::Value =
+            ciborium::from_reader(result.result.data.as_slice()).expect("decode error");
+        assert_eq!(
+            data_str(&data, "code").as_deref(),
+            Some("capability_denied"),
+            "COMPUTE 3.34: the CALLER's code. `permission_denied` is now the \
+             handler's-own-grant code (§6.8, §6.6 item 2) and emitting it here \
+             blames the operator's installation for the caller's scope"
+        );
+
+        // Row 2 — NO caller capability at all. Not 3.34's subject (it rules on an
+        // uncovered caller), so this is our reading: a caller presenting nothing
+        // is covered by nothing, it is refused CLOSED, and it carries the caller's
+        // code for the same reason row 1 does.
+        let mut ctx = make_handler_context("install");
+        ctx.resource_target = Some(resource);
+        ctx.caller_capability = None;
+        ctx.capability_hash = None;
+        let result = handler
+            .handle_install(&ctx)
+            .expect("handle_install returns");
+        assert_eq!(
+            result.status, 403,
+            "fail CLOSED on an absent capability — arch confirmed this half is \
+             ours to keep (`ROUTING-2026-10-01-b` §1 item 6: 'Your install fails \
+             closed on an absent cap — keep that')"
+        );
+        let data: ciborium::Value =
+            ciborium::from_reader(result.result.data.as_slice()).expect("decode error");
+        assert_eq!(
+            data_str(&data, "code").as_deref(),
+            Some("capability_denied"),
+            "and the code is the caller's. 0.8.3.17 has since made the general \
+             rule explicit — `check_path_permission` on a null or undecodable \
+             authority is DENY — which is this arm with the same reasoning"
+        );
+    }
+
     #[test]
     fn test_v319c_3_2_impure_op_permission_denied_during_eval_returns_200() {
         let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());

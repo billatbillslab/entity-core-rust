@@ -657,6 +657,82 @@ pub struct DecodedPeerId {
     pub digest: Vec<u8>,
 }
 
+/// What is wrong with a decoded peer-id's **form**, at the granularity §4.7's
+/// refusal order needs `[MUST]` (0.8.3.16).
+///
+/// `PeerId::validate` collapses three different facts into two error variants,
+/// and §4.7 gives them two different codes at two different steps:
+///
+/// - an unallocated or unimplemented `key_type` **or `hash_type`** is a
+///   **key-type fact** — step 7, `400 unsupported_key_type` (0.8.3.16: *"a
+///   `peer_id` with an unallocated or unimplemented `hash_type` → `400
+///   unsupported_key_type`; `invalid_request` only if it does not decode"*);
+/// - a digest whose length contradicts the `(key_type, hash_type)` pair it
+///   declares does not decode **as a peer-id of that form** — step 4
+///   **structure**, `400 invalid_request`.
+///
+/// So this is the classification the connect path dispatches on. It exists
+/// because the alternative — matching on an error's message text — is the shape
+/// that silently stops working, and because answering `invalid_request` for a
+/// `hash_type` tells an honest caller to fix a request whose only defect is a
+/// form this peer does not implement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerIdForm {
+    /// `(key_type, hash_type)` is a form this peer implements, and the digest
+    /// length matches it.
+    Supported,
+    /// The `key_type` varint names no allocated, implemented key type.
+    UnsupportedKeyType(u8),
+    /// The `key_type` is implemented but the `hash_type` is unallocated, or the
+    /// pair is one this peer does not implement (e.g. Ed448 in identity form —
+    /// §1.5 pins Ed448 to SHA-256-form). Carries the `hash_type`.
+    UnsupportedHashType(u8),
+    /// The form is implemented; the digest length is not the one it implies.
+    MalformedDigest { expected: usize, actual: usize },
+}
+
+impl DecodedPeerId {
+    /// Classify this decoded peer-id's `(key_type, hash_type, digest-length)`
+    /// form — **the single home of the accepted-form table** (§1.5; §4.7 step 7;
+    /// 0.8.3.16).
+    ///
+    /// Accepts BOTH identity- and SHA-256-form for Ed25519 (the §1.5 v7.65
+    /// Amendment 4 wire-acceptance carve-out); Ed448 and `0xFE` are SHA-256-form
+    /// only — Ed448's 57-byte key does not fit the identity form, and `0xFE` is a
+    /// fresh v7.66 allocation with no legacy decode parity to preserve.
+    pub fn classify_form(&self) -> PeerIdForm {
+        let kt = match KeyType::from_byte(self.key_type) {
+            Ok(k) => k,
+            Err(_) => return PeerIdForm::UnsupportedKeyType(self.key_type),
+        };
+        // The `hash_type`s each key type's canonical and wire-accepted forms
+        // allow. An empty slice would be a key type with no usable form, which
+        // cannot occur — `KeyType::from_byte` already rejected the unallocated
+        // codes above.
+        let accepted: &[u8] = match kt {
+            KeyType::Ed25519 => &[HASH_TYPE_IDENTITY, HASH_TYPE_SHA256],
+            KeyType::Ed448 | KeyType::ExperimentalTest => &[HASH_TYPE_SHA256],
+        };
+        if !accepted.contains(&self.hash_type) {
+            return PeerIdForm::UnsupportedHashType(self.hash_type);
+        }
+        // Digest length is implied by the form: identity form carries the raw
+        // public key, SHA-256 form carries a 32-byte digest.
+        let expected = if self.hash_type == HASH_TYPE_IDENTITY {
+            kt.public_key_len()
+        } else {
+            32
+        };
+        if self.digest.len() != expected {
+            return PeerIdForm::MalformedDigest {
+                expected,
+                actual: self.digest.len(),
+            };
+        }
+        PeerIdForm::Supported
+    }
+}
+
 impl PeerId {
     /// Derive a PeerID from a raw 32-byte Ed25519 public key, canonical
     /// identity-multihash form (V7 §1.5 v7.65 canonical-form mandate).
@@ -797,54 +873,28 @@ impl PeerId {
     /// v7.65 Amendment 4); for `0xFE` only the canonical SHA-256-form is
     /// accepted (no legacy decode parity to preserve — it's a fresh v7.66
     /// allocation).
+    /// This is [`Self::classify_form`] rendered back into the two-variant error
+    /// this function has always returned, so existing callers are unchanged. A
+    /// caller that needs §4.7's step-4-vs-step-7 split — the connect handler —
+    /// calls `classify_form` instead; **the pair table lives there and only
+    /// there**, so the two cannot disagree about which forms this peer accepts.
     pub fn validate(&self) -> Result<(), CryptoError> {
         let dec = self.decode()?;
-        let kt = KeyType::from_byte(dec.key_type)?;
-        match (kt, dec.hash_type) {
-            (KeyType::Ed25519, HASH_TYPE_IDENTITY) | (KeyType::Ed25519, HASH_TYPE_SHA256) => {
-                if dec.digest.len() != 32 {
-                    return Err(CryptoError::InvalidPeerId(format!(
-                        "Ed25519 digest must be 32 bytes, got {}",
-                        dec.digest.len()
-                    )));
-                }
-            }
-            (KeyType::Ed448, HASH_TYPE_SHA256) => {
-                if dec.digest.len() != 32 {
-                    return Err(CryptoError::InvalidPeerId(format!(
-                        "Ed448 SHA-256 digest must be 32 bytes, got {}",
-                        dec.digest.len()
-                    )));
-                }
-            }
-            (KeyType::Ed448, ht) => {
-                return Err(CryptoError::InvalidPeerId(format!(
-                    "Ed448 (0x02) canonical hash_type is SHA-256 (0x01); got {:#04x}",
-                    ht
-                )));
-            }
-            (KeyType::ExperimentalTest, HASH_TYPE_SHA256) => {
-                if dec.digest.len() != 32 {
-                    return Err(CryptoError::InvalidPeerId(format!(
-                        "experimental-test SHA-256 digest must be 32 bytes, got {}",
-                        dec.digest.len()
-                    )));
-                }
-            }
-            (KeyType::ExperimentalTest, ht) => {
-                return Err(CryptoError::InvalidPeerId(format!(
-                    "experimental-test (0xFE) canonical hash_type is SHA-256 (0x01); got {:#04x}",
-                    ht
-                )));
-            }
-            (_, ht) => {
-                return Err(CryptoError::InvalidPeerId(format!(
-                    "unsupported hash_type: {:#04x} (only 0x00 identity, 0x01 sha256 allocated)",
-                    ht
-                )));
+        match dec.classify_form() {
+            PeerIdForm::Supported => Ok(()),
+            PeerIdForm::UnsupportedKeyType(b) => Err(CryptoError::UnsupportedKeyType(b)),
+            PeerIdForm::UnsupportedHashType(ht) => Err(CryptoError::InvalidPeerId(format!(
+                "key_type {:#04x} does not accept hash_type {:#04x} \
+                 (allocated: 0x00 identity, 0x01 sha256; Ed448 and 0xFE are SHA-256-form only)",
+                dec.key_type, ht
+            ))),
+            PeerIdForm::MalformedDigest { expected, actual } => {
+                Err(CryptoError::InvalidPeerId(format!(
+                    "key_type {:#04x} / hash_type {:#04x} digest must be {} bytes, got {}",
+                    dec.key_type, dec.hash_type, expected, actual
+                )))
             }
         }
-        Ok(())
     }
 
     /// Verify that this PeerID was derived from the given public key,

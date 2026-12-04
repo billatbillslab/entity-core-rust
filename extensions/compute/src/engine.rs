@@ -488,7 +488,13 @@ mod tests {
     use ciborium::Value;
     use entity_store::{ContentStore, LocationIndex, MemoryContentStore, MemoryLocationIndex};
 
-    const TEST_PID: &str = "testpeer123456789ABCDEFGHJKLMNPQRSTUVWXYZabcde";
+    // ⚠ **MUST decode as a peer-id, not merely look Base58** — 0.8.2.29 /
+    // 0.8.3.20 canonicalize both operands of the `peers` match (§3.6 rule 4), and
+    // a value that does not decode is unresolvable, which DENIES. The previous
+    // literal here was readable and decoded to nothing; it reddened 13 rows for a
+    // reason none of them was about. This is
+    // `PeerId::from_public_key(&[0x11; 32])` — re-derive, never hand-edit.
+    const TEST_PID: &str = "2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe";
 
     fn make_literal_int(n: i64) -> Entity {
         let data = entity_ecf::cbor_map! {

@@ -121,6 +121,56 @@ from here.** Memory is where a finding waits while it is still only prose.
   that discards it satisfies this by construction*. And check the **same fold** for the form done
   right, because a document that gets it right once has already written your routing argument.
 
+## A `[SHOULD]` can introduce the defect its paired `[MUST]` exists to prevent
+
+- ⛔ **When one revision carries a `[SHOULD]` and a `[MUST]` about the same quantity, the
+  `[SHOULD]` is not the optional half — implementing it alone can be worse than
+  implementing neither.** *(Ratified: bit two seats on the same day, 2026-10-01,
+  `EXTENSION-NETWORK` 1.12 §5.0/§5.4. Ours caught during the unit; `entity-core-go`'s
+  landed in their §5.0 unit the same day and was found by reading their source —
+  `keepaliveLoop` / `markPeerActivity` / `recentPeerActivity`, `core/peer/keepalive.go`.)* §5.0 says each keepalive
+  sleep **SHOULD** be jittered within `[0.75 × interval, interval]`. §5.4 says a loop's own
+  ping **MUST NOT** count as activity for that loop, *"counting it would let the end that
+  pings skip every other tick."*
+  Both seats stamped "last activity" on every successful dispatch, their own pong included,
+  and both suppression tests read `now - last_activity < interval`. On a **fixed** interval
+  that expression is `interval < interval` — false — so the missing exclusion was inert and
+  the code was correct **by one millisecond of luck**. Add the jitter and the sleep is
+  `≤ interval` by construction, so the test becomes true on essentially every draw and the
+  loop suppresses. Ours would have gone silent after its first ping; go's suppressed
+  alternate ticks, giving an effective interval of ~`1.75 ×` configured and overshooting
+  §5.4.1's detection envelope — the bound §A3 lets a consumer rely on — by ~75%.
+  **A keepalive that stops pinging is worse than no keepalive, because it reports itself as
+  running.**
+  **Enforcement:** when a revision's text pairs a `[SHOULD]` with a `[MUST]` about one
+  quantity, implement them in one change and write the row that only fails when both are
+  present (`a_loops_own_ping_is_not_activity_for_that_loop`, row 2 — the state the loop is
+  in on every tick after its first success). Before landing a timing `[SHOULD]`, ask which
+  inequality in the code was previously true only at its boundary.
+
+## Discharging a ruling changes the obligations on the OTHER side of the protocol
+
+- **A both-ends protocol loop cannot be landed one end at a time, and the ruling will not
+  say so.** *(Ratified: 2026-10-01, §5.0; the dialer half was routed to us by
+  `entity-core-go`, who hit it first.)* `EXTENSION-NETWORK` 1.12 §5.0 rules that the
+  **accepting** end must run the keepalive loop. Nothing in it mentions dialers — and the
+  moment an acceptor pings, **every dialer owes a pong or gets demoted and evicted**,
+  including clients that only ever dial: conformance clients, keystone matrix peers, and in
+  this tree the reflexive probes in `srflx.rs` and the signaling carrier in `carrier.rs`,
+  all of which dial through the no-dispatch-context `perform_connect` and used to drop every
+  inbound EXECUTE. A pong needs no handler stack — §4.2 pre-authorizes connect in every
+  state and a pong is a pure function of the ping — so the fix belongs at the reader, not in
+  a dispatch context threaded through every probe.
+  The same discharge also surfaces whatever the **acceptor's** ping silently assumed about
+  its own authority: ours was an authenticated EXECUTE needing an originating capability
+  that an accepted connection does not hold until §6.5 mutual minting, which a dial-only
+  counterpart never performs — so the loop could not construct a ping at all. §4.2's
+  exemption makes the **bare** connect EXECUTE the canonical shape for `ping`.
+  **Enforcement:** when a ruling adds a loop at one end of a connection, enumerate every
+  way this tree *dials* (grep the connect helpers, not just the peer builder) and ask what
+  each one does with an inbound frame. Then ask what the new sender needs that the role it
+  now runs in does not have.
+
 ## A routed item is a delta against the sibling's tree
 
 - **A routing's work item is a delta against the *sibling's* tree — recompute it against yours

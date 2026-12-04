@@ -101,14 +101,21 @@ them.
 One line in each `docs/status/TRACKER-<counterpart>.md`:
 
 ```markdown
-_Last read `<counterpart>`'s outbox through `<date>`, at `dev` @ `<short-sha>`._
+_Last read `<counterpart>`'s outbox through `<date>` letter `<-x>`, at `dev` @ `<short-sha>`._
 ```
 
 **Fetch their repo first**, list their `docs/outbox/` for a filename dated after the
 watermark, read the header, act or ignore, then move the line and record the tip you
-scanned at. Two things keep it honest and skipping either turns it into a control
+scanned at. Three things keep it honest and skipping any turns it into a control
 that lies:
 
+- ⚠ **Record the LETTER, not just the date — a date is not a position.** Packet ids are
+  `<date>-<letter>`, and a counterpart can send `-a` through `-i` on one day. A watermark
+  reading *"through 2026-10-01"* lists nothing new on a re-scan **that same day** and
+  prints byte-identically to a clean scan, while `-e` … `-i` sit past the line. On
+  2026-10-01 that hid five `entity-core-go` packets — one of them addressed `To:` us —
+  and two from `entity-system-architecture` carrying revisions that bind us. **On a
+  same-date re-scan, compare letters.**
 - **Go by the date in the filename, never file mtime.** A checkout you have not
   pulled lists nothing new and looks exactly like a clean scan — and then the
   watermark advances **past** packets nobody saw. That miss is permanent, not late.
@@ -312,6 +319,18 @@ Cross-impl wire fidelity. Same-side round-trip tests pass with the **wrong** sha
   `advertisement_to_entity` / `advertisement_from_params` (`extensions/signaling/src/data.rs`),
   gated by `a_node_serving_no_reflection_omits_the_key_entirely` and the Go-pinned vector
   `go_encoded_advertise_result_decodes_here_byte_for_byte`.
+- **§4.7's refusal order is a `[MUST]`, not a presentation choice** (0.8.3.5, ordered
+  0.8.3.10, total 0.8.3.14): structure · `protocols` · `hash_formats` · key types. Reordering
+  the gates in `Connection::process_hello` is a **wire-observable** change, because an input
+  that fails two dimensions is refused by the first — gated by
+  `hello_refusals_follow_the_4_7_order`. An admitted `authenticate` **consumes the issued
+  nonce whether it is accepted or refused**; `Connection::local_nonce` being empty IS that
+  mechanism.
+- **The two 403 codes are split by WHOSE authority failed** (0.8.3.13; §6.6 item 2):
+  `permission_denied` is **the handler's own grant** missing or failing §6.8 validation —
+  and a handler with no valid grant is **not dispatched**; `capability_denied` is the
+  caller's. Never use the first for a caller-side refusal. A resolved handler with **no
+  runnable body** is `501`, after both checks, never `404`.
 - **Signature signer field = `system/hash`** (content hash of the identity entity), not a
   `peer_id` string.
 - **Capability `delegation_caveats` = flat struct**, not an array of objects.

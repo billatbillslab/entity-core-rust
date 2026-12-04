@@ -196,6 +196,25 @@ pub enum ProtocolError {
     #[error("unsupported key_type: {0:#04x}")]
     UnsupportedKeyType(u8),
 
+    /// §4.7 step 7 / 0.8.3.16: a `peer_id` that **decodes** but declares a
+    /// `hash_type` this peer does not implement — an unallocated code, or an
+    /// allocated one the declared `key_type` does not accept (Ed448 and `0xFE`
+    /// are SHA-256-form only, §1.5). Carries the offending `hash_type`.
+    ///
+    /// **Its wire code is `unsupported_key_type`, the same as the variant above,
+    /// and the two are nonetheless separate `[MUST]`-bearing facts.** 0.8.3.16
+    /// defines an *address* as a value the protocol dispatches on, and pins this
+    /// input to **`400 unsupported_key_type`** rather than `invalid_request`:
+    /// *"`invalid_request` only if it does not decode."* The remedies differ —
+    /// *present an identity under a form this peer implements* versus *fix your
+    /// malformed request* — and §4.7 exists so the code selects the remedy. We
+    /// keep two Rust variants because the **diagnostic** differs: reporting
+    /// `unsupported key_type: 0x01` for an Ed25519 peer-id whose only defect is
+    /// its `hash_type` sends the operator after a key type that is in fact
+    /// supported, which is how an hour goes missing.
+    #[error("unsupported hash_type in peer_id: {0:#04x}")]
+    UnsupportedHashType(u8),
+
     /// V7 §5.5 v7.66 normative: cap-chain format-code freeze (Reading A).
     /// A cap chain's links MUST share the same `content_hash_format` for
     /// the entities' own `content_hash`es. A chain that crosses
@@ -267,6 +286,8 @@ impl ProtocolError {
     pub fn wire_error_code(&self) -> Option<&'static str> {
         match self {
             Self::UnsupportedKeyType(_) => Some("unsupported_key_type"),
+            // 0.8.3.16 — one code, two facts. See the variant's doc.
+            Self::UnsupportedHashType(_) => Some("unsupported_key_type"),
             Self::UnsupportedContentHashFormat(_) => Some("unsupported_content_hash_format"),
             Self::IncompatibleHashFormat => Some("incompatible_hash_format"),
             Self::IncompatibleProtocol => Some("incompatible_protocol"),

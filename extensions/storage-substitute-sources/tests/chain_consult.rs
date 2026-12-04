@@ -14,7 +14,11 @@ use entity_hash::Hash;
 use entity_storage_substitute_sources::{ChainConsultHook, ConsultMiss, SubstituteConsultHook};
 use entity_store::{MemoryContentStore, MemoryLocationIndex};
 
-const LOCAL_PEER: &str = "peer-A";
+// ⚠ **MUST decode as a peer-id** — 0.8.2.29 / 0.8.3.20 canonicalize both
+// operands of the `peers` match (§3.6 rule 4) and an unresolvable value
+// DENIES, so a readable placeholder now fails the dimension.
+// `PeerId::from_public_key(&[0x11; 32])`.
+const LOCAL_PEER: &str = "2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe";
 
 fn fake_hash(byte: u8) -> Hash {
     let mut digest = [0u8; 32];

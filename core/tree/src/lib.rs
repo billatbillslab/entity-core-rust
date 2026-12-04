@@ -201,11 +201,49 @@ impl TreeHandler {
         // deputy's Level-2 authority *is* — routed, not silently left to the
         // attribution field. Every instance `F68`/`CP-12a` measured, and every
         // arm of `CORE-RESOURCE-EFFECTIVE-1`, is an external dispatch.
+        //
+        // ⚠ **That question is now ANSWERED and this early return is the half
+        // still outstanding (0.8.3.1 row 1 · 0.8.3.2 `serve_bound` · 0.8.3.3
+        // `ctx.serve_bound`).** §6.8 names the deputy's Level-2 authority
+        // outright — the handler's own grant, with the serve bound as a ceiling —
+        // and `ctx.handler_grant` is in this context already. **The discriminator
+        // is NOT `is_external`**: §6.8's table keys row 1 on *whether the access
+        // serves a live caller's request*, *"never by who initiated the chain and
+        // never by who derived the path."* Landing that is its own unit — it
+        // reaches every Level-2 call site in the tree, content, history, query and
+        // subscription handlers — and it is scoped and routed rather than
+        // half-applied here, because a partial row-1 is the escalation 0.8.3.1
+        // §"The ceiling is also what bounds a misclassification" describes.
         if !ctx.is_external {
             return Ok(());
         }
+        // ⛔ **A null authority DENIES `[MUST]` (§6.3; 0.8.3.17).** §6.3's
+        // pseudocode gained the arm verbatim: *"if authority is null or not
+        // decodable as a capability: return DENY — an absent authority has no
+        // grants — fail closed."*
+        //
+        // This read `return Ok(())`, i.e. **ALLOW**, and the shape is the one arch
+        // flagged in `entity-core-go`'s compute install: a check wrapped in *"if
+        // we have something to check with."* An absent authority is not an absent
+        // question.
+        //
+        // **Latent rather than live here, and the search is named so the claim is
+        // reviewable:** `is_external(true)` is set at exactly one construction
+        // site in this workspace (`connection.rs`'s `dispatch_request`, the
+        // inbound wire seam — `grep -rn 'is_external(true)'` returns one hit), and
+        // that site always supplies `verified.capability`. So no path reaches this
+        // arm today with `None`. It is fixed anyway, because what makes it safe is
+        // a property of a different file, and the next `is_external` caller
+        // inherits an ALLOW it never asked for.
         let Some(cap) = ctx.caller_capability.as_ref() else {
-            return Ok(());
+            return Err(HandlerResult::error(
+                STATUS_FORBIDDEN,
+                entity_handler::error_entity(
+                    "capability_denied",
+                    "no caller capability on an external dispatch — an absent \
+                     authority has no grants and denies (§6.3; 0.8.3.17)",
+                ),
+            ));
         };
         let granter_peer_id = match entity_capability::resolve_granter_peer_id(
             &cap.granter,
@@ -263,22 +301,33 @@ impl TreeHandler {
     /// the identity function?
     ///
     /// ⛔ **This exists so a fast path and the filter it skips cannot disagree.**
-    /// `authorize_path` returns `Ok(())` unconditionally for a non-external or
-    /// capability-free dispatch — the two early returns at the top of it, each
-    /// of which is a deliberate decision documented there. Any caller that
-    /// *bypasses* an optimization in order to run the filter has to bypass it on
-    /// exactly that condition: bypass on a narrower one and the filter is
-    /// skipped through the optimization (the shape this predicate was extracted
-    /// for — a snapshot's tracked-root short-circuit returning a root over
-    /// unfiltered bindings); bypass on a wider one and every peer-root dispatch
-    /// pays an O(N) rebuild to run a filter that cannot remove anything.
+    /// `authorize_path` returns `Ok(())` unconditionally for a **non-external**
+    /// dispatch — the one early return left at the top of it, a deliberate
+    /// decision documented there. Any caller that *bypasses* an optimization in
+    /// order to run the filter has to bypass it on exactly that condition: bypass
+    /// on a narrower one and the filter is skipped through the optimization (the
+    /// shape this predicate was extracted for — a snapshot's tracked-root
+    /// short-circuit returning a root over unfiltered bindings); bypass on a wider
+    /// one and every peer-root dispatch pays an O(N) rebuild to run a filter that
+    /// cannot remove anything.
     ///
     /// So the condition is not re-spelled at the call site. If the early returns
     /// in `authorize_path` ever change, this changes with them, and
     /// `snapshot_under_a_scoped_cap_does_not_take_the_tracked_root_fast_path`
     /// is the row that fails if they drift apart.
+    ///
+    /// ⚠ **`&& caller_capability.is_some()` came OUT when 0.8.3.17 landed**, and
+    /// the drift it would have caused is the reason this predicate is a function.
+    /// An external dispatch carrying no caller capability used to reach
+    /// `authorize_path`'s second early return and be ALLOWED, so the filter
+    /// decided nothing and this predicate correctly said so. Under 0.8.3.17 that
+    /// input **denies** — so the filter now decides everything on it, and a
+    /// predicate still reporting *inactive* would route it through the fast path
+    /// and hand back the unfiltered result the deny was supposed to withhold. The
+    /// two conditions were identical for the whole time the fail-open existed,
+    /// which is exactly when a duplicated condition is invisible.
     fn cap_filter_active(ctx: &HandlerContext) -> bool {
-        ctx.is_external && ctx.caller_capability.is_some()
+        ctx.is_external
     }
 
     /// Get an entity by path.

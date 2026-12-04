@@ -2,7 +2,13 @@ use super::*;
 use entity_ecf::ValueExt;
 use entity_store::{ContentStore, LocationIndex, MemoryContentStore, MemoryLocationIndex};
 
-const TEST_PID: &str = "testpeer123456789ABCDEFGHJKLMNPQRSTUVWXYZabcde";
+// ⚠ **MUST decode as a peer-id, not merely look Base58** — 0.8.2.29 /
+// 0.8.3.20 canonicalize both operands of the `peers` match (§3.6 rule 4), and
+// a value that does not decode is unresolvable, which DENIES. The previous
+// literal here was readable and decoded to nothing; it reddened 13 rows for a
+// reason none of them was about. This is
+// `PeerId::from_public_key(&[0x11; 32])` — re-derive, never hand-edit.
+const TEST_PID: &str = "2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe";
 
 /// Type alias for the dispatch closure used in handler-mode apply tests.
 /// Matches `eval::DispatchExecuteFn<'static>` shape — kept local to avoid
@@ -303,7 +309,7 @@ fn test_lookup_scope_not_found() {
 fn test_lookup_tree_entity() {
     let cs = MemoryContentStore::new();
     let li = MemoryLocationIndex::new();
-    let pid = "testpeer123456789ABCDEFGHJKLMNPQRSTUVWXYZabcde";
+    let pid = "2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe";
 
     let stored = Entity::new(
         "app/data",
@@ -332,7 +338,7 @@ fn test_lookup_tree_entity() {
 fn test_lookup_tree_expression() {
     let cs = MemoryContentStore::new();
     let li = MemoryLocationIndex::new();
-    let pid = "testpeer123456789ABCDEFGHJKLMNPQRSTUVWXYZabcde";
+    let pid = "2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe";
 
     let stored = make_literal_int(42);
     let hash = cs.put(stored.clone()).unwrap();

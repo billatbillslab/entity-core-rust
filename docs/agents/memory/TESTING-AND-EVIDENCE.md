@@ -284,6 +284,52 @@ from here.** Memory is where a finding waits while it is still only prose.
 
 ## Discriminators and controls
 
+- **A probe's axis must break the gate you are measuring, not merely reach a refusal —
+  and a handler is usually guarded by several gates at different depths.** *(Ratified:
+  third shape of "the discriminator is defeated by something the row does not control",
+  2026-10-01, `handler_grant_vector`.)* `0.8.3.13` orders the handler-grant check **after**
+  `check_permission`, and the row that proves the order needs a caller who fails
+  `check_permission` *and* a handler with no grant. The first draft narrowed the caller on
+  the **handlers** dimension — and `dispatch_request` refuses an uncovered handler at its
+  own early gate, hundreds of lines above where the grant is loaded. So the input never
+  reached the edge under test and **the row stayed green under the hoist mutation it
+  exists to catch**. Narrowing `operations` instead lands the refusal on
+  `check_permission`'s matching-grant search, which is the check the ordering is actually
+  about.
+  **Enforcement:** for a row asserting *A is checked before B*, run the mutation that
+  swaps them. If the row does not redden, your input is being refused by a **third** gate
+  — find which, and move the axis. Record the dead axis in the fixture's doc (done at
+  `caller_grant`) so the next author does not re-pick it.
+
+- ⛔ **Two defects can cancel into a green row, and the green row is then load-bearing for
+  both.** *(Ratified: 2026-10-01, `a12_keepalive_runs_on_the_accepted_connection_too`.)*
+  The accepted-side keepalive vector asserted *"the acceptor notices a counterpart that
+  went away"* and passed — while (a) the acceptor's ping could not be **constructed** at
+  all (it needed an originating capability an accepted connection does not hold), so every
+  tick failed and **any** accepted connection was demoted on a timer, and (b) the probe
+  made its counterpart go away by **closing** the connection, which the read path answers
+  without any loop. Neither defect is visible through the other: (a) makes the assertion
+  pass for every input, so (b) is never noticed; (b) means the test never needed a working
+  ping, so (a) is never noticed. Fixing (a) alone turned the row RED, which is how it was
+  found.
+  **Enforcement, and it is cheap:** a row whose claim is *"the peer notices X"* owes a
+  control that the peer does **not** notice not-X — here, that a healthy counterpart is
+  left alone (`a12_a_context_free_dialer_answers_the_acceptors_ping`). A detector with no
+  false-positive control is indistinguishable from a peer that fires on everything, and
+  that is exactly the shape that hides a second defect behind it.
+
+- **"The counterpart went away" has two shapes and only one of them exercises a liveness
+  loop.** *(Same provenance; the mechanism generalizes past keepalive.)* A counterpart that
+  **closes** is noticed by the read path — EOF, a transport error, a dropped channel — and
+  a probe built that way measures the transport, not the loop. §5.0's case is a counterpart
+  that *"stops without closing"*, which *"produces no read error on an idle connection."*
+  Dropping a peer object is usually the first shape, and sometimes **neither**: dropping a
+  `Peer` here leaves its spawned reader task alive, and the reader answers pings, so the
+  counterpart is not silent at all.
+  **Enforcement:** to build a silent counterpart, hold a raw socket half, complete the
+  handshake by hand, and then never read again — nothing closes and nothing can answer.
+  Grep for `drop(client)` in a liveness test and ask which of the three shapes it is.
+
 - **A vector's discriminator can be defeated by something the vector does not control —
   check the row actually distinguishes before reporting it green.** *(Ratified: bit us
   twice in one packet, in two different repos' vectors.)* A conformance row asserts an

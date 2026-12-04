@@ -277,6 +277,62 @@ from here.** Memory is where a finding waits while it is still only prose.
   **And the open half, stated because an unstated gap is an exemption:** a deputy's Level-2
   authority has no source in this tree. Routed, not papered over with the attribution field.
 
+## A fail-open and the fast path that agrees with it
+
+- ⛔ **When a fail-open check and a performance guard are keyed on the same condition, they
+  are ONE defect, and fixing either alone is worse than fixing neither.** *(Ratified:
+  2026-10-01, `0.8.3.17`, `core/tree/src/lib.rs`.)* `authorize_path` returned ALLOW for an
+  external dispatch carrying no caller capability. Separately, `cap_filter_active` existed
+  — deliberately, with a comment explaining why it must not be re-spelled at call sites —
+  to tell a listing fast path whether the per-entry capability filter *decides* anything,
+  and it read `is_external && caller_capability.is_some()`. Both conditions named the same
+  input, and for exactly as long as the fail-open existed they were **equivalent and
+  correct**: the input was allowed, so the filter really did decide nothing, so skipping it
+  for the tracked-root fast path really was free.
+  Close the fail-open and that stops being true in one step: the input now **denies**, the
+  filter decides everything on it, and a guard still reporting *inactive* routes it through
+  the fast path and returns **the unfiltered listing the deny was supposed to withhold** —
+  i.e. the fix converts a fail-open into a disclosure. The reverse order is no better: tighten
+  the guard first and every peer-root dispatch pays an O(N) rebuild to run a filter that
+  cannot remove anything.
+  **Enforcement:** before changing a check's verdict for any input, `grep` the condition
+  that selects the input and read **every** site. A guard whose predicate is extracted into
+  a named function is the good case — this one said in its own doc *"if the early returns in
+  `authorize_path` ever change, this changes with them"* — so treat an extracted predicate
+  as a **work item attached to the check**, not as documentation of it. Duplicated
+  conditions are invisible precisely while they agree.
+
+## Failing closed is a census of every registration path nobody audited
+
+- ⭐ **A fall-through is load-bearing for whatever registers handlers by a route the core's
+  own bootstrap does not use — and the symptom of that class is SILENCE, not a failure.**
+  *(Ratified: bit two seats in two shapes on 2026-10-01. Ours: `bindings/sdk`, found by
+  landing `0.8.3.13`. `entity-core-go`'s: `ext/signaling/node.Handler` registered in
+  production with no `Manifest()`, found by arch's census.)* `0.8.3.13` requires a handler
+  with no valid grant to be refused rather than dispatched. In this tree nothing tested the
+  grant at all — the context attached one `if let Some(g)` and a compiled handler ran either
+  way — so landing the refusal was expected to be inert. It turned **eleven** SDK tests red,
+  and both causes were real and years-latent:
+  1. `register_handler` wrote **no grant** when `internal_scope` was absent, encoding *this
+     handler needs no impure authority* as *this handler has no grant*. §6.8 gives those
+     different meanings — the first is a grant with an **empty `grants` array**, the second
+     is *not dispatched* — so every pure-functional SDK handler was registered
+     un-dispatchable.
+  2. The grant it **did** write was unloadable: the detached signature went into the content
+     store and was bound at **no tree path**, so the dispatcher's §6.8 check-3 lookup failed
+     and *every* SDK-registered handler ran with `handler_grant: None` and therefore no
+     ceiling on anything it sub-dispatched. `core/peer`'s `create_handler_grant` has always
+     bound both. **Two writers of one tree shape had diverged and only one was exercised by
+     a dispatch that checked.**
+  **Enforcement, two greps, both cheap:** (a) find every function that writes a handler
+  grant and confirm it is the one bootstrap uses or matches it field-for-field — in
+  particular that it binds the signature at `invariant_signature_path`; (b) find every
+  `handler_registry.register` call and confirm a grant write accompanies it.
+  **And the generalization worth more than either:** *a seat that removes a fall-through and
+  sees nothing break should go looking for a second registration writer*, because this class
+  does not announce itself. Carried to the cohort in
+  `docs/outbox/ROUTING-2026-10-01-a-…` §2.3.
+
 ## Two authorities, and the row where they disagree
 
 - **Two ALTERNATIVE authorities is a bypass wearing a design; the shape that is not is one gate
@@ -624,3 +680,41 @@ from here.** Memory is where a finding waits while it is still only prose.
   fixture-guard entry records). **Enforcement: when offering a row to the cohort as a vector,
   state the boundary it crosses in the same sentence — and if the answer is "a `HandlerContext`
   we built," it is a floor under a vector, not one.**
+
+- **Two canonicalizations can govern one comparison, and skipping the one a rule FORBIDS is not
+  the same as skipping the one it REQUIRES.** *(Candidate: bit us once, 2026-10-01 —
+  the `peers` exclude was fail-open for the whole life of the dimension.)* §5.2's `peers`
+  dimension is id-scope, and the id-scope grammar **forbids** §5.4 **path** canonicalization on
+  it (no leading-`/` universal scope, no interior peer-wildcard, no peer-relative qualification)
+  — that is the F40 rule, and we implemented it correctly. §1.5 **form** canonicalization — one
+  wire-form of a peer-id normalized to the canonical form of the same identity — is a *different
+  rule on the same comparison*, it is **required** (`0.8.2.29` §3.6 rule 4, extended to the
+  target operand by `0.8.3.20`), and we never had it. The site even said so out loud:
+  *"Peers (id-scope, §5.2 — literal match, no canonicalization"*. The consequence is one-directional
+  and it is the dangerous direction: a `peers.exclude` naming a peer in identity form did not
+  match that identity's SHA-256 form, so **the excluded peer was admitted** — authority granted
+  by a canonicalization gap. §3.6 states the trap in a sentence worth memorising: *"An
+  implementation that skips the first because the grammar forbade the second has the `exclude`
+  fail-open in rule 4; one that applies the second because the first was required has the F40
+  over-grant. **Neither is a reading of the other.**"*
+  **Two sub-rules that are not obvious once you start implementing it.** (1) **The dispositions
+  of an unresolvable value are asymmetric by POSITION** — an unresolvable `include` is *dropped*
+  (narrower than written: authority withheld), an unresolvable `exclude` *refuses the whole grant
+  entry* (because "cannot tell" treated as "does not match" carves out nothing). This is
+  `0.8.2.21`'s unmatchable-exclude asymmetry arriving on the id-scope surface, and it is the
+  second time that shape has appeared — **expect it a third time on any new scope dimension.**
+  (2) **The same literal comparison is correct at a SUBSET test and wrong at a MATCH** —
+  arch examined `scope_subset`'s literal `peers` comparison when folding `0.8.3.20` and left it,
+  because a form mismatch there refuses an attenuation, which costs availability and grants
+  nothing. Direction decides it, not the function name.
+  **Enforcement:** one function for the whole dimension (`peers_dimension_admits`), called by
+  both `check_permission` and `check_permission_with_grant`, so the dispatch boundary and the
+  Level-1 check cannot drift — and the deliberate non-change at `scope_subset` carries its
+  reasoning as a comment *at the site*, because a half-swept rule reads exactly like an
+  unswept one. Grep `matches_id_scope(` on any `peers` operand: every hit should be going
+  through the resolver, or be the documented subset exception.
+  ⚠ **And the gap had been landed upstream for weeks with nothing pointing at us.** `0.8.2.29`
+  had **zero** hits in this tree — code, docs, memory, `SPEC-AMBIGUITIES`, every routing packet
+  — until this entry was written; keystone drove the `0.8.3.20` half and arch's fold scoped the impact to
+  *"go, rust and py"* in a packet addressed to neither of us. **A revision nobody routes is not a
+  revision nobody owes.** Read the fold's own changelog, not only your worklist.

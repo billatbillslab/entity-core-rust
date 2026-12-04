@@ -1136,8 +1136,13 @@ mod tests {
     use super::*;
     use entity_store::{MemoryContentStore, MemoryLocationIndex};
 
+    /// ⚠ **MUST decode as a peer-id** — 0.8.2.29 / 0.8.3.20 canonicalize both
+    /// operands of the `peers` match (§3.6 rule 4) and an unresolvable value
+    /// DENIES, so `"test_peer"` now fails the dimension and took the
+    /// `include_payload` read-auth row with it.
+    /// `PeerId::from_public_key(&[0x11; 32])`.
     fn test_peer_id() -> String {
-        "test_peer".to_string()
+        "2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe".to_string()
     }
 
     fn make_handler() -> (SubscriptionHandler, Arc<Engine>) {
@@ -1152,7 +1157,13 @@ mod tests {
     #[test]
     fn test_pattern() {
         let (handler, _) = make_handler();
-        assert_eq!(handler.pattern(), "/test_peer/system/subscription");
+        // Derived from the fixture rather than spelled out, so changing the
+        // peer id cannot leave a stale literal behind — which is what this
+        // row caught when the fixture had to become a decodable peer-id.
+        assert_eq!(
+            handler.pattern(),
+            format!("/{}/system/subscription", test_peer_id())
+        );
         assert_eq!(handler.name(), "subscriptions");
         assert_eq!(handler.operations(), &["subscribe", "unsubscribe"]);
     }

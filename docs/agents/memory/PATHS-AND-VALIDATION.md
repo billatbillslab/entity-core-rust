@@ -11,6 +11,31 @@ commit; that is provenance, not session narration).
 **An entry that could become a check SHOULD become one — and is then deleted
 from here.** Memory is where a finding waits while it is still only prose.
 
+## `is_connect_path` misses the qualified §4.3 spelling — third bite
+
+- ⛔ **`Connection::is_connect_path` only strips an `entity://` scheme. It matches
+  `system/protocol/connect` and NOT `/{peer_id}/system/protocol/connect`, and §4.3 permits
+  both — so any decision made with it silently covers the handshake only.** *(Ratified:
+  third bite, 2026-10-01. First: `unknown_connect_operation_refusal` refused nothing
+  post-Established. Second: the §4.7 post-Established rows, same cause. Third: the §5.0
+  pong arm in the dialer's reader loop never fired, because an **established** counterpart
+  sends the qualified form — and the loop it was answering is the acceptor's keepalive, so
+  the symptom was the acceptor demoting a healthy connection.)*
+  The handshake uses the peer-relative spelling because the initiator does not yet know the
+  responder's peer-id; **everything after establishment uses the qualified one.** So the
+  helper is right for exactly the phase in which nothing interesting happens and wrong for
+  every state-independent or post-established rule — which is most of them.
+  **Enforcement:** `grep -rn 'is_connect_path' --include=*.rs` and, at each hit, ask *which
+  connection states does this decision bind?* If the answer is anything but *pre-hello only*,
+  the test is the qualified comparison —
+  `EntityUri::strip_peer_prefix(EntityUri::extract_handler_path(uri)) == CONNECT_PATH`, or
+  the `qualify_path` form against `/{local}/…` where a local peer-id is in hand. Both
+  existing fixed sites carry that comparison and say why.
+  **And the meta-lesson, which is why this is ratified rather than a third anti-pattern
+  entry: all three were found by PROBING whether a real frame reached the arm, never by
+  reading the code.** The reading is reassuring in every case — the function is named for
+  the thing you want. Write the vector first and watch it fail before the fix.
+
 ## A pair of helpers, one rule, two dispositions
 
 - **A pair of helpers implementing one §1.4 rule will drift in their DISPOSITION, and the one that
@@ -59,8 +84,11 @@ from here.** Memory is where a finding waits while it is still only prose.
 ## When a validator's verdict starts being consumed
 
 - **When a validator's verdict starts being consumed, the first thing it refuses is your own test
-  fixtures — and a readable placeholder peer id is a malformed path.** *(Candidate: bit us once,
-  2026-09-11; 20+ rows across five crates, and every one of them was the check working.)* §5.4's
+  fixtures — and a readable placeholder peer id is a malformed path.** *(**Ratified** 2026-10-01:
+  bit us 2026-09-11 as a path-shape refusal across five crates, and again 2026-10-01 as a
+  peer-id **decode** refusal across six (`canonical_peer_id`, `core/capability`). Two shapes,
+  one lesson, and the second one walked straight through the enforcement check this entry
+  used to recommend.)* §5.4's
   G6 makes `check_resource_scope` consume `validate_absolute_path`'s verdict on every concrete
   target. `validate_absolute_path` requires the first segment to be a **real** peer id — ≥ 46
   characters, Base58 alphabet — so `/some-other-peer/...`, `/z6MkTestPeerIdForRegistry/...` and
@@ -73,10 +101,30 @@ from here.** Memory is where a finding waits while it is still only prose.
   `namespace_is_peer_id` test was false throughout, meaning every merge fixture took an
   unqualified write path production never reaches. A `qp()` helper and a qualified `ctx.pattern`
   fixed both.
-  **Enforcement:** when a change starts consuming a structural validator's verdict, expect the
-  fixtures to fail first and **read each failure before fixing it** — ours were three different
-  facts (a short id, a non-Base58 id, and a whole suite on the wrong path shape) wearing one error.
-  A fixture peer id is checkable in one line:
-  `python3 -c "print(len(s)>=46 and all(c in '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz' for c in s))"`.
-  And prefer deriving one (`Keypair::from_seed(...).peer_id()`) to writing one, which is what the
-  surviving fixtures now do.
+  **The second shape, 2026-10-01 — Base58-shaped is not peer-id-shaped.** `0.8.2.29`
+  §3.6 rule 4 + `0.8.3.20` put §1.5 **form** canonicalization on both operands of the `peers`
+  match, so a `peers` value or a target peer that does not decode as
+  `varint(key_type) || varint(hash_type) || digest` is *unresolvable*, and unresolvable **denies**.
+  **18 rows across six crates went red and not one of them was about `peers`** — they were
+  compute's tree lookups, registry's pin-entitlement row, subscription's `include_payload`
+  read-auth gate, storage-substitute's chain consult. The fixtures were
+  `2DFfrCdapVgjiNBPRUdNpwKLfLsmUaKHod4jmhakzBDs3W` (46 chars, pure Base58 — and decodes to
+  `varint: value 16236 exceeds u8`), `"test_peer"`, `"peer-A"`, `"z6MkTestPeeridForRegistry…"`.
+  ⛔ **The one-line check this entry used to recommend — length ≥ 46 and Base58 alphabet — passes
+  the first of those.** It measured the *alphabet*, and the rule is about the *encoding*. A check
+  that gives false confidence is worse than none, so it is replaced rather than supplemented:
+
+  ```rust
+  // The only honest check: make the decoder answer.
+  entity_crypto::PeerId::from(s).decode().map(|d| d.classify_form()) == Ok(PeerIdForm::Supported)
+  ```
+
+  **Enforcement — derive, never write.** `PeerId::from_public_key(&[seed; 32])` for an
+  identity-form Ed25519 id; every surviving fixture in this tree now carries that derivation in
+  a comment beside it, and the one hardcoded `/test_peer/system/subscription` literal that
+  shadowed a fixture was rewritten to `format!("/{}/…", test_peer_id())` so the two cannot drift.
+  **And when a change starts consuming a structural validator's verdict, expect the fixtures to
+  fail first and read each failure before fixing it** — 2026-09-11's were three different facts (a
+  short id, a non-Base58 id, a whole suite on the wrong path shape) wearing one error, and
+  2026-10-01's were a single fact wearing 18 unrelated test names. **Neither churn was the
+  finding; in both cases the finding was what the churn revealed.**

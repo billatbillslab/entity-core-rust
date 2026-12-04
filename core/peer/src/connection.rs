@@ -479,6 +479,38 @@ pub async fn handle_connection(
                 shared
                     .remote
                     .register_inbound(remote_peer_id.as_str(), endpoint.clone());
+
+                // ⛔ **§5.0 `[MUST]` (`EXTENSION-NETWORK` 1.12) — the accepting
+                // end runs the keepalive loop too.** *"A peer MUST run §5.4's
+                // keepalive loop on every established connection it holds open on
+                // a full-duplex transport — inbound or outbound, whichever side
+                // dialed it."* This is the only accepted-side binding, and it is
+                // registered here, which makes here the one place the obligation
+                // can be discharged.
+                //
+                // **One call site covers both accepted paths**, and that is worth
+                // saying because the census arch sent named two: a plain TCP/WS
+                // accept reaches `handle_connection` from `server::run`, and a
+                // §10.3 traversed (punched) connection reaches it from
+                // `remote::serve_traversed_connection`, which spawns
+                // `handle_connection` and then waits for exactly the
+                // `register_inbound` above. So spawning in
+                // `serve_traversed_connection` as well would spawn a SECOND loop
+                // on the same binding — duplicate pings are conformant (§5.0) but
+                // the second loop is not a second obligation discharged.
+                //
+                // The punched case is the one that needs it most: §10.3
+                // obligation 2 — *"a punched NAT mapping expires after
+                // seconds-to-minutes of silence and the hole closes … an idle
+                // punched connection therefore dies silently, presenting as a
+                // 'worked, then dropped' bug that a same-host test never
+                // reproduces."*
+                crate::keepalive::spawn_keepalive(
+                    &shared,
+                    remote_peer_id.as_str().to_string(),
+                    &endpoint,
+                    crate::keepalive::Role::Accepted,
+                );
                 Some(endpoint)
             }
             None => {
@@ -547,6 +579,13 @@ pub async fn handle_connection(
     // loop's `reentry-grant` intercept can install the reciprocal capability the
     // dialer mints for us.
     let reentry_ep_handle = reentry_endpoint;
+    // §5.4 activity: the message loop stamps this endpoint on every frame it
+    // answers, which is what lets the accepted-side keepalive loop observe an
+    // inbound ping it served. The CONCRETE type, because `note_activity` is
+    // inherent — `RemoteEndpoint` grows no setter, by the same rule as
+    // `connection_over`: nothing outside the loop that owns a connection gets to
+    // declare facts about it.
+    let reentry_activity_handle = reentry_concrete.clone();
     let _reentry_guard = ReentryGuard {
         endpoint: reentry_concrete,
         pending: reentry_pending.clone(),
@@ -863,6 +902,10 @@ pub async fn handle_connection(
         let resp_tx_task = resp_tx.clone();
         let sem_task = dispatch_sem.clone();
         let remote_peer_id_task = remote_peer_id.clone();
+        // §5.4 activity stamp for the accepted-side keepalive loop. Cloned per
+        // frame because the dispatch is spawned; `None` when reentry is disabled
+        // for this connection, in which case no loop was spawned either.
+        let reentry_activity = reentry_activity_handle.clone();
         // Only the network feature reads it; without that feature there is no
         // observe-address responder to reflect anything.
         #[cfg(feature = "network")]
@@ -899,6 +942,19 @@ pub async fn handle_connection(
             );
             if resp_tx_task.send(response_frame).is_err() {
                 tracing::debug!(remote_peer = %remote_peer_id_task, "writer task gone; dropping response");
+            } else if let Some(ep) = reentry_activity.as_ref() {
+                // §5.4 `[MUST]` — *"Any successful message exchange in the last
+                // `interval_ms` suppresses the ping and resets the missed counter
+                // — **including an inbound keepalive ping this peer answered**"*.
+                // Recorded after the frame is on the writer channel, i.e. only
+                // for an exchange that actually completed from this end.
+                //
+                // Without it the accepted-side loop (spawned above) has no way to
+                // observe the counterpart's pings and both ends ping every
+                // interval forever — conformant but twice the idle cost §5.0
+                // budgets, and §5.4's suppression clause is a MUST on the
+                // counting, not a performance note.
+                ep.note_activity();
             }
         });
     }
@@ -1044,7 +1100,7 @@ fn prehello_authenticate_refusal(envelope: &Envelope) -> Option<Envelope> {
     )
 }
 
-/// §4.7 row 10, unknown-operation half — **400 `invalid_request`**.
+/// §4.7's unimplemented-connect-operation row — **501 `unsupported_operation`**.
 ///
 /// Returns `Some` when this frame is a connect-path EXECUTE naming an operation
 /// outside [`entity_protocol::CONNECT_OPERATIONS`]. State-independent by
@@ -1061,22 +1117,24 @@ fn prehello_authenticate_refusal(envelope: &Envelope) -> Option<Envelope> {
 /// handed to the hello path, failed there as a non-hello, and exited through
 /// `handshake_error_envelope`'s catch-all. Wrong under *every* reading of §4.7.
 ///
-/// **On the value, stated because it is contested and we are landing it early.**
-/// §4.7 row 10 as it stands in the landed text (0.8.2.3) names an unknown
-/// connect operation as `connection_sequence_error`. Arch **ruled** that row on
-/// 2026-09-01 (`ROUTING-2026-09-01-c` §2, derived in
-/// `PROPOSAL-CONNECT-SURFACE-RECONCILIATION` §4): the row is two failures, and
-/// an unknown *name* is not an ordering error — `connection_sequence_error`
-/// tells a client its sequencing was wrong when its operation name was, which
-/// fails the contract the table exists to provide. The **ruling** is what this
-/// code implements; the **fold** is FM-2 Edit D, still DRAFT, gated on
-/// confirmations from us and py that have nothing to do with row 10. Our earlier
-/// note here said this row *"gets no discriminating behaviour until it is
-/// ruled"* — that condition is met, and `entity-core-py` and `entity-core-go`
-/// already emits and gates it. (`entity-core-py` does **not** — it answers
-/// `connection_sequence_error`, so it owes this row too; we are the second seat
-/// here, not the last.) If the fold moves the value, one constant below and one
-/// constant in the test change; nothing else does.
+/// **The value settled at `501 unsupported_operation`, and the trail is worth
+/// one paragraph because this row moved twice.** §4.7's original row (0.8.2.3)
+/// named an unknown connect operation `connection_sequence_error`; arch ruled it
+/// two failures on 2026-09-01 and we landed the name half as **`400
+/// invalid_request`**; `0.8.3.10` then **corrected the code to `501`** and
+/// `0.8.2.30` gave the reason: the connect handler IS registered at this path and
+/// the named operation is not implemented, which is §3.3's 501 row — and `400
+/// invalid_request` names a remedy (*fix your request*) that a well-formed call
+/// does not have. It is not out of order either: *"it exists in no state"*, which
+/// is why this helper is state-independent.
+///
+/// **This is step 2 of §4.7's refusal order — ahead of state and structure** —
+/// so it runs before every state match, which is where it already was for a
+/// different reason.
+///
+/// The `501` is the one piece of `0.8.3.10` that was never held: arch's hold on
+/// the connect **reorder** (`ROUTING-2026-10-01-d` §2.1) explicitly exempted it,
+/// and the hold is lifted anyway (`-e` §0).
 ///
 /// `local_pid` is taken rather than assumed because a connect EXECUTE reaches
 /// this in **two spellings**, and the peer-relative one is only the handshake's.
@@ -1099,11 +1157,11 @@ fn unknown_connect_operation_refusal(envelope: &Envelope, local_pid: &str) -> Op
     Some(
         build_error_response(
             &fields.request_id,
-            STATUS_BAD_REQUEST,
-            "invalid_request",
+            STATUS_NOT_SUPPORTED,
+            "unsupported_operation",
             &format!(
-                "system/protocol/connect implements no operation {:?} (§4.7 row 10, \
-                 unknown-operation half)",
+                "system/protocol/connect implements no operation {:?} — in any state \
+                 (§4.7 unimplemented-connect-operation row, §3.3's 501 row; 0.8.3.10)",
                 fields.operation
             ),
         )
@@ -2214,7 +2272,10 @@ pub(crate) async fn dispatch_request(
     // BEFORE handler resolution. Universal across kernel / substrate /
     // identity / extension ops; substrate handlers can rely on
     // signatures being bound at canonical V7 paths by the time they run.
+    // 0.8.3.18: the EXECUTE's own signature — `target == root.content_hash` —
+    // is consumed by `verify_request` above and is NOT bound here.
     if let Err(e) = crate::ingest::ingest_envelope_signatures(
+        Some(envelope.root.content_hash),
         &envelope.included,
         shared.content_store.as_ref(),
         shared.location_index.as_ref(),
@@ -2616,6 +2677,68 @@ pub(crate) async fn dispatch_request(
         &shared.keypair.public_key_bytes(),
     );
 
+    // ⛔ **No grant, no dispatch — for a COMPILED handler too `[MUST]` (§6.8
+    // dispatch-time grant validation; 0.8.3.13).**
+    //
+    // §6.8 says *"Before invoking a handler, the dispatcher MUST verify the
+    // handler's grant entity"* and *"A grant that fails any check is treated
+    // identically to a missing grant: dispatch MUST return 403
+    // `permission_denied`"*, with **no native-handler exception** — §6.8's
+    // *"All handlers have grants"* is unqualified and §6.9 already requires the
+    // bootstrap ones to exist after initialization.
+    //
+    // **What this tree did instead was not a branch, which is why it read as
+    // fine.** Nothing here tested the grant: the context builder attached one
+    // `if let Some(g)`, and a compiled handler ran either way with
+    // `ctx.handler_grant == None`. The only enforcement was inside
+    // `dispatch_tree_only_handler` — i.e. entity-native handlers failed closed
+    // and compiled ones failed OPEN, which is precisely the branch on handler
+    // shape §6.6's uniformity rule forbids ("Fail-closed on missing grant …
+    // regardless of which evaluator the resolution branch would have invoked").
+    //
+    // ⚠ **`None` here covers TWO facts, and both are this refusal.**
+    // `load_local_handler_grant` returns `None` for a grant that is **missing**
+    // AND for one that **fails validation** — decode failure, a multi-sig or
+    // non-local granter, a temporal failure. §6.8 collapses them deliberately:
+    // *"treated identically to a missing grant."* So this single arm is the whole
+    // of §6.8's four numbered checks, and the reason the checks live in that
+    // function rather than here.
+    //
+    // **Ordered after `check_permission` `[MUST]` (§6.5; 0.8.3.13).** The
+    // capability checks above — handler scope and the matching grant — have both
+    // already run and refused with `capability_denied`. Running this first would
+    // let a caller with no authorization over the path read `permission_denied`
+    // against `capability_denied` and learn the state of the operator's grant for
+    // a handler it may not touch: the same oracle §6.5's ordering closes for
+    // `501`. And because the grant is validated before the handler step, a
+    // request that fails both this and the body check below is
+    // `permission_denied`, never `501`.
+    //
+    // Safe to make fail-closed because `PeerBuilder::build` seeds a grant for
+    // **every** pattern in `handler_registry.patterns()` (§6.9 step 6) — there is
+    // no `ManifestProvider`-style carve-out here, so no registered handler is
+    // reachable without one. A handler registered later goes through
+    // `system/handler:register`, which creates its grant.
+    if handler_grant.is_none() {
+        tracing::warn!(
+            request_id = %verified.request_id,
+            pattern = %resolved.pattern,
+            "handler grant missing or invalid — refusing dispatch (§6.8; 0.8.3.13)"
+        );
+        return build_error_response(
+            &verified.request_id,
+            STATUS_FORBIDDEN,
+            "permission_denied",
+            &format!(
+                "the handler at {} has no valid grant at \
+                 system/capability/grants/{{pattern}} — a handler is not \
+                 dispatched without its own authority (§6.8; 0.8.3.13)",
+                resolved.pattern
+            ),
+        )
+        .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
+    }
+
     let execute_fn = make_execute_fn(
         shared.clone(),
         Some(verified.author_hash),
@@ -2984,12 +3107,30 @@ pub(crate) async fn dispatch_request(
             }
             #[cfg(not(feature = "compute"))]
             {
-                // Tree-only manifest but compute feature disabled — there's no
-                // way to evaluate it. Per V7 §6.6 the manifest is unreachable
-                // without the evaluator; treat as not-implemented.
-                let _ = (&resolved, &ctx, &shared);
-                Err(HandlerError::Internal(
-                    "tree-only handler requires the compute feature".to_string(),
+                // Tree-only manifest, compute feature disabled — this build has
+                // no evaluator, so the resolved handler has **no runnable body**,
+                // which is `501 unsupported_operation` after `check_permission`
+                // and the grant check (0.8.3.13), exactly as the
+                // no-`expression_path` arm inside `dispatch_tree_only_handler` is.
+                //
+                // It was `HandlerError::Internal`, i.e. a **500** with no code: a
+                // cfg-gated evaluator reported as *the peer broke* rather than
+                // *this peer does not implement that*, and the two send a caller
+                // in opposite directions (retry versus do not). The gated and
+                // ungated builds now answer the same pair for the same input,
+                // which is what `make features` exists to keep true.
+                let _ = (&shared,);
+                Ok(entity_handler::HandlerResult::error(
+                    STATUS_NOT_SUPPORTED,
+                    make_error_response_entity(
+                        "unsupported_operation",
+                        &format!(
+                            "the handler at {} resolved to a tree-only manifest and \
+                             this build carries no expression evaluator — no \
+                             runnable body (§6.5, §3.3's 501 row; 0.8.3.13)",
+                            resolved.pattern
+                        ),
+                    ),
                 ))
             }
         }
@@ -3548,15 +3689,35 @@ async fn dispatch_tree_only_handler(
     let expression_path = match entity_compute::extract_expression_path(manifest) {
         Some(p) => p,
         None => {
-            // Tree manifest exists but declares no implementation. Compiled
-            // code would have been required for this pattern; return 404 so
-            // callers see the same shape as a missing handler.
+            // ⛔ **A resolved handler with no runnable body is `501
+            // unsupported_operation`, NOT `404` `[MUST]` (0.8.3.13; §6.5's order
+            // note).** The handler RESOLVED — the manifest is at this pattern and
+            // the tree walk found it — so `404 handler_not_found` states
+            // something false about the tree, and it states it *about a path the
+            // caller is authorized for*. The honest fact is that this peer
+            // implements no body for the resolved handler, which is §3.3's 501
+            // row.
+            //
+            // **And the 404 was a pre-permission existence oracle, which is the
+            // reason the revision moved it rather than merely relabelling it.**
+            // §6.5: *"An implementation MUST NOT answer `501` to a request whose
+            // operation `check_permission` would refuse"*, and this site is
+            // already past both `check_permission` and the handler-grant
+            // validation above — *"a resolved handler with no runnable body
+            // answers `501` after both checks, never `404`."* `0.8.2.30` closed
+            // the same leak for operation-existence; this is the body-existence
+            // half of it.
+            //
+            // *(`404` stays correct one arm up, and for the opposite reason: no
+            // manifest resolved at all is §6.6's `return null → 404`.)*
             return Ok(entity_handler::HandlerResult::error(
-                STATUS_NOT_FOUND,
+                STATUS_NOT_SUPPORTED,
                 make_error_response_entity(
-                    "handler_not_found",
+                    "unsupported_operation",
                     &format!(
-                        "Manifest at {} declares no expression_path and has no compiled implementation",
+                        "the handler at {} resolved but has no runnable body — no \
+                         expression_path and no compiled implementation (§6.5, \
+                         §3.3's 501 row; 0.8.3.13)",
                         resolved.pattern
                     ),
                 ),
@@ -3577,14 +3738,27 @@ async fn dispatch_tree_only_handler(
     let grant = match ctx.handler_grant.as_ref() {
         Some(g) => g,
         None => {
-            // v1.19 canonical 403 code — single rule per EXTENSION-CONTINUATION
-            // §3.10.5 (`{reason}` = `result.data.code` verbatim).
+            // **`permission_denied`, not `capability_denied` `[MUST]` (§6.8
+            // dispatch-time grant validation; 0.8.3.6 → 0.8.3.13; §6.6 item 2
+            // as corrected by 0.8.3.17).** The two 403 codes were one code
+            // until 0.8.3.13 split them by WHOSE authority failed: this is the
+            // HANDLER's own grant absent or failing §6.8 validation, which is a
+            // fact about the operator's installation and nothing about the
+            // caller. `capability_denied` is the caller's code, and emitting it
+            // here told a correctly-authorized caller that its capability was
+            // the problem.
+            //
+            // §6.6 item 2 names both in one sentence now: *"A handler whose own
+            // grant is missing or fails §6.8 validation is refused `403
+            // permission_denied` (§6.8), and a request whose caller's capability
+            // does not cover it is refused `403 capability_denied`."*
             return Ok(entity_handler::HandlerResult::error(
                 STATUS_FORBIDDEN,
                 make_error_response_entity(
-                    "capability_denied",
+                    "permission_denied",
                     &format!(
-                        "Entity-native handler at {} has no usable handler grant",
+                        "the handler at {} has no valid grant at \
+                         system/capability/grants/{{pattern}} (§6.8; 0.8.3.13)",
                         resolved.pattern
                     ),
                 ),
@@ -4615,6 +4789,9 @@ pub fn make_execute_fn(
                             entity_entity::Entity,
                         > = resp.included.iter().map(|(h, e)| (*h, e.clone())).collect();
                         if let Err(e) = crate::ingest::ingest_envelope_signatures(
+                            // 0.8.3.18 reaches the response carrier too — "the
+                            // request's, or the response's".
+                            Some(resp.root_content_hash),
                             &ingest_set,
                             shared.content_store.as_ref(),
                             shared.location_index.as_ref(),
@@ -4910,6 +5087,43 @@ pub fn make_execute_fn(
                     &shared.keypair.public_key_bytes(),
                 );
 
+                // ⛔ **The child is not dispatched without its own grant either
+                // `[MUST]` (§6.8; 0.8.3.13).** §6.8's context-propagation rule
+                // says the handler grant is *"freshly resolved for the child
+                // handler … Each handler in the chain gets its own grant"*, and
+                // dispatch-time grant validation is scoped to *"before invoking a
+                // handler"* — which this is. Landing the refusal only on the wire
+                // path would leave the identical fall-through one function away,
+                // reachable by any handler that sub-dispatches, and §6.6's
+                // uniformity rule is explicit that the resolve → check → invoke
+                // path does not branch on how the request entered.
+                //
+                // `HandlerResult::error` rather than an `Err`: the SDK boundary
+                // flattens `HandlerError` and loses both the status and the code
+                // (the R2 lesson recorded at the missing-handler arm above), and a
+                // 403 whose code does not survive is a 403 nobody can key off.
+                if child_handler_grant.is_none() {
+                    tracing::warn!(
+                        pattern = %resolved.pattern,
+                        operation = %operation,
+                        "internal dispatch: child handler grant missing or invalid \
+                         — refusing (§6.8; 0.8.3.13)"
+                    );
+                    return Ok(entity_handler::HandlerResult::error(
+                        entity_handler::STATUS_FORBIDDEN,
+                        entity_handler::error_entity(
+                            "permission_denied",
+                            &format!(
+                                "the handler at {} has no valid grant at \
+                                 system/capability/grants/{{pattern}} — a handler \
+                                 is not dispatched without its own authority \
+                                 (§6.8; 0.8.3.13)",
+                                resolved.pattern
+                            ),
+                        ),
+                    ));
+                }
+
                 // The child is the deputy for anything IT sub-dispatches, and for
                 // the spawned delivery re-dispatch further down — both need this
                 // after `child_handler_grant` is moved into the context builder.
@@ -5085,8 +5299,21 @@ pub fn make_execute_fn(
                         }
                         #[cfg(not(feature = "compute"))]
                         {
-                            Err(HandlerError::Internal(
-                                "tree-only handler requires the compute feature".to_string(),
+                            // Same rule on the internal sub-dispatch path — see
+                            // the wire site above. 0.8.3.13: no runnable body is
+                            // `501`, never a 500.
+                            Ok(entity_handler::HandlerResult::error(
+                                STATUS_NOT_SUPPORTED,
+                                make_error_response_entity(
+                                    "unsupported_operation",
+                                    &format!(
+                                        "the handler at {} resolved to a tree-only \
+                                         manifest and this build carries no \
+                                         expression evaluator — no runnable body \
+                                         (§6.5, §3.3's 501 row; 0.8.3.13)",
+                                        resolved.pattern
+                                    ),
+                                ),
                             ))
                         }
                     }
@@ -5142,7 +5369,7 @@ pub fn make_execute_fn(
 /// echo the ping's `timestamp`/`sequence`, add the responder's clock as
 /// `server_time`. Malformed params (missing/non-uint fields) get 400 —
 /// a conforming pinger always sends both §5.2 fields.
-fn build_pong_response(envelope: &Envelope, request_id: &str) -> Envelope {
+pub(crate) fn build_pong_response(envelope: &Envelope, request_id: &str) -> Envelope {
     let params = extract_params_entity(&envelope.root);
     let decoded: Option<(u64, u64)> = (|| {
         let value: ciborium::Value = ciborium::from_reader(params.data.as_slice()).ok()?;

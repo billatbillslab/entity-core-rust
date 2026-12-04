@@ -889,37 +889,62 @@ async fn a_target_minted_credential_relaxes_dimension_4_and_only_dimension_4() {
     );
 }
 
-/// **A credential is not a grant** — §9.1 (0.8.2.19): *"with no handler grant
-/// there is nothing to supply Dimensions 1-3 and the sub-dispatch is refused."*
+/// **A credential is not a grant** — §9.1 (0.8.2.19) — and since **0.8.3.13 the
+/// refusal moved one step EARLIER**, which is what this row now measures.
 ///
 /// The same valid, covering, target-minted credential, presented by a handler
 /// holding **no** grant at all. A relaxation applies to something; there is
 /// nothing here to relax.
 ///
-/// Distinct from the discriminator above and kept separately because the two
-/// take different arms of the `DispatchCeiling` match — `Handler(None)` versus
-/// `Handler(Some(..))` — and a fix that read `relax_peers` on the `None` arm
-/// would redden neither of the other rows.
+/// ⚠ **The inner leg is no longer reached, and that is the correct outcome, not
+/// a lost assertion.** §6.8's dispatch-time grant validation — made explicit and
+/// coded by `0.8.3.13` — refuses a handler with no valid grant **before invoking
+/// it**, `403 permission_denied`, after `check_permission` and before the handler
+/// step. So `dispatch-outbound` never runs, there is no sub-dispatch to refuse,
+/// and the property this row asserted is **subsumed by a strictly stronger one**:
+/// the deputy is never created. The old expectation (outer `200`, inner `403`)
+/// described a peer that invoked an ungranted handler and caught it at the
+/// ceiling one level down — conformant before `0.8.3.13`, non-conformant now.
 ///
-/// **Mutation RUN:** making the `Handler(None)` arm answer `relax_peers`
-/// instead of `false` scored `6 passed; 1 failed` — this row alone goes inner
-/// **200**. That is the row-scoped witness; mutation 1 (restore the bypass)
-/// also reddens it, for the coarser reason that the bypass never reaches the
-/// match at all.
+/// **What that costs, stated rather than left implicit.** This row carried the
+/// only wire-driven witness for the `DispatchCeiling::Handler(None)` arm (the
+/// recorded mutation: making that arm answer `relax_peers` instead of `false`
+/// scored `6 passed; 1 failed`, this row alone). With `0.8.3.13` landed on both
+/// the wire path and the internal child path, **that arm is unreachable in
+/// production** — a handler is not dispatched without a grant, and a child is not
+/// either — so it is now defensive code rather than a live branch, and no wire
+/// input can redden it. The arm stays fail-closed; the live enforcement is the
+/// two refusals in `connection.rs`, witnessed by
+/// `a_handler_with_no_valid_grant_is_not_dispatched` in `core/peer`.
 #[tokio::test]
-async fn a_credential_does_not_substitute_for_a_handler_grant_that_is_absent() {
+async fn a_handler_holding_no_grant_is_refused_before_it_can_become_a_deputy() {
     let resp = dispatch_outbound_roundtrip_with(Granted::Validator, HandlerGrant::Unbound).await;
-    let (status, body) = downstream(&resp);
 
     assert_eq!(
-        status, 403,
-        "§9.1 (0.8.2.19): a credential relaxes one dimension of a grant; it is \
-         not a grant. Got: {}",
-        body
+        resp.status, 403,
+        "§6.8 / 0.8.3.13: a handler whose own grant is missing or fails \
+         validation is refused `403 permission_denied` BEFORE it is invoked. The \
+         outer call answering 200 here would mean this peer dispatched a handler \
+         with no authority of its own and relied on catching it downstream. Got: \
+         {:?}",
+        resp.result
     );
+    // Scan the result entity's CBOR `data`, not its `Debug` rendering: the code
+    // lives in the encoded bytes and `{:?}` prints those as integers, which is
+    // how a `contains` assertion here passes vacuously.
+    let has = |needle: &str| {
+        resp.result
+            .data
+            .windows(needle.len())
+            .any(|w| w == needle.as_bytes())
+    };
+    let body = format!("{:?}", resp.result);
     assert!(
-        body.contains("no authority to sub-dispatch"),
-        "and the refusal is ours: {}",
+        has("permission_denied") && !has("capability_denied"),
+        "and the code is the HANDLER's, not the caller's: `permission_denied` \
+         names the operator's grant (§6.6 item 2 as corrected by 0.8.3.17), \
+         while `capability_denied` would blame a caller whose capability was in \
+         fact sufficient — this caller's credential is valid and covering: {}",
         body
     );
 }

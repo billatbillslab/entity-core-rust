@@ -471,6 +471,21 @@ pub struct InboundReentryEndpoint {
     /// never collide with the inbound EXECUTE `request_id`s the remote chose
     /// (which we never place in `pending`).
     request_seq: AtomicU64,
+    /// Wall-clock ms of the last successful exchange on this connection, in
+    /// **either** direction — a reentry dispatch that got its response, and
+    /// (through [`Self::note_activity`]) any inbound frame the accept loop
+    /// answered. 0 = none yet.
+    ///
+    /// ⚠ **Needed because §5.0 put a keepalive loop on this endpoint, and §5.4
+    /// counts an answered INBOUND ping as activity `[MUST]`.** The trait's
+    /// default was `0`, which kept every endpoint that did not track activity on
+    /// the always-ping path — correct when nothing pinged from here, and wrong
+    /// the moment a loop does: two loops started together at establishment would
+    /// each ping every interval forever, having no way to observe that the other
+    /// end's ping had just been answered microseconds earlier. §5.4's own words:
+    /// *"an end that wakes shortly after answering the other end's ping observes
+    /// recent activity and sends nothing."*
+    last_activity_ms: AtomicU64,
 }
 
 impl InboundReentryEndpoint {
@@ -490,7 +505,21 @@ impl InboundReentryEndpoint {
             auth_included: HashMap::new(),
             held_grant: Mutex::new(None),
             request_seq: AtomicU64::new(0),
+            last_activity_ms: AtomicU64::new(0),
         }
+    }
+
+    /// Record that this connection exchanged a frame successfully — called by
+    /// the accept loop for **every inbound frame it answered**, which is §5.4's
+    /// *"any successful message exchange"* including *"an inbound keepalive ping
+    /// this peer answered."*
+    ///
+    /// Impl-internal freshness only (§A4): it feeds the §5.4 adaptive
+    /// suppression and MUST NOT be read as a reason to rewrite the
+    /// `system/peer/status` tree entity, which is transition-written.
+    pub fn note_activity(&self) {
+        self.last_activity_ms
+            .store(crate::liveness::now_ms(), Ordering::Relaxed);
     }
 
     /// The accept loop that answers this endpoint has torn down. Drop the
@@ -556,6 +585,9 @@ impl RemoteEndpoint for InboundReentryEndpoint {
     fn transport_type(&self) -> &'static str {
         "inbound-reentry"
     }
+    fn last_activity_ms(&self) -> u64 {
+        self.last_activity_ms.load(Ordering::Relaxed)
+    }
     fn dispatch_raw<'a>(&'a self, request_id: String, frame: Vec<u8>) -> DispatchFuture<'a> {
         Box::pin(async move {
             let (tx, rx) = oneshot::channel();
@@ -586,7 +618,12 @@ impl RemoteEndpoint for InboundReentryEndpoint {
             }
 
             match request_timeout(DEFAULT_REQUEST_TIMEOUT, rx).await {
-                Ok(Ok(r)) => Ok(r),
+                Ok(Ok(r)) => {
+                    // A response arrived over this connection — §5.4 activity,
+                    // same as the dialer-side `RemoteConnection::dispatch_raw`.
+                    self.note_activity();
+                    Ok(r)
+                }
                 Ok(Err(_)) => {
                     self.pending.lock().unwrap().remove(&request_id);
                     Err(PeerError::ConnectionError(
@@ -1008,7 +1045,12 @@ pub async fn connect_and_pool(
     shared
         .remote
         .rebind_endpoint(&remote_peer_id, endpoint.clone());
-    crate::keepalive::spawn_keepalive(shared, remote_peer_id, &endpoint);
+    crate::keepalive::spawn_keepalive(
+        shared,
+        remote_peer_id,
+        &endpoint,
+        crate::keepalive::Role::Dialed,
+    );
     Ok(endpoint)
 }
 
@@ -1161,7 +1203,12 @@ pub async fn get_or_connect(
             let won = pool.insert_endpoint(peer_id, endpoint.clone());
             if Arc::ptr_eq(&won, &endpoint) {
                 if let Some(ref shared) = reentry {
-                    crate::keepalive::spawn_keepalive(shared, peer_id.to_string(), &won);
+                    crate::keepalive::spawn_keepalive(
+                        shared,
+                        peer_id.to_string(),
+                        &won,
+                        crate::keepalive::Role::Dialed,
+                    );
                 }
             }
             return Ok(won);
@@ -1276,9 +1323,17 @@ async fn adopt_transport_connection(
             .iter()
             .map(|(h, e)| (*h, e.clone()))
             .collect();
-        if let Err(e) =
-            crate::ingest::ingest_envelope_signatures(&included, content_store, location_index)
-        {
+        // `None` root: `auth_included` is the handshake's collected set and the
+        // authenticate response's root is not retained here. Nothing is lost —
+        // §4.6's handshake signature targets the **authenticate params entity**,
+        // not the EXECUTE root, so 0.8.3.18's subject does not occur on this
+        // carrier. See `ingest_envelope_signatures`' parameter doc.
+        if let Err(e) = crate::ingest::ingest_envelope_signatures(
+            None,
+            &included,
+            content_store,
+            location_index,
+        ) {
             tracing::warn!(
                 peer = %peer_id,
                 error = %e,
@@ -1324,7 +1379,12 @@ async fn adopt_transport_connection(
     let won = pool.insert_endpoint(peer_id, endpoint.clone());
     if Arc::ptr_eq(&won, &endpoint) {
         if let Some(ref shared) = keepalive_shared {
-            crate::keepalive::spawn_keepalive(shared, peer_id.to_string(), &won);
+            crate::keepalive::spawn_keepalive(
+                shared,
+                peer_id.to_string(),
+                &won,
+                crate::keepalive::Role::Dialed,
+            );
         }
     }
     Ok(won)
@@ -2283,9 +2343,11 @@ pub async fn perform_connect_with_dispatch(
     let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
     let reader_ended = Arc::new(AtomicBool::new(false));
     let writer = Arc::new(tokio::sync::Mutex::new(writer));
-    // §6.11(b) dialer-side reentry: hand the reader a write handle + dispatch
-    // context so it can answer inbound EXECUTEs over this same connection.
-    let reentry_ctx = reentry.map(|shared| (shared, writer.clone()));
+    // §6.11(b) dialer-side reentry: hand the reader a dispatch context so it can
+    // answer inbound EXECUTEs over this same connection. The WRITE HANDLE goes
+    // unconditionally — see `spawn_reader_loop`'s `writer` parameter: answering a
+    // §5.0 ping needs a writer and no handler stack, and a context-free dialer
+    // owes that pong like any other.
     // `ReaderTaskHandle` is a `JoinHandle` natively but `()` on wasm32 (no
     // abort — the reader ends at stream EOF), so this binding is a unit value
     // there; it is still stored as the `reader_task` field on both targets.
@@ -2295,7 +2357,8 @@ pub async fn perform_connect_with_dispatch(
         pending.clone(),
         reader_ended.clone(),
         remote_peer_id.clone(),
-        reentry_ctx,
+        writer.clone(),
+        reentry,
     );
 
     Ok(RemoteConnection {
@@ -2449,10 +2512,18 @@ fn spawn_reader_loop(
     pending: Pending,
     ended: Arc<AtomicBool>,
     remote_peer_id: String,
-    reentry: Option<(
-        Arc<crate::PeerShared>,
-        Arc<tokio::sync::Mutex<Box<dyn AsyncWrite + Unpin + Send>>>,
-    )>,
+    // `writer` is the connection's write half, passed **unconditionally** — not
+    // only when a dispatch context exists.
+    //
+    // ⛔ **Because answering a §5.1 `ping` needs a writer and nothing else
+    // `[MUST]` (§5.0; §4.2).** Connect is pre-authorized in every connection
+    // state and a pong is a pure function of the ping, so a reader that can
+    // write a frame can answer one — it does not need a handler stack. Before
+    // this the writer arrived only inside `reentry`, so a context-free dialer
+    // dropped every inbound EXECUTE including pings, and under §5.0 the ACCEPTOR
+    // now pings. See the `ping` arm in the body for what that cost.
+    writer: Arc<tokio::sync::Mutex<Box<dyn AsyncWrite + Unpin + Send>>>,
+    reentry: Option<Arc<crate::PeerShared>>,
 ) -> ReaderTaskHandle {
     spawn_reader_task(async move {
         loop {
@@ -2516,8 +2587,71 @@ fn spawn_reader_loop(
             // a Rust peer acting as a no-listener subscriber silently drops
             // every reentry delivery.
             if envelope.root.entity_type != entity_types::TYPE_EXECUTE_RESPONSE {
+                // ⛔ **A §5.1 `ping` is answered WITHOUT a dispatch context
+                // `[MUST]` (§5.0).** *"Neither end treats a ping from the other
+                // as an error, and each answers every ping it receives."*
+                //
+                // **This is the obligation §5.0 creates for the DIALER, and it
+                // is self-inflicted the moment the acceptor's loop exists.**
+                // `entity-core-go` found it on their own tree first and routed
+                // it: *"implementing §5.0's accepting-end loop means every
+                // DIALER must answer the acceptor's keepalive ping or be
+                // demoted/evicted — not just full peers but conformance clients
+                // and keystone matrix peers that only dial. This is the kind of
+                // both-ends-protocol-loop obligation one side cannot satisfy
+                // alone."* Their validator did not answer and it cost them a
+                // flaky `t1_2` 502.
+                //
+                // **Our exposure was wider than theirs**, because it is not a
+                // test client: `perform_connect` (no dispatch context) is what
+                // `srflx.rs`'s two reflexive probes and `carrier.rs`'s signaling
+                // carrier dial with. Those connections would have had every
+                // inbound ping dropped, and the acceptor would have demoted and
+                // EVICTED a live binding after `max_missed` — on the carrier,
+                // the one connection that has to stay up.
+                //
+                // Answered here rather than by threading a context into those
+                // dialers, because a context is not what the obligation needs:
+                // §4.2 pre-authorizes connect in every state, and
+                // `build_pong_response` reads only the ping. A probe that
+                // deliberately carries no handler stack still owes a pong.
+                if let Ok(fields) = entity_protocol::decode_execute_fields(&envelope.root.data) {
+                    // ⚠ The path test is `strip_peer_prefix` over the normalized
+                    // URI, **not** `Connection::is_connect_path`. §4.3 permits
+                    // both spellings and an established counterpart sends the
+                    // FULLY QUALIFIED one (`/{pid}/system/protocol/connect`),
+                    // which `is_connect_path` — it only strips an `entity://`
+                    // scheme — silently does not match. Measured: with
+                    // `is_connect_path` here the pong arm never fired and
+                    // `a12_a_context_free_dialer_answers_the_acceptors_ping`
+                    // reddened at `disconnected`/`keepalive-miss`. This is the
+                    // same trap `unknown_connect_operation_refusal` records in
+                    // `connection.rs`, found the same way — by probing whether a
+                    // real ping reached the arm, not by reading it.
+                    let bare = entity_entity::EntityUri::strip_peer_prefix(
+                        entity_entity::EntityUri::extract_handler_path(&fields.uri),
+                    );
+                    if fields.operation == "ping" && bare == entity_protocol::CONNECT_PATH {
+                        let pong =
+                            crate::connection::build_pong_response(&envelope, &fields.request_id);
+                        let writer = writer.clone();
+                        let peer = remote_peer_id.clone();
+                        crate::runtime::spawn(async move {
+                            let frame = encode_envelope(&pong);
+                            let mut w = writer.lock().await;
+                            if let Err(e) = write_frame(&mut *w, &frame).await {
+                                tracing::debug!(
+                                    remote_peer = %peer,
+                                    error = %e,
+                                    "§5.0: failed to write pong over the dialed connection"
+                                );
+                            }
+                        });
+                        continue;
+                    }
+                }
                 match &reentry {
-                    Some((shared, writer)) => {
+                    Some(shared) => {
                         let shared = shared.clone();
                         let writer = writer.clone();
                         let peer = remote_peer_id.clone();
@@ -4177,15 +4311,18 @@ mod tests {
         .unwrap();
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let reader_ended = Arc::new(AtomicBool::new(false));
+        let writer: Arc<tokio::sync::Mutex<Box<dyn AsyncWrite + Unpin + Send>>> =
+            Arc::new(tokio::sync::Mutex::new(client_write));
         let reader_task = spawn_reader_loop(
             client_read,
             pending.clone(),
             reader_ended.clone(),
             "memory:test".to_string(),
+            writer.clone(),
             None,
         );
         RemoteConnection {
-            writer: Arc::new(tokio::sync::Mutex::new(client_write)),
+            writer,
             pending,
             capability: cap,
             auth_included: HashMap::new(),

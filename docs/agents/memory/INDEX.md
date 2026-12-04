@@ -52,6 +52,12 @@ date that earned them. That is provenance, not session narration.
 | green `make test` + green `make clippy` over a defect | `BUILD-AND-RUST.md` → the cfg matrix and the package set |
 | `Finished … in 0.0Ns` with no `Compiling` line after a mutation | `BUILD-AND-RUST.md` → the mtime trap |
 | a `Send`/lifetime wall in the SDK accessors | `BUILD-AND-RUST.md` → `'static` futures |
+| a check made fail-closed, and something unrelated breaks | `AUTHORIZATION-AND-CAPABILITY.md` → the fall-through was load-bearing for an unaudited registration writer |
+| a fail-open fixed, and a listing starts returning MORE | `AUTHORIZATION-AND-CAPABILITY.md` → the fast-path guard keyed on the same condition |
+| a connect-path rule that works in the handshake and nowhere else | `PATHS-AND-VALIDATION.md` → `is_connect_path` misses the qualified §4.3 spelling |
+| a liveness loop that pings once and goes quiet, or every other tick | `SPEC-RULINGS-AND-ROUTING.md` → the `[SHOULD]` introduced what the `[MUST]` prevents |
+| a ruling landed at one end of a connection and the other end starts failing | `SPEC-RULINGS-AND-ROUTING.md` → a both-ends loop cannot land one end at a time |
+| a green row you cannot make fail, on a detector | `TESTING-AND-EVIDENCE.md` → two defects cancelling; a detector owes a false-positive control |
 
 ## Adding to this directory
 

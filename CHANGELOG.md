@@ -13,6 +13,83 @@ release. Published numbers are oracle-pinned and reproducible.
 
 Development lands on `dev`; `master` carries the last release.
 
+### Changed in ways that can break an existing caller
+
+**Breaking: yes** — refusals a peer can observe changed their `status`/`code` pair, and
+an error enum gained a variant. The wire changes are the larger half: a counterpart that
+keys error handling off `result.data.code`, as the protocol requires, sees different
+values for the same inputs.
+
+**Refusals that changed, and the input each one answers.** Every row is a cross-peer
+observable and each is pinned by a vector in this tree:
+
+- An **unimplemented connect operation** is now `501 unsupported_operation`, in any
+  connection state. It was `400 invalid_request`. A well-formed call naming an operation
+  this peer does not implement has no *fix your request* remedy, which is what the old
+  code named.
+- A **`peer_id` whose `hash_type` this peer does not implement** is now `400
+  unsupported_key_type`. It was `400 invalid_request`. `invalid_request` remains the
+  answer for a `peer_id` that does not decode at all, and for one whose digest length
+  contradicts the form it declares.
+- An **`authenticate` with no `nonce` field** is now `400 invalid_request`. It was `(400,
+  authentication_failed)`, a pair in no row of the refusal table, which told a caller its
+  credentials had failed when they were never examined.
+- A **`hello` authored under a supported non-floor `content_hash_format`** is now `400
+  invalid_request`. It was accepted.
+- **A second `authenticate` after a refused one** is now `401 invalid_nonce`. An admitted
+  `authenticate` consumes the issued challenge whether it is accepted or refused — one
+  proof attempt per challenge — so a connection whose attempt failed is dead to the
+  handshake and the caller reconnects. A retry on the same challenge used to be evaluated
+  afresh.
+- **The order refusals are evaluated in changed**, which moves the answer for any input
+  that fails more than one dimension. Structure, then `protocols`, then `hash_formats`,
+  then key types. The key type a `peer_id` encodes was checked first; a hello sharing no
+  protocol version with this peer and also carrying an unsupported key type answered
+  `unsupported_key_type` and now answers `incompatible_protocol`.
+- **A handler whose own grant is missing or fails validation** is refused `403
+  permission_denied` and is **not dispatched**. Enforcement covered entity-native
+  handlers only; a compiled handler ran with no grant. Callers of such a handler now see
+  a refusal where they saw a result.
+- **A handler that resolves with no runnable body** is `501 unsupported_operation`, after
+  the permission and grant checks. It was `404 handler_not_found` at resolution, which
+  both stated something false about the tree and leaked handler existence ahead of
+  authorization.
+- **Every `403` the compute handler's `install` emits** carries `capability_denied`. It
+  carried `permission_denied`, which is now reserved for a fact about the handler's own
+  grant rather than the caller's capability. The eval surface is unchanged — an impure-op
+  denial during evaluation remains a `200` carrying `compute/error{permission_denied}` as
+  a propagated value.
+
+**An error enum gained a variant, and it is not `#[non_exhaustive]`.** An exhaustive
+`match` downstream stops compiling until the new arm is handled:
+
+- `entity_protocol::ProtocolError` — `UnsupportedHashType(u8)`. Its wire code is
+  `unsupported_key_type`, the same as `UnsupportedKeyType`; the two are separate Rust
+  variants because the diagnostic differs, and reporting an unsupported *key type* for a
+  `peer_id` whose only defect is its `hash_type` sends a reader after a key type that is
+  in fact supported.
+
+**Exported items that moved.** Each needs a caller edit, not a recompile:
+
+- `entity_peer::ingest_envelope_signatures` takes a leading
+  `root_content_hash: Option<Hash>`. A signature targeting the envelope's own root is no
+  longer ingested — it was persisted and bound at one tree entry per request, forever,
+  and nothing dereferences it. Pass the root's hash; `None` means *no root to exclude*.
+- `entity_protocol::ParsedResponse` has a further public field, `root_content_hash`, so a
+  struct-literal construction needs it. It exists because the rule above has to reach the
+  response carrier too, and the root is consumed by the parse.
+- `entity_protocol::Connection::local_nonce` is **cleared when the challenge is
+  consumed**, and an empty value is the single-use mechanism. Read it through
+  `Connection::has_live_nonce` rather than testing it directly.
+
+**Behaviour a reader should know about even though no signature moved.** The keepalive
+loop now runs on **accepted** connections as well as dialed ones, at both ends of every
+full-duplex connection a peer holds. A peer that accepted a connection and never
+dispatched over it used to report the counterpart `connected` indefinitely, because the
+only thing watching was a read error that a counterpart which stops without closing never
+produces. Sleeps are jittered within `[0.75 × interval, interval]`; the detection
+envelope is unchanged.
+
 ## [0.10.0] — 2026-09-21
 
 Development lands on `dev`; `master` carries the last release.

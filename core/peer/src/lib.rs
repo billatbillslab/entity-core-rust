@@ -127,7 +127,8 @@ pub struct PeerConfig {
     /// SHA-384 home peer authors SHA-256 on a connection to a SHA-256-only
     /// peer, §4.5a). Defaults to SHA-256 (`0x00`), the conformance floor.
     pub home_hash_format: u8,
-    /// §5 app-level keepalive over pooled outbound connections
+    /// §5 app-level keepalive — on **every** established full-duplex
+    /// connection this peer holds, dialed or accepted (§5.0; EXTENSION-NETWORK 1.12)
     /// (EXTENSION-NETWORK §2.3 / §5.4, Amendment 12 rung 2). Defaults to
     /// the spec values (30s / 10s / 3, enabled).
     pub keepalive: keepalive::KeepaliveConfig,
@@ -10140,15 +10141,17 @@ mod tests {
             let (status, invalid_nonce, invalid_request, _) =
                 pair_of(&over_tcp(not_a_hello.clone(), shared.clone()).await);
             assert!(
-                status == 400 && !invalid_nonce && invalid_request,
+                status == 501 && !invalid_nonce && !invalid_request,
                 "TCP: a connect frame that is neither `hello` nor `authenticate` \
                  must NOT be reported as a nonce failure — it never named the \
                  nonce. Reporting 401 `invalid_nonce` here means the \
                  discrimination is not on the operation at all, and row 1 is then \
                  passing for a reason that has nothing to do with §4.6 step 1. \
-                 The code is pinned as well as the status: asserting only \
-                 `400 && !invalid_nonce` is satisfied by any 400 code at all, \
-                 which is how this control silently stopped biting"
+                 **The status moved 400 → 501 at 0.8.3.10** (`goodbye` is an \
+                 operation this handler does not implement, §3.3's 501 row), and \
+                 `!invalid_request` is now the term that keeps the control sharp: \
+                 it fails if the refusal regresses to the old pair or to the \
+                 malformed-frame catch-all"
             );
         }
 
@@ -10177,10 +10180,11 @@ mod tests {
                     .await;
             let (status, invalid_nonce, invalid_request, _) = pair_of(&env);
             assert!(
-                status == 400 && !invalid_nonce && invalid_request,
+                status == 501 && !invalid_nonce && !invalid_request,
                 "http-live: the control on this transport — the two transports \
                  build their error envelopes at two different call sites, so a \
-                 rename at one is invisible to the other's rows"
+                 rename at one is invisible to the other's rows. Same 400 → 501 \
+                 correction (0.8.3.10)"
             );
         }
 
@@ -10851,6 +10855,11 @@ mod tests {
                 "handshake_failed",
                 "authentication_failed",
                 "invalid_nonce",
+                // 0.8.3.10 moved the unimplemented-connect-operation row here
+                // from `invalid_request`. The list is the discriminator — a code
+                // absent from it reads as `<none of the §4.7 codes>`, which is
+                // why adding the row's new code is part of landing the row.
+                "unsupported_operation",
             ]
             .iter()
             .find(|needle| {
@@ -10946,10 +10955,14 @@ mod tests {
         // --- Row 10, TCP. ---
         assert_eq!(
             pair_of(&over_tcp(unknown_op.clone(), shared.clone()).await),
-            (400, "invalid_request".to_string()),
-            "§4.7 row 10 (ruled 2026-09-01): an operation the connect handler \
-             does not implement is an invalid REQUEST, not a sequence error and \
-             not `handshake_failed` — a code that appears nowhere in the corpus"
+            (501, "unsupported_operation".to_string()),
+            "§4.7's unimplemented-connect-operation row, as CORRECTED by \
+             0.8.3.10: the connect handler is registered at this path and the \
+             named operation is not implemented, which is §3.3's 501 row. It is \
+             not a sequence error (it exists in no state), not \
+             `handshake_failed` (a code in no corpus), and — the correction — \
+             not `400 invalid_request` either, because *fix your request* is a \
+             remedy a well-formed call does not have (0.8.2.30)"
         );
 
         // --- FM-2e, TCP: `protocols` absent/empty is MALFORMED, not a version
@@ -11202,12 +11215,13 @@ mod tests {
             let (status, code) = pair_of(&round_trip(&mut client, unknown_op.clone()).await);
             assert_eq!(
                 (status, code.as_str()),
-                (400, "invalid_request"),
-                "row 10 binds post-Established too — arch ruled it 'a name the \
-                 responder does not implement, in ANY state'. This arm fell \
-                 through to generic §5.2 verification, where the bare \
-                 connect-EXECUTE shape has no `author`, and reported `401 \
-                 authentication_failed` for a caller that had just authenticated"
+                (501, "unsupported_operation"),
+                "the row binds post-Established too — 'a name the responder does \
+                 not implement, in ANY state'. This arm fell through to generic \
+                 §5.2 verification, where the bare connect-EXECUTE shape has no \
+                 `author`, and reported `401 authentication_failed` for a caller \
+                 that had just authenticated. Pair corrected 400 → 501 by \
+                 0.8.3.10"
             );
 
             // The SAME operation in the FULLY QUALIFIED spelling. §4.3 permits
@@ -11240,9 +11254,9 @@ mod tests {
             let (q_status, q_code) = pair_of(&round_trip(&mut client, qualified).await);
             assert_eq!(
                 (q_status, q_code.as_str()),
-                (400, "invalid_request"),
+                (501, "unsupported_operation"),
                 "§4.3: `/{{pid}}/system/protocol/connect` and \
-                 `system/protocol/connect` are the same address, so row 10 must \
+                 `system/protocol/connect` are the same address, so the row must \
                  answer the same pair for both. Recognizing only the \
                  peer-relative spelling makes this refusal a handshake-only \
                  check wearing an 'in any state' comment"
@@ -11352,11 +11366,12 @@ mod tests {
                 connection::dispatch_session_envelope(&unknown_op, &mut conn, shared.clone()).await;
             assert_eq!(
                 pair_of(&env),
-                (400, "invalid_request".to_string()),
-                "http-live: the unknown-operation refusal is hoisted OUT of \
-                 `dispatch_session_envelope`'s state match, so it binds every \
+                (501, "unsupported_operation".to_string()),
+                "http-live: the unimplemented-operation refusal is hoisted OUT \
+                 of `dispatch_session_envelope`'s state match, so it binds every \
                  arm. Landed inside the `AwaitingHello` arm it would miss the \
-                 other two"
+                 other two. Code corrected 400 → 501 by 0.8.3.10, and asserting \
+                 it on BOTH transports is what keeps the two paths from drifting"
             );
 
             // FM-2e on http-live. Same shared `process_hello`, different call
@@ -12199,6 +12214,252 @@ mod tests {
             client_shared.remote.get(&server_pid).is_none(),
             "dead conn must be evicted after keepalive escalation"
         );
+    }
+
+    /// ⛔ **§5.0 `[MUST]` (`EXTENSION-NETWORK` 1.12) — the ACCEPTING end detects a
+    /// counterpart that goes SILENT, and it detects it with the keepalive.**
+    ///
+    /// The mirror of `a12_keepalive_miss_escalates_to_disconnected` with the roles
+    /// swapped: there the peer under test dialed, here it **accepted**. That is
+    /// the whole content, because this seat ran the loop on pooled outbound
+    /// connections only, *"by documented design"*, on the reasoning that the serve
+    /// loop sees an inbound connection die as a read error.
+    ///
+    /// ⚠ **The counterpart holds the socket OPEN and stops answering, and the
+    /// probe has to be built that way or it measures nothing.** §5.0's case is a
+    /// counterpart that *"stops without closing — a dropped NAT mapping, a frozen
+    /// host, a stalled event loop"*, which *"produces no read error on an idle
+    /// connection."* A probe that instead closes the connection is answered by the
+    /// read path and says nothing about the loop.
+    ///
+    /// **Measured, and it is why this test is hand-rolled rather than using
+    /// `a12_keepalive_pair`:** an earlier draft dropped a real client `Peer` and
+    /// asserted the demotion. That draft passed before the dialer learned to
+    /// answer pings and **stopped passing after** — because dropping the `Peer`
+    /// leaves its spawned reader task alive, the reader answers the acceptor's
+    /// ping, and the counterpart is therefore *not* silent. It had also been
+    /// passing for the **wrong reason** all along: the acceptor's ping used to be
+    /// built through `send_execute`, which could not resolve an originating
+    /// capability on an accepted connection at all, so every tick failed before a
+    /// byte left the host and ANY accepted connection was demoted. Two defects
+    /// cancelling into a green row.
+    ///
+    /// So the counterpart here is a raw socket half: it completes the handshake by
+    /// hand, then holds the connection and reads nothing. Nothing can answer, and
+    /// nothing closes.
+    ///
+    /// **Mutation RUN:** removing the `spawn_keepalive(.., Role::Accepted)` call
+    /// in `connection::handle_connection` leaves the acceptor's view at
+    /// `connected` and this row times out. Passing `Role::Dialed` there instead —
+    /// the subtler mistake — also reddens it: the loop spawns, finds nothing in
+    /// the outbound pool on its first tick, takes the unbound-escalation path and
+    /// exits. That second mutation is why [`keepalive::Role`] is a parameter
+    /// rather than something inferred.
+    #[tokio::test]
+    async fn a12_keepalive_runs_on_the_accepted_connection_too() {
+        use entity_wire::{read_frame, write_frame, DEFAULT_MAX_FRAME_SIZE};
+        let _home_format_guard = HOME_FORMAT_TEST_LOCK.read().await;
+
+        let short = keepalive::KeepaliveConfig {
+            interval_ms: 30,
+            timeout_ms: 40,
+            max_missed: 2,
+            enabled: true,
+        };
+        let server = PeerBuilder::new()
+            .keypair(Keypair::from_seed([0x6cu8; 32]))
+            .keepalive(short)
+            .build()
+            .unwrap();
+        let server_shared = server.shared();
+        server.start_engines(&server_shared);
+
+        let (mut client, server_side) = crate::transport::memory_transport_pair();
+        let shared_for_task = server_shared.clone();
+        let serve = tokio::spawn(async move {
+            let _ = connection::handle_connection(server_side, shared_for_task).await;
+        });
+
+        // --- The handshake, by hand, so the counterpart owns its own silence. ---
+        let dialer = IdentityKeypair::from(Keypair::from_seed([0x6fu8; 32]));
+        let dialer_hash = dialer.peer_entity().unwrap().content_hash;
+        let fmt = entity_hash::HASH_ALGORITHM_SHA256;
+
+        let hello = entity_protocol::HelloData {
+            peer_id: dialer.peer_id().as_str().to_string(),
+            nonce: vec![11u8; 32],
+            protocols: entity_protocol::default_advertised_protocols(),
+            hash_formats: entity_protocol::default_advertised_hash_formats(fmt),
+            key_types: entity_protocol::default_advertised_key_types(),
+            timestamp: None,
+        };
+        let hello_exec = entity_protocol::build_connect_execute(
+            "silent-hello",
+            "hello",
+            &hello.to_entity().unwrap(),
+        )
+        .unwrap();
+        write_frame(
+            &mut client.writer,
+            &entity_wire::encode_envelope(&entity_entity::Envelope::new(hello_exec)),
+        )
+        .await
+        .expect("hello goes out");
+        let hello_resp = read_frame(&mut client.reader, DEFAULT_MAX_FRAME_SIZE)
+            .await
+            .expect("hello response");
+        let hello_resp = entity_wire::decode_envelope(&hello_resp).expect("decodes");
+        let parsed = entity_protocol::parse_execute_response(&hello_resp).expect("parses");
+        let issued = entity_protocol::HelloData::from_entity(&parsed.result)
+            .expect("the response carries a hello")
+            .nonce;
+
+        let auth = entity_protocol::build_authenticate_envelope(&dialer, &issued, fmt)
+            .expect("authenticate");
+        write_frame(&mut client.writer, &entity_wire::encode_envelope(&auth))
+            .await
+            .expect("authenticate goes out");
+        let auth_resp = read_frame(&mut client.reader, DEFAULT_MAX_FRAME_SIZE)
+            .await
+            .expect("authenticate response");
+        let auth_resp = entity_wire::decode_envelope(&auth_resp).expect("decodes");
+        assert_eq!(
+            entity_protocol::parse_execute_response(&auth_resp)
+                .expect("parses")
+                .status,
+            200,
+            "the handshake must COMPLETE — the acceptor only owes a loop on an \
+             established connection"
+        );
+
+        // Baseline: the acceptor wrote `connected` for us at handshake.
+        let baseline = wait_liveness_status(
+            &server_shared,
+            &dialer_hash,
+            crate::peer_status::PEER_STATUS_CONNECTED,
+        )
+        .await;
+        assert_eq!(baseline.peer_id, dialer.peer_id().as_str());
+
+        // --- And now we go silent, holding the socket. `client` stays in scope,
+        //     so nothing closes; we simply never read again, so nothing answers.
+        let d = wait_liveness_status(
+            &server_shared,
+            &dialer_hash,
+            crate::peer_status::PEER_STATUS_DISCONNECTED,
+        )
+        .await;
+        assert_eq!(
+            d.reason.as_deref(),
+            Some(crate::peer_status::PEER_STATUS_REASON_KEEPALIVE_MISS),
+            "§5.0: the acceptor must notice through its own §5.4 loop, and the \
+             `reason` is what says so. A `transport-error` here would mean a \
+             dispatch noticed — which no idle connection produces — and that is \
+             exactly the hole: an acceptor with no loop waits on traffic it may \
+             never send"
+        );
+
+        drop(client);
+        serve.abort();
+    }
+
+    /// ⛔ **§5.0 `[MUST]` — a context-free DIALER answers the acceptor's ping, or
+    /// the acceptor false-demotes a connection that is perfectly alive.**
+    ///
+    /// **This obligation is created by the unit above, and it is the half one side
+    /// cannot satisfy alone.** `entity-core-go` found it on their own tree and
+    /// routed it as a cohort finding: *"implementing §5.0's accepting-end loop
+    /// means every DIALER must answer the acceptor's keepalive ping or be
+    /// demoted/evicted — not just full peers but conformance clients and keystone
+    /// matrix peers that only dial."* §5.0's own words: *"Neither end treats a
+    /// ping from the other as an error, and each answers every ping it
+    /// receives."*
+    ///
+    /// **Our exposure was wider than theirs and it was not a test client.**
+    /// `remote::perform_connect` — the no-dispatch-context dial — is what
+    /// `srflx.rs`'s two reflexive probes and `carrier.rs`'s signaling carrier use.
+    /// The dialer-side reader dropped every inbound EXECUTE without a dispatch
+    /// context (*"inbound EXECUTE with no reentry dispatch context — dropped"*),
+    /// pings included, so the acceptor would have counted `max_missed` and then
+    /// demoted AND EVICTED the binding. On the signaling carrier that is the one
+    /// connection that has to stay up.
+    ///
+    /// The probe is the context-free dial exactly as those callers make it, and
+    /// the assertion is the acceptor's own view: it must still read `connected`
+    /// after enough time for `max_missed` ticks to have come and gone.
+    ///
+    /// **Mutation RUN:** removing the `ping` arm from the dialer reader loop
+    /// (restoring the drop) reddens this row — the acceptor reaches
+    /// `disconnected` with `keepalive-miss` against a live, readable, writable
+    /// connection.
+    #[tokio::test]
+    async fn a12_a_context_free_dialer_answers_the_acceptors_ping() {
+        use transport::{Connector as _, MemoryConnector, MemoryListener, MemoryTransportRegistry};
+        let _home_format_guard = HOME_FORMAT_TEST_LOCK.read().await;
+        let registry = MemoryTransportRegistry::new();
+
+        // The acceptor pings fast and gives up fast: three missed ticks plus the
+        // grace is well inside this test's wait.
+        let short = keepalive::KeepaliveConfig {
+            interval_ms: 20,
+            timeout_ms: 30,
+            max_missed: 2,
+            enabled: true,
+        };
+        let server = PeerBuilder::new()
+            .keypair(Keypair::from_seed([0x6eu8; 32]))
+            .keepalive(short)
+            .build()
+            .unwrap();
+        let server_pid = server.peer_id().to_string();
+        let server_shared = server.shared();
+        let listener = MemoryListener::bind(server_pid.clone(), registry.clone()).unwrap();
+        server.start_engines(&server_shared);
+        let shared_for_task = server_shared.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = server::run(listener, shared_for_task).await;
+        });
+        tokio::task::yield_now().await;
+
+        // The dialer: `perform_connect`, with NO dispatch context — the shape
+        // `srflx.rs` and `carrier.rs` use, and the shape a conformance client or a
+        // keystone matrix peer has.
+        let dialer = entity_crypto::IdentityKeypair::Ed25519(Keypair::from_seed([0x6fu8; 32]));
+        let dialer_hash = dialer.peer_entity().unwrap().content_hash;
+        let conn = MemoryConnector::new(registry.clone())
+            .connect(&format!("memory://{}", server_pid))
+            .await
+            .expect("connect");
+        let _endpoint = remote::perform_connect(conn, &dialer, entity_hash::HASH_ALGORITHM_SHA256)
+            .await
+            .expect("handshake");
+
+        let baseline = wait_liveness_status(
+            &server_shared,
+            &dialer_hash,
+            crate::peer_status::PEER_STATUS_CONNECTED,
+        )
+        .await;
+        assert_eq!(baseline.status, crate::peer_status::PEER_STATUS_CONNECTED);
+
+        // Long enough for several ticks AND the full miss+grace escalation —
+        // `interval × max_missed + timeout` is 70ms here.
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+        let now = liveness_status_of(&server_shared, &dialer_hash)
+            .expect("the acceptor still holds a view of this peer");
+        assert_eq!(
+            now.status,
+            crate::peer_status::PEER_STATUS_CONNECTED,
+            "§5.0: the connection is alive and readable, and the dialer answered \
+             every ping, so the acceptor's view must still be `connected`. A \
+             `suspect`/`disconnected` here means a context-free dialer dropped the \
+             acceptor's ping and got evicted for it — which under the default \
+             config takes ~100s to show up in production and never shows up in a \
+             test that does not wait. reason={:?}",
+            now.reason
+        );
+        server_handle.abort();
     }
 
     /// §3.13 `system/connection` transition writes (ruling C — full
