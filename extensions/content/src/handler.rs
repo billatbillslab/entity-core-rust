@@ -210,6 +210,11 @@ impl SystemContentHandler {
                         missing.push(h);
                         continue;
                     }
+                    // Decided (K-41): held and unreadable goes to `missing`, and
+                    // the miss-hook below runs — EXTENSION-CONTENT §6.2: a
+                    // receiver reads `missing` as *retry later*, with no
+                    // not-found / unavailable distinction in a batch, and a
+                    // fetch of the true bytes is how a quarantine is repaired.
                     entity_store::error_as_absent(self.content_store.load(&h).await, &h)
                 }
                 None => None,

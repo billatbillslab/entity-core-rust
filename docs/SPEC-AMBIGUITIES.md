@@ -7484,3 +7484,27 @@ its store. Not a spec ambiguity; recorded so the difference is not rediscovered 
 **Ambiguity.** §2.3's table admits a handler path as a `deletion_resolution`, so by item 4's wording a per-call path is inside the table and must be accepted. No implementation dispatches a deletion handler: accepting it means resolving the path by the default the caller asked to override. go refuses it (`ValidateDeletionResolution` accepts exactly the four named values).
 
 **Interim choice.** Refuse: a per-call `deletion_resolution` is one of the four named values, else `400 invalid_strategy` (`merge::PerCallRule::from_call`). Our config-write path still refuses only `lww`/`keep-both` for this field, so the two roads differ on a path value; that difference is pre-existing and not changed here.
+
+## `A-K34-1` — §5.3's delegated `EXECUTE` has no authority a conformant peer can grant it
+
+**Spec:** `EXTENSION-REVISION` §5.3 *Dispatch authority* `[MUST, v3.11]` (*"authorized by the capability of the
+caller whose merge triggered it, **never** by a grant belonging to the revision handler"*); §9.5 *Serve bound*
+(`max_scope` MUST be exactly `[{handlers: [system/tree], resources: [/*/*], operations: [get, put]}]`, and the
+write-authorization table has no row for the delegation); `ENTITY-CORE-PROTOCOL` §6.8 (*"the handler dispatches
+sub-requests using its own grant"*; *"MUST NOT fall back to the propagated caller capability to authorize a
+sub-dispatch that the executing handler's own grant does not permit"*; row 1 = the principal's capability **and**
+the serve bound, *"Both MUST pass"*).
+**Status:** found 2026-11-17 building K-34 (`fecf68f`); routed to arch `ROUTING-2026-11-17-a`.
+
+**Ambiguity.** The three texts admit no authority under which the delegation can run on a default peer. As a
+sub-dispatch (§6.8) it is the revision handler's own grant, which §5.3 forbids and which covers `system/revision/*`
+only. As a row-1 access (§5.3's own citation) it is the caller's capability **and** the serve bound, which §9.5
+pins to `system/tree`. Either reading refuses `merge` at a custom handler, so §5.3's MUST governs a dispatch that
+can never be authorized. go's `A-6 E4` (2026-08-14) filed the silence before v3.11; v3.11 answered *whose*
+capability and not *what bounds it*.
+
+**Interim choice.** The intersection, which is the strict reading of both: the caller's capability must reach
+`merge` at the handler (checked by the revision handler, presented as the child's row-1 principal), and the
+sub-dispatch is still bounded by the revision handler's own grant. On a default peer it is refused
+`403 capability_denied` and the path stays a conflict entity: fail closed, never widened. Measured through a real
+peer; the row waits on the ruling.

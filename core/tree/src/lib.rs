@@ -652,8 +652,22 @@ fn error_entity(code: &str, message: &str) -> Result<Entity, HandlerError> {
 }
 
 /// Build a HandlerResult with an error status.
+/// Core §3.3: `507` Insufficient storage, default code `storage_full`.
+const STATUS_INSUFFICIENT_STORAGE: u32 = 507;
+
 fn error_result(status: u32, code: &str, message: &str) -> Result<HandlerResult, HandlerError> {
     Ok(HandlerResult::error(status, error_entity(code, message)?))
+}
+
+/// ⛔ K-41: a body this peer holds and cannot produce — a read that failed, or
+/// bytes that do not re-hash — is core §3.3's `500 storage_error` (*"a
+/// content-store or tree bind/read failed"*), never a miss.
+fn storage_error(hash: &Hash, e: &entity_store::StoreError) -> Result<HandlerResult, HandlerError> {
+    error_result(
+        entity_handler::STATUS_INTERNAL_ERROR,
+        "storage_error",
+        &format!("{hash} is held and could not be read: {e}"),
+    )
 }
 
 /// First illegal control byte in a tree path, if any (§1.4 /
@@ -1144,9 +1158,11 @@ impl TreeHandler {
         // `load`, not `get`: the body may be a large one the store keeps on
         // disk, which a synchronous read answers with `None`.
         let loaded = match self.location_index.get(&target_path) {
-            Some(hash) => {
-                entity_store::error_as_absent(self.content_store.load(&hash).await, &hash)
-            }
+            Some(hash) => match self.content_store.load(&hash).await {
+                Ok(loaded) => loaded,
+                // ⛔ K-41: bound, held, and unreadable is not unbound.
+                Err(e) => return storage_error(&hash, &e),
+            },
             None => None,
         };
         match loaded {
@@ -1450,11 +1466,24 @@ impl TreeHandler {
             // is withdrawn with the permanence it defended. A reader verifies what
             // it reads at a pointer (`entity_handler::pointer_signature_verifies`).
 
-            // Store and bind
-            let stored_hash = self
-                .content_store
-                .put(entity.clone())
-                .map_err(|e| HandlerError::Internal(e.to_string()))?;
+            // Store and bind. ⛔ A store that refuses the write is core §3.3's
+            // more specific code, never a bare `500 internal_error`: full is
+            // `507 storage_full` (a store with a bound on bytes waiting for the
+            // disk refuses past it, nothing written), any other store failure
+            // `500 storage_error` (*"a content-store or tree bind/read failed"*).
+            let stored_hash = match self.content_store.put(entity.clone()) {
+                Ok(h) => h,
+                Err(entity_store::StoreError::Full(why)) => {
+                    return error_result(STATUS_INSUFFICIENT_STORAGE, "storage_full", &why)
+                }
+                Err(e) => {
+                    return error_result(
+                        entity_handler::STATUS_INTERNAL_ERROR,
+                        "storage_error",
+                        &format!("the entity was not stored: {e}"),
+                    )
+                }
+            };
             let emit_ctx = Self::build_execution_context(ctx);
 
             // ⛔ **The put keeper, ruled *keep*** (arch `ROUTING-2026-11-06-a`
@@ -2603,18 +2632,21 @@ impl TreeHandler {
             if bindings.values().any(|bh| bh == h) || *h == snapshot.content_hash {
                 continue;
             }
-            if let Some(entity) = entity_store::error_as_absent(self.content_store.load(h).await, h)
-            {
-                envelope.include(entity);
+            match self.content_store.load(h).await {
+                Ok(Some(entity)) => envelope.include(entity),
+                Ok(None) => {}
+                // ⛔ K-41: an export missing what this peer holds is not sent
+                // as a complete one.
+                Err(e) => return storage_error(h, &e),
             }
         }
 
         // Data entities referenced by bindings (`load`: one may be large and cold)
         for hash in bindings.values() {
-            if let Some(entity) =
-                entity_store::error_as_absent(self.content_store.load(hash).await, hash)
-            {
-                envelope.include(entity);
+            match self.content_store.load(hash).await {
+                Ok(Some(entity)) => envelope.include(entity),
+                Ok(None) => {}
+                Err(e) => return storage_error(hash, &e),
             }
         }
 

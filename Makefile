@@ -132,12 +132,17 @@ clippy: toolchain
 # fmt-check that used to live under `fmt`, per ADR-0019).
 lint: toolchain
 	$(call RUN_TOOLCHAIN,cargo clippy --all-targets -- -D warnings && cargo fmt --check \
-	  && cargo clippy --target wasm32-unknown-unknown $(WASM_STORE_CLIPPY) -- -D warnings)
+	  && cargo clippy --target wasm32-unknown-unknown $(WASM_STORE_CLIPPY) -- -D warnings \
+	  && cargo clippy --target wasm32-unknown-unknown -p entity-store --features wasm-idb-persist --lib -- -D warnings \
+	  && cargo clippy --target wasm32-unknown-unknown -p entity-store --features wasm-persist --lib -- -D warnings)
 
 # The browser store backends (`core/store/src/idb.rs`, `opfs.rs`) are
 # `cfg(target_arch = "wasm32")` behind features nothing native turns on, so the
 # native clippy above compiles neither and `make wasm` builds them without
-# linting. This lane is the only thing that reads them for lint.
+# linting. This lane is the only thing that reads them for lint. Each browser
+# store's feature is also linted ALONE: the lane above unifies all three, so a
+# helper gated for one store (`js_error`) that the other does not build would
+# pass it and fail a consumer that enables only one.
 WASM_STORE_CLIPPY := -p entity-store --features wasm-idb-persist,wasm-persist,testing --lib --test idb_browser --test idb_worker_browser --test opfs_browser
 clippy-wasm: toolchain
 	$(call RUN_TOOLCHAIN,cargo clippy --target wasm32-unknown-unknown $(WASM_STORE_CLIPPY) -- -D warnings)

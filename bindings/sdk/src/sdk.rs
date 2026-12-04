@@ -946,6 +946,23 @@ pub enum SdkError {
 /// waits for nothing — sound because a write that changed nothing still
 /// moves the store's `seq` while it is not on disk (`write_behind`'s `touch`,
 /// §11 R1). Native stores commit inside the call: nothing to wait for.
+/// What [`DiskBarrier::scoped`] counted.
+#[cfg(target_arch = "wasm32")]
+pub(crate) struct Refused {
+    #[cfg(feature = "wasm-idb-persist")]
+    refusals: entity_store::idb::Refusals,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Refused {
+    pub(crate) fn count(&self) -> u64 {
+        #[cfg(feature = "wasm-idb-persist")]
+        return self.refusals.count();
+        #[cfg(not(feature = "wasm-idb-persist"))]
+        0
+    }
+}
+
 pub(crate) struct DiskBarrier {
     #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
     store: Option<entity_store::idb::IdbCheckpoint>,
@@ -974,14 +991,19 @@ impl DiskBarrier {
         Ok(())
     }
 
-    /// The store's count of puts it refused at the bound so far — compared
-    /// across one dispatch, whether *that* dispatch was refused.
-    pub(crate) fn refused(&self) -> u64 {
-        #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
-        if let Some(store) = &self.store {
-            return store.health().unsaved_refused;
+    /// `fut`, and the puts the store refused at the bound while IT was polled
+    /// — its own refusals, not a concurrent caller's (W-B3).
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn scoped<F: std::future::Future>(
+        fut: F,
+    ) -> (impl std::future::Future<Output = F::Output>, Refused) {
+        #[cfg(feature = "wasm-idb-persist")]
+        {
+            let (fut, refusals) = entity_store::idb::refusals_of(fut);
+            (fut, Refused { refusals })
         }
-        0
+        #[cfg(not(feature = "wasm-idb-persist"))]
+        (fut, Refused {})
     }
 
     /// `Err(NotYetSaved)` when what this dispatch wrote is not on disk.
@@ -1867,8 +1889,27 @@ fn mint_owner_self_cap(
         .and_then(|h| content_store.get(&h))
         .and_then(|e| entity_capability::CapabilityToken::from_entity(&e).ok())
         .map(|t| t.created_at);
+    // ⛔ Never last session's cap once it is REVOKED (W-B7): markers are the
+    // sole revocation authority, so the same token is revoked for good, and
+    // reusing it would refuse every dispatch the SDK makes, at every build. A
+    // fresh `created_at` is a new token, which is what a revocation asks for.
+    let peer_id = keypair.peer_id().to_string();
+    let revoked = |hash: &Hash| {
+        entity_protocol::is_revoked(
+            hash,
+            &entity_protocol::DurableRevocationView {
+                local_peer_id: &peer_id,
+                content_store,
+                location_index,
+            },
+        )
+    };
     let (token, cap_entity) = match previous.map(mint).transpose()? {
-        Some((token, entity)) if Some(entity.content_hash) == stored => (token, entity),
+        Some((token, entity))
+            if Some(entity.content_hash) == stored && !revoked(&entity.content_hash) =>
+        {
+            (token, entity)
+        }
         _ => mint(now_ms)?,
     };
     content_store
@@ -3551,7 +3592,6 @@ impl PeerContext {
             // The store refuses a put past the bound itself, before it changes
             // anything, so a write still fails — and is then answered 507.
             let full = barrier.room().await.err();
-            let refused_before = barrier.refused();
             let local_identity = shared.identity_hash;
             let execute_fn = entity_peer::connection::make_execute_fn(
                 shared,
@@ -3563,13 +3603,18 @@ impl PeerContext {
                 entity_peer::connection::DispatchCeiling::PeerRoot,
             );
             let what = format!("{handler}:{operation}");
-            let result = execute_fn(handler, operation, params, opts)
+            let (dispatch, refused) =
+                DiskBarrier::scoped(execute_fn(handler, operation, params, opts));
+            let result = dispatch
                 .await
                 .map_err(|e| SdkError::HandlerError(e.to_string()))?;
-            // 507 only for a failure that IS the bound: the store refused a put
-            // during this dispatch. Any other 500 — a quarantined read, a
-            // handler's own error — is answered as it is (audit (i)).
-            if result.status >= 500 && barrier.refused() > refused_before {
+            // 507 for a dispatch whose OWN put the store refused at the bound
+            // (W-B3) — counted while this dispatch was polled, never across the
+            // await, where another caller's refusal was charged to it. A 2xx
+            // counts too: a handler that swallowed the refusal (`let _ = put`)
+            // did not save what it was asked to. Any other 500 — a quarantined
+            // read, a handler's own error — is answered as it is (audit (i)).
+            if refused.count() > 0 {
                 return Err(full.unwrap_or_else(|| SdkError::Internal {
                     status: 507,
                     code: Some("storage_full".into()),
@@ -6089,6 +6134,56 @@ mod tests {
         assert_eq!(sigs(&ctx), sigs_first, "a new kept signature at a restart");
     }
 
+    /// ⛔ W-B7: last session's cap is reused only while it is not revoked. A
+    /// revoked one is revoked for good (markers are the sole authority), and
+    /// reusing it refused every SDK dispatch at every later build.
+    #[test]
+    fn a_revoked_owner_self_cap_is_not_reused_at_a_restart() {
+        let unique = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!("entity-sdk-ownercap-rev-{}.db", unique));
+        let _cleanup = TempPath(db_path.clone());
+        let seed = [12u8; 32];
+        let pid = Keypair::from_seed(seed).peer_id().to_string();
+        let build = || {
+            PeerContextBuilder::new()
+                .keypair(Keypair::from_seed(seed))
+                .sqlite(&db_path)
+                .build()
+                .unwrap()
+        };
+        let first = {
+            let ctx = build();
+            let shared = ctx.peer_shared();
+            assert!(entity_handler::write_revocation_marker(
+                &pid,
+                &ctx.owner_capability_hash,
+                shared.identity_hash,
+                None,
+                1,
+                shared.content_store.as_ref(),
+                shared.location_index.as_ref(),
+            ));
+            ctx.owner_capability_hash
+        };
+        let ctx = build();
+        assert_ne!(
+            ctx.owner_capability_hash, first,
+            "a revoked owner self-cap was reused at a restart"
+        );
+        let shared = ctx.peer_shared();
+        assert!(!entity_protocol::is_revoked(
+            &ctx.owner_capability_hash,
+            &entity_protocol::DurableRevocationView {
+                local_peer_id: &pid,
+                content_store: shared.content_store.as_ref(),
+                location_index: shared.location_index.as_ref(),
+            },
+        ));
+    }
+
     /// ⛔ `B-153`: a session that ends without dropping its L1 subscriptions (a
     /// page unload, a killed process) leaves them in a durable tree, each
     /// delivering to a handler that no longer exists; measured +27 per reload in
@@ -7240,6 +7335,91 @@ mod tests {
         let bogus = Hash::new(0, [0xcd; 32]);
         assert!(!ctx.store().has_content(&bogus));
         assert!(ctx.store().get_by_hash(&bogus).is_none());
+    }
+
+    /// A store that refuses a write as full is core §3.3's `507 storage_full` at
+    /// `tree:put`, through the dispatch a caller makes. It was the store error's
+    /// text under a bare `500` — the generic code, not the one §3.3 defines.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_put_the_store_refuses_as_full_is_507_storage_full_at_tree_put() {
+        let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let ctx = PeerContextBuilder::new()
+            .generate_keypair()
+            .content_store(cold.clone())
+            .build()
+            .expect("build");
+        let path = format!("/{}/data/refused", ctx.peer_id());
+        cold.set_full(true);
+        let err = ctx
+            .put(
+                &path,
+                Entity::new("app/blob", entity_ecf::to_ecf(&entity_ecf::text("refused"))).unwrap(),
+            )
+            .await
+            .expect_err("a refused write is not stored");
+        cold.set_full(false);
+        assert!(
+            matches!(&err, SdkError::Internal { status: 507, code: Some(c), .. } if c == "storage_full"),
+            "{err:?}"
+        );
+        assert!(!ctx.store().has(&path), "nothing was bound");
+    }
+
+    /// ⛔ K-41, through the dispatch a caller makes: a body the store holds and
+    /// cannot read is core §3.3's `500 storage_error`. `tree:get` said
+    /// `404 not_found` — a bound path reported unbound — and `tree:extract`
+    /// left it out of the envelope and answered `200`, an incomplete export
+    /// sent as a complete one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_held_body_that_cannot_be_read_is_storage_error_at_tree_get_and_extract() {
+        let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let ctx = PeerContextBuilder::new()
+            .generate_keypair()
+            .content_store(cold.clone())
+            .build()
+            .expect("build");
+        let prefix = format!("/{}/data/", ctx.peer_id());
+        let path = format!("{prefix}unreadable");
+        let hash = ctx
+            .store()
+            .put(&path, Entity::new("app/blob", vec![3u8; 64]).unwrap())
+            .unwrap();
+        cold.make_unreadable(hash);
+
+        let is_storage_error = |e: &SdkError| matches!(e, SdkError::Internal { status: 500, code: Some(c), .. } if c == "storage_error");
+        let err = ctx
+            .get(&path)
+            .await
+            .expect_err("held and unreadable is not absent");
+        assert!(is_storage_error(&err), "tree get: {err:?}");
+
+        let extract = ctx
+            .execute(
+                "system/tree",
+                "extract",
+                Entity::new(
+                    "primitive/any",
+                    entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![])),
+                )
+                .unwrap(),
+                entity_handler::ExecuteOptions {
+                    resource: Some(entity_capability::ResourceTarget {
+                        targets: vec![prefix.clone()],
+                        exclude: vec![],
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("dispatched");
+        assert_eq!(
+            (
+                extract.status,
+                entity_handler::decode_error_entity(&extract.result).and_then(|(c, _)| c)
+            ),
+            (500, Some("storage_error".to_string())),
+            "tree extract answered an export missing a held body"
+        );
     }
 
     /// `has` asks *is it held*, never *is it in memory*: a large body a store

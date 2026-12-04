@@ -33,6 +33,26 @@ pub enum VerifyError {
     EmptyChunk(Hash),
     #[error("total size mismatch — blob declares {declared}, actual {actual}")]
     SizeMismatch { declared: u64, actual: u64 },
+    /// ⛔ K-41: the store HOLDS this hash and could not produce it — a read
+    /// that failed, or bytes that do not re-hash (quarantined). Not
+    /// `ChunkMissing`/`BlobMissing`: an incomplete upload is fetched again, an
+    /// unreadable one is core §3.3's `storage_error`.
+    #[error("held and could not be read: {0}: {1}")]
+    Unreadable(Hash, String),
+}
+
+/// `load`, with a held-and-unreadable body as [`VerifyError::Unreadable`] and
+/// an absent one as `missing`.
+async fn load_or(
+    store: &Arc<dyn ContentStore>,
+    hash: &Hash,
+    missing: VerifyError,
+) -> Result<Entity, VerifyError> {
+    match store.load(hash).await {
+        Ok(Some(entity)) => Ok(entity),
+        Ok(None) => Err(missing),
+        Err(e) => Err(VerifyError::Unreadable(*hash, e.to_string())),
+    }
 }
 
 /// Verify a blob's chunks are all present, non-empty, and total size
@@ -91,8 +111,7 @@ pub async fn reassemble_async(
     let (total_size, chunk_hashes) = decode_blob_async(store, blob_hash).await?;
     let mut out: Vec<u8> = Vec::with_capacity(total_size as usize);
     for ch in &chunk_hashes {
-        let chunk = entity_store::error_as_absent(store.load(ch).await, ch)
-            .ok_or(VerifyError::ChunkMissing(*ch))?;
+        let chunk = load_or(store, ch, VerifyError::ChunkMissing(*ch)).await?;
         let payload = chunk_payload_bytes(&chunk)
             .map_err(|e| VerifyError::BadBlob(format!("chunk decode: {}", e)))?;
         out.extend_from_slice(&payload);
@@ -187,8 +206,7 @@ async fn decode_blob_async(
     store: &Arc<dyn ContentStore>,
     blob_hash: &Hash,
 ) -> Result<(u64, Vec<Hash>), VerifyError> {
-    let blob = entity_store::error_as_absent(store.load(blob_hash).await, blob_hash)
-        .ok_or(VerifyError::BlobMissing(*blob_hash))?;
+    let blob = load_or(store, blob_hash, VerifyError::BlobMissing(*blob_hash)).await?;
     decode_blob_entity(&blob)
 }
 

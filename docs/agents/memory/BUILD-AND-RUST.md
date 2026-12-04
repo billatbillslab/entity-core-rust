@@ -193,3 +193,28 @@ the narrow arms. It sat red from its introduction until a later session ran the 
 **Rule:** a helper is gated on the union of its callers' features. **Run `make features` whenever
 a change adds a helper called only from cfg'd blocks**, not only when it adds a cfg itself.
 **Enforcement:** `make features` (the `--no-default-features` arm).
+
+## The browser stores have their own lanes, and `make features` reaches neither (2026-11-17)
+
+**Symptom:** a change to `core/store/src/{idb,opfs,journal,write_behind}.rs` or the SDK's disk
+barrier is green under `make test` · `make lint` · `make godot` · `make wasm` and wrong in a
+browser. `idb.rs`/`opfs.rs` are `wasm32` behind features nothing native enables;
+`write_behind.rs` and `journal.rs` also build natively under `cfg(test)` (over the fault-injecting
+fake), and that is all `make test` sees of them.
+
+- **`make test-browser`** runs `idb_browser`, `idb_worker_browser`, `opfs_browser` and the SDK's
+  `idb_barrier_browser` in headless Firefox (`BROWSER_TEST_CRATES` / `BROWSER_TEST_SDK`). Its image
+  apt-installs Firefox and fetches geckodriver, so it needs the network. It is in `make check`.
+- **`make lint`** clippies `entity-store` for wasm32 three times: all three features unified with
+  the browser tests, then `wasm-idb-persist` alone and `wasm-persist` alone (`--lib`). The unified
+  lane cannot see a helper gated for one store that the other does not build (`js_error`).
+- **`make features` covers only `entity-peer`**. `entity-sdk`'s `wasm-idb-persist` and
+  `subscription`, and `entity-store`'s `testing`, are in no per-feature lane; build the
+  combinations a change touches by hand (`cargo build --target wasm32-unknown-unknown -p entity-sdk
+  --no-default-features --features …`, with and without `wasm-idb-persist`).
+- ⚠ **A wasm panic does not unwind**: a `Drop` guard that resets a `testing::` fault hook never runs
+  when the row fails, and the hook then fails the NEXT row. Reset the hook straight after the
+  faulted call, before any assertion (`an_upgrade_that_cannot_carry_the_v1_headers_upgrades_without_them`).
+
+Provenance: `PLAN-2026-11-17-a` W-A4, after 26 store commits landed with these lanes in the
+`Makefile` and in no doc.

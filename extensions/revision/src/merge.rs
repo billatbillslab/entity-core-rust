@@ -152,6 +152,10 @@ pub struct ConflictInfo {
     pub local: Option<Hash>,
     pub remote: Option<Hash>,
     pub strategy: String,
+    /// The §5.3 merge handler this path's strategy names, when it names one:
+    /// the revision handler delegates it before the conflict is recorded
+    /// (`RevisionHandler::delegate_to_merge_handlers`).
+    pub handler: Option<String>,
 }
 
 /// The custom-dispatch sentinel (§2.3, corrected v3.9). `strategy` names the
@@ -175,11 +179,12 @@ pub enum MergeStrategy {
     Manual,
     KeepBoth,
     /// §5.3 custom dispatch — the sentinel plus its companion handler path.
-    /// Delegation (`merge-request` → `merge-response`) is not built here, so
-    /// this degrades to a conflict entity; see the §5.3 note in `AGENTS.md`
-    /// terms: the disposition for a handler that cannot be reached is a
-    /// conflict entity for the one path, never a failed merge and never a
-    /// silent auto-resolve.
+    /// The merge records it as a conflict carrying the path
+    /// ([`ConflictInfo::handler`]); the revision handler then delegates it
+    /// (`merge-request` → `merge-response`) under the caller's capability. A
+    /// handler that cannot be reached, refuses, or answers malformed leaves the
+    /// conflict entity for the one path — never a failed merge, never a silent
+    /// auto-resolve.
     Handler(String),
     /// Accepted vocabulary this peer cannot resolve. `lww` is the only member
     /// today: v3.10 rules it a spec gap (the comparison basis is unspecified),
@@ -414,6 +419,7 @@ pub fn merge_snapshots_with_rule(
                                     local: Some(*l),
                                     remote: Some(*r),
                                     strategy: "three-way-fallthrough".to_string(),
+                                    handler: None,
                                 });
                                 // Pick local as the placeholder binding (live
                                 // tree apply will translate marker → unbind).
@@ -467,6 +473,7 @@ pub fn merge_snapshots_with_rule(
                                     local: Some(*l),
                                     remote: Some(*r),
                                     strategy: "three-way".to_string(),
+                                    handler: None,
                                 });
                                 merged.insert(path.clone(), *l);
                             }
@@ -482,14 +489,15 @@ pub fn merge_snapshots_with_rule(
                             additional_bindings
                                 .push((format!("{}.keep-both-{}", path, hash_prefix), *r));
                         }
-                        // `manual` always conflicts by definition. The other
-                        // two arms are the v3.10 [MUST]: a strategy this peer
-                        // accepts but cannot resolve records the divergence
-                        // instead of picking a side. `Handler` lands here
-                        // because §5.3 delegation is not built — the
-                        // disposition for an unreachable handler is a
-                        // conflict entity for the one path, not a failed
-                        // merge and not an invented resolution.
+                        // `manual` always conflicts by definition. `lww` is the
+                        // v3.10 [MUST]: a strategy this peer accepts but cannot
+                        // resolve records the divergence instead of picking a
+                        // side. `Handler` is recorded here with its path and
+                        // DELEGATED by the async caller (§5.3), which replaces
+                        // the conflict with the handler's entity when it
+                        // resolves — a pure merge cannot dispatch. Unreachable
+                        // or unresolved, it stays a conflict entity for the one
+                        // path, never a failed merge or an invented resolution.
                         MergeStrategy::Manual
                         | MergeStrategy::Handler(_)
                         | MergeStrategy::Unresolvable(_) => {
@@ -499,6 +507,10 @@ pub fn merge_snapshots_with_rule(
                                 local: Some(*l),
                                 remote: Some(*r),
                                 strategy: strategy.as_str().to_string(),
+                                handler: match &strategy {
+                                    MergeStrategy::Handler(h) => Some(h.clone()),
+                                    _ => None,
+                                },
                             });
                             merged.insert(path.clone(), *l);
                         }
@@ -1184,6 +1196,7 @@ mod tests {
             local: Some(Hash::zero()),
             remote: Some(Hash::zero()),
             strategy: "three-way".to_string(),
+            handler: None,
         };
 
         let ph = crate::prefix_hash(&crate::resolve_prefix("data/", "peer1"));

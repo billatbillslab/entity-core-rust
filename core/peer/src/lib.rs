@@ -449,6 +449,11 @@ pub struct PeerShared {
     /// each snapshot copied would stop admitting on some sessions and not
     /// others, which is the one outcome worse than not having it.
     pub session_closing: Arc<std::sync::atomic::AtomicBool>,
+    /// The IndexedDB store's checkpoint, when the peer was built with `.idb()`:
+    /// a reply to an inbound request that wrote waits for it (K-40,
+    /// `connection::dispatch_with_durability`).
+    #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
+    pub idb_checkpoint: Option<entity_store::idb::IdbCheckpoint>,
 }
 
 /// A running peer instance.
@@ -638,6 +643,8 @@ impl Peer {
             last_marker_collect_ms: self.last_marker_collect_ms.clone(),
             discarded_response_frames: self.discarded_response_frames.clone(),
             session_closing: self.session_closing.clone(),
+            #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
+            idb_checkpoint: self.idb_checkpoint.clone(),
         })
     }
 
@@ -10626,6 +10633,198 @@ mod tests {
     /// the foreign target and ALLOWS, so the frame ran to completion. Mutation
     /// (delete the gate): all four rows collapse to the same answer, and the two
     /// foreign rows go red.
+    /// ⛔ K-40: a reply to an inbound EXECUTE that wrote waits for the commit
+    /// holding the write, and a commit that failed is `500 storage_error` — the
+    /// peer was answering `200` while the write existed only in memory. A
+    /// dispatch that wrote nothing waits for nothing. The fake's position is the
+    /// real binding count under the test prefix, so it moves only when the
+    /// dispatched `tree:put` really bound something.
+    #[tokio::test]
+    async fn an_inbound_write_is_answered_only_once_on_disk_and_a_failed_commit_is_storage_error() {
+        struct FakeDisk {
+            li: Arc<dyn LocationIndex>,
+            prefix: String,
+            fail: bool,
+            waited: std::sync::atomic::AtomicBool,
+        }
+        impl connection::ReplyDurability for FakeDisk {
+            fn seq(&self) -> u64 {
+                self.li.list(&self.prefix).len() as u64
+            }
+            fn durable_through(&self, _target: u64) -> connection::DurableFuture<'_> {
+                self.waited.store(true, std::sync::atomic::Ordering::SeqCst);
+                let fail = self.fail;
+                Box::pin(async move {
+                    if fail {
+                        Err("QuotaExceededError: injected".to_string())
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+        }
+        fn status_and_code(env: &entity_entity::Envelope) -> (u32, Option<String>) {
+            let r = entity_protocol::parse_execute_response(env).expect("an EXECUTE_RESPONSE");
+            let code = entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c);
+            (r.status, code)
+        }
+
+        let peer = PeerBuilder::new()
+            .keypair(Keypair::from_seed([94u8; 32]))
+            .build()
+            .unwrap();
+        let shared = peer.shared();
+        let local_pid = shared.peer_id.as_str().to_string();
+        let fmt = shared.config.home_hash_format;
+        let caller = IdentityKeypair::from(Keypair::from_seed([95u8; 32]));
+        let caller_identity = caller.peer_entity().expect("caller identity");
+        let grant_env = remote::build_reentry_grant_envelope(
+            &shared.keypair,
+            caller_identity.content_hash,
+            fmt,
+            connection::InboundGrant {
+                grants: vec![entity_capability::GrantEntry {
+                    readable: true,
+                    handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
+                    resources: entity_capability::PathScope::new(vec!["/*/*".into()]),
+                    operations: entity_capability::IdScope::new(vec!["get".into(), "put".into()]),
+                    peers: Some(entity_capability::IdScope::all()),
+                    constraints: None,
+                    allowances: None,
+                }],
+                expires_at: Some(
+                    entity_capability::wall_clock_ms() + entity_capability::HANDSHAKE_TOKEN_TTL_MS,
+                ),
+            },
+        )
+        .expect("the grant mints");
+        let bundle: std::collections::HashMap<entity_hash::Hash, entity_entity::Entity> = grant_env
+            .included
+            .values()
+            .map(|e| (e.content_hash, e.clone()))
+            .collect();
+        let cap_entity = bundle
+            .values()
+            .find(|e| e.entity_type == entity_types::TYPE_CAP_TOKEN)
+            .expect("the bundle carries the capability")
+            .clone();
+        let prefix = format!("/{local_pid}/k40/");
+        let put = |path: &str, text: &str, rid: &str| {
+            let value =
+                entity_entity::Entity::new("app/k40", entity_ecf::to_ecf(&entity_ecf::text(text)))
+                    .unwrap();
+            let params = entity_entity::Entity::new(
+                entity_types::TYPE_TREE_PUT_REQ,
+                entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
+                    entity_ecf::text("entity"),
+                    entity_ecf::Value::Map(vec![
+                        (
+                            entity_ecf::text("content_hash"),
+                            entity_ecf::Value::Bytes(value.content_hash.to_bytes()),
+                        ),
+                        (entity_ecf::text("data"), entity_ecf::text(text)),
+                        (entity_ecf::text("type"), entity_ecf::text("app/k40")),
+                    ]),
+                )])),
+            )
+            .unwrap();
+            remote::build_authenticated_execute(
+                &caller,
+                &cap_entity,
+                &bundle,
+                &std::collections::HashMap::new(),
+                rid,
+                &format!("/{local_pid}/system/tree"),
+                local_pid.as_str(),
+                "put",
+                &params,
+                Some(&entity_capability::ResourceTarget {
+                    targets: vec![path.to_string()],
+                    exclude: vec![],
+                }),
+                None,
+                None,
+            )
+            .expect("the caller can author the frame")
+        };
+        let disk = |fail| FakeDisk {
+            li: shared.location_index.clone(),
+            prefix: prefix.clone(),
+            fail,
+            waited: std::sync::atomic::AtomicBool::new(false),
+        };
+
+        // A write whose commit fails: not 200.
+        let failing = disk(true);
+        let reply = connection::dispatch_with_durability(
+            &put(&format!("{prefix}a"), "a", "k40-fail"),
+            shared.clone(),
+            None,
+            None,
+            Some(&failing),
+        )
+        .await;
+        assert!(
+            failing.waited.load(std::sync::atomic::Ordering::SeqCst),
+            "the reply did not wait"
+        );
+        assert_eq!(
+            status_and_code(&reply),
+            (500, Some("storage_error".to_string())),
+            "a write not on disk was answered as landed"
+        );
+
+        // A write whose commit lands: 200, after the wait.
+        let landing = disk(false);
+        let reply = connection::dispatch_with_durability(
+            &put(&format!("{prefix}b"), "b", "k40-ok"),
+            shared.clone(),
+            None,
+            None,
+            Some(&landing),
+        )
+        .await;
+        assert!(landing.waited.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(status_and_code(&reply).0, 200);
+
+        // A read writes nothing and waits for nothing, even with the commit failing.
+        let idle = disk(true);
+        let get_path = format!("{prefix}b");
+        let get = remote::build_authenticated_execute(
+            &caller,
+            &cap_entity,
+            &bundle,
+            &std::collections::HashMap::new(),
+            "k40-read",
+            &format!("/{local_pid}/system/tree"),
+            local_pid.as_str(),
+            "get",
+            &entity_entity::Entity::new(
+                entity_types::TYPE_TREE_GET_REQ,
+                entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
+                    entity_ecf::text("uri"),
+                    entity_ecf::text(&get_path),
+                )])),
+            )
+            .unwrap(),
+            Some(&entity_capability::ResourceTarget {
+                targets: vec![get_path.clone()],
+                exclude: vec![],
+            }),
+            None,
+            None,
+        )
+        .expect("the caller can author the frame");
+        let reply =
+            connection::dispatch_with_durability(&get, shared.clone(), None, None, Some(&idle))
+                .await;
+        assert!(
+            !idle.waited.load(std::sync::atomic::Ordering::SeqCst),
+            "a read waited for a commit"
+        );
+        assert_eq!(status_and_code(&reply).0, 200, "the read answers as it is");
+    }
+
     #[tokio::test]
     async fn inbound_execute_naming_a_foreign_peer_is_refused_before_handler_resolution() {
         fn status_of(env: &entity_entity::Envelope) -> u32 {

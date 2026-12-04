@@ -90,8 +90,8 @@ use crate::write_behind::{
     BatchView, DiskBody, LargeBodies, LocalFuture, Op, FLAG_INLINE, INDEX_RECORD_V1,
 };
 pub use crate::write_behind::{
-    set_sync_large_get_hook, FlushHealth, IdbCheckpoint, IdbContentStore, IdbError,
-    IdbLocationIndex, WriteBehind,
+    refusals_of, set_sync_large_get_hook, FlushHealth, IdbCheckpoint, IdbContentStore, IdbError,
+    IdbLocationIndex, InScope, Refusals, WriteBehind,
 };
 
 // ---------------------------------------------------------------------------
@@ -183,23 +183,7 @@ fn report_index_progress(done: usize, total: usize) {
     });
 }
 
-/// A browser failure as `"<Name>: <message>"`: the `DOMException`'s own name is
-/// what a person, and `flush_policy::is_quota_error`, can act on. Never the
-/// `Debug` of a `JsValue`, which carries the whole JS stack — 4 KB of it once
-/// went into a banner (`B-153`).
-fn js_failure(e: &JsValue) -> String {
-    if let Some(d) = e.dyn_ref::<web_sys::DomException>() {
-        return format!("{}: {}", d.name(), d.message());
-    }
-    if let Some(err) = e.dyn_ref::<js_sys::Error>() {
-        return format!(
-            "{}: {}",
-            String::from(err.name()),
-            String::from(err.message())
-        );
-    }
-    e.as_string().unwrap_or_else(|| format!("{e:?}"))
-}
+use crate::js_error::js_failure;
 
 fn js_io(e: JsValue) -> IdbError {
     IdbError::Io(js_failure(&e))
@@ -294,15 +278,6 @@ async fn await_request(req: &IdbRequest) -> Result<JsValue, IdbError> {
     watch_request(req).wait().await
 }
 
-/// `"QuotaExceededError: <message> (<what>)"` when the transaction carries an
-/// error, else `what` alone.
-fn txn_failure(what: &str, txn: &IdbTransaction) -> String {
-    match txn.error() {
-        Some(e) => format!("{}: {} ({what})", e.name(), e.message()),
-        None => what.to_string(),
-    }
-}
-
 /// The three handlers of one transaction, owned by the call that awaits it.
 /// Dropping it takes them off the transaction FIRST, on every path out —
 /// including this future being dropped mid-await — so a late event can never
@@ -356,21 +331,23 @@ fn await_txn(txn: &IdbTransaction) -> impl Future<Output = Result<(), IdbError>>
     let cause_err = cause.clone();
     let onerror = Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| {
         let mut first = cause_err.borrow_mut();
-        if first.is_none() {
-            *first = e
-                .target()
-                .and_then(|t| t.dyn_into::<IdbRequest>().ok())
-                .and_then(|r| r.error().ok().flatten())
-                .map(|d| format!("{}: {}", d.name(), d.message()));
-        }
+        let this = e
+            .target()
+            .and_then(|t| t.dyn_into::<IdbRequest>().ok())
+            .and_then(|r| r.error().ok().flatten())
+            .map(|d| format!("{}: {}", d.name(), d.message()));
+        // The first real cause: an `AbortError` is what the abort itself fires
+        // at every pending request, and gives way to one that names why.
+        *first = crate::flush_policy::abort_cause(first.take(), this);
     });
     let (tx_abort, cause_abort, txn_abort) = (tx.clone(), cause.clone(), txn.clone());
     let onabort = Closure::<dyn FnMut(web_sys::Event)>::new(move |_e: web_sys::Event| {
         if let Some(tx) = tx_abort.borrow_mut().take() {
-            let why = cause_abort
-                .borrow()
-                .clone()
-                .unwrap_or_else(|| txn_failure("IDBTransaction abort", &txn_abort));
+            let own = txn_abort
+                .error()
+                .map(|e| format!("{}: {} (IDBTransaction abort)", e.name(), e.message()));
+            let why = crate::flush_policy::abort_cause(cause_abort.borrow().clone(), own)
+                .unwrap_or_else(|| "IDBTransaction abort".to_string());
             let _ = tx.send(Err(why));
         }
     });
@@ -516,6 +493,13 @@ async fn open_at(
                     let _ = hs.put_with_key(value, key);
                 }
             }
+            // What a quota abort of the carry does: the whole upgrade aborts.
+            #[cfg(feature = "testing")]
+            if testing::upgrade_carry_fault() {
+                if let Some(t) = req_upg.transaction() {
+                    let _ = t.abort();
+                }
+            }
         },
     );
     req.set_onupgradeneeded(Some(onupgrade.as_ref().unchecked_ref()));
@@ -556,7 +540,20 @@ async fn open_db(name: &str) -> Result<(IdbDatabase, usize), IdbError> {
         _ => Vec::new(),
     };
     let count = carried.len();
-    let (db, was) = open_at(name, IDB_VERSION, &STORES, carried).await?;
+    // ⛔ The carry writes the v1 headers inside the upgrade, so for a moment
+    // they are on disk twice; a disk that held them once can refuse the
+    // upgrade (a quota abort undoes it all, and leaves v1 as it was). They are
+    // derived — the boot's check rebuilds what is missing — so the upgrade is
+    // tried again carrying nothing, rather than failing every boot (W-B4).
+    let (db, was, count) = match open_at(name, IDB_VERSION, &STORES, carried).await {
+        Ok((db, was)) => (db, was, count),
+        Err(e) if count > 0 => {
+            tracing::warn!(error = %e, carried = count, "idb: the upgrade could not carry the v1 headers — upgrading without them; the boot rebuilds them");
+            let (db, was) = open_at(name, IDB_VERSION, &STORES, Vec::new()).await?;
+            (db, was, 0)
+        }
+        Err(e) => return Err(e),
+    };
     if was == 1 {
         tracing::info!(
             carried = count,
@@ -1283,6 +1280,7 @@ pub mod testing {
     thread_local! {
         static FAIL_INDEX_WRITES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static FAIL_HEADERS_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static ABORT_UPGRADE_CARRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static LAST_BATCH_DURABILITY: RefCell<Option<String>> = const { RefCell::new(None) };
     }
 
@@ -1295,6 +1293,16 @@ pub mod testing {
     /// Make the boot's read of the headers fail until set back.
     pub fn fail_headers_read(on: bool) {
         FAIL_HEADERS_READ.with(|f| f.set(on));
+    }
+
+    /// Make an upgrade that carries v1 headers abort, as a quota abort of the
+    /// carry does, until set back. An upgrade carrying nothing is untouched.
+    pub fn abort_upgrade_carry(on: bool) {
+        ABORT_UPGRADE_CARRY.with(|f| f.set(on));
+    }
+
+    pub(super) fn upgrade_carry_fault() -> bool {
+        ABORT_UPGRADE_CARRY.with(|f| f.get())
     }
 
     pub(super) fn headers_read_fault() -> Result<(), IdbError> {

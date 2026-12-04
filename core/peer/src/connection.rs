@@ -2954,6 +2954,102 @@ pub(crate) async fn dispatch_request_on_session(
     session_peer_id: Option<&str>,
     session: Option<&AuthenticatedSession>,
 ) -> Envelope {
+    #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
+    if let Some(store) = shared.idb_checkpoint.clone() {
+        return dispatch_with_durability(envelope, shared, session_peer_id, session, Some(&store))
+            .await;
+    }
+    dispatch_with_durability(envelope, shared, session_peer_id, session, None).await
+}
+
+/// What a reply waits on (K-40): how far the store's writes have got, and a
+/// wait for one of them to be on disk. The IndexedDB store's checkpoint; a
+/// store that commits inside `put` has none.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) trait ReplyDurability: Send + Sync {
+    fn seq(&self) -> u64;
+    fn durable_through(&self, target: u64) -> DurableFuture<'_>;
+}
+/// [`ReplyDurability`] on wasm, where a store's futures are not `Send`.
+#[cfg(target_arch = "wasm32")]
+pub(crate) trait ReplyDurability {
+    fn seq(&self) -> u64;
+    fn durable_through(&self, target: u64) -> DurableFuture<'_>;
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type DurableFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>;
+#[cfg(target_arch = "wasm32")]
+pub(crate) type DurableFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + 'a>>;
+
+#[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
+impl ReplyDurability for entity_store::idb::IdbCheckpoint {
+    fn seq(&self) -> u64 {
+        entity_store::idb::IdbCheckpoint::seq(self)
+    }
+    fn durable_through(&self, target: u64) -> DurableFuture<'_> {
+        Box::pin(async move {
+            entity_store::idb::IdbCheckpoint::durable_through(self, target)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+
+/// ⛔ K-40: **a reply that says a write landed is sent once it is on disk.** The
+/// IndexedDB store commits after `put` returns; answered before the commit, a
+/// remote was told `200` for a write a closed tab then lost. So a 2xx to a
+/// dispatch that wrote (its `seq` moved — a write that changed nothing moves it
+/// too while the bytes are in flight: `touch`, `held_put`) waits for the commit
+/// holding it, and a commit that failed is core §3.3's `500 storage_error`: the
+/// responder's storage failed. The write is held and retried, so it will likely
+/// land; a remote that retries a content-addressed write is safe. Nothing else
+/// waits: each inbound request is its own task, and while a failed commit is
+/// backed off `durable_through` answers at once.
+pub(crate) async fn dispatch_with_durability(
+    envelope: &Envelope,
+    shared: Arc<PeerShared>,
+    session_peer_id: Option<&str>,
+    session: Option<&AuthenticatedSession>,
+    durability: Option<&dyn ReplyDurability>,
+) -> Envelope {
+    let Some(store) = durability else {
+        return dispatch_request_unsaved(envelope, shared, session_peer_id, session).await;
+    };
+    let from = store.seq();
+    let response = dispatch_request_unsaved(envelope, shared, session_peer_id, session).await;
+    let to = store.seq();
+    let wrote_and_succeeded = to > from
+        && entity_protocol::parse_execute_response(&response)
+            .is_ok_and(|r| (200..300).contains(&r.status));
+    if !wrote_and_succeeded {
+        return response;
+    }
+    match store.durable_through(to).await {
+        Ok(()) => response,
+        Err(e) => {
+            let request_id = extract_request_id(envelope).unwrap_or_default();
+            tracing::warn!(request_id = %request_id, error = %e, "the reply waits for a commit that failed: 500 storage_error");
+            build_error_response(
+                &request_id,
+                STATUS_INTERNAL_ERROR,
+                "storage_error",
+                &format!("the write is held and not yet on disk: {e}"),
+            )
+            .unwrap_or(response)
+        }
+    }
+}
+
+/// [`dispatch_request_on_session`]'s dispatch, answered as soon as the handler
+/// returns — before what it wrote is on disk.
+async fn dispatch_request_unsaved(
+    envelope: &Envelope,
+    shared: Arc<PeerShared>,
+    session_peer_id: Option<&str>,
+    session: Option<&AuthenticatedSession>,
+) -> Envelope {
     // Extract request_id for error responses
     // ⛔ **A REFUSAL THAT READ NO `request_id` CARRIES THE EMPTY STRING
     // `[MUST]`** (§3.3, `0.8.3.29` D-8) — present, and `""`. It was

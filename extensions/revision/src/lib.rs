@@ -1886,6 +1886,9 @@ impl RevisionHandler {
             norm_remote_ver,
             &self.local_peer_id,
         );
+        // §5.3: delegate the paths whose strategy names a merge handler.
+        self.delegate_to_merge_handlers(ctx, &mut merge_result)
+            .await;
 
         // R4: fold additional_bindings (e.g. KeepBoth) into merged bindings
         for (path, hash) in merge_result.additional_bindings.drain(..) {
@@ -2305,6 +2308,9 @@ impl RevisionHandler {
             version_hash,
             &self.local_peer_id,
         );
+        // §5.3: delegate the paths whose strategy names a merge handler.
+        self.delegate_to_merge_handlers(ctx, &mut merge_result)
+            .await;
 
         // R4: fold additional_bindings into merged bindings
         for (path, hash) in merge_result.additional_bindings.drain(..) {
@@ -2509,6 +2515,9 @@ impl RevisionHandler {
             version_hash,
             &self.local_peer_id,
         );
+        // §5.3: delegate the paths whose strategy names a merge handler.
+        self.delegate_to_merge_handlers(ctx, &mut merge_result)
+            .await;
 
         // R4: fold additional_bindings into merged bindings
         for (path, hash) in merge_result.additional_bindings.drain(..) {
@@ -2807,13 +2816,22 @@ impl RevisionHandler {
         for h in &hashes {
             if valid_hashes.contains(h) {
                 // `load`: a value may be a large body the store keeps on disk.
-                if let Some(entity) =
-                    entity_store::error_as_absent(self.content_store.load(h).await, h)
-                {
-                    found.push(entity_ecf::Value::Bytes(h.to_bytes().to_vec()));
-                    included.insert(*h, entity);
-                } else {
-                    missing.push(entity_ecf::Value::Bytes(h.to_bytes().to_vec()));
+                match self.content_store.load(h).await {
+                    Ok(Some(entity)) => {
+                        found.push(entity_ecf::Value::Bytes(h.to_bytes().to_vec()));
+                        included.insert(*h, entity);
+                    }
+                    Ok(None) => missing.push(entity_ecf::Value::Bytes(h.to_bytes().to_vec())),
+                    // ⛔ K-41: `missing` is *"not in content store (GC'd)"*
+                    // (§4.4.7); held and unreadable is core §3.3's
+                    // `storage_error`, so a pull is not told the value is gone.
+                    Err(e) => {
+                        return Ok(error_result(
+                            STATUS_INTERNAL_ERROR,
+                            "storage_error",
+                            &format!("{h} is held and could not be read: {e}"),
+                        ))
+                    }
                 }
             } else {
                 missing.push(entity_ecf::Value::Bytes(h.to_bytes().to_vec()));
@@ -3434,6 +3452,152 @@ fn collect_missing_pull_hashes(store: &dyn ContentStore, root: Hash) -> Vec<Hash
     }
     visit(store, root, &mut seen, &mut missing);
     missing
+}
+
+impl RevisionHandler {
+    /// ⛔ K-34, EXTENSION-REVISION §5.3: **a path whose strategy names a merge
+    /// handler is delegated to it before its conflict is recorded.** The merge
+    /// (`merge::merge_snapshots*`) is pure and cannot dispatch, so it records the
+    /// path as a conflict carrying its handler; this replaces each such conflict
+    /// with the handler's entity when — and only when — it resolves. Every other
+    /// outcome leaves the conflict entity, never a failed merge (go's A-6 E4
+    /// dispositions 2 and 3, matched).
+    async fn delegate_to_merge_handlers(
+        &self,
+        ctx: &HandlerContext,
+        result: &mut merge::MergeResult,
+    ) {
+        if !result.conflicts.iter().any(|c| c.handler.is_some()) {
+            return;
+        }
+        let mut kept = Vec::with_capacity(result.conflicts.len());
+        for conflict in std::mem::take(&mut result.conflicts) {
+            let resolved = match &conflict.handler {
+                Some(handler) => self.dispatch_merge_handler(ctx, handler, &conflict).await,
+                None => None,
+            };
+            match resolved {
+                Some(hash) => {
+                    result.merged_bindings.insert(conflict.path.clone(), hash);
+                }
+                None => kept.push(conflict),
+            }
+        }
+        result.conflicts = kept;
+    }
+
+    /// One §5.3 delegation: `EXECUTE <handler> merge` with a
+    /// `system/revision/merge-request`, read back a `merge-response`. `None` is
+    /// *did not resolve*, for every reason.
+    ///
+    /// ⛔ **Authority `[MUST, v3.11]`: the merge handler runs under the CALLER's
+    /// capability, never the revision handler's grant.** So the caller's own
+    /// capability must authorize `merge` at `handler` (checked here, not left to
+    /// the ceiling: a merge handler is handed hashes, not paths, so no path
+    /// check inside it would ever read the principal), and it is presented as
+    /// the child's §6.8 row-1 principal — verified again by the dispatcher
+    /// before it is spent. The revision handler's ceiling still bounds the
+    /// dispatch, so the result is the intersection: never wider than the
+    /// caller. A peer-root merge is the peer acting as owner (§6.8 row 3). A
+    /// merge serving NO caller (row 2: no principal, not peer-root) has no
+    /// authority §5.3 accepts, so it does not delegate.
+    async fn dispatch_merge_handler(
+        &self,
+        ctx: &HandlerContext,
+        handler: &str,
+        conflict: &merge::ConflictInfo,
+    ) -> Option<Hash> {
+        let (Some(local), Some(remote)) = (conflict.local, conflict.remote) else {
+            return None;
+        };
+        let execute_fn = ctx.execute_fn.as_ref()?;
+        let presented = if ctx.peer_root {
+            None
+        } else {
+            let Some(principal) = ctx.principal_capability.as_ref() else {
+                tracing::info!(path = %conflict.path, handler, "§5.3: a merge serving no caller does not delegate — conflict entity");
+                return None;
+            };
+            if !entity_capability::check_permission(
+                "merge",
+                handler,
+                &self.local_peer_id,
+                None,
+                principal,
+                &self.local_peer_id,
+            ) {
+                tracing::info!(path = %conflict.path, handler, "§5.3: the caller's capability does not reach this merge handler — conflict entity");
+                return None;
+            }
+            Some(principal.to_entity().ok()?)
+        };
+        let mut fields = vec![
+            (
+                entity_ecf::text("local"),
+                entity_ecf::Value::Bytes(local.to_bytes().to_vec()),
+            ),
+            (
+                entity_ecf::text("remote"),
+                entity_ecf::Value::Bytes(remote.to_bytes().to_vec()),
+            ),
+        ];
+        // `base` is optional (*"null if no ancestor"*): absent, never null.
+        if let Some(base) = conflict.base {
+            fields.push((
+                entity_ecf::text("base"),
+                entity_ecf::Value::Bytes(base.to_bytes().to_vec()),
+            ));
+        }
+        let request = Entity::new(
+            entity_types::TYPE_REVISION_MERGE_REQUEST,
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(fields)),
+        )
+        .ok()?;
+        let opts = entity_handler::ExecuteOptions {
+            capability: presented,
+            ..Default::default()
+        };
+        let response = match execute_fn(handler.to_string(), "merge".to_string(), request, opts)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::info!(path = %conflict.path, handler, error = %e, "§5.3: the merge handler could not be reached — conflict entity");
+                return None;
+            }
+        };
+        if response.status != STATUS_OK
+            || response.result.entity_type != entity_types::TYPE_REVISION_MERGE_RESPONSE
+        {
+            tracing::info!(path = %conflict.path, handler, status = response.status, "§5.3: the merge handler did not answer a merge-response — conflict entity");
+            return None;
+        }
+        let (resolved, entity) = decode_merge_response(&response.result.data)?;
+        let hash = entity.filter(|_| resolved)?;
+        // A hash the store cannot resolve never reaches the merged tree: a
+        // handler claiming a merge it cannot produce must not bind one.
+        if !self.content_store.has(&hash) {
+            tracing::warn!(path = %conflict.path, handler, entity = %hash, "§5.3: the merge handler resolved to an entity this peer does not hold — conflict entity");
+            return None;
+        }
+        Some(hash)
+    }
+}
+
+/// `system/revision/merge-response`'s `{resolved, entity}`; `None` when it
+/// does not decode as one (*did not resolve*).
+fn decode_merge_response(data: &[u8]) -> Option<(bool, Option<Hash>)> {
+    let value: ciborium::Value = ciborium::from_reader(data).ok()?;
+    let mut resolved = None;
+    let mut entity = None;
+    for (k, v) in value.as_map()? {
+        match k.as_text() {
+            Some("resolved") => resolved = v.as_bool(),
+            Some("entity") => entity = Some(Hash::from_bytes(v.as_bytes()?).ok()?),
+            _ => {}
+        }
+    }
+    Some((resolved?, entity))
 }
 
 /// Construct a synthetic HandlerContext for an internal handler-to-handler
@@ -4807,6 +4971,44 @@ mod tests {
             }
         }
         None
+    }
+
+    /// ⛔ K-41: `fetch-entities`' `missing` is *"not in content store (GC'd)"*
+    /// (§4.4.7). A value held and unreadable went there, so a pull was told it
+    /// was gone; it is core §3.3's `500 storage_error`.
+    #[tokio::test]
+    async fn fetch_entities_answers_storage_error_for_a_held_value_it_cannot_read() {
+        let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let li = Arc::new(MemoryLocationIndex::new());
+        let handler = RevisionHandler::new(
+            cold.clone() as Arc<dyn ContentStore>,
+            li.clone() as Arc<dyn LocationIndex>,
+            test_peer_id(),
+        );
+        let value = put_entity(cold.as_ref(), li.as_ref(), "data/foo", "unreadable");
+        let committed = handler
+            .handle(&make_ctx("commit", make_params("data/", vec![])))
+            .await
+            .unwrap();
+        assert_eq!(committed.status, STATUS_OK);
+        let root = match decode_result_field(&committed.result, "root") {
+            Some(ciborium::Value::Bytes(b)) => Hash::from_bytes(&b).unwrap(),
+            other => panic!("commit root: {other:?}"),
+        };
+        cold.make_unreadable(value);
+        let params = build_fetch_entities_params_entity("data/", root, &[value]).unwrap();
+        let result = handler
+            .handle(&make_ctx("fetch-entities", params))
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                result.status,
+                entity_handler::decode_error_entity(&result.result).and_then(|(c, _)| c)
+            ),
+            (STATUS_INTERNAL_ERROR, Some("storage_error".to_string())),
+            "a held, unreadable value was reported missing"
+        );
     }
 
     #[tokio::test]
@@ -7208,6 +7410,260 @@ mod tests {
             .unwrap();
         assert_eq!(r.status, STATUS_OK);
         assert_ne!(h7_head(&li), head, "the admitted twin merges");
+    }
+
+    // --- K-34: §5.3 custom merge handlers ---
+
+    /// Two branches off `v0 = {f: base}` that both edit `f`, and a path config
+    /// for `f` naming the merge handler `app/merge/test`. Head is left at the
+    /// local branch; returns the remote branch's version.
+    async fn k34_diverged(
+        handler: &RevisionHandler,
+        store: &MemoryContentStore,
+        li: &MemoryLocationIndex,
+    ) -> (Hash, Hash, Hash, Hash) {
+        let r = handler
+            .handle(&make_ctx(
+                "merge-config",
+                make_handler_config_params("f", Some("app/merge/test")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status, STATUS_OK, "setup: the handler config lands");
+        let base = put_entity(store, li, "data/f", "base");
+        let v0 = h7_commit(handler).await;
+        let remote = put_entity(store, li, "data/f", "remote-edit");
+        let vr = h7_commit(handler).await;
+        li.set(&rev_head_path(&test_peer_id(), &test_ph("data/")), v0);
+        let local = put_entity(store, li, "data/f", "local-edit");
+        h7_commit(handler).await;
+        (vr, base, local, remote)
+    }
+
+    /// One call the stub saw: handler, operation, params data, a capability presented.
+    type K34Call = (String, String, Vec<u8>, bool);
+
+    /// What the stub merge handler was asked, and with what presented authority.
+    #[derive(Default)]
+    struct K34Calls {
+        calls: std::sync::Mutex<Vec<K34Call>>,
+    }
+
+    /// A dispatcher standing in for the peer's: a call to `app/merge/test`
+    /// `merge` stores `merged` and answers `merge-response {resolved, entity}`
+    /// naming `answer` (which need not be held).
+    fn k34_execute_fn(
+        seen: Arc<K34Calls>,
+        store: Arc<MemoryContentStore>,
+        merged: Entity,
+        answer: Hash,
+    ) -> entity_handler::ExecuteFn {
+        Arc::new(move |h, op, params, opts| {
+            seen.calls.lock().unwrap().push((
+                h.clone(),
+                op.clone(),
+                params.data.clone(),
+                opts.capability.is_some(),
+            ));
+            let _ = store.put(merged.clone());
+            let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                (
+                    entity_ecf::text("entity"),
+                    entity_ecf::Value::Bytes(answer.to_bytes().to_vec()),
+                ),
+                (entity_ecf::text("resolved"), entity_ecf::bool_val(true)),
+            ]));
+            let response = Entity::new(entity_types::TYPE_REVISION_MERGE_RESPONSE, data).unwrap();
+            let routed = h == "app/merge/test" && op == "merge";
+            Box::pin(async move {
+                if routed {
+                    Ok(HandlerResult::ok(response))
+                } else {
+                    Err(HandlerError::Internal(format!("no handler at {h}")))
+                }
+            })
+        })
+    }
+
+    fn k34_merged() -> Entity {
+        Entity::new(
+            "test/type",
+            entity_ecf::to_ecf(&entity_ecf::text("merged-by-handler")),
+        )
+        .unwrap()
+    }
+
+    /// A capability whose grants name `handlers`, every operation, every path.
+    fn k34_cap(handlers: &[&str]) -> entity_capability::CapabilityToken {
+        let id = Hash::zero();
+        entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: vec![entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(
+                    handlers.iter().map(|h| h.to_string()).collect(),
+                ),
+                resources: entity_capability::PathScope::new(vec!["/*/*".into()]),
+                operations: entity_capability::IdScope::all(),
+                peers: Some(entity_capability::IdScope::all()),
+                constraints: None,
+                allowances: None,
+            }],
+            granter: entity_capability::Granter::Single(id),
+            grantee: id,
+            parent: None,
+            created_at: 1,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+        }
+    }
+
+    /// ⛔ K-34: a path whose strategy names a merge handler is DELEGATED (§5.3):
+    /// `EXECUTE app/merge/test merge` with `{base, local, remote}`, and the
+    /// handler's entity is what the path merges to — no conflict. It was a
+    /// conflict entity for every such path, the delegation unbuilt. Peer-root
+    /// (the owner) presents no capability; a caller presents its own.
+    #[tokio::test]
+    async fn a_path_whose_strategy_names_a_merge_handler_merges_to_what_the_handler_answers() {
+        for as_caller in [false, true] {
+            let (store, li) = make_stores();
+            let handler = make_handler(store.clone(), li.clone());
+            let (vr, base, local, remote) = k34_diverged(&handler, &store, &li).await;
+            let merged = k34_merged();
+            let seen = Arc::new(K34Calls::default());
+            let mut ctx = h7_merge_ctx(vr, &[]);
+            ctx.execute_fn = Some(k34_execute_fn(
+                seen.clone(),
+                store.clone(),
+                merged.clone(),
+                merged.content_hash,
+            ));
+            if as_caller {
+                ctx.principal_capability = Some(k34_cap(&["system/revision", "app/merge/test"]));
+            } else {
+                ctx.peer_root = true;
+            }
+            let r = handler.handle(&ctx).await.unwrap();
+            assert_eq!(r.status, STATUS_OK, "as_caller={as_caller}");
+            assert_eq!(
+                h7_status(&r),
+                "merged",
+                "as_caller={as_caller}: the handler resolved f"
+            );
+            assert_eq!(
+                li.get(&format!("/{}/data/f", test_peer_id())),
+                Some(merged.content_hash),
+                "as_caller={as_caller}: f is the handler's entity"
+            );
+            let calls = seen.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1, "as_caller={as_caller}: one delegation");
+            let (h, op, params, presented) = &calls[0];
+            assert_eq!((h.as_str(), op.as_str()), ("app/merge/test", "merge"));
+            assert_eq!(
+                *presented, as_caller,
+                "the caller's capability is what is presented"
+            );
+            let v: ciborium::Value = ciborium::from_reader(params.as_slice()).unwrap();
+            let field = |k: &str| {
+                v.as_map()
+                    .unwrap()
+                    .iter()
+                    .find(|(key, _)| key.as_text() == Some(k))
+                    .and_then(|(_, v)| v.as_bytes().map(|b| Hash::from_bytes(b).unwrap()))
+            };
+            // The two sides are the MERGE's (normalized under the deterministic
+            // order, K-33), so every peer asks the handler the same question.
+            assert_eq!(
+                field("base"),
+                Some(base),
+                "the merge-request names the base"
+            );
+            let mut sides = [field("local").unwrap(), field("remote").unwrap()];
+            sides.sort();
+            let mut want = [local, remote];
+            want.sort();
+            assert_eq!(sides, want, "the merge-request names both sides");
+        }
+    }
+
+    /// ⛔ K-34 authority `[MUST, v3.11]`: the merge handler runs under the
+    /// CALLER's capability, never the revision handler's grant. A caller whose
+    /// capability reaches `system/revision` but not the merge handler, and a
+    /// merge serving no caller at all, do not delegate: `f` stays a conflict
+    /// entity and the handler is never dispatched.
+    #[tokio::test]
+    async fn a_merge_handler_the_caller_cannot_reach_is_not_dispatched() {
+        for (label, principal) in [
+            (
+                "caller without the merge handler",
+                Some(k34_cap(&["system/revision"])),
+            ),
+            ("no caller (row 2)", None),
+        ] {
+            let (store, li) = make_stores();
+            let handler = make_handler(store.clone(), li.clone());
+            let (vr, _, _, _) = k34_diverged(&handler, &store, &li).await;
+            let merged = k34_merged();
+            let seen = Arc::new(K34Calls::default());
+            let mut ctx = h7_merge_ctx(vr, &[]);
+            ctx.execute_fn = Some(k34_execute_fn(
+                seen.clone(),
+                store.clone(),
+                merged.clone(),
+                merged.content_hash,
+            ));
+            ctx.principal_capability = principal;
+            let r = handler.handle(&ctx).await.unwrap();
+            assert_eq!(r.status, STATUS_OK, "{label}");
+            assert_eq!(
+                h7_status(&r),
+                "merged_with_conflicts",
+                "{label}: f stays a conflict"
+            );
+            assert!(
+                seen.calls.lock().unwrap().is_empty(),
+                "{label}: the merge handler was dispatched without the caller's authority"
+            );
+            assert_ne!(
+                li.get(&format!("/{}/data/f", test_peer_id())),
+                Some(merged.content_hash),
+                "{label}: f took the undelegated handler's entity"
+            );
+        }
+    }
+
+    /// K-34, go's A-6 E4 dispositions 2 and 3: a handler that cannot be reached,
+    /// or that resolves to an entity this peer does not hold, leaves the
+    /// conflict entity — never a failed merge, never an unresolvable hash bound.
+    #[tokio::test]
+    async fn an_unreachable_or_unholdable_merge_handler_leaves_the_conflict() {
+        for label in ["unreachable", "resolves to an entity not held"] {
+            let (store, li) = make_stores();
+            let handler = make_handler(store.clone(), li.clone());
+            let (vr, _, _, _) = k34_diverged(&handler, &store, &li).await;
+            let seen = Arc::new(K34Calls::default());
+            let mut ctx = h7_merge_ctx(vr, &[]);
+            ctx.peer_root = true;
+            let merged = k34_merged();
+            let unheld = Hash::new(0, [0xab; 32]);
+            ctx.execute_fn = Some(if label == "unreachable" {
+                Arc::new(|h: String, _op, _p, _o| {
+                    Box::pin(
+                        async move { Err(HandlerError::Internal(format!("no handler at {h}"))) },
+                    )
+                        as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>
+                })
+            } else {
+                k34_execute_fn(seen.clone(), store.clone(), merged.clone(), unheld)
+            });
+            let r = handler.handle(&ctx).await.unwrap();
+            assert_eq!(r.status, STATUS_OK, "{label}: not a failed merge");
+            assert_eq!(h7_status(&r), "merged_with_conflicts", "{label}");
+            let f = li.get(&format!("/{}/data/f", test_peer_id()));
+            assert_ne!(f, Some(merged.content_hash), "{label}");
+            assert_ne!(f, Some(unheld), "{label}: an unheld hash was bound");
+        }
     }
 
     /// A stub remote that counts what it is asked for: `pull` must refuse a bad

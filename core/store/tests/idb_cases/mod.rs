@@ -851,6 +851,51 @@ async fn a_v1_profile_upgrades_to_one_database_and_everything_reads_back() {
     );
 }
 
+/// ⛔ W-B4: the carry writes the v1 headers inside the upgrade, and a quota
+/// abort of it aborts the whole upgrade — which, retried the same way, failed
+/// EVERY boot, and a failed open boots the profile empty. The headers are
+/// derived: the upgrade goes ahead without them and the boot rebuilds them.
+#[wasm_bindgen_test]
+async fn an_upgrade_that_cannot_carry_the_v1_headers_upgrades_without_them() {
+    use entity_store::idb::{stored_version, IDB_VERSION};
+    let name = db_name("v1-upgrade-no-carry");
+    let all: Vec<Entity> = vec![entity("nc-a"), large(30), entity("nc-b")];
+    let locations: Vec<(String, Hash)> = all
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (path(&format!("nc/{i}")), e.content_hash))
+        .collect();
+    testing::write_v1_profile(&name, &all, &all, &locations, LINE)
+        .await
+        .expect("a v1 profile");
+    // Reset before anything can panic: a wasm panic does not unwind, so a
+    // guard's Drop would never run and the hook would fail the next test.
+    testing::abort_upgrade_carry(true);
+    let opened = IdbStore::open_with(
+        &name,
+        IdbOptions {
+            large_body_bytes: LINE,
+            cache_bytes: 0,
+            unsaved_limit_bytes: None,
+        },
+    )
+    .await;
+    testing::abort_upgrade_carry(false);
+    let store = opened.expect("open");
+    let report = store.boot_report();
+    assert_eq!(report.carried_from_v1, 0, "{report:?}");
+    assert_eq!(report.headers_built, all.len(), "rebuilt: {report:?}");
+    let (cs, li) = store.into_parts();
+    for (e, (p, h)) in all.iter().zip(&locations) {
+        assert_eq!(li.get(p), Some(*h));
+        assert_eq!(
+            cs.load(&e.content_hash).await.unwrap().unwrap().data,
+            e.data
+        );
+    }
+    assert_eq!(stored_version(&name).await.unwrap(), Some(IDB_VERSION));
+}
+
 /// The live heap, counted at the allocator: what is allocated now, and the most
 /// it has been since [`reset_peak`]. The heap's SIZE cannot answer this — it
 /// only grows, and a step that fits in space an earlier step freed shows +0

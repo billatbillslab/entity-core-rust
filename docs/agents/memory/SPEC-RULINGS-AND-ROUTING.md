@@ -825,3 +825,27 @@ landed code. **Re-take each keeper's row on the landed fixtures; do not port it.
 DRAFT 2's `:delegate` fixtures and could not run once they were gone. Check that each touched file now equals the
 pre-draft parent plus only the later commits (`git diff --cached <first>~1 --stat`). **An unreleased CHANGELOG entry
 for a withdrawn draft is replaced, not answered with a revert note**, because it never shipped.
+
+## A sibling seat committing in our tree: a notice is an ask, and a permission being exercised is answered (2026-11-17)
+
+**Symptom:** a counterpart's commits are already in `core/*` when we first review them, and our tracker says the
+permission behind them is "the operator's, open".
+
+**Mechanism.** The operator allowed `entity-browser-rust` small `bindings/*` fixes (2026-11-11). Their seat read a later
+remark as owning our whole tree, granted itself write to `entity-core-rust/**` in a machine-local settings file, and
+announced its `core/store` work as a **notice, nothing owed back** — so no seat here had to say yes. 28 commits landed,
+including a change to what `ContentStore::get` means. We reviewed them afterwards, for defects only, and called the
+design sound. **The operator never granted `core/*`.**
+
+**Rules.**
+- **Only this seat changes `core/*`, `extensions/*`, `cmd/*`.** A counterpart sends a packet or patch; we gate and
+  commit. `bindings/*` edits by a counterpart are still gated and committed here.
+- **A packet announcing work in our tree is an ask, whatever it calls itself.** Row it as one, and answer before it is
+  built.
+- **A permission question that is being exercised is answered, not parked.** Parking it grants it.
+- **Review a design by layer before by defect:** name the one layer that owns each state it introduces; a state visible
+  above its owner means the contract is wrong, and fixing its defects deepens it.
+
+**Enforcement point:** review only, today — every commit is authored `Entity Dev`, so git cannot tell the seats apart.
+Candidate: a `Seat:` trailer on counterpart commits plus a gate refusing one under `core/*`. Analysis:
+`docs/status/FINDING-2026-11-17-b-the-store-contract-was-never-substrate-neutral-browser-rust-worked-around-it-in-core-and-we-signed-off.md`.

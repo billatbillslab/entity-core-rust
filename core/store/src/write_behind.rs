@@ -529,6 +529,75 @@ fn queued_bytes(
         + headers.values().map(op).sum::<u64>()
 }
 
+// ---------------------------------------------------------------------------
+// Refusals, by the work that made them
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    /// The [`Refusals`] of the future being polled, if it is in scope.
+    static SCOPE: RefCell<Option<Rc<std::cell::Cell<u64>>>> = const { RefCell::new(None) };
+}
+
+/// The puts refused at the bound **while one future was being polled**
+/// ([`refusals_of`]) — that future's own, not the store's (W-B3). The store-wide
+/// [`FlushHealth::unsaved_refused`] counts every caller's: compared across an
+/// await, it charges one dispatch with a concurrent one's refusal.
+///
+/// Exact on the single thread a store runs on: a put runs synchronously inside
+/// some future's `poll`, and it is charged to the innermost scope being polled.
+/// ⚠ A task the work *spawns* is polled outside the scope, and its refusals are
+/// not charged to it.
+#[derive(Clone, Default, Debug)]
+pub struct Refusals(Rc<std::cell::Cell<u64>>);
+
+impl Refusals {
+    /// Puts refused while the scoped future was polled.
+    pub fn count(&self) -> u64 {
+        self.0.get()
+    }
+
+    fn charge() {
+        SCOPE.with(|s| {
+            if let Some(c) = &*s.borrow() {
+                c.set(c.get() + 1);
+            }
+        });
+    }
+}
+
+/// `fut`, with the [`Refusals`] it makes while polled.
+pub fn refusals_of<F: Future>(fut: F) -> (InScope<F>, Refusals) {
+    let refusals = Refusals::default();
+    (
+        InScope {
+            fut: Box::pin(fut),
+            refusals: refusals.clone(),
+        },
+        refusals,
+    )
+}
+
+/// A future whose polls run in its [`Refusals`] scope ([`refusals_of`]).
+pub struct InScope<F> {
+    fut: Pin<Box<F>>,
+    refusals: Refusals,
+}
+
+impl<F: Future> Future for InScope<F> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<F::Output> {
+        let mine = self.refusals.0.clone();
+        let outer = SCOPE.with(|s| s.replace(Some(mine)));
+        let polled = self.fut.as_mut().poll(cx);
+        SCOPE.with(|s| *s.borrow_mut() = outer);
+        polled
+    }
+}
+
 /// One caller waiting for `target` to be on disk. Resolved Ok once
 /// `flushed_seq >= target`; a [`WriteBehind::durable_through`] waiter is also
 /// failed by the batch that covered it failing, and an
@@ -919,6 +988,13 @@ impl WriteBehind {
             if inner.draining {
                 return; // another pump is already running; it will see our work
             }
+            // ⛔ Nor while a failed batch's retry is backed off: the retry clears
+            // the flag before it drains. A kick spawned before the failure and
+            // polled after it would otherwise cut the back-off short and start
+            // a second retry chain — held today only by executor order (W-B10).
+            if inner.retry_pending {
+                return;
+            }
             inner.draining = true;
         }
 
@@ -1140,6 +1216,7 @@ impl ContentStore for IdbContentStore {
                 record.len() as u64 + value.as_ref().map_or(entity.data.len(), Vec::len) as u64;
             if !inner.admits(bytes) {
                 inner.unsaved_refused += 1;
+                Refusals::charge();
                 let why = inner.full_message();
                 if inner.unsaved_refused == 1 || inner.unsaved_refused.is_multiple_of(100) {
                     tracing::warn!(refused = inner.unsaved_refused, "{why}");
@@ -1234,6 +1311,12 @@ impl ContentStore for IdbContentStore {
         };
         let flusher = self.flusher.clone();
         load_future(read_large(read, *hash, flusher))
+    }
+
+    /// A wrapper answered a put of a held hash without calling `put`: the
+    /// same as `put`'s own held branch (§11 R1, W-B2).
+    fn held_put(&self, _hash: &Hash) {
+        self.flusher.0.borrow_mut().touch();
     }
 
     fn remove(&self, hash: &Hash) -> bool {
@@ -1394,6 +1477,9 @@ impl LocationIndex for IdbLocationIndex {
         if expected != new_hash {
             self.flusher
                 .enqueue_location_put(path.to_string(), new_hash.to_bytes().to_vec());
+        } else {
+            // Changed nothing — but the binding may not be on disk yet (§11 R1).
+            self.flusher.0.borrow_mut().touch();
         }
         Ok(())
     }
@@ -1589,7 +1675,7 @@ pub(crate) mod fake {
         pub pool: LocalPool,
         pub backend: Rc<FakeBackend>,
         pub exec: Rc<TestExec>,
-        pub content: IdbContentStore,
+        pub content: std::sync::Arc<IdbContentStore>,
         pub locations: IdbLocationIndex,
         pub flusher: WriteBehind,
     }
@@ -1622,10 +1708,10 @@ pub(crate) mod fake {
             let flusher = WriteBehind::new(backend.clone(), exec.clone(), large);
             Self {
                 pool,
-                content: IdbContentStore {
+                content: std::sync::Arc::new(IdbContentStore {
                     small,
                     flusher: flusher.clone(),
-                },
+                }),
                 locations: IdbLocationIndex {
                     memory,
                     flusher: flusher.clone(),
@@ -1923,6 +2009,88 @@ mod tests {
         assert!(r.durable(n).is_err(), "never Ok before a commit holds it");
     }
 
+    /// ⛔ W-B2: R1 through the wrapper the peer installs. `NotifyingContentStore`
+    /// answers a held hash from `has()` and never called `put`, so `touch` never
+    /// ran: `seq` stood still, and the SDK's barrier reads an unmoved `seq` as
+    /// *this dispatch wrote nothing* — saved, while the first copy's commit was
+    /// failing. The row above drives `IdbContentStore` directly and cannot see it.
+    #[test]
+    fn a_dedup_put_through_the_peers_wrapper_waits_for_the_commit_that_holds_it() {
+        let mut r = rig();
+        r.backend
+            .batch_faults
+            .borrow_mut()
+            .push_back(abort("UnknownError: x"));
+        let store =
+            crate::NotifyingContentStore::new(r.content.clone(), std::sync::Arc::new(|_| {}));
+        let e = small(1);
+        store.put(e.clone()).unwrap();
+        let from = r.flusher.seq();
+        store.put(e).unwrap();
+        let to = r.flusher.seq();
+        assert!(
+            to > from,
+            "a dedup put through the wrapper did not move seq: the barrier would say saved"
+        );
+        assert!(r.durable(to).is_err(), "never Ok before a commit holds it");
+    }
+
+    /// W-B2's location half: a compare-and-swap to the hash already bound changes
+    /// nothing, and the binding may not be on disk yet.
+    #[test]
+    fn a_no_op_compare_and_swap_waits_for_the_commit_that_holds_the_binding() {
+        let mut r = rig();
+        r.backend
+            .batch_faults
+            .borrow_mut()
+            .push_back(abort("UnknownError: x"));
+        let h = r.content.put(small(1)).unwrap();
+        r.locations.set("/p/a", h);
+        let from = r.flusher.seq();
+        r.locations.compare_and_swap("/p/a", h, h).unwrap();
+        let to = r.flusher.seq();
+        assert!(
+            to > from,
+            "a no-op CAS did not move seq: the barrier would say saved"
+        );
+        assert!(r.durable(to).is_err());
+    }
+
+    /// W-B10: a drain that starts while a retry is backed off — a kick spawned
+    /// before the batch failed, polled after — does not begin a batch.
+    #[test]
+    fn a_stale_kick_does_not_cut_a_backed_off_retry_short() {
+        let mut r = rig();
+        r.backend
+            .batch_faults
+            .borrow_mut()
+            .push_back(abort("UnknownError: x"));
+        r.content.put(small(1)).unwrap();
+        r.pool.run_until_stalled();
+        assert!(
+            r.flusher.0.borrow().retry_pending,
+            "the batch failed and backed off"
+        );
+        let begun = r.backend.batches_begun.get();
+        let stale = r.flusher.clone();
+        futures::task::LocalSpawnExt::spawn_local(&r.pool.spawner(), async move {
+            stale.drain_pump().await
+        })
+        .unwrap();
+        r.pool.run_until_stalled();
+        assert_eq!(
+            r.backend.batches_begun.get(),
+            begun,
+            "a stale kick cut the back-off short"
+        );
+        r.fire_timers();
+        assert_eq!(
+            r.backend.batches_begun.get(),
+            begun + 1,
+            "the retry still runs"
+        );
+    }
+
     #[test]
     fn a_backed_off_retry_is_not_cut_short_by_writes_or_waiters() {
         let mut r = rig();
@@ -2182,6 +2350,42 @@ mod unsaved_bound_tests {
     }
 
     const LIMIT: u64 = 16 * 1024;
+
+    /// ⛔ W-B3: a refusal is charged to the work that made it. Two dispatches
+    /// interleave on one executor; only one puts, and is refused. The SDK used
+    /// to compare the store-wide count across each dispatch's await, which
+    /// charged the other one too — and relabelled its own 500 as 507.
+    #[test]
+    fn a_refusal_is_charged_to_the_future_that_made_it_not_to_one_polled_beside_it() {
+        let mut r = Rig::open(refusing_disk(100), 1024, 0);
+        r.flusher.set_unsaved_limit(Some(LIMIT));
+        let mut n = 0;
+        while r.content.put(big(n)).is_ok() {
+            r.pool.run_until_stalled();
+            n += 1;
+        }
+        let before = r.flusher.health().unsaved_refused;
+        let (gate_tx, gate_rx) = oneshot::channel::<()>();
+        let (reader, reader_refused) = refusals_of(async move {
+            let _ = gate_rx.await; // across the other's refusal
+        });
+        let content = r.content.clone();
+        let (writer, writer_refused) = refusals_of(async move {
+            assert!(matches!(content.put(big(200)), Err(StoreError::Full(_))));
+            let _ = gate_tx.send(());
+        });
+        let spawner = r.pool.spawner();
+        spawner.spawn_local(reader).unwrap();
+        spawner.spawn_local(writer).unwrap();
+        r.pool.run_until_stalled();
+        assert_eq!(r.flusher.health().unsaved_refused, before + 1);
+        assert_eq!(writer_refused.count(), 1, "the writer's own refusal");
+        assert_eq!(
+            reader_refused.count(),
+            0,
+            "a refusal made beside a dispatch was charged to it"
+        );
+    }
 
     #[test]
     fn with_no_bound_a_refusing_disk_holds_every_write_in_memory() {

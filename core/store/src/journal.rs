@@ -21,8 +21,11 @@
 //!
 //! - **A torn tail is only a frame that runs off the end of the file** — fewer
 //!   than five header bytes left, or a payload past EOF — **or zeros to the
-//!   end**, and only when no valid record follows it. That is what a crash
-//!   mid-append leaves, and it is truncated.
+//!   end**, **or a whole last record that does not validate** (the file grew
+//!   before the body landed), and only when no valid record follows it. That is
+//!   what a crash mid-append leaves, and it is truncated. ⛔ A last record that
+//!   fails its check must not be KEPT: the next append makes it a non-last
+//!   record, believed on its boundary without a hash (W-B1).
 //! - **Anything else is damage**, and the replay **resyncs**: it scans forward a
 //!   byte at a time for the next offset where a record parses AND validates,
 //!   and carries on from there. Nothing is truncated, so the damaged bytes stay
@@ -36,8 +39,9 @@
 //!   structurally: its payload is exactly the length its fields say, its path is
 //!   text, and the frame after it is a frame (or the end of the file).
 //! - **A body is hashed only when something is already wrong**: during a resync,
-//!   or for a record whose length does not land on a frame. A clean boot hashes
-//!   nothing and reads no large body.
+//!   or for a record whose length does not land on a frame — and always for the
+//!   last whole record, at the end of the file or before a torn tail. A clean
+//!   boot hashes that one record and reads no other large body.
 //!
 //! What it found is counted ([`JournalDamage`]) and logged as damage, never as a
 //! torn tail.
@@ -127,6 +131,11 @@ pub struct JournalDamage {
     /// Records whose frame was sound and whose payload did not decode, skipped
     /// by their own length.
     pub undecodable_records: u64,
+    /// Small put records whose body does not hash to their key (W-B6): not
+    /// held, so a fetch of the true bytes is not deduplicated away. Each replay
+    /// hashes every small body it reads, as the IndexedDB store's boot does.
+    /// **Should be 0.**
+    pub bodies_not_matching: u64,
 }
 
 /// How a replay ended.
@@ -333,6 +342,19 @@ fn plausible_boundary<S: JournalSource + ?Sized, K: Kind>(
     })
 }
 
+/// Is a record ending at `end` the last whole one: at the end of the file, or
+/// followed only by a torn tail (too few bytes for a header, or a frame that runs
+/// off the end)?
+fn last_whole<S: JournalSource + ?Sized>(
+    r: &mut ChunkReader<'_, S>,
+    end: u64,
+) -> Result<bool, JournalError> {
+    if end == r.size || r.size - end < FRAME_HEADER {
+        return Ok(true);
+    }
+    Ok(matches!(frame_at(r, end)?, Frame::Torn))
+}
+
 /// One kind of journal: what its records mean, and how to tell a real one.
 trait Kind {
     const FILE: &'static str;
@@ -391,8 +413,10 @@ fn replay<S: JournalSource + ?Sized, K: Kind>(
                 // ⛔ The LAST record is where a crash lands: its header can be on
                 // disk with its body only partly written, and it ends on the
                 // file's end, so the boundary vouches for nothing. It is always
-                // validated (one record's hash per boot, read in windows).
-                let at_tail = end == size;
+                // validated (one record's hash per boot, read in windows). So is
+                // the record before a TORN tail — the last whole one: a torn
+                // frame after it is not a record that vouches for its length.
+                let at_tail = last_whole::<S>(&mut r, end)?;
                 let believed = (boundary && !at_tail)
                     || (K::knows(version)
                         && decoded.is_ok()
@@ -413,6 +437,16 @@ fn replay<S: JournalSource + ?Sized, K: Kind>(
                         false,
                         "a record that does not decode, and does not end on a frame",
                     ),
+                    // ⛔ A whole LAST record that does not validate is what a
+                    // crash leaves when the file grew before the body landed:
+                    // it is torn, and truncated if nothing valid follows. Kept,
+                    // the next append would land after it and make it a
+                    // non-last record — believed on its boundary, unhashed,
+                    // serving wrong bytes under a real hash. A version this
+                    // journal does not know is a newer build's, never torn.
+                    Ok(_) if at_tail && K::knows(version) => {
+                        (true, "a last record that does not validate")
+                    }
                     Ok(_) => (
                         false,
                         "a record that does not end on a frame, and does not validate",
@@ -521,6 +555,8 @@ pub(crate) struct EntityMirror<'a> {
     pub large: &'a mut HashMap<Hash, LargeEntry>,
     pub resident_bytes: &'a mut u64,
     pub large_body_bytes: usize,
+    /// Small bodies replay read that do not hash to their key: not held.
+    pub bodies_not_matching: u64,
 }
 
 /// A put record's fixed fields.
@@ -571,11 +607,22 @@ fn decode_entity_remove(payload: &[u8]) -> Result<Hash, JournalError> {
     Hash::from_bytes(payload).map_err(|e| JournalError::Decode(format!("hash: {e}")))
 }
 
+/// Does `data`, as an entity of `entity_type`, hash to `hash`?
+pub(crate) fn hashes_to(entity_type: &str, data: &[u8], hash: &Hash) -> bool {
+    let Ok(mut hasher) = ContentHasher::new(entity_type, hash.algorithm) else {
+        return false;
+    };
+    hasher.update(data);
+    hasher.finish() == *hash
+}
+
 /// A decoded `entities.log` record.
 pub(crate) enum EntityRecord {
     Small(Entity),
     Large(Hash, LargeEntry),
     Remove(Hash),
+    /// A small body that does not hash to its key: not held (W-B6).
+    NotItsHash(Hash),
     /// A held hash again, or a version this build does not know.
     Skip,
 }
@@ -595,10 +642,16 @@ impl EntityMirror<'_> {
     ) -> Result<EntityRecord, JournalError> {
         let head = read_put_head(r, payload_start, len)?;
         let data_len = len - head.body_offset;
-        if self.holds(&head.hash) {
+        let large = data_len as usize > self.large_body_bytes;
+        // ⛔ A later put of a held LARGE hash replaces it (W-B6). A store only
+        // writes a held hash again once the copy it held was quarantined (its
+        // bytes did not re-hash on a read) or removed, so the later record is
+        // the repair; keeping the first served the damaged copy again at every
+        // boot, and a repair could never stick.
+        if self.holds(&head.hash) && !(large && self.large.contains_key(&head.hash)) {
             return Ok(EntityRecord::Skip);
         }
-        if data_len as usize > self.large_body_bytes {
+        if large {
             return Ok(EntityRecord::Large(
                 head.hash,
                 LargeEntry {
@@ -613,6 +666,9 @@ impl EntityMirror<'_> {
         let data = r
             .bytes(payload_start + head.body_offset, data_len as usize)?
             .to_vec();
+        if !hashes_to(&head.entity_type, &data, &head.hash) {
+            return Ok(EntityRecord::NotItsHash(head.hash));
+        }
         Ok(EntityRecord::Small(Entity {
             entity_type: head.entity_type,
             data,
@@ -665,6 +721,10 @@ impl Kind for EntityMirror<'_> {
                 } else {
                     self.large.remove(&hash);
                 }
+            }
+            EntityRecord::NotItsHash(hash) => {
+                self.bodies_not_matching += 1;
+                tracing::error!(hash = %hash, "entities.log: a small body does not hash to its key — not held");
             }
             EntityRecord::Skip => {}
         }
@@ -729,7 +789,9 @@ pub(crate) fn replay_entities<S: JournalSource + ?Sized>(
     source: &S,
     mirror: &mut EntityMirror<'_>,
 ) -> Result<ReplayEnd, JournalError> {
-    replay(source, mirror)
+    let mut end = replay(source, mirror)?;
+    end.damage.bodies_not_matching = mirror.bodies_not_matching;
+    Ok(end)
 }
 
 // ---------------------------------------------------------------------------
@@ -895,6 +957,7 @@ mod tests {
                 large: &mut large,
                 resident_bytes: &mut resident,
                 large_body_bytes: LINE,
+                bodies_not_matching: 0,
             },
         )
         .unwrap();
@@ -1174,6 +1237,7 @@ mod tests {
                 large: &mut l,
                 resident_bytes: &mut res,
                 large_body_bytes: LINE,
+                bodies_not_matching: 0,
             },
         )
         .unwrap();
@@ -1209,6 +1273,7 @@ mod tests {
                 large: &mut l,
                 resident_bytes: &mut res,
                 large_body_bytes: LINE,
+                bodies_not_matching: 0,
             },
         )
         .unwrap();
@@ -1217,6 +1282,94 @@ mod tests {
             !s.has(&victim.content_hash),
             "a body that did not land is never held under the real hash"
         );
+    }
+
+    /// One boot, then the next: replay, cut what the replay says to cut (the
+    /// caller's job), append `then`, replay again.
+    fn reboot_after_append(bytes: &[u8], then: &[Vec<u8>]) -> (Replayed, Replayed) {
+        let first = replay_bytes(bytes);
+        let mut file = bytes.to_vec();
+        if let Some(at) = first.end.truncate_to {
+            file.truncate(at as usize);
+        }
+        for record in then {
+            file.extend_from_slice(record);
+        }
+        let second = replay_bytes(&file);
+        (first, second)
+    }
+
+    /// The body `get` would serve for `e` after a replay of `file`.
+    fn served(r: &Replayed, file: &[u8], e: &Entity) -> Option<Vec<u8>> {
+        if let Some(held) = r.small.get(&e.content_hash) {
+            return Some(held.data);
+        }
+        r.large.get(&e.content_hash).map(|entry| {
+            let at = entry.at as usize;
+            file[at..at + entry.header.size as usize].to_vec()
+        })
+    }
+
+    /// ⛔ W-B1: a last record whose body did not land was kept as damage, and the
+    /// next session's append made it a non-last record — believed on its
+    /// boundary, unhashed, so the boot after served the zeroed body under the
+    /// real hash, and the true re-put replayed as a `Skip` behind it. It is torn
+    /// now: cut, and the re-put is what the next boot holds. Small and large.
+    #[test]
+    fn a_last_record_that_does_not_validate_is_not_believed_after_an_append() {
+        for victim in [
+            entity("victim-small-body-never-landed"),
+            large("victim-large-body-never-landed", 3 * LINE),
+        ] {
+            let (good, later) = (entity("before-the-crash"), entity("next-session"));
+            let mut bytes = journal(&[put(&good), put(&victim)]);
+            let n = bytes.len();
+            for b in &mut bytes[n - 8..] {
+                *b = 0;
+            }
+            let repair = [put(&victim), put(&later)];
+            let (first, second) = reboot_after_append(&bytes, &repair);
+            assert_eq!(
+                first.end.truncate_to,
+                Some(put(&good).len() as u64),
+                "a whole last record that does not validate is a torn tail"
+            );
+            let mut file = bytes[..put(&good).len()].to_vec();
+            file.extend(repair.concat());
+            assert_eq!(
+                served(&second, &file, &victim).as_deref(),
+                Some(victim.data.as_slice()),
+                "after an append, the boot served bytes that are not the victim's"
+            );
+            assert!(second.holds(&good) && second.holds(&later));
+            assert_eq!(second.end.damage, JournalDamage::default());
+        }
+    }
+
+    /// ⛔ W-B8: a damaged, SHORTER length that lands inside its own body on a
+    /// version byte whose frame runs off the end read as a record followed by a
+    /// torn tail, and was believed unhashed — a truncated body under the real
+    /// hash. The record before a torn tail is the last whole one: validated.
+    #[test]
+    fn a_record_before_a_torn_tail_is_validated() {
+        let good = entity("before");
+        // A frame header inside the body: version 1, a length past the end.
+        let victim = entity("victim\u{1}\u{0}\u{10}\u{0}\u{0}rest-of-the-body");
+        let mut record = put(&victim);
+        let marker = record
+            .windows(5)
+            .position(|w| w == [1, 0, 0x10, 0, 0])
+            .expect("the marker is in the record");
+        let short = (marker as u32) - FRAME_HEADER as u32;
+        record[1..5].copy_from_slice(&short.to_be_bytes());
+        let bytes = journal(&[put(&good), record]);
+        let r = replay_bytes(&bytes);
+        assert!(r.holds(&good));
+        assert!(
+            !r.holds(&victim),
+            "a truncated body was believed under the real hash"
+        );
+        assert_eq!(r.end.truncate_to, Some(put(&good).len() as u64));
     }
 
     // --- locations.log ---

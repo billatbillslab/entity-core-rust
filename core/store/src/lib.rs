@@ -1135,6 +1135,9 @@ impl ContentStore for NotifyingContentStore {
         // is semantically equivalent; on SQLite-backed inner stores this
         // avoids an INSERT OR REPLACE roundtrip on every dedup. H-G3 Layer 1.
         if self.inner.has(&hash) {
+            // ⛔ Not a write — but it stands for one: a store that commits
+            // later must make a durability wait cover the copy in flight.
+            self.inner.held_put(&hash);
             return Ok(hash);
         }
 
@@ -1191,6 +1194,10 @@ impl ContentStore for NotifyingContentStore {
         self.inner.load(hash)
     }
 
+    fn held_put(&self, hash: &Hash) {
+        self.inner.held_put(hash)
+    }
+
     fn remove(&self, hash: &Hash) -> bool {
         self.inner.remove(hash)
     }
@@ -1228,8 +1235,10 @@ pub type LoadResult = Result<Option<Entity>, StoreError>;
 
 /// ⚠ **Collapses a store error to absence** — what every `load` caller did
 /// before [`LoadResult`] could tell them apart. Logged, never silent. A caller
-/// whose answer can carry `500 storage_error` should match the `Err` instead;
-/// every use of this is a site that does not yet (`B-153`, ask `K-41`).
+/// whose answer can carry `500 storage_error` matches the `Err` instead. K-41
+/// decided every site: the one use left is `content:get`, whose `missing`
+/// EXTENSION-CONTENT §6.2 defines as *retry later*; a new use owes the same
+/// reading, at the call site.
 pub fn error_as_absent(result: LoadResult, hash: &Hash) -> Option<Entity> {
     match result {
         Ok(found) => found,
@@ -1285,6 +1294,15 @@ pub trait ContentStore: Send + Sync {
     fn load<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a> {
         Box::pin(std::future::ready(Ok(self.get(hash))))
     }
+
+    /// A `put` of `hash`, which this store already holds, answered by a wrapper
+    /// that checked [`has`](Self::has) first and did not call [`put`](Self::put).
+    /// ⛔ A store whose writes reach the disk after `put` returns MUST treat
+    /// this as the put it stands for: a caller that waits for durability after
+    /// it waits for the commit holding those bytes, which may still be in flight
+    /// or failing (W-B2). The default does nothing — a store that writes inside
+    /// `put` has nothing in flight. A wrapper forwards it.
+    fn held_put(&self, _hash: &Hash) {}
 
     /// Remove an entity. Returns true if it was present.
     fn remove(&self, hash: &Hash) -> bool;
@@ -1615,7 +1633,6 @@ impl Default for MemoryContentStore {
 }
 
 impl MemoryContentStore {
-    /// Return all stored entities as (hash, entity) pairs.
     /// The stored size of one entity (`2 + type + data`, the IndexedDB value
     /// layout) without cloning its body: a removal accounts for the bytes it
     /// frees, and a clone to measure would copy a 2 MiB chunk to learn its size.
@@ -1627,6 +1644,7 @@ impl MemoryContentStore {
             .map(|e| 2 + e.entity_type.len() + e.data.len())
     }
 
+    /// Return all stored entities as (hash, entity) pairs.
     pub fn entries(&self) -> Vec<(Hash, Entity)> {
         self.entities
             .read()
@@ -1804,6 +1822,12 @@ pub mod persist;
 
 #[cfg(any(test, all(target_arch = "wasm32", feature = "wasm-persist")))]
 mod journal;
+
+#[cfg(all(
+    target_arch = "wasm32",
+    any(feature = "wasm-persist", feature = "wasm-idb-persist")
+))]
+mod js_error;
 
 #[cfg(all(target_arch = "wasm32", feature = "wasm-persist"))]
 pub mod opfs;

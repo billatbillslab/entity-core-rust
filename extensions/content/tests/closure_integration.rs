@@ -436,6 +436,30 @@ async fn reassemble_async_reads_chunks_the_store_keeps_on_disk() {
     assert!(cold.loads() >= 2, "every chunk was read from 'disk'");
 }
 
+/// ⛔ K-41: a chunk the store holds and cannot read is `Unreadable`, not
+/// `ChunkMissing` — an incomplete upload is fetched again; this is core §3.3's
+/// `storage_error`, and fetching it would be told *already held*. The manifest too.
+#[tokio::test]
+async fn reassemble_async_says_unreadable_not_missing_for_a_held_chunk_it_cannot_read() {
+    let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    let local: Arc<dyn ContentStore> = cold.clone();
+    let payload: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let blob_hash = build_remote_blob_and_return_hash(&local, &payload);
+    let (_, chunks) = entity_content::blob_chunk_hashes_async(&local, &blob_hash)
+        .await
+        .unwrap();
+    cold.make_unreadable(chunks[1]);
+    match entity_content::reassemble_async(&local, &blob_hash).await {
+        Err(entity_content::VerifyError::Unreadable(h, _)) => assert_eq!(h, chunks[1]),
+        other => panic!("a held, unreadable chunk: {other:?}"),
+    }
+    cold.make_unreadable(blob_hash);
+    match entity_content::reassemble_async(&local, &blob_hash).await {
+        Err(entity_content::VerifyError::Unreadable(h, _)) => assert_eq!(h, blob_hash),
+        other => panic!("a held, unreadable manifest: {other:?}"),
+    }
+}
+
 /// A blob whose MANIFEST is over the large-body line: 2,100 chunks × ~35 bytes
 /// of manifest each. The chunks are tiny (32 bytes of payload) so the test stays
 /// cheap; only the manifest's size matters. A real file reaches this at ~1,870

@@ -155,6 +155,7 @@ Moving it is not doing it.)*
 | `keep` answers `404 target_not_held` for a link of a chain `register`/`configure` stored | `CONCURRENCY-AND-STATE.md` → persisting is not retaining |
 | a caller's carried-but-unbound entity decides whose synced signatures are kept | `CONCURRENCY-AND-STATE.md` → a sync keeper selects from what the write BINDS |
 | green `make test` + green `make clippy` over a defect | `BUILD-AND-RUST.md` → the cfg matrix and the package set |
+| a store or SDK-barrier change green under the four verbs and wrong in a browser | `BUILD-AND-RUST.md` → **the browser stores have their own lanes**: `make test-browser`, the per-feature wasm clippy |
 | `Finished … in 0.0Ns` with no `Compiling` line after a mutation | `BUILD-AND-RUST.md` → the mtime trap |
 | a `Send`/lifetime wall in the SDK accessors | `BUILD-AND-RUST.md` → `'static` futures |
 | a check made fail-closed, and something unrelated breaks | `AUTHORIZATION-AND-CAPABILITY.md` → the fall-through was load-bearing for an unaudited registration writer |

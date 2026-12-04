@@ -302,10 +302,22 @@ impl QueryHandler {
             // `load`, not `get`: a large body need not be in memory, and a
             // synchronous `get` of one is `None`, silently left out (`B-153`).
             for m in &page {
-                if let Some(entity) =
-                    entity_store::error_as_absent(self.content_store.load(&m.hash).await, &m.hash)
-                {
-                    included.insert(m.hash, entity);
+                match self.content_store.load(&m.hash).await {
+                    Ok(Some(entity)) => {
+                        included.insert(m.hash, entity);
+                    }
+                    Ok(None) => {}
+                    // ⛔ K-41: a page is not returned short with nothing said —
+                    // a match held and unreadable is core §3.3's `storage_error`.
+                    Err(e) => {
+                        return Ok(HandlerResult::error(
+                            entity_handler::STATUS_INTERNAL_ERROR,
+                            make_error_entity(
+                                "storage_error",
+                                &format!("{} is held and could not be read: {e}", m.hash),
+                            ),
+                        ))
+                    }
                 }
             }
             Ok(HandlerResult::ok(build_envelope_result(
@@ -1193,6 +1205,48 @@ mod tests {
         let map = val.as_map().unwrap();
         let has_included = map.iter().any(|(k, _)| k.as_text() == Some("included"));
         assert!(has_included, "envelope should contain included entities");
+    }
+
+    /// ⛔ K-41: a match the store holds and cannot read is core §3.3's
+    /// `500 storage_error`. It was left out of `included` with the page still
+    /// `200`, its `total` still counting it — a page returned short, nothing said.
+    #[tokio::test]
+    async fn a_match_held_and_unreadable_is_storage_error_not_a_short_page() {
+        let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let li = Arc::new(MemoryLocationIndex::new());
+        let indexes = Arc::new(QueryIndexes::new());
+        let handler = QueryHandler::new(
+            indexes.clone(),
+            cold.clone() as Arc<dyn ContentStore>,
+            li.clone() as Arc<dyn LocationIndex>,
+            "test_peer".to_string(),
+        );
+        let doc = Entity::new(
+            "app/doc",
+            entity_ecf::to_ecf(&entity_ecf::text("unreadable")),
+        )
+        .unwrap();
+        let hash = cold.put(doc.clone()).unwrap();
+        li.set("/test_peer/docs/bad", hash);
+        indexes.add_entries_for_entity("/test_peer/docs/bad", &doc);
+        cold.make_unreadable(hash);
+
+        let ctx = make_find_ctx(entity_ecf::cbor_map! {
+            "type_filter" => entity_ecf::text("app/doc"),
+            "include_entities" => entity_ecf::bool_val(true)
+        });
+        let result = handler.handle(&ctx).await.unwrap();
+        assert_eq!(
+            (
+                result.status,
+                entity_handler::decode_error_entity(&result.result).and_then(|(c, _)| c)
+            ),
+            (
+                entity_handler::STATUS_INTERNAL_ERROR,
+                Some("storage_error".to_string())
+            ),
+            "a held, unreadable match was answered as a short page"
+        );
     }
 
     /// A large body need not be in memory (`B-153`): a match still carries its

@@ -13,6 +13,70 @@ release. Published numbers are oracle-pinned and reproducible.
 
 Development lands on `dev`; `master` carries the last release.
 
+### Added — a merge config's custom merge handler is delegated to (`EXTENSION-REVISION` §5.3)
+
+**Breaking: yes** (Rust only): `merge::ConflictInfo` gains `handler`.
+
+A path whose merge strategy is `handler` is no longer recorded as a conflict outright. `merge`, `cherry-pick` and
+`revert` dispatch `merge` to the named handler with a `system/revision/merge-request` (`{base, local, remote}`, the
+two sides as the merge orders them), under the caller's capability, which must itself reach that handler; a
+peer-root merge is the owner's. A `merge-response` that resolves to an entity this peer holds is what the path
+merges to. A merge serving no caller, a handler the caller's capability does not reach, one that cannot be reached
+or answers anything else, and an entity this peer does not hold all leave the conflict entity, never a failed merge.
+⚠ The dispatch is also bounded by the revision handler's own grant, which by default does not reach a custom
+handler, so on a peer with the default grants the delegation refuses and the path stays a conflict.
+
+### Changed — a body this peer holds and cannot read is `500 storage_error`, never a miss
+
+**Breaking: yes** (Rust only): `entity_content::VerifyError` gains `Unreadable`.
+
+When the store holds an entity and cannot produce it — a read that failed, or bytes that do not re-hash to their
+key — these now answer core §3.3's `500 storage_error` instead of as though it were absent:
+- `system/tree` `get` of a bound path (was `404 not_found`);
+- `system/tree` `extract` (the entity was left out of the envelope, which still answered `200`);
+- `system/query` `find` with `include_entities` (the match was left out of `included`);
+- `system/revision` `fetch-entities` (the hash was reported `missing`, which that operation defines as *not in the
+  content store*);
+- `reassemble_async` and `blob_chunk_hashes_async` return `VerifyError::Unreadable` (was `ChunkMissing` /
+  `BlobMissing`).
+
+`system/tree` `put` refused by the store answers core §3.3's more specific codes: `507 storage_full` when the store
+is full, `500 storage_error` for any other store failure (both were a bare `500`).
+
+`system/content` `get` keeps such a hash in `missing`, which `EXTENSION-CONTENT` §6.2 defines as *retry later*,
+and still offers it to the miss hook, which is how a damaged body is fetched again. A store that keeps every body
+in memory never answers a read this way, so nothing changes for it.
+
+### Changed — the browser stores keep large bodies on disk, and a write is saved only once it is on disk
+
+**Breaking: yes** (Rust only).
+- `StoreError` gains `Full`.
+- `SdkError` gains `NotYetSaved`.
+- On the IndexedDB and OPFS stores, `ContentStore::get` of a body over 64 KiB now answers `None`: read it through
+  the new awaited `ContentStore::load`, whose `Err` means *held, and could not be read*.
+
+**Release order — ⛔ read before tagging.** The IndexedDB store's on-disk format is now version 2: one database,
+whose headers commit in the same transaction as their entity. A version-1 profile is upgraded in place on first
+open. **A build older than this one boots a version-2 profile empty.** The change that lets a build recognise a
+profile newer than it reads, and refuse it without touching it (`IDB_VERSION`, `stored_version`), must therefore
+reach users **one release before** the format change. Both are unreleased here; a release that carries both
+without a refusal-only release before it lets a user's rollback lose their saved data.
+
+- **Bounded memory in the browser.** The IndexedDB and OPFS stores keep a body over 64 KiB on disk and read it
+  when asked. An upload is ingested a chunk at a time, and no `put` or hash copies the body it is given; the
+  content hash of every input is unchanged.
+- **Saved means on disk.** The IndexedDB store commits in groups, each commit strict. `PeerContext::{put, remove,
+  execute}` answer only once the write is on disk, and `NotYetSaved` while it is held and retried;
+  `PeerContext::execute_held` answers without waiting. An optional bound on bytes waiting for the disk (off by
+  default) refuses a `put` past it as `storage_full`. A peer over IndexedDB answers another peer's request that
+  wrote only once the write is on disk, and `500 storage_error` when the commit fails (the write is kept and
+  retried).
+- **Damaged data is kept, not deleted.** On both browser stores, a stored body that does not re-hash to its key, or
+  a record that does not decode, is quarantined: never served, still removable, and replaced by a `put` of the true
+  bytes; `load` answers it `Err`, never as absent. A damaged journal record no longer costs the records after it.
+  A full disk is `StoreError::Full` on both. `JournalDamage` and `OpfsHealth` gain counters.
+- The worker protocol is version 16 (`MemoryStats`).
+
 ### Fixed — a dispatch refused before sending no longer drops a live connection
 
 **Breaking: yes** (Rust only). `PeerError` gains `NoOriginatingAuthority`. A dispatch over a connection that holds

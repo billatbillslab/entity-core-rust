@@ -107,10 +107,12 @@ use web_sys::{
 pub use crate::journal::JournalDamage;
 use crate::journal::{
     encode_entity_record, encode_entity_remove, encode_location_remove, encode_location_set,
-    replay_entities, replay_locations, EntityMirror, JournalError, JournalSource, LargeEntry,
+    hashes_to, replay_entities, replay_locations, EntityMirror, JournalError, JournalSource,
+    LargeEntry,
 };
+use crate::js_error::js_failure;
 use crate::{
-    CasError, ContentStore, Header, LocationEntry, LocationIndex, MemoryContentStore,
+    CasError, ContentStore, Header, LoadFuture, LocationEntry, LocationIndex, MemoryContentStore,
     MemoryLocationIndex, StoreError, LARGE_BODY_BYTES,
 };
 
@@ -153,20 +155,21 @@ async fn resolve_directory(root: &str) -> Result<web_sys::FileSystemDirectoryHan
     // dep on a particular scope type.
     let global = js_sys::global();
     let navigator = js_sys::Reflect::get(&global, &"navigator".into())
-        .map_err(|e| OpfsError::Unavailable(format!("no navigator: {e:?}")))?;
+        .map_err(|e| OpfsError::Unavailable(format!("no navigator: {}", js_failure(&e))))?;
     let storage = js_sys::Reflect::get(&navigator, &"storage".into())
-        .map_err(|e| OpfsError::Unavailable(format!("no navigator.storage: {e:?}")))?;
-    let get_dir_fn = js_sys::Reflect::get(&storage, &"getDirectory".into())
-        .map_err(|e| OpfsError::Unavailable(format!("no storage.getDirectory: {e:?}")))?;
+        .map_err(|e| OpfsError::Unavailable(format!("no navigator.storage: {}", js_failure(&e))))?;
+    let get_dir_fn = js_sys::Reflect::get(&storage, &"getDirectory".into()).map_err(|e| {
+        OpfsError::Unavailable(format!("no storage.getDirectory: {}", js_failure(&e)))
+    })?;
     let get_dir_fn: js_sys::Function = get_dir_fn
         .dyn_into()
         .map_err(|_| OpfsError::Unavailable("storage.getDirectory not a function".into()))?;
-    let dir_promise = get_dir_fn
-        .call0(&storage)
-        .map_err(|e| OpfsError::Unavailable(format!("getDirectory call failed: {e:?}")))?;
+    let dir_promise = get_dir_fn.call0(&storage).map_err(|e| {
+        OpfsError::Unavailable(format!("getDirectory call failed: {}", js_failure(&e)))
+    })?;
     let dir_js = JsFuture::from(js_sys::Promise::from(dir_promise))
         .await
-        .map_err(|e| OpfsError::Unavailable(format!("getDirectory: {e:?}")))?;
+        .map_err(|e| OpfsError::Unavailable(format!("getDirectory: {}", js_failure(&e))))?;
     let mut current: web_sys::FileSystemDirectoryHandle = dir_js
         .dyn_into()
         .map_err(|_| OpfsError::Unavailable("getDirectory returned non-directory".into()))?;
@@ -175,9 +178,12 @@ async fn resolve_directory(root: &str) -> Result<web_sys::FileSystemDirectoryHan
         let opts = FileSystemGetDirectoryOptions::new();
         opts.set_create(true);
         let child_promise = current.get_directory_handle_with_options(component, &opts);
-        let child_js = JsFuture::from(child_promise)
-            .await
-            .map_err(|e| OpfsError::Io(format!("get_directory_handle({component}): {e:?}")))?;
+        let child_js = JsFuture::from(child_promise).await.map_err(|e| {
+            OpfsError::Io(format!(
+                "get_directory_handle({component}): {}",
+                js_failure(&e)
+            ))
+        })?;
         current = child_js
             .dyn_into()
             .map_err(|_| OpfsError::Io("getDirectoryHandle returned non-directory".into()))?;
@@ -199,6 +205,13 @@ struct JournalHandle {
     size: u64,
 }
 
+/// A test's injected flush failure (`testing::fail_flushes`); never in a build.
+fn flush_fault() -> Result<(), OpfsError> {
+    #[cfg(feature = "testing")]
+    testing::flush_fault()?;
+    Ok(())
+}
+
 impl JournalHandle {
     /// Async OPFS open. Acquires (or creates) the file inside `dir` and
     /// obtains the exclusive sync access handle. Caller owns the handle
@@ -210,9 +223,9 @@ impl JournalHandle {
         let opts = FileSystemGetFileOptions::new();
         opts.set_create(true);
         let file_promise = dir.get_file_handle_with_options(filename, &opts);
-        let file_js = JsFuture::from(file_promise)
-            .await
-            .map_err(|e| OpfsError::Io(format!("get_file_handle({filename}): {e:?}")))?;
+        let file_js = JsFuture::from(file_promise).await.map_err(|e| {
+            OpfsError::Io(format!("get_file_handle({filename}): {}", js_failure(&e)))
+        })?;
         let file_handle: FileSystemFileHandle = file_js
             .dyn_into()
             .map_err(|_| OpfsError::Io("getFileHandle returned non-file".into()))?;
@@ -220,14 +233,15 @@ impl JournalHandle {
         let sah_promise = file_handle.create_sync_access_handle();
         let sah_js = JsFuture::from(sah_promise)
             .await
-            .map_err(|e| OpfsError::Io(format!("createSyncAccessHandle: {e:?}")))?;
+            .map_err(|e| OpfsError::Io(format!("createSyncAccessHandle: {}", js_failure(&e))))?;
         let handle: FileSystemSyncAccessHandle = sah_js
             .dyn_into()
             .map_err(|_| OpfsError::Io("createSyncAccessHandle returned wrong type".into()))?;
 
         let size = handle
             .get_size()
-            .map_err(|e| OpfsError::Io(format!("getSize: {e:?}")))? as u64;
+            .map_err(|e| OpfsError::Io(format!("getSize: {}", js_failure(&e))))?
+            as u64;
         Ok(Self { handle, size })
     }
 
@@ -241,7 +255,7 @@ impl JournalHandle {
         opts.set_at(0.0);
         self.handle
             .read_with_u8_array_and_options(&mut buf, &opts)
-            .map_err(|e| OpfsError::Io(format!("read: {e:?}")))?;
+            .map_err(|e| OpfsError::Io(format!("read: {}", js_failure(&e))))?;
         Ok(buf)
     }
 
@@ -254,7 +268,8 @@ impl JournalHandle {
         let written = self
             .handle
             .write_with_u8_array_and_options(bytes, &opts)
-            .map_err(|e| OpfsError::Io(format!("write: {e:?}")))? as u64;
+            .map_err(|e| OpfsError::Io(format!("write: {}", js_failure(&e))))?
+            as u64;
         if written != bytes.len() as u64 {
             return Err(OpfsError::Io(format!(
                 "short write: requested {} got {}",
@@ -262,10 +277,24 @@ impl JournalHandle {
                 written
             )));
         }
+        let before = self.size;
         self.size += written;
-        self.handle
-            .flush()
-            .map_err(|e| OpfsError::Io(format!("flush: {e:?}")))?;
+        // ⛔ A write that did not flush is UNDONE, so a caller that is told it
+        // failed is told the truth (W-B6): a remove answered `false` whose
+        // record was in the file made the entity vanish at the next boot.
+        let flushed = flush_fault().and_then(|()| {
+            self.handle
+                .flush()
+                .map_err(|e| OpfsError::Io(format!("flush: {}", js_failure(&e))))
+        });
+        if let Err(e) = flushed {
+            return match self.truncate(before) {
+                Ok(()) => Err(OpfsError::Io(format!("{e} (the write was undone)"))),
+                Err(undo) => Err(OpfsError::Io(format!(
+                    "{e}, and the write could not be undone ({undo}): it may be found at the next boot"
+                ))),
+            };
+        }
         Ok(())
     }
 
@@ -274,10 +303,11 @@ impl JournalHandle {
     fn read_exact_at(&self, at: u64, buf: &mut [u8]) -> Result<(), OpfsError> {
         let opts = FileSystemReadWriteOptions::new();
         opts.set_at(at as f64);
-        let read =
-            self.handle
-                .read_with_u8_array_and_options(buf, &opts)
-                .map_err(|e| OpfsError::Io(format!("read at {at}: {e:?}")))? as usize;
+        let read = self
+            .handle
+            .read_with_u8_array_and_options(buf, &opts)
+            .map_err(|e| OpfsError::Io(format!("read at {at}: {}", js_failure(&e))))?
+            as usize;
         if read != buf.len() {
             return Err(OpfsError::Io(format!(
                 "short read at {at}: wanted {} got {read}",
@@ -292,11 +322,11 @@ impl JournalHandle {
     fn truncate(&mut self, new_size: u64) -> Result<(), OpfsError> {
         self.handle
             .truncate_with_f64(new_size as f64)
-            .map_err(|e| OpfsError::Io(format!("truncate: {e:?}")))?;
+            .map_err(|e| OpfsError::Io(format!("truncate: {}", js_failure(&e))))?;
         self.size = new_size;
         self.handle
             .flush()
-            .map_err(|e| OpfsError::Io(format!("flush after truncate: {e:?}")))?;
+            .map_err(|e| OpfsError::Io(format!("flush after truncate: {}", js_failure(&e))))?;
         Ok(())
     }
 }
@@ -412,6 +442,9 @@ struct ContentInner {
     damage: JournalDamage,
     records_refused: u64,
     remove_write_failures: u64,
+    /// Large bodies a read found not to hash to their key: never served, not
+    /// claimed by `has`, removable, and replaced by a put of the true bytes.
+    quarantined: HashSet<Hash>,
 }
 
 /// What [`OpfsContentStore`] holds, and where. The Worker arm's half of the
@@ -441,6 +474,9 @@ pub struct OpfsHealth {
     /// Removes whose remove record could not be written: the entity is kept and
     /// the remove reported `false` (`B-153` M4). Should be 0.
     pub remove_write_failures: u64,
+    /// Large bodies quarantined because their bytes did not re-hash on a read
+    /// (W-B6). Should be 0.
+    pub quarantined: usize,
 }
 
 pub struct OpfsContentStore {
@@ -469,6 +505,7 @@ impl OpfsContentStore {
                 large: &mut large,
                 resident_bytes: &mut resident_bytes,
                 large_body_bytes,
+                bodies_not_matching: 0,
             },
         )?;
         // ⛔ Only a torn TAIL is cut (`journal.rs`); damage is kept in the file.
@@ -488,6 +525,7 @@ impl OpfsContentStore {
                 damage: end.damage,
                 records_refused: 0,
                 remove_write_failures: 0,
+                quarantined: HashSet::new(),
             }),
             large_body_bytes,
         })
@@ -512,7 +550,71 @@ impl OpfsContentStore {
             journal_damage: inner.damage.clone(),
             records_refused: inner.records_refused,
             remove_write_failures: inner.remove_write_failures,
+            quarantined: inner.quarantined.len(),
         }
+    }
+
+    /// A held large body, read from the journal and re-hashed. `Ok(None)`: not
+    /// held. **`Err`: held, and could not be produced** — a read that failed, or
+    /// bytes that do not hash to the key, which are quarantined, never deleted
+    /// (W-B6; the IndexedDB store's `read_large`).
+    fn read_large(&self, hash: &Hash) -> Result<Option<Entity>, StoreError> {
+        let mut inner = self.lock();
+        if inner.quarantined.contains(hash) {
+            return Err(not_its_hash(hash));
+        }
+        let Some(entry) = inner.large.get(hash) else {
+            return Ok(None);
+        };
+        let (at, header) = (entry.at, entry.header.clone());
+        let mut data = vec![0u8; header.size as usize];
+        inner.disk_reads += 1;
+        if let Err(e) = inner.journal.read_exact_at(at, &mut data) {
+            inner.disk_read_errors += 1;
+            tracing::error!(
+                hash = %hash,
+                at,
+                size = header.size,
+                error = %e,
+                "opfs: a large body this store holds could not be read from entities.log"
+            );
+            return Err(StoreError::Internal(format!(
+                "storage_error: {hash} could not be read from entities.log: {e}"
+            )));
+        }
+        if !hashes_to(&header.entity_type, &data, hash) {
+            inner.large.remove(hash);
+            inner.held_large_bytes -= header.size;
+            inner.quarantined.insert(*hash);
+            tracing::error!(
+                hash = %hash,
+                at,
+                "opfs: a large body does not hash to its key — quarantined, not deleted; a put of the true bytes replaces it"
+            );
+            return Err(not_its_hash(hash));
+        }
+        Ok(Some(Entity {
+            entity_type: header.entity_type,
+            data,
+            content_hash: *hash,
+        }))
+    }
+}
+
+fn not_its_hash(hash: &Hash) -> StoreError {
+    StoreError::Internal(format!(
+        "storage_error: the stored bytes of {hash} do not match its hash (quarantined; fetching it again replaces them)"
+    ))
+}
+
+/// A journal write that failed, as the store reports it: a full disk is
+/// [`StoreError::Full`] (nothing was written), anything else `Internal`.
+fn write_error(what: &str, e: impl std::fmt::Display) -> StoreError {
+    let message = format!("{what}: {e}");
+    if crate::flush_policy::is_quota_error(&message) {
+        StoreError::Full(message)
+    } else {
+        StoreError::Internal(message)
     }
 }
 
@@ -543,7 +645,10 @@ impl ContentStore for OpfsContentStore {
         inner
             .journal
             .append_and_flush(&record)
-            .map_err(|e| StoreError::Internal(format!("opfs entities.log: {e}")))?;
+            .map_err(|e| write_error("opfs entities.log", e))?;
+        // The true bytes of a quarantined body: the record just written is the
+        // one the next boot holds (a later put of a held large hash wins).
+        inner.quarantined.remove(&hash);
         let size = entity.data.len() as u64;
         if entity.data.len() > self.large_body_bytes {
             let at = record_start + (record.len() - entity.data.len()) as u64;
@@ -564,39 +669,24 @@ impl ContentStore for OpfsContentStore {
     }
 
     /// A small body from memory; a large one read from the journal, synchronously
-    /// (OPFS reads are synchronous in a worker, so there is no cold miss here).
+    /// (OPFS reads are synchronous in a worker, so there is no cold miss here),
+    /// and re-hashed. A large body that cannot be produced is `None` here and
+    /// `Err` from [`load`](ContentStore::load).
     fn get(&self, hash: &Hash) -> Option<Entity> {
         if let Some(e) = self.small.get(hash) {
             return Some(e);
         }
-        let mut inner = self.lock();
-        let (at, header) = {
-            let entry = inner.large.get(hash)?;
-            (entry.at, entry.header.clone())
+        self.read_large(hash).ok().flatten()
+    }
+
+    /// ⛔ `Err` is held-and-unreadable, never absence (W-B6): the default
+    /// (`Ok(get)`) answered a failed read as *not held*.
+    fn load<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a> {
+        let result = match self.small.get(hash) {
+            Some(e) => Ok(Some(e)),
+            None => self.read_large(hash),
         };
-        let mut data = vec![0u8; header.size as usize];
-        match inner.journal.read_exact_at(at, &mut data) {
-            Ok(()) => {
-                inner.disk_reads += 1;
-                Some(Entity {
-                    entity_type: header.entity_type,
-                    data,
-                    content_hash: *hash,
-                })
-            }
-            Err(e) => {
-                inner.disk_reads += 1;
-                inner.disk_read_errors += 1;
-                tracing::error!(
-                    hash = %hash,
-                    at,
-                    size = header.size,
-                    error = %e,
-                    "opfs: a large body this store holds could not be read from entities.log"
-                );
-                None
-            }
-        }
+        Box::pin(std::future::ready(result))
     }
 
     fn has(&self, hash: &Hash) -> bool {
@@ -623,6 +713,8 @@ impl ContentStore for OpfsContentStore {
             h.size
         } else if let Some(e) = inner.large.get(hash) {
             e.header.size
+        } else if inner.quarantined.contains(hash) {
+            0
         } else {
             return false;
         };
@@ -635,6 +727,8 @@ impl ContentStore for OpfsContentStore {
             inner.resident_bytes -= size;
         } else if inner.large.remove(hash).is_some() {
             inner.held_large_bytes -= size;
+        } else {
+            inner.quarantined.remove(hash);
         }
         true
     }
@@ -822,6 +916,21 @@ pub mod testing {
 
     thread_local! {
         static FAIL_APPENDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static FAIL_FLUSHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Make every journal flush fail AFTER its write landed, until set back.
+    pub fn fail_flushes(on: bool) {
+        FAIL_FLUSHES.with(|f| f.set(on));
+    }
+
+    pub(super) fn flush_fault() -> Result<(), OpfsError> {
+        if FAIL_FLUSHES.with(|f| f.get()) {
+            return Err(OpfsError::Io(
+                "flush: UnknownError: injected by a test".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Make every journal append fail (a full disk, a lost handle) until set

@@ -129,10 +129,10 @@ didn't land.**
 
 ## Build & test
 
-**The gate is four commands, not three: `make test` · `make lint` · `make godot` ·
-`make wasm`** (`make check` = the first three; **`make features` on top whenever a change adds or
-moves a `cfg` guard**). Also `fmt`, `clippy`, `cargo test -p <crate>`. Two members are out of
-`default-members` on purpose and each exclusion names its lane at the exclusion.
+**The gate: `make test` · `make lint` · `make godot` · `make wasm`, plus `make test-browser` for a
+store or SDK-barrier change** (`make check` = all but `wasm`; its browser image needs the network).
+**`make features` on top whenever a change adds or moves a `cfg` guard.** Two members are out of
+`default-members` on purpose; each exclusion names its lane.
 
 **Where the gate does not reach is written down, not remembered — read `BUILD-AND-RUST.md` before
 adding a `cfg` guard, a crate or a `make` verb.** It carries the cfg matrix (a `#[cfg(feature)]`

@@ -30,6 +30,21 @@ pub fn is_quota_error(error: &str) -> bool {
     error.contains("QuotaExceededError") || error.contains("NS_ERROR_DOM_QUOTA_REACHED")
 }
 
+/// What an aborted IndexedDB transaction failed of: its first request's error,
+/// or the transaction's own. ⛔ An `AbortError` is never the cause when the
+/// other names one (W-B5): aborting fires `AbortError` at every pending request
+/// first, so an engine that records the quota on the TRANSACTION (not on a
+/// request) left *"AbortError"* as the cause, and a full disk was not
+/// [`is_quota_error`].
+pub fn abort_cause(request: Option<String>, transaction: Option<String>) -> Option<String> {
+    let real = |e: &Option<String>| e.as_deref().is_some_and(|e| !e.starts_with("AbortError"));
+    match (real(&request), real(&transaction)) {
+        (true, _) => request,
+        (false, true) => transaction,
+        (false, false) => request.or(transaction),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -58,5 +73,20 @@ mod tests {
         ));
         assert!(!is_quota_error("AbortError: The transaction was aborted"));
         assert!(!is_quota_error("IDBTransaction abort"));
+    }
+
+    /// W-B5: an engine that puts the quota on the transaction, with every
+    /// request answered `AbortError`, is a full disk.
+    #[test]
+    fn an_abort_error_is_never_the_cause_when_the_transaction_names_one() {
+        let s = |v: &str| Some(v.to_string());
+        let quota = "QuotaExceededError: the quota has been exceeded";
+        let abort = "AbortError: the transaction was aborted";
+        let cause = abort_cause(s(abort), s(quota)).unwrap();
+        assert!(is_quota_error(&cause), "{cause}");
+        assert_eq!(abort_cause(s(quota), s(abort)).as_deref(), Some(quota));
+        assert_eq!(abort_cause(s(quota), None).as_deref(), Some(quota));
+        assert_eq!(abort_cause(s(abort), None).as_deref(), Some(abort));
+        assert_eq!(abort_cause(None, None), None);
     }
 }

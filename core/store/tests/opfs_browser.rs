@@ -414,6 +414,166 @@ async fn an_unknown_record_is_skipped_and_a_torn_tail_is_cut() {
     assert!(cs.health().journal_bytes > clean);
 }
 
+/// ⛔ W-B1, through the store the worker installs: a crash leaves the last
+/// record whole with its body zeroed. The next session writes after it; the
+/// boot after that must not serve the zeroed body under the real hash (it was
+/// believed on its boundary once it was no longer last), and the true re-put is
+/// what it holds.
+#[wasm_bindgen_test]
+async fn a_last_record_whose_body_did_not_land_is_never_served_after_a_later_write() {
+    let root = root("tail-validate");
+    let (a, victim, later) = (
+        entity("before-the-crash"),
+        entity("victim-whose-body-never-landed"),
+        entity("next-session"),
+    );
+    {
+        let (cs, _li) = open(&root).await;
+        cs.put(a.clone()).unwrap();
+        cs.put(victim.clone()).unwrap();
+    }
+    let size = file_size(&root, "entities.log").await;
+    raw(&root, "entities.log", |h| write_at(h, size - 8, &[0u8; 8])).await;
+    {
+        let (cs, _li) = open(&root).await;
+        assert!(!cs.has(&victim.content_hash), "a zeroed body is not held");
+        cs.put(later.clone()).unwrap();
+        cs.put(victim.clone()).unwrap();
+    }
+    let (cs, _li) = open(&root).await;
+    assert!(cs.has(&a.content_hash) && cs.has(&later.content_hash));
+    assert_eq!(
+        cs.get(&victim.content_hash).map(|e| e.data),
+        Some(victim.data.clone()),
+        "the zeroed body was served under the real hash"
+    );
+}
+
+/// ⛔ W-B6: a large body is re-hashed when read. Bytes that do not hash to
+/// their key are quarantined — never served, not claimed, `load` is `Err` (it
+/// was `Ok(None)`, *not held*) — and a put of the true bytes replaces them,
+/// at the next boot too (a later put of a held large hash wins the replay).
+#[wasm_bindgen_test]
+async fn a_large_body_that_does_not_rehash_is_quarantined_and_a_put_repairs_it() {
+    let root = root("rehash-large");
+    let (big, after) = (large("big", 4 * LINE), entity("after-the-big-one"));
+    let end_of_big = {
+        let (cs, _li) = open(&root).await;
+        cs.put(big.clone()).unwrap();
+        let end = cs.health().journal_bytes;
+        // Not the last record: the last whole one is validated at boot (W-B1).
+        cs.put(after.clone()).unwrap();
+        end
+    };
+    raw(&root, "entities.log", |h| {
+        write_at(h, end_of_big - 100, b"rot")
+    })
+    .await;
+    {
+        let (cs, _li) = open(&root).await;
+        assert!(
+            cs.get(&big.content_hash).is_none(),
+            "damaged bytes were served"
+        );
+        let err = cs
+            .load(&big.content_hash)
+            .await
+            .expect_err("held and unreadable is Err");
+        assert!(err.to_string().contains("do not match"), "{err}");
+        assert!(
+            !cs.has(&big.content_hash),
+            "a quarantined body is not claimed"
+        );
+        assert_eq!(cs.health().quarantined, 1);
+        cs.put(big.clone()).unwrap();
+        assert_eq!(
+            cs.get(&big.content_hash).map(|e| e.data),
+            Some(big.data.clone())
+        );
+        assert_eq!(cs.health().quarantined, 0);
+    }
+    let (cs, _li) = open(&root).await;
+    assert_eq!(
+        cs.load(&big.content_hash).await.unwrap().map(|e| e.data),
+        Some(big.data.clone()),
+        "the repair did not stick: the next boot held the damaged copy again"
+    );
+}
+
+/// W-B6: replay hashes every small body it reads. One that does not hash to
+/// its key is not held — so the true bytes are written, not deduplicated away.
+#[wasm_bindgen_test]
+async fn a_small_body_that_does_not_hash_is_not_held_after_a_boot() {
+    let root = root("rehash-small");
+    let (victim, after) = (entity("small-victim-body"), entity("after-it"));
+    let at = {
+        let (cs, _li) = open(&root).await;
+        let at = cs.health().journal_bytes;
+        cs.put(victim.clone()).unwrap();
+        cs.put(after.clone()).unwrap();
+        at
+    };
+    let end_of_victim = at + put_record(&victim).len() as u64;
+    raw(&root, "entities.log", |h| {
+        write_at(h, end_of_victim - 2, b"!!")
+    })
+    .await;
+    {
+        let (cs, _li) = open(&root).await;
+        assert!(
+            !cs.has(&victim.content_hash),
+            "a body that is not its hash was held"
+        );
+        assert!(cs.has(&after.content_hash));
+        assert_eq!(cs.health().journal_damage.bodies_not_matching, 1);
+        cs.put(victim.clone()).unwrap();
+    }
+    let (cs, _li) = open(&root).await;
+    assert_eq!(
+        cs.get(&victim.content_hash).map(|e| e.data),
+        Some(victim.data.clone())
+    );
+}
+
+/// W-B6: a full disk is `StoreError::Full`, as on the IndexedDB arm.
+#[wasm_bindgen_test]
+async fn a_full_disk_is_storage_full() {
+    let root = root("full");
+    let (cs, _li) = open(&root).await;
+    entity_store::opfs::testing::fail_appends(true);
+    let put = cs.put(entity("refused"));
+    entity_store::opfs::testing::fail_appends(false);
+    assert!(
+        matches!(put, Err(entity_store::StoreError::Full(_))),
+        "{put:?}"
+    );
+}
+
+/// ⛔ W-B6: a remove whose write landed and whose flush failed answered
+/// `false` — the entity kept — while its record was in the file, so it vanished
+/// at the next boot. A write that does not flush is undone.
+#[wasm_bindgen_test]
+async fn a_remove_whose_flush_failed_is_undone_and_the_entity_is_still_there_after_a_boot() {
+    let root = root("flush-undo");
+    let kept = entity("kept-after-a-failed-flush");
+    {
+        let (cs, _li) = open(&root).await;
+        cs.put(kept.clone()).unwrap();
+        let size = cs.health().journal_bytes;
+        entity_store::opfs::testing::fail_flushes(true);
+        let removed = cs.remove(&kept.content_hash);
+        entity_store::opfs::testing::fail_flushes(false);
+        assert!(!removed, "the remove failed");
+        assert!(cs.has(&kept.content_hash));
+        assert_eq!(cs.health().journal_bytes, size, "the write was undone");
+    }
+    let (cs, _li) = open(&root).await;
+    assert!(
+        cs.has(&kept.content_hash),
+        "a remove reported as failed took effect at the next boot"
+    );
+}
+
 /// Overwrite `bytes` at `at` in `file`.
 fn write_at(h: &FileSystemSyncAccessHandle, at: u64, bytes: &[u8]) {
     let opts = FileSystemReadWriteOptions::new();

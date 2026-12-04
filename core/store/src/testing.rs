@@ -1,7 +1,9 @@
 //! Test doubles for the content store. Behind the `testing` feature; never in a
 //! shipped build.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use entity_entity::Entity;
 use entity_hash::Hash;
@@ -25,6 +27,8 @@ pub struct ColdBodiesStore {
     inner: MemoryContentStore,
     cold_misses: AtomicUsize,
     loads: AtomicUsize,
+    unreadable: Mutex<HashSet<Hash>>,
+    full: std::sync::atomic::AtomicBool,
 }
 
 impl ColdBodiesStore {
@@ -41,14 +45,39 @@ impl ColdBodiesStore {
     pub fn loads(&self) -> usize {
         self.loads.load(Ordering::Relaxed)
     }
+
+    /// Make `hash` **held and unreadable**, as a failed disk read or a
+    /// quarantine leaves it: `has` and `header` still answer, a `get` is `None`,
+    /// and `load` is `Err` — what a caller must not answer as a miss (K-41).
+    pub fn make_unreadable(&self, hash: Hash) {
+        self.unreadable.lock().unwrap().insert(hash);
+    }
+
+    /// Refuse every `put` of a hash not held as a full store does
+    /// ([`StoreError::Full`], nothing written) until set back.
+    pub fn set_full(&self, on: bool) {
+        self.full.store(on, Ordering::Relaxed);
+    }
+
+    fn is_unreadable(&self, hash: &Hash) -> bool {
+        self.unreadable.lock().unwrap().contains(hash)
+    }
 }
 
 impl ContentStore for ColdBodiesStore {
     fn put(&self, entity: Entity) -> Result<Hash, StoreError> {
+        if self.full.load(Ordering::Relaxed) && !self.inner.has(&entity.content_hash) {
+            return Err(StoreError::Full(
+                "storage_full: refused by a test".to_string(),
+            ));
+        }
         self.inner.put(entity)
     }
 
     fn get(&self, hash: &Hash) -> Option<Entity> {
+        if self.is_unreadable(hash) {
+            return None;
+        }
         let entity = self.inner.get(hash)?;
         if entity.data.len() > LARGE_BODY_BYTES {
             self.cold_misses.fetch_add(1, Ordering::Relaxed);
@@ -61,11 +90,20 @@ impl ContentStore for ColdBodiesStore {
         self.inner.has(hash)
     }
 
+    fn held_put(&self, hash: &Hash) {
+        self.inner.held_put(hash)
+    }
+
     fn header(&self, hash: &Hash) -> Option<Header> {
         self.inner.header(hash)
     }
 
     fn load<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a> {
+        if self.is_unreadable(hash) {
+            return Box::pin(std::future::ready(Err(StoreError::Internal(format!(
+                "storage_error: {hash} could not be read (made unreadable by a test)"
+            )))));
+        }
         let entity = self.inner.get(hash);
         if entity
             .as_ref()
