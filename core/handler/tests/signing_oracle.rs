@@ -124,6 +124,8 @@ const SIGNING_SITES: &[(&str, &str)] = &[
     ("core/peer/src/lib.rs", "(a) the relay advertisement and the handler grant, both built here; plus inline-test fixtures"),
     ("core/protocol/src/lib.rs", "(p) inline-test fixtures"),
     ("extensions/compute/src/lib.rs", "(p) inline-test fixture — a granter's signature over a delegated link, for the item-20 retention row"),
+    ("extensions/continuation/src/lib.rs", "(p) inline-test fixture — the installer's signature over its own dispatch capability, for the DRAFT 9 item-6 retention row"),
+    ("extensions/subscription/src/lib.rs", "(p) inline-test fixture — a granter's signature over a deliver token, for the DRAFT 9 item-6 renewal row"),
     ("extensions/registry/src/registration.rs", "(a) the registry ownership proof over a request entity this peer authored"),
     ("extensions/signaling/src/envelope.rs", "(b) `signing_input` — `entity-core/signaling` ‖ rendezvous key ‖ the inner entity's content hash"),
     ("extensions/identity/src/handler.rs", "(a) the controller cert / cap entity built in the same function"),

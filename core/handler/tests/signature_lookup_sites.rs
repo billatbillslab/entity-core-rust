@@ -101,6 +101,14 @@ const CONSUMERS: &[(&str, &str)] = &[
         "`:create` keeps the entitled signer's carried signatures — every located candidate is handed to `keep`, which verifies it",
     ),
     (
+        "extensions/quorum/src/handler.rs",
+        "`:update` / `:publish` keep each entitled signer's carried signatures, and its sync keeper the same for a synced event — every located candidate is handed to `keep`, which verifies it (companion items 23 and 34, 2026-11-02)",
+    ),
+    (
+        "extensions/identity/src/sync_keeper.rs",
+        "the sync keeper keeps each entitled signer's carried signature over a synced identity statement — every located candidate is handed to `keep`, which verifies it (companion item 34, 2026-11-02)",
+    ),
+    (
         "extensions/capability/src/lib.rs",
         "bundles a carried parent-link signature only once it verifies under the granter (each candidate is verified; the first that verifies is carried)",
     ),

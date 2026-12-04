@@ -2593,10 +2593,12 @@ fn system_quorum_verify_request() -> TypeDefinition {
 }
 
 fn system_quorum_verify_result() -> TypeDefinition {
-    // §6.4: {valid: bool, signed_by: [hash]}
+    // §6.4: {valid: bool, signed_by: [hash], reason?: string} — `reason` is
+    // present only when no set is determined (companion DRAFT 12 item 38).
     TypeDefBuilder::new("system/quorum/verify-result")
         .field("valid", t("primitive/bool"))
         .field("signed_by", arr(t("system/hash")))
+        .field("reason", opt("primitive/string"))
         .build()
 }
 

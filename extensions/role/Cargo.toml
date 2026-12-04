@@ -22,4 +22,7 @@ tracing.workspace = true
 web-time = "1.1"
 
 [dev-dependencies]
+# Item 26: a quorum-attested controller cert verifies only through QUORUM's
+# registered verifier, so the recognition rows install it as a peer does.
+entity-quorum.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }

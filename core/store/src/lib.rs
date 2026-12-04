@@ -117,6 +117,43 @@ pub struct TreeChangeEvent {
 }
 
 // ---------------------------------------------------------------------------
+// PreBindHook — a keeper that runs BEFORE a binding commits
+// ---------------------------------------------------------------------------
+
+/// The release a [`PreBindHook`] hands back: run once the binding has
+/// committed, or has been refused. Dropping a keeper's local retention window
+/// is the usual body.
+pub type PreBindRelease = Box<dyn FnOnce() + Send>;
+
+/// ⛔ **A keeper on the sync path: retain, keep, bind, release** (signature
+/// companion DRAFT 12 item 34, restating item 22). A statement that arrives by
+/// sync is reachable the moment it binds, so its entitled signers'
+/// signatures must be kept FIRST — and every [`SyncTreeHook`] runs after the
+/// commit, which is the reversed order. A pre-bind hook sees the write
+/// (`path → hash`, the entity already in the content store) and the entities
+/// the write CARRIES, keeps what its extension relies on under a local
+/// retention window, and returns the release that ends the window once the
+/// binding holds the statement.
+///
+/// Fires only for a write made through
+/// [`LocationIndex::set_with_context_carrying`] with a non-empty carried set —
+/// the sync's merge today. A keeper keeps; it judges nothing and refuses
+/// nothing: a statement whose signatures were not carried still binds, and
+/// is unverifiable at its readers exactly as before.
+pub trait PreBindHook: Send + Sync {
+    /// Diagnostic name.
+    fn name(&self) -> &str;
+
+    /// Keep what `hash`, about to bind at `path`, relies on from `carried`.
+    fn before_bind(
+        &self,
+        path: &str,
+        hash: Hash,
+        carried: &HashMap<Hash, Entity>,
+    ) -> Option<PreBindRelease>;
+}
+
+// ---------------------------------------------------------------------------
 // SyncTreeHook — synchronous emit pathway consumer (SYSTEM-COMPOSITION §1.2)
 // ---------------------------------------------------------------------------
 
@@ -311,6 +348,8 @@ pub struct NotifyingLocationIndex {
     chain_cascade_depths: Mutex<HashMap<String, u32>>,
     /// Registry of extension-contributed context fields (F4).
     context_field_registry: RwLock<Vec<ContextFieldRegistration>>,
+    /// Keepers run before a carrying write commits (companion DRAFT 12 item 34).
+    pre_bind_hooks: RwLock<Vec<Arc<dyn PreBindHook>>>,
 }
 
 /// Formal registration of a context field contributed by an extension (F4).
@@ -339,7 +378,14 @@ impl NotifyingLocationIndex {
             cascade_depth: Mutex::new(0),
             chain_cascade_depths: Mutex::new(HashMap::new()),
             context_field_registry: RwLock::new(Vec::new()),
+            pre_bind_hooks: RwLock::new(Vec::new()),
         }
+    }
+
+    /// Register a keeper that runs before a carrying write commits
+    /// ([`PreBindHook`]). Keepers run in registration order.
+    pub fn register_pre_bind_hook(&self, hook: Arc<dyn PreBindHook>) {
+        self.pre_bind_hooks.write().unwrap().push(hook);
     }
 
     /// Register a synchronous hook. Hooks fire in registration order.
@@ -806,6 +852,32 @@ impl LocationIndex for NotifyingLocationIndex {
         self.set_impl(path, hash, Some(ctx))
     }
 
+    fn set_with_context_carrying(
+        &self,
+        path: &str,
+        hash: Hash,
+        ctx: ExecutionContext,
+        carried: &HashMap<Hash, Entity>,
+    ) -> CascadeResult {
+        // Retain, keep — then bind, then release. The hook list is cloned so
+        // no lock is held while a keeper writes its signature pointers (a
+        // nested, non-carrying write through this same index).
+        let releases: Vec<PreBindRelease> = if carried.is_empty() {
+            Vec::new()
+        } else {
+            let hooks: Vec<Arc<dyn PreBindHook>> = self.pre_bind_hooks.read().unwrap().clone();
+            hooks
+                .iter()
+                .filter_map(|h| h.before_bind(path, hash, carried))
+                .collect()
+        };
+        let result = self.set_impl(path, hash, Some(ctx));
+        for release in releases {
+            release();
+        }
+        result
+    }
+
     fn remove_with_context(
         &self,
         path: &str,
@@ -1169,6 +1241,23 @@ pub trait LocationIndex: Send + Sync {
         CascadeResult::empty_success()
     }
 
+    /// Bind `path → hash` for a write that CARRIES entities — a sync's
+    /// envelope — so the [`PreBindHook`] keepers registered on the dispatcher
+    /// keep what the statement relies on before it is reachable (companion
+    /// DRAFT 12 item 34). ⚠ The default runs no keeper and binds as
+    /// [`LocationIndex::set_with_context`]: a wrapper index that delegates
+    /// `set_with_context` must delegate this too, or its carrying writes bind
+    /// without their keep.
+    fn set_with_context_carrying(
+        &self,
+        path: &str,
+        hash: Hash,
+        ctx: EmitContext,
+        _carried: &HashMap<Hash, Entity>,
+    ) -> CascadeResult {
+        self.set_with_context(path, hash, ctx)
+    }
+
     /// Remove a path with execution context for richer event notifications.
     /// Default implementation ignores context and delegates to `remove`.
     fn remove_with_context(&self, path: &str, _ctx: EmitContext) -> (Option<Hash>, CascadeResult) {
@@ -1438,7 +1527,10 @@ impl LocationIndex for MemoryLocationIndex {
 }
 
 pub mod retention;
-pub use retention::{effect_at, is_bound_anywhere, is_held, Retentions};
+pub use retention::{
+    bound_effect, effect_at, is_bound_anywhere, is_held, AuthorityReader, BoundRetention,
+    RetentionEndHook, Retentions,
+};
 
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
@@ -1593,6 +1685,67 @@ mod tests {
             events_clone.lock().unwrap().push(evt);
         });
         (NotifyingLocationIndex::new(inner, on_change), events)
+    }
+
+    /// ⛔ **Retain, keep, BIND, release** (companion DRAFT 12 item 34): a
+    /// keeper runs while the path is still UNBOUND — so what it keeps is
+    /// findable before the statement is — and its release runs only after the
+    /// commit. A write that carries nothing runs no keeper. The order is the
+    /// rule, and no wire row can see it (*reachable after it verifies* is
+    /// in-process by its own terms).
+    #[test]
+    fn a_pre_bind_keeper_runs_before_the_commit_and_releases_after_it() {
+        struct Probe {
+            index: Arc<dyn LocationIndex>,
+            log: Arc<Mutex<Vec<String>>>,
+        }
+        impl PreBindHook for Probe {
+            fn name(&self) -> &str {
+                "probe"
+            }
+            fn before_bind(
+                &self,
+                path: &str,
+                hash: Hash,
+                carried: &HashMap<Hash, Entity>,
+            ) -> Option<PreBindRelease> {
+                self.log.lock().unwrap().push(format!(
+                    "before bound={} carried={}",
+                    self.index.get(path) == Some(hash),
+                    carried.len()
+                ));
+                let (index, log, path) = (self.index.clone(), self.log.clone(), path.to_string());
+                Some(Box::new(move || {
+                    log.lock()
+                        .unwrap()
+                        .push(format!("release bound={}", index.get(&path) == Some(hash)));
+                }))
+            }
+        }
+        let inner: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let index = NotifyingLocationIndex::new(inner.clone(), Arc::new(|_| {}));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        index.register_pre_bind_hook(Arc::new(Probe {
+            index: inner,
+            log: log.clone(),
+        }));
+        let e = Entity::new("t", entity_ecf::to_ecf(&entity_ecf::text("sig"))).unwrap();
+        let carried: HashMap<Hash, Entity> = [(e.content_hash, e)].into_iter().collect();
+        let h = Hash::compute("t", &entity_ecf::to_ecf(&entity_ecf::text("stmt")));
+        let path = format!("/{}/synced/a", TEST_PEER);
+        index.set_with_context_carrying(&path, h, ExecutionContext::default(), &carried);
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["before bound=false carried=1", "release bound=true"]
+        );
+        let other = format!("/{}/synced/b", TEST_PEER);
+        index.set_with_context_carrying(&other, h, ExecutionContext::default(), &HashMap::new());
+        assert_eq!(
+            log.lock().unwrap().len(),
+            2,
+            "nothing carried → no keeper runs"
+        );
+        assert_eq!(index.get(&other), Some(h));
     }
 
     #[test]

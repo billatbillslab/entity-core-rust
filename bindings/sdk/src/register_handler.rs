@@ -521,7 +521,6 @@ fn write_handler_grant(
     ]));
     let sig_entity =
         Entity::new(entity_entity::TYPE_SIGNATURE, sig_data).map_err(|e| e.to_string())?;
-    location_index.set(grant_path, cap_hash);
 
     // ⛔ **Bind the signature at the §3.5 invariant-pointer path, or the grant is
     // unloadable `[MUST]`** (§6.8 check 3; v7.74 §3.4 CONVERGENT).
@@ -542,20 +541,26 @@ fn write_handler_grant(
     // them was exercised by a dispatch that checked.
     // ⭐ **Through `keep`** (post-`0.8.3.30` C §2 items 3a, 3c), the one
     // function `core/peer`'s `create_handler_grant` calls too — the two
-    // writers of this tree shape had already diverged once (see above). The
-    // grant is bound just above, so it is held.
+    // writers of this tree shape had already diverged once (see above).
+    //
+    // ⛔ **Retain, keep, bind, release** (companion DRAFT 9 item 6): kept
+    // BEFORE the grant binds — `window` holds the grant until its binding,
+    // below, does.
     let identity = keypair.peer_entity().map_err(|e| e.to_string())?;
-    if let Err(refusal) = entity_handler::keep_bound_statement(
+    let window = entity_store::Retentions::new();
+    if let (Err(refusal), _) = entity_handler::keep_ahead(
         &sig_entity,
         &identity,
         content_store.as_ref(),
         location_index.as_ref(),
+        &window,
     ) {
         return Err(format!(
             "handler grant signature was not kept: {}",
             refusal.message()
         ));
     }
+    location_index.set(grant_path, cap_hash);
     Ok(())
 }
 

@@ -9,6 +9,7 @@
 //!
 //! Spec: `entity-system-architecture` `specs/extensions/EXTENSION-QUORUM.md`
 
+pub mod bound;
 pub mod cache;
 pub mod data;
 pub mod handler;
@@ -22,7 +23,8 @@ pub use cache::{SignerSet, SignerSetCache};
 pub use data::{hex_segment, path_quorum, path_quorum_event, QuorumData};
 pub use handler::QuorumHandler;
 pub use helpers::{
-    current_signer_set, current_signer_set_as_of, is_quorum_id, verify_k_of_n_signatures, QuorumCtx,
+    current_signer_set, current_signer_set_as_of, is_quorum_id, register_attesting_verifier,
+    verify_as_quorum, verify_k_of_n_signatures, QuorumCtx, QUORUM_VERIFIER_NAME,
 };
 pub use resolver::{
     RegisterError, ResolverContext, ResolverError, ResolverFn, ResolverRegistry, MAX_RESOLVER_DEPTH,
@@ -59,15 +61,26 @@ pub enum QuorumError {
         mode_name: String,
         available_modes: Vec<String>,
     },
-    /// Per spec v1.1 IDENTITY-2 — resolver chain exceeded
+    /// ⛔ **Item 31 — a forked chain determines no set**: two verified
+    /// successor branches of one event each have a head at `as_of`. Nothing
+    /// verifies as the quorum. `fork_point_hex` is the event (the quorum id
+    /// itself for two first updates).
+    #[error("quorum_chain_forked: quorum={quorum_id_hex} fork_point={fork_point_hex}")]
+    ChainForked {
+        quorum_id_hex: String,
+        fork_point_hex: String,
+    },
+    /// A member slot's diagnostic since item 29 (a void slot contributes no
+    /// signer); `current_signer_set` no longer answers it. Per spec v1.1
+    /// IDENTITY-2 — resolver chain exceeded
     /// `MAX_RESOLVER_DEPTH` (default 8).
     #[error("identity_resolver_max_depth_exceeded: max_depth={max_depth} quorum={quorum_id_hex}")]
     ResolverDepthExceeded {
         quorum_id_hex: String,
         max_depth: usize,
     },
-    /// Per spec v1.1 IDENTITY-2 — resolver chain revisited an identity
-    /// reference (cycle).
+    /// A member slot's diagnostic since item 29, as above. Per spec v1.1
+    /// IDENTITY-2 — resolver chain revisited an identity reference (cycle).
     #[error("identity_resolver_cycle: cycle_at={cycle_at_hex} quorum={quorum_id_hex}")]
     ResolverCycle {
         quorum_id_hex: String,

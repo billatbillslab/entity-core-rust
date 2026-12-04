@@ -1298,3 +1298,37 @@ with something.
   authored over `plain` carried no `expires_at`, because `AuthoredTerms` had no caller at all.
   A row gated behind an earlier failure is not evidence about anything past it, which is the
   *"a pass can exit 0 without running"* shape at the level of one check's two halves.
+- ⛔ **A rule built at the reader you were asked about is unbuilt at every OTHER reader that reaches
+  the same statement — and "terminates by construction" was true of one of them.** *(2026-11-02,
+  companion DRAFT 12 item 33; the *one rule, every statement* discipline, by reader rather than by
+  restated predicate.)* Our interim for A-R32-1 made `Walk::revoked` count a quorum's own
+  revocation R by its fields alone, and our report said the walk *terminates by construction* —
+  true. But ATTESTATION's generic liveness reaches the same R by another road
+  (`is_attestation_live(U)` → R's liveness → QUORUM's registered verifier for R′), and there R′ fell
+  through to `current_signer_set(Q)`: stopped only by the resolution bound inside a walk, and
+  **verified** when asked at top level, so generic liveness answered U live while the walk did not.
+  go's wire row `quorum_own_revocation_is_final` passes under both mechanisms, which is why go's
+  relay said to check it in-process. **Enforcement:** for a rule about a STATEMENT, enumerate every
+  entry point that can be asked about that statement (the walk, `verify_attestation_signature`,
+  `is_attestation_live`, the keeper's `entitled_signers`), and drive the row through the one that
+  is not the walk — `a_quorums_own_revocation_is_final` asserts on the verifier and on generic
+  liveness, signed by the set that holds Q (the only signer for which falling through verifies).
+
+## ⛔ A positive authority row built on UNSIGNED fixtures is the defect, written down as the spec
+
+*(2026-11-02, go `-11-02-b` §3a.)* `recognize_on_attest_positive_returns_role_grants` recognized
+a peer through two identity certs **nobody signed**, over hashes no key derives. It passed for
+months because recognition counted live certs and never verified them. The day verification
+landed, the positive row went red, and only the negatives had been written to catch anything.
+**A positive row whose fixture signs nothing asserts presence, not validity**, and it holds the
+defect in place: the fix reads as a regression. go met the same class from the other side (a
+12-deep resolution "passed" because no level's cert was ever verified, so nothing recursed): *a
+row that passes too easily is a finding*.
+
+**Do:** build an authority row's fixture from real keys, with each signature the reader relies
+on, and pair it with the negative that differs by exactly that signature
+(`recognition_refuses_an_unsigned_{agent,controller}_cert`). **Enforcement:**
+`core/handler/tests/liveness_is_not_validity.rs` fails any reader that keeps a live statement
+without verifying it, and the row pairs in `extensions/{identity,role}/src/tests.rs` move under
+the plant of removing each verify (measured 2026-11-02).
+

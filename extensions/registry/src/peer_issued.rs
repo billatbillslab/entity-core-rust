@@ -336,13 +336,17 @@ pub async fn warm_cache(
     if !cache_entity(reader, content_store, &endpoint, &binding_hash).await {
         return true;
     }
-    location_index.set(&binding_body_path(registry, &binding_hash), binding_hash);
-    location_index.set(&by_name, binding_hash);
 
     // 3. the authenticating signature at the §5.2 invariant pointer, plus the
     //    signer's identity entity — `verify_signed_by_registry` resolves the
     //    signer's public key from it to apply the pin, so a cached signature
     //    without a cached identity verifies nothing.
+    //
+    //    ⛔ **Kept BEFORE the binding is bound** (companion DRAFT 9 items 6
+    //    and 21: retain, keep, bind, release): the by-name pointer is what
+    //    makes the binding reachable, so a reader that finds it finds its
+    //    signature already kept. `window` holds the binding until then.
+    let window = entity_store::Retentions::new();
     cache_signature_for(
         reader,
         content_store,
@@ -350,8 +354,11 @@ pub async fn warm_cache(
         &endpoint,
         registry,
         &binding_hash,
+        &window,
     )
     .await;
+    location_index.set(&binding_body_path(registry, &binding_hash), binding_hash);
+    location_index.set(&by_name, binding_hash);
 
     // 4. the §6a.6 by-target revocation index. Fetched by DIRECT lookup, not by
     //    listing the revocation subtree: the index exists precisely so a
@@ -372,6 +379,19 @@ pub async fn warm_cache(
         .await
     {
         if cache_entity(reader, content_store, &endpoint, &rev_hash).await {
+            // A revocation is only honored if it too verifies against the
+            // pinned key, so it needs its own signature cached — kept before
+            // the revocation binds (retain, keep, bind, release).
+            cache_signature_for(
+                reader,
+                content_store,
+                location_index,
+                &endpoint,
+                registry,
+                &rev_hash,
+                &window,
+            )
+            .await;
             location_index.set(
                 &format!("{}{}", revocation_prefix(registry), rev_hash.to_hex()),
                 rev_hash,
@@ -380,17 +400,6 @@ pub async fn warm_cache(
                 &revocation_by_target_path(registry, &binding_hash),
                 rev_hash,
             );
-            // A revocation is only honored if it too verifies against the
-            // pinned key, so it needs its own signature cached.
-            cache_signature_for(
-                reader,
-                content_store,
-                location_index,
-                &endpoint,
-                registry,
-                &rev_hash,
-            )
-            .await;
         }
     }
 
@@ -423,6 +432,7 @@ async fn cache_signature_for(
     endpoint: &str,
     registry: &str,
     target: &Hash,
+    window: &entity_store::Retentions,
 ) {
     let sig_path = signature_pointer_path(registry, target);
     let Some(sig_hash) = reader.read_path(endpoint, &sig_path).await else {
@@ -453,13 +463,14 @@ async fn cache_signature_for(
     // the signature with it"*). This bound whatever the endpoint served at the
     // registry's pointer **before any verification**; `keep` stores it only if
     // it verifies under the identity its `signer` names, over a target this
-    // peer holds — the body is bound before this is called. A refusal caches
-    // nothing at the pointer, and `verify_signed_by_registry` then finds
-    // nothing there.
-    let _ = entity_handler::keep_bound_statement(
+    // peer holds — the body is bound only AFTER this, so `window` holds it
+    // for the keep (`keep_ahead`). A refusal caches nothing at the pointer,
+    // and `verify_signed_by_registry` then finds nothing there.
+    let _ = entity_handler::keep_ahead(
         &sig_entity,
         &identity,
         content_store.as_ref(),
         location_index.as_ref(),
+        window,
     );
 }

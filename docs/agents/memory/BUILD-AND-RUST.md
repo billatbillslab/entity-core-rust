@@ -130,6 +130,13 @@ cargo build --target wasm32-unknown-unknown -p entity-peer --no-default-features
 Permission denied (os error 13)` is an **SELinux MCS relabel race** against the shared
 `~/.cache/cargo-target-entity-core-rust` volume (`:Z` on a concurrently-used mount). **Re-run.**
 ⚠ It is not a signal about the diff, and reading it as one costs a bisect.
+⛔ **With PARALLEL worktrees it is not a race, and re-running does not fix it** (2026-11-02:
+three `make` runs from two agent worktrees and the main tree, all mounting the same caches with
+`:Z`). Each container relabels the volume private to itself, so every other one fails, every
+time. Give each tree its own caches on the command line (both are `:=`, so the override
+wins), with a copied registry so no network is needed:
+`cp -a ~/.cache/cargo-entity-core-rust ~/.cache/<tree>-registry` then
+`make check CARGO_CACHE=$HOME/.cache/<tree>-registry TARGET_CACHE=$HOME/.cache/<tree>-target`.
 
 ---
 

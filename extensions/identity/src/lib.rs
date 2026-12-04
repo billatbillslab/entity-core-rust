@@ -37,6 +37,7 @@ pub mod handler;
 pub mod kinds;
 mod ops;
 pub mod paths;
+pub mod sync_keeper;
 pub mod validation;
 
 #[cfg(test)]

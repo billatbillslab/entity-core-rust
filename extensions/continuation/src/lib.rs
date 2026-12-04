@@ -235,12 +235,39 @@ pub struct ContinuationHandler {
     /// sync fn on the bind path and has nothing to await.
     last_marker_collect: std::sync::Mutex<Option<Instant>>,
     /// The peer's declared retentions (companion DRAFT 8 item 20): install
-    /// retains the dispatch capability's links under
-    /// `continuation/install:{path}`, and the continuation's end — `abandon`,
-    /// `resume`, or its last execution — releases it. Shared with the peer's
+    /// retains the dispatch capability's links under its bound-authority
+    /// generation at the install path ([`dispatch_authority`]), and the
+    /// retention ends when that authority is no longer bound there (DRAFT 9
+    /// item 6) — `abandon`, `resume`, its last execution, a plain `tree:put`
+    /// removal, or a replacement. A rebinding with a decremented
+    /// `remaining_executions` binds the same authority and releases nothing. Shared with the peer's
     /// `system/signature` handler via [`Self::with_retentions`], so a `keep`
     /// from outside sees what this install holds.
     retentions: Arc<entity_store::Retentions>,
+}
+
+/// The authority a continuation (or a join) binds: its `dispatch_capability`.
+fn dispatch_authority(entity: &Entity) -> Option<String> {
+    if entity.entity_type != entity_types::TYPE_CONTINUATION
+        && entity.entity_type != entity_types::TYPE_CONTINUATION_JOIN
+    {
+        return None;
+    }
+    let value: ciborium::Value = ciborium::from_reader(entity.data.as_slice()).ok()?;
+    value.as_map()?.iter().find_map(|(k, v)| match (k, v) {
+        (ciborium::Value::Text(t), ciborium::Value::Bytes(b)) if t == "dispatch_capability" => {
+            Some(format!(
+                "continuation:{}",
+                b.iter().map(|x| format!("{x:02x}")).collect::<String>()
+            ))
+        }
+        _ => None,
+    })
+}
+
+fn registered(retentions: Arc<entity_store::Retentions>) -> Arc<entity_store::Retentions> {
+    retentions.register_authority("continuation", Arc::new(dispatch_authority));
+    retentions
 }
 
 /// v1.23 §3.4 A.1 marker collection: how often a bind pays for a sweep.
@@ -362,20 +389,14 @@ impl ContinuationHandler {
             last_join_sweep: tokio::sync::Mutex::new(None),
             marker_retention_ms: marker_collect::DEFAULT_MARKER_RETENTION_MS,
             last_marker_collect: std::sync::Mutex::new(None),
-            retentions: Arc::new(entity_store::Retentions::new()),
+            retentions: registered(Arc::new(entity_store::Retentions::new())),
         }
     }
 
     /// Share the peer's declared retentions (see the field).
     pub fn with_retentions(mut self, retentions: Arc<entity_store::Retentions>) -> Self {
-        self.retentions = retentions;
+        self.retentions = registered(retentions);
         self
-    }
-
-    /// The effect a continuation installed at `qualified_path` retains its
-    /// dispatch capability's chain under.
-    fn install_effect(qualified_path: &str) -> String {
-        entity_store::effect_at("continuation/install", qualified_path)
     }
 
     /// Override the deploy-time default retention window for §3.10 chain-error
@@ -1765,7 +1786,7 @@ impl ContinuationHandler {
                 }
                 self.location_index.remove(parent_path);
                 // The authority ends here: release its retention (companion item 20).
-                self.retentions.release(&Self::install_effect(parent_path));
+                self.retentions.release_bound_at(parent_path);
             }
             Some(n) => {
                 let mut updated = reset_join_round(join);
@@ -1908,7 +1929,7 @@ impl ContinuationHandler {
                         Ok(_) => {
                             self.content_store.remove(&current_hash);
                             // The authority ends here: release its retention (companion item 20).
-                            self.retentions.release(&Self::install_effect(path));
+                            self.retentions.release_bound_at(path);
                             return Ok(());
                         }
                         Err(CasError::NotFound) => return Ok(()),
@@ -2213,19 +2234,14 @@ impl ContinuationHandler {
         } else {
             ctx.params.clone()
         };
-        let cont_hash = self
-            .content_store
-            .put(install_entity)
-            .map_err(|e| HandlerError::Internal(e.to_string()))?;
-        self.location_index.set(&qualified_path, cont_hash);
-
-        // STANDING-MODEL §4 O5: register a fresh deadline-carrying join for
-        // the completion sweep immediately, so an installed-but-never-touched
-        // join is still reapable (mirrors Go's `noteJoinPath` call at
-        // install).
-        if let Some(join_data) = &installed_join {
-            self.note_join_path(&qualified_path, join_data).await;
-        }
+        // ⛔ **Retain, keep, bind, release** (companion DRAFT 9 item 6): the
+        // generation is begun and the chain kept (step 5, below) BEFORE the
+        // continuation binds; the binding's commit ends every other
+        // generation at the path.
+        let authority = dispatch_authority(&install_entity).ok_or_else(|| {
+            HandlerError::Internal("continuation install: no dispatch_capability to retain".into())
+        })?;
+        let generation = self.retentions.begin_bound(&qualified_path, &authority);
 
         // Step 5: persist the embedded capability and its full authority chain
         // to the local content store so future advance() can resolve it
@@ -2260,15 +2276,33 @@ impl ContinuationHandler {
         if let Err(e) = entity_handler::keep_chain(
             &auth_result.chain,
             &ctx.included,
-            &Self::install_effect(&qualified_path),
+            generation.effect(),
             self.content_store.as_ref(),
             self.location_index.as_ref(),
             &self.retentions,
         ) {
+            generation.abandon(self.location_index.as_ref(), self.content_store.as_ref());
             return Err(HandlerError::Internal(format!(
                 "continuation install: keep the dispatch capability's chain: {}",
                 e.message()
             )));
+        }
+        let cont_hash = match self.content_store.put(install_entity) {
+            Ok(h) => h,
+            Err(e) => {
+                generation.abandon(self.location_index.as_ref(), self.content_store.as_ref());
+                return Err(HandlerError::Internal(e.to_string()));
+            }
+        };
+        self.location_index.set(&qualified_path, cont_hash);
+        generation.bound();
+
+        // STANDING-MODEL §4 O5: register a fresh deadline-carrying join for
+        // the completion sweep immediately, so an installed-but-never-touched
+        // join is still reapable (mirrors Go's `noteJoinPath` call at
+        // install).
+        if let Some(join_data) = &installed_join {
+            self.note_join_path(&qualified_path, join_data).await;
         }
 
         // Echo back the bare install path in the result for caller convenience;
@@ -2349,7 +2383,7 @@ impl ContinuationHandler {
         self.location_index.remove(&path);
         self.content_store.remove(&hash);
         // The authority ends here: release its retention (companion item 20).
-        self.retentions.release(&Self::install_effect(&path));
+        self.retentions.release_bound_at(&path);
 
         // Dispatch to the suspended target. §3.7: resume is an operator-
         // authorized *fresh* dispatch — it MUST root `chain_depth` at 0, else a
@@ -2429,7 +2463,7 @@ impl ContinuationHandler {
         self.location_index.remove(&path);
         self.content_store.remove(&hash);
         // The authority ends here: release its retention (companion item 20).
-        self.retentions.release(&Self::install_effect(&path));
+        self.retentions.release_bound_at(&path);
 
         let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
             (entity_ecf::text("abandoned"), entity_ecf::bool_val(true)),
@@ -5580,6 +5614,100 @@ mod tests {
         let stored_hash = h.location_index.get(&path).expect("path bound");
         let stored = h.content_store.get(&stored_hash).expect("entity stored");
         assert_eq!(stored.entity_type, entity_types::TYPE_CONTINUATION);
+    }
+
+    /// ⛔ **A continuation's retention ends when its authority is no longer
+    /// bound — and a rebinding with a decremented `remaining_executions` is
+    /// not that** (companion DRAFT 9/10 item 6). Driven through `install` on a
+    /// NOTIFYING tree with the peer's commit observer, so the two later
+    /// writes are plain writes this handler did not make.
+    #[tokio::test]
+    async fn a_continuation_retention_survives_a_state_rebinding_and_ends_at_removal() {
+        let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let notifying = Arc::new(entity_store::NotifyingLocationIndex::new(
+            Arc::new(MemoryLocationIndex::new()),
+            Arc::new(|_| {}),
+        ));
+        let retentions = Arc::new(entity_store::Retentions::new());
+        notifying.register_hook(Arc::new(entity_store::RetentionEndHook::new(
+            retentions.clone(),
+            cs.clone(),
+            &test_peer_id(),
+        )));
+        let li: Arc<dyn LocationIndex> = notifying;
+        let h = ContinuationHandler::new(cs.clone(), li.clone(), test_peer_id())
+            .with_retentions(retentions.clone());
+
+        let kp = entity_crypto::Keypair::from_seed([0x41; 32]);
+        let author_entity = kp.peer_entity().unwrap();
+        let author = author_entity.content_hash;
+        let cap = make_cap_entity_for_install(author, author, None);
+        let sig = entity_types::SignatureData {
+            target: cap.content_hash,
+            signer: author,
+            signature: kp.sign(&cap.content_hash.to_bytes()).to_vec(),
+        }
+        .to_entity()
+        .unwrap();
+        let included: HashMap<Hash, Entity> = [
+            (cap.content_hash, cap.clone()),
+            (sig.content_hash, sig.clone()),
+            (author, author_entity.clone()),
+        ]
+        .into();
+        let path = format!("/{}/app/continuations/c1", test_peer_id());
+        let params = make_install_params("app/handler", "process", cap.content_hash, None, None);
+        let r = h
+            .handle(&make_install_ctx(author, &path, params, included))
+            .await
+            .unwrap();
+        assert_eq!(r.status, STATUS_OK, "the install answers 200");
+        let keep = || {
+            entity_handler::keep_with_identity(
+                &sig,
+                &author_entity,
+                cs.as_ref(),
+                li.as_ref(),
+                &retentions,
+            )
+        };
+        assert!(
+            keep().is_ok(),
+            "the installed continuation retains its capability"
+        );
+
+        // A state-only rebinding: the same dispatch_capability, a decremented
+        // remaining_executions.
+        let bound = cs.get(&li.get(&path).unwrap()).unwrap();
+        let ciborium::Value::Map(mut fields) =
+            ciborium::from_reader::<ciborium::Value, _>(bound.data.as_slice()).unwrap()
+        else {
+            panic!("the continuation decodes")
+        };
+        fields.retain(|(k, _)| k.as_text() != Some("remaining_executions"));
+        fields.push((
+            entity_ecf::text("remaining_executions"),
+            entity_ecf::integer(4),
+        ));
+        let rebound = Entity::new(
+            &bound.entity_type,
+            entity_ecf::to_ecf(&ciborium::Value::Map(fields)),
+        )
+        .unwrap();
+        assert_ne!(rebound.content_hash, bound.content_hash);
+        li.set(&path, cs.put(rebound).unwrap());
+        assert!(
+            keep().is_ok(),
+            "a rebinding that keeps its chain released it"
+        );
+
+        // A plain removal of the binding.
+        li.remove(&path);
+        assert_eq!(
+            keep().unwrap_err(),
+            entity_handler::KeepRefusal::TargetNotHeld,
+            "the retention outlived the binding of the authority it serves"
+        );
     }
 
     #[tokio::test]

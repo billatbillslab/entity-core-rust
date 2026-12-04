@@ -21,8 +21,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use entity_attestation::{
-    find_attestations_targeting, is_attestation_live, AttestationCtx, AttestationData,
-    AttestationIndex,
+    find_attestations_targeting, is_attestation_live, verify_attestation_signature_as_of,
+    AttestationCtx, AttestationData, AttestationIndex,
 };
 use entity_capability::GrantEntry;
 use entity_hash::Hash;
@@ -150,7 +150,16 @@ pub fn recognize_identity_cert(
         &ctx,
     );
     for (agent_hash, agent) in agent_certs {
-        if !is_attestation_live(&agent_hash, &agent, &ctx, as_of) {
+        // ⛔ **Live is not valid** (ROLE §4.7: *"signed by an identity the
+        // local peer recognizes"*; go `-11-02-b` §3a). Liveness never checks a
+        // statement's own signature, so two unsigned certs — a controller cert
+        // naming X from the trusted quorum, an agent cert from X naming P —
+        // recognized P and bypassed `identity_required`. Each cert is verified
+        // as its `attesting` party's statement first: single-sig for a peer,
+        // K-of-N through QUORUM's registered verifier for a quorum (item 26).
+        if !verify_attestation_signature_as_of(&agent_hash, &agent, &ctx, as_of)
+            || !is_attestation_live(&agent_hash, &agent, &ctx, as_of)
+        {
             continue;
         }
         // Walk to trusted controller from agent.attesting (controller's peer hash).
@@ -180,7 +189,12 @@ fn walk_to_trusted_controller(
         ctx,
     );
     for (cert_hash, ctrl) in ctrl_certs {
-        if !is_attestation_live(&cert_hash, &ctrl, ctx, as_of) {
+        // Verified as its party's statement, then live — as above. Liveness
+        // under the default counts a quorum's K-of-N revocation since item 26
+        // (S-34: this reader counted none).
+        if !verify_attestation_signature_as_of(&cert_hash, &ctrl, ctx, as_of)
+            || !is_attestation_live(&cert_hash, &ctrl, ctx, as_of)
+        {
             continue;
         }
         if &ctrl.attesting == trusted_quorum {

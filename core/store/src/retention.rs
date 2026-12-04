@@ -16,6 +16,13 @@
 //! calls [`Retentions::release`] at that event. A hash two effects retain stays
 //! held until both end (*"two keepers, one signature"*).
 //!
+//! A **stored authority** bound at a path (COMPUTE's installation,
+//! SUBSCRIPTION's subscription, CONTINUATION's continuation) retains under a
+//! generation per `(path, authority)` ([`Retentions::begin_bound`]), because
+//! its event is that the authority **is no longer bound** however that happens
+//! (companion DRAFT 9 item 6): its own operation, a plain `tree:put` removal,
+//! or a replacement — ended at the committed write by [`RetentionEndHook`].
+//!
 //! ⚠ **In memory.** A retention does not survive a restart. That moves only a
 //! *lifetime* — nothing this peer stores is collected because a retention
 //! lapsed, and a kept signature already at its pointer is not removed — so the
@@ -23,16 +30,34 @@
 //! target held only by retention answers `404 target_not_held`.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
+use entity_entity::Entity;
 use entity_hash::Hash;
 
-use crate::LocationIndex;
+use crate::{
+    CascadeHalt, ContentStore, ExecutionContext, LocationIndex, SyncTreeHook, TreeChangeEvent,
+};
+
+/// Names the stored authority an entity binds — `None` for an entity that
+/// binds none (see [`Retentions::register_authority`]).
+pub type AuthorityReader = Arc<dyn Fn(&Entity) -> Option<String> + Send + Sync>;
 
 /// The declared retentions of one peer, keyed by effect.
 #[derive(Default)]
 pub struct Retentions {
-    by_effect: RwLock<HashMap<String, Retained>>,
+    inner: RwLock<Inner>,
+    /// Per kind (deduplicated by name), the reader that says which authority
+    /// an entity of that kind binds.
+    readers: RwLock<HashMap<String, AuthorityReader>>,
+}
+
+#[derive(Default)]
+struct Inner {
+    by_effect: HashMap<String, Retained>,
+    /// Canonical binding path -> the bound-authority generations retained
+    /// under it ([`Retentions::begin_bound`]).
+    bound_at: HashMap<String, HashSet<String>>,
 }
 
 #[derive(Default)]
@@ -41,6 +66,9 @@ struct Retained {
     /// Unix ms after which the effect has ended by itself — a minted
     /// capability retained *"until the capability expires"* (NETWORK §6.6).
     until_ms: Option<u64>,
+    /// The binding path of the authority this effect serves, for a
+    /// bound-authority generation.
+    bound_path: Option<String>,
 }
 
 fn now_ms() -> u64 {
@@ -50,6 +78,12 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// The effect of one stored authority bound at `path`: one **generation**
+/// per authority, so a replacement at the same path is a different effect.
+pub fn bound_effect(path: &str, authority: &str) -> String {
+    format!("bound:{path}#{authority}")
+}
+
 impl Retentions {
     /// An empty set.
     pub fn new() -> Self {
@@ -57,12 +91,12 @@ impl Retentions {
     }
 
     /// Retain `hash` under `effect`. Adding to an effect that already exists
-    /// extends it: a re-install never releases first, so a failed write cannot
-    /// leave a bound authority holding nothing.
+    /// extends it.
     pub fn retain(&self, effect: &str, hash: Hash) {
-        self.by_effect
+        self.inner
             .write()
             .unwrap()
+            .by_effect
             .entry(effect.to_string())
             .or_default()
             .hashes
@@ -74,31 +108,228 @@ impl Retentions {
     /// [`Self::retain`]. Expired effects are pruned on the next write.
     pub fn retain_until(&self, effect: &str, hash: Hash, until_ms: Option<u64>) {
         let now = now_ms();
-        let mut map = self.by_effect.write().unwrap();
-        map.retain(|_, r| r.until_ms.is_none_or(|t| t > now));
-        let entry = map.entry(effect.to_string()).or_default();
+        let mut inner = self.inner.write().unwrap();
+        inner
+            .by_effect
+            .retain(|_, r| r.until_ms.is_none_or(|t| t > now));
+        let entry = inner.by_effect.entry(effect.to_string()).or_default();
         entry.hashes.insert(hash);
         entry.until_ms = until_ms;
     }
 
     /// End `effect`: every hash it retained stops being retained **by it**.
     pub fn release(&self, effect: &str) {
-        self.by_effect.write().unwrap().remove(effect);
+        let mut inner = self.inner.write().unwrap();
+        if let Some(r) = inner.by_effect.remove(effect) {
+            if let Some(path) = r.bound_path {
+                if let Some(set) = inner.bound_at.get_mut(&path) {
+                    set.remove(effect);
+                    if set.is_empty() {
+                        inner.bound_at.remove(&path);
+                    }
+                }
+            }
+        }
     }
 
     /// Is `hash` retained by any effect?
     pub fn retains(&self, hash: &Hash) -> bool {
         let now = now_ms();
-        self.by_effect
+        self.inner
             .read()
             .unwrap()
+            .by_effect
             .values()
             .any(|r| r.until_ms.is_none_or(|t| t > now) && r.hashes.contains(hash))
     }
 
     /// Is `effect` live?
     pub fn has_effect(&self, effect: &str) -> bool {
-        self.by_effect.read().unwrap().contains_key(effect)
+        self.inner.read().unwrap().by_effect.contains_key(effect)
+    }
+
+    // -- Stored authority bound at a path (companion DRAFT 9/10 item 6) ------
+
+    /// Say which authority an entity of one kind binds. `kind` deduplicates:
+    /// registering the same kind twice keeps one reader. The reader is what
+    /// lets a write no keeper made — a plain `tree:put` — end a retention:
+    /// the commit observer ([`RetentionEndHook`]) asks it of the entity the
+    /// path now binds.
+    pub fn register_authority(&self, kind: &str, reader: AuthorityReader) {
+        self.readers
+            .write()
+            .unwrap()
+            .insert(kind.to_string(), reader);
+    }
+
+    /// The authority `entity` binds, by the registered readers.
+    pub fn authority_of(&self, entity: &Entity) -> Option<String> {
+        self.readers
+            .read()
+            .unwrap()
+            .values()
+            .find_map(|r| r(entity))
+    }
+
+    /// ⛔ **Begin the retention generation of `authority`, ABOUT TO BE bound
+    /// at `path`** — retain, keep, bind, release (companion DRAFT 9 item 6).
+    /// Retain and keep under [`BoundRetention::effect`], then bind, then call
+    /// [`BoundRetention::bound`]; on any path that does not bind, call
+    /// [`BoundRetention::abandon`]. `path` is the canonical `/{peer_id}/…`
+    /// form a tree event carries.
+    pub fn begin_bound(&self, path: &str, authority: &str) -> BoundRetention<'_> {
+        let effect = bound_effect(path, authority);
+        let mut inner = self.inner.write().unwrap();
+        inner
+            .by_effect
+            .entry(effect.clone())
+            .or_default()
+            .bound_path = Some(path.to_string());
+        inner
+            .bound_at
+            .entry(path.to_string())
+            .or_default()
+            .insert(effect.clone());
+        BoundRetention {
+            retentions: self,
+            path: path.to_string(),
+            effect,
+        }
+    }
+
+    /// Does any bound-authority generation retain under `path`?
+    pub fn has_bound_at(&self, path: &str) -> bool {
+        self.inner.read().unwrap().bound_at.contains_key(path)
+    }
+
+    /// End every generation at `path` **except** `keep` — the decision at a
+    /// committed write. A removal, or a replacement by an entity that binds
+    /// no authority, passes `None` and ends them all. A target the surviving
+    /// generation also retains stays held: *held* is any effect, per target.
+    pub fn release_bound_except(&self, path: &str, keep: Option<&str>) {
+        let ended: Vec<String> = match self.inner.read().unwrap().bound_at.get(path) {
+            Some(set) => set
+                .iter()
+                .filter(|e| Some(e.as_str()) != keep)
+                .cloned()
+                .collect(),
+            None => return,
+        };
+        for effect in ended {
+            self.release(&effect);
+        }
+    }
+
+    /// End every generation at `path` — the authority's own ending operation
+    /// (uninstall, unsubscribe, abandon), after it unbinds.
+    pub fn release_bound_at(&self, path: &str) {
+        self.release_bound_except(path, None);
+    }
+
+    /// Settle `path` against what it binds NOW: the generation naming the
+    /// bound entity's authority survives, every other ends.
+    pub fn settle_bound(&self, path: &str, now_bound: Option<&Entity>) {
+        if !self.has_bound_at(path) {
+            return;
+        }
+        let keep = now_bound
+            .and_then(|e| self.authority_of(e))
+            .map(|a| bound_effect(path, &a));
+        self.release_bound_except(path, keep.as_deref());
+    }
+}
+
+/// One generation of a stored authority's retention, begun BEFORE the binding
+/// that stores the authority ([`Retentions::begin_bound`]).
+#[must_use = "a generation is settled by `bound` or `abandon`"]
+pub struct BoundRetention<'a> {
+    retentions: &'a Retentions,
+    path: String,
+    effect: String,
+}
+
+impl BoundRetention<'_> {
+    /// The effect to retain and keep under.
+    pub fn effect(&self) -> &str {
+        &self.effect
+    }
+
+    /// The write that binds this authority has COMMITTED: every other
+    /// generation at the path ends. **The release follows the write** — a
+    /// replaced authority holds what it held until here.
+    pub fn bound(self) {
+        self.retentions
+            .release_bound_except(&self.path, Some(&self.effect));
+    }
+
+    /// The binding did not happen. This generation ends — unless the path
+    /// already binds this same authority (a re-install that failed after
+    /// extending its own generation leaves it holding what it held).
+    pub fn abandon(self, location_index: &dyn LocationIndex, content_store: &dyn ContentStore) {
+        let same = location_index
+            .get(&self.path)
+            .and_then(|h| content_store.get(&h))
+            .and_then(|e| self.retentions.authority_of(&e))
+            .is_some_and(|a| bound_effect(&self.path, &a) == self.effect);
+        if !same {
+            self.retentions.release(&self.effect);
+        }
+    }
+}
+
+/// ⛔ **A retention ends when its authority is no longer bound, however that
+/// happens** (companion DRAFT 9 item 6): the commit observer that ends a
+/// stored authority's generations at a write its keeper did not make — a
+/// plain `tree:put` removal, or a replacement by anything. It runs on the
+/// COMMITTED change (a [`SyncTreeHook`] fires after the inner write), so a
+/// write that never happens releases nothing.
+///
+/// A rebinding that changes only the authority's STATE (a frozen subgraph, a
+/// decremented `remaining_executions`) binds the same authority, so its
+/// generation survives (companion DRAFT 10 item 6) — decided by the
+/// registered reader, never by the bound entity's hash.
+pub struct RetentionEndHook {
+    retentions: Arc<Retentions>,
+    content_store: Arc<dyn ContentStore>,
+    pattern: String,
+}
+
+impl RetentionEndHook {
+    /// The observer for one peer's retention set.
+    pub fn new(
+        retentions: Arc<Retentions>,
+        content_store: Arc<dyn ContentStore>,
+        local_peer_id: &str,
+    ) -> Self {
+        Self {
+            retentions,
+            content_store,
+            pattern: format!("/{local_peer_id}/system/signature"),
+        }
+    }
+}
+
+impl SyncTreeHook for RetentionEndHook {
+    fn on_tree_change(
+        &self,
+        event: &TreeChangeEvent,
+        _ctx: &mut ExecutionContext,
+    ) -> Result<(), CascadeHalt> {
+        // One hash-map probe per write; nothing else on the hot path.
+        if !self.retentions.has_bound_at(&event.path) {
+            return Ok(());
+        }
+        let now = event.new_hash.and_then(|h| self.content_store.get(&h));
+        self.retentions.settle_bound(&event.path, now.as_ref());
+        Ok(())
+    }
+
+    fn name(&self) -> &str {
+        "signature/retention-end"
+    }
+
+    fn handler_pattern(&self) -> &str {
+        &self.pattern
     }
 }
 
@@ -129,6 +360,82 @@ mod tests {
 
     fn h(s: &str) -> Hash {
         Hash::compute("test", s.as_bytes())
+    }
+
+    fn authority_by_data(e: &Entity) -> Option<String> {
+        (e.entity_type == "test/authority")
+            .then(|| String::from_utf8_lossy(&e.data[..1]).into_owned())
+    }
+
+    fn authority(tag: &str, state: &str) -> Entity {
+        Entity::new("test/authority", format!("{tag}{state}").into_bytes()).unwrap()
+    }
+
+    /// The generation decision, per path, at a committed write: a removal
+    /// ends all, a replacement ends the replaced one, a state-only rebinding
+    /// ends none — and a target the survivor also retains stays held.
+    #[test]
+    fn a_generation_ends_when_its_authority_is_no_longer_bound() {
+        let r = Retentions::new();
+        r.register_authority("t", Arc::new(authority_by_data));
+        let p = "/12D3KooWExampleExampleExampleExampleExampleExa/x";
+        let g1 = r.begin_bound(p, "a");
+        r.retain(g1.effect(), h("L"));
+        r.retain(g1.effect(), h("P"));
+        g1.bound();
+        // A state-only rebinding: the same authority, another hash.
+        r.settle_bound(p, Some(&authority("a", "frozen")));
+        assert!(
+            r.retains(&h("L")),
+            "a rebinding that keeps its chain releases nothing"
+        );
+        // A replacement whose chain still holds P, not L.
+        let g2 = r.begin_bound(p, "b");
+        r.retain(g2.effect(), h("P"));
+        assert!(
+            r.retains(&h("L")),
+            "the release follows the write, never precedes it"
+        );
+        r.settle_bound(p, Some(&authority("b", "")));
+        g2.bound();
+        assert!(
+            !r.retains(&h("L")),
+            "the replaced authority's target is released"
+        );
+        assert!(
+            r.retains(&h("P")),
+            "a target the replacing authority retains stays held"
+        );
+        // A plain removal.
+        r.settle_bound(p, None);
+        assert!(!r.retains(&h("P")));
+        assert!(!r.has_bound_at(p));
+    }
+
+    #[test]
+    fn a_replacement_that_does_not_bind_releases_nothing() {
+        let li = MemoryLocationIndex::new();
+        let cs = crate::MemoryContentStore::new();
+        let r = Retentions::new();
+        r.register_authority("t", Arc::new(authority_by_data));
+        let p = "/12D3KooWExampleExampleExampleExampleExampleExa/x";
+        let a = cs.put(authority("a", "")).unwrap();
+        li.set(p, a);
+        let g1 = r.begin_bound(p, "a");
+        r.retain(g1.effect(), h("L"));
+        g1.bound();
+        let g2 = r.begin_bound(p, "b");
+        r.retain(g2.effect(), h("M"));
+        g2.abandon(&li, &cs);
+        assert!(
+            r.retains(&h("L")),
+            "a failed replacing write leaves the bound authority holding what it held"
+        );
+        assert!(!r.retains(&h("M")), "and its own generation ends");
+        // A failed re-install of the SAME authority keeps the generation.
+        let g3 = r.begin_bound(p, "a");
+        g3.abandon(&li, &cs);
+        assert!(r.retains(&h("L")));
     }
 
     #[test]

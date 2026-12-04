@@ -55,6 +55,9 @@ const WRITE_CALLS: &[&str] = &[
     ".set(",
     ".remove(",
     "set_with_context(",
+    // Item 34's carrying write (a sync's merge): a new carrier owes its
+    // shape here in the same edit, and `set_with_context(` does not match it.
+    "set_with_context_carrying(",
     "remove_with_context(",
     "put_at(",
     "compare_and_swap(",
@@ -221,7 +224,7 @@ fn only_keep_writes_a_signature_at_its_invariant_pointer() {
         offenders.is_empty(),
         "these files write a §3.5 signature pointer directly, bypassing `keep`:\n  {}\n\n\
          Route them through `entity_handler::{KEEP}` (or `keep_with_identity`, \
-         `keep_bound_statement`, `keep_ahead`, `keep_chain`). Companion DRAFT 8 item 6: \
+         `keep_ahead`, `keep_chain`). Companion DRAFT 8 item 6: \
          *an extension stores a signature at an invariant pointer only through \
          `system/signature:keep`, its own signatures included*. `keep` verifies under \
          the identity the signature's `signer` names, stores it at THAT signer's \
@@ -240,6 +243,74 @@ fn only_keep_writes_a_signature_at_its_invariant_pointer() {
          a write in them:\n  {}\n\nEither `keep` moved (where to?) or the detector broke \
          — and the second prints identically to a clean tree.",
         vanished.join("\n  ")
+    );
+}
+
+/// How many calls in `source` keep a signature over a statement the caller has
+/// ALREADY bound.
+fn bind_then_keep_sites(source: &str) -> usize {
+    strip_non_code(source)
+        .matches("keep_bound_statement(")
+        .count()
+}
+
+/// ⛔ **A statement is not reachable before it is verifiable `[MUST]`**
+/// (companion DRAFT 9 item 6; items 21, 22 and 25: *"retain, keep, bind,
+/// release"*). `keep_bound_statement` is, by its contract, a keep over a
+/// statement its caller has already bound — the reversed order, in which a
+/// reader can see the statement and `404` on its signature. Every keeper of
+/// this tree's own statements called it (2026-11-02: ATTESTATION's create,
+/// IDENTITY's peer-to-controller cap, ROLE's three role-derived caps,
+/// handler-ops' and the peer's and the SDK's handler grants, REGISTRY's holder
+/// cache and the CLI's issuer), and each now keeps ahead under a window
+/// (`keep_ahead`) and binds after. **No call site remains, and this keeps it
+/// that way**: a writer that binds first and keeps after cannot be told from
+/// a correct one by any wire row (§4's *"no knob exists"*), so the order is
+/// gated on the shape of the code.
+#[test]
+fn no_keeper_binds_its_statement_before_keeping_it() {
+    assert_eq!(
+        bind_then_keep_sites("entity_handler::keep_bound_statement(\n    &sig,"),
+        1,
+        "positive control: the detector must see a call"
+    );
+    assert_eq!(
+        bind_then_keep_sites("// entity_handler::keep_bound_statement(&sig,"),
+        0,
+        "control: a comment is not a call"
+    );
+    let root = repo_root();
+    let mut files = Vec::new();
+    for dir in ["core", "extensions", "cmd", "bindings"] {
+        collect_rs(&root.join(dir), &mut files);
+    }
+    assert!(files.len() > 100, "the scan stopped looking at the tree");
+    let offenders: Vec<String> = files
+        .iter()
+        .filter_map(|path| {
+            let rel = path
+                .strip_prefix(&root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel == "core/handler/src/signature.rs"
+                || rel.contains("/tests/")
+                || rel.ends_with("tests.rs")
+            {
+                return None;
+            }
+            let n = bind_then_keep_sites(&std::fs::read_to_string(path).ok()?);
+            (n > 0).then(|| format!("{rel} ({n} call(s))"))
+        })
+        .collect();
+    assert!(
+        offenders.is_empty(),
+        "these files keep a signature AFTER binding the statement it signs:\n  {}\n\n\
+         Keep first, under a window that holds the statement until its binding does \
+         (`entity_handler::keep_ahead` with a local `entity_store::Retentions`), then \
+         bind — retain, keep, bind, release (companion DRAFT 9 item 6). A stored \
+         authority keeps under its bound generation (`Retentions::begin_bound`).",
+        offenders.join("\n  ")
     );
 }
 

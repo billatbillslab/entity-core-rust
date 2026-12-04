@@ -76,6 +76,8 @@ Moving it is not doing it.)*
 | **several unrelated cross-impl rows failing on their CONTROL at once** | `AUTHORIZATION-AND-CAPABILITY.md` → look for one shared cause first. A `grants` that was null decoded as an error and answered `400 verification_failed`; that single input blocked the control leg of **four** of go's rows and read as four defects |
 | a sibling's report of our commit shows far fewer failures than our own run of it | `CONFORMANCE-GATES.md` → **posture.** They measure with operator policy provisioned; a bare `entity peer init` peer has no `*` grant. The number is useless and the **A/B against the parent commit** is not |
 | a mutation applied and nothing went red, so the row looks vacuous | `TESTING-AND-EVIDENCE.md` → the rule may have **two** enforcing expressions and your mutation killed one. Asserting the mutation text exists is necessary, not sufficient: require the behaviour to MOVE |
+| **a reader keeps a statement because it is LIVE** (a cert walk, a recognition, a binding check) | `TESTING-AND-EVIDENCE.md` → liveness never verifies the statement's own signature; verify it as its party's (`verify_attestation_signature`, item 26), and build the positive row on signed fixtures. Gate `liveness_is_not_validity.rs` |
+| `make` fails `Permission denied (os error 13)` on every re-run while another worktree builds | `BUILD-AND-RUST.md` → shared `:Z` caches; give each tree its own `CARGO_CACHE`/`TARGET_CACHE` |
 | a pinned-count gate says a site `vanished` from a file you only added a test to | `TESTING-AND-EVIDENCE.md` → a mid-file `#[cfg(test)]` blinds every scanner that truncates at the first one. Inline test modules go at the END of the file here |
 | an expired request answering `capability_denied`, or a forged one answering `request_expired` | `AUTHORIZATION-AND-CAPABILITY.md` → F110's order: the deadline is judged after the signature and before the chain, and `request_expired` is its own code |
 | **the code-vocabulary gate prints `NEW: []` while a new code is on the wire** | `CONFORMANCE-GATES.md` → a gate keyed on call-site **shape** is only as wide as the shapes in it; a new refusal carrier owes its shape to the scanner in the same edit (and the matcher must survive `rustfmt`) |
@@ -121,6 +123,7 @@ Moving it is not doing it.)*
 | a policy/grant fixture whose row passes while the feature is absent | `TESTING-AND-EVIDENCE.md` → an authorization filter between the fixture and the behaviour can empty the fixture, silently |
 | a retry, reconnect or re-negotiation that works once and then never | `CONCURRENCY-AND-STATE.md` → residue is an input |
 | a 100×+ slowdown on put | `CONCURRENCY-AND-STATE.md` → hot paths |
+| `keep` answers `200` after the authority that retained its target is gone or replaced | `CONCURRENCY-AND-STATE.md` → a retention's lifetime is its authority's binding |
 | green `make test` + green `make clippy` over a defect | `BUILD-AND-RUST.md` → the cfg matrix and the package set |
 | `Finished … in 0.0Ns` with no `Compiling` line after a mutation | `BUILD-AND-RUST.md` → the mtime trap |
 | a `Send`/lifetime wall in the SDK accessors | `BUILD-AND-RUST.md` → `'static` futures |

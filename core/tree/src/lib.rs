@@ -14,7 +14,7 @@
 pub mod root_tracker;
 pub mod trie;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -28,6 +28,10 @@ use entity_store::{
     CasError, CascadeResult, ContentStore, ExecutionContext, LocationEntry, LocationIndex,
 };
 use thiserror::Error;
+
+/// A merged `source_envelope`: its root's hash, and what it carried
+/// (companion DRAFT 12 item 34's keepers read the latter).
+type IngestedEnvelope = (Hash, BTreeMap<Hash, Entity>);
 
 /// The tree handler implementing get, put, snapshot, diff, merge, extract.
 pub struct TreeHandler {
@@ -1794,12 +1798,14 @@ impl TreeHandler {
     /// It runs now, and a mis-keyed entry is `400 hash_mismatch` rather than a
     /// silent re-address.
     ///
-    /// Returns `Ok(Ok(hash))` on success and `Ok(Err(response))` for a coded
-    /// refusal the caller should return verbatim.
+    /// Returns `Ok(Ok((root, included)))` on success — `included` is what the
+    /// sync CARRIED, which item 34's keepers keep from before each binding —
+    /// and `Ok(Err(response))` for a coded refusal the caller should return
+    /// verbatim.
     fn ingest_source_envelope(
         &self,
         ctx: &HandlerContext,
-    ) -> Result<Result<Hash, HandlerResult>, HandlerError> {
+    ) -> Result<Result<IngestedEnvelope, HandlerResult>, HandlerError> {
         let raw = entity_wire::cbor_map_field_raw(&ctx.params.data, "source_envelope").ok_or_else(
             || {
                 HandlerError::InvalidParams(
@@ -1887,7 +1893,7 @@ impl TreeHandler {
             .content_store
             .put(envelope.root)
             .map_err(|e| HandlerError::Internal(format!("store root entity: {e}")))?;
-        Ok(Ok(root_hash))
+        Ok(Ok((root_hash, envelope.included)))
     }
 
     fn handle_merge(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
@@ -1913,11 +1919,22 @@ impl TreeHandler {
         } else {
             None
         };
+        // ⛔ **What the sync CARRIED: the request's `included` and the source
+        // envelope's** (companion DRAFT 12 item 34; item 22). Each binding
+        // below is written carrying it, so the extensions' keepers keep a
+        // synced statement's entitled signatures BEFORE it is reachable.
+        // Bound first, a reader saw the statement and not its signature —
+        // and nothing ever kept it, so a synced cert or quorum update never
+        // verified at the receiving side with nothing carried.
+        let mut carried: HashMap<Hash, Entity> = ctx.included.clone();
         let source_hash = if let Some(h) = source_hash {
             h
         } else if cbor_map_get(params_map, "source_envelope").is_some() {
             match self.ingest_source_envelope(ctx)? {
-                Ok(h) => h,
+                Ok((h, envelope_included)) => {
+                    carried.extend(envelope_included);
+                    h
+                }
                 Err(refusal) => return Ok(refusal),
             }
         } else {
@@ -2088,10 +2105,11 @@ impl TreeHandler {
             match existing {
                 None => {
                     if !dry_run {
-                        let _cascade = self.location_index.set_with_context(
+                        let _cascade = self.location_index.set_with_context_carrying(
                             &target_path,
                             *source_h,
                             merge_emit_ctx.clone(),
+                            &carried,
                         );
                     }
                     applied += 1;
@@ -2103,10 +2121,11 @@ impl TreeHandler {
                     match strategy.as_str() {
                         "source-wins" => {
                             if !dry_run {
-                                let _cascade = self.location_index.set_with_context(
+                                let _cascade = self.location_index.set_with_context_carrying(
                                     &target_path,
                                     *source_h,
                                     merge_emit_ctx.clone(),
+                                    &carried,
                                 );
                             }
                             conflicts.insert(
@@ -3291,6 +3310,47 @@ mod tests {
             let ctx = make_handler_context("put", Some(params), Some(vec![qp("cas/pair")]));
             let result = tree.handle(&ctx).await.unwrap();
             assert_eq!(result.status, STATUS_CONFLICT);
+            let val = decode_cbor(&result.result.data);
+            let map = val.as_map().unwrap();
+            assert_eq!(cbor_map_get(map, "code").as_text(), Some("hash_mismatch"));
+        }
+
+        // Row 4 — rows 2 and 3 at once (F200; companion DRAFT 12, arch's
+        // A-K42-4 ruling: *"After admission, `put` checks in this order"*): a
+        // tampered entity with a STALE `expected_hash` is `400`, not `409` —
+        // admission runs before the precondition. A row failing one step
+        // passes under every ordering, so this is the one that pins it.
+        {
+            let tree = make_tree();
+            tree.put(&qp("cas/tampered"), make_entity("test", "v1"))
+                .unwrap();
+            let e = make_entity("test", "v2");
+            let wrong = Hash::compute("test", &entity_ecf::to_ecf(&entity_ecf::text("other")));
+            let stale = Hash::compute("test", &entity_ecf::to_ecf(&entity_ecf::text("stale")));
+            let inner: ciborium::Value = ciborium::from_reader(e.data.as_slice()).unwrap();
+            let params = entity_ecf::Value::Map(vec![
+                (
+                    entity_ecf::text("entity"),
+                    entity_ecf::Value::Map(vec![
+                        (
+                            entity_ecf::text("content_hash"),
+                            entity_ecf::Value::Bytes(wrong.to_bytes().to_vec()),
+                        ),
+                        (entity_ecf::text("data"), inner),
+                        (entity_ecf::text("type"), entity_ecf::text(&e.entity_type)),
+                    ]),
+                ),
+                (
+                    entity_ecf::text("expected_hash"),
+                    entity_ecf::Value::Bytes(stale.to_bytes().to_vec()),
+                ),
+            ]);
+            let ctx = make_handler_context("put", Some(params), Some(vec![qp("cas/tampered")]));
+            let result = tree.handle(&ctx).await.unwrap();
+            assert_eq!(
+                result.status, STATUS_BAD_REQUEST,
+                "admission before the precondition"
+            );
             let val = decode_cbor(&result.result.data);
             let map = val.as_map().unwrap();
             assert_eq!(cbor_map_get(map, "code").as_text(), Some("hash_mismatch"));
@@ -5644,6 +5704,79 @@ mod tests {
                 "{label}: §5.4 — the bytes crossed the merge unchanged"
             );
         }
+    }
+
+    /// ⛔ **`tree:merge` binds CARRYING what the sync carried** (companion
+    /// DRAFT 12 item 34): the request's `included` and the source envelope's
+    /// both reach the dispatcher's keepers, before each binding commits. A
+    /// keeper row that calls `set_with_context_carrying` itself cannot
+    /// witness this call site — `merge` could bind with `set_with_context`
+    /// and every keeper row would stay green — so this one drives `merge`.
+    #[tokio::test]
+    async fn merge_binds_carrying_the_envelope_and_the_request() {
+        struct Probe {
+            seen: Arc<std::sync::Mutex<Vec<(String, bool, bool)>>>,
+            marker: Hash,
+            index: Arc<dyn LocationIndex>,
+        }
+        impl entity_store::PreBindHook for Probe {
+            fn name(&self) -> &str {
+                "probe"
+            }
+            fn before_bind(
+                &self,
+                path: &str,
+                hash: Hash,
+                carried: &HashMap<Hash, Entity>,
+            ) -> Option<entity_store::PreBindRelease> {
+                self.seen.lock().unwrap().push((
+                    path.to_string(),
+                    carried.contains_key(&hash) && carried.contains_key(&self.marker),
+                    self.index.get(path).is_none(),
+                ));
+                None
+            }
+        }
+        let ent = make_entity("test/synced", "a");
+        let source = make_tree();
+        source.put(&qp("src/a"), ent.clone()).unwrap();
+        let ex = source
+            .handle(&make_handler_context(
+                "extract",
+                None,
+                Some(vec![qp("src/")]),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ex.status, STATUS_OK);
+
+        let inner: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let notifying = Arc::new(entity_store::NotifyingLocationIndex::new(
+            inner.clone(),
+            Arc::new(|_| {}),
+        ));
+        let marker = make_entity("test/carried-by-the-request", "sig");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        notifying.register_pre_bind_hook(Arc::new(Probe {
+            seen: seen.clone(),
+            marker: marker.content_hash,
+            index: inner,
+        }));
+        let target = TreeHandler::new(
+            Arc::new(MemoryContentStore::new()),
+            notifying,
+            test_peer_id(),
+        );
+        let mut ctx =
+            make_handler_context_raw_params("merge", merge_params_raw(&ex.result, "src/", "dest/"));
+        ctx.included.insert(marker.content_hash, marker);
+        let res = target.handle(&ctx).await.unwrap();
+        assert_eq!(res.status, STATUS_OK);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [(qp("dest/a"), true, true)],
+            "one keeper call, before the bind, carrying the envelope's entity and the request's"
+        );
     }
 
     /// The other half of routing `source_envelope` through

@@ -1073,22 +1073,27 @@ pub fn issue_binding(
         .map_err(|e| anyhow::anyhow!("encode signature: {e}"))?;
     let sig_hash = sig_entity.content_hash;
 
-    // 3. tree pointers: §3 universal binding-body path + §2.2 by-name index.
-    peer.location_index()
-        .set(&binding_body_path(registry_id, &binding_hash), binding_hash);
-    peer.location_index()
-        .set(&by_name_pointer_path(registry_id, &norm), binding_hash);
-
-    // 4. the signature at its invariant pointer — through `keep` (post-
+    // 3. the signature at its invariant pointer — through `keep` (post-
     //    `0.8.3.30` C §2 item 3c; companion item 25), which verifies it and
-    //    stores the registry's identity with it. The body is bound above.
-    entity_core::handler::keep_bound_statement(
+    //    stores the registry's identity with it. ⛔ Kept BEFORE the body binds
+    //    (companion DRAFT 9 item 6: retain, keep, bind, release) — `window`
+    //    holds the body until its binding below does.
+    let window = entity_core::store::Retentions::new();
+    entity_core::handler::keep_ahead(
         &sig_entity,
         &signer.peer_entity()?,
         peer.content_store().as_ref(),
         peer.location_index().as_ref(),
+        &window,
     )
+    .0
     .map_err(|r| anyhow::anyhow!("registry signature was not kept: {}", r.message()))?;
+
+    // 4. tree pointers: §3 universal binding-body path + §2.2 by-name index.
+    peer.location_index()
+        .set(&binding_body_path(registry_id, &binding_hash), binding_hash);
+    peer.location_index()
+        .set(&by_name_pointer_path(registry_id, &norm), binding_hash);
 
     println!("issued peer-issued binding");
     println!("  registry : {registry_id}");

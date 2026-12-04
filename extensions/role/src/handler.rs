@@ -735,7 +735,6 @@ impl RoleHandler {
             assignee_id_hex,
             &hex_segment(&cap_hash),
         ));
-        self.location_index.set(&cap_path, cap_hash);
         // V7 §3.5 (v7.44, normative MUST): a role-derived cap is a
         // transportable chain root (ROLE PR-1), so its signature MUST be
         // discoverable at the invariant pointer path — that is the only
@@ -750,16 +749,22 @@ impl RoleHandler {
         // *"immediately refused four of go's own flows"*, each filing a
         // signature under the wrong signer's pointer. `signature_bind_sites.rs`
         // is the gate that keeps a new one from appearing.
-        if entity_handler::keep_bound_statement(
+        //
+        // ⛔ **Retain, keep, bind, release** (companion DRAFT 9 items 6 and
+        // 25): kept BEFORE the cap binds — `window` holds it until the
+        // binding below does.
+        let window = entity_store::Retentions::new();
+        let (kept, _effect) = entity_handler::keep_ahead(
             &sig_entity,
             &self.keypair.peer_entity().map_err(|e| e.to_string())?,
             self.content_store.as_ref(),
             self.location_index.as_ref(),
-        )
-        .is_err()
-        {
+            &window,
+        );
+        if kept.is_err() {
             return Err("role-derived cap signature did not verify at bind (S-10)".into());
         }
+        self.location_index.set(&cap_path, cap_hash);
 
         // SI-5 v1.6: write the linkage entity at the sibling subtree.
         let link = RoleDerivedTokenLinkData {
@@ -1262,7 +1267,6 @@ impl RoleHandler {
             &delegate_segment,
             &hex_segment(&cap_hash),
         ));
-        self.location_index.set(&cap_path, cap_hash);
         // V7 §3.5 (v7.44 MUST): delegated role-derived caps are
         // transportable chain links — signature at the invariant pointer
         // path (sole canonical location; no sibling — matches Go).
@@ -1272,7 +1276,12 @@ impl RoleHandler {
         // *"immediately refused four of go's own flows"*, each filing a
         // signature under the wrong signer's pointer. `signature_bind_sites.rs`
         // is the gate that keeps a new one from appearing.
-        if entity_handler::keep_bound_statement(
+        //
+        // ⛔ **Retain, keep, bind, release** (companion DRAFT 9 items 6 and
+        // 25): kept BEFORE the cap binds — `window` holds it until the
+        // binding below does.
+        let window = entity_store::Retentions::new();
+        let (kept, _effect) = entity_handler::keep_ahead(
             &sig_entity,
             &self
                 .keypair
@@ -1280,15 +1289,16 @@ impl RoleHandler {
                 .map_err(|e| HandlerError::Internal(e.to_string()))?,
             self.content_store.as_ref(),
             self.location_index.as_ref(),
-        )
-        .is_err()
-        {
+            &window,
+        );
+        if kept.is_err() {
             return Ok(error(
                 STATUS_BAD_REQUEST,
                 "store_failed",
                 "delegated role-derived cap signature did not verify at bind (S-10)",
             ));
         }
+        self.location_index.set(&cap_path, cap_hash);
 
         // PR-2 (SEC-2 atomicity, §6.6): post-issue exclusion re-check.
         // A concurrent `:exclude` against the delegate may have landed

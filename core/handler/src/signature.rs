@@ -408,11 +408,16 @@ pub fn keep_with_identity(
 }
 
 /// [`keep_with_identity`] for a keeper that has **already bound** the
-/// statement it signs (a minted grant at its path, a role-derived token, a
-/// registry binding): *held* is then a binding, so no retention is consulted.
-/// A keeper whose target is held only by a retention must pass the peer's
-/// shared [`Retentions`] to [`keep_with_identity`] instead — here it would
-/// answer `404 target_not_held`, which is the safe direction.
+/// statement it signs: *held* is then a binding, so no retention is consulted.
+///
+/// ⛔ **That order is the reversed one** (companion DRAFT 9 item 6: *"a
+/// statement is not reachable before it is verifiable … retain, keep, bind,
+/// release"*): between the binding and this call a reader sees the statement
+/// and not its signature. A keeper of its own statement keeps FIRST with
+/// [`keep_ahead`] and a local window, then binds. No production call site
+/// remains; `signature_bind_sites.rs`'s
+/// `no_keeper_binds_its_statement_before_keeping_it` keeps it that way. Kept
+/// for a caller whose statement someone else bound earlier.
 pub fn keep_bound_statement(
     signature: &Entity,
     identity: &Entity,
@@ -509,6 +514,11 @@ pub fn keep_ahead_via(
 /// signature that is not carried is not an error — it may already be kept, or
 /// be fetched later. **The event that ends the authority releases `effect`**
 /// ([`Retentions::release`]); a link another effect retains stays held.
+///
+/// ⛔ **Call it BEFORE binding the authority** (companion DRAFT 9 item 6:
+/// retain, keep, bind, release), with `effect` the authority's generation
+/// from [`Retentions::begin_bound`] — so the binding's commit, and any later
+/// write that unbinds or replaces it, ends the retention.
 pub fn keep_chain(
     chain: &[Entity],
     included: &std::collections::HashMap<Hash, Entity>,

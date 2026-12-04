@@ -224,25 +224,29 @@ pub fn startup_role_assignment(
         qualified_prefix,
         path_role_derived_token(context, &assignee_segment, &hex_segment(&cap_hash))
     );
-    location_index.set(&cap_path, cap_hash);
     // V7 §3.5 (v7.44 MUST): the startup L0 role-derived cap is a
     // transportable chain root (ROLE PR-1) — bind its signature at the
     // invariant pointer path (sole canonical location; no sibling), **through
     // S-10's choke point** so the rule reaches this site too.
-    if entity_handler::keep_bound_statement(
+    //
+    // ⛔ **Retain, keep, bind, release** (companion DRAFT 9 items 6 and 25):
+    // kept BEFORE the cap binds — `window` holds it until the binding does.
+    let window = entity_store::Retentions::new();
+    let (kept, _effect) = entity_handler::keep_ahead(
         &sig_entity_for_bind,
         &keypair
             .peer_entity()
             .map_err(|e| StartupError::Store(e.to_string()))?,
         content_store.as_ref(),
         location_index.as_ref(),
-    )
-    .is_err()
-    {
+        &window,
+    );
+    if kept.is_err() {
         return Err(StartupError::Store(
             "role-derived cap signature did not verify at bind (S-10)".into(),
         ));
     }
+    location_index.set(&cap_path, cap_hash);
 
     // SI-5 v1.6: write the linkage entity at the sibling subtree.
     let link = RoleDerivedTokenLinkData {

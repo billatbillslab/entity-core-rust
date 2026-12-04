@@ -2307,11 +2307,49 @@ mod policy_tests {
         assert!(resolve_grants(&deps, &connecting).is_none());
     }
 
-    #[test]
-    fn recognize_on_attest_positive_returns_role_grants() {
+    /// Real keys for the recognition rows: a 2-of-3 quorum bound at its
+    /// canonical path, a controller and a connecting agent — and QUORUM's
+    /// attesting verifier installed on the index, as `QuorumHandler::new`
+    /// does at a peer (item 26).
+    struct Signed {
+        cs: Arc<dyn ContentStore>,
+        li: Arc<dyn LocationIndex>,
+        idx: Arc<AttestationIndex>,
+        deps: PolicyResolverDeps,
+        quorum: Hash,
+        members: Vec<Keypair>,
+        controller: Keypair,
+        agent: Keypair,
+    }
+
+    fn signed_fixture() -> Signed {
         let (_h, cs, li, pid, _ih) = fixture();
-        let quorum_id = Hash::compute("system/quorum", b"quorum-A");
-        put_peer_config_with_quorum(&cs, &li, &pid, quorum_id);
+        let identity = |seed: u8| {
+            let kp = Keypair::from_seed([seed; 32]);
+            cs.put(kp.peer_entity().unwrap()).unwrap();
+            kp
+        };
+        let members: Vec<Keypair> = (1..=3).map(identity).collect();
+        let controller = identity(20);
+        let agent = identity(30);
+        let q = entity_quorum::QuorumData {
+            signers: members
+                .iter()
+                .map(|k| k.peer_entity().unwrap().content_hash)
+                .collect(),
+            threshold: 2,
+            signer_resolution: None,
+            name: None,
+            metadata: None,
+        };
+        let qe = q.to_entity().unwrap();
+        let quorum = qe.content_hash;
+        cs.put(qe).unwrap();
+        li.set(
+            &format!("/{}/{}", pid, entity_quorum::path_quorum(&quorum)),
+            quorum,
+        );
+        put_peer_config_with_quorum(&cs, &li, &pid, quorum);
         put_role_definition(&cs, &li, &pid, "public", "guest", guest_grants());
         put_policy(
             &cs,
@@ -2324,15 +2362,133 @@ mod policy_tests {
                 identity_required: true,
             },
         );
+        let (deps, idx) = make_deps(cs.clone(), li.clone(), pid);
+        entity_quorum::register_attesting_verifier(
+            &idx,
+            entity_quorum::ResolverRegistry::new(),
+            Arc::new(entity_quorum::SignerSetCache::new()),
+        );
+        Signed {
+            cs,
+            li,
+            idx,
+            deps,
+            quorum,
+            members,
+            controller,
+            agent,
+        }
+    }
 
-        let controller_hash = Hash::compute("system/peer", b"controller");
-        let connecting = Hash::compute("system/peer", b"connecting-agent");
-        let (deps, idx) = make_deps(cs.clone(), li.clone(), pid.clone());
-        put_identity_cert(&cs, &idx, quorum_id, controller_hash, "controller");
-        put_identity_cert(&cs, &idx, controller_hash, connecting, "agent");
+    impl Signed {
+        fn hash(kp: &Keypair) -> Hash {
+            kp.peer_entity().unwrap().content_hash
+        }
 
-        let grants = resolve_grants(&deps, &connecting).unwrap();
+        fn sign(&self, target: &Hash, by: &[&Keypair]) {
+            for kp in by {
+                let sig = entity_types::SignatureData {
+                    target: *target,
+                    signer: Self::hash(kp),
+                    signature: kp.sign(&target.to_bytes()).to_vec(),
+                };
+                let e = sig.to_entity().unwrap();
+                let h = e.content_hash;
+                self.cs.put(e).unwrap();
+                self.li
+                    .set(&invariant_signature_path(kp.peer_id().as_str(), target), h);
+            }
+        }
+
+        fn revoke(&self, target: Hash, by: &[&Keypair]) {
+            let att = AttestationData {
+                attesting: self.quorum,
+                attested: target,
+                properties: vec![(
+                    ciborium::Value::Text("kind".into()),
+                    ciborium::Value::Text(entity_attestation::KIND_REVOCATION.into()),
+                )],
+                supersedes: None,
+                not_before: None,
+                expires_at: None,
+            };
+            let e = att.to_entity().unwrap();
+            let h = e.content_hash;
+            self.cs.put(e).unwrap();
+            self.idx.insert(h, att);
+            self.sign(&h, by);
+        }
+
+        fn recognized(&self) -> bool {
+            resolve_grants(&self.deps, &Self::hash(&self.agent)).is_some()
+        }
+    }
+
+    #[test]
+    fn recognize_on_attest_positive_returns_role_grants() {
+        let f = signed_fixture();
+        let ctrl = Signed::hash(&f.controller);
+        let ccert = put_identity_cert(&f.cs, &f.idx, f.quorum, ctrl, "controller");
+        f.sign(&ccert, &[&f.members[0], &f.members[1]]);
+        let acert = put_identity_cert(&f.cs, &f.idx, ctrl, Signed::hash(&f.agent), "agent");
+        f.sign(&acert, &[&f.controller]);
+        let grants = resolve_grants(&f.deps, &Signed::hash(&f.agent)).unwrap();
         assert_eq!(grants, guest_grants());
+    }
+
+    /// ⛔ go `-11-02-b` §3a (`role_recognition_counts_only_signed_certs`):
+    /// an UNSIGNED agent cert under a genuine controller recognized the
+    /// connecting peer and bypassed `identity_required` (ROLE §4.7 says
+    /// *signed*). This row's positive twin passed on two unsigned certs.
+    #[test]
+    fn recognition_refuses_an_unsigned_agent_cert() {
+        let f = signed_fixture();
+        let ctrl = Signed::hash(&f.controller);
+        let ccert = put_identity_cert(&f.cs, &f.idx, f.quorum, ctrl, "controller");
+        f.sign(&ccert, &[&f.members[0], &f.members[1]]);
+        put_identity_cert(&f.cs, &f.idx, ctrl, Signed::hash(&f.agent), "agent");
+        assert!(
+            !f.recognized(),
+            "an unsigned agent cert recognized the peer"
+        );
+    }
+
+    /// The same, one link up: an unsigned controller cert from the trusted
+    /// quorum, and a genuinely signed agent cert under it.
+    #[test]
+    fn recognition_refuses_an_unsigned_controller_cert() {
+        let f = signed_fixture();
+        let ctrl = Signed::hash(&f.controller);
+        put_identity_cert(&f.cs, &f.idx, f.quorum, ctrl, "controller");
+        let acert = put_identity_cert(&f.cs, &f.idx, ctrl, Signed::hash(&f.agent), "agent");
+        f.sign(&acert, &[&f.controller]);
+        assert!(
+            !f.recognized(),
+            "an unsigned controller cert recognized the peer"
+        );
+    }
+
+    /// ⛔ **S-34** (go `-10-29-d` §3; companion §4 *a quorum's revocation
+    /// counts at every reader*): a 2-of-3 quorum revokes the controller cert
+    /// with 2 signatures → the agent is not recognized. This reader's
+    /// liveness was the single-sig default, which counted no K-of-N
+    /// revocation; item 26 fixes the default, not ROLE. Control: K − 1 → the
+    /// cert stays live and the agent is recognized.
+    #[test]
+    fn a_quorums_revocation_of_the_controller_counts_at_recognition() {
+        let f = signed_fixture();
+        let ctrl = Signed::hash(&f.controller);
+        let ccert = put_identity_cert(&f.cs, &f.idx, f.quorum, ctrl, "controller");
+        f.sign(&ccert, &[&f.members[0], &f.members[1]]);
+        let acert = put_identity_cert(&f.cs, &f.idx, ctrl, Signed::hash(&f.agent), "agent");
+        f.sign(&acert, &[&f.controller]);
+        f.revoke(ccert, &[&f.members[2]]);
+        assert!(f.recognized(), "control: K − 1 signatures revoke nothing");
+        f.revoke(ccert, &[&f.members[0], &f.members[1]]);
+        assert!(
+            !f.recognized(),
+            "a K-of-N revocation of the controller cert"
+        );
     }
 
     #[test]

@@ -117,3 +117,65 @@ from here.** Memory is where a finding waits while it is still only prose.
   green, verified in a second run with row 1's assert neutered. The skip keys on the answer's
   **verified signer**, never on the session alone, so a third party cannot deposit an answer to
   suppress a live offer.
+
+## The quorum resolution bound is THREAD-LOCAL, and that is safe only because every hop is synchronous
+
+*(2026-11-02, companion DRAFT 11 item 29.)* `entity_quorum::bound` carries the resolution
+depth and the in-progress set through every verifier, resolver and liveness check reached from
+one top-level read. It is a `thread_local!`, scoped to the outermost resolution on the stack, so
+a nested context **cannot** restart it by being built fresh. Restarting it was the defect: go's
+peer died of a stack overflow on one unsigned attestation, and our double plant (entitlement and
+bound both removed) reproduced it as `has overflowed its stack`.
+
+⛔ **It holds only while nothing between a reader and the resolutions it causes awaits.** An
+`.await` inside would split one top-level call across tasks that share a thread, so frames from
+another task read as *in progress* (false voids) or a resumed task finds its frames gone.
+**Enforcement is the types:** `ResolverFn`, `AttestingClaimsFn`, `AttestingVerifyFn` and the
+`resolve` closure of `bound::resolve_member` are all synchronous `Fn`, so an `await` cannot be
+written inside them. Keep them that way. An async verifier is a redesign that passes the bound
+in the context, not a signature change.
+
+## A retention's lifetime is its authority's BINDING, not its operation
+
+- **A retention named by the handler's own end operation outlives every OTHER way the authority
+  stops being bound — and a name keyed only by path cannot tell a replacement from a re-install.**
+  *(Bit us once: companion DRAFT 9 item 6, S-35, 2026-11-02; go's
+  `security.signature_keep_released_when_its_{binding_is_removed,authority_is_replaced}` were
+  red here while every same-side row was green.)* DRAFT 8's model released only at
+  `uninstall`/`unsubscribe`/`abandon`, under `effect_at(kind, path)`, and `retain` *extended*
+  an existing effect — so a plain `tree:put` removal released nothing, and a re-install or a
+  SUBSCRIPTION renewal under a new chain kept the old chain held forever. **Mechanism now:** one
+  generation per `(path, authority)` (`Retentions::begin_bound`), begun BEFORE the bind; the
+  binding's commit (`BoundRetention::bound`) and the peer's commit observer
+  (`entity_store::RetentionEndHook`, registered FIRST so a halting hook cannot skip it) end every
+  generation at the path except the one naming the authority now bound, read by the extension's
+  registered reader (`register_authority`) — **never by the bound entity's hash**, or a frozen
+  subgraph or a decremented `remaining_executions` would release a chain still relied on.
+  **Enforcement:** `extensions/compute`'s `a_plain_removal_…`, `a_replacement_releases_…`,
+  `a_frozen_rebinding_…`; `extensions/subscription`'s `a_renewal_releases_…`;
+  `extensions/continuation`'s `a_continuation_retention_…`. Mutations RUN 2026-11-02: hook
+  disabled → removal rows red only (wire too); one effect per path → replacement red only (wire
+  too); authority = entity hash → frozen row red only. ⚠ **A new stored-authority keeper owes a
+  reader AND `begin_bound`**; one that retains under a bare `effect_at` is the DRAFT 8 shape.
+- **The order is retain, keep, bind — and `keep_bound_statement` is the reversed one.** Every
+  keeper of this peer's own statements called it after binding; all now `keep_ahead` under a local
+  window and bind after. Gate: `signature_bind_sites.rs`'s
+  `no_keeper_binds_its_statement_before_keeping_it` (no call site outside `signature.rs`).
+
+## A sync keeper runs BEFORE the merge has bound what selects its set
+
+- ⛔ **`tree:merge` binds a sync's entities one path at a time, so a pre-bind keeper can run
+  before the merge binds the quorum entity or the predecessor event that decides WHOSE signatures
+  it keeps.** *(2026-11-02, companion DRAFT 12 item 34; candidate.)* `PreBindHook`s run inside
+  `set_with_context_carrying`, while the path is still unbound: that is the rule (retain, keep,
+  bind, release). But a keeper that resolves its entitled set from bound state alone
+  (`load_quorum`, the attestation index) gets nothing, or the wrong set, for a statement whose
+  quorum or predecessor arrived in the same merge. It then keeps no signature a reader counts, and
+  the synced update silently never takes effect. **The fix is local to SELECTION:**
+  `entitled_signers_arriving` also reads the arriving entity from the content store by hash.
+  ⚠ **Never widen a verifier that way:** `keep` verifies every signature it stores, and readers
+  judge over bound state only. A verifier that read unbound content would let anyone's stored but
+  unbound event name the set. **Enforcement:** the wrapper half is gated
+  (`core/store/tests/carrying_write_delegation.rs`). The selection half is
+  `item_34_a_sync_carrying_the_quorum_and_its_chain_keeps_in_any_bind_order`: Q, U1 and U2 in
+  one sync, bound U2 → U1 → Q. It goes red with selection from bound state only, measured.

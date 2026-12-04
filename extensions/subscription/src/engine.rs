@@ -217,13 +217,33 @@ pub struct Engine {
     /// once per outcome (Ok or Err).
     deliver_hooks: RwLock<Vec<(String, DeliverHookFn)>>,
     /// The peer's declared retentions (companion DRAFT 8 item 20): a
-    /// subscription retains its `deliver_token`'s chain under
-    /// [`subscription_effect`], and every end §3 gives it releases the
-    /// effect — `unsubscribe`, or [`Engine::terminate_subscription`].
+    /// subscription retains its `deliver_token`'s chain under its
+    /// bound-authority generation at the subscription's path
+    /// ([`delivery_authority`]), and the retention ends when that authority
+    /// is no longer bound there (DRAFT 9 item 6) — `unsubscribe`,
+    /// [`Engine::terminate_subscription`], a plain `tree:put` removal, or a
+    /// renewal that replaces the token.
     retentions: Arc<entity_store::Retentions>,
 }
 
-/// The effect a subscription retains its `deliver_token` chain under.
+/// The authority a `system/subscription` binds: its `deliver_token`. A
+/// renewal that keeps the token binds the same authority and releases none
+/// of its chain; one that replaces it releases what the new chain does not
+/// hold (companion DRAFT 9/10 item 6).
+pub fn delivery_authority(entity: &Entity) -> Option<String> {
+    crate::decode_subscription_entity(entity)
+        .map(|d| format!("subscription:{}", d.deliver_token.to_hex()))
+}
+
+fn registered(retentions: Arc<entity_store::Retentions>) -> Arc<entity_store::Retentions> {
+    retentions.register_authority("subscription", Arc::new(delivery_authority));
+    retentions
+}
+
+/// The effect a subscription retained its `deliver_token` chain under before
+/// companion DRAFT 9. ⚠ No longer retained into: a subscription's effect is
+/// its bound-authority generation ([`entity_store::bound_effect`] of its path
+/// and [`delivery_authority`]).
 pub fn subscription_effect(local_peer_id: &str, subscription_id: &str) -> String {
     entity_store::effect_at(
         "subscription",
@@ -264,13 +284,13 @@ impl Engine {
             delivery_rxs: Mutex::new(Some(delivery_rxs)),
             emit_hooks: RwLock::new(Vec::new()),
             deliver_hooks: RwLock::new(Vec::new()),
-            retentions: Arc::new(entity_store::Retentions::new()),
+            retentions: registered(Arc::new(entity_store::Retentions::new())),
         }
     }
 
     /// Share the peer's declared retentions (see the field).
     pub fn with_retentions(mut self, retentions: Arc<entity_store::Retentions>) -> Self {
-        self.retentions = retentions;
+        self.retentions = registered(retentions);
         self
     }
 
@@ -873,9 +893,8 @@ impl Engine {
         let path = format!("/{}/system/subscription/{}", self.local_peer_id, id);
         self.location_index.remove(&path);
         // An end §3 gives the subscription: its authority ends, and so does
-        // the retention of its chain (companion item 20).
-        self.retentions
-            .release(&subscription_effect(&self.local_peer_id, id));
+        // the retention of its chain (companion item 20), after the unbinding.
+        self.retentions.release_bound_at(&path);
     }
 }
 

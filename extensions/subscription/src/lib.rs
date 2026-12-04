@@ -467,17 +467,11 @@ impl SubscriptionHandler {
             include_payload: sub_req.include_payload,
         };
 
-        // Store subscription entity
         let sub_entity = encode_subscription_entity(&sub_data)?;
-        let hash = self
-            .content_store
-            .put(sub_entity)
-            .map_err(|e| HandlerError::Internal(e.to_string()))?;
         let sub_path = format!(
             "/{}/system/subscription/{}",
             self.local_peer_id, subscription_id
         );
-        self.location_index.set(&sub_path, hash);
 
         // Store delivery token entity
         self.content_store
@@ -494,20 +488,42 @@ impl SubscriptionHandler {
         // subscription's effect and each link's granter signature is kept,
         // with its identity, through `keep`; `unsubscribe` and
         // `terminate_subscription` release it.
+        //
+        // ⛔ **Retain, keep, bind, release** (companion DRAFT 9 item 6): the
+        // chain is kept under this subscription's generation BEFORE the
+        // subscription binds, so the first delivery the binding makes
+        // possible finds it kept.
+        let retentions = self.engine.retentions().clone();
+        let generation = retentions.begin_bound(
+            &sub_path,
+            &engine::delivery_authority(&sub_entity).ok_or_else(|| {
+                HandlerError::Internal("subscribe: the subscription names no authority".into())
+            })?,
+        );
         let mut chain = vec![token_entity.clone()];
         chain.extend(auth_chain);
         if let Err(entity_handler::KeepRefusal::Internal(e)) = entity_handler::keep_chain(
             &chain,
             &ctx.included,
-            &engine::subscription_effect(&self.local_peer_id, &subscription_id),
+            generation.effect(),
             self.content_store.as_ref(),
             self.location_index.as_ref(),
-            self.engine.retentions(),
+            &retentions,
         ) {
+            generation.abandon(self.location_index.as_ref(), self.content_store.as_ref());
             return Err(HandlerError::Internal(format!(
                 "subscribe: keep the deliver_token's chain: {e}"
             )));
         }
+        let hash = match self.content_store.put(sub_entity) {
+            Ok(h) => h,
+            Err(e) => {
+                generation.abandon(self.location_index.as_ref(), self.content_store.as_ref());
+                return Err(HandlerError::Internal(e.to_string()));
+            }
+        };
+        self.location_index.set(&sub_path, hash);
+        generation.bound();
 
         // Register in engine
         self.engine.register(sub_data);
@@ -679,12 +695,14 @@ impl SubscriptionHandler {
         // Remove from engine (may already be absent if terminated)
         self.engine.remove(existing_id);
 
-        // Remove old entity from tree
+        // ⛔ The old binding is REPLACED below, not removed first: a removal
+        // ends the subscription's authority, and with it the retention of the
+        // chain the renewal may still rely on (companion DRAFT 9 item 6 — the
+        // release follows the replacing write, per target).
         let sub_path = format!(
             "/{}/system/subscription/{}",
             self.local_peer_id, existing_id
         );
-        self.location_index.remove(&sub_path);
 
         // Build updated subscription data (use caller's pattern/author directly)
         let sub_data = SubscriptionData {
@@ -703,18 +721,21 @@ impl SubscriptionHandler {
             include_payload: sub_req.include_payload,
         };
 
-        // Store updated entity
         let sub_entity = encode_subscription_entity(&sub_data)?;
-        let hash = self
-            .content_store
-            .put(sub_entity)
-            .map_err(|e| HandlerError::Internal(e.to_string()))?;
-        self.location_index.set(&sub_path, hash);
 
-        // The renewed token and its chain: retained under the SAME
-        // subscription's effect (a renewal extends it, never releases first),
-        // with each link's granter signature kept through `keep` (companion
-        // item 20). This stored every carried entity in the content store.
+        // The renewed token and its chain: retained under the renewal's
+        // generation — the SAME one when the token is unchanged — with each
+        // link's granter signature kept through `keep` (companion item 20),
+        // BEFORE the renewed subscription binds (retain, keep, bind, release).
+        // The binding's commit ends the replaced token's generation; a link
+        // both chains hold stays held.
+        let retentions = self.engine.retentions().clone();
+        let generation = retentions.begin_bound(
+            &sub_path,
+            &engine::delivery_authority(&sub_entity).ok_or_else(|| {
+                HandlerError::Internal("renew: the subscription names no authority".into())
+            })?,
+        );
         self.content_store
             .put(token_entity.clone())
             .map_err(|e| HandlerError::Internal(e.to_string()))?;
@@ -730,15 +751,25 @@ impl SubscriptionHandler {
         if let Err(entity_handler::KeepRefusal::Internal(e)) = entity_handler::keep_chain(
             &renewed_chain,
             included,
-            &engine::subscription_effect(&self.local_peer_id, existing_id),
+            generation.effect(),
             self.content_store.as_ref(),
             self.location_index.as_ref(),
-            self.engine.retentions(),
+            &retentions,
         ) {
+            generation.abandon(self.location_index.as_ref(), self.content_store.as_ref());
             return Err(HandlerError::Internal(format!(
                 "renew: keep the deliver_token's chain: {e}"
             )));
         }
+        let hash = match self.content_store.put(sub_entity) {
+            Ok(h) => h,
+            Err(e) => {
+                generation.abandon(self.location_index.as_ref(), self.content_store.as_ref());
+                return Err(HandlerError::Internal(e.to_string()));
+            }
+        };
+        self.location_index.set(&sub_path, hash);
+        generation.bound();
 
         // Re-register in engine
         self.engine.register(sub_data);
@@ -816,13 +847,9 @@ impl SubscriptionHandler {
         self.location_index.remove(&sub_path);
         self.engine.remove(&subscription_id);
         // `unsubscribe` ends the subscription's authority: release its chain's
-        // retention (companion item 20). A link another effect retains stays.
-        self.engine
-            .retentions()
-            .release(&engine::subscription_effect(
-                &self.local_peer_id,
-                &subscription_id,
-            ));
+        // retention (companion item 20), after the unbinding. A link another
+        // effect retains stays.
+        self.engine.retentions().release_bound_at(&sub_path);
 
         let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
             entity_ecf::text("removed"),
@@ -1978,6 +2005,155 @@ mod tests {
             is_external: false,
             reactive_trigger: false,
         }
+    }
+
+    /// A deliver token granted by a real key, distinguished by `tag`, and its
+    /// granter signature.
+    fn signed_delivery_token(
+        kp: &entity_crypto::Keypair,
+        granter: &Entity,
+        grantee: Hash,
+        tag: u64,
+    ) -> (Entity, Entity) {
+        let token = entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: vec![entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(vec!["*".into()]),
+                resources: entity_capability::PathScope::new(vec!["*".into()]),
+                operations: entity_capability::IdScope::new(vec!["*".into()]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            }],
+            granter: entity_capability::Granter::Single(granter.content_hash),
+            grantee,
+            parent: None,
+            created_at: tag,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+        }
+        .to_entity()
+        .unwrap();
+        let sig = entity_types::SignatureData {
+            target: token.content_hash,
+            signer: granter.content_hash,
+            signature: kp.sign(&token.content_hash.to_bytes()).to_vec(),
+        }
+        .to_entity()
+        .unwrap();
+        (token, sig)
+    }
+
+    /// ⛔ **A renewal REPLACES the subscription's authority, and the release
+    /// follows it, per target** (companion DRAFT 9 item 6: *"Without this,
+    /// every SUBSCRIPTION renewal adds a chain and none is released"*). A
+    /// renewal under a new token releases the old one; a renewal under the
+    /// SAME token is a rebinding that keeps its chain; `unsubscribe` ends it.
+    #[tokio::test]
+    async fn a_renewal_releases_the_replaced_token_and_unsubscribe_releases_the_rest() {
+        let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let retentions = Arc::new(entity_store::Retentions::new());
+        let engine = Arc::new(
+            Engine::new(store.clone(), index.clone(), test_peer_id())
+                .with_retentions(retentions.clone()),
+        );
+        let handler = SubscriptionHandler::new(
+            engine.clone(),
+            store.clone(),
+            index.clone(),
+            test_peer_id(),
+            Hash::zero(),
+        );
+        let kp = entity_crypto::Keypair::from_seed([0x31; 32]);
+        let granter = kp.peer_entity().unwrap();
+        // The subscriber is the deliver token's granter (§3.1a in-chain check).
+        let author = granter.content_hash;
+        let keep = |sig: &Entity| {
+            entity_handler::keep_with_identity(
+                sig,
+                &granter,
+                store.as_ref(),
+                index.as_ref(),
+                &retentions,
+            )
+        };
+        let subscribe = |token: &Entity, sig: &Entity| {
+            let included: std::collections::HashMap<Hash, Entity> = [
+                (token.content_hash, token.clone()),
+                (sig.content_hash, sig.clone()),
+                (granter.content_hash, granter.clone()),
+            ]
+            .into();
+            let mut ctx = make_subscribe_ctx(author, token.content_hash, "user/inbox", included);
+            arm_as_wire_caller(
+                &mut ctx,
+                make_caller_token(
+                    author,
+                    author,
+                    &["subscribe", "unsubscribe"],
+                    &["system/subscription"],
+                ),
+            );
+            ctx
+        };
+
+        let (t1, s1) = signed_delivery_token(&kp, &granter, author, 1);
+        let r = handler.handle(&subscribe(&t1, &s1)).await.unwrap();
+        assert_eq!(
+            r.status,
+            STATUS_OK,
+            "subscribe: {:?}",
+            ciborium::from_reader::<ciborium::Value, _>(r.result.data.as_slice())
+        );
+        assert!(keep(&s1).is_ok(), "the subscription retains its token");
+
+        let (t2, s2) = signed_delivery_token(&kp, &granter, author, 2);
+        let r = handler.handle(&subscribe(&t2, &s2)).await.unwrap();
+        assert_eq!(r.status, STATUS_OK, "renew under a new token");
+        assert_eq!(
+            keep(&s1).unwrap_err(),
+            entity_handler::KeepRefusal::TargetNotHeld,
+            "the replaced token's retention outlived the renewal that replaced it"
+        );
+        assert!(keep(&s2).is_ok(), "the renewed token is held");
+
+        let r = handler.handle(&subscribe(&t2, &s2)).await.unwrap();
+        assert_eq!(r.status, STATUS_OK, "renew under the same token");
+        assert!(
+            keep(&s2).is_ok(),
+            "a renewal that keeps its token released it"
+        );
+
+        let id = index
+            .list(&format!("/{}/system/subscription/", test_peer_id()))
+            .into_iter()
+            .next()
+            .expect("one subscription")
+            .path
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .to_string();
+        let mut un = subscribe(&t2, &s2);
+        un.operation = "unsubscribe".into();
+        un.params = Entity::new(
+            "system/subscription/unsubscribe-request",
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
+                entity_ecf::text("subscription_id"),
+                entity_ecf::text(&id),
+            )])),
+        )
+        .unwrap();
+        let r = handler.handle(&un).await.unwrap();
+        assert_eq!(r.status, STATUS_OK, "the unsubscribe answers 200");
+        assert_eq!(
+            keep(&s2).unwrap_err(),
+            entity_handler::KeepRefusal::TargetNotHeld,
+            "unsubscribe ends the retention"
+        );
     }
 
     #[test]

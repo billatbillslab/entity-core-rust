@@ -481,27 +481,34 @@ impl IdentityHandler {
             "system/capability/grants/identity/peer-to-controller/{}",
             entity_attestation::hex_segment(controller_peer)
         ));
-        self.location_index.set(&cap_path, cap_hash);
         // EXTENSION-IDENTITY v3.6 (I-7): the granter's self-signature at the
         // V7 invariant pointer `/{granter_peer_id}/system/signature/{hex}` —
         // ⛔ **through `keep`** (post-`0.8.3.30` C §2 item 3c; companion item
         // 6: an extension stores a signature at a pointer only through `keep`,
         // its own included). This was a raw `location_index.set` at a
         // `format!`-built path, which `signature_bind_sites.rs`'s detector
-        // could not see. The cap is bound just above, so it is held.
+        // could not see.
+        //
+        // ⛔ **Retain, keep, bind, release** (companion DRAFT 9 item 6): kept
+        // BEFORE the cap binds, the cap held until then by `window`; the
+        // binding below then holds it. Bound first, the cap was reachable at
+        // its path before its signature was.
         let identity = self.keypair.peer_entity().map_err(|e| e.to_string())?;
-        entity_handler::keep_bound_statement(
+        let window = entity_store::Retentions::new();
+        let (kept, _effect) = entity_handler::keep_ahead(
             &sig_entity,
             &identity,
             self.content_store.as_ref(),
             self.location_index.as_ref(),
-        )
-        .map_err(|r| {
+            &window,
+        );
+        kept.map_err(|r| {
             format!(
                 "peer-to-controller cap signature was not kept: {}",
                 r.message()
             )
         })?;
+        self.location_index.set(&cap_path, cap_hash);
         Ok(cap_hash)
     }
 }

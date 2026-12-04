@@ -83,10 +83,40 @@ pub struct ComputeHandler {
     engine: Option<Arc<engine::ComputeEngine>>,
     /// The peer's declared retentions (companion DRAFT 8 item 20): install
     /// retains the installation grant's chain and every static-literal chain
-    /// under `compute/install:{subgraph path}`, and §3.4 uninstall releases
-    /// it. Shared with the peer's `system/signature` handler via
-    /// [`Self::with_retentions`].
+    /// under its bound-authority generation at the subgraph path
+    /// ([`installation_authority`]), and the retention ends when that
+    /// authority is no longer bound there (DRAFT 9 item 6): §3.4 uninstall, a
+    /// plain `tree:put` removal, or a replacement. Shared with the peer's
+    /// `system/signature` handler via [`Self::with_retentions`].
     retentions: Arc<entity_store::Retentions>,
+}
+
+/// The authority a `system/compute/subgraph` binds — its installation grant
+/// and the expression whose embedded capabilities it keeps. A rebinding that
+/// changes only `status` (a frozen subgraph) binds the same authority, and so
+/// releases nothing (companion DRAFT 10 item 6).
+fn installation_authority(entity: &Entity) -> Option<String> {
+    if entity.entity_type != TYPE_SUBGRAPH {
+        return None;
+    }
+    let Some(Value::Map(fields)) = decode_data(entity) else {
+        return None;
+    };
+    let field = |name: &str| {
+        fields.iter().find_map(|(k, v)| match (k, v) {
+            (Value::Text(t), Value::Bytes(b)) if t == name => Some(hex_of(b)),
+            _ => None,
+        })
+    };
+    Some(format!(
+        "compute:{}/{}",
+        field("installation_grant")?,
+        field("root_expression")?
+    ))
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl ComputeHandler {
@@ -102,20 +132,22 @@ impl ComputeHandler {
             local_peer_id,
             qualified_pattern,
             engine: None,
-            retentions: Arc::new(entity_store::Retentions::new()),
+            retentions: Self::registered(Arc::new(entity_store::Retentions::new())),
         }
     }
 
     /// Share the peer's declared retentions (see the field).
     pub fn with_retentions(mut self, retentions: Arc<entity_store::Retentions>) -> Self {
-        self.retentions = retentions;
+        self.retentions = Self::registered(retentions);
         self
     }
 
-    /// The effect an installation at `qualified_subgraph` retains its
-    /// authority's chains under.
-    fn install_effect(qualified_subgraph: &str) -> String {
-        entity_store::effect_at("compute/install", qualified_subgraph)
+    /// `retentions`, told which authority a subgraph binds — so the commit
+    /// observer can end an installation's retention at a write this handler
+    /// did not make.
+    fn registered(retentions: Arc<entity_store::Retentions>) -> Arc<entity_store::Retentions> {
+        retentions.register_authority("compute/install", Arc::new(installation_authority));
+        retentions
     }
 
     pub fn with_engine(mut self, engine: Arc<engine::ComputeEngine>) -> Self {
@@ -680,12 +712,7 @@ impl ComputeHandler {
         let metadata_entity = Entity::new(TYPE_SUBGRAPH, entity_ecf::to_ecf(&metadata_data))
             .expect("subgraph metadata entity");
 
-        let metadata_hash = self
-            .content_store
-            .put(metadata_entity)
-            .expect("store metadata");
         let qualified_subgraph = eval::qualify_path(&subgraph_path, &self.local_peer_id);
-        self.location_index.set(&qualified_subgraph, metadata_hash);
 
         // ⛔ **Stored authority keeps its chain** (companion DRAFT 8 item 20:
         // *"COMPUTE §3.3 stores only the leaf … and §7.2 re-evaluation
@@ -695,6 +722,17 @@ impl ComputeHandler {
         // this request's `included`, then the store) and every static-literal
         // chain are retained under this installation's effect, and each link's
         // granter signature carried here is kept through `keep`.
+        //
+        // ⛔ **Retain, keep, bind, release** (companion DRAFT 9 item 6). The
+        // generation is this authority's at this path, begun BEFORE the
+        // subgraph binds, so a re-evaluation the binding triggers finds the
+        // chain kept. The binding's commit ends every other generation at
+        // the path — the replaced installation's — and a link this chain also
+        // holds stays held. A write that never binds releases nothing.
+        let authority = installation_authority(&metadata_entity).ok_or_else(|| {
+            HandlerError::Internal("compute install: the subgraph names no authority".into())
+        })?;
+        let generation = self.retentions.begin_bound(&qualified_subgraph, &authority);
         let mut kept_chain = static_chains;
         if let Some(leaf) = cap_hash_for_chain {
             if let Ok(chain) = entity_protocol::collect_authority_chain(&leaf, |h| {
@@ -709,15 +747,27 @@ impl ComputeHandler {
         if let Err(entity_handler::KeepRefusal::Internal(e)) = entity_handler::keep_chain(
             &kept_chain,
             &ctx.included,
-            &Self::install_effect(&qualified_subgraph),
+            generation.effect(),
             self.content_store.as_ref(),
             self.location_index.as_ref(),
             &self.retentions,
         ) {
+            generation.abandon(self.location_index.as_ref(), self.content_store.as_ref());
             return Err(HandlerError::Internal(format!(
                 "compute install: keep the installation's chain: {e}"
             )));
         }
+        let metadata_hash = match self.content_store.put(metadata_entity) {
+            Ok(h) => h,
+            Err(e) => {
+                generation.abandon(self.location_index.as_ref(), self.content_store.as_ref());
+                return Err(HandlerError::Internal(format!(
+                    "compute install: store the subgraph: {e}"
+                )));
+            }
+        };
+        self.location_index.set(&qualified_subgraph, metadata_hash);
+        generation.bound();
 
         // Phase 4: Register dependencies for reactive mode (§3.3)
         if let Some(ref engine) = self.engine {
@@ -818,8 +868,9 @@ impl ComputeHandler {
 
         self.location_index.remove(&qualified);
         // The authority ends at §3.4 uninstall: release its retention
-        // (companion item 20). A link another effect retains stays held.
-        self.retentions.release(&Self::install_effect(&qualified));
+        // (companion item 20), after the unbinding. A link another effect
+        // retains stays held.
+        self.retentions.release_bound_at(&qualified);
 
         let status_data = entity_ecf::cbor_map! {
             "status" => entity_ecf::integer(200)
@@ -2059,6 +2110,230 @@ mod entity_native_tests {
             keep().unwrap_err(),
             entity_handler::KeepRefusal::TargetNotHeld,
             "after uninstall the link is held by nothing"
+        );
+    }
+
+    /// One peer's worth of the retention model for the rows below: a
+    /// NOTIFYING tree with the commit observer the peer registers
+    /// ([`entity_store::RetentionEndHook`]), so a write this handler did not
+    /// make — a plain `tree:put` — reaches the retention the way it does on
+    /// the wire.
+    struct ReleaseFixture {
+        cs: Arc<dyn ContentStore>,
+        li: Arc<dyn LocationIndex>,
+        retentions: Arc<entity_store::Retentions>,
+        handler: ComputeHandler,
+        granter_kp: entity_crypto::Keypair,
+        granter: Entity,
+    }
+
+    impl ReleaseFixture {
+        fn new() -> Self {
+            let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+            let notifying = Arc::new(entity_store::NotifyingLocationIndex::new(
+                Arc::new(MemoryLocationIndex::new()),
+                Arc::new(|_| {}),
+            ));
+            let retentions = Arc::new(entity_store::Retentions::new());
+            notifying.register_hook(Arc::new(entity_store::RetentionEndHook::new(
+                retentions.clone(),
+                cs.clone(),
+                TEST_PID,
+            )));
+            let li: Arc<dyn LocationIndex> = notifying;
+            let expr = Entity::new(
+                "compute/lookup/tree",
+                entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+                    "path" => entity_ecf::text("app/src/doc")
+                }),
+            )
+            .unwrap();
+            let expr_h = cs.put(expr).unwrap();
+            li.set(&format!("/{}/app/work/installed", TEST_PID), expr_h);
+            let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string())
+                .with_retentions(retentions.clone());
+            let granter_kp = entity_crypto::Keypair::from_seed([0x23; 32]);
+            let granter = granter_kp.peer_entity().unwrap();
+            Self {
+                cs,
+                li,
+                retentions,
+                handler,
+                granter_kp,
+                granter,
+            }
+        }
+
+        /// A link by the fixture's granter, with `parent`, distinguished by
+        /// `tag` — and its granter signature.
+        fn link(
+            &self,
+            parent: Option<Hash>,
+            tag: u64,
+        ) -> (entity_capability::CapabilityToken, Entity, Entity) {
+            let entry = |handlers: Vec<String>, ops: Vec<String>| entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(handlers),
+                resources: entity_capability::PathScope::new(vec!["/*/*".into()]),
+                operations: entity_capability::IdScope::new(ops),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            };
+            let token = entity_capability::CapabilityToken {
+                minted_under: None,
+                grants: vec![
+                    entry(
+                        vec!["system/compute".into()],
+                        vec!["install".into(), "uninstall".into()],
+                    ),
+                    entry(vec!["system/tree".into()], vec!["get".into(), "put".into()]),
+                ],
+                granter: entity_capability::Granter::Single(self.granter.content_hash),
+                grantee: Hash::compute("test", b"grantee"),
+                parent,
+                created_at: tag,
+                expires_at: None,
+                not_before: None,
+                delegation_caveats: None,
+            };
+            let link = token.to_entity().unwrap();
+            let sig = entity_types::SignatureData {
+                target: link.content_hash,
+                signer: self.granter.content_hash,
+                signature: self.granter_kp.sign(&link.content_hash.to_bytes()).to_vec(),
+            }
+            .to_entity()
+            .unwrap();
+            (token, link, sig)
+        }
+
+        /// `compute:install` of the fixture's expression under `leaf`, with
+        /// `carried` in `included`; the bound subgraph path.
+        fn install(
+            &self,
+            leaf: &entity_capability::CapabilityToken,
+            carried: &[&Entity],
+        ) -> String {
+            let mut ctx = make_handler_context("install");
+            ctx.resource_target = Some(entity_capability::ResourceTarget {
+                targets: vec!["app/work/installed".to_string()],
+                exclude: vec![],
+            });
+            ctx.caller_capability = Some(leaf.clone());
+            for e in carried.iter().copied().chain([&self.granter]) {
+                ctx.included.insert(e.content_hash, e.clone());
+            }
+            ctx.serve_bound = Some(entity_capability::ServeBound::for_handler(
+                None,
+                &wildcard_grant(),
+            ));
+            let r = self.handler.handle_install(&ctx).unwrap();
+            assert_eq!(r.status, 200, "the install answers 200");
+            let d = decode_data(&r.result).unwrap();
+            format!("/{}/{}", TEST_PID, data_str(&d, "subgraph_path").unwrap())
+        }
+
+        /// `system/signature:keep` of `sig`, as the peer's handler runs it.
+        fn keep(&self, sig: &Entity) -> Result<entity_handler::Kept, entity_handler::KeepRefusal> {
+            entity_handler::keep_with_identity(
+                sig,
+                &self.granter,
+                self.cs.as_ref(),
+                self.li.as_ref(),
+                &self.retentions,
+            )
+        }
+    }
+
+    /// ⛔ **The binding, not the operation, ends the retention** (companion
+    /// DRAFT 9 item 6; go's
+    /// `security.signature_keep_released_when_its_binding_is_removed`). The
+    /// installation's binding removed by a plain write — no uninstall — and
+    /// `keep` of its link's signature answers `404 target_not_held`.
+    #[test]
+    fn a_plain_removal_of_the_installation_releases_its_chain() {
+        let f = ReleaseFixture::new();
+        let (l, l_ent, l_sig) = f.link(None, 1);
+        let path = f.install(&l, &[&l_ent, &l_sig]);
+        assert!(f.keep(&l_sig).is_ok(), "while installed the link is held");
+        assert!(
+            f.li.remove(&path).is_some(),
+            "a plain removal of the binding"
+        );
+        assert_eq!(
+            f.keep(&l_sig).unwrap_err(),
+            entity_handler::KeepRefusal::TargetNotHeld,
+            "the retention outlived the binding of the authority it serves"
+        );
+    }
+
+    /// ⛔ **A replacement ends the replaced authority's retention — decided
+    /// per target, AFTER the replacing write** (companion DRAFT 9 item 6; go's
+    /// `security.signature_keep_released_when_its_authority_is_replaced`). A
+    /// re-install at the same path under a link delegated from L keeps L; one
+    /// under a link unrelated to L releases it.
+    #[test]
+    fn a_replacement_releases_what_the_new_chain_does_not_hold() {
+        let f = ReleaseFixture::new();
+        let (l, l_ent, l_sig) = f.link(None, 1);
+        let first = f.install(&l, &[&l_ent, &l_sig]);
+        assert!(f.keep(&l_sig).is_ok());
+
+        let (child, child_ent, child_sig) = f.link(Some(l_ent.content_hash), 2);
+        let again = f.install(&child, &[&child_ent, &child_sig, &l_ent, &l_sig]);
+        assert_eq!(again, first, "the re-install binds the same path");
+        assert!(
+            f.keep(&l_sig).is_ok(),
+            "a link the replacing authority also retains stays held"
+        );
+
+        let (other, other_ent, other_sig) = f.link(None, 3);
+        let third = f.install(&other, &[&other_ent, &other_sig]);
+        assert_eq!(third, first);
+        assert_eq!(
+            f.keep(&l_sig).unwrap_err(),
+            entity_handler::KeepRefusal::TargetNotHeld,
+            "the replaced installation's retention outlived its binding"
+        );
+        assert_eq!(
+            f.keep(&child_sig).unwrap_err(),
+            entity_handler::KeepRefusal::TargetNotHeld,
+            "and so did the middle installation's own leaf"
+        );
+        assert!(
+            f.keep(&other_sig).is_ok(),
+            "the installation now bound holds its own"
+        );
+    }
+
+    /// ⛔ **A rebinding that changes only state releases nothing** (companion
+    /// DRAFT 10 item 6; go's `signature_keep_held_when_its_authority_is_rebound`):
+    /// the installation rebound frozen by a plain write, grant and expression
+    /// unchanged, still holds its chain. The control for the two rows above —
+    /// a peer that keyed the retention on the bound entity's hash passes those
+    /// and fails this.
+    #[test]
+    fn a_frozen_rebinding_of_the_installation_still_holds_its_chain() {
+        let f = ReleaseFixture::new();
+        let (l, l_ent, l_sig) = f.link(None, 1);
+        let path = f.install(&l, &[&l_ent, &l_sig]);
+        let bound = f.cs.get(&f.li.get(&path).unwrap()).unwrap();
+        let Some(Value::Map(mut fields)) = decode_data(&bound) else {
+            panic!("the subgraph decodes")
+        };
+        for (k, v) in fields.iter_mut() {
+            if k.as_text() == Some("status") {
+                *v = entity_ecf::text("frozen");
+            }
+        }
+        let frozen = Entity::new(TYPE_SUBGRAPH, entity_ecf::to_ecf(&Value::Map(fields))).unwrap();
+        assert_ne!(frozen.content_hash, bound.content_hash);
+        let h = f.cs.put(frozen).unwrap();
+        f.li.set(&path, h);
+        assert!(
+            f.keep(&l_sig).is_ok(),
+            "a rebinding that keeps its chain released it"
         );
     }
 

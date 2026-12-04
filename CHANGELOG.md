@@ -13,6 +13,89 @@ release. Published numbers are oracle-pinned and reproducible.
 
 Development lands on `dev`; `master` carries the last release.
 
+### Changed — signature companion DRAFT 12: a quorum's own revocation is final, `configure` ignores an unverified controller, and a forked chain is named on the wire
+
+**Breaking: yes.** On the wire: `quorum:verify` now always carries `signed_by` (§6.4 requires it;
+it was never emitted) and, on a forked chain, `reason: "quorum_chain_forked"`; an initial
+`quorum:publish` on a forked chain answers `409 quorum_chain_forked` (it bound the publish);
+`identity:configure` no longer answers `403 controller_invalid` — an unsigned controller cert is
+ignored; a synced statement's carried signatures are now kept. The
+`system/quorum/verify-result` type descriptor gains `reason?`. Additive:
+`entity_quorum::helpers::constituents_signed`, `entity_identity::validation::identity_controller_counts`.
+
+- **A quorum's revocation of its own event is final** (item 33): neither a revocation of it nor a
+  successor of it counts, and no verifier runs for one. The walk already counted it by its own
+  fields; ATTESTATION's generic liveness did not, and could answer a revoked update live again.
+- **`configure` enumerates verified controllers** (item 36): one predicate, shared with §3.6's
+  controller walk. Phase 3 is removed.
+- **A fork's answer** (item 38): a read on `quorum:verify`, a `409` on the write that needs the set.
+- **Entitlement before verification** in IDENTITY's authority-revocation step (item 29).
+- **A synced statement's signatures are kept before it binds** (item 34, item 22): `tree:merge`
+  binds carrying what the sync carried (the request's `included` and the source envelope's), and
+  QUORUM and IDENTITY keep the entitled signers' signatures from it first — for a quorum, the
+  **resolved** set. A synced identity cert or quorum update now verifies at the receiving side
+  with nothing carried; before, nothing kept its signatures at all. Additive:
+  `entity_store::{PreBindHook, PreBindRelease}`, `LocationIndex::set_with_context_carrying`
+  (defaulted), `NotifyingLocationIndex::register_pre_bind_hook`,
+  `entity_quorum::helpers::entitled_signers_arriving`, `entity_identity::sync_keeper`.
+- Not built: §6.3's *signers match the current set* on an initial publish
+  (`docs/SPEC-AMBIGUITIES.md` A-R33-1).
+
+### Changed — signature companion DRAFTs 9, 10 and 11: a quorum's statement verifies as the quorum's, its signer set is a walk over verified links, and a statement that is live is not thereby valid
+
+**Breaking: yes.** On the wire: an unsigned `quorum-update` no longer changes a quorum's signer
+set; `quorum:verify` on a forked update chain answers `200 {valid: false}`; `identity:configure`
+with no live controller answers `200` with no capabilities (was `404 no_live_controller`, a code
+no specification defines); an identity cert or role-recognition cert that does not verify no
+longer counts. In the crate surface: `QuorumError::ChainForked` is added (our error enums are
+matched exhaustively); `current_signer_set` no longer returns `ResolverDepthExceeded` or
+`ResolverCycle`, because a failing member now voids only its own slot. Additive:
+`entity_attestation::{AttestingVerifierRegistry, verify_attestation_signature_as_of}`,
+`AttestationIndex::attesting_verifiers`, `entity_quorum::{register_attesting_verifier,
+verify_as_quorum, bound}`.
+
+- **A statement is verified as its party's, by the party's kind** (item 26): single-signature for
+  a peer, and for a quorum through the one verifier QUORUM registers into ATTESTATION. A reader
+  that passes nothing now counts a quorum's K-of-N revocation; role recognition did not.
+- **The signer set is a fresh walk forward from the quorum entity** (items 27, 30): an update
+  counts only if it verifies over its predecessor's set and its predecessor counts. The walk is
+  over branches, so a chain of three updates answers its head, and a retired set that revokes
+  the update which installed it cannot roll the chain back. Nothing is cached.
+- **A statement about a quorum's own update is judged by that update's set** (item 29), the
+  entitled party is checked before any verifier runs, the resolution bound spans every hop, and
+  a member whose resolution fails contributes no signer.
+- **A fork determines no set** (item 31): two verified branches → no statement verifies as the
+  quorum.
+- **Strict Ed448, exactly** (C DRAFT 9 item 7). Verification computes the cofactorless equation
+  `[S]B = R + [k]A` with the four refusals, and no longer refuses a mixed-order public key whose
+  equation holds. All 25 of the public `ed448-strict` vectors now get their verdict; two were
+  refused before.
+- **Live is not valid.** An identity-resolved member's controller cert, and both certs role
+  recognition reads, now count only if they verify. One unsigned cert could previously make any
+  key a member's controller, or recognize a connecting peer under `identity_required`.
+
+### Changed — signature companion DRAFT 9's retention rules: a retention ends when its authority is no longer bound, and a statement is kept before it is reachable
+
+**Breaking: no.** Additive: `entity_store::{bound_effect, BoundRetention, RetentionEndHook,
+AuthorityReader}`, `Retentions::{begin_bound, register_authority, authority_of, has_bound_at,
+release_bound_except, release_bound_at, settle_bound}`, and
+`entity_subscription::engine::delivery_authority`. On the wire: `system/signature:keep` of a
+target held only by a stored authority now answers `404 target_not_held` once that authority's
+binding is removed by any write, or replaced by one whose chain no longer holds the target.
+
+- **A retention ends at its authority's binding, not only at its own operation.** A COMPUTE
+  installation, a SUBSCRIPTION and a CONTINUATION retain their chain under one generation per
+  bound authority. A plain `tree:put` removal ends it, a replacement ends the replaced
+  authority's (after the replacing write commits — a write that fails releases nothing), and a
+  rebinding that changes only state (a frozen subgraph, a decremented `remaining_executions`, a
+  renewal under the same token) releases nothing. A target two authorities retain stays held
+  until both end. A SUBSCRIPTION renewal replaces its binding instead of removing it first.
+- **Retain, keep, bind.** Every keeper of a statement this peer authors or holds now keeps its
+  signature before the binding that makes the statement reachable: attestation create,
+  the peer-to-controller capability, role-derived capabilities, handler grants (peer, SDK and
+  handler-ops), the registry holder's cache and the CLI's peer-issued binding, and the chains of
+  COMPUTE, SUBSCRIPTION and CONTINUATION. The published root already did.
+
 ### Changed — post-`0.8.3.30` C DRAFT 8 + companion DRAFT 8 + D DRAFT 1: a signature means what its math says, `keep` is the one way to store one, and a removal of nothing is `404`
 
 **Breaking: yes.** On the wire: `system/signature` loses `algorithm` (a received one is

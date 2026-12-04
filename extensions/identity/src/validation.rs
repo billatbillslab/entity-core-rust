@@ -243,17 +243,31 @@ pub fn identity_statement_verified(
         Some(Topology::Dual { signers }) => signers
             .iter()
             .all(|s| verify_specific_signer(att_hash, att, s, &actx)),
-        None => {
-            let qctx = ctx.quorum_ctx();
-            if is_quorum_id(&att.attesting, &qctx) {
-                current_signer_set(&att.attesting, &qctx).is_ok_and(|set| {
-                    verify_k_of_n_signatures(att_hash, &set.signers, set.threshold, &qctx)
-                })
-            } else {
-                verify_attestation_signature(att_hash, att, &actx)
-            }
-        }
+        // Item 26: the default verifies a statement as its party's BY KIND —
+        // K-of-N through QUORUM's registered verifier when the party is a
+        // quorum, with item 29's own-event set. This was a second statement of
+        // that rule (`current_signer_set` here), which could not see item 29.
+        None => verify_attestation_signature(att_hash, att, &actx),
     }
+}
+
+/// ⛔ **A controller candidate counts only if it VERIFIES and is live under
+/// IDENTITY's `admissible`** (companion DRAFT 12 items 35 and 36). Liveness
+/// never verifies the statement it is asked about (live is not valid), so a
+/// reader that kept what is live kept an unsigned cert.
+///
+/// **One statement of the rule, two readers:** §3.6's
+/// `walk_cert_chain_to_current_controller` and §6.0a phase 2's enumeration.
+/// Phase 2 restated it without the verify and so needed phase 3, which turned
+/// one unsigned cert into a veto over `configure` (`403 controller_invalid`,
+/// retired by item 36). Both run with the reader's `ctx`, inside the
+/// resolution bound.
+pub fn identity_controller_counts(
+    att_hash: &Hash,
+    att: &AttestationData,
+    ctx: &IdentityCtx,
+) -> bool {
+    identity_statement_verified(att_hash, att, ctx) && identity_is_live(att_hash, att, ctx)
 }
 
 /// `is_attestation_live` under IDENTITY's `admissible` (item 18 step 2).
@@ -422,9 +436,12 @@ pub fn identity_verify_cert(
     // `attesting` revoked any cert under it.
     let revs = find_revocations_for(att_hash, &actx);
     for (r_hash, r) in &revs {
-        if identity_statement_verified(r_hash, r, ctx)
+        // Entitlement FIRST (companion DRAFT 11 item 29; py `-11-02-a` §3b):
+        // a revoker that is not entitled is not a candidate, and no verifier
+        // runs for it — it can only exclude, so the order cannot admit.
+        if identity_is_authorized_revoker(&r.attesting, att_hash, att, ctx)
+            && identity_statement_verified(r_hash, r, ctx)
             && identity_is_live(r_hash, r, ctx)
-            && identity_is_authorized_revoker(&r.attesting, att_hash, att, ctx)
         {
             return Err(VerifyCertError::AuthorityRevoked);
         }
@@ -582,9 +599,17 @@ pub fn walk_cert_chain_to_current_controller(
         .into_iter()
         .filter(|(_, a)| identity_confers_function(a, "controller", ctx))
         .collect();
+    // ⛔ **A candidate counts only if it VERIFIES as the identity's
+    // statement, and only then is liveness asked** (go A-G-02a-2; companion
+    // DRAFT 3 item 15). Liveness never verifies a statement's own signature
+    // (ATTESTATION §4.3), so filtering on it alone let ONE unsigned
+    // `{attesting: I, attested: X, function: controller}` make X member I's
+    // controller in every identity-resolved group I belongs to. The verify
+    // runs inside the reader's resolution bound (`entity_quorum::bound`),
+    // which is thread-local, so it cannot restart it.
     let live: Vec<_> = confers
         .into_iter()
-        .filter(|(h, a)| identity_is_live(h, a, ctx))
+        .filter(|(h, a)| identity_controller_counts(h, a, ctx))
         .collect();
     if live.is_empty() {
         return None;

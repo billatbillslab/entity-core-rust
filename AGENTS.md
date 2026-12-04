@@ -266,14 +266,15 @@ revocation path: an unbind with no marker write.** `AUTHORIZATION-AND-CAPABILITY
 and *never displaced* are withdrawn). Read: `included` located by `target`+`signer`, a pointer
 compares **no field** (`entity_handler::signer_signed`). Store: **only through `keep`**
 (`keep_signature` and its `keep_*` entry points), over a target this peer **holds** — a binding or
-a declared `Retentions` effect, whose end event releases it. Gate `signature_bind_sites.rs`;
-⚠ its first detector missed **seven** writers (`set_with_context`, `put_at`, a `format!` path).
-⛔ **ASK OF EVERY F160 SITE: IS ANYTHING *SELECTED* BEFORE THE VERIFY RUNS?** Any-candidate
-signature loops are not enough — the pick moves one step up, and the step above a signature loop
-is the **identity** loop: one key plus one extra member is one `peer_id` under two hashes, so map
-order hands the attacker a deterministic denial. ⚠ **A third shape is neither a pick nor a reduction: *exactly one or refuse*** — our
-§4.7 check refused a frame carrying two, which is the sender choosing **denial**. Gate:
-`signature_lookup_sites.rs` (`IDENTITY_SELECTIONS` and `IDENTITY_SOLE_OF_TYPE`, both empty).
+a declared `Retentions` effect, whose end event releases it. Gate `signature_bind_sites.rs`.
+⛔ **ASK OF EVERY F160 SITE: IS ANYTHING *SELECTED* BEFORE THE VERIFY RUNS?** The step above a
+signature loop is the **identity** loop (one key, two `system/peer` hashes, map order picks); and
+*exactly one or refuse* is the sender choosing **denial**. Gate `signature_lookup_sites.rs`.
+⛔ **LIVE IS NOT VALID** (companion DRAFT 11): liveness never verifies the statement it is asked
+about, so a reader that keeps what is live keeps what nobody signed — three of ours did (a
+member's controller, ROLE's two certs). Verify it as its party's (`verify_attestation_signature`:
+single-sig for a peer, QUORUM's registered verifier for a quorum, item 26). Gate
+`liveness_is_not_validity.rs`; build the positive row on signed fixtures.
 
 ⛔ **A RECORD IS BOUND ONLY WHEN ITS LIFETIME IS KNOWN HERE, ELSE THE REVOKE IS REFUSED** — S-7
 rev 10; else **`404

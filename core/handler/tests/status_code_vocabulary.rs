@@ -126,6 +126,14 @@ const RETIRED: &[(&str, &str)] = &[
     // for the codes it allocated** — a status enum is where they survive,
     // because nothing drives a refusal that has no producer and every test
     // stays green.
+    // Retired for a RULING, as the three above: `configure` with no live
+    // controller is `200`, no caps (companion DRAFT 10 item 28), and the
+    // spelling had no specification home either.
+    // Retired for a ruling too, and the same rule applied once more: an
+    // unverified controller is ignored, never fatal (companion DRAFT 12 item
+    // 36). Phase 3 was its only producer and is removed.
+    ("controller_invalid", "companion DRAFT 12 item 36: §6.0a phase 3 is removed and the code retired; an unverified controller cert is ignored by phase 2"),
+    ("no_live_controller", "companion DRAFT 10 item 28: no live controller is 200 with no caps (IDENTITY §6.0a); defined in no specification"),
     ("peer_revoked", "S-9 allocated it and revision 12 withdrew S-9; defined in no specification since. `ProtocolError::PeerRevoked` is deleted with it"),
     ("invalid_peer_pattern", "§4.7 forbids minting it — a synonym of `invalid_request` (P-8)"),
     ("unknown_operation", "§3.3's 501 row: a synonym of `unsupported_operation` and MUST NOT be emitted (0.8.2.6)"),
@@ -210,7 +218,6 @@ const FROZEN: &[&str] = &[
     "connection_already_established",
     "connection_failed",
     "content_store_requires_type_scope",
-    "controller_invalid",
     "delegate_excluded",
     "delegator_does_not_hold_role",
     "delegator_must_be_local_peer",
@@ -285,7 +292,6 @@ const FROZEN: &[&str] = &[
     "no_conflict",
     "no_head",
     "no_inbox_relay",
-    "no_live_controller",
     "no_local_state",
     "no_parent",
     "no_parent_cap",
@@ -310,6 +316,7 @@ const FROZEN: &[&str] = &[
     "previous_not_found",
     "publish_only_for_agents",
     "put_by_mismatch",
+    "quorum_chain_forked",
     "quorum_not_found",
     "rate_limited",
     "reentry_dispatch_failed",

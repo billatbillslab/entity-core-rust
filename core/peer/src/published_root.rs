@@ -869,33 +869,51 @@ mod tests {
     /// signature) → this row reddens with `signature_bound_when_head_was_set =
     /// false`, and every other row in this module stays green — they all run
     /// after both writes and cannot see the order.
+    ///
+    /// ⛔ **Companion DRAFT 9 items 6 and 25, §4 *"reachable after it
+    /// verifies"*** (go's `TestCompanionD10_APublishedRootIsNotReachableBeforeItVerifies`).
+    /// A reader at the head binding's commit fetches the root's signature at
+    /// the PUBLISHER's pointer for THAT head, with nothing carried, and
+    /// verifies it — on the first publish and on a later one (a later head
+    /// must not be satisfied by the earlier head's signature, which the first
+    /// version of this row, sampling *"any signature under the prefix"*,
+    /// accepted). Satisfaction mode: in-process (GUIDE-CONFORMANCE §5.2b.1,
+    /// *no knob exists*). **Mutation RUN 2026-11-02:** the head bound before
+    /// `keep_ahead_via` in `publish` (bind, then keep) → red, `[false, false]`
+    /// — two head commits read, no signature found at either.
     #[test]
     fn publish_binds_the_signature_before_the_head() {
-        /// Samples the signature binding at the instant the head path is set.
+        /// Reads the head's signature at the instant the head path is set.
         struct WatchHeadWrite {
             inner: Arc<MemoryLocationIndex>,
+            store: Arc<dyn ContentStore>,
             head_path: String,
-            sig_path_prefix: String,
-            /// `Some(true)` once the head was set with its signature already
-            /// bound; `Some(false)` if it was set without one.
-            observed: Mutex<Option<bool>>,
+            peer_id: String,
+            signer: entity_types::PeerData,
+            /// One entry per head write: did the signature over THAT head
+            /// resolve at the publisher's pointer and verify, at the commit?
+            observed: Mutex<Vec<bool>>,
         }
         impl WatchHeadWrite {
-            fn sample(&self, path: &str) {
+            fn sample(&self, path: &str, head: Hash) {
                 if path != self.head_path {
                     return;
                 }
-                let sig_bound = self
-                    .inner
-                    .list(&self.sig_path_prefix)
-                    .iter()
-                    .any(|e| e.path.starts_with(&self.sig_path_prefix));
-                *self.observed.lock().unwrap() = Some(sig_bound);
+                let verified = entity_handler::entity_at_pointer(
+                    self.inner.as_ref(),
+                    self.store.as_ref(),
+                    &self.peer_id,
+                    &head,
+                )
+                .is_some_and(|sig| {
+                    entity_handler::pointer_signature_verifies(&sig, &head, &self.signer)
+                });
+                self.observed.lock().unwrap().push(verified);
             }
         }
         impl LocationIndex for WatchHeadWrite {
             fn set(&self, path: &str, hash: Hash) {
-                self.sample(path);
+                self.sample(path, hash);
                 self.inner.set(path, hash)
             }
             fn set_with_context(
@@ -905,7 +923,7 @@ mod tests {
                 ctx: entity_store::EmitContext,
             ) -> entity_store::CascadeResult {
                 // `publish` writes through this one, not through `set`.
-                self.sample(path);
+                self.sample(path, hash);
                 self.inner.set_with_context(path, hash, ctx)
             }
             fn get(&self, path: &str) -> Option<Hash> {
@@ -956,11 +974,14 @@ mod tests {
         let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let keypair = kp();
         let peer_id = keypair.peer_id().as_str().to_string();
+        let signer = entity_types::PeerData::from_entity(&keypair.peer_entity().unwrap()).unwrap();
         let watcher = Arc::new(WatchHeadWrite {
             inner: Arc::new(MemoryLocationIndex::new()),
+            store: store.clone(),
             head_path: published_root_head_path(&peer_id),
-            sig_path_prefix: format!("/{}/system/signature/", peer_id),
-            observed: Mutex::new(None),
+            peer_id: peer_id.clone(),
+            signer,
+            observed: Mutex::new(Vec::new()),
         });
         let li: Arc<dyn LocationIndex> = watcher.clone();
 
@@ -976,14 +997,19 @@ mod tests {
             dummy_identity_hash(),
             format!("/{}/", peer_id),
         );
-        let head = engine.publish(root_hash).unwrap();
+        engine.publish(root_hash).unwrap();
+        bindings.insert("b".to_string(), store.put(leaf_entity("b")).unwrap());
+        let head = engine
+            .publish(build_trie(store.as_ref(), &bindings).unwrap())
+            .unwrap();
 
-        let observed = *watcher.observed.lock().unwrap();
+        let observed = watcher.observed.lock().unwrap().clone();
         assert_eq!(
             observed,
-            Some(true),
-            "signature_bound_when_head_was_set — the head was bound while no \
-             signature resolved, which serves a head a consumer cannot verify"
+            vec![true, true],
+            "signature_bound_when_head_was_set — a head was bound while its own \
+             signature did not resolve and verify at the publisher's pointer, which \
+             serves a head a consumer cannot verify"
         );
         // And the ordinary post-condition, which is true under BOTH orders and
         // is here only so a reader does not mistake it for the assertion above.

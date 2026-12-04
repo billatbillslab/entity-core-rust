@@ -35,15 +35,35 @@ pub struct AttestationCtx<'a> {
 // §4.1 verify_attestation_signature — single-sig validation
 // ===========================================================================
 
-/// Validate that `att` is signed by `att.attesting` (default single-sig
-/// validator per §4.1). Returns `false` if the signature is missing,
-/// malformed, or invalid.
+/// ⛔ **§4.1 — `att` verified as its `attesting` party's statement, BY THAT
+/// PARTY'S KIND** (companion DRAFT 10 item 26). A party `resolve_peer`
+/// resolves is verified single-sig; any other goes to the one verifier
+/// registered for it (`verifiers.rs`), and a party none or two claim is not
+/// verified. This was single-sig for every party, so a quorum's statement —
+/// whose `attesting` has no key — never verified under the default, and a
+/// reader left on it counted no quorum revocation (S-34, ROLE).
 pub fn verify_attestation_signature(
     att_hash: &Hash,
     att: &AttestationData,
     ctx: &AttestationCtx,
 ) -> bool {
-    verify_specific_signer(att_hash, att, &att.attesting, ctx)
+    verify_attestation_signature_as_of(att_hash, att, ctx, None)
+}
+
+/// [`verify_attestation_signature`] at a reader's `as_of` — a registered
+/// verifier resolves the party's signer set as of it.
+pub fn verify_attestation_signature_as_of(
+    att_hash: &Hash,
+    att: &AttestationData,
+    ctx: &AttestationCtx,
+    as_of: Option<u64>,
+) -> bool {
+    if resolve_identity(&att.attesting, ctx.included, ctx.content_store).is_some() {
+        return verify_specific_signer(att_hash, att, &att.attesting, ctx);
+    }
+    ctx.index
+        .attesting_verifiers()
+        .verify(att_hash, att, ctx, as_of)
 }
 
 // ===========================================================================
@@ -146,7 +166,7 @@ pub fn is_attestation_live(
     as_of: Option<u64>,
 ) -> bool {
     is_attestation_live_with(att_hash, att, ctx, as_of, &|h, a| {
-        verify_attestation_signature(h, a, ctx)
+        verify_attestation_signature_as_of(h, a, ctx, as_of)
     })
 }
 

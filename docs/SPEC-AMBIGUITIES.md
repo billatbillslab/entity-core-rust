@@ -7310,7 +7310,14 @@ vectors nor a stated small-order definition (Ed448's cofactor is 4, not 8). `ed4
 a torsion-free test, so a mixed-order `A` whose cofactorless equation holds is refused (the
 Ed25519 rule accepts the analogue), and `verify_inner` refuses `S = 0`.
 
-**Interim choice: Ed448 verification is unchanged** (the library's), and the residual is stated
+**RESOLVED 2026-11-02.** C DRAFT 9 item 7 states the exact set (arch `-10-29-a`), and keystone's
+`ed448-strict` corpus (25 vectors, `-11-01-a`) drives it. Our verifier now computes the four
+refusals and the cofactorless equation itself, on the crate's torsion-preserving `add`/`double`.
+It scores **25/25** (the library alone scored 23/25: too strict on both mixed-order accepts). Row
+`core/crypto/tests/ed448_strict_vectors.rs`. What follows is the original interim, kept for the
+record.
+
+**Interim choice (superseded): Ed448 verification is unchanged** (the library's), and the residual is stated
 rather than claimed closed. No peer's Ed448 key is mixed-order, so the divergence is unreachable by
 an honest signer; it is reachable by bytes a third party constructs, which is F181's class one key
 type over. **Asked:** an Ed448 strict corpus (keystone), and the small-order sentence for cofactor 4
@@ -7327,3 +7334,42 @@ window of a publisher. Nothing is collected when a retention lapses, and a kept 
 at its pointer stays, so the one observable difference is that a `keep` arriving after a restart,
 for a target held **only** by a retention, answers `404 target_not_held`. go records retentions in
 its store. Not a spec ambiguity; recorded so the difference is not rediscovered as a defect.
+
+## `A-R32-1` — item 29 names the set for a statement about a quorum's own EVENT, but not for a revocation of the quorum's own REVOCATION of one
+
+**Spec:** signature companion DRAFT 11 item 29 (`EXTENSION-QUORUM` §3.2, §4.2); `EXTENSION-ATTESTATION` §4.3's `is_self_revoked`, which counts a revocation only while it is itself live.
+**Status:** **RESOLVED** by companion DRAFT 12 item 33 (arch `69ff517`, 2026-11-02): *"a quorum's revocation of its own event is final … No statement about R counts, neither a revocation of R nor a successor of R, and no verifier runs for one."* The interim was the walk's half of the ruling. ⚠ **The other half was not built:** ATTESTATION's generic liveness (`is_attestation_live(U)` → R's liveness → R′'s verify) reached QUORUM's verifier for R′, which fell through to `current_signer_set(Q)` and was stopped only by the bound — and asked at top level, R′ signed by the set holding Q **verified**, so generic liveness answered U live while the walk answered the set R restored. Fixed by fields, before any set (`entity_quorum::helpers::is_about_a_final_revocation`); row `a_quorums_own_revocation_is_final`.
+
+**Passage.** Item 29: *"A successor or a revocation of one of a quorum's own events E is judged K-of-N over the set E puts in effect, read from E's fields."* An *event* is a `quorum-update` or a `quorum-publish`.
+
+**Ambiguity.** Q revokes its own update U with R (judged over U's set, item 29). Then a statement R′ revokes R. R is a revocation, not an event, so item 29 does not cover R′, and the default (item 26) judges R′ over `current_signer_set(Q)`. That set depends on whether R counts, and R counts only if R′ does not: the judge depends on its own verdict, which is the circularity item 29 removed for successors. Built literally, the walk recurses through R′'s verification back into itself.
+
+**Interim choice.** The walk counts R if R is Q's, in effect at `as_of`, and verified over U's set. It does **not** ask whether R is itself revoked, so a revocation of an own-event revocation changes no set. The walk terminates by construction. The natural reading is that R′ is judged over the same set as R (U's), and building that is a three-line change once it is ruled.
+
+**Impact.** No row of go's drives it. A quorum that revokes its own update cannot un-revoke it by revoking the revocation. It can still restore the set with a successor.
+
+## `A-R33-1` — §6.3's initial publish must *"match `current_signer_set`"*, and under `identity-resolved` the set is controllers while a publish names members
+
+**Spec:** `EXTENSION-QUORUM` §6.3 (*"Validates `signers` and `threshold` match `current_signer_set(quorum_id)` for the initial publish"*); §3.3's pinning; companion DRAFT 11 item 29 (a `quorum-publish`'s `signers` are the set it puts in effect, *"members resolved as §4.2's historical rule says"*); DRAFT 12 item 38.
+**Status:** fork half built (2026-11-02); match half **not built**; ROUTED to arch in `ROUTING-2026-11-02-b-entity-core-go-entity-system-architecture-companion-draft-12-is-built-at-rust-a-final-revocation-was-final-only-in-the-walk-and-the-sync-keeper-is-in` §5.
+
+**Passage.** §6.3 compares a publish's `signers` with `current_signer_set`. Item 29 reads a publish's `signers` as **members**, resolved when judged, and `current_signer_set` returns the **resolved** set (§5.2, item 39).
+
+**Ambiguity.** Under `concrete` the two are equal. Under `identity-resolved` a publish that names Q's members never matches the resolved controllers, and a publish that names the controllers pins a set that item 29 would resolve again (item 39's *controller of a controller*). go compares ordered lists against its `CurrentSignerSet`.
+
+**Interim choice.** `quorum:publish` runs §6.3's initial check only far enough to find a fork (`409 quorum_chain_forked`, item 38). It does not yet refuse a mismatch; it never did. Build the match once the comparison's set (members or resolved, ordered or as a set) is stated.
+
+**Impact.** An initial publish whose `signers` disagree with the quorum is bound here and refused at go. No row of go's drives the mismatch.
+
+## `A-R33-2` — §9.4's trust anchor is a cached `quorum-publish`, which does not say how its signers resolve
+
+**Spec:** `EXTENSION-IDENTITY` §9.4 (*"validate the K-of-N signatures against the cached `quorum-publish` attestation … the contact's prior cached signer set is the trust anchor"*); `EXTENSION-QUORUM` §3.3 (a publish pins `signers` and `threshold`), §5 (`signer_resolution` is a field of the quorum ENTITY); companion DRAFT 12 item 39 (`verify_k_of_n_signatures` takes a resolved set).
+**Status:** found 2026-11-02; interim unchanged; to route.
+
+**Passage.** §9.4 checks a recovery against the cached publish's signer set. Item 39 says the K-of-N check takes a **resolved** set.
+
+**Ambiguity.** A `quorum-publish` carries `signers` and `threshold`, not the quorum's `signer_resolution`. Under `identity-resolved` the signers are identity references, so verifying the recovery needs their controllers. But a contact holding only the cached publish cannot know the mode, and may not hold the quorum entity that states it. Read literally, §9.4 counts signatures by the references, which nobody signs as.
+
+**Interim choice.** Unchanged: `IdentityHandler`'s §9.4 check (`ops/process_attestation.rs`) passes the cached `signers` as they are. That is correct under `concrete` and counts nothing under `identity-resolved`, so it fails **closed** (the recovery is rejected).
+
+**Impact.** Compromise recovery of an identity-resolved identity cannot pass §9.4 at any contact. No row drives it.

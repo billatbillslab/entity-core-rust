@@ -540,26 +540,29 @@ impl HandlersHandler {
         if let Err(e) = self.put_at(&interface_qualified, interface_entity) {
             return Ok(HandlerResult::error(STATUS_INTERNAL, e));
         }
-        if let Err(e) = self.put_at(&grant_qualified, grant_entity.clone()) {
-            return Ok(HandlerResult::error(STATUS_INTERNAL, e));
-        }
         // v7.74 §3.4: the grant's signature at its §3.5 invariant pointer —
         // ⛔ **through `keep`** (post-`0.8.3.30` C §2 items 3a, 3c: the peer
         // keeps the signatures over its own handler grants, and a handler of
         // the peer's own keeps through `keep` as well). This was `put_at`, a raw
-        // put + set that `signature_bind_sites.rs` could not see. The grant is
-        // bound just above, so it is held.
+        // put + set that `signature_bind_sites.rs` could not see.
+        //
+        // ⛔ **Retain, keep, bind, release** (companion DRAFT 9 item 6): kept
+        // BEFORE the grant binds, the grant held until then by `window`; the
+        // grant's binding below then holds it.
+        let window = entity_store::Retentions::new();
         let kept = self
             .keypair
             .peer_entity()
             .map_err(|e| e.to_string())
             .and_then(|identity| {
-                entity_handler::keep_bound_statement(
+                entity_handler::keep_ahead(
                     &sig_entity,
                     &identity,
                     self.content_store.as_ref(),
                     self.location_index.as_ref(),
+                    &window,
                 )
+                .0
                 .map_err(|r| r.message())
             });
         if let Err(e) = kept {
@@ -570,6 +573,9 @@ impl HandlersHandler {
                     &format!("grant signature was not kept: {e}"),
                 ),
             ));
+        }
+        if let Err(e) = self.put_at(&grant_qualified, grant_entity.clone()) {
+            return Ok(HandlerResult::error(STATUS_INTERNAL, e));
         }
         if let Err(e) = self.put_at(&qualified_pattern, manifest_entity) {
             return Ok(HandlerResult::error(STATUS_INTERNAL, e));

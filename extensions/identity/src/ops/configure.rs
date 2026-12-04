@@ -23,7 +23,8 @@ use crate::kinds::KIND_IDENTITY_CERT;
 use crate::paths::PATH_PEER_CONFIG;
 use crate::validation;
 use crate::validation::{
-    identity_confers_function, identity_verify_cert, read_function, IdentityCtx,
+    identity_confers_function, identity_controller_counts, identity_verify_cert, read_function,
+    IdentityCtx,
 };
 
 impl IdentityHandler {
@@ -100,20 +101,22 @@ impl IdentityHandler {
             |a| identity_confers_function(a, "controller", &actx),
             &actx_a,
         );
-        let mut live_controller_certs: Vec<(Hash, AttestationData)> = Vec::new();
-        for (cert_hash, cert) in candidate_certs {
-            // Live under IDENTITY's `admissible` (companion item 18).
-            if crate::validation::identity_is_live(&cert_hash, &cert, &actx) {
-                live_controller_certs.push((cert_hash, cert));
-            }
-        }
-        if live_controller_certs.is_empty() {
-            return Ok(error(
-                STATUS_NOT_FOUND,
-                "no_live_controller",
-                "no live top-level controller cert under trusts_quorum",
-            ));
-        }
+        // ⛔ **Verified AND live, or not a controller** (companion DRAFT 12
+        // item 36): an unverified cert is ignored, never fatal, and a binding
+        // that chains to it gets `400 binding_controller_not_live` below. This
+        // filtered on liveness alone and left the verify to phase 3, so one
+        // unsigned cert under the trusted quorum refused the whole call.
+        let live_controller_certs: Vec<(Hash, AttestationData)> = candidate_certs
+            .into_iter()
+            .filter(|(h, a)| identity_controller_counts(h, a, &actx))
+            .collect();
+        // ⛔ **No live controller is not an error** (companion DRAFT 10 item
+        // 28; IDENTITY §6.0a). Phase 2's output may be empty; phases 3 and 4
+        // then do nothing, and `configure` answers `200` with no caps and
+        // persists `peer_config`. With bindings, phase 2's
+        // `400 binding_controller_not_live` (below) still applies. This was
+        // `404 no_live_controller`, a code no specification defines — so a
+        // quorum that revoked its sole controller could not reconfigure.
 
         // Phase 2 (Rev 3): binding-controller-liveness check FIRST, then
         // binding-cert topology verification. Liveness is the more specific
@@ -131,16 +134,8 @@ impl IdentityHandler {
             }
         }
 
-        // ---------- Phase 3: verify_each_controller_cert ----------
-        for (cert_hash, cert) in &live_controller_certs {
-            if let Err(e) = identity_verify_cert(cert_hash, cert, &actx) {
-                return Ok(error(
-                    STATUS_FORBIDDEN,
-                    "controller_invalid",
-                    &format!("{:?}: {}", cert_hash, e),
-                ));
-            }
-        }
+        // Phase 3 (`verify_each_controller_cert`, `403 controller_invalid`) is
+        // removed: its check is phase 2's filter (companion DRAFT 12 item 36).
 
         // ⛔ **S-15 RULE 1 — `controller_grants` ⊆ THE CALLER'S PRESENTED
         // CAPABILITY `[MUST]`** (revision 14's S-15, *Extension mints*:
@@ -388,7 +383,7 @@ impl IdentityHandler {
         Ok(())
     }
 
-    fn register_identity_resolved_resolver(&self) {
+    pub(crate) fn register_identity_resolved_resolver(&self) {
         let attestation_index = self.attestation_index.clone();
         let resolver_registry = self.resolver_registry.clone();
         let signer_set_cache = self.signer_set_cache.clone();

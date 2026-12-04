@@ -29,6 +29,9 @@ use crate::data::AttestationData;
 /// In-memory attestation index. Thread-safe; cheap to clone (Arc the index).
 pub struct AttestationIndex {
     inner: RwLock<IndexInner>,
+    /// Item 26's registered verifiers — ATTESTATION's per-peer state lives
+    /// here, so every `AttestationCtx` reaches them (`verifiers.rs`).
+    verifiers: crate::verifiers::AttestingVerifierRegistry,
 }
 
 struct IndexInner {
@@ -62,7 +65,13 @@ impl AttestationIndex {
                 by_kind: BTreeMap::new(),
                 by_supersedes: BTreeMap::new(),
             }),
+            verifiers: Default::default(),
         }
+    }
+
+    /// The attesting verifiers registered for this peer (item 26).
+    pub fn attesting_verifiers(&self) -> &crate::verifiers::AttestingVerifierRegistry {
+        &self.verifiers
     }
 
     /// Insert an attestation. Idempotent: re-inserting the same hash is a no-op.

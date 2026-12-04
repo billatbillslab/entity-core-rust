@@ -401,6 +401,17 @@ impl AttestationHandler {
         att: &AttestationData,
         ctx: &HandlerContext,
     ) -> Result<HandlerResult, HandlerError> {
+        // ⛔ **Retain, keep, bind, release** (companion DRAFT 9 items 6 and
+        // 23): the entitled signatures are kept BEFORE the attestation binds,
+        // the attestation held until then by `window`, which ends when this
+        // function returns — after the binding, which then holds it. Binding
+        // first made the statement reachable before it verified.
+        let window = entity_store::Retentions::new();
+        let att_hash = match att.to_entity() {
+            Ok(e) => e.content_hash,
+            Err(e) => return Ok(error(STATUS_BAD_REQUEST, "store_failed", &e.to_string())),
+        };
+        self.keep_entitled_signatures(&att_hash, att, ctx, &window);
         match persist_attestation(
             &self.content_store,
             &self.location_index,
@@ -408,10 +419,7 @@ impl AttestationHandler {
             resource,
             att.clone(),
         ) {
-            Ok(hash) => {
-                self.keep_entitled_signatures(&hash, att, ctx);
-                Ok(create_result(hash))
-            }
+            Ok(hash) => Ok(create_result(hash)),
             Err(e) => Ok(error(STATUS_BAD_REQUEST, "store_failed", &e.to_string())),
         }
     }
@@ -422,18 +430,23 @@ impl AttestationHandler {
     /// attestation is its `attesting` party, which the caller cannot add to,
     /// so one attestation keeps a bounded set: a second signature over it by
     /// a fresh key stays where it was carried. Each through `keep`, which
-    /// verifies and stores the signer's identity; the attestation is bound
-    /// above, so it is held. A signature that is not carried is not an error
+    /// verifies and stores the signer's identity; the attestation is not yet
+    /// bound, so `window` holds it for the keep (`keep_ahead`). A signature
+    /// that is not carried is not an error
     /// — *"The handler does NOT validate the signature"* stays: a create is
     /// not refused for lacking one.
     ///
     /// ⚠ A quorum `attesting` entitles its signer set, which this substrate
-    /// cannot name; QUORUM's own create keeps those (item 2).
+    /// cannot name; QUORUM's `:update` / `:publish` keep those
+    /// (`QuorumHandler::keep_entitled_signatures`). ⚠ This line claimed it
+    /// for weeks while QUORUM kept nothing — invisible until item 30 made an
+    /// update count only when its signature is found.
     fn keep_entitled_signatures(
         &self,
         att_hash: &Hash,
         att: &AttestationData,
         ctx: &HandlerContext,
+        window: &entity_store::Retentions,
     ) {
         let Some(identity) = ctx
             .included
@@ -446,14 +459,14 @@ impl AttestationHandler {
         for candidate in
             entity_entity::signatures_by_signer(ctx.included.values(), att_hash, &att.attesting)
         {
-            if entity_handler::keep_bound_statement(
+            let (kept, _effect) = entity_handler::keep_ahead(
                 candidate,
                 &identity,
                 self.content_store.as_ref(),
                 self.location_index.as_ref(),
-            )
-            .is_ok()
-            {
+                window,
+            );
+            if kept.is_ok() {
                 break;
             }
         }

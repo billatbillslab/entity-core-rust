@@ -1319,21 +1319,78 @@ impl Ed448Keypair {
     }
 
     /// Verify a 114-byte Ed448 signature against a 57-byte public key.
+    ///
+    /// ⛔ **Strict, and exactly strict** (post-`0.8.3.30` C DRAFT 9 item 7,
+    /// §7.3): pure Ed448, empty context (RFC 8032 §5.2), refusing exactly
+    /// `S ≥ L`; a non-canonical or point-less encoding of `A` or `R`; `A` or
+    /// `R` of small order (`[4]P` is the identity); and the **cofactorless**
+    /// equation `[S]B = R + [k]A` failing. A **mixed-order** `A` whose
+    /// cofactorless equation holds is ACCEPTED — no subgroup check — and a
+    /// mixed-order `A` or `R` that holds only under the cofactored equation
+    /// is REFUSED. Two peers must agree on the same bytes.
+    ///
+    /// `ed448-goldilocks`'s own verifier cannot answer this set:
+    /// `VerifyingKey::from_bytes` refuses any `A` with a torsion component
+    /// (too strict on two genuine accepts), and `EdwardsPoint * scalar` runs
+    /// through the 4-isogeny, which **discards** torsion, so it cannot
+    /// evaluate the cofactorless equation on a mixed-order point. The
+    /// arithmetic below therefore uses only the crate's untwisted
+    /// `EdwardsPoint::add`/`double` (complete, torsion-preserving),
+    /// `decompress_unchecked`, and reduction mod `L`. `S < L` is a byte
+    /// compare because scalar decoding ignores the 57th octet. Variable time
+    /// on purpose: every input to verification is public.
+    ///
+    /// An `A`-side refusal (encoding, small order) is
+    /// [`CryptoError::InvalidPublicKey`], as before; every other refusal is
+    /// [`CryptoError::InvalidSignature`]. Instrument: keystone's
+    /// `ed448-strict` corpus, `test-vectors/ed448-strict/`.
     pub fn verify(
         public_key: &[u8; ED448_PUBLIC_KEY_LEN],
         message: &[u8],
         signature: &[u8],
     ) -> Result<(), CryptoError> {
-        use ed448_goldilocks::signature::Verifier;
-        let pk = ed448_goldilocks::VerifyingKey::from_bytes(public_key)
-            .map_err(|_| CryptoError::InvalidPublicKey)?;
+        use ed448_goldilocks::shake::{
+            digest::{ExtendableOutput, Update, XofReader},
+            Shake256,
+        };
+        use ed448_goldilocks::{EdwardsPoint, EdwardsScalar, WideEdwardsScalarBytes};
+
+        let a = ed448_strict_decode(public_key).ok_or(CryptoError::InvalidPublicKey)?;
+        if ed448_is_small_order(&a) {
+            return Err(CryptoError::InvalidPublicKey);
+        }
         let sig_bytes: [u8; ED448_SIGNATURE_LEN] = signature
             .try_into()
             .map_err(|_| CryptoError::InvalidSignature)?;
-        let sig = ed448_goldilocks::Signature::try_from(&sig_bytes[..])
-            .map_err(|_| CryptoError::InvalidSignature)?;
-        pk.verify(message, &sig)
-            .map_err(|_| CryptoError::InvalidSignature)
+        let mut r_enc = [0u8; ED448_PUBLIC_KEY_LEN];
+        r_enc.copy_from_slice(&sig_bytes[..ED448_PUBLIC_KEY_LEN]);
+        let s_enc = &sig_bytes[ED448_PUBLIC_KEY_LEN..];
+        if !ed448_scalar_below_l(s_enc) {
+            return Err(CryptoError::InvalidSignature);
+        }
+        let r = ed448_strict_decode(&r_enc).ok_or(CryptoError::InvalidSignature)?;
+        if ed448_is_small_order(&r) {
+            return Err(CryptoError::InvalidSignature);
+        }
+        // k = SHAKE256(dom4(0, "") || R || A || M, 114) mod L.
+        let mut h = WideEdwardsScalarBytes::default();
+        let mut reader = Shake256::default()
+            .chain(b"SigEd448")
+            .chain([0u8, 0u8])
+            .chain(r_enc)
+            .chain(public_key)
+            .chain(message)
+            .finalize_xof();
+        reader.read(&mut h);
+        let k = EdwardsScalar::from_bytes_mod_order_wide(&h).to_bytes();
+        // The cofactorless equation, on the untwisted points.
+        let lhs = ed448_mul_vartime(&EdwardsPoint::GENERATOR, &s_enc[..56]);
+        let rhs = r.add(&ed448_mul_vartime(&a, &k));
+        if lhs == rhs {
+            Ok(())
+        } else {
+            Err(CryptoError::InvalidSignature)
+        }
     }
 
     /// Get the raw 57-byte public key bytes.
@@ -1417,6 +1474,65 @@ impl Ed448Keypair {
         rand::rngs::OsRng.fill_bytes(&mut seed);
         Self::from_seed(&seed).expect("57 random bytes is a valid Ed448 seed")
     }
+}
+
+/// RFC 8032 §5.2.3 decoding, strict: `None` unless the encoding is canonical
+/// (no low bit of the last octet set, `y < p`, not `x = 0` with the sign bit
+/// set) and names a curve point. Canonical is tested by re-encoding — the
+/// encoder emits only the canonical form, so any non-canonical input differs.
+/// `decompress_unchecked`, never `decompress`: the latter refuses torsion.
+fn ed448_strict_decode(enc: &[u8; ED448_PUBLIC_KEY_LEN]) -> Option<ed448_goldilocks::EdwardsPoint> {
+    let p = Option::<ed448_goldilocks::AffinePoint>::from(
+        ed448_goldilocks::CompressedEdwardsY(*enc).decompress_unchecked(),
+    )?;
+    if p.compress().0 != *enc || !bool::from(p.is_on_curve()) {
+        return None;
+    }
+    Some(p.to_edwards())
+}
+
+/// Small order: `[4]P` is the identity — exactly `(0, 1)`, `(0, −1)`,
+/// `(1, 0)`, `(−1, 0)`. A mixed-order point is NOT small order.
+fn ed448_is_small_order(p: &ed448_goldilocks::EdwardsPoint) -> bool {
+    p.double().double() == ed448_goldilocks::EdwardsPoint::IDENTITY
+}
+
+/// `[s]P` by double-and-add over the little-endian `s`, using only the
+/// untwisted addition law so `P`'s torsion component is kept. The crate's
+/// `P * scalar` goes through the isogeny and drops it.
+fn ed448_mul_vartime(
+    p: &ed448_goldilocks::EdwardsPoint,
+    s: &[u8],
+) -> ed448_goldilocks::EdwardsPoint {
+    let mut q = ed448_goldilocks::EdwardsPoint::IDENTITY;
+    for i in (0..s.len() * 8).rev() {
+        q = q.double();
+        if (s[i >> 3] >> (i & 7)) & 1 == 1 {
+            q = q.add(p);
+        }
+    }
+    q
+}
+
+/// `S < L` for a 57-octet little-endian `S`, as a byte compare: scalar
+/// decoding ignores the 57th octet, so it cannot answer this.
+fn ed448_scalar_below_l(s: &[u8]) -> bool {
+    // L = 2^446 − 13818066809895115352007386748515426880336692474882178609894547503885.
+    const L: [u8; 57] = [
+        0xf3, 0x44, 0x58, 0xab, 0x92, 0xc2, 0x78, 0x23, 0x55, 0x8f, 0xc5, 0x8d, 0x72, 0xc2, 0x6c,
+        0x21, 0x90, 0x36, 0xd6, 0xae, 0x49, 0xdb, 0x4e, 0xc4, 0xe9, 0x23, 0xca, 0x7c, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f, 0x00,
+    ];
+    if s.len() != L.len() {
+        return false;
+    }
+    for i in (0..L.len()).rev() {
+        if s[i] != L[i] {
+            return s[i] < L[i];
+        }
+    }
+    false // S == L
 }
 
 impl std::fmt::Debug for Ed448Keypair {

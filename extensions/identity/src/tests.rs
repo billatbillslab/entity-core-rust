@@ -56,12 +56,21 @@ impl Harness {
         let local_identity_hash = local_id_entity.content_hash;
         content_store.put(local_id_entity).unwrap();
         let local_peer_id = local_keypair.peer_id().to_string();
+        let attestation_index = Arc::new(AttestationIndex::new());
+        let resolver_registry = ResolverRegistry::new();
+        let signer_set_cache = Arc::new(SignerSetCache::new());
+        // Item 26: QUORUM's verifier is registered at install, as a peer does.
+        entity_quorum::register_attesting_verifier(
+            &attestation_index,
+            resolver_registry.clone(),
+            signer_set_cache.clone(),
+        );
         Self {
             content_store,
             location_index,
-            attestation_index: Arc::new(AttestationIndex::new()),
-            resolver_registry: ResolverRegistry::new(),
-            signer_set_cache: Arc::new(SignerSetCache::new()),
+            attestation_index,
+            resolver_registry,
+            signer_set_cache,
             local_identity_hash,
             local_keypair,
             local_peer_id,
@@ -1436,19 +1445,76 @@ async fn pr12_revoke_attestation_404_when_target_missing() {
     );
 }
 
-/// R-7 negative: `:configure` with no live controller-cert under the
-/// trusted quorum MUST return 404 `no_live_controller`. Locks in the
-/// spec line 880 contract for post-revocation re-runs (and the freshly-
-/// configured-with-no-cert edge case).
+/// ⛔ **Item 28 (companion DRAFT 10; IDENTITY §6.0a): no live controller is
+/// not an error.** A bare quorum, no bindings → `200`, no caps, and
+/// `peer_config` persisted. This row asserted `404 no_live_controller` — a code
+/// no specification defines — which left a quorum that revoked its sole
+/// controller unable to reconfigure.
 #[tokio::test]
-async fn pr7_configure_404_when_no_live_controller_under_quorum() {
+async fn item_28_configure_with_no_live_controller_is_200_with_no_caps() {
     let mut h = Harness::new();
     h.add_peer("k1", 10);
     h.add_peer("k2", 11);
     let q_hash = h.add_quorum(&["k1", "k2"], 2);
     h.identity_hashes.insert("quorum".into(), q_hash);
 
-    // No controller-cert created — bare quorum.
+    let handler = h.handler();
+    let pc_path = h.qualify(crate::paths::PATH_PEER_CONFIG);
+    let params = to_ecf(&Value::Map(vec![
+        (text("bindings"), Value::Array(vec![])),
+        (text("controller_grants"), Value::Array(vec![])),
+        (
+            text("trusts_quorum"),
+            Value::Bytes(q_hash.to_bytes().to_vec()),
+        ),
+    ]));
+    let ctx = build_ctx(&handler, "configure", Some(&pc_path), params);
+    let result = handler.handle(&ctx).await.expect("handle ok");
+    assert_eq!(result.status, 200, "item 28: no live controller → 200");
+    let v: Value = ciborium::from_reader(result.result.data.as_slice()).unwrap();
+    let caps = v
+        .as_map()
+        .and_then(|m| {
+            m.iter()
+                .find(|(k, _)| k.as_text() == Some("local_peer_to_controller_caps"))
+        })
+        .and_then(|(_, v)| v.as_array().cloned())
+        .expect("caps field");
+    assert!(caps.is_empty(), "no controller → no caps");
+    assert!(
+        h.location_index.get(&pc_path).is_some(),
+        "peer_config is persisted"
+    );
+}
+
+/// ⛔ **Item 36 (companion DRAFT 12; IDENTITY §6.0a): an unverified
+/// controller cert is ignored, never fatal.** A genuine controller cert
+/// (K-of-N by the quorum) and an UNSIGNED one under the same quorum → `200`,
+/// one cap, to the genuine controller. Phase 2 filtered on liveness alone and
+/// phase 3 then refused the whole call `403 controller_invalid`: anyone who
+/// could bind one attestation the index finds held a veto over `configure`.
+/// go's `identity_configure_ignores_an_unverified_controller`.
+#[tokio::test]
+async fn item_36_configure_ignores_an_unverified_controller() {
+    let mut h = Harness::new();
+    h.add_peer("k1", 10);
+    h.add_peer("k2", 11);
+    h.add_peer("ctrl", 20);
+    h.add_peer("rogue", 21);
+    let q_hash = h.add_quorum(&["k1", "k2"], 2);
+    h.identity_hashes.insert("quorum".into(), q_hash);
+    h.keypairs
+        .insert("quorum".into(), Keypair::from_seed([99u8; 32]));
+    h.add_identity_cert(
+        "quorum",
+        "ctrl",
+        "controller",
+        "public",
+        &["k1", "k2"],
+        None,
+    );
+    h.add_identity_cert("quorum", "rogue", "controller", "public", &[], None);
+
     let handler = h.handler();
     let pc_path = h.qualify(crate::paths::PATH_PEER_CONFIG);
     let params = to_ecf(&Value::Map(vec![
@@ -1462,9 +1528,24 @@ async fn pr7_configure_404_when_no_live_controller_under_quorum() {
     let ctx = build_ctx(&handler, "configure", Some(&pc_path), params);
     let result = handler.handle(&ctx).await.expect("handle ok");
     assert_eq!(
-        result.status, 404,
-        "R-7: zero live controllers MUST return 404 no_live_controller"
+        result.status, 200,
+        "item 36: an unsigned controller cert is no veto"
     );
+    let v: Value = ciborium::from_reader(result.result.data.as_slice()).unwrap();
+    let caps = v
+        .as_map()
+        .and_then(|m| {
+            m.iter()
+                .find(|(k, _)| k.as_text() == Some("local_peer_to_controller_caps"))
+        })
+        .and_then(|(_, v)| v.as_array().cloned())
+        .expect("caps field");
+    assert_eq!(caps.len(), 1, "one cap: the unsigned cert controls nothing");
+    let cap_hash = Hash::from_bytes(caps[0].as_bytes().unwrap()).unwrap();
+    let cap =
+        entity_capability::CapabilityToken::from_entity(&h.content_store.get(&cap_hash).unwrap())
+            .unwrap();
+    assert_eq!(cap.grantee, h.peer("ctrl"), "to the genuine controller");
 }
 
 /// R-10 (cross-impl spec): `:configure` with bindings
@@ -3004,5 +3085,472 @@ fn item_18_an_unsigned_authority_revocation_revokes_nothing() {
             Err(crate::VerifyCertError::AuthorityRevoked)
         ),
         "control: signed K-of-N by the quorum → authority_revoked"
+    );
+}
+
+// ===========================================================================
+// Companion DRAFT 11 — an identity-resolved member's controller is a cert
+// that VERIFIES (go `-11-02-b` §3), and the bound spans the hop (item 29)
+// ===========================================================================
+
+impl Harness {
+    fn add_quorum_mode(&mut self, signers: &[Hash], threshold: u64, mode: &str) -> Hash {
+        let q = QuorumData {
+            signers: signers.to_vec(),
+            threshold,
+            signer_resolution: Some(mode.to_string()),
+            name: None,
+            metadata: None,
+        };
+        let entity = q.to_entity().unwrap();
+        let q_hash = entity.content_hash;
+        self.content_store.put(entity).unwrap();
+        let path = self.qualify(&path_quorum(&q_hash));
+        self.location_index.set(&path, q_hash);
+        q_hash
+    }
+
+    fn bind_attestation(&mut self, att: AttestationData) -> Hash {
+        let entity = att.to_entity().unwrap();
+        let hash = entity.content_hash;
+        self.content_store.put(entity).unwrap();
+        self.location_index
+            .set(&self.qualify(&path_public_cert(&hash)), hash);
+        self.attestation_index.insert(hash, att);
+        hash
+    }
+
+    fn controller_cert(&mut self, attesting: Hash, attested: Hash) -> Hash {
+        let mut props = vec![
+            (text("function"), text("controller")),
+            (text("kind"), text(KIND_IDENTITY_CERT)),
+            (text("mode"), text("public")),
+        ];
+        props.sort_by(|a, b| a.0.as_text().unwrap_or("").cmp(b.0.as_text().unwrap_or("")));
+        self.bind_attestation(AttestationData {
+            attesting,
+            attested,
+            properties: props,
+            supersedes: None,
+            not_before: None,
+            expires_at: None,
+        })
+    }
+
+    /// A statement attesting `party`, signed by `signers`, and whether the
+    /// DEFAULT verifier (item 26) counts it as `party`'s.
+    fn verifies_as(&mut self, party: Hash, tag: &str, signers: &[&str]) -> bool {
+        let att = AttestationData {
+            attesting: party,
+            attested: party,
+            properties: vec![
+                (text("kind"), text("test-statement")),
+                (text("tag"), text(tag)),
+            ],
+            supersedes: None,
+            not_before: None,
+            expires_at: None,
+        };
+        let hash = self.bind_attestation(att.clone());
+        self.sign_with(&hash, signers);
+        entity_attestation::verify_attestation_signature(
+            &hash,
+            &att,
+            &self.ictx().attestation_ctx(),
+        )
+    }
+}
+
+/// go's `identity_resolved_unsigned_controller_cert_controls_nothing`: built
+/// as IDENTITY §3.6 reads, one unsigned `{attesting: I, attested: X,
+/// function: controller}` made X member I's controller in every
+/// identity-resolved group I is in. Control: the same cert signed K-of-N by
+/// I's quorum makes X I's controller.
+#[test]
+fn an_unsigned_controller_cert_controls_nothing_in_an_identity_resolved_group() {
+    let mut h = Harness::new();
+    h.add_peer("k1", 10);
+    let x = h.add_peer("x", 40);
+    let i = h.add_quorum(&["k1"], 1);
+    let g = h.add_quorum_mode(&[i], 1, "identity-resolved");
+    h.handler().register_identity_resolved_resolver();
+
+    let cert = h.controller_cert(i, x);
+    assert!(
+        !h.verifies_as(g, "unsigned-cert", &["x"]),
+        "an unsigned controller cert made X member I's controller"
+    );
+    h.sign_with(&cert, &["k1"]);
+    assert!(
+        h.verifies_as(g, "signed-cert", &["x"]),
+        "control: signed by I"
+    );
+}
+
+/// go `-11-01-b` §2's second construction, which crashed go's peer: G = [I]
+/// identity-resolved, and an unsigned `{attesting: G, supersedes: C}` where C
+/// is I's controller cert. Entitlement excludes it before any verifier runs
+/// (item 29), so C stays live and C's subject still signs for G.
+#[test]
+fn a_foreign_successor_of_a_members_controller_cert_is_not_judged() {
+    let mut h = Harness::new();
+    h.add_peer("k1", 10);
+    let p = h.add_peer("p", 41);
+    let i = h.add_quorum(&["k1"], 1);
+    let g = h.add_quorum_mode(&[i], 1, "identity-resolved");
+    h.handler().register_identity_resolved_resolver();
+    let c = h.controller_cert(i, p);
+    h.sign_with(&c, &["k1"]);
+    h.bind_attestation(AttestationData {
+        attesting: g,
+        attested: p,
+        properties: vec![(text("kind"), text("test-junk"))],
+        supersedes: Some(c),
+        not_before: None,
+        expires_at: None,
+    });
+    assert!(h.verifies_as(g, "after-junk", &["p"]));
+}
+
+/// ⛔ **A too-deep member voids its slot** (item 29; go's
+/// `quorum_failing_member_voids_its_slot`). Q_0 = [k] concrete, and each
+/// Q_{n+1} = [Q_n] identity-resolved, Q_n's controller p_n certified by Q_n's
+/// set. Resolving Q_12 recurses through every level, so past
+/// `MAX_RESOLVER_DEPTH` the slot is void and nothing verifies as Q_12.
+/// Control: Q_2 resolves, and p_1 signs for it. go measured rust resolving a
+/// 12-deep member — because no level's cert was ever verified, nothing
+/// recursed (§3's hole seen from the other side).
+#[test]
+fn a_member_past_the_depth_bound_voids_its_slot() {
+    let mut h = Harness::new();
+    h.add_peer("k", 10);
+    let mut quorums = vec![h.add_quorum(&["k"], 1)];
+    let mut signer = "k".to_string();
+    for n in 0..12 {
+        let name = format!("p{n}");
+        let pn = h.add_peer(&name, 50 + n as u8);
+        let cert = h.controller_cert(quorums[n], pn);
+        h.sign_with(&cert, &[signer.as_str()]);
+        let next = h.add_quorum_mode(&[quorums[n]], 1, "identity-resolved");
+        quorums.push(next);
+        signer = name;
+    }
+    h.handler().register_identity_resolved_resolver();
+    assert!(
+        h.verifies_as(quorums[2], "two-deep", &["p1"]),
+        "control: 2 deep"
+    );
+    assert!(
+        !h.verifies_as(quorums[12], "twelve-deep", &["p11"]),
+        "a 12-deep member resolved past the bound"
+    );
+}
+
+/// go's `TestBindingCheckerCountsOnlyVerifiedCerts`, as a witness: our
+/// checker (`IdentityAttestationStore::lookup`) already verified the agent
+/// cert, so one unsigned cert cannot re-bind a grantee whose cert was revoked.
+#[test]
+fn the_binding_checker_counts_only_a_verified_cert() {
+    use entity_handler::{AttestationStatus, AttestationStore};
+    let mut h = Harness::new();
+    let ctrl = h.add_peer("ctrl", 20);
+    let grantee = h.add_peer("grantee", 30);
+    let genuine = h.add_identity_cert("ctrl", "grantee", "agent", "internal", &["ctrl"], None);
+    let store = crate::IdentityAttestationStore::new(
+        h.attestation_index.clone(),
+        h.content_store.clone(),
+        h.location_index.clone(),
+    );
+    assert!(matches!(
+        store.lookup(&grantee),
+        AttestationStatus::Attested { .. }
+    ));
+    let rev = h.bind_attestation(AttestationData {
+        attesting: ctrl,
+        attested: genuine,
+        properties: vec![(text("kind"), text(entity_attestation::KIND_REVOCATION))],
+        supersedes: None,
+        not_before: None,
+        expires_at: None,
+    });
+    h.sign_with(&rev, &["ctrl"]);
+    h.add_identity_cert("ctrl", "grantee", "agent", "public", &[], None);
+    assert_eq!(
+        store.lookup(&grantee),
+        AttestationStatus::NotAttested,
+        "one unsigned cert re-bound a grantee whose agent cert was revoked"
+    );
+}
+
+// ===========================================================================
+// Companion DRAFT 12 item 34 (item 22) — the keeper on the sync path
+// ===========================================================================
+
+/// The peer's wiring for a sync: a `NotifyingLocationIndex` over the
+/// harness's index, ATTESTATION's index hook on it, and QUORUM's and
+/// IDENTITY's keepers registered as `entity_peer` registers them.
+fn sync_dispatcher(h: &Harness) -> Arc<entity_store::NotifyingLocationIndex> {
+    let notifying = Arc::new(entity_store::NotifyingLocationIndex::new(
+        h.location_index.clone(),
+        Arc::new(|_| {}),
+    ));
+    notifying.register_hook(Arc::new(entity_attestation::AttestationIndexHook::new(
+        h.attestation_index.clone(),
+        h.content_store.clone(),
+        h.local_peer_id.clone(),
+    )));
+    let li: Arc<dyn LocationIndex> = notifying.clone();
+    notifying.register_pre_bind_hook(Arc::new(entity_quorum::QuorumHandler::new(
+        h.content_store.clone(),
+        li.clone(),
+        h.attestation_index.clone(),
+        h.resolver_registry.clone(),
+        h.signer_set_cache.clone(),
+        h.local_peer_id.clone(),
+    )));
+    notifying.register_pre_bind_hook(Arc::new(IdentityHandler::new(
+        h.content_store.clone(),
+        li,
+        h.attestation_index.clone(),
+        h.resolver_registry.clone(),
+        h.signer_set_cache.clone(),
+        h.local_peer_id.clone(),
+        h.local_identity_hash,
+        entity_crypto::IdentityKeypair::Ed25519(h.local_keypair.clone_inner()),
+    )));
+    notifying
+}
+
+/// What a sync carries for `target`: each named signer's signature and its
+/// `system/peer` — stored nowhere.
+fn carried_signatures(h: &Harness, target: &Hash, names: &[&str]) -> HashMap<Hash, Entity> {
+    let mut carried = HashMap::new();
+    for name in names {
+        let kp = h.keypairs.get(*name).unwrap();
+        let sig = SignatureData {
+            target: *target,
+            signer: h.identity_hashes[*name],
+            signature: kp.sign(&target.to_bytes()).to_vec(),
+        }
+        .to_entity()
+        .unwrap();
+        carried.insert(sig.content_hash, sig);
+        let id = kp.peer_entity().unwrap();
+        carried.insert(id.content_hash, id);
+    }
+    carried
+}
+
+/// ⛔ **A synced update keeps for the RESOLVED set** (companion DRAFT 12 item
+/// 34; go's `TestQuorumSyncKeepsByTheResolvedSet`). G = [I] identity-resolved,
+/// I's controller P. A `quorum-update` of G to [J] (J's controller N), signed
+/// by P, arrives by
+/// sync carrying P's signature (and a stranger's) → afterwards a statement by
+/// N verifies as G's with nothing carried. Bound with no keeper — and that is
+/// what rust did, binding first and keeping nothing — G stays [I], and
+/// the stranger's carried signature is never kept.
+#[test]
+fn item_34_a_synced_update_keeps_for_the_resolved_set() {
+    let run = |carry: bool| -> (bool, bool) {
+        let mut h = Harness::new();
+        h.add_peer("k1", 10);
+        h.add_peer("p", 41);
+        h.add_peer("n", 42);
+        h.add_peer("stranger", 43);
+        let p = h.peer("p");
+        let i = h.add_quorum(&["k1"], 1);
+        let g = h.add_quorum_mode(&[i], 1, "identity-resolved");
+        h.handler().register_identity_resolved_resolver();
+        let c = h.controller_cert(i, p);
+        h.sign_with(&c, &["k1"]);
+        // The new member is an identity too, J, whose controller is N.
+        h.add_peer("k2", 11);
+        let j = h.add_quorum(&["k2"], 1);
+        let nc = h.controller_cert(j, h.peer("n"));
+        h.sign_with(&nc, &["k2"]);
+
+        let n = j;
+        let mut props = vec![
+            (text("kind"), text(entity_quorum::KIND_QUORUM_UPDATE)),
+            (
+                text("new_signers"),
+                Value::Array(vec![Value::Bytes(n.to_bytes().to_vec())]),
+            ),
+            (text("new_threshold"), entity_ecf::integer(1)),
+        ];
+        props.sort_by(|a, b| a.0.as_text().unwrap_or("").cmp(b.0.as_text().unwrap_or("")));
+        let update = AttestationData {
+            attesting: g,
+            attested: g,
+            properties: props,
+            supersedes: None,
+            not_before: None,
+            expires_at: None,
+        };
+        let entity = update.to_entity().unwrap();
+        let u = entity.content_hash;
+        h.content_store.put(entity).unwrap(); // the merge's ingest
+        let carried = if carry {
+            carried_signatures(&h, &u, &["p", "stranger"])
+        } else {
+            HashMap::new()
+        };
+        let li = sync_dispatcher(&h);
+        li.set_with_context_carrying(
+            &h.qualify(&path_quorum_event(&g, &u)),
+            u,
+            Default::default(),
+            &carried,
+        );
+        let stranger_kp = h.keypairs.get("stranger").unwrap();
+        let stranger_kept = h
+            .location_index
+            .get(&entity_hash::invariant_signature_path(
+                stranger_kp.peer_id().as_str(),
+                &u,
+            ))
+            .is_some();
+        (h.verifies_as(g, "by-n", &["n"]), stranger_kept)
+    };
+    let (took_effect, stranger_kept) = run(true);
+    assert!(
+        took_effect,
+        "the synced update took effect: P's signature was kept"
+    );
+    assert!(
+        !stranger_kept,
+        "a non-entitled carried signature is not kept"
+    );
+    let (took_effect, _) = run(false);
+    assert!(
+        !took_effect,
+        "control: nothing carried → nothing kept → G is still [I]"
+    );
+}
+
+/// **A synced statement arrives with its signature** (companion §4's row).
+/// An IDENTITY cert under quorum Q, signed K-of-N, arrives by sync carrying
+/// its signatures → afterwards `identity_verify_cert` passes with nothing
+/// carried. Control: carried nothing → not valid.
+#[test]
+fn item_34_a_synced_identity_cert_verifies_with_nothing_carried() {
+    let run = |carry: bool| -> bool {
+        let mut h = Harness::new();
+        h.add_peer("k1", 10);
+        h.add_peer("k2", 11);
+        let x = h.add_peer("x", 40);
+        let q = h.add_quorum(&["k1", "k2"], 2);
+        let mut props = vec![
+            (text("function"), text("controller")),
+            (text("kind"), text(KIND_IDENTITY_CERT)),
+            (text("mode"), text("public")),
+        ];
+        props.sort_by(|a, b| a.0.as_text().unwrap_or("").cmp(b.0.as_text().unwrap_or("")));
+        let cert = AttestationData {
+            attesting: q,
+            attested: x,
+            properties: props,
+            supersedes: None,
+            not_before: None,
+            expires_at: None,
+        };
+        let entity = cert.to_entity().unwrap();
+        let c = entity.content_hash;
+        h.content_store.put(entity).unwrap();
+        let carried = if carry {
+            carried_signatures(&h, &c, &["k1", "k2"])
+        } else {
+            HashMap::new()
+        };
+        let li = sync_dispatcher(&h);
+        li.set_with_context_carrying(
+            &h.qualify(&path_public_cert(&c)),
+            c,
+            Default::default(),
+            &carried,
+        );
+        let empty = HashMap::new();
+        let ictx = IdentityCtx {
+            attestation_index: &h.attestation_index,
+            content_store: &h.content_store,
+            location_index: &h.location_index,
+            included: &empty,
+            resolver_registry: &h.resolver_registry,
+            signer_set_cache: &h.signer_set_cache,
+        };
+        identity_verify_cert(&c, &cert, &ictx).is_ok()
+    };
+    assert!(run(true), "the synced cert's carried signatures were kept");
+    assert!(!run(false), "control: nothing carried → not valid");
+}
+
+/// ⛔ **One sync carries the quorum AND its chain, bound in the worst order**
+/// (companion DRAFT 12 item 34; `CONCURRENCY-AND-STATE.md`, *a sync keeper
+/// runs before the merge has bound what selects its set*). Q = [S0], U1 →
+/// [S1] signed by S0, U2 → [S2] signed by S1, all arriving in one merge with
+/// every signature carried, and bound U2, then U1, then Q. U2's keeper runs
+/// while neither Q nor U1 is bound, so a keeper that selects from bound state
+/// alone keeps nothing for it → afterwards S2's statement verifies as Q's
+/// with nothing carried.
+#[test]
+fn item_34_a_sync_carrying_the_quorum_and_its_chain_keeps_in_any_bind_order() {
+    let mut h = Harness::new();
+    for (n, seed) in [("s0", 50), ("s1", 51), ("s2", 52)] {
+        h.add_peer(n, seed);
+    }
+    let q_entity = QuorumData {
+        signers: vec![h.peer("s0")],
+        threshold: 1,
+        signer_resolution: None,
+        name: None,
+        metadata: None,
+    }
+    .to_entity()
+    .unwrap();
+    let q = q_entity.content_hash;
+    h.content_store.put(q_entity).unwrap();
+    let update = |h: &Harness, to: &str, supersedes: Option<Hash>| {
+        let mut props = vec![
+            (text("kind"), text(entity_quorum::KIND_QUORUM_UPDATE)),
+            (
+                text("new_signers"),
+                Value::Array(vec![Value::Bytes(h.peer(to).to_bytes().to_vec())]),
+            ),
+            (text("new_threshold"), entity_ecf::integer(1)),
+        ];
+        props.sort_by(|a, b| a.0.as_text().unwrap_or("").cmp(b.0.as_text().unwrap_or("")));
+        AttestationData {
+            attesting: q,
+            attested: q,
+            properties: props,
+            supersedes,
+            not_before: None,
+            expires_at: None,
+        }
+    };
+    let u1e = update(&h, "s1", None).to_entity().unwrap();
+    let u1 = u1e.content_hash;
+    let u2e = update(&h, "s2", Some(u1)).to_entity().unwrap();
+    let u2 = u2e.content_hash;
+    h.content_store.put(u1e).unwrap();
+    h.content_store.put(u2e).unwrap();
+    let mut carried = carried_signatures(&h, &u1, &["s0"]);
+    carried.extend(carried_signatures(&h, &u2, &["s1"]));
+
+    let li = sync_dispatcher(&h);
+    for (path, hash) in [
+        (h.qualify(&path_quorum_event(&q, &u2)), u2),
+        (h.qualify(&path_quorum_event(&q, &u1)), u1),
+        (h.qualify(&path_quorum(&q)), q),
+    ] {
+        li.set_with_context_carrying(&path, hash, Default::default(), &carried);
+    }
+    assert!(
+        h.verifies_as(q, "by-s2", &["s2"]),
+        "U2 took effect: its keeper selected U1's set before U1 or Q was bound"
+    );
+    assert!(
+        !h.verifies_as(q, "by-s1", &["s1"]),
+        "control: S1 no longer holds Q"
     );
 }

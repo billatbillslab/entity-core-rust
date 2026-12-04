@@ -1738,6 +1738,17 @@ impl PeerBuilder {
             }),
         ));
         let notifying_li: Arc<dyn LocationIndex> = emit_dispatcher.clone();
+        // ⛔ **A retention ends when its authority is no longer bound, however
+        // that happens** (companion DRAFT 9 item 6): a plain `tree:put` removal
+        // or replacement of a stored authority's binding ends its retention at
+        // the COMMITTED write. Registered FIRST, before any hook that can halt
+        // the cascade: a halt skips later hooks, and the binding has committed
+        // all the same (`binding_committed: true`).
+        emit_dispatcher.register_hook(Arc::new(entity_store::RetentionEndHook::new(
+            retentions.clone(),
+            content_store.clone(),
+            peer_id.as_str(),
+        )));
 
         let tree = Arc::new(TreeHandler::new(
             content_store.clone(),
@@ -2314,6 +2325,9 @@ impl PeerBuilder {
                 signer_set_cache.clone(),
                 pid.clone(),
             ));
+            // Item 34: QUORUM keeps a synced event's entitled signatures
+            // BEFORE it binds (retain, keep, bind, release).
+            emit_dispatcher.register_pre_bind_hook(quorum_handler.clone());
             handler_registry.register(quorum_handler);
             bootstrap_handler(
                 &content_store,
@@ -2347,6 +2361,9 @@ impl PeerBuilder {
                 identity_hash,
                 keypair.clone_identity(),
             ));
+            // Item 34: IDENTITY keeps a synced cert's entitled signatures
+            // BEFORE it binds (IDENTITY §8, companion item 22).
+            emit_dispatcher.register_pre_bind_hook(identity_handler.clone());
             handler_registry.register(identity_handler);
             // EXTENSION-IDENTITY v3.2 — 7 generic ops (preserved from v3.0).
             bootstrap_handler(
@@ -3610,12 +3627,6 @@ fn create_handler_grant(
     ]));
     let sig_entity = entity_entity::Entity::new(entity_entity::TYPE_SIGNATURE, sig_data)
         .map_err(|e| PeerError::BuildError(format!("build grant signature: {}", e)))?;
-    // Store grant in tree
-    location_index.set(
-        &format!("/{}/system/capability/grants/{}", peer_id, bare_pattern),
-        cap_hash,
-    );
-
     // §S2(b) + v7.74 §3.4: the signature must be discoverable from the grant
     // for dispatch-time verification (`load_local_handler_grant`). Bound at
     // the §3.5 invariant-pointer path `system/signature/{grant_hash}`, keyed
@@ -3625,21 +3636,33 @@ fn create_handler_grant(
     // ⛔ **Through `keep`** (post-`0.8.3.30` C §2 items 3a, 3c): *"a peer
     // keeps the signatures over its own handler grants … at its own invariant
     // pointers"*, and a handler of the peer's own keeps one through `keep` as
-    // well. The grant is bound just above, so it is held.
+    // well.
+    //
+    // ⛔ **Retain, keep, bind, release** (companion DRAFT 9 item 6): kept
+    // BEFORE the grant binds — `window` holds the grant until its binding,
+    // below, does. Bound first, a dispatch could find the grant and not its
+    // signature.
     let identity = keypair
         .peer_entity()
         .map_err(|e| PeerError::BuildError(format!("handler grant identity: {e}")))?;
-    if let Err(refusal) = entity_handler::keep_bound_statement(
+    let window = entity_store::Retentions::new();
+    if let (Err(refusal), _) = entity_handler::keep_ahead(
         &sig_entity,
         &identity,
         content_store.as_ref(),
         location_index.as_ref(),
+        &window,
     ) {
         return Err(PeerError::BuildError(format!(
             "handler grant signature was not kept: {}",
             refusal.message()
         )));
     }
+    // Store grant in tree
+    location_index.set(
+        &format!("/{}/system/capability/grants/{}", peer_id, bare_pattern),
+        cap_hash,
+    );
 
     tracing::debug!(
         pattern = bare_pattern,
