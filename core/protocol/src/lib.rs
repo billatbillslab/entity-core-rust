@@ -8,6 +8,7 @@
 pub mod carried;
 pub mod channel;
 mod connect;
+pub mod member_types;
 mod response;
 /// §4.6's session proofs — the entity that replaced the issued nonce
 /// (`0.8.3.26`).
@@ -19,10 +20,10 @@ use thiserror::Error;
 // Re-export public API
 pub use connect::{
     build_authenticate_envelope, build_connect_execute, build_connect_execute_at,
-    build_responder_first_frame, check_response_hello_peer_id, default_advertised_hash_formats,
-    default_advertised_key_types, default_advertised_protocols, hello_timestamp_now,
-    negotiate_active_format, protocols_compatible, AuthenticateData, Connection, ConnectionState,
-    HelloData, CONNECT_OPERATIONS, CONNECT_PATH,
+    build_responder_first_frame, check_response_hello_peer_id, connect_execute_member_refusal,
+    default_advertised_hash_formats, default_advertised_key_types, default_advertised_protocols,
+    hello_timestamp_now, negotiate_active_format, protocols_compatible, AuthenticateData,
+    Connection, ConnectionState, HelloData, CONNECT_OPERATIONS, CONNECT_PATH,
 };
 // ⛔ **The `durable` module is DELETED.** It held the seam gate (revision 11
 // withdrew the rule), `OperatorChoices` / `TreeOperatorChoices` (the
@@ -66,15 +67,40 @@ pub enum ProtocolError {
     #[error("content hash mismatch")]
     HashMismatch,
 
-    #[error("missing signature")]
-    MissingSignature,
-
-    #[error("invalid signature")]
-    InvalidSignature,
-
-    #[error("signer does not match expected identity")]
-    SignerMismatch,
-
+    // ⛔ **`MissingSignature`, `InvalidSignature` AND `SignerMismatch` ARE ALL
+    // DELETED — three breaking removals, and two of them were emitting a
+    // `code` with no home in any specification** (F159, `0.8.3.29`).
+    //
+    // All three had exactly one producer: §5.5's single-sig chain link, which
+    // looked a signature up by **target alone** and then asked, in order, *was
+    // there one* (`MissingSignature`), *is its signer the granter*
+    // (`SignerMismatch`), *does it verify* (`InvalidSignature`). F159 replaces
+    // that with one question asked of a set — *does ANY signature by the
+    // granter verify* — whose refusal is §5.2's `403 capability_denied`, so
+    // none of the three has a constructor left.
+    //
+    // ⚠ **The codes are the half worth recording.** `missing_signature` is
+    // defined in **no** specification. `invalid_signature` is named twice in
+    // §3.3 as a spelling to migrate off — *"the pre-v7.61 spelling for the
+    // step-2 failure is superseded by `authentication_failed`"* — and the
+    // connect path did migrate (`connect.rs` carries two mutation notes
+    // asserting that restoring either variant there fails); the chain path
+    // never did, so both spellings were live `403` codes on this tree's wire.
+    // `SignerMismatch` alone was fine: with no arm in `wire_error_code` it
+    // took `wire_error_code_or_default`'s **status-keyed** default, which has
+    // been `capability_denied` for a 403 since `0.8.3.24` — the right code by
+    // the fix that made that default status-aware.
+    //
+    // ⚠ **`status_code_vocabulary.rs` was blind to all of it**, because it
+    // scans four **call-site carriers** and this is a fifth: a `code` that
+    // reaches the wire out of an enum's own map, never as an argument anybody
+    // passes. That file's `enum_codes` half now reads it. Same ratified
+    // lesson, same file, second carrier class — *a gate is only as wide as the
+    // shapes in it, and a new carrier is invisible rather than noisy.*
+    //
+    // Removing a variant is breaking (`ProtocolError` is not
+    // `#[non_exhaustive]` and is matched exhaustively downstream); it is in
+    // `CHANGELOG.md`'s breaking verdict.
     #[error("grantee does not match author")]
     GranteeMismatch,
 
@@ -313,25 +339,33 @@ pub enum ProtocolError {
 
     #[error("connection error: {0}")]
     ConnectionError(String),
-
-    /// ⛔ **S-9 §7.7 — the key is revoked, or denied `[MUST]`**
-    /// (post-`0.8.3.25`).
-    ///
-    /// > *"A key that is revoked, or denied without `before`: its
-    /// > `authenticate` is **401 `peer_revoked`**; its responder proof fails
-    /// > the initiator's check; a request it authors is **403 `peer_revoked`**;
-    /// > a chain with a link it granted or holds is revoked; a statement it
-    /// > signed does not count."*
-    ///
-    /// ⚠ **One code at TWO statuses, and that is the specification's shape,
-    /// not a collapse.** §3.3's 401 row gains `peer_revoked` and its 403
-    /// paragraph gains it too, because the two answer different questions:
-    /// *you are not who you may claim to be here* (authentication, at the
-    /// handshake) and *this authority does not hold* (authorization, on a
-    /// request). The status is therefore decided by the **call site**, not by
-    /// this variant — see `wire_status_code`'s arm.
-    #[error("peer key revoked: {0}")]
-    PeerRevoked(&'static str),
+    // ⛔ **`PeerRevoked` IS DELETED — AN UNCONSTRUCTED VARIANT EMITTING A
+    // SPELLING THAT IS DEFINED NOWHERE** (found sweeping F159, `0.8.3.29`).
+    //
+    // It was S-9 §7.7's: *"a key that is revoked … its `authenticate` is 401
+    // `peer_revoked`; a request it authors is 403 `peer_revoked`."*
+    // **Revision 12 withdrew S-9 in full**, and `core/peer/revocation.rs`'s
+    // module header enumerates what went with it — `BoundedRevocationCache`,
+    // the `key_revoked` override, `TYPE_PEER_REVOCATION`,
+    // `accept_carried_peer_revocation`, the party registry, the session hook.
+    // **This variant is not on that list.** It kept its doc, its two statuses
+    // and its `code()` row, and lost its last producer.
+    //
+    // ⚠ **`peer_revoked` is in NO specification** — not
+    // `ENTITY-CORE-PROTOCOL` `0.8.3.29`, not `ENTITY-CBOR-ENCODING`, not
+    // `ENTITY-NATIVE-TYPE-SYSTEM`, not the channel bindings, and not
+    // `entity-system-architecture`'s extension corpus. Both trees grepped, not
+    // remembered. A withdrawal took the definition and left the code.
+    //
+    // ⭐ **The rule against exactly this is written eight lines above, for a
+    // different variant.** `InvalidNonce`'s removal note says a dead variant
+    // on a MUST-NOT-emit code *"keeps a `code()` row alive that
+    // `status_code_vocabulary.rs` would freeze as a spelling this tree emits,
+    // and the next reader cannot tell a retired code from a current one."*
+    // That is this, in the next field but one — and nothing caught it, because
+    // the gate named in the sentence **could not see this carrier at all**
+    // until F159's sweep added it. *A rule stated at the site is not an
+    // enforcement point.* `peer_revoked` is in that file's `RETIRED` list now.
 }
 
 impl ProtocolError {
@@ -359,7 +393,6 @@ impl ProtocolError {
             Self::IncompatibleProtocol => Some("incompatible_protocol"),
             Self::InvalidRequest(_) => Some("invalid_request"),
             Self::CapabilityRevoked => Some("capability_revoked"),
-            Self::PeerRevoked(_) => Some("peer_revoked"),
             // ⛔ **`capability_expired`, and the sentence that forbade it is
             // DELETED `[MUST]`** (S-6, post-`0.8.3.25`). v7.71 §3.3 said
             // *"There is no separate `capability_expired` string"*, and this
@@ -384,8 +417,6 @@ impl ProtocolError {
             Self::UnresolvableGrantee => Some("unresolvable_grantee"),
             // V7 §4.10(b) v7.75: structural chain-depth excess. 400, not 403.
             Self::ChainTooDeep => Some("chain_depth_exceeded"),
-            Self::InvalidSignature => Some("invalid_signature"),
-            Self::MissingSignature => Some("missing_signature"),
             Self::HashMismatch => Some("hash_mismatch"),
             // ⛔ **The 403 family carries `capability_denied`, and these arms
             // exist because the DEFAULT used to answer for them** (0.8.3.24).
@@ -473,12 +504,8 @@ impl ProtocolError {
             // one variant for one fact and the fact has two remedies. A second
             // variant would be two names for one condition, which is the shape
             // `0.8.3.16` collapsed in the other direction.
-            | Self::PeerRevoked(_)
             | Self::IdentityMismatch(_) => STATUS_AUTH_FAILED,
             Self::CapabilityRevoked
-            | Self::MissingSignature
-            | Self::InvalidSignature
-            | Self::SignerMismatch
             | Self::GranteeMismatch
             | Self::NotLocalPeer
             | Self::MissingCapability
@@ -849,7 +876,9 @@ mod tests {
         // Root is EXECUTE; the signature targets the session-proof.
         assert_eq!(envelope.root.entity_type, entity_types::TYPE_EXECUTE);
         let proof = find_proof(&envelope);
-        assert!(envelope.find_signature_for(&proof.content_hash).is_some());
+        assert!(!envelope
+            .signatures_for_target(&proof.content_hash)
+            .is_empty());
         // And the declaration carries no signature of its own: a second one
         // would be a signature no counterpart looks for.
         let auth = envelope
@@ -858,7 +887,9 @@ mod tests {
             .find(|e| e.entity_type == entity_types::TYPE_AUTHENTICATE)
             .expect("the declaration is still carried");
         assert!(
-            envelope.find_signature_for(&auth.content_hash).is_none(),
+            envelope
+                .signatures_for_target(&auth.content_hash)
+                .is_empty(),
             "§4.6 step 2 signs the proof; a signature over the declaration is the \
              pre-`.26` shape"
         );
@@ -870,7 +901,13 @@ mod tests {
         let envelope = authenticate_fixture(&kp);
 
         let proof = find_proof(&envelope);
-        let sig_entity = envelope.find_signature_for(&proof.content_hash).unwrap();
+        let sigs = envelope.signatures_for_target(&proof.content_hash);
+        assert_eq!(
+            sigs.len(),
+            1,
+            "this peer authors exactly one proof signature"
+        );
+        let sig_entity = sigs[0];
         let sig_data = entity_types::SignatureData::from_entity(sig_entity).unwrap();
 
         Keypair::verify(

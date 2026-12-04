@@ -8,7 +8,7 @@ use entity_attestation::{
     find_attestations_targeting, find_live_head, AttestationCtx, AttestationData, AttestationIndex,
 };
 use entity_crypto::Keypair;
-use entity_entity::{find_signature_by_signer, Entity, TYPE_SIGNATURE};
+use entity_entity::{Entity, TYPE_SIGNATURE};
 use entity_hash::Hash;
 use entity_store::{ContentStore, LocationIndex};
 use entity_types::{SignatureData, TYPE_QUORUM};
@@ -307,15 +307,22 @@ pub fn verify_k_of_n_signatures(
         if signed.contains(candidate) {
             continue;
         }
-        let sig = match find_signature(entity_hash, candidate, ctx) {
-            Some(s) => s,
-            None => continue,
-        };
         let public_key = match resolve_peer(candidate, ctx.included, ctx.content_store) {
             Some(pk) => pk,
             None => continue,
         };
-        if Keypair::verify(&public_key, &entity_hash.to_bytes(), &sig.signature).is_ok() {
+        // ⛔ **ANY candidate that verifies removes a constituent from nobody's
+        // count `[MUST]`** (F159, `0.8.3.29`). First-match-by-signer let a
+        // planted non-verifying signature naming a constituent drop that
+        // constituent, so a K-of-N that genuinely had K signatures came out
+        // below `threshold`. See `extensions/attestation`'s note on why arch's
+        // *"the extensions read the §3.5 slot"* does not describe this seat.
+        let verified = candidate_signatures(entity_hash, candidate, ctx)
+            .into_iter()
+            .any(|sig| {
+                Keypair::verify(&public_key, &entity_hash.to_bytes(), &sig.signature).is_ok()
+            });
+        if verified {
             signed.insert(*candidate);
             if signed.len() as u64 >= threshold {
                 return true;
@@ -325,12 +332,14 @@ pub fn verify_k_of_n_signatures(
     signed.len() as u64 >= threshold
 }
 
-fn find_signature(target: &Hash, signer: &Hash, ctx: &QuorumCtx) -> Option<SignatureData> {
-    if let Some(entity) = find_signature_by_signer(ctx.included.values(), target, signer) {
-        if let Ok(sig) = SignatureData::from_entity(entity) {
-            return Some(sig);
-        }
-    }
+/// Every candidate signature over `target` by `signer` — `included` first,
+/// then the §3.5 slot. **Plural: see F159** (`0.8.3.29`).
+fn candidate_signatures(target: &Hash, signer: &Hash, ctx: &QuorumCtx) -> Vec<SignatureData> {
+    let mut found: Vec<SignatureData> =
+        entity_entity::signatures_by_signer(ctx.included.values(), target, signer)
+            .into_iter()
+            .filter_map(|e| SignatureData::from_entity(e).ok())
+            .collect();
     let suffix = format!("system/signature/{}", hex_segment(target));
     for entry in ctx.location_index.list("/") {
         if !entry.path.ends_with(&suffix) {
@@ -348,10 +357,10 @@ fn find_signature(target: &Hash, signer: &Hash, ctx: &QuorumCtx) -> Option<Signa
             Err(_) => continue,
         };
         if &sig.target == target && &sig.signer == signer {
-            return Some(sig);
+            found.push(sig);
         }
     }
-    None
+    found
 }
 
 /// PR-2 (PROPOSAL-SYSTEM-PEER-RENAME): renamed from `resolve_peer_pubkey`.

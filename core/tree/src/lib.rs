@@ -1044,12 +1044,39 @@ impl TreeHandler {
             Ok(entity_handler::ResourceSubject::SelfExcluded) => {
                 return Ok(entity_handler::self_excluded_refusal("system/tree:get"))
             }
-            // Genuinely absent — §4.10's own absent-case behaviour. That is
-            // exactly why §6.3's handler-level check below is the enforcement
-            // rather than a second opinion: on this arm no dispatch-level
-            // resource check ran at all.
+            // ⛔ **GENUINELY ABSENT AND NO SUFFIX: THE SUBJECT IS THE EMPTY
+            // TARGET, WHICH IS THE ROOT `[MUST]`** (§6.3 item 2, `0.8.3.29`
+            // D-10). *"When `resource` is absent, the path checked is the
+            // subject the request ranges over — for a listing, its prefix
+            // (§3.3, BROAD-RESULT), which for the empty target is the root —
+            // and it is checked by row 1's algorithm (`check_caller_path`)."*
+            //
+            // ⛔ **This was `ctx.pattern.clone()`, i.e. `/{peer}/system/tree`,
+            // and the two are not the same request.** go's row states the rule
+            // as an equivalence — *"it answers what `targets: [\"\"]`
+            // answers"* — and under the old subject it did not: `targets:
+            // [""]` canonicalizes to `/{peer}/` and lists the root, while the
+            // absent case read whatever entity is bound at the handler's own
+            // pattern. One of those is a listing and the other is an entity
+            // read.
+            //
+            // ⚠ **Our own N6 row was papering over it**, which is worth
+            // recording: `the_two_empties_split_on_every_resource_optional_tree_op`
+            // asserts *"get: the absent case is §4.10's root listing"* and
+            // reaches it by setting `ctx.suffix = "/"` — so it measured
+            // `pattern + "/"`, a listing of the handler's OWN subtree, and
+            // called it the root. A fixture that supplies the very thing the
+            // rule is about cannot see the rule.
+            //
+            // ⚠ **§6.3's guarantee rests on this**: *"a grant that covers the
+            // root as a named target covers it absent, so omitting `resource`
+            // is never answered more widely, or less visibly, than naming the
+            // prefix would be."* With the pattern as the subject the omission
+            // was answered **differently** — checked against a path inside
+            // `system/`, which an operator grant may well cover while the root
+            // is not.
             Ok(entity_handler::ResourceSubject::Absent) if ctx.suffix.is_empty() => {
-                ctx.pattern.clone()
+                format!("/{}/", self.local_peer_id)
             }
             Ok(entity_handler::ResourceSubject::Absent) => {
                 format!("{}{}", ctx.pattern, ctx.suffix)
@@ -3972,6 +3999,132 @@ mod tests {
         // so arm row 1's principal and ceiling the way the dispatcher does.
         arm_as_wire_caller(&mut ctx, cap);
         ctx
+    }
+
+    /// ⛔ **D-10 — A `get` WITH NO `resource` IS CHECKED ON ITS PREFIX, THE
+    /// ROOT, AND IT ANSWERS WHAT `targets: [""]` ANSWERS `[MUST]`** (§6.3 item
+    /// 2, `0.8.3.29`).
+    ///
+    /// ⭐ **Stated as an EQUIVALENCE, which is `entity-core-go`'s framing of the
+    /// row and a better instrument than either half alone:** *"it answers what
+    /// `targets: [\"\"]` answers: under a child narrowed to one subtree both are
+    /// 403 capability_denied, never a 200 listing; under the session grant both
+    /// are 200, the same listing."* Two rows asserting *absent is refused* and
+    /// *the empty target is refused* pass against an implementation where the
+    /// two are refused for **different subjects** — which is exactly what this
+    /// seat had.
+    ///
+    /// ⚠ **What it measured here: the absent case was checked against
+    /// `/{peer}/system/tree`, the handler's own pattern**, while `targets:
+    /// [""]` canonicalizes to `/{peer}/` and lists the root. One is an entity
+    /// read inside `system/`, the other is a root listing, and §6.3's guarantee
+    /// — *"a grant that covers the root as a named target covers it absent, so
+    /// omitting `resource` is never answered more widely, or less visibly, than
+    /// naming the prefix would be"* — was false in the direction that matters: a
+    /// grant covering `system/tree` and not the root admitted the omission.
+    ///
+    /// ⚠ **Both arms are driven, because the refusal arm alone is satisfied by
+    /// a handler that refuses everything** and the admit arm alone by one that
+    /// admits everything.
+    #[tokio::test]
+    async fn d10_an_absent_resource_answers_what_the_empty_target_answers() {
+        let peer = test_peer_id();
+
+        // --- The admit arm: a grant over the whole namespace.
+        let wide = || entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: vec![entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(vec![format!("/{}/system/tree", peer)]),
+                resources: entity_capability::PathScope::new(vec![format!("/{}/*", peer)]),
+                operations: entity_capability::IdScope::new(vec!["get".into()]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            }],
+            granter: entity_capability::Granter::Single(Hash::zero()),
+            grantee: Hash::zero(),
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+        };
+
+        let tree = make_tree();
+        tree.put(&qp("app/a"), make_entity("t", "a")).unwrap();
+
+        let absent = tree
+            .handle(&external_ctx("get", None, None, wide()))
+            .await
+            .unwrap();
+        let empty_target = tree
+            .handle(&external_ctx(
+                "get",
+                None,
+                Some(vec![String::new()]),
+                wide(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            (absent.status, &absent.result.entity_type),
+            (empty_target.status, &empty_target.result.entity_type),
+            "D-10: the absent case answers what the empty target answers. absent={} {}, \
+             empty-target={} {}",
+            absent.status,
+            describe_outcome(&absent),
+            empty_target.status,
+            describe_outcome(&empty_target)
+        );
+        assert_eq!(
+            absent.result.entity_type,
+            entity_types::TYPE_TREE_LISTING,
+            "and that answer is §4.10's ROOT listing — the subject is the empty target"
+        );
+        assert_eq!(
+            absent.result.data, empty_target.result.data,
+            "the same listing, byte for byte: a different prefix would list different \
+             entries and still be a 200"
+        );
+
+        // --- The refusal arm: a child narrowed to one subtree, which the root
+        // is outside. Both must be `403 capability_denied` — *never* a 200
+        // listing, which is what the old subject bought whenever a grant
+        // covered `system/tree` and not the root.
+        let narrowed = || entity_capability::CapabilityToken {
+            grants: vec![entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(vec![format!("/{}/system/tree", peer)]),
+                resources: entity_capability::PathScope::new(vec![format!("/{}/app/only/*", peer)]),
+                operations: entity_capability::IdScope::new(vec!["get".into()]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            }],
+            ..wide()
+        };
+        for (label, targets) in [
+            ("absent", None),
+            ("empty-target", Some(vec![String::new()])),
+        ] {
+            let out = tree
+                .handle(&external_ctx("get", None, targets, narrowed()))
+                .await
+                .unwrap();
+            assert_eq!(
+                out.status,
+                403,
+                "{label}: the root is outside this child's resources, got {} {}",
+                out.status,
+                describe_outcome(&out)
+            );
+            assert_eq!(
+                error_code(&out),
+                "capability_denied",
+                "{label}: §6.3 item 2 pins the code"
+            );
+        }
     }
 
     /// ⛔ **`CP-12a`'s wider class, measured at this line and fixed here.**

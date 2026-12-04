@@ -351,6 +351,19 @@ pub struct PeerShared {
     /// the same stamp — per-peer state, not per-snapshot (same reason the
     /// pool and the dedup map are shared).
     pub last_marker_collect_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// ⛔ **Response-typed frames this peer DISCARDED at the receive boundary**
+    /// (§3.3, §6.5: *"A frame whose root type is
+    /// `system/protocol/execute/response` and that fails any arm above is
+    /// DISCARDED and counted, never answered"*; `0.8.3.29` §1.1).
+    ///
+    /// ⚠ **"Counted" is in the rule, and this is the count.** §3a gives the
+    /// reason for the caller's own counter — *"it is the only sign that someone
+    /// on the path is writing them"* — and it is the same reason here: a peer
+    /// receiving response-typed frames it never asked for is being probed, and
+    /// a silent discard leaves no trace of it at all.
+    ///
+    /// `Arc` so every `Peer::shared()` snapshot counts into one place.
+    pub discarded_response_frames: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// A running peer instance.
@@ -433,6 +446,7 @@ pub struct Peer {
     /// CONTINUATION v1.23 §3.4 A.1 marker-sweep throttle stamp, shared into
     /// every `shared()` snapshot so the dispatcher throttles per peer.
     last_marker_collect_ms: Arc<std::sync::atomic::AtomicU64>,
+    discarded_response_frames: Arc<std::sync::atomic::AtomicU64>,
     /// Shared write-behind checkpoint handle, present only when the peer was
     /// built with `.idb()`. The SDK/app calls `idb_checkpoint().checkpoint()`
     /// to await durability before acknowledging identity/destructive ops.
@@ -521,6 +535,7 @@ impl Peer {
             dispatch_hooks: self.dispatch_hooks.clone(),
             wire_hooks: self.wire_hooks.clone(),
             last_marker_collect_ms: self.last_marker_collect_ms.clone(),
+            discarded_response_frames: self.discarded_response_frames.clone(),
         })
     }
 
@@ -3047,6 +3062,7 @@ impl PeerBuilder {
             dispatch_hooks: self.dispatch_hooks,
             wire_hooks: self.wire_hooks,
             last_marker_collect_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            discarded_response_frames: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
             idb_checkpoint: self.idb_checkpoint,
         })
@@ -8113,10 +8129,24 @@ mod tests {
             "expected live terminal delivery, got status={status:?}"
         );
 
-        // ⛔ **§4.2a REFUSES THE DELIVERY, and that is now the conformant
-        // outcome.** B wrote A's envelope verbatim onto its own session to C, so
-        // the frame C sees carries `author = A` on a session whose authenticated
-        // peer is B — `401 not_session_author`, and the payload never binds.
+        // ⛔ **THE DELIVERY IS STILL REFUSED, AND THE RULE THAT REFUSES IT HAS
+        // CHANGED — re-pointed, not re-asserted** (`0.8.3.29` §1.12;
+        // `0.8.3.27` retires `401 not_session_author`, §4.7's retirement note).
+        //
+        // This comment said *"`401 not_session_author`, and the payload never
+        // binds"*. That code is **MUST-NOT-emit**: §4.2a as replaced carries
+        // any request that verifies on its own, *whoever sent it*. B wrote A's
+        // envelope verbatim onto its session to C, so what C now refuses it for
+        // is its **address**: A's signed `audience` names B, not C, and §6.5's
+        // address gate answers `400 invalid_request` — before authorship and
+        // before the signature.
+        //
+        // ⚠ **The assertion did not move and could not have caught this**: it
+        // observes an ABSENCE (nothing bound at C), which holds under either
+        // rule. `AGENTS.md` records this exact shape — *a row whose failure
+        // MESSAGE asserts the old diagnosis* — and the message is what was
+        // wrong, which is why item 12 of the fold is a citation sweep rather
+        // than a code change.
         //
         // This assertion is the **inverse of what it was**, and the inversion is
         // the finding: see `docs/SPEC-AMBIGUITIES.md`, RELAY §3.1.1, resolved
@@ -8132,11 +8162,12 @@ mod tests {
         // when somebody should be reading this comment.
         assert!(
             c.tree().get(&delivery_path).is_none(),
-            "§4.2a: a frame authored by A on B's session is `401 not_session_author`, so \
-             the raw-frame terminal hop binds nothing at C. If this now FAILS, the \
-             conformant RELAY v1.6 terminal hop has landed and this row owes its \
-             original byte-identity assertions back — restore them from git history \
-             rather than rewriting them"
+            "§4.2a as replaced: A's envelope names B as its `audience`, so C refuses it \
+             `400 invalid_request` at §6.5's address gate and the raw-frame terminal hop \
+             binds nothing at C. (It was `401 not_session_author`, which `0.8.3.27` \
+             retires.) If this now FAILS, the conformant RELAY v1.6 terminal hop has \
+             landed and this row owes its original byte-identity assertions back — \
+             restore them from git history rather than rewriting them"
         );
         // The source payload is unchanged and still the thing that was *meant* to
         // arrive; kept so the fixture's subject survives the inversion.
@@ -8360,7 +8391,10 @@ mod tests {
         // route head and forwarded to C exactly as §3.1.1 asks, so source
         // routing, TTL and inner opacity are all still measured by this test.
         // What no longer happens is the last step: C writes A's envelope onto
-        // its own session to D, and §4.2a refuses it `401 not_session_author`.
+        // its own session to D, and the frame names B as its `audience` — so D
+        // refuses it `400 invalid_request` at §6.5's address gate. (It was
+        // `401 not_session_author`; `0.8.3.27` retires that code — §4.7's
+        // retirement note.)
         //
         // Inverted 2026-10-15 for the same reason as
         // `test_relay_terminal_raw_frame_delivery`; see
@@ -8369,10 +8403,12 @@ mod tests {
         // plus `EXTENSION-INBOX` §3.2a carried admission is the owed build.
         assert!(
             d.tree().get(&delivery_path).is_none(),
-            "§4.2a: C's terminal hop writes A's envelope onto C's session to D, which is \
-             `401 not_session_author`. The two ROUTING hops above are what this row still \
-             measures. If this FAILS, the conformant terminal hop has landed and the \
-             byte-identity assertions are owed back from git history"
+            "§4.2a as replaced: C's terminal hop writes A's envelope onto C's session to \
+             D, and the envelope's `audience` is not D — `400 invalid_request` at the \
+             address gate. (It was `401 not_session_author`, retired at `0.8.3.27`.) The \
+             two ROUTING hops above are what this row still measures. If this FAILS, the \
+             conformant terminal hop has landed and the byte-identity assertions are owed \
+             back from git history"
         );
         assert_eq!(payload.entity_type, "test/relay-srcr-payload");
 
@@ -9225,7 +9261,8 @@ mod tests {
     /// and installs it (with its signature + granter identity) on the reentry
     /// endpoint; S then originates under it, and the merged chain bundle makes the
     /// single-sig cap verify at C (before the fix this was `no originating
-    /// authority`, then `403 missing_signature`).
+    /// authority`, then a `403` at the chain walk — spelled `missing_signature`
+    /// until F159 collapsed the link's refusals into `capability_denied`).
     ///
     /// The establishment runs through the §10.3 seam reporting
     /// `established_via_rendezvous_key = true` (§4.4) — a plain dial no longer
@@ -9803,8 +9840,9 @@ mod tests {
     /// `build_authenticated_execute` inlines the capability **unconditionally**,
     /// so a sender that simply stops attaching the supporting set emits a
     /// *partial* reference frame — cap present, its signature and the granter
-    /// identity absent. That dies at the chain walk as `missing_signature`, not
-    /// as a missing cap. Any impl that flips by "stop attaching the chain" will
+    /// identity absent. That dies **at the chain walk** — since F159 at its
+    /// granter-resolution step, `403 capability_denied` — and not as a missing
+    /// cap. Any impl that flips by "stop attaching the chain" will
     /// ship exactly this, so it is the shape the receiver has to handle.
     ///
     /// Three assertions, and the third is the one that matters:
@@ -9920,15 +9958,47 @@ mod tests {
             None,
         )
         .await;
+        // ⛔ **RE-TAKEN, AND THE INSTRUMENT MOVED BELOW THE RULE** (F159,
+        // `0.8.3.29`). This row pinned the wire `code` `missing_signature`,
+        // on `entity-core-go`'s finding, to hold the distinction *refused at
+        // the chain walk* apart from *refused as a missing capability* — the
+        // sender did inline the cap itself, so the second answer would be
+        // wrong about what arrived.
+        //
+        // ⚠ **F159 collapses the chain link's three refusals into one `403
+        // capability_denied`, and a missing-capability refusal carries that
+        // same code** — so the `code` can no longer tell the two apart, and a
+        // row that kept asserting it would be a row that cannot fail for its
+        // own reason. (Two of the three old spellings had to go regardless:
+        // `missing_signature` is defined in no specification and
+        // `invalid_signature` is superseded by §3.3.) The property is
+        // unchanged and still worth pinning, so the assertion moves to the
+        // refusal's own sentence, which is where the chain walk is still
+        // distinguishable from the capability lookup.
+        //
+        // ⚠ **And the refusal this input now draws is one step EARLIER, which
+        // is §5.5's own order.** The pseudocode resolves the granter identity
+        // and *then* verifies — `granter = included[current.data.granter]; if
+        // granter is null: return DENY` — so with an empty supporting set the
+        // walk stops at the absent granter rather than at the absent
+        // signature. Both are `DENY`/`403 capability_denied`, so the move is
+        // not wire-observable; the old code reached the signature first only
+        // because it looked the signature up before resolving anybody.
+        // Traced, not assumed: the refusal's bytes read `missing required
+        // entity: granter identity`.
+        //
+        // ⚠ **go may have a row asserting the old spelling** — the
+        // `(status, code)` pair is cross-impl surface. Routed to go with this
+        // build rather than changed quietly.
         assert_eq!(
-            (status_of(&refused), carries(&refused, "missing_signature")),
+            (status_of(&refused), carries(&refused, "granter identity")),
             (403, true),
             "a partial reference frame MUST be refused when nothing says we \
-             minted this cap for this peer — and it MUST fail as \
-             `missing_signature` at the chain walk, not as a missing cap, \
-             because the sender still inlined the cap itself. That exact code \
-             is `entity-core-go`'s finding, pinned here so a future refactor \
-             cannot quietly turn this into a different rejection"
+             minted this cap for this peer — and it MUST fail AT THE CHAIN WALK, \
+             not as a missing cap, because the sender still inlined the cap \
+             itself. `granter identity` is a thing only the chain walk resolves, \
+             which is what makes it the instrument; see the note above before \
+             changing the needle"
         );
 
         // 3. A DIFFERENT cap in the ledger — the wielded one still refused.
@@ -9968,10 +10038,20 @@ mod tests {
             None,
         )
         .await;
+        // Re-taken with the same needle and for the same reason as the first
+        // assertion in this row — see the note there (F159, `0.8.3.29`).
+        // ⚠ **A DIFFERENT needle from the first assertion, and the difference
+        // is the point.** Here the ledger holds another cap's bundle, so the
+        // granter identity (ours, in both bundles) *does* resolve and the walk
+        // reaches the signature step — where no signature over THIS link
+        // exists. The first assertion has an empty supporting set and stops at
+        // the granter. Two inputs, two steps of the same walk; asserting one
+        // sentence for both would have hidden which step ran. Traced, not
+        // assumed.
         assert_eq!(
             (
                 status_of(&wrong_cap),
-                carries(&wrong_cap, "missing_signature")
+                carries(&wrong_cap, "no signature over this chain link")
             ),
             (403, true),
             "resolution widened: a cap we never recorded as minted-and-delivered \
@@ -9993,8 +10073,11 @@ mod tests {
             None,
         )
         .await;
+        // Re-taken with the walk's own sentence (F159, `0.8.3.29`): a negative
+        // assertion on a string the tree no longer emits is vacuously true, and
+        // reads byte-identically to a passing row.
         assert!(
-            !carries(&accepted, "missing_signature"),
+            !carries(&accepted, "no signature over this chain link"),
             "§7a.2a: the acceptor wielded a grant WE minted and delivered to it, \
              by reference. Re-carrying our own entities back to us is the waste \
              the two-phase carriage exists to delete"
@@ -10017,8 +10100,9 @@ mod tests {
             None,
         )
         .await;
+        // Re-taken, same reason as above.
         assert!(
-            !carries(&delegated, "missing_signature"),
+            !carries(&delegated, "no signature over this chain link"),
             "the ledger resolved nothing for a wielder whose peer-id is not the \
              delivery recipient's — recipient peer-id is still the sole key, and \
              a delegated wield fails closed on valid authority"

@@ -56,9 +56,7 @@
 //! or whose `declarations` names another hash, is refused from the start — no
 //! conformant peer sends one.
 
-use entity_crypto::{
-    peer_entity_from_components_with_key_type, verify_for_key_type, IdentityKeypair, KeyType,
-};
+use entity_crypto::{peer_entity_from_components_with_key_type, IdentityKeypair, KeyType};
 use entity_entity::{Entity, Envelope};
 use entity_hash::Hash;
 use entity_types::SignatureData;
@@ -122,15 +120,22 @@ pub struct SessionProofData {
     /// **K-1 — the name of the channel binding the value came from** (§3.8 as
     /// amended; channel proposal §3).
     ///
-    /// ⛔ **`Option` HERE IS THE RECEIVE SIDE'S TRANSITION AND NOTHING ELSE.**
-    /// `AGENTS.md`'s rule is that *"a REQUIRED wire member is a non-`Option`
-    /// field, and the type is the enforcement point"* — `hello.timestamp` was
-    /// an `Option<u64>`, every construction set it to `None`, and every go peer
-    /// refused us at `hello`. The enforcement point for **emission** is
-    /// therefore [`author`]'s signature, which takes both new fields as
-    /// required parameters, so no construction of ours can omit either. What
-    /// stays optional is what a **counterpart built to the landed text** sends,
-    /// which is a real third state until the fold ([`verify`]).
+    /// ⛔ **`Option` IS THE RECEIVED FRAME'S THIRD STATE, NOT A TRANSITION —
+    /// AND IT IS REFUSED** (§4.6 step 1, `0.8.3.29` §1.1). It was the receive
+    /// side's F113 transition until the switch; absence is now `401
+    /// authentication_failed` on **every** binding in [`verify`].
+    ///
+    /// ⚠ **Why it is still an `Option` after the switch, which is the part worth
+    /// writing down.** `AGENTS.md`'s rule — *"a REQUIRED wire member is a
+    /// non-`Option` field, and the type is the enforcement point"* — is about
+    /// members this peer **emits**, and that enforcement point is [`author`],
+    /// which takes both fields as required parameters so no construction of
+    /// ours can omit either. Here the field is **parsed from an attacker's
+    /// bytes**, and the peer must be able to represent *"absent"* in order to
+    /// answer it with step 1's code: making this `String` would force the
+    /// refusal into [`SessionProofData::from_entity`], whose other absences
+    /// carry §4.7 step 4's `400 invalid_request`, and a `400` here is the wrong
+    /// code for a §4.6 step 1 failure.
     pub channel: Option<String>,
     /// **K-2 — the content hash of the declaration entity this proof travels
     /// with**: the responder's `hello`, or the initiator's `authenticate`
@@ -194,12 +199,11 @@ impl SessionProofData {
                 Some("binding") => binding = v.as_bytes().map(|b| b.to_vec()),
                 // K-1 / K-2. ⚠ **A member PRESENT but of the wrong type stays
                 // `None` here and is then refused as ABSENT, not as a
-                // mismatch** — which is the fail-closed direction over a
-                // binding that is not secure (absence is refused there) and
-                // the lenient one over a secure binding until the fold. The
-                // alternative, treating a malformed member as structure
-                // (`400`), would give a party on the path a way to turn a
-                // conformant peer's proof into a structural refusal.
+                // mismatch** — fail-closed on every binding since the switch,
+                // because absence is now refused everywhere. The alternative,
+                // treating a malformed member as structure (`400`), would give
+                // a party on the path a way to turn a conformant peer's proof
+                // into a *structural* refusal, which is a different step.
                 Some("channel") => channel = v.as_text().map(|s| s.to_string()),
                 Some("declarations") => {
                     declarations = v.as_bytes().and_then(|b| Hash::from_bytes(b).ok())
@@ -475,13 +479,19 @@ pub fn verify(
 
     // ── K-1 — the proof names the binding it ran on ───────────────────────
     //
-    // ⛔ **A MISMATCH is refused from the first build; ABSENCE follows the
-    // binding** (channel DRAFT 4 §3; one trigger shared with K-2 and the
-    // sibling's §3a). No conformant peer names another binding, so that arm
-    // needs no transition. Absence is a peer built to the landed text, which is
-    // still conformant over a secure binding until the fold — and over a
-    // binding that is not secure there is no such peer, because §4.4 rule 5
-    // makes a `plain` peer carry K-1, K-2 and §3a from its first build.
+    // ⛔ **ABSENCE IS REFUSED ON EVERY BINDING, SECURE OR NOT `[MUST]`** (§4.6
+    // step 1, as folded: *"A proof with no `channel` or no `declarations` fails
+    // this step, on every binding (0.8.3.27)"*; `0.8.3.29` §1.1 throws the
+    // switch). The `is_secure(our_channel)` guard this arm carried was F113's
+    // *emit first, enforce second* transition — a peer built to the landed text
+    // sent no `channel`, and over a secure binding that was still conformant.
+    // It no longer is, and the guard is **deleted** rather than inverted.
+    //
+    // ⚠ **Both arms are `401 authentication_failed`, which is step 1's code and
+    // not step 4's.** An absent declared member of the *proof* is not the
+    // EXECUTE's structure: §4.6 step 1 names this failure itself, and §4.7
+    // orders steps 4–7 (§4.6 step 0) ahead of it, so this call site sits after
+    // them and the ordering is unchanged by the switch.
     //
     // ⚠ **Compared against OUR OWN channel name**, for the same reason the
     // binding value is: a name read from the frame is a name the sender chose.
@@ -492,11 +502,10 @@ pub fn verify(
                  session runs over (K-1, §4.6 step 1)",
             ));
         }
-        None if !crate::channel::is_secure(our_channel) => {
+        None => {
             return Err(ProtocolError::AuthenticationFailed(
-                "session-proof.channel is absent and this session's binding is not \
-                 secure: nothing else protects the proof's provenance there, and no peer \
-                 runs such a binding without K-1 (channel §4.4 rule 5, §4.6 step 1)",
+                "session-proof.channel is absent — a proof with no `channel` fails §4.6 \
+                 step 1 on every binding, secure or not (K-1, 0.8.3.27)",
             ));
         }
         _ => {}
@@ -518,11 +527,11 @@ pub fn verify(
                  made (K-2, §4.6 step 1)",
             ));
         }
-        None if !crate::channel::is_secure(our_channel) => {
+        None => {
             return Err(ProtocolError::AuthenticationFailed(
-                "session-proof.declarations is absent and this session's binding is not \
-                 secure: the declarations would then rest on nothing (channel §4.4 rule \
-                 5, §4.6 step 1)",
+                "session-proof.declarations is absent — a proof with no `declarations` \
+                 fails §4.6 step 1 on every binding, so `protocols`, `hash_formats`, \
+                 `key_types`, `skew_ms` and `once_max_ms` rest on nothing (K-2, 0.8.3.27)",
             ));
         }
         _ => {}
@@ -531,15 +540,7 @@ pub fn verify(
     // ── §4.6 step 2: proof of possession ──────────────────────────────────
     // "An **absent** signature and an **invalid** one are both 401
     // `authentication_failed`" — one code, two inputs, deliberately.
-    let sig_entity = envelope
-        .find_signature_for(&proof_entity.content_hash)
-        .ok_or(ProtocolError::AuthenticationFailed(
-            "no signature in included targets the session proof (§4.6 step 2)",
-        ))?;
-    let sig_data = SignatureData::from_entity(sig_entity).map_err(|_| {
-        ProtocolError::AuthenticationFailed("malformed session-proof signature entity")
-    })?;
-
+    //
     // `signer` MUST be the content hash of the identity built from
     // `{public_key, key_type}` (§4.6 step 2). Built here from the components
     // the caller supplied, through the ONE derivation function §4.5a item 4
@@ -547,29 +548,44 @@ pub fn verify(
     // floor itself.
     let peer_entity = peer_entity_from_components_with_key_type(public_key, key_type)
         .map_err(|_| ProtocolError::AuthenticationFailed("public_key is not valid for key_type"))?;
-    if sig_data.signer != peer_entity.content_hash {
+    let identity_hash = peer_entity.content_hash;
+
+    // ⛔ **ANY signature over the proof BY THE PRESENTED IDENTITY that
+    // verifies suffices `[MUST]`** — F159's rule, at a site arch's four does
+    // not name (`0.8.3.29`).
+    //
+    // ⭐ **This is the handshake, so it is the cheapest place the attack
+    // runs.** The lookup was by **target alone**: one signature over the proof
+    // by anybody, planted in `included`, made an honest `authenticate` fail
+    // the signer comparison and answer `401 authentication_failed` — before
+    // any session exists, from any party on the path over a binding that is
+    // not secure, and `plain` is exactly such a binding. F159's four sites all
+    // sit behind an established session; this one does not.
+    //
+    // ⚠ **It is also why the *order* here had to change.** The identity is now
+    // derived first and the signature sought by it, so there is no step at
+    // which a stranger's signature is the subject. The three refusals
+    // (`public_key` invalid for `key_type`, no verifying signature) stay one
+    // code, as §4.6 step 2 requires — the collapse is in the specification,
+    // not a shortcut taken here.
+    let verified = entity_handler::any_signature_verifies(
+        envelope.included.values(),
+        &proof_entity.content_hash,
+        &identity_hash,
+        &entity_types::PeerData::from_entity(&peer_entity).map_err(|_| {
+            ProtocolError::AuthenticationFailed("public_key is not valid for key_type")
+        })?,
+    );
+    if !verified {
         return Err(ProtocolError::AuthenticationFailed(
-            "session-proof signature.signer is not the content hash of the identity \
-             built from {public_key, key_type} (§4.6 step 2)",
+            "no signature over the session proof by the presented identity verifies \
+             (§4.6 step 2)",
         ));
     }
 
-    verify_for_key_type(
-        key_type,
-        public_key,
-        &proof_entity.content_hash.to_bytes(),
-        &sig_data.signature,
-    )
-    .map_err(|_| {
-        ProtocolError::AuthenticationFailed(
-            "session-proof signature does not verify against the presented public key \
-             (§4.6 step 2)",
-        )
-    })?;
-
     Ok(VerifiedProof {
         proof,
-        identity_hash: sig_data.signer,
+        identity_hash,
         public_key: public_key.to_vec(),
         key_type,
     })

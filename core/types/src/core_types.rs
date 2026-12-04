@@ -267,8 +267,26 @@ fn system_protocol_connect_session_proof() -> TypeDefinition {
         // sees it is go's `type_system_*_match` — a **WARN**, because the
         // difference is open-type-tolerable, which is exactly why it can sit
         // unnoticed while the categories read green.
-        .field("channel", opt("primitive/string"))
-        .field("declarations", opt("system/hash"))
+        // ⛔ **REQUIRED, NOT OPTIONAL — the switch is thrown** (`0.8.3.29`
+        // §1.1; §3.8 declares neither with `optional: true`, and §4.6 step 1
+        // refuses a proof with no `channel` or no `declarations` **on every
+        // binding**).
+        //
+        // ⚠ **These were `opt(…)` for F113's *emit first, enforce second*
+        // window, and leaving them so is the THIRD instance of this file's
+        // standing hazard** — a descriptor that lags its own wire. go's
+        // `type_system_protocol_connect_session_proof_match` is what said so,
+        // in the one line only a reflected descriptor can produce: *field
+        // "channel": spec mismatch (local: primitive/string, remote:
+        // primitive/string?)*. `local` is go, `remote` is us: go had them
+        // required and we were still publishing them optional, **after** the
+        // wire had been made to refuse their absence.
+        //
+        // ⭐ **Measured, and only by the outside instrument.** Every
+        // `session_layer` row was green and this is a WARN, so nothing in this
+        // tree and no category total would ever have reported it.
+        .field("channel", t("primitive/string"))
+        .field("declarations", t("system/hash"))
         .build()
 }
 

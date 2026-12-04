@@ -2569,10 +2569,9 @@ pub async fn perform_connect_with_dispatch(
             .get(&remote_identity_hash)
             .cloned()
             .unwrap_or_else(|| Entity::new("system/peer", vec![0xa0]).expect("empty peer entity")),
-        // ⚠ **F113's transition, read from the binding this session ran over**:
-        // over a secure binding an unsigned response is still heard until the
-        // fold; over one that is not, it is discarded from the first build.
-        !entity_protocol::channel::is_secure(&session.channel),
+        // (F113's transition argument was the tenth argument here, read off
+        // `session.channel`. `0.8.3.29` threw the switch, so the binding no
+        // longer decides it and the argument is gone.)
         discarded_responses.clone(),
     );
 
@@ -2734,12 +2733,13 @@ pub(crate) fn reciprocal_cap_hash(grant: &Envelope) -> Option<Hash> {
 /// `escalate_unbound_suspect` (which escalates only from `suspect`) then
 /// finds nothing owed. The status entity would sit on `connected` for good.
 #[allow(clippy::type_complexity)]
-// Ten arguments: the read half, the demux table, the ended flag, the peer's id
+// Nine arguments: the read half, the demux table, the ended flag, the peer's id
 // for every log line, the write half (a pong needs one and no handler stack),
-// the reentry dispatch context, the authenticated session, and §3a's three.
-// Each is a distinct fact the reader cannot derive, and the §3a three least of
-// all: *which peer we asked*, *whether this binding leaves a response
-// unprotected*, and the counter the proposal asks a caller to keep.
+// the reentry dispatch context, the authenticated session, and §3a's two. Each
+// is a distinct fact the reader cannot derive, and the §3a two least of all:
+// *which peer we asked*, and the counter the proposal asks a caller to keep.
+// (It was ten; `0.8.3.29`'s switch removed *whether this binding leaves a
+// response unprotected*, because the answer no longer varies.)
 #[allow(clippy::too_many_arguments)]
 fn spawn_reader_loop(
     mut reader: Box<dyn AsyncRead + Unpin + Send>,
@@ -2776,13 +2776,13 @@ fn spawn_reader_loop(
     // off the wire and never re-derived (§4.5a item 4). A response signed by
     // anybody else is not an answer from the peer we asked.
     //
-    // ⚠ **`require_signed` is the ONE transitional case** (F113, *emit first,
-    // enforce second*): a response carrying **neither** a signature nor
-    // `request` is discarded over a binding that is not secure, and heard over
-    // a secure one until the fold. A response carrying **either** is held to
-    // both on every binding, always — see `verify_response`.
+    // ⛔ **`require_signed_responses` IS DELETED, not defaulted** (`0.8.3.29`
+    // §1.1). The switch is thrown: a response carrying neither a signature nor
+    // `request` is discarded over **every** binding, so there is no per-binding
+    // input left for this task to take. The reader therefore no longer needs to
+    // know anything about the channel — see `verify_response`, where the
+    // parameter was removed rather than given a safe default.
     responder_identity: Entity,
-    require_signed_responses: bool,
     // §3a: *"A caller SHOULD count the responses it discards. It is the only
     // sign that someone on the path is writing them."*
     discarded: Arc<AtomicU64>,
@@ -3030,7 +3030,6 @@ fn spawn_reader_loop(
                         &envelope,
                         &responder_identity,
                         entry.request,
-                        require_signed_responses,
                     ) {
                         Ok(()) => {
                             // The receiver may have been dropped (e.g., timeout
@@ -3486,6 +3485,44 @@ pub async fn send_execute(
     bounds: Option<&entity_handler::Bounds>,
 ) -> Result<entity_protocol::ParsedResponse, PeerError> {
     let request_id = conn.next_request_id();
+
+    // ⛔ **A CONNECT OPERATION IS SENT BARE, FROM EVERY PATH `[MUST]`** (§4.2a;
+    // §4.7 step 4, `0.8.3.29` D-6/D-13). *"A connect EXECUTE carries none of
+    // `author`, `capability`, `audience`, `expires_at` and no `once: true`."*
+    //
+    // ⛔ **THIS IS THE SENDER HALF, AND THIS SEAT HAD GO'S DEFECT EXACTLY.**
+    // Our keepalive was always bare (`keepalive.rs` builds through
+    // `build_connect_execute_at`), but `Peer::execute` → `make_execute_fn` →
+    // here **authored** anything, connect path included — so
+    // `client.execute("/{peer}/system/protocol/connect", "ping", …)` sent an
+    // `author`, a `capability` and an `audience`. The moment the receiving half
+    // of step 4 was built, that call drew `400 invalid_request` from our own
+    // peer. go measured the same shape on itself and wrote it down: *"go's
+    // general `Execute` authored a connect operation sent through it, and its
+    // keepalive did not. Check your own general execute path for the same, not
+    // only your keepalive."*
+    //
+    // ⭐ **Fixed HERE rather than at each caller, because here is the one
+    // outbound authoring path**: `send_execute` is what `make_execute_fn`'s
+    // remote branch, the SDK and every handler sub-dispatch reach the wire
+    // through. A fix at `Peer::execute` would have left the sub-dispatch path
+    // authoring, and nothing would have said so.
+    //
+    // ⚠ **`resource`, `bounds` and `deliver_to` are dropped with the rest, and
+    // that is not over-reach:** a connect operation is the session's own, it is
+    // answered by the connect handler before verification, and none of the
+    // three is read on that path. Carrying them would put unsigned claims on a
+    // frame nobody signs.
+    if entity_entity::EntityUri::strip_peer_prefix(entity_entity::EntityUri::extract_handler_path(
+        uri,
+    )) == entity_protocol::CONNECT_PATH
+    {
+        let execute =
+            entity_protocol::build_connect_execute_at(uri, &request_id, operation, params)
+                .map_err(|e| PeerError::ConnectionError(e.to_string()))?;
+        let frame = entity_wire::encode_envelope(&Envelope::new(execute));
+        return conn.dispatch_raw(request_id, frame).await;
+    }
 
     // §3.6 step 5: the dispatched EXECUTE's capability is the continuation's
     // scoped dispatch_capability when present — never a silent fallback to
@@ -4790,6 +4827,23 @@ mod tests {
     /// Build a `RemoteConnection` directly from a pair of duplex IO halves,
     /// bypassing the handshake. Pin-test-only — production code path is
     /// `perform_connect`.
+    /// ⛔ **The fixture responder's key, shared by the connection and the fake
+    /// server** (`0.8.3.29` §1.1). Before the switch these fixtures wrote
+    /// unsigned, unnamed responses and the reader heard them, because
+    /// `require_signed` was `false` here. There is no such arm now, so a fixture
+    /// that does not sign is not a fixture of a conformant peer — it is a
+    /// fixture of a peer whose every response this caller correctly discards.
+    ///
+    /// ⚠ **These two rows are about MULTIPLEXING, and that is why they are
+    /// repaired rather than relaxed.** They assert the demux routes N
+    /// out-of-order responses to N waiting callers. Reaching the demux at all
+    /// now requires passing the caller's test first, so the fixture's server
+    /// gained a signature and a `request` — the properties a real responder has
+    /// — and the rows still measure what they were written to measure.
+    fn fixture_responder() -> IdentityKeypair {
+        IdentityKeypair::Ed25519(Keypair::from_seed([0x5a; 32]))
+    }
+
     fn make_test_remote_connection(
         client_read: Box<dyn AsyncRead + Unpin + Send>,
         client_write: Box<dyn AsyncWrite + Unpin + Send>,
@@ -4815,11 +4869,11 @@ mod tests {
             // An in-memory fixture with no handshake behind it: there is no
             // authenticated session, and `renew` is not answerable on one.
             None,
-            // §3a: no handshake, so no counterpart identity — and
-            // `require_signed` false, which is the secure-binding transition.
-            // The fixture's responses are built by the test, not by a peer.
-            Entity::new("system/peer", vec![0xa0]).unwrap(),
-            false,
+            // §3a: the identity the fixture's server signs with
+            // (`fixture_responder`). A handshake did not establish it — the
+            // fixture bypasses `perform_connect` — but the caller's test is
+            // the same test, so the caller needs the same input.
+            fixture_responder().peer_entity().unwrap(),
             Arc::new(AtomicU64::new(0)),
         );
         RemoteConnection {
@@ -4848,7 +4902,18 @@ mod tests {
         mut writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
         n: usize,
     ) {
-        let mut request_ids: Vec<String> = Vec::with_capacity(n);
+        // ⛔ **The ENVELOPE's NAME is kept beside the `request_id`** (§3.3 as
+        // folded; DRAFT 6). A response names `envelope_name` — SHA-256 over the
+        // root's `content_hash` and the `included` keys — and the `request_id`
+        // only routes it.
+        //
+        // ⚠ **Writing `env.root.content_hash` here is a WRONG fixture that
+        // reads like a broken caller**, and it was the first thing written:
+        // every response came back `WrongRequest`, the reader discarded all
+        // eight and the rows failed as *"reader task terminated"*. The two
+        // values differ for every envelope carrying anything in `included`,
+        // which an authored EXECUTE always does.
+        let mut requests: Vec<(String, Hash)> = Vec::with_capacity(n);
         for _ in 0..n {
             let frame = read_frame(&mut reader, DEFAULT_MAX_FRAME_SIZE)
                 .await
@@ -4863,11 +4928,13 @@ mod tests {
                 .and_then(|(_, val)| val.as_text())
                 .unwrap()
                 .to_string();
-            request_ids.push(request_id);
+            requests.push((request_id, entity_wire::envelope_name(&env)));
         }
         // Respond in reverse order — the demux must still route each
         // response to the correct caller.
-        for request_id in request_ids.into_iter().rev() {
+        let kp = fixture_responder();
+        let identity = kp.peer_entity().unwrap();
+        for (request_id, request) in requests.into_iter().rev() {
             let result = Entity::new(
                 "primitive/any",
                 entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
@@ -4876,7 +4943,10 @@ mod tests {
                 )])),
             )
             .unwrap();
-            let env = entity_protocol::build_execute_response(&request_id, 200, result).unwrap();
+            let plain = entity_protocol::build_execute_response(&request_id, 200, result).unwrap();
+            let env =
+                entity_protocol::sign_response(&kp, identity.content_hash, plain, Some(request))
+                    .unwrap();
             let frame = encode_envelope(&env);
             write_frame(&mut writer, &frame).await.unwrap();
         }

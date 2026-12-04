@@ -50,12 +50,10 @@ use entity_store::{ContentStore, LocationIndex};
 pub trait IncludedLookup: Send + Sync {
     fn get_included(&self, h: &Hash) -> Option<Entity>;
 
-    /// `signer`'s signature over `target`, from this set.
-    ///
-    /// Needed because S-7's multi-granter count runs **before** §6.5's
-    /// signature ingest binds anything — see
-    /// [`entity_protocol::RevocationView::signature_for`].
-    fn find_signature(&self, target: &Hash, signer: &Hash) -> Option<Entity>;
+    // ⛔ **`find_signature` IS DELETED with `RevocationView::signature_for`,
+    // which was its only caller** (F159's sweep, `0.8.3.29`). S-7's
+    // multi-granter count moved to landed §5.5 M4 at revision 14, and M4 reads
+    // `included` directly. See the note at the deleted trait method.
 
     /// Every entity in this set, for the one consumer that has to **scan**
     /// rather than look up: S-9's second retention tier asks whether *any* chain
@@ -73,9 +71,6 @@ impl IncludedLookup for BTreeMap<Hash, Entity> {
     fn get_included(&self, h: &Hash) -> Option<Entity> {
         self.get(h).cloned()
     }
-    fn find_signature(&self, target: &Hash, signer: &Hash) -> Option<Entity> {
-        entity_entity::find_signature_by_signer(self.values(), target, signer).cloned()
-    }
     fn entities(&self) -> Vec<Entity> {
         self.values().cloned().collect()
     }
@@ -84,9 +79,6 @@ impl IncludedLookup for BTreeMap<Hash, Entity> {
 impl IncludedLookup for HashMap<Hash, Entity> {
     fn get_included(&self, h: &Hash) -> Option<Entity> {
         self.get(h).cloned()
-    }
-    fn find_signature(&self, target: &Hash, signer: &Hash) -> Option<Entity> {
-        entity_entity::find_signature_by_signer(self.values(), target, signer).cloned()
     }
     fn entities(&self) -> Vec<Entity> {
         self.values().cloned().collect()
@@ -157,33 +149,14 @@ impl RevocationView for PeerRevocationView<'_> {
         self.local_peer_id
     }
 
-    /// The invariant pointer **and** this envelope's `included`.
-    ///
-    /// §6.5's ingest runs after `verify_request`, so on a first request the
-    /// constituents' signatures over a multi-granter root exist only in
-    /// `included` — and the trait default, reading the pointer alone, counted
-    /// none of them.
-    ///
-    /// ⚠ **The consequence moved at revision 14 and the defect did not.** With
-    /// the signature count inside `is_revoked` the symptom was `403
-    /// capability_revoked`; revision 14 moved the count to landed §5.5 M4, so
-    /// the same resolution gap now presents at chain verification. Same cause,
-    /// same fix, different status — which is exactly the kind of thing that
-    /// makes a row look fixed when the bug moved.
-    fn signature_for(&self, target: &Hash, signer: &Hash) -> Option<Entity> {
-        if let Some(sig) = self.included.and_then(|m| m.find_signature(target, signer)) {
-            return Some(sig);
-        }
-        // The durable half: a signature bound at the §3.5 pointer by an
-        // earlier envelope's ingest. Kept second so a verified binding is
-        // preferred only when the wire supplies nothing — both are verified
-        // by the caller either way.
-        let identity = self.resolve(signer)?;
-        let peer = entity_types::PeerData::from_entity(&identity).ok()?;
-        let signer_pid = peer.canonical_peer_id()?;
-        let sig_hash = self.locate(&entity_hash::invariant_signature_path(&signer_pid, target))?;
-        self.resolve(&sig_hash)
-    }
+    // ⛔ **THE `signature_for` OVERRIDE IS DELETED, UNCALLED** (F159's sweep,
+    // `0.8.3.29`). It read this envelope's `included` and then the §3.5
+    // pointer, and carried the whole story of why that order mattered. The
+    // caller it was written for went away at revision 14, when the
+    // multi-granter count moved out of `is_revoked` into landed §5.5 M4 —
+    // which holds `included` itself and takes the pointer through
+    // `LocalPeer::signature_for`. The trait method is deleted with it; see
+    // `entity_protocol::RevocationView` for the note.
 
     // ⛔ **NO `marker_exists` OVERRIDE, and no `key_revoked` override either.**
     // Revision 10's A-32 withdrew the marker cache; revision 12 withdrew S-9

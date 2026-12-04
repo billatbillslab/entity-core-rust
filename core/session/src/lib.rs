@@ -1,7 +1,24 @@
-//! The `ecs` session layer — `ENTITY-CORE-PROTOCOL` §4.0 (`0.8.3.26`).
+//! The `ecs` channel binding — **`specs/channels/ENTITY-CHANNEL-ECS.md`,
+//! registered at `ENTITY-CORE-PROTOCOL` §4.0a** (`0.8.3.27`; citation
+//! re-pointed at `0.8.3.29` §1.12).
 //!
-//! **Every connection begins with a key exchange, and nothing crosses it in the
-//! clear `[MUST]`.** There is no plaintext mode, and no classical-only suite:
+//! ⚠ **This cited §4.0 at `0.8.3.26`, and that citation no longer resolves to
+//! what it claimed.** `0.8.3.27` split the channel in two: §4.0 is the
+//! **contract** every binding provides, and §4.0a is the **registry** plus one
+//! document per binding. `ecs` is a row in that registry and a document of its
+//! own; it is also *"the floor: every peer implements it"*, which is the part
+//! of the old citation that survives.
+//!
+//! ⚠ **And "there is no plaintext mode" is now a statement about THIS BINDING,
+//! not about the protocol.** §4.0a registers `plain`, which provides C-0 and
+//! C-5 only. What holds protocol-wide is narrower and still strong: `plain` is
+//! *"never chosen except by name"*, an address names its binding and absent
+//! means `ecs`, no bytes are exchanged to choose one — so a downgrade would
+//! need a forged address — and *"a binding that is not secure is never a
+//! fallback"*. Within `ecs` the original sentence is unchanged.
+//!
+//! **Every `ecs` connection begins with a key exchange, and nothing crosses it
+//! in the clear `[MUST]`.** No plaintext mode and no classical-only suite:
 //! *"one that existed would be every downgrade's target."* One suite, which
 //! every peer MUST offer and support:
 //!

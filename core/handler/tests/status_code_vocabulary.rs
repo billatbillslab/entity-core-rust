@@ -86,8 +86,30 @@ const RETIRED: &[(&str, &str)] = &[
     // place is the structure step's `400 invalid_request` for an unprotected
     // request with no `expires_at`, which is a different fact about a different
     // field.
-    ("not_session_author", "the carried-request proposal replaces §4.2a: a session carries any authored request, verified on its own signature, audience and capability (DRAFT 3 §3)"),
+    // ⛔ Citation re-pointed at `0.8.3.29` §1.12: the authority is no longer a
+    // proposal but **§4.7's retirement note** — *"Retired (0.8.3.27):
+    // `not_session_author`. … Implementations MUST NOT emit it; an EXECUTE with
+    // no `author` outside the connect path is `401 authentication_failed` at
+    // the signature step (§5.2a)."*
+    ("not_session_author", "RETIRED at 0.8.3.27 — §4.7's retirement note. A session carries any request that verifies on its own (§4.2a); an EXECUTE with no `author` off the connect path is 401 authentication_failed at the signature step"),
     ("rehash", "defined nowhere; §3.3's 502 row (Y-1) defines `bad_gateway`"),
+    // ⛔ **A WITHDRAWAL TOOK THE DEFINITION AND LEFT THE CODE** (F159's sweep,
+    // `0.8.3.29`). S-9 §7.7 allocated `peer_revoked` at two statuses — *"its
+    // `authenticate` is 401 `peer_revoked`; a request it authors is 403
+    // `peer_revoked`"* — and **revision 12 withdrew S-9 in full.**
+    // `ProtocolError::PeerRevoked` outlived it: no producer anywhere in the
+    // tree, a `code()` row still mapping the spelling, and a doc comment still
+    // quoting the deleted item as normative. Grepped, not remembered:
+    // `peer_revoked` is in neither `entity-core-protocol`'s specs nor
+    // `entity-system-architecture`'s extension corpus.
+    //
+    // ⚠ **Third entry here retired for a withdrawn RULE rather than a bad
+    // spelling** (`signature_path_conflict`, `not_session_author`, this). The
+    // shape is now worth naming: **when a revision withdraws an item, sweep
+    // for the codes it allocated** — a status enum is where they survive,
+    // because nothing drives a refusal that has no producer and every test
+    // stays green.
+    ("peer_revoked", "S-9 allocated it and revision 12 withdrew S-9; defined in no specification since. `ProtocolError::PeerRevoked` is deleted with it"),
     ("invalid_peer_pattern", "§4.7 forbids minting it — a synonym of `invalid_request` (P-8)"),
     ("unknown_operation", "§3.3's 501 row: a synonym of `unsupported_operation` and MUST NOT be emitted (0.8.2.6)"),
     ("http_status", "defined nowhere; the status decides (`not_found` / `service_unavailable`)"),
@@ -117,6 +139,18 @@ const RETIRED: &[(&str, &str)] = &[
 /// ⚠ **Sorted, and regenerate it by running this test** — the failure message
 /// prints the current set in paste-ready form.
 const FROZEN: &[&str] = &[
+    // ⛔ **SEVEN CODES JOIN THE FREEZE WITH THE SIXTH CARRIER, and they were
+    // live on the wire the whole time** (F159's sweep, `0.8.3.29`):
+    // `capability_expired`, `capability_not_yet_valid`, `capability_revoked`,
+    // `chain_depth_exceeded`, `identity_mismatch`, `incompatible_protocol`,
+    // `unresolvable_grantee`. Every one is `ProtocolError::wire_error_code`'s
+    // — the enum's own map, which is not a call site, so none of the five
+    // argument-position carriers above could ever see them. Each was checked
+    // against `ENTITY-CORE-PROTOCOL` `0.8.3.29` before being added here, and
+    // each has a home (§5.2's verdict table, §4.10 (b), §4.7, §3.3's 401 row).
+    //
+    // ⚠ **An eighth did not: `peer_revoked` is in `RETIRED`.** Same carrier,
+    // same sweep, no definition in any specification — see its entry.
     "access_denied",
     "active_branch",
     "advertise_encode_failed",
@@ -146,8 +180,12 @@ const FROZEN: &[&str] = &[
     "candidate_write_failed",
     "cap_issuance_failed",
     "capability_denied",
+    "capability_expired",
+    "capability_not_yet_valid",
+    "capability_revoked",
     "cert_invalid",
     "cert_not_found",
+    "chain_depth_exceeded",
     "chain_to_quorum_not_found",
     "chain_unreachable",
     "checkout_denied_under_auto_version",
@@ -175,7 +213,9 @@ const FROZEN: &[&str] = &[
     "handler_not_found",
     "hash_mismatch",
     "https_required",
+    "identity_mismatch",
     "incompatible_hash_format",
+    "incompatible_protocol",
     "inner_store_failed",
     "internal_error",
     "invalid_action",
@@ -194,7 +234,13 @@ const FROZEN: &[&str] = &[
     "invalid_path",
     "invalid_prefix",
     "invalid_request",
-    "invalid_resource_path",
+    // ⛔ `invalid_resource_path` is GONE (`0.8.3.29` F157). It was the §6.5
+    // resource-admission refusal at the dispatcher, and it is **defined in no
+    // specification** — grepped across `entity-core-protocol/specs/` and
+    // `entity-system-architecture/`, no home in either. §6.5's own text says
+    // that step is `400 invalid_path`, which is what it emits now. Third
+    // undefined code found here in two days, after `peer_revoked` and
+    // `missing_signature`.
     "invalid_scope",
     "invalid_strategy",
     "invalid_threshold",
@@ -235,26 +281,12 @@ const FROZEN: &[&str] = &[
     "not_registered",
     "not_subscription_owner",
     "not_suspended",
-    // ⛔ **§4.2b item 2 (carried-request proposal DRAFT 3; `501`, settled at
-    // DRAFT 2 with go, RP-7).** A peer that does not offer `once` refuses the
-    // request rather than running it as if the field were absent — *"an
-    // ignored `once` is a guarantee the author was told it had"*. This peer
-    // does not offer it, so this spelling is the whole of its `once` support.
-    //
-    // ⚠ **Its home is a RULED PROPOSAL, not the landed §3.3**, and that is
-    // stated rather than glossed: the fold lands it in §3.3's 501 row. go and
-    // keystone emit it today, and a seat that waited for the fold to emit it
-    // would run a `once` request as if nobody had asked.
     "once_unsupported",
     "parent_decode_failed",
     "parent_not_found",
     "path_exists",
     "path_required",
     "payload_too_large",
-    // ⛔ **`peer_revoked` came out with S-9** (revision 12 withdrew the item).
-    // It was `401` at `authenticate` and `403` on a request a revoked key
-    // authored; revision 14's §1.12 moves the whole subject into the threat
-    // model's *Not provided* list instead.
     "payload_unauthorized",
     "permission_denied",
     "policy_rejected",
@@ -266,15 +298,6 @@ const FROZEN: &[&str] = &[
     "reentry_dispatch_failed",
     "remote_fetch_failed",
     "replay_detected",
-    // ⛔ **The AUTHOR's deadline — carried-request proposal DRAFT 3 §3, `403`**
-    // (Q-2, ruled: a new code rather than reusing `capability_expired`,
-    // because *"the author's deadline and the capability's lifetime are
-    // different facts with different owners"*). Judged after the signature
-    // step and before the chain, so an expired request outside its capability
-    // reads this and not `capability_denied`.
-    //
-    // ⚠ **A ruled proposal's code, as `once_unsupported` is.** The fold adds
-    // it to §3.3's 403 row; go and keystone emit it now.
     "request_expired",
     "resolved_not_found",
     "resource_target_mismatch",
@@ -286,21 +309,6 @@ const FROZEN: &[&str] = &[
     "scope_exceeds_delegator_authority",
     "scope_must_be_literal",
     "sensitive_path",
-    // ⭐ **§3.3's `503` DEFAULT, and it is new here because nothing in this
-    // tree reached for it until the declared seams did** (core rev 7 R-3's
-    // `system/validate/discovery-dial`). A dial that fails has no defined
-    // more-specific code: `network_error` is RETIRED (its §3.2 owned-codes list
-    // omits it) and `502` is in no §3.3 row at all, so the status's own default
-    // is the only conformant answer.
-    // ⛔ **`service_unavailable` came out with `system/validate/discovery-dial`**
-    // (revision 11 withdrew the seam rule; revision 12 deleted the handler).
-    // That handler's dial failure was this tree's ONLY emitter of the §3.3 `503`
-    // default — the gate is what told us so, which is the whole bargain.
-    //
-    // ⚠ **Not RETIRED, because it was not removed on evidence.** It is a
-    // perfectly conformant §3.3 code with nothing left to raise it, and
-    // revision 14's `503 session_closing` is the next thing that will want this
-    // row. Re-add it when a site emits it.
     "sig_encode_failed",
     "signer_set_failed",
     "snapshot_not_found",
@@ -314,16 +322,6 @@ const FROZEN: &[&str] = &[
     "tag_exists",
     "tag_not_found",
     "target_not_found",
-    // §6.2's edit in post-`0.8.3.25` revision 10: *"`revoke` defines `404
-    // target_unresolved` — the target does not resolve here, from the store or
-    // the request's `included`, to a chain rooted at this peer, and the revoke
-    // is not authored by this peer (S-7)."* It replaces rev 9's `200 cached:
-    // true`, so this is a widening that comes with a narrowing nobody can see
-    // from the list: a `200` that recorded nothing is gone.
-    // ⛔ **`target_unresolved` came out with revision 10's lifetime bound**
-    // (revisions 12–13). It was the `404` on a `revoke` whose target this peer
-    // could not resolve to a chain rooted here — a rule that existed to bound a
-    // marker store that revision 12 stopped bounding.
     "token_derivation_failed",
     "ttl_exhausted",
     "type_not_authorized",
@@ -333,6 +331,7 @@ const FROZEN: &[&str] = &[
     "unknown_policy_mode",
     "unknown_profile_ref",
     "unknown_transform_op",
+    "unresolvable_grantee",
     "unsupported_content_hash_format",
     "unsupported_key_type",
     "unsupported_mode",
@@ -478,6 +477,41 @@ fn scan() -> (BTreeSet<String>, usize) {
             }
             if let Some(code) = first_arg_code(&after[comma + 1..], &consts) {
                 codes.insert(code);
+                sites += 1;
+            }
+        }
+        // ⛔ **THE SIXTH CARRIER — AN ERROR ENUM'S OWN CODE MAP, and it is not
+        // a call site at all** (found sweeping F159, 2026-10-18).
+        //
+        // `ProtocolError::wire_error_code` is `match self { … => Some("code")
+        // }`. Nothing **passes** these codes anywhere: the dispatcher asks the
+        // error for its own spelling and puts the answer on the wire. So every
+        // one of the five carriers above — each keyed on an argument position
+        // — is structurally incapable of seeing them, and 22 live wire codes
+        // sat outside this gate's reach since the gate was written.
+        //
+        // ⚠ **Two of them had no business being there.** `missing_signature`
+        // is defined in **no** specification, and `invalid_signature` is named
+        // in §3.3 as a spelling to migrate off; both were live `403` codes on
+        // the chain-verification path. F159 deleted their variants, which is
+        // the only reason they are not in `FROZEN` below — had the sweep gone
+        // the other way, the honest move would have been to add them to
+        // `RETIRED` and route the gap, as `branch_exists` was.
+        //
+        // ⭐ **Third time for the same lesson, and the shape is now worth
+        // stating in the general:** the carriers this gate knows are the ones
+        // somebody *thought of*, and a `code` does not have to be an argument
+        // to reach the wire. `error_message:` was a struct field,
+        // `Some((..))` was a tuple, and this is a method return. **When a
+        // refusal learns a new way to spell itself, it owes its shape to this
+        // scan in the same edit** — the symptom otherwise is this gate
+        // passing.
+        for (idx, _) in s.match_indices("=> Some(\"") {
+            let after = &s[idx + "=> Some(\"".len()..];
+            let Some(end) = after.find('"') else { continue };
+            let lit = &after[..end];
+            if is_code_shaped(lit) {
+                codes.insert(lit.to_string());
                 sites += 1;
             }
         }

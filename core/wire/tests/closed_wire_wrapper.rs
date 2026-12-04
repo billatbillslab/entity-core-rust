@@ -91,7 +91,7 @@
 use entity_entity::{Entity, Envelope};
 use entity_hash::Hash;
 use entity_wire::{
-    decode_content_envelope, decode_envelope, encode_envelope, envelope_name,
+    decode_content_envelope, decode_envelope, encode_entity, encode_envelope, envelope_name,
     envelope_name_from_parts, established_envelope_name, WireError,
 };
 
@@ -506,11 +506,19 @@ fn a_key_that_is_not_text_is_not_a_defined_key() {
 /// table at both seats rather than porting a sibling's fix list.
 #[test]
 fn the_hash_format_table_splits_unsupported_from_undecodable() {
-    let valid = {
-        let mut h = vec![0x00u8];
-        h.extend_from_slice(&[0u8; 32]);
-        h
-    };
+    // ⚠ **The control's hash must BIND, since `0.8.3.29` made the root's
+    // binding a receive-boundary cause** (§6.5's *Validate root entity hash*).
+    // It was an all-zero digest, which is a well-formed `system/hash` and not
+    // this root's — so with the cause in place the control answered
+    // `RootHashMismatch`, i.e. the row failed for a reason that has nothing to
+    // do with the format table. The format cause runs BEFORE the binding
+    // cause, so every refusal row below still gets its own code with an
+    // all-zero-digest root; only the control had to change.
+    let valid = Entity::new("test/x", data(1))
+        .unwrap()
+        .content_hash
+        .to_bytes()
+        .to_vec();
     let entity_with_hash = |hash_wire: &[u8]| {
         let mut e = vec![0xA3];
         entity_ecf::encode_cbor_text(&mut e, "data");
@@ -633,4 +641,251 @@ fn our_encoder_omits_an_empty_included_rather_than_writing_it() {
         "and our own frames pass our own closed decoder — the round trip that would have \
          caught py's encoder at py"
     );
+}
+
+/// ⛔ **THE RECEIVE BOUNDARY IS CAUSE-MAJOR: EACH CAUSE OVER EVERY ENTITY AND
+/// HASH BEFORE THE NEXT `[MUST]`** (§4.11, §6.5; `0.8.3.29` D-4, D-12).
+///
+/// ```text
+/// … the wrapper → the entity test → hash format → the root's binding
+///               → the `included` key bindings
+/// ```
+///
+/// ⛔ **EVERY ROW DRIVES A FRAME THAT FAILS TWO CAUSES, SORTING EACH WAY, AND
+/// ASSERTS ONE ANSWER BOTH TIMES.** That is the only shape that measures the
+/// rule: a frame failing one cause is refused identically whatever the pass
+/// structure. `included` is a `BTreeMap` keyed by content hash, so **the sender
+/// chooses the order** by choosing its entries — which is why *"either, by map
+/// order"* is a defect and not a tolerance.
+///
+/// ⚠ **What this measured on the entry-major decoder it replaced:** the answer
+/// followed whichever entry sorted first, so each row below passed in one
+/// direction and failed in the other.
+#[test]
+fn the_receive_boundary_is_cause_major() {
+    // An entity map missing `type` — fails the ENTITY TEST.
+    let fails_entity_test = {
+        // ⚠ **ECF key order: `data` (5 encoded bytes) before `content_hash`
+        // (13).** Written the other way round the frame is refused by the
+        // CANONICAL pass, which is above every cause this row is about — and
+        // the row then reads as a cause-order failure when it is a fixture
+        // failure. That is what the first draft of this fixture did.
+        let mut e = vec![0xA2];
+        entity_ecf::encode_cbor_text(&mut e, "data");
+        e.extend_from_slice(&data(9));
+        entity_ecf::encode_cbor_text(&mut e, "content_hash");
+        entity_ecf::encode_cbor_bstr(
+            &mut e,
+            Entity::new("t/x", data(9))
+                .unwrap()
+                .content_hash
+                .to_bytes()
+                .as_slice(),
+        );
+        e
+    };
+    // A well-formed entity whose KEY will be another entity's hash — fails the
+    // KEY BINDING, which is the LAST cause.
+    let honest_entity = |n: u8| -> (Vec<u8>, Hash) {
+        let ent = Entity::new("t/x", data(n)).unwrap();
+        (encode_entity(&ent), ent.content_hash)
+    };
+
+    // ⭐ **Both orders**: the mis-keyed entry under a key that sorts BELOW and
+    // ABOVE the entity-test one. The answer must be the entity test's both
+    // times, because it is the earlier cause.
+    for (label, low_key_first) in [
+        ("mis-keyed sorts first", true),
+        ("mis-keyed sorts last", false),
+    ] {
+        let (honest_bytes, honest_hash) = honest_entity(3);
+        // Two keys, one below and one above every real hash.
+        let low = {
+            let mut h = vec![0x00u8];
+            h.extend_from_slice(&[0x00u8; 32]);
+            h
+        };
+        let high = {
+            let mut h = vec![0x00u8];
+            h.extend_from_slice(&[0xffu8; 32]);
+            h
+        };
+        let (mis_key, et_key) = if low_key_first {
+            (low.clone(), high.clone())
+        } else {
+            (high.clone(), low.clone())
+        };
+        assert_ne!(
+            mis_key,
+            honest_hash.to_bytes().to_vec(),
+            "fixture: the key is foreign"
+        );
+
+        let root = Entity::new("t/root", data(1)).unwrap();
+        let mut env = vec![0xA2];
+        entity_ecf::encode_cbor_text(&mut env, "root");
+        env.extend_from_slice(&encode_entity(&root));
+        entity_ecf::encode_cbor_text(&mut env, "included");
+        env.push(0xA2);
+        // ECF orders map keys by encoded length then bytes; both keys are the
+        // same length, so byte order decides and the fixture names which.
+        let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = vec![
+            (mis_key, honest_bytes.clone()),
+            (et_key, fails_entity_test.clone()),
+        ];
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (k, v) in pairs {
+            entity_ecf::encode_cbor_bstr(&mut env, &k);
+            env.extend_from_slice(&v);
+        }
+
+        match decode_envelope(&env) {
+            Err(WireError::CborDecode(msg)) => {
+                assert!(
+                    msg.contains("type"),
+                    "{label}: the ENTITY TEST is the earlier cause, so its refusal is the \
+                     answer whichever way the entries sort — got {msg:?}"
+                );
+            }
+            other => panic!(
+                "{label}: expected the entity test's refusal (the earlier cause), got \
+                 {other:?}. An `IncludedKeyMismatch` here is the entry-major decoder: the \
+                 answer followed map order, which the sender chooses"
+            ),
+        }
+    }
+}
+
+/// ⛔ **WITHIN THE HASH-FORMAT CAUSE, A MALFORMED HASH WINS `[MUST]`**
+/// (§4.11; `0.8.3.29` D-12): *"any hash that does not decode, or is the wrong
+/// width for a format the peer runs → `invalid_request`; otherwise →
+/// `unsupported_content_hash_format`."*
+///
+/// A frame carrying an `included` key of a format **nobody runs** beside a
+/// SHA-256 key of the **wrong width** — sorting each way — is
+/// `invalid_request` on every run. go's
+/// `session_amend_d12_malformed_hash_wins` drives the same input.
+#[test]
+fn within_the_format_cause_a_malformed_hash_wins() {
+    // ⛔ **BOTH HASHES ARE 33 BYTES, AND THAT IS WHAT MAKES THE ROW
+    // DISCRIMINATING.** ECF orders map keys by **encoded length, then bytes**
+    // — so two keys of different lengths have their order fixed by the
+    // encoding, and only one of the two orientations is a canonical frame at
+    // all. The first draft of this row used a 49-byte unsupported hash and a
+    // 17-byte malformed one; it passed, and it passed with the malformed-wins
+    // sub-pass DELETED. Equal lengths put the ordering under the row's control.
+    //
+    // `0x02` is reserved — a code we do not run — and no width check applies to
+    // one (a reserved code's earmarked width is an earmark, not a fact about
+    // the code). `0x80 0x00` is a **non-minimal format varint**, which core
+    // §7.3 makes malformed; both are 33 bytes on the wire.
+    let unsupported = {
+        let mut h = vec![0x02u8];
+        h.extend_from_slice(&[0u8; 32]);
+        h
+    };
+    let malformed = {
+        let mut h = vec![0x80u8, 0x00];
+        h.extend_from_slice(&[0u8; 31]);
+        h
+    };
+    assert_eq!(unsupported.len(), malformed.len(), "fixture: equal lengths");
+    // `0x02…` sorts BELOW `0x80…`, so a canonical frame carries the
+    // **unsupported** key first — which is the orientation a single-sub-pass
+    // format cause gets wrong.
+    assert!(
+        unsupported < malformed,
+        "fixture: the unsupported key sorts first"
+    );
+
+    let root = Entity::new("t/root", data(1)).unwrap();
+    let mut env = vec![0xA2];
+    entity_ecf::encode_cbor_text(&mut env, "root");
+    env.extend_from_slice(&encode_entity(&root));
+    entity_ecf::encode_cbor_text(&mut env, "included");
+    env.push(0xA2);
+    let ent = encode_entity(&Entity::new("t/x", data(4)).unwrap());
+    for k in [&unsupported, &malformed] {
+        entity_ecf::encode_cbor_bstr(&mut env, k);
+        env.extend_from_slice(&ent);
+    }
+
+    match decode_envelope(&env) {
+        Err(WireError::CborDecode(_)) => {}
+        Err(WireError::UnsupportedContentHashFormat { .. }) => panic!(
+            "a malformed hash in the same frame must WIN — this is the answer a format              cause with one sub-pass gives, and it follows map order, which the sender              chooses (D-12)"
+        ),
+        other => panic!("expected the malformed hash's `invalid_request`, got {other:?}"),
+    }
+
+    // ⭐ **The control**: the unsupported key ALONE is the format code. Without
+    // it this row passes against a decoder that answers `invalid_request` to
+    // every unknown format, which is the defect DRAFT 7 fixed here.
+    let mut env = vec![0xA2];
+    entity_ecf::encode_cbor_text(&mut env, "root");
+    env.extend_from_slice(&encode_entity(&root));
+    entity_ecf::encode_cbor_text(&mut env, "included");
+    env.push(0xA1);
+    entity_ecf::encode_cbor_bstr(&mut env, &unsupported);
+    env.extend_from_slice(&ent);
+    assert!(
+        matches!(
+            decode_envelope(&env),
+            Err(WireError::UnsupportedContentHashFormat { .. })
+        ),
+        "control: the unsupported key alone keeps its own code"
+    );
+}
+
+/// ⛔ **THE ROOT'S BINDING IS A BOUNDARY CAUSE, AND IT IS BELOW THE FORMAT
+/// CAUSE AND ABOVE THE KEY BINDINGS** (§6.5's *Validate root entity hash* →
+/// `400 hash_mismatch`; `0.8.3.29`).
+#[test]
+fn the_roots_binding_is_a_boundary_cause_in_its_place() {
+    let forge_root = |hash: Vec<u8>| {
+        let mut e = vec![0xA3];
+        entity_ecf::encode_cbor_text(&mut e, "data");
+        e.extend_from_slice(&data(1));
+        entity_ecf::encode_cbor_text(&mut e, "type");
+        entity_ecf::encode_cbor_text(&mut e, "t/root");
+        entity_ecf::encode_cbor_text(&mut e, "content_hash");
+        entity_ecf::encode_cbor_bstr(&mut e, &hash);
+        let mut env = vec![0xA1];
+        entity_ecf::encode_cbor_text(&mut env, "root");
+        env.extend_from_slice(&e);
+        env
+    };
+
+    // A well-formed SHA-256 hash that is not this root's.
+    let other = Entity::new("t/other", data(2)).unwrap().content_hash;
+    assert!(
+        matches!(
+            decode_envelope(&forge_root(other.to_bytes().to_vec())),
+            Err(WireError::RootHashMismatch { .. })
+        ),
+        "a root whose content_hash does not bind its {{type, data}} is refused AT THE \
+         BOUNDARY — `400 hash_mismatch`, with no `request`. It used to be judged in \
+         `verify_request`, i.e. after member types, so a frame failing both answered \
+         `400 invalid_request`"
+    );
+
+    // ⭐ And the format cause is still ABOVE it: a root whose hash is under a
+    // format we do not run is the format code, not `hash_mismatch` — the
+    // binding cannot even be computed for such a hash.
+    let unsupported = {
+        let mut h = vec![0x02u8];
+        h.extend_from_slice(&[0u8; 48]);
+        h
+    };
+    assert!(
+        matches!(
+            decode_envelope(&forge_root(unsupported)),
+            Err(WireError::UnsupportedContentHashFormat { .. })
+        ),
+        "the format cause precedes the root's binding"
+    );
+
+    // ⭐ The control: a root that binds decodes.
+    let honest = Entity::new("t/root", data(1)).unwrap();
+    assert!(decode_envelope(&forge_root(honest.content_hash.to_bytes().to_vec())).is_ok());
 }

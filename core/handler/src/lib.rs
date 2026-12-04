@@ -9,7 +9,9 @@
 
 /// S-10's signature bind choke point — see [`signature_bind`].
 pub mod signature_bind;
-pub use signature_bind::{bind_verified_signature, signature_verifies, BindOutcome};
+pub use signature_bind::{
+    any_signature_verifies, bind_verified_signature, signature_verifies, BindOutcome,
+};
 /// S-7's *"every operation that revokes writes a marker"* — see [`revoke_marker`].
 pub mod revoke_marker;
 pub use revoke_marker::{earliest_chain_expiry, write_revocation_marker};

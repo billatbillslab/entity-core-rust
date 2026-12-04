@@ -243,12 +243,17 @@ impl Envelope {
         self.included.get(hash)
     }
 
-    /// Find a signature entity targeting the given hash.
+    /// Every signature entity in `included` targeting the given hash.
     ///
-    /// Scans included entities for `system/signature` type where the data
-    /// contains a `target` field matching the given hash. Returns the first match.
-    pub fn find_signature_for(&self, target: &Hash) -> Option<&Entity> {
-        find_signature_for_target(self.included.values(), target)
+    /// See [`signatures_for_target`] for why this is plural.
+    pub fn signatures_for_target(&self, target: &Hash) -> Vec<&Entity> {
+        signatures_for_target(self.included.values(), target)
+    }
+
+    /// Every signature entity in `included` with this target **and** this
+    /// signer. See [`signatures_by_signer`].
+    pub fn signatures_by_signer(&self, target: &Hash, signer: &Hash) -> Vec<&Entity> {
+        signatures_by_signer(self.included.values(), target, signer)
     }
 
     /// Validate the root entity and all included entities.
@@ -261,58 +266,72 @@ impl Envelope {
     }
 }
 
-/// Find a signature entity targeting the given hash in an entity collection.
+/// ⛔ **F159 — A SIGNATURE LOOKUP RETURNS EVERY CANDIDATE, NEVER ONE
+/// `[MUST]`** (§5.2 `signature_verifies` / `find_signature_by_signer`,
+/// `0.8.3.29`).
 ///
-/// Scans for `system/signature` entities whose data contains a `target` field
-/// matching the given hash. Returns the first match.
+/// > *"True when **ANY** signature in `included` with this target AND this
+/// > signer verifies; signatures by other signers, and ones by this signer
+/// > that do not verify, are ignored. A first-match lookup by target alone
+/// > lets anyone who can add to `included` deny an honest request by adding a
+/// > signature over the same target, and `included` is outside the signed
+/// > root."*
 ///
-/// Generic over the input iterator so both `BTreeMap`-backed (Envelope) and
-/// `HashMap`-backed (HandlerContext) callers can pass `.values()` directly.
-pub fn find_signature_for_target<'a, I>(entities: I, target: &Hash) -> Option<&'a Entity>
+/// ⭐ **The signature of these functions IS the fix.** The defect F159 names
+/// is not a wrong comparison, it is a lookup that *decides* — one that returns
+/// `Option` and leaves the caller to verify whatever it got. Every such caller
+/// is exploitable and none of them looks wrong at the call site, so the
+/// enforcement point is the return type: a `Vec` cannot be verified "alone".
+/// `signature_lookup_sites.rs` is the gate that keeps a first-match locator
+/// from growing back.
+///
+/// ⚠ **Here it was deterministic, not a coin flip.** `Envelope::included` is a
+/// `BTreeMap<Hash, _>`, so iteration is in content-hash order: a planted
+/// signature whose own hash sorts below the genuine one won **every** time.
+/// `entity-core-go` found the class in a language with randomised map order
+/// and saw it half the time, which is why go's rows passed for as long as they
+/// did — the same input is a permanent denial at this seat.
+///
+/// Generic over the input iterator so both `BTreeMap`-backed (`Envelope`) and
+/// `HashMap`-backed (`HandlerContext`) callers can pass `.values()` directly.
+pub fn signatures_for_target<'a, I>(entities: I, target: &Hash) -> Vec<&'a Entity>
 where
     I: IntoIterator<Item = &'a Entity>,
 {
-    for entity in entities {
-        if entity.entity_type == TYPE_SIGNATURE {
-            if let Some((sig_target, _)) = decode_sig_target_signer(&entity.data) {
-                if sig_target == *target {
-                    return Some(entity);
-                }
-            }
-        }
-    }
-    None
+    entities
+        .into_iter()
+        .filter(|entity| {
+            entity.entity_type == TYPE_SIGNATURE
+                && decode_sig_target_signer(&entity.data)
+                    .is_some_and(|(sig_target, _)| sig_target == *target)
+        })
+        .collect()
 }
 
-/// Find a signature entity matching both target hash AND signer identity hash
-/// (PROPOSAL-MULTISIG-CORE-PRIMITIVE §4.0 / new helper).
+/// Every signature entity matching both target hash **and** signer identity
+/// hash — §5.2's `find_signature_by_signer`, which *"does not decide one"*
+/// (`0.8.3.29`).
 ///
-/// `find_signature_for_target` returns the *first* signature for a target.
-/// Multi-sig verification needs to locate signatures by *both* fields since
-/// multiple constituents sign the same target. Used by M4 (per-link sig
-/// verification multi-sig branch), M6 (root-trust check), and M7
-/// (`check_creator_authority` strict-with-signature).
+/// Used by every verification by a named signer: the request's own signature,
+/// a single-sig chain link, each constituent of a multi-sig granter (§5.5 M4),
+/// M6's root-trust check, M7's writer check, §4.6 step 2's session proof, and
+/// the extensions that compose on the attestation primitive.
 ///
-/// Generic over the input iterator so both BTreeMap- and HashMap-backed
-/// callers can pass `.values()` directly.
-pub fn find_signature_by_signer<'a, I>(
-    entities: I,
-    target: &Hash,
-    signer: &Hash,
-) -> Option<&'a Entity>
+/// ⛔ **The caller MUST try all of them** — see [`signatures_for_target`] for
+/// the reason and the gate. `entity_handler::any_signature_verifies` is the
+/// predicate; reach for it rather than looping here.
+pub fn signatures_by_signer<'a, I>(entities: I, target: &Hash, signer: &Hash) -> Vec<&'a Entity>
 where
     I: IntoIterator<Item = &'a Entity>,
 {
-    for entity in entities {
-        if entity.entity_type == TYPE_SIGNATURE {
-            if let Some((t, s)) = decode_sig_target_signer(&entity.data) {
-                if t == *target && s == *signer {
-                    return Some(entity);
-                }
-            }
-        }
-    }
-    None
+    entities
+        .into_iter()
+        .filter(|entity| {
+            entity.entity_type == TYPE_SIGNATURE
+                && decode_sig_target_signer(&entity.data)
+                    .is_some_and(|(t, s)| t == *target && s == *signer)
+        })
+        .collect()
 }
 
 /// Decode just the (target, signer) hashes from a `system/signature` entity's
@@ -954,36 +973,62 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_envelope_find_signature_for() {
-        let root = Entity::new("test/root", make_data("root")).unwrap();
-        let target_hash = root.content_hash;
-
-        // Build a signature entity whose data has a "target" field = target_hash bytes
-        let sig_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+    fn sig_entity(target: Hash, signer: Hash, salt: u8) -> Entity {
+        let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
             (
-                entity_ecf::text("target"),
-                entity_ecf::Value::Bytes(target_hash.to_bytes().to_vec()),
+                entity_ecf::text("signature"),
+                entity_ecf::Value::Bytes(vec![salt; 8]),
             ),
             (
                 entity_ecf::text("signer"),
-                entity_ecf::Value::Bytes(Hash::zero().to_bytes().to_vec()),
+                entity_ecf::Value::Bytes(signer.to_bytes().to_vec()),
+            ),
+            (
+                entity_ecf::text("target"),
+                entity_ecf::Value::Bytes(target.to_bytes().to_vec()),
             ),
         ]));
-        let sig_entity = Entity::new(TYPE_SIGNATURE, sig_data).unwrap();
-        let mut env = Envelope::new(root);
-        env.include(sig_entity);
+        Entity::new(TYPE_SIGNATURE, data).unwrap()
+    }
 
-        let found = env.find_signature_for(&target_hash);
-        assert!(found.is_some());
-        assert_eq!(found.unwrap().entity_type, TYPE_SIGNATURE);
+    /// ⛔ **F159 — the locator returns EVERY candidate, and that is the whole
+    /// point of its return type** (§5.2, `0.8.3.29`).
+    ///
+    /// ⚠ **RE-TAKEN, not ported.** The two rows here asserted that
+    /// `find_signature_for` returned *a* signature and that an empty envelope
+    /// returned `None` — both of which a first-match locator satisfies, which
+    /// is why they were green for as long as the defect existed. What has to
+    /// be true now is countable: three signatures over one target, and all
+    /// three come back.
+    #[test]
+    fn the_locator_returns_every_candidate_over_a_target() {
+        let root = Entity::new("test/root", make_data("root")).unwrap();
+        let target = root.content_hash;
+        let signer = Hash::zero();
+        let other = Entity::new("test/other", make_data("other"))
+            .unwrap()
+            .content_hash;
+
+        let mut env = Envelope::new(root);
+        env.include(sig_entity(target, signer, 1));
+        env.include(sig_entity(target, signer, 2));
+        env.include(sig_entity(target, other, 3));
+
+        assert_eq!(env.signatures_for_target(&target).len(), 3);
+        // By signer: the third is by somebody else and is not a candidate for
+        // `signer` — the half of F159 a by-target lookup gets wrong.
+        assert_eq!(env.signatures_by_signer(&target, &signer).len(), 2);
+        assert_eq!(env.signatures_by_signer(&target, &other).len(), 1);
     }
 
     #[test]
-    fn test_envelope_find_signature_for_no_match() {
+    fn the_locator_finds_nothing_for_an_unsigned_target() {
         let root = Entity::new("test/root", make_data("root")).unwrap();
         let env = Envelope::new(root);
-        assert!(env.find_signature_for(&Hash::zero()).is_none());
+        assert!(env.signatures_for_target(&Hash::zero()).is_empty());
+        assert!(env
+            .signatures_by_signer(&Hash::zero(), &Hash::zero())
+            .is_empty());
     }
 
     // --- URI tests ---

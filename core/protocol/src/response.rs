@@ -477,8 +477,9 @@ pub fn extract_response_request(envelope: &Envelope) -> Option<Hash> {
 /// Why a response was discarded (§3a's caller test).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResponseRejection {
-    /// Neither a responder signature nor `request`, on a connection where §3a
-    /// is enforced.
+    /// Neither a responder signature nor `request` — discarded on **every**
+    /// binding since the `0.8.3.29` switch (there is no longer a connection
+    /// where §3a is not enforced).
     Unsigned,
     /// No signature over this response by the responder verifies.
     BadSignature,
@@ -515,23 +516,27 @@ pub enum ResponseRejection {
 /// failed check as a failed request would hand an on-path party exactly the
 /// denial it was reaching for.
 ///
-/// `require_signed` is the **one transitional case** — a response carrying
-/// *neither* field (F113, *emit first, enforce second*):
+/// ⛔ **THE SWITCH IS THROWN AND THE OFF ARM IS GONE `[MUST]`** (`0.8.3.29`
+/// §1.1, folding `0.8.3.27` §3.3). *"Every response is signed and names the
+/// envelope it answers… A response that fails either is discarded."* There is
+/// **no binding on which an unsigned, unnamed response is heard**, and
+/// `require_signed` — the F113 *emit first, enforce second* parameter that
+/// carried the secure-binding transition — is deleted rather than defaulted.
 ///
-/// - over a binding that is **not secure**, `true` from the first build: no
-///   peer runs such a binding without §3a, and nothing else protects a
-///   response there;
-/// - over a **secure** binding, `false` until the fold: the channel protects
-///   it, and a seat built to the landed §3.3 is still conformant.
+/// ⚠ **Deleted, not defaulted to `true`, and that distinction is the
+/// enforcement point.** A parameter left in place with a safe default is a
+/// parameter a future call site can pass `false` to; the type is what makes the
+/// off arm unreachable (`AGENTS.md`: *a REQUIRED wire member is a non-`Option`
+/// field, and the type is the enforcement point* — the same argument one layer
+/// up). The wire break is deliberate: a peer at `0.8.3.26` does not
+/// interoperate with this one.
 ///
-/// ⚠ **A response carrying EITHER field is held to BOTH, on every binding,
-/// always.** Otherwise a party on the path strips one and gets the other
-/// unchecked.
+/// ⚠ **A response carrying EITHER field was always held to BOTH.** What changes
+/// is only the response carrying *neither*: it is now `Unsigned` everywhere.
 pub fn verify_response(
     envelope: &Envelope,
     responder_identity: &Entity,
     request: Hash,
-    require_signed: bool,
 ) -> Result<(), ResponseRejection> {
     let named = extract_response_request(envelope);
     let sigs: Vec<entity_types::SignatureData> = envelope
@@ -543,11 +548,7 @@ pub fn verify_response(
         .collect();
 
     if sigs.is_empty() && named.is_none() {
-        return if require_signed {
-            Err(ResponseRejection::Unsigned)
-        } else {
-            Ok(())
-        };
+        return Err(ResponseRejection::Unsigned);
     }
 
     let peer = entity_types::PeerData::from_entity(responder_identity)

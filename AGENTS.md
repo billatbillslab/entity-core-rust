@@ -170,8 +170,7 @@ making the TCP path compile on wasm32**; `ARCHITECTURE-WASM-AND-TRANSPORT.md` §
 
 ## Code style
 
-- **Spec-first, minimal-diff.** Every decision traces to a spec section; read the passage before
-  coding. No opportunistic refactors.
+- **Spec-first, minimal-diff.** Read the passage before coding. No opportunistic refactors.
 - Errors: `thiserror` enums per crate, no string errors. Wire: **CBOR only**. Concurrency:
   `tokio` + `Arc<RwLock<>>`.
 - **WASM handler impls** use cfg-gated `async_trait` and `web_time`, never `std::time` —
@@ -262,102 +261,82 @@ value a *binding* pins (K-1's `channel`) is a parameter, not a literal. Gate:
   deterministic:** sorted keys, minimal integers, definite lengths. **Hash input is only
   `{type, data}`**, never the `content_hash` itself.
 - **A routed pointer is a starting point, not the boundary — derive the boundary from the
-  normative sentence, then sweep it.** *(Ratified.)* The worked instances — sibling sites, arms,
-  directions, derivations, producers, index halves, fields, trait methods, rulings in one fold,
-  inputs at one call site — are in `SPEC-RULINGS-AND-ROUTING.md`, with our filed departure from
-  §4.1's pseudocode ordering. **Read it before implementing a routed item**; closing at the
-  pointer leaves the defect in the tree.
+  normative sentence, then sweep it.** *(Ratified; three seats counted F159's sites at 4 / 7 / 9
+  and all three were right about their own tree.)* Worked instances and our filed §4.1 departure:
+  `SPEC-RULINGS-AND-ROUTING.md`. **Read it before implementing a routed item.**
+⛔ **A SUPERSEDED PACKET IS A WRONG PACKET, AND ONLY ITS SUCCESSOR'S `Re:` LINE SAYS SO.** go's
+`-17-b` listed seven items; `-18-c` superseded it with twelve. Building the first would have
+missed D-10–D-14, F156, F157 and G-K30-2 with every row of ours green. **Before building a
+relayed worklist, re-scan for a successor** — the watermark's value here was not finding a packet
+we had missed but finding that the one we had was void.
 ⛔ **§1.5 asks TWO questions and `KeyType` answers only one.** *"Is this a peer-id"* — grant
 readability, a `peers` value, a `peer_pattern`, a path's first segment — reads §1.5's **tables
-and the value, never the algorithms this peer implements** (§5.2: *"two peers MUST decide one
-grant's readability identically"*): `key_type_is_allocated` / `has_declared_form` /
-`in_declared_form`. *"Must I verify this identity"* is local support, `classify_form`, and
-refusing an allocated code we do not implement is conformant **there and nowhere else**.
-Reading the second for the first made a signed grant naming a canonical ML-DSA-65 id **void
-here and honoured at go and py**. Call sites and reserved ranges: `WIRE-AND-ENCODING.md`; gate
+and the value, never the algorithms this peer implements**: `key_type_is_allocated` /
+`has_declared_form` / `in_declared_form`. *"Must I verify this identity"* is local support,
+`classify_form`. Reading the second for the first made a signed grant naming a canonical
+ML-DSA-65 id **void here and honoured at go and py**. Call sites: `WIRE-AND-ENCODING.md`; gate
 `is_canonical_peer_id_reads_the_tables_not_what_this_peer_implements`.
 
 ⛔ **Markers are the SOLE revocation authority, and an unbind is not a revocation** (S-7,
-post-`0.8.3.25`). `is_revoked` checks **every link's** marker and reads no storage path at all, so
-**every operation that revokes owes a marker write** — `revoke`, ROLE's unassign/exclude/re-derive,
-IDENTITY's cascade; all four of ours revoked by unbinding alone, and the walk without markers
-would have revoked nothing with **every role test still green**. `revoked_by` is **required**
-(rev 8 R-h). Helper: `entity_handler::write_revocation_marker`; gate
-`every_role_revocation_path_writes_a_marker_not_only_an_unbind`. **Grep before you touch a
-revocation path: an unbind with no marker write.** The four reserved subtrees are grow-only at the
-location index in both layers `path_is_storable` uses; a signature slot is **not** (S-10's reclaim
-is legitimate) — `AUTHORIZATION-AND-CAPABILITY.md`.
+post-`0.8.3.25`). `is_revoked` checks **every link's** marker and reads no storage path, so
+**every operation that revokes owes a marker write** — `revoke`, ROLE's
+unassign/exclude/re-derive, IDENTITY's cascade; all four of ours revoked by unbinding alone, with
+**every role test still green**. `revoked_by` is **required** (rev 8 R-h). Helper:
+`entity_handler::write_revocation_marker`; gate
+`every_role_revocation_path_writes_a_marker_not_only_an_unbind`. **Grep before touching a
+revocation path: an unbind with no marker write.** The four reserved subtrees are grow-only; a
+signature slot is **not** — `AUTHORIZATION-AND-CAPABILITY.md`.
 
-⛔ **S-15 RULE 3'S LINK IS `minted_under`, NOT `parent`, AND A PRESENTED CAPABILITY CARRYING
-IT IS `403 capability_denied`** (B C-10). **Two changes, because the rename alone fails OPEN** —
-the old path failed closed only *by accident* (a `parent` walk that failed linkage), so renaming
-without the refusal shows the walker a **root** token this peer signed. The refusal runs at
-**every link**, and the rename reaches **every field rule 3 stamps**. Gate:
-`c10_minted_under_is_never_presented.rs`, whose mutation measures the fail-open.
 
 ⛔ **A signature reaches its invariant pointer through ONE function** —
 `entity_handler::bind_verified_signature` (S-10 §3.5: bind only after it verifies, reclaim a slot
-holding one that does not, **never displace a verified binding**). Seven writers go through it;
-gate `signature_bind_sites.rs`. ⚠ **Routing the writers was not enough — `tree:put` straight at
-the slot was a sixth way in**, measured by go *after* our choke point and nine tests were green.
-Nothing unbinds a signature: *a signature is not authority (markers are).*
+holding one that does not, **never displace a verified binding**). Seven writers; gate
+`signature_bind_sites.rs`. ⚠ **Routing the writers was not enough — `tree:put` straight at the
+slot was a sixth way in**, measured by go after our choke point with nine tests green.
 
 ⛔ **A RECORD IS BOUND ONLY WHEN ITS LIFETIME IS KNOWN HERE, AND OTHERWISE THE REVOKE IS
 REFUSED** — S-7 rev 10; the quota, `charged_to`, the `429` and *chosen* are withdrawn. `revoke`
-measures the **target's** chain for case (a) and (b) alike (`chain_verifies_rooted_here`);
-otherwise **`404 target_unresolved`**, nothing recorded.
-⚠ **The rev-9 marker cache is gone** (a bounded store of records that may still matter is
-fail-open), so the durable marker subtree is again the whole of `is_revoked`'s authority.
-**Authority a STRANGER can obtain expires; a key a policy entry NAMES takes that entry's
-`ttl_ms`, and none if it sets none. Carrying persists nothing, for every caller.** A mint stamps
-by `F` (`entity_capability::wall_clock_ms`), never the raw wall clock. ⚠ **A rule that stops
-PERSISTING something breaks every reader that resolved it from the store, each failing closed
-while naming something else** (R-1 took out 23 `registry_issuer` rows through the *tree* handler;
-**py's noun for that class is `capability`**) — the one site in that class that fails *open* is
-framing a presented capability's granter. Gates: `rev10_scoped_expiry_and_seam_root.rs`,
+measures the **target's** chain for (a) and (b) alike (`chain_verifies_rooted_here`); else **`404
+target_unresolved`**, nothing recorded. The durable marker subtree is the whole of `is_revoked`'s
+authority (the rev-9 cache is gone). **Authority a STRANGER can obtain expires; a key a policy
+entry NAMES takes that entry's `ttl_ms`. Carrying persists nothing, for every caller.** ⚠ **A
+rule that stops PERSISTING something breaks every reader that resolved it from the store, each
+failing closed while naming something else.** Gates: `rev10_scoped_expiry_and_seam_root.rs`,
 `rev9_lifetime_and_carriage.rs`, `frame_never_defaults_to_the_verifier.rs`. **Read
-`AUTHORIZATION-AND-CAPABILITY.md` before narrowing what any path persists** — lifetime table,
-rev 9's blast radius, the call sites.
+`AUTHORIZATION-AND-CAPABILITY.md` before narrowing what any path persists.**
 
-⛔ **A `system/validate/` SEAM IS REACHED ONLY ON AN AUTHORITY WHOSE ROOT NAMES IT** (§7 rev 10).
-A **wildcard does not count** (the gate runs open-access peers, whose floor is `*`), nor a child's
-name (§5.6 lets a `*` holder name itself into anything its parent covers). ⚠ **THREE surfaces,
-because the rule is about roots and this peer MINTS them**: dispatch at wire entry; **every root
-we mint** (`grants_for_minted_root` — a seam name survives only when an exact-match policy entry
-names **both** parties); and **a handler's sub-dispatch**, whose authority is the executing
-grant's root. Gates: `seam_chain_gate.rs`, `rev10_scoped_expiry_and_seam_root.rs`,
-`rev10_seam_sub_dispatch.rs`, `root_mint_sites.rs` (**fails the build on a new `CapabilityToken`
-construction until somebody classifies it**). `A-R10-1` is unruled; expect it to move.
+⛔ **A `system/validate/` SEAM IS REACHED ONLY ON AN AUTHORITY WHOSE ROOT NAMES IT** (§7 rev 10),
+and **S-15 RULE 3'S LINK IS `minted_under`, NOT `parent`** (B C-10). A wildcard counts for
+neither. Both are about roots **this peer mints**, so both reach three surfaces and a build-
+failing gate (`root_mint_sites.rs`): **`AUTHORIZATION-AND-CAPABILITY.md`, relocated there
+2026-10-18.**
 
 ⛔ **A NARROWED VALUE THAT GUARDS THE CHECK WHILE THE UNNARROWED ONE REACHES THE WRITE is the
 defect, in any clause.** `request` fed the seam strip to its attenuation probe and minted
-`req.grants`: seam-**only** refused (the `is_empty()` arm fired) and **mixed** was signed with the
-seam intact. An all-or-nothing row cannot see it. **Assert on the bytes the peer signed, not on
-the status.** ⚠ **Same shape in a signer: a hash RECOMPUTED guards nothing if the CARRIED one is
-what gets signed** — `sign_response` signed `root.content_hash` until `signing_oracle.rs` said so,
-and the two agree everywhere except the one case the rule exists for.
+`req.grants`: seam-**only** refused and **mixed** signed with the seam intact. An all-or-nothing
+row cannot see it. **Assert on the bytes the peer signed, not on the status.** ⚠ **Same in a
+signer: a hash RECOMPUTED guards nothing if the CARRIED one is what gets signed.**
 
 ⛔ **An "unconstrained" axis has a SPELLING, and `*` and absent are not it.** In
 `advertised_served_scope`, `resources: ["*"]` canonicalizes to `/{this peer}/*` and `peers: None`
 means *no cross-peer authority* — so the §3 filter **silently dropped** every operator entry
-naming a foreign-namespace resource or expressing dimension 4, go's four rev-10 seam entries
-among them: a token naming no seam, and a whole category red for a reason nobody would look for.
-Use `/*/*` and an explicit `*`. Gate:
-`the_advertisements_unconstrained_axes_keep_a_foreign_namespace_seam_entry`.
+naming a foreign-namespace resource or expressing dimension 4. Use `/*/*` and an explicit `*`.
+Gate: `the_advertisements_unconstrained_axes_keep_a_foreign_namespace_seam_entry`.
 
 ⛔ **If you add a `grant.constraints` read, declare the key in the same edit** (S-13). An
-undeclared key makes that entry unreadable **for that handler** — skipped, next entry tried — so
-the symptom is a **403 on a capability that looks correct**. Declare on the `Handler` trait's
-`constraint_keys()` *and* on the stored manifest (⚠ **a compiled built-in has none**, which
-reddened four `query.deleg_*` rows on grants that were right); the dispatcher unions them.
-**Rev 6: fail-closed reaches INSIDE a structured value**, and only the handler knows the shape —
+undeclared key makes that entry unreadable **for that handler**, so the symptom is a **403 on a
+capability that looks correct**. Declare on `Handler::constraint_keys()` *and* the stored manifest
+(⚠ **a compiled built-in has none** — it reddened four `query.deleg_*` rows on correct grants);
+the dispatcher unions them. **Rev 6: fail-closed reaches INSIDE a structured value** —
 `Handler::constraint_value_understood`, never a dispatcher table.
 `AUTHORIZATION-AND-CAPABILITY.md`.
 
-- **Every `code` we emit owes a definition in a specification** (§3.3's Default-code force,
-  `0.8.2.7`), gated by `status_code_vocabulary.rs`, which freezes this tree's spellings. Prefer a
-  *defined* more-specific code over §3.3's default (`path_exists`, not `conflict`). ⚠ **`502` is in
-  no §3.3 row** — routed.
+- **Every `code` we emit owes a definition in a specification** (§3.3's Default-code force),
+  gated by `status_code_vocabulary.rs`, which freezes this tree's spellings. Prefer a *defined*
+  more-specific code over §3.3's default. ⚠ **`502` is in no §3.3 row** — routed. ⛔ **The freeze
+  records what we EMIT, not what the specs DEFINE** — three codes of ours were defined nowhere
+  (`peer_revoked`, `missing_signature`, `invalid_resource_path`) and the gate was green on all
+  three. **Grep both spec repos by subject when you add one.**
 ⛔ **A GATE IS ONLY AS WIDE AS THE SHAPES IN IT, AND A NEW CARRIER IS INVISIBLE RATHER THAN
 NOISY.** *(Ratified: `error_message:`, then a refusal **tuple** that hid two live codes while the
 scan printed `NEW: []`.)* **A new refusal carrier or emission shape owes its shape to the scanner
@@ -377,28 +356,49 @@ every category reads green. Gate: `connect_types_match_3_8.rs`, a **closed** mem
   `core/entity` (`result`, `params`) get the `{type, data, content_hash}` wrapper; a field
   typed as a specific struct (`deliver_to`, `bounds`, `durability*`) is a bare map.
   Reference: `durability.rs::to_cbor`, `connection.rs::extract_deliver_to`.
-- ⛔ **ONE VALUE, ONE ENCODING — absent, never an empty collection or null.** *(Ratified:
-  the reflection key; then `included: {}`, where two spellings of one envelope meant two
-  envelopes with **one name**, F121's cheapest attack.)* Absent and empty are the same fact, so
-  the wire gets one spelling: no key rather than `[]`/`{}`, decode absent to an empty collection,
-  model it as a plain `Vec` (an `Option<Vec>` invents a third state the wire cannot carry), and
-  **refuse the empty form on receipt where a name is computed over it.** Gates:
+- ⛔ **ONE VALUE, ONE ENCODING — absent, never an empty collection or null.** *(Ratified: the
+  reflection key; then `included: {}`, two spellings of one envelope with **one name**, F121's
+  cheapest attack.)* No key rather than `[]`/`{}`; decode absent to an empty collection; a plain
+  `Vec`, since an `Option<Vec>` invents a third state the wire cannot carry; **refuse the empty
+  form where a name is computed over it.** Gates:
   `a_node_serving_no_reflection_omits_the_key_entirely`,
   `our_encoder_omits_an_empty_included_rather_than_writing_it`.
-⛔ **THE RESPONDER SPEAKS FIRST, THERE IS NO NONCE, AND NOTHING CROSSES IN THE CLEAR**
-(§4.0–§4.7, `0.8.3.26`). `process_hello` is **deleted**, so §4.6 step 0 and §4.7's refusal order
-run on **`authenticate`**, and `invalid_nonce` / `connection_sequence_error` are
-**MUST-NOT-emit**. `session_link.rs` is where `core/session` gets its only socket.
+⛔ **THE RESPONDER SPEAKS FIRST AND THERE IS NO NONCE** (§4.0–§4.7, `0.8.3.26`).
+`process_hello` is **deleted**, so §4.6 step 0 and §4.7's order run on **`authenticate`**;
+`invalid_nonce` / `connection_sequence_error` are **MUST-NOT-emit**. `session_link.rs` is
+`core/session`'s only socket. ⚠ **"Nothing crosses in the clear" is now a fact about `ecs`, not
+about the protocol**: §4.0a registers `plain`, never a default and never a fallback.
+⛔ **AN ORDER IS A PASS STRUCTURE, NOT A COMMENT — AND AN ORDER ROW MUST FAIL TWO STEPS.**
+*(Ratified: §5.2's ladder, where this tree had the `handlers` check above `resolve_handler`, the
+`once` step above operation-existence, and a receive boundary that was **entry**-major so the
+SENDER chose the code.)* A row failing one step passes under every ordering; drive an input that
+fails two and assert one answer. ⚠ **Both `once` codes are `501` and both admission/resolution
+codes are `400`/`404` — assert the PAIR.** §5.2 = §6.5's chain: member types → address →
+structure → signature → deadline → chain → admission → resolution → scope → validity →
+revocation → handler grant → operation-existence → `once` → the handler. Gates:
+`fold_refusal_order.rs` (wire, 12 rows), `closed_wire_wrapper.rs`'s three cause-order rows.
+⛔ **A STEP WIRED INTO THE POST-ESTABLISHMENT DISPATCHER DOES NOT RUN ON THE HANDSHAKE.** Member
+types was wired there and the pre-establishment `authenticate` — the one frame every session
+begins with — was never typed, so a mistyped `audience` ESTABLISHED the session (D-1, found by
+go's validator). ⚠ **No row of ours could have caught it:** a harness holding a
+`RemoteConnection` drives an established session by construction. §4.7 step 1a is a **second call
+site**, in `handle_connection`.
+⛔ **A MUTATION THAT DOES NOT APPLY REPORTS "PASS", WHICH READS AS "THE ROW IS VACUOUS".** A
+`cargo fmt` reflow silently broke a string-replace mutation and we nearly recorded a good row as
+toothless. **Assert the mutation text was found before running it.** And for a fixture: equal-
+length CBOR keys when the row needs to control map order (ECF sorts by length then bytes), or the
+row passes with the rule deleted.
 ⛔ **RE-TAKE A MOVED OR WITHDRAWN CHECK'S ROWS; DO NOT PORT THEM.** *(Ratified.)* Moving a check
-does not move its coverage — three defects here were reachable only after the move; then
-`401 not_session_author` was **deleted** and two rows of ours tested the deleted rule. ⚠ **Worst
-shape: a row whose failure MESSAGE asserts the old diagnosis** — four of ours read *"a dropped
-frame, not a refusal"* while the peer answered correctly. **When a rule makes a response
-unobservable to a CALLER, every row that watched it through one becomes a false negative that
-reads like a regression.** Move the instrument below the rule.
+does not move its coverage, and two rows of ours tested a deleted rule. ⚠ **Worst shape: a row
+whose failure MESSAGE asserts the old diagnosis** — four read *"a dropped frame, not a refusal"*
+while the peer answered correctly, and three relay rows named a retired code while asserting an
+ABSENCE, which holds under either rule. **A row that observes an absence cannot catch its own
+citation going stale.** When a rule makes a response unobservable to a caller, move the
+instrument below the rule.
 ⛔ **THE SESSION'S RULES:** the proof **names its binding and covers its declarations**
-(K-1/K-2); **§5.2's order is structure → signature → the author's deadline → chain → … → the
-`once` step LAST** (F110); **every response is signed**, through **one** function (§3a); and
+(K-1/K-2, **required on every binding since the switch**); **every response is signed**, through
+**one** function (§3a); a response-typed frame that fails the boundary is **discarded and
+counted, never answered**; and
 **`request` names the ENVELOPE** — SHA-256 over the root's `content_hash` and the `included`
 keys, ECF §1.3 order, under `0x00` — issued **only** when every hash binds and the wrapper is
 closed, **otherwise ABSENT, and an absent name ENDS NOTHING** (DRAFT 6/7; F117 and the id-only
@@ -408,18 +408,18 @@ direction of one ruling. ⚠ **Ruled three ways in two days: cite the draft and 
 the row that was green on the day.** The vector, the reserved-format defect we had, and why a
 ruling's *because* clause needs checking as hard as its MUST (F122): `WIRE-AND-ENCODING.md`.
 - **A handler-level path check is §6.8 ROW 1 or ROW 2, and the CALL SITE decides which — never a
-  shared helper, never the dispatcher.** Row 1 (serving a principal) is
-  `ctx.check_caller_path(..)`; row 2 (the handler's own behalf) is
-  `ctx.check_own_behalf_path(..)`; a peer-root dispatch takes **no** check. ⚠
-  **`ctx.principal_capability` is row 1's authority and `ctx.caller_capability` is
-  attribution** — reading the propagated one as an authority is the defect §6.8 prevents. Truth
-  table, the four entitlement sites, fixture rules: `AUTHORIZATION-AND-CAPABILITY.md`.
-- **The two 403 codes are split by WHOSE authority failed** (§6.6 item 2): `permission_denied` is
-  **the handler's own grant** missing or failing §6.8 — and a handler with no valid grant is **not
-  dispatched**; `capability_denied` is the caller's. A resolved handler with **no runnable body**
-  is `501`, after both checks, never `404`.
+  shared helper, never the dispatcher.** Row 1 (serving a principal) `ctx.check_caller_path`; row
+  2 (own behalf) `ctx.check_own_behalf_path`; a peer-root dispatch takes **no** check. ⚠
+  **`ctx.principal_capability` is row 1's authority, `ctx.caller_capability` is attribution.**
+  ⚠ **A `get` with no `resource` is checked on its PREFIX — the root for the empty target — and
+  answers what `targets: [""]` answers** (D-10). Truth table, entitlement sites, fixtures:
+  `AUTHORIZATION-AND-CAPABILITY.md`.
+- **The two 403 codes split by WHOSE authority failed** (§6.6 item 2): `permission_denied` is the
+  handler's own grant — and its **one** declared absence is a COMPILED handler whose grant scope
+  is empty; `capability_denied` is the caller's. No runnable body is `501`, after both, never
+  `404`.
 - **Signature `signer` = `system/hash`** (the identity entity's content hash), never a `peer_id`
   string. **`delegation_caveats` = flat struct**, not an array of objects.
 - **Worker peer-scoping:** every peer-targeted `Request` variant MUST carry an explicit
-  `peer_id: String` — never let "defaults to primary" be silent (the v6 Subscribe fix). New fields
-  use `#[serde(default)]`; bump `PROTOCOL_VERSION` on any wire-shape change.
+  `peer_id: String` — never let "defaults to primary" be silent. New fields use
+  `#[serde(default)]`; bump `PROTOCOL_VERSION` on any wire-shape change.

@@ -1356,3 +1356,49 @@ that pre-empted it, i.e. a branch that could not run and whose tests passed anyw
 each failing **exactly two** steps (`row5_the_refusal_order_is_structure_then_signature_then_deadline_then_chain`),
 because a two-defect input is the only one whose answer the ordering decides. All three mutations
 were executed; the measured answers are in the test's own table.
+
+
+---
+
+## The `system/validate/` seam, and S-15 rule 3's link — relocated from `AGENTS.md` (2026-10-18)
+
+> **Why these are here.** `AGENTS.md` is at its 30 KiB cap and the `0.8.3.29` fold earned four
+> new rules there. Both entries below are *"what bites me when I hit it"* rather than *"what I
+> need before my first change"*, and both already had their worked detail in this file — so the
+> charter keeps a one-line pointer and the full statement lives here. The rules themselves are
+> **unchanged**; nothing was weakened to make room.
+
+### A `system/validate/` seam is reached only on an authority whose ROOT names it (§7 rev 10)
+
+A **wildcard does not count** — the conformance gate runs open-access peers, whose floor is `*`,
+so a rule that accepted `*` would be satisfied by every peer it is meant to constrain. Nor does a
+**child's name**: §5.6 lets a `*` holder name itself into anything its parent covers, so a child
+claiming the seam under a wildcard parent is self-issued authority.
+
+⛔ **THREE surfaces, because the rule is about ROOTS and this peer MINTS them:**
+
+1. **dispatch at wire entry** — the executing authority's root;
+2. **every root we mint** (`grants_for_minted_root`) — a seam name survives into a minted root
+   only when an **exact-match** policy entry names **both** parties. A wildcard policy entry
+   mints a root with the seam stripped;
+3. **a handler's sub-dispatch**, whose authority is the executing grant's root, not the
+   handler's own grant.
+
+Gates: `seam_chain_gate.rs`, `rev10_scoped_expiry_and_seam_root.rs`, `rev10_seam_sub_dispatch.rs`,
+and `root_mint_sites.rs` — which **fails the build on a new `CapabilityToken` construction until
+somebody classifies it**, and is the reason surface 2 cannot regress silently.
+
+`A-R10-1` is unruled; expect this to move.
+
+### S-15 rule 3's link is `minted_under`, not `parent` (B C-10)
+
+**Two changes, because the rename alone fails OPEN.** The old path failed closed only *by
+accident* — a `parent` walk that failed linkage — so renaming the field without adding the
+refusal shows the walker a **root** token this peer signed, which it then honours.
+
+- the refusal (`403 capability_denied` on a **presented** capability carrying `minted_under`)
+  runs at **every link**, leaf and ancestor alike;
+- the rename reaches **every field rule 3 stamps**.
+
+Gate: `c10_minted_under_is_never_presented.rs`, whose mutation measures the fail-open — revert the
+refusal and the row reports a presented root as valid.

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use entity_crypto::Keypair;
-use entity_entity::{find_signature_by_signer, Entity, TYPE_SIGNATURE};
+use entity_entity::{Entity, TYPE_SIGNATURE};
 use entity_hash::Hash;
 use entity_store::{ContentStore, LocationIndex};
 use entity_types::SignatureData;
@@ -60,27 +60,42 @@ pub fn verify_specific_signer(
     expected_signer: &Hash,
     ctx: &AttestationCtx,
 ) -> bool {
-    let sig = match find_signature_for(att_hash, expected_signer, ctx) {
-        Some(s) => s,
-        None => return false,
-    };
     let public_key = match resolve_peer(expected_signer, ctx.included, ctx.content_store) {
         Some(pk) => pk,
         None => return false,
     };
-    Keypair::verify(&public_key, &att_hash.to_bytes(), &sig.signature).is_ok()
+    // ⛔ **ANY candidate that verifies, never the first one located `[MUST]`**
+    // (F159, `0.8.3.29`).
+    //
+    // ⚠ **Arch's §2 says the extension texts do not have this shape, because
+    // their `find_signature_by_signer` reads the single §3.5 tree slot "which
+    // only a verified signature can hold". That reasoning does not hold at
+    // THIS seat**, and the difference is one line of our own: the lookup below
+    // reads the envelope's `included` **first** and only falls through to the
+    // slot. So the wire half is attacker-writable here even though the durable
+    // half is not, and a planted non-verifying signature naming a constituent
+    // dropped that constituent from an identity dual-sig or a quorum K-of-N
+    // count. Routed back to arch rather than fixed silently, because the
+    // reasoning is what needs correcting, not just our code.
+    candidate_signatures(att_hash, expected_signer, ctx)
+        .into_iter()
+        .any(|sig| Keypair::verify(&public_key, &att_hash.to_bytes(), &sig.signature).is_ok())
 }
 
-/// Locate a signature targeting `target` from `signer`. Two-phase lookup:
+/// Every signature targeting `target` from `signer`. Two-phase lookup:
 /// (1) `included` map (in-flight via envelope, per EXTENSION-IDENTITY §6.2);
 /// (2) tree-resident at the V7 invariant pointer path
 /// `{signer_peer_id}/system/signature/{target_hex}`.
-fn find_signature_for(target: &Hash, signer: &Hash, ctx: &AttestationCtx) -> Option<SignatureData> {
-    if let Some(entity) = find_signature_by_signer(ctx.included.values(), target, signer) {
-        if let Ok(sig) = SignatureData::from_entity(entity) {
-            return Some(sig);
-        }
-    }
+///
+/// ⛔ **Plural — a locator that returns one is F159** (`0.8.3.29`). The slot
+/// holds at most one; `included` can hold any number, and the caller tries
+/// them all.
+fn candidate_signatures(target: &Hash, signer: &Hash, ctx: &AttestationCtx) -> Vec<SignatureData> {
+    let mut found: Vec<SignatureData> =
+        entity_entity::signatures_by_signer(ctx.included.values(), target, signer)
+            .into_iter()
+            .filter_map(|e| SignatureData::from_entity(e).ok())
+            .collect();
     // Tree-resident lookup at the invariant pointer path.
     // Identity hash format: the `signer` peer ID is derived from the identity
     // entity hash; its tree paths are keyed by the Base58 `peer_id` string
@@ -105,10 +120,10 @@ fn find_signature_for(target: &Hash, signer: &Hash, ctx: &AttestationCtx) -> Opt
             Err(_) => continue,
         };
         if &sig.target == target && &sig.signer == signer {
-            return Some(sig);
+            found.push(sig);
         }
     }
-    None
+    found
 }
 
 /// PR-2 (PROPOSAL-SYSTEM-PEER-RENAME): renamed from `resolve_peer_pubkey`.

@@ -174,7 +174,54 @@ fn persist_and_bind(
     location_index.set(path, signature.content_hash);
 }
 
+/// ⛔ **§5.2's `signature_verifies(target, signer_id, signer, included)` — the
+/// ONE predicate every verification by a named signer uses `[MUST]`** (F159,
+/// `0.8.3.29`).
+///
+/// > *"True when ANY signature in `included` with this target AND this signer
+/// > verifies; signatures by other signers, and ones by this signer that do
+/// > not verify, are ignored. … Order-independent, and fail-closed: no
+/// > verifying signature is false."*
+///
+/// ⭐ **It only ever removes refusals, which is why it folded without waiting
+/// a round.** Anything a first-match lookup accepted had a verifying signature
+/// by its signer and still does; the only answer that changes is the attack's
+/// — a third party who can add to `included` (anyone on the path over `plain`,
+/// the carrier of a carried request) planting a signature over the same target
+/// so that an honest request, chain link or constituent is **denied**.
+///
+/// ⚠ **Two distinct decoys, and a test needs both.** One *by another signer*
+/// defeats a by-target lookup (it fails the signer comparison); one *naming
+/// the right signer that does not verify* defeats a by-signer lookup (it fails
+/// the verification). A row driving only the first leaves half the defect
+/// standing, which is the shape go's own tests had.
+///
+/// `entities` is an iterator so a call site can chain `included` with the one
+/// candidate §3.5's invariant pointer resolves — both are verified here, so
+/// neither is trusted for being present and the order no longer decides
+/// anything.
+pub fn any_signature_verifies<'a, I>(
+    entities: I,
+    target: &Hash,
+    signer_id: &Hash,
+    signer: &PeerData,
+) -> bool
+where
+    I: IntoIterator<Item = &'a Entity>,
+{
+    entity_entity::signatures_by_signer(entities, target, signer_id)
+        .into_iter()
+        .filter_map(|e| SignatureData::from_entity(e).ok())
+        .any(|sig| signature_verifies(signer, &sig))
+}
+
 /// Does `sig` verify against `signer`'s key?
+///
+/// ⚠ **The single-signature primitive, and NOT the rule a verifier applies.**
+/// A site deciding whether a *named signer* signed something asks
+/// [`any_signature_verifies`]; this one is for the signature already in hand
+/// as the subject — a bind (§3.5), a statement this peer just authored.
+/// Calling it on a lookup's first result is F159.
 ///
 /// ⚠ **`sig.algorithm` is the KEY TYPE (`"ed25519"`), never the identity
 /// entity's type (`"system/peer"`).** go wrote the latter at seven sites,

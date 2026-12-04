@@ -160,6 +160,50 @@ pub(crate) fn no_name_for_undecoded_frame() -> Option<entity_hash::Hash> {
     None
 }
 
+/// ⛔ **A RESPONSE IS NEVER ANSWERED — a frame whose ROOT TYPE is an
+/// EXECUTE_RESPONSE is DISCARDED AND COUNTED, whatever it failed `[MUST]`**
+/// (§3.3; §6.5's *"A frame whose root type is
+/// `system/protocol/execute/response` and that fails any arm above is DISCARDED
+/// and counted, never answered"*; `0.8.3.29` §1.1).
+///
+/// ⛔ **This seat answered them, and go's validator is what said so**
+/// (`session_fold_response_never_answered`: *"the next frame (400
+/// hash_mismatch) does not answer the follow-up — a response was answered"*).
+/// Every §4.11 refusal site emitted a coded frame on the frame's own cause
+/// without ever asking what the frame's root was — so a response-typed frame
+/// that failed the boundary drew a coded EXECUTE_RESPONSE **back at its
+/// sender**.
+///
+/// ⭐ **Why that is worth a rule rather than a tidy-up: it is an amplifier and
+/// a loop.** Two peers each answering the other's refusal exchange frames until
+/// one closes; and a third party can forge a response-typed frame from either
+/// peer's address and get a signed refusal sent to the other. Neither needs any
+/// authority, because the boundary is below authority.
+///
+/// ⚠ **Best-effort on the ROOT TYPE, and the direction of the uncertainty is
+/// stated:** `decode_envelope_root` walks extents and reads one field, so it
+/// survives the causes that defeat the full decoder — but a frame broken badly
+/// enough that no root type is readable is not *known* to be a response, and is
+/// answered. §3.3 scopes its rule to a frame *"that decodes as CBOR, whose root
+/// `type` is `system/protocol/execute/response`"*, so that is the same line.
+fn discard_rather_than_answer(shared: &PeerShared, frame: &[u8], why: &str) -> bool {
+    let is_response = entity_wire::decode_envelope_root(frame)
+        .map(|root| root.entity_type == entity_types::TYPE_EXECUTE_RESPONSE)
+        .unwrap_or(false);
+    if is_response {
+        let n = shared
+            .discarded_response_frames
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        tracing::warn!(
+            discarded_total = n,
+            cause = %why,
+            "§3.3: a response-typed frame failed the receive boundary — DISCARDED and              counted, never answered. A peer receiving these is being probed"
+        );
+    }
+    is_response
+}
+
 fn send_preadmission_refusal(
     resp_tx: &tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     shared: &PeerShared,
@@ -285,6 +329,18 @@ fn preadmission_disposition(e: &entity_wire::WireError) -> (u32, &'static str) {
         // REASON assertable, and a reader should not have to confirm that the
         // fallthrough happens to be right.
         entity_wire::WireError::ClosedWrapper { .. } => (STATUS_BAD_REQUEST, "invalid_request"),
+        // ⛔ **§6.5's *Validate root entity hash* → `400 hash_mismatch`**
+        // (`0.8.3.29`). It is a BOUNDARY cause now, so it reaches this
+        // function; before the fold it was judged in `verify_request` and so
+        // answered **after member types**, which meant a frame failing both
+        // got `invalid_request`.
+        //
+        // ⚠ **Named rather than left to the `_` arm, and the `_` arm is why**:
+        // it answers `invalid_request`, which is the right family and the
+        // wrong code. §4.11: *a code merely in the right family is still the
+        // wrong code, because the code selects the remedy.* The remedy here is
+        // *recompute your root's hash*, not *your frame is broken*.
+        entity_wire::WireError::RootHashMismatch { .. } => (STATUS_BAD_REQUEST, "hash_mismatch"),
         // §4.11's framing row, and the code is `invalid_request` **because the
         // bytes did not decode** — not merely because nothing else matched.
         // The neighbouring code `non_canonical_ecf` is the arm directly above:
@@ -316,13 +372,24 @@ pub async fn handle_connection(
     // HandlerContext field.
     #[cfg(feature = "network")]
     let accept_source_addr = conn.remote_addr.clone();
-    // ── §4.0: the key exchange, before anything is a frame ─────────────────
+    // ── §4.0: the channel, before anything is a frame ──────────────────────
     //
-    // ⛔ **Every connection begins here and nothing crosses it in the clear
-    // `[MUST]` (§4.0, 0.8.3.26).** *"There is no plaintext mode: a protection
-    // that can be negotiated off is removed by whoever is on the path."* So
-    // this is not a branch on configuration — there is no flag, and the two
-    // halves below are the session's, not the transport's, for the rest of the
+    // ⛔ **Every connection begins with a channel, and this listener serves
+    // exactly one: `ecs`, the floor** (§4.0's contract; §4.0a's registry and
+    // `specs/channels/ENTITY-CHANNEL-ECS.md`; citation re-pointed at
+    // `0.8.3.29` §1.12 — it read *"§4.0, 0.8.3.26"*).
+    //
+    // ⚠ **The old comment said *"nothing crosses it in the clear… there is no
+    // plaintext mode"* as a protocol-wide fact, and `0.8.3.27` made that a fact
+    // about the BINDING.** §4.0a registers `plain` (C-0 and C-5 only). What
+    // still holds everywhere is the shape of the choice, not its absence: an
+    // address names its binding and **absent means `ecs`**, *"no bytes are
+    // exchanged to choose a binding"* so a downgrade needs a forged address,
+    // and *"a binding that is not secure is never a fallback"*.
+    //
+    // So this is still not a branch on configuration — serving a second
+    // binding would be a second listener, told to by name — and the two halves
+    // below are the session's, not the transport's, for the rest of the
     // connection's life.
     //
     // ⛔ **A failure here closes with no byte** (§4.0): flight 1 is
@@ -487,6 +554,53 @@ pub async fn handle_connection(
             "EXECUTE where authenticate was expected: the connection is not established".into(),
         ));
     }
+    // ⛔ **§4.7 STEP 1a — MEMBER TYPES, BEFORE ESTABLISHMENT TOO `[MUST]`**
+    // (`0.8.3.29`, D-1): *"Before establishment, a frame is an `authenticate`
+    // when its `uri` and `operation` say so; every other member is judged by
+    // member types, and an `authenticate` refused there is refused as this
+    // section refuses an `authenticate`."*
+    //
+    // ⛔ **THIS WAS THE HOLE, AND ONLY GO'S VALIDATOR SAW IT.** The step was
+    // wired into `dispatch_request_on_session`, which runs **exclusively
+    // post-`Established`** — so the pre-establishment `authenticate`, the one
+    // frame every session begins with, was never typed. go's
+    // `session_amend_d1_authenticate_member_types` says it in one line: *"an
+    // authenticate before establishment, audience: 1: answered 200, want 400
+    // invalid_request (200 means the member was never judged)"* — a mistyped
+    // `audience` on an `authenticate` **established the session**.
+    //
+    // ⚠ **Our own gate could not have caught it**, and that is the lesson
+    // rather than the bug: `fold_refusal_order.rs` drives frames over an
+    // ESTABLISHED session, because that is what a harness with a
+    // `RemoteConnection` can do. The pre-establishment leg has one frame and no
+    // caller to answer with, so every row we can write for it is a handshake
+    // row — and the handshake rows all carry well-typed members, because they
+    // are about the proof.
+    //
+    // ⚠ **Ordered at 1a: after CE-1 above** (which decides whether this is a
+    // connect EXECUTE at all, reading the URI's authority) **and before step
+    // 2's `501`**. Refused the way this section refuses an `authenticate`:
+    // answered with a signed response naming it, then drained and closed.
+    if let Some(msg) = entity_protocol::member_types::member_types_refusal(&auth_envelope.root) {
+        tracing::warn!(
+            error = %msg,
+            "member types refused a member of the pre-establishment authenticate              (§4.7 step 1a; D-1)"
+        );
+        let refusal = build_error_response(
+            // D-8: the empty string where no `request_id` was read.
+            &entity_wire::cbor_map_get_text(&auth_envelope.root.data, "request_id")
+                .unwrap_or_default(),
+            STATUS_BAD_REQUEST,
+            "invalid_request",
+            &msg,
+        )
+        .unwrap_or_else(|_| Envelope::new(auth_envelope.root.clone()));
+        refuse_and_close!(&mut writer, refusal);
+        return Err(PeerError::ConnectionError(format!(
+            "authenticate refused at member types (§4.7 step 1a): {msg}"
+        )));
+    }
+
     // §4.7 step 2 — an operation this connect handler does not implement is
     // refused by NAME, **in any state**, `501 unsupported_operation`. Ahead of
     // everything below: *"it exists in no state"*, so it is not a sequencing
@@ -981,6 +1095,22 @@ pub async fn handle_connection(
                     .and_then(|root| entity_wire::cbor_map_get_text(&root.data, "request_id"))
                     .unwrap_or_default();
 
+                // ⛔ **BEFORE ANY ARM BELOW: a response is never answered**
+                // (§3.3, §6.5; `0.8.3.29` §1.1). Placed here rather than in
+                // each arm because *"the emission is one function now"* and the
+                // arms differ only in `(status, code)` — a per-arm check is the
+                // five-sites-four-strengths shape §4.11 exists to close, and
+                // the next arm anyone adds would miss it.
+                //
+                // ⚠ **It is above the `IncludedKeyMismatch` arm deliberately.**
+                // That arm is the one with a recoverable `request_id` and the
+                // most reason to answer, so if the check sat below it, a
+                // mis-keyed RESPONSE would still be answered — which is the
+                // exact input go's row drives.
+                if discard_rather_than_answer(&shared, &frame, &e.to_string()) {
+                    continue;
+                }
+
                 if let entity_wire::WireError::IncludedKeyMismatch { .. } = e {
                     let request_id = recovered_request_id;
                     tracing::warn!(
@@ -1107,14 +1237,15 @@ pub async fn handle_connection(
                                     entity_entity::Entity::new("system/peer", vec![0xa0])
                                         .expect("empty peer entity")
                                 });
-                            let require_signed = !entity_protocol::channel::is_secure(
-                                &authenticated_session.channel,
-                            );
+                            // ⛔ **No binding arm any more** (`0.8.3.29` §1.1):
+                            // the switch is thrown, so the channel's security
+                            // no longer decides whether an unsigned, unnamed
+                            // response is heard. `is_secure` is not consulted
+                            // here at all.
                             match entity_protocol::verify_response(
                                 &envelope,
                                 &responder,
                                 entry.request,
-                                require_signed,
                             ) {
                                 Ok(()) => {
                                     let _ = entry.tx.send(resp);
@@ -1763,29 +1894,31 @@ fn verify_grant_signature(
     cap: &entity_entity::Entity,
     granter_hash: entity_hash::Hash,
 ) -> Result<(), &'static str> {
-    let sig =
-        entity_entity::find_signature_for_target(envelope.included.values(), &cap.content_hash)
-            .ok_or("no signature entity targets the capability")?;
-    let sig_data =
-        entity_types::SignatureData::from_entity(sig).map_err(|_| "signature decode failed")?;
-    if sig_data.signer != granter_hash {
-        return Err("signer is not the granter");
-    }
     let granter_entity = envelope
         .included
         .get(&granter_hash)
         .ok_or("granter identity entity absent from included")?;
     let granter = entity_types::PeerData::from_entity(granter_entity)
         .map_err(|_| "granter identity decode failed")?;
-    let key_type = entity_crypto::KeyType::from_label(&granter.key_type)
-        .map_err(|_| "unallocated key_type")?;
-    entity_crypto::verify_for_key_type(
-        key_type,
-        &granter.public_key,
-        &cap.content_hash.to_bytes(),
-        &sig_data.signature,
-    )
-    .map_err(|_| "signature does not verify under the granter's key")
+    entity_crypto::KeyType::from_label(&granter.key_type).map_err(|_| "unallocated key_type")?;
+
+    // ⛔ **ANY signature over the capability BY ITS GRANTER that verifies
+    // `[MUST]`** (F159, `0.8.3.29`) — a fifth site, beyond the four arch's §2
+    // names, found by sweeping the locator rather than the list. This ran at
+    // **grant acceptance** on the reciprocal capability: a decoy signature
+    // over the cap, sorting below the genuine one, made this peer reject a
+    // grant a counterpart had correctly issued it, and the symptom is a
+    // handshake that completes with no authority rather than a refusal
+    // anybody reads.
+    if !entity_handler::any_signature_verifies(
+        envelope.included.values(),
+        &cap.content_hash,
+        &granter_hash,
+        &granter,
+    ) {
+        return Err("no signature over the capability by its granter verifies");
+    }
+    Ok(())
 }
 
 /// The §4.4 initial-scope assembly: the grants this peer issues a counterpart
@@ -2643,7 +2776,13 @@ pub(crate) async fn dispatch_session_envelope(
     shared: Arc<PeerShared>,
 ) -> Envelope {
     use entity_protocol::ConnectionState;
-    let request_id = extract_request_id(envelope).unwrap_or_else(|| "unknown".to_string());
+    // ⛔ **A REFUSAL THAT READ NO `request_id` CARRIES THE EMPTY STRING
+    // `[MUST]`** (§3.3, `0.8.3.29` D-8) — present, and `""`. It was
+    // `"unknown"`, which is a `request_id` no sender wrote and which §3.2 now
+    // forbids a sender from writing at all (`request_id: ""` is the refusal's
+    // value and keeps that one meaning, so a conformant caller can tell a
+    // refusal that read nothing from one that read its id).
+    let request_id = extract_request_id(envelope).unwrap_or_default();
     // §4.7 row 10 (FM-2): hoisted OUT of the state match, not repeated inside
     // its arms — the refusal is on the operation's name, which no state makes
     // implemented. Covers `Established` too, where the connect intercept in
@@ -2788,7 +2927,13 @@ pub(crate) async fn dispatch_request_on_session(
     session: Option<&AuthenticatedSession>,
 ) -> Envelope {
     // Extract request_id for error responses
-    let request_id = extract_request_id(envelope).unwrap_or_else(|| "unknown".to_string());
+    // ⛔ **A REFUSAL THAT READ NO `request_id` CARRIES THE EMPTY STRING
+    // `[MUST]`** (§3.3, `0.8.3.29` D-8) — present, and `""`. It was
+    // `"unknown"`, which is a `request_id` no sender wrote and which §3.2 now
+    // forbids a sender from writing at all (`request_id: ""` is the refusal's
+    // value and keeps that one meaning, so a conformant caller can tell a
+    // refusal that read nothing from one that read its id).
+    let request_id = extract_request_id(envelope).unwrap_or_default();
     tracing::Span::current().record("request_id", request_id.as_str());
 
     tracing::debug!(
@@ -2811,6 +2956,38 @@ pub(crate) async fn dispatch_request_on_session(
                 );
             }
         }
+    }
+
+    // ⛔ **§5.2'S FIRST STEP — MEMBER TYPES — AND IT IS AHEAD OF THE CONNECT
+    // CARVE-OUT, NOT BEHIND IT `[MUST]`** (§5.2's order; §4.7 **step 1a**,
+    // *"here too"*, `0.8.3.29`).
+    //
+    // §4.7 numbers it 1a: after pre-admission and **before** step 2's `501` and
+    // step 3's `409`. *"No later step can read a member it cannot type, and
+    // every EXECUTE path shares this one rule."* So a second `authenticate`
+    // carrying `resource: {targets: 5}` is `400 invalid_request` here, not
+    // `409` below — and an ordinary EXECUTE is typed before the address gate,
+    // which cannot gate a `uri` that is not text.
+    //
+    // ⚠ **This is the step this tree did not have.** What typed `execute.data`
+    // was `decode_execute_fields`, whose misses are *silent and not refusals*:
+    // a wrongly-typed `uri` read as absent, a wrongly-typed `resource` read as
+    // *no resource*, `targets: []` and `request_id: ""` admitted. §5.2 is
+    // explicit that this is the requirement and not a floor, because a floor
+    // *"lets `resource: {targets: 5}` be `400 invalid_request` at one peer and
+    // something else at another."*
+    //
+    // ⚠ **Named, because every refusal from member types on names its
+    // envelope** (§3.3) — `build_error_response` does that; the unnamed
+    // refusals are the receive boundary's, above this function.
+    if let Some(msg) = entity_protocol::member_types::member_types_refusal(&envelope.root) {
+        tracing::warn!(
+            request_id = %request_id,
+            error = %msg,
+            "member types refused a declared member of execute.data (§5.2 step 1; §4.7 step 1a)"
+        );
+        return build_error_response(&request_id, STATUS_BAD_REQUEST, "invalid_request", &msg)
+            .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
     }
 
     // RT-6 (§4.6, bucket-B): a second `authenticate` on an established session.
@@ -2944,6 +3121,28 @@ pub(crate) async fn dispatch_request_on_session(
                         unknown_connect_operation_refusal(envelope, local_pid.as_str())
                     {
                         return refusal;
+                    }
+                    // ⛔ **§4.7 STEP 4 — and it is BELOW the `501` above and
+                    // below the `409` arms, deliberately `[MUST]`**
+                    // (`0.8.3.29`; D-6, D-13). *"Because this step follows
+                    // steps 2 and 3, an unimplemented operation is still `501`
+                    // and a second `authenticate` still `409`, whatever these
+                    // members hold."*
+                    //
+                    // ⚠ **The `authenticate` and `hello` arms above return
+                    // their `409` before reaching here, which is what makes
+                    // the order right rather than a comment claiming it is.**
+                    if let Some((status, code, message)) =
+                        entity_protocol::connect_execute_member_refusal(&fields)
+                    {
+                        tracing::warn!(
+                            request_id = %fields.request_id,
+                            operation = %fields.operation,
+                            "a connect EXECUTE carries a member that binds a request to an \
+                             author (§4.7 step 4; D-6)"
+                        );
+                        return build_error_response(&fields.request_id, status, code, &message)
+                            .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
                     }
                     return match fields.operation.as_str() {
                         "ping" => build_pong_response(envelope, &fields.request_id),
@@ -3598,127 +3797,62 @@ pub(crate) async fn dispatch_request_on_session(
         )
         .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
     }
-    // EXTENSION-NETWORK §5.1 keepalive is NOT handled here any more. It used
-    // to sit at this point — signature+capability VERIFIED, then exempted from
-    // the handler-scope grant check below — on the reading that §4.2's
-    // pre-authorization was scoped to the pre-`Established` states. Arch ruled
-    // the other way on 2026-09-03 (0.8.2.6 §4.2 Q2) and the intercept moved
-    // ahead of `verify_request`, into the connect block near the top of this
-    // function. Every connect-path row this function owns is now decided in
-    // that one block, before verification; nothing about the connect surface
-    // is reachable from here.
+    // ⛔ **RESOURCE ADMISSION — AND IT NOW PRECEDES HANDLER RESOLUTION AND
+    // SCOPE `[MUST]`** (§6.5's chain and §5.2's order, `0.8.3.29`; F157).
     //
-    // RT-6's `authenticate` intercept has run pre-verification since 0.8.1 —
-    // see the comment there for why (the oracle's replay shape fails generic
-    // verification before ever reaching a post-verification check). The ping
-    // move is the same lesson arriving at the neighbouring operation.
-    // ⛔ **The case-(b) bypass of the handler- and operation-scope checks is
-    // DELETED with case (b)** (revision 12). A `revoke` is authorized by an
-    // ordinary capability covering `system/capability:revoke`, whose
-    // `resources` must also cover the marker path it writes (revision 13's
-    // F94, checked in the handler because the target is in `params`).
+    // §5.2: *"Resource admission precedes both because an inadmissible path is
+    // a fault in the caller's own bytes: its answer depends on nothing the
+    // caller is or holds, so it is the same for every caller and reveals
+    // nothing about authority or existence."*
     //
-    // ⚠ **The lesson the bypass taught is about layers, not about case (b).**
-    // Both this seat and `entity-core-go` measured
-    // `security.revocation_by_granter_without_revoke_cap` as `403
-    // capability_denied`, and **the symptom is identical whether the predicate
-    // was never written or ran correctly and was overruled one layer up.** A
-    // verdict established in `verify_request` and then re-decided by the
-    // dispatcher needs a bit that crosses the layer, or the lower layer's work
-    // is invisible.
-    let handler_authorized = verified.capability.grants.iter().any(|grant| {
-        entity_capability::matches_scope(
-            handler_path,
-            &grant.handlers.include,
-            &grant.handlers.exclude,
-            local_pid.as_str(),
-        )
-    });
-    if !handler_authorized {
-        tracing::warn!(
-            request_id = %verified.request_id,
-            handler_path = %handler_path,
-            operation = %verified.operation,
-            "handler scope authorization denied"
-        );
-        // v1.19 canonical 403 code: `capability_denied` (V7 §3.3 line 736).
-        // WB-27 v1.20 §3.10.3: bind a `rejected`-variant marker when this is
-        // a chain dispatch; mirror via ErrorData.rejected_marker.
-        return build_capability_denied_response(
-            &shared,
-            envelope,
-            &verified.request_id,
-            &verified.author_hash,
-            handler_path,
-            "capability does not grant access to this handler",
-        );
-    }
-
-    // Resolve handler
-    let resolved = match entity_handler::resolve_handler(
-        handler_path,
-        shared.content_store.as_ref(),
-        shared.location_index.as_ref(),
-        &shared.handler_registry,
-    ) {
-        Some(r) => r,
-        None => {
-            tracing::warn!(
-                request_id = %verified.request_id,
-                handler_path = %handler_path,
-                "no handler found for path"
-            );
-            return build_error_response(
-                &verified.request_id,
-                STATUS_NOT_FOUND,
-                "handler_not_found",
-                &format!("no handler for path: {}", handler_path),
-            )
-            .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
-        }
-    };
-
-    tracing::debug!(
-        request_id = %verified.request_id,
-        handler = %resolved_handler_name(&resolved),
-        pattern = %resolved.pattern,
-        suffix = %resolved.suffix,
-        operation = %verified.operation,
-        compiled = resolved.handler.is_some(),
-        "handler resolved"
-    );
-
-    // V2: Parse, qualify, and validate resource target paths (R12)
+    // ⛔ **THREE DEFECTS IN ONE BLOCK, and only the first is F157's own.**
+    //
+    // 1. **`exclude` was never admitted at all.** The loop read `rt.targets`
+    //    and nothing else, so an `exclude` entry with an empty segment, a null
+    //    byte, or an unmatchable form was admitted — and an unmatchable one
+    //    then covers no target (`matches_pattern` is false on `NEVER_MATCH`),
+    //    so the request ran **wider than it asked to**. F156's sentinel arm in
+    //    `effective_targets` is the same input seen from the other side.
+    // 2. **It ran `validate_absolute_path`, whose peer-id test is not an
+    //    admission rule** — the ruling says so explicitly, *because an entry
+    //    may be a pattern*. Guarded here by `!qualified.contains('*')`, which
+    //    is narrower than go's defect but the same mistake: `exclude:
+    //    ["/*/secret"]` was never reached only because `exclude` was not
+    //    admitted at all, and `targets: ["/not-a-peer-id/x"]` was refused
+    //    `400` where the fold admits it and lets scope answer.
+    // 3. ⛔ **The code was `invalid_resource_path`, WHICH IS DEFINED IN NO
+    //    SPECIFICATION.** §6.5 says this step is `400 invalid_path`. Grepped
+    //    across `entity-core-protocol/specs/` and
+    //    `entity-system-architecture/` — no home, in either. That is the third
+    //    undefined code found in this tree in two days (`peer_revoked`,
+    //    `missing_signature`), and `AGENTS.md`'s rule is that *every `code` we
+    //    emit owes a definition in a specification*. Routed with this build.
+    //
+    // ⚠ **The entry is judged AS WRITTEN, before qualification**, which is what
+    // the ruling says and what makes a pattern entry judgeable at all. The
+    // qualification below is for the *subject*, not for the admission.
     let resource_target = match extract_resource_target(&envelope.root) {
         Some(mut rt) => {
             let pid = shared.keypair.peer_id();
-            let mut qualified_targets = Vec::with_capacity(rt.targets.len());
-            for t in &rt.targets {
-                // Pre-qualify validation
-                if let Err(msg) = EntityUri::validate_path_input(t) {
-                    return build_error_response(
-                        &verified.request_id,
-                        STATUS_BAD_REQUEST,
-                        "invalid_resource_path",
-                        &msg,
-                    )
-                    .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
-                }
-                let qualified = EntityUri::qualify_path(t, pid.as_str());
-                // Post-qualify validation on non-pattern targets
-                if !qualified.contains('*') {
-                    if let Err(msg) = EntityUri::validate_absolute_path(&qualified) {
-                        return build_error_response(
-                            &verified.request_id,
-                            STATUS_BAD_REQUEST,
-                            "invalid_resource_path",
-                            &msg,
-                        )
-                        .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
-                    }
-                }
-                qualified_targets.push(qualified);
+            if let Err(msg) = entity_capability::admit_resource_target(&rt, pid.as_str()) {
+                tracing::warn!(
+                    request_id = %verified.request_id,
+                    error = %msg,
+                    "resource admission refused an entry of targets or exclude (§6.5; F157)"
+                );
+                return build_error_response(
+                    &verified.request_id,
+                    STATUS_BAD_REQUEST,
+                    "invalid_path",
+                    &msg,
+                )
+                .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
             }
+            let qualified_targets: Vec<String> = rt
+                .targets
+                .iter()
+                .map(|t| EntityUri::qualify_path(t, pid.as_str()))
+                .collect();
             rt.targets = qualified_targets;
             // §5.2 subject rule (0.8.2.20): narrow `targets` to the EFFECTIVE
             // set here, at the one boundary every inbound EXECUTE crosses, so
@@ -3791,6 +3925,119 @@ pub(crate) async fn dispatch_request_on_session(
         }
         None => None,
     };
+
+    // ⛔ **HANDLER RESOLUTION — AFTER RESOURCE ADMISSION AND BEFORE SCOPE
+    // `[MUST]`** (§6.5's chain; §5.2's order, `0.8.3.29`).
+    //
+    // §5.2: *"Handler resolution precedes scope because `check_permission`
+    // takes the resolved handler as input."* The `404` therefore sits between
+    // admission's `400` and scope's `403`, and both edges are normative.
+    //
+    // ⚠ **The handlers-dimension check below used to run HERE, ahead of this
+    // `404`**, which answered `403 capability_denied` to a request naming a
+    // path with no handler at all. It reads as the more conservative order and
+    // is the wrong one: the fold puts `404` first.
+    // Resolve handler
+    let resolved = match entity_handler::resolve_handler(
+        handler_path,
+        shared.content_store.as_ref(),
+        shared.location_index.as_ref(),
+        &shared.handler_registry,
+    ) {
+        Some(r) => r,
+        None => {
+            tracing::warn!(
+                request_id = %verified.request_id,
+                handler_path = %handler_path,
+                "no handler found for path"
+            );
+            return build_error_response(
+                &verified.request_id,
+                STATUS_NOT_FOUND,
+                "handler_not_found",
+                &format!("no handler for path: {}", handler_path),
+            )
+            .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
+        }
+    };
+
+    tracing::debug!(
+        request_id = %verified.request_id,
+        handler = %resolved_handler_name(&resolved),
+        pattern = %resolved.pattern,
+        suffix = %resolved.suffix,
+        operation = %verified.operation,
+        compiled = resolved.handler.is_some(),
+        "handler resolved"
+    );
+
+    // EXTENSION-NETWORK §5.1 keepalive is NOT handled here any more. It used
+    // to sit at this point — signature+capability VERIFIED, then exempted from
+    // the handler-scope grant check below — on the reading that §4.2's
+    // pre-authorization was scoped to the pre-`Established` states. Arch ruled
+    // the other way on 2026-09-03 (0.8.2.6 §4.2 Q2) and the intercept moved
+    // ahead of `verify_request`, into the connect block near the top of this
+    // function. Every connect-path row this function owns is now decided in
+    // that one block, before verification; nothing about the connect surface
+    // is reachable from here.
+    //
+    // RT-6's `authenticate` intercept has run pre-verification since 0.8.1 —
+    // see the comment there for why (the oracle's replay shape fails generic
+    // verification before ever reaching a post-verification check). The ping
+    // move is the same lesson arriving at the neighbouring operation.
+    // ⛔ **The case-(b) bypass of the handler- and operation-scope checks is
+    // DELETED with case (b)** (revision 12). A `revoke` is authorized by an
+    // ordinary capability covering `system/capability:revoke`, whose
+    // `resources` must also cover the marker path it writes (revision 13's
+    // F94, checked in the handler because the target is in `params`).
+    //
+    // ⚠ **The lesson the bypass taught is about layers, not about case (b).**
+    // Both this seat and `entity-core-go` measured
+    // `security.revocation_by_granter_without_revoke_cap` as `403
+    // capability_denied`, and **the symptom is identical whether the predicate
+    // was never written or ran correctly and was overruled one layer up.** A
+    // verdict established in `verify_request` and then re-decided by the
+    // dispatcher needs a bit that crosses the layer, or the lower layer's work
+    // is invisible.
+    // ⛔ **THE SCOPE STEP, AND IT NOW RUNS AFTER HANDLER RESOLUTION `[MUST]`**
+    // (§5.2's order, `0.8.3.29`). This is the `handlers` dimension; the other
+    // three are `check_permission` below, and both are the one *scope* step.
+    //
+    // ⚠ **It was ABOVE the `404`, and the planted input is the one go's trap
+    // warns about:** *"an order row has to drive the input a wrongly placed
+    // earlier check would refuse"* (keystone G-K32-1/-2). A request naming a
+    // path with **no handler** that the caller's `handlers` scope also does not
+    // cover was answered `403 capability_denied` here; the fold says `404
+    // handler_not_found`. A row asserting only that an out-of-scope request is
+    // `403` passes under either order, which is why this moved on the text
+    // rather than on a failing row.
+    let handler_authorized = verified.capability.grants.iter().any(|grant| {
+        entity_capability::matches_scope(
+            handler_path,
+            &grant.handlers.include,
+            &grant.handlers.exclude,
+            local_pid.as_str(),
+        )
+    });
+    if !handler_authorized {
+        tracing::warn!(
+            request_id = %verified.request_id,
+            handler_path = %handler_path,
+            operation = %verified.operation,
+            "handler scope authorization denied"
+        );
+        // v1.19 canonical 403 code: `capability_denied` (V7 §3.3 line 736).
+        // WB-27 v1.20 §3.10.3: bind a `rejected`-variant marker when this is
+        // a chain dispatch; mirror via ErrorData.rejected_marker.
+        return build_capability_denied_response(
+            &shared,
+            envelope,
+            &verified.request_id,
+            &verified.author_hash,
+            handler_path,
+            "capability does not grant access to this handler",
+        );
+    }
     let params = extract_params_entity(&envelope.root);
 
     if let Some(ref rt) = resource_target {
@@ -4022,7 +4269,54 @@ pub(crate) async fn dispatch_request_on_session(
     // no `ManifestProvider`-style carve-out here, so no registered handler is
     // reachable without one. A handler registered later goes through
     // `system/handler:register`, which creates its grant.
-    if handler_grant.is_none() {
+    // ⛔ **THE ONE DECLARED ABSENCE, NARROWED TO AN EMPTY GRANT SCOPE
+    // `[MUST]`** (§6.8, §6.1, §6.2; `0.8.3.29`). *"Dispatch with no grant is
+    // only for a compiled handler whose `requested_scope` and `internal_scope`
+    // are each absent or empty. A grant that is present and fails a check is
+    // `403 permission_denied` for every handler."*
+    //
+    // Three conditions, all of them: the grant is **missing** rather than
+    // broken (`GrantRefusal::Missing` is the location-index entry's absence and
+    // nothing else), the handler is **compiled** (an entity-native one always
+    // has a grant — its `parent` is how revoking the registering token reaches
+    // it, S-15 rule 3), and it **declares no scope** — no stored manifest
+    // `requested_scope`, and an `internal_scope` that is absent or empty.
+    //
+    // ⚠ **Unreachable for a handler this peer registered, and built anyway.**
+    // `PeerBuilder::build` seeds a grant for every pattern in
+    // `handler_registry.patterns()` — an EMPTY one where the handler declares
+    // no scope — so `Missing` means the binding was removed or the peer's
+    // store predates the pattern. We seed; go's `grantAbsenceDeclared`
+    // dispatches. Both end with a handler holding no authority and an empty
+    // serve bound, which is the rule's effect; this arm is what makes the two
+    // agree on the input where our seeding did not run.
+    let declares_no_scope = resolved.handler.is_some()
+        // The stored `system/handler`'s own declaration, read from the
+        // manifest entity's bytes. ⚠ **A compiled built-in has no manifest at
+        // all** (`manifest: None`) — the S-13 gap, which reddened four of go's
+        // `query.deleg_*` rows — so "no manifest" is "declares nothing here",
+        // not "cannot tell".
+        && resolved
+            .manifest
+            .as_ref()
+            .and_then(|m| entity_wire::cbor_map_field_raw(&m.data, "requested_scope"))
+            .is_none()
+        && resolved
+            .handler
+            .as_ref()
+            .and_then(|h| h.internal_scope())
+            .is_none_or(|s| s.is_empty());
+    if handler_grant.is_none()
+        && matches!(grant_refusal, GrantRefusal::Missing)
+        && declares_no_scope
+    {
+        tracing::debug!(
+            request_id = %verified.request_id,
+            pattern = %resolved.pattern,
+            "compiled handler declares no scope and has no grant bound — dispatched with \
+             no authority (§6.8; 0.8.3.29)"
+        );
+    } else if handler_grant.is_none() {
         tracing::warn!(
             request_id = %verified.request_id,
             pattern = %resolved.pattern,
@@ -4038,10 +4332,16 @@ pub(crate) async fn dispatch_request_on_session(
             STATUS_FORBIDDEN,
             grant_refusal.code(),
             &match grant_refusal {
-                GrantRefusal::Structural => format!(
+                // Reached when the binding is absent and the handler does
+                // NOT declare an empty scope — an entity-native handler, or a
+                // compiled one that declares something. The carve-out above
+                // took the declared-absence case.
+                GrantRefusal::Missing | GrantRefusal::Structural => format!(
                     "the handler at {} has no valid grant at \
                      system/capability/grants/{{pattern}} — a handler is not \
-                     dispatched without its own authority (§6.8; 0.8.3.13)",
+                     dispatched without its own authority (§6.8; 0.8.3.13), and the one \
+                     declared absence is a COMPILED handler whose grant scope is empty \
+                     (0.8.3.29)",
                     resolved.pattern
                 ),
                 GrantRefusal::ParentRevoked => format!(
@@ -4081,6 +4381,56 @@ pub(crate) async fn dispatch_request_on_session(
     } else {
         (None, HashMap::new())
     };
+
+    // ⛔ **OPERATION-EXISTENCE, AND IT COMES BEFORE THE `once` STEP `[MUST]`**
+    // (§5.2's order and §6.5's chain, `0.8.3.29`: *"So it comes after
+    // operation-existence too, which §6.5 tests inside the handler step: a
+    // `once` request naming an operation the handler does not implement is
+    // `501 unsupported_operation` and is not recorded."*).
+    //
+    // ⛔ **IT WAS THE OTHER WAY ROUND HERE, AND THE TWO CODES ARE BOTH `501`**
+    // — which is why nothing caught it. Our operation-existence refusal is the
+    // handler's own `HandlerError::NotSupported`, raised **inside**
+    // `handle()`, so it ran *after* the `once` step below: a `once: true`
+    // request naming an operation we do not implement answered `501
+    // once_unsupported` where the fold says `501 unsupported_operation`. A row
+    // asserting only the status cannot see it (`AGENTS.md`: *a row that asserts
+    // only the `status` cannot see a wrong `code`*).
+    //
+    // ⚠ **Compiled handlers only, deliberately.** `Handler::operations()` is
+    // the compiled handler's own declaration; an entity-native handler's
+    // operation set lives in its stored manifest and its *"no runnable body"*
+    // arm already answers `501` inside `dispatch_tree_only_handler`. Reaching
+    // past `operations()` for a manifest here would duplicate that decision in
+    // a second place, which is the fork §6.6's uniformity rule warns about —
+    // so this arm narrows what it claims rather than guessing.
+    //
+    // ⚠ **This does NOT pre-empt `check_permission`**, which has already run
+    // above: §6.5's confidentiality property is that `501` is reachable only
+    // after scope passes, *"so it leaks nothing"*. Moving it earlier than this
+    // point would re-open the operation-set oracle `0.8.2.30` closed.
+    if let Some(h) = resolved.handler.as_ref() {
+        if !h.operations().contains(&verified.operation.as_str()) {
+            tracing::warn!(
+                request_id = %verified.request_id,
+                operation = %verified.operation,
+                handler = %resolved_handler_name(&resolved),
+                "the resolved handler does not implement this operation — §6.2's 501, \
+                 ahead of the `once` step (§5.2's order)"
+            );
+            return build_error_response(
+                &verified.request_id,
+                STATUS_NOT_SUPPORTED,
+                "unsupported_operation",
+                &format!(
+                    "the handler at {} does not implement {:?} (§6.2; tested before the \
+                     `once` step, §5.2's order)",
+                    resolved.pattern, verified.operation
+                ),
+            )
+            .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
+        }
+    }
 
     // ⛔ **THE `once` STEP — LAST BEFORE THE HANDLER `[MUST]`** (§4.2b items
     // 2–3; carried-request DRAFT 3 §3's order, F110).
@@ -4395,16 +4745,28 @@ pub(crate) async fn dispatch_request_on_session(
                 .map(|token| {
                     let mut bundle: HashMap<entity_hash::Hash, entity_entity::Entity> =
                         HashMap::new();
-                    if let Some(sig) = entity_entity::find_signature_for_target(
-                        envelope.included.values(),
-                        &deliver_token_hash,
-                    ) {
-                        bundle.insert(sig.content_hash, sig.clone());
-                    }
                     if let Ok(fields) = entity_capability::CapabilityToken::from_entity(&token) {
                         if let entity_capability::Granter::Single(granter) = fields.granter {
                             if let Some(id) = envelope.included.get(&granter) {
                                 bundle.insert(id.content_hash, id.clone());
+                            }
+                            // ⛔ **EVERY signature over the token by its
+                            // granter travels, not the first one found
+                            // `[MUST]`** (F159, `0.8.3.29`). A carriage site
+                            // rather than a verifying one, and the same
+                            // defect: this took the first signature by
+                            // **target alone**, so a decoy sorting below the
+                            // genuine one was what the bundle carried, and the
+                            // delivery dispatch then refused a `deliver_to`
+                            // the caller had authorized properly. Scoped to
+                            // the granter as well, so a decoy by another
+                            // signer does not ride along at all.
+                            for sig in entity_entity::signatures_by_signer(
+                                envelope.included.values(),
+                                &deliver_token_hash,
+                                &granter,
+                            ) {
+                                bundle.insert(sig.content_hash, sig.clone());
                             }
                         }
                     }
@@ -5375,8 +5737,20 @@ fn handler_grant_path(local_pid: &str, bare_pattern: &str) -> String {
 /// broken was the branch a caller takes.**
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GrantRefusal {
-    /// §6.8's four checks — missing, undecodable, foreign granter, bad
-    /// signature, or the grant's own interval. `permission_denied`.
+    /// ⛔ **NOTHING IS BOUND at `system/capability/grants/{pattern}`** — the one
+    /// absence `0.8.3.29` makes normal for a **compiled** handler that declares
+    /// no scope (§6.8, §6.1, §6.2: *"dispatch with no grant is only for a
+    /// compiled handler whose `requested_scope` and `internal_scope` are each
+    /// absent or empty"*).
+    ///
+    /// ⚠ **Separated from [`Self::Structural`] because the fold narrows the
+    /// carve-out to THIS cause.** *"A grant that is present and fails a check
+    /// is `403 permission_denied` for every handler."* Collapsing the two
+    /// would either refuse a conformant no-scope handler or admit one whose
+    /// grant is bound and broken, and the second is the fail-open direction.
+    Missing,
+    /// §6.8's remaining checks — undecodable, foreign granter, bad signature,
+    /// or the grant's own interval. `permission_denied`, for every handler.
     Structural,
     /// S-15 rule 3: the grant's `parent` is revoked or does not resolve.
     ParentRevoked,
@@ -5402,7 +5776,9 @@ impl GrantRefusal {
     /// may say which half refused; only the code is one value.
     pub(crate) fn code(self) -> &'static str {
         match self {
-            Self::Structural | Self::ParentRevoked | Self::ParentExpired => "permission_denied",
+            Self::Missing | Self::Structural | Self::ParentRevoked | Self::ParentExpired => {
+                "permission_denied"
+            }
         }
     }
 }
@@ -5421,9 +5797,14 @@ fn load_local_handler_grant(
     GrantRefusal,
 ) {
     let grant_path = handler_grant_path(local_pid, bare_pattern);
+    // ⛔ **`Missing` is *nothing bound at the location index*, and nothing
+    // else** (`0.8.3.29` §6.8/§6.1/§6.2). The index entry gone is the one
+    // absence the fold makes normal for a compiled handler declaring no scope;
+    // an index entry whose entity is not in the store is a **broken** binding,
+    // which is `Structural` — the grant was bound and the peer cannot read it.
     let cap_hash = match location_index.get(&grant_path) {
         Some(h) => h,
-        None => return (None, None, GrantRefusal::Structural),
+        None => return (None, None, GrantRefusal::Missing),
     };
     let cap_entity = match content_store.get(&cap_hash) {
         Some(e) => e,
@@ -7839,7 +8220,9 @@ fn decode_policy_grants_at(shared: &Arc<PeerShared>, path: &str) -> Option<Match
 /// authentication_failed)`. Written down rather than quietly dropped, per the
 /// charter entry on a control a re-route can retire without touching it.
 fn handshake_error_envelope(inbound: &Envelope, err: &PeerError, default_code: &str) -> Envelope {
-    let request_id = extract_request_id(inbound).unwrap_or_else(|| "unknown".to_string());
+    // D-8: the empty string, never a minted spelling. See the two sites in
+    // `dispatch_request_on_session`.
+    let request_id = extract_request_id(inbound).unwrap_or_default();
     let (status, code, message) = match err {
         PeerError::Protocol(pe) => (
             pe.wire_status_code(),
@@ -7993,6 +8376,97 @@ mod reentry_grant_tests {
         let envelope = grant_from(&dialer, identity_hash(&acceptor));
         let cap = cap_of(&envelope);
         assert!(verify_grant_signature(&envelope, &cap, identity_hash(&stranger)).is_err());
+    }
+
+    /// ⛔ **F159 at grant acceptance — a FIFTH site, beyond the four arch's
+    /// ruling names** (`0.8.3.29`).
+    ///
+    /// This leg looked the signature up by **target alone** and then compared
+    /// the signer, so one planted signature over the reciprocal capability
+    /// made this peer reject a grant its counterpart had issued correctly.
+    /// ⚠ **The symptom is not a refusal anybody reads**: the handshake
+    /// completes and the session simply carries no authority, so the next
+    /// request fails `403` somewhere else entirely.
+    ///
+    /// Two decoy shapes, as F159 requires: one by a stranger (defeats a
+    /// by-target lookup), one naming the granter with bytes that verify
+    /// against nothing (defeats a by-signer lookup). Both land below the
+    /// genuine signature in `BTreeMap` order often enough that the row asserts
+    /// it rather than hoping — see the `f159_*` suite in `core/protocol`.
+    #[test]
+    fn a_grant_with_decoy_signatures_over_it_is_still_accepted() {
+        let dialer = kp(80);
+        let acceptor = kp(81);
+        let stranger = kp(82);
+        let envelope = grant_from(&dialer, identity_hash(&acceptor));
+        let cap = cap_of(&envelope);
+        let granter = identity_hash(&dialer);
+
+        let mut with_decoys = envelope.clone();
+        for salt in 0u8..16 {
+            // (a) a stranger's genuine signature over the same target.
+            let by_stranger = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                (
+                    entity_ecf::text("algorithm"),
+                    entity_ecf::text(stranger.key_type().label()),
+                ),
+                (
+                    entity_ecf::text("signature"),
+                    entity_ecf::Value::Bytes(stranger.sign(&cap.content_hash.to_bytes())),
+                ),
+                (
+                    entity_ecf::text("signer"),
+                    entity_ecf::Value::Bytes(identity_hash(&stranger).to_bytes().to_vec()),
+                ),
+                (
+                    entity_ecf::text("target"),
+                    entity_ecf::Value::Bytes(cap.content_hash.to_bytes().to_vec()),
+                ),
+            ]));
+            // (b) junk naming the real granter.
+            let mut junk = vec![0x5au8; 64];
+            junk[0] = salt;
+            let naming_granter = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                (entity_ecf::text("algorithm"), entity_ecf::text("ed25519")),
+                (
+                    entity_ecf::text("signature"),
+                    entity_ecf::Value::Bytes(junk),
+                ),
+                (
+                    entity_ecf::text("signer"),
+                    entity_ecf::Value::Bytes(granter.to_bytes().to_vec()),
+                ),
+                (
+                    entity_ecf::text("target"),
+                    entity_ecf::Value::Bytes(cap.content_hash.to_bytes().to_vec()),
+                ),
+            ]));
+            if salt == 0 {
+                with_decoys.include(
+                    entity_entity::Entity::new_with_format(
+                        entity_entity::TYPE_SIGNATURE,
+                        by_stranger,
+                        FMT,
+                    )
+                    .unwrap(),
+                );
+            }
+            with_decoys.include(
+                entity_entity::Entity::new_with_format(
+                    entity_entity::TYPE_SIGNATURE,
+                    naming_granter,
+                    FMT,
+                )
+                .unwrap(),
+            );
+        }
+
+        assert!(
+            verify_grant_signature(&with_decoys, &cap, granter).is_ok(),
+            "F159: any signature over the capability by its granter that verifies \
+             suffices. A first-match lookup refuses a correctly issued grant here, and \
+             the refusal is silent — the session establishes with no authority."
+        );
     }
 }
 

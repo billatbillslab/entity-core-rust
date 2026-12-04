@@ -87,11 +87,31 @@ fn grants() -> Vec<GrantEntry> {
     }]
 }
 
+/// ⛔ **ONE clock reading for the whole process, and that is a FIX rather than
+/// tidying** (found running the F159 suite, 2026-10-18).
+///
+/// `root()` and `child()` each called `SystemTime::now()`. A chain is built
+/// root-first, so whenever a millisecond ticked between the two calls the
+/// child's `expires_at` (`t₂ + 10_000_000`) landed **after** its parent's
+/// (`t₁ + 10_000_000`) — and *"a LATER `expires_at` than the parent's is still
+/// a widening"* (`core/capability`, §5.6), so the chain failed attenuation.
+///
+/// ⚠ **The row it broke was a POSITIVE CONTROL**, which is the expensive
+/// shape: `the_same_two_link_chain_without_the_field_is_admitted` exists to
+/// prove that the ancestor row above measures `minted_under` and not the chain
+/// depth. A control that fails intermittently reads as the feature being
+/// broken, and a control that is then "fixed" by relaxing it stops controlling
+/// anything. Measured at roughly one run in a few hundred — often enough to
+/// land in a full-suite run, rare enough to pass every time anybody checked
+/// the file on its own, which is exactly how it survived.
 fn now_ms() -> u64 {
-    web_time::SystemTime::now()
-        .duration_since(web_time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
+    static BASE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BASE.get_or_init(|| {
+        web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    })
 }
 
 /// A root cap granted by `local` to `holder`. `minted_under` is the parameter

@@ -1765,6 +1765,30 @@ pub fn effective_targets(
     let Some(rt) = resource_target else {
         return Vec::new();
     };
+    // ⛔ **AN UNMATCHABLE CALLER EXCLUDE COVERS EVERY TARGET `[MUST]`** (§5.2
+    // `effective_targets`, `0.8.3.29` F156). **FIRST, before any target is
+    // tested.**
+    //
+    // ⚠ **The reason it cannot live in the loop below is that
+    // [`is_covered_by`] structurally cannot see it**: [`matches_pattern`] is
+    // false on [`NEVER_MATCH`] *in either operand* (§5.4), so an unmatchable
+    // exclude covers nothing, is silently ignored, and the operation runs
+    // **wider than the request asked for**. The caller wrote *"not this"* and
+    // got *"all of it"*.
+    //
+    // ⚠ **In-process only, and that is why it is still owed.** An inbound
+    // EXECUTE never reaches here carrying one — §6.5's admission refuses such
+    // an `exclude` `400 invalid_path` (`admit_resource_target`) — so the
+    // reachable caller is a handler's sub-dispatch, which no wire drive can
+    // produce. A unit row is the instrument; there is no cross-impl row.
+    //
+    // The empty set is §3.3's narrowed-to-empty, which the two-empties
+    // discriminator at the dispatcher deliberately does not collapse.
+    for e in &rt.exclude {
+        if canonicalize(e, local_peer_id) == NEVER_MATCH {
+            return Vec::new();
+        }
+    }
     let mut out = Vec::with_capacity(rt.targets.len());
     for target in &rt.targets {
         let ct = canonicalize(target, local_peer_id);
@@ -1786,6 +1810,112 @@ pub fn effective_targets(
         out.push(target.clone());
     }
     out
+}
+
+/// ⛔ **§6.5's RESOURCE ADMISSION ON ONE ENTRY — AND IT COVERS `exclude`
+/// `[MUST]`** (`0.8.3.29` F157; §6.5, §5.4). Returns the refusal's message, or
+/// `None` when the entry is admitted. Every refusal is **`400 invalid_path`**.
+///
+/// The entry is judged **AS WRITTEN**, before any qualification, and exactly
+/// three causes refuse it:
+///
+/// 1. a **null byte** (§1.4's path rules);
+/// 2. an **empty segment** (`//`);
+/// 3. a form that **canonicalizes to [`NEVER_MATCH`]** — a leading `./`, `../`
+///    or `*/`, or the sentinel written out.
+///
+/// ⛔ **AND NOTHING ELSE. `validate_absolute_path`'s peer-id test is NOT an
+/// admission rule, because an entry MAY BE A PATTERN.** `exclude: ["/*/secret"]`
+/// is a legitimate caller exclude whose first segment is `*`, and running the
+/// absolute-path validator over it refuses a conformant request `400`. go ran
+/// the whole of `ValidateAbsolutePath` here and had exactly that defect until
+/// `13352ad`; this seat's version was narrower but wrong in the other direction
+/// too — it ran `validate_absolute_path` on every non-pattern **target** and
+/// **never looked at `exclude` at all**.
+///
+/// ⚠ **Narrowing admission does not weaken anything, and the reason is §5.4's
+/// boundary rule, not optimism.** *"Every path that reaches the location index,
+/// the content store, or the tree is validated at that boundary — whatever
+/// carried it."* A concrete target that is not a usable absolute path is
+/// admitted here and fails closed later: at `check_resource_scope`, or at the
+/// store/tree boundary (`entity_store`'s and `entity_tree`'s own path guards,
+/// which refuse **every** control character, not only NUL).
+///
+/// ⚠ **A DELIBERATE, RECORDED DIVERGENCE FROM `entity-core-go` at this step.**
+/// go also refuses the other C0 controls and DEL *at admission*
+/// (`store.ValidatePathChars`) and has raised that with arch as an open question
+/// (go `ROUTING-2026-10-18-d…` §3). Arch's relayed instruction is to **build
+/// §1.4 as written — a null byte, an empty segment — until it is ruled**, so
+/// that is what this does. The difference is only *which step* refuses a
+/// non-NUL control character here: ours is refused at the store/tree boundary
+/// rather than at §6.5, so no such path is ever acted on at either seat. If
+/// arch rules go's way, cause 1 widens to `char::is_control` and nothing else
+/// moves.
+pub fn inadmissible_resource_entry(entry: &str, local_peer_id: &str) -> Option<String> {
+    if entry.contains('\0') {
+        return Some(format!(
+            "invalid path: {entry:?} contains a null byte (§1.4; §6.5 admission)"
+        ));
+    }
+    // ⛔ **THE SCHEME IS STRIPPED BEFORE THE EMPTY-SEGMENT TEST, AND IT HAS TO
+    // BE.** `entity://{peer}/x` is a legitimate resource target — arch's ruling
+    // 24 makes it and `/{peer}/x` the same address, [`canonicalize`] resolves
+    // it, and a `deliver_token`'s `resources` scope is written in exactly that
+    // form — but the `//` in its scheme is **not an empty segment**.
+    //
+    // ⚠ **Measured, not foreseen.** Written without the strip, admission
+    // refused `entity://{peer}/system/sdk/subs/{id}` `400 invalid_path` and
+    // this seat's own cross-peer reactive push stopped delivering
+    // (`follow_payload_delivers_reactively_cross_peer`, three SDK rows). The
+    // retired `EntityUri::validate_path_input` had the strip; the admission
+    // rule's three causes do not mention it, so it was dropped on the rewrite.
+    //
+    // ⚠ **go refuses this input.** `inadmissibleResourcePath` is a bare
+    // `strings.Contains(p, "//")`, so an `entity://`-form target or exclude is
+    // `400 invalid_path` at go's §6.5 admission. Routed with this build: either
+    // the form is admissible at admission (this reading) or §1.4's
+    // empty-segment rule is meant to see the scheme, and the two seats
+    // currently answer one input two ways.
+    let without_scheme = entry
+        .strip_prefix(entity_entity::URI_SCHEME)
+        .unwrap_or(entry);
+    if without_scheme.contains("//") {
+        return Some(format!(
+            "invalid path: {entry:?} contains an empty segment (//) (§1.4; §6.5 admission)"
+        ));
+    }
+    if canonicalize(entry, local_peer_id) == NEVER_MATCH {
+        return Some(format!(
+            "unmatchable path: {entry:?} canonicalizes to NEVER_MATCH — a leading ./, ../ \
+             or */ (§1.4, §5.4; §6.5 admission)"
+        ));
+    }
+    None
+}
+
+/// ⛔ **§6.5's resource admission over a whole `resource`: EVERY entry of
+/// `targets` AND of `exclude` `[MUST]`** (`0.8.3.29` F157).
+///
+/// ⚠ **`exclude` is the half that was missing here**, and it fails in the
+/// dangerous direction: an inadmissible `exclude` entry was admitted, and an
+/// unmatchable one then covered nothing (see [`effective_targets`]'s F156 arm),
+/// so the request ran **wider than it asked to**. The two findings are one
+/// input seen from two sides, which is why the sentinel arm is in-process only:
+/// this function is what makes it unreachable from the wire.
+pub fn admit_resource_target(
+    resource_target: &ResourceTarget,
+    local_peer_id: &str,
+) -> Result<(), String> {
+    for entry in resource_target
+        .targets
+        .iter()
+        .chain(&resource_target.exclude)
+    {
+        if let Some(msg) = inadmissible_resource_entry(entry, local_peer_id) {
+            return Err(msg);
+        }
+    }
+    Ok(())
 }
 
 /// Handler-level path authorization (§6.3 `check_path_permission`).
@@ -5368,6 +5498,123 @@ mod tests {
             exclude: vec![format!("/{}/app/x", LOCAL_PEER)],
         };
         assert!(effective_targets(Some(&rt), LOCAL_PEER).is_empty());
+    }
+
+    /// ⛔ **F156 — AN UNMATCHABLE CALLER EXCLUDE COVERS EVERY TARGET**
+    /// (`0.8.3.29` §5.2 `effective_targets`).
+    ///
+    /// ⚠ **A unit row is the ONLY instrument, and that is a property of the
+    /// rule rather than a shortcut.** §6.5's admission refuses such an
+    /// `exclude` `400 invalid_path` before any dispatch reaches this function
+    /// (`core/peer/tests/fold_refusal_order.rs` row 1 drives it), so **no wire
+    /// frame can produce this input.** What can is a handler's in-process
+    /// sub-dispatch, which builds a `ResourceTarget` directly. go says the same
+    /// of its own row.
+    ///
+    /// ⭐ **Why the arm cannot live in the loop:** [`is_covered_by`] calls
+    /// [`matches_pattern`], which is false on [`NEVER_MATCH`] *in either
+    /// operand* (§5.4) — so an unmatchable exclude covers nothing, is silently
+    /// ignored, and the operation runs **wider than the request asked for**.
+    /// The caller wrote *"not this"* and got *"all of it"*.
+    #[test]
+    fn an_unmatchable_caller_exclude_narrows_the_effective_set_to_empty() {
+        for unmatchable in ["./x", "../x", "*/x", NEVER_MATCH] {
+            let rt = ResourceTarget {
+                targets: vec![
+                    format!("/{}/app/a", LOCAL_PEER),
+                    format!("/{}/app/b", LOCAL_PEER),
+                ],
+                exclude: vec![unmatchable.to_string()],
+            };
+            assert!(
+                effective_targets(Some(&rt), LOCAL_PEER).is_empty(),
+                "exclude {unmatchable:?}: F156 returns the empty set BEFORE any target is \
+                 tested. Mutation: delete the sentinel loop and this returns both \
+                 targets — the exclude ignored, the operation wider than the request"
+            );
+        }
+
+        // ⭐ **The control, and it is what makes the row about the sentinel
+        // rather than about the presence of any exclude at all**: a *matchable*
+        // exclude that covers neither target removes neither.
+        let rt = ResourceTarget {
+            targets: vec![
+                format!("/{}/app/a", LOCAL_PEER),
+                format!("/{}/app/b", LOCAL_PEER),
+            ],
+            exclude: vec![format!("/{}/other/*", LOCAL_PEER)],
+        };
+        assert_eq!(
+            effective_targets(Some(&rt), LOCAL_PEER).len(),
+            2,
+            "control: an exclude naming something else narrows nothing"
+        );
+    }
+
+    /// ⛔ **F157 — ADMISSION IS THREE CAUSES, OVER `targets` AND `exclude`, AND
+    /// NOTHING ELSE** (`0.8.3.29` §6.5, §5.4).
+    #[test]
+    fn resource_admission_is_three_causes_over_both_members() {
+        // Refused: a null byte, an empty segment, an unmatchable form.
+        for bad in [
+            "app/\0/x",
+            "app//x",
+            "./x",
+            "../x",
+            "*/x",
+            NEVER_MATCH,
+            "/a//b",
+        ] {
+            assert!(
+                inadmissible_resource_entry(bad, LOCAL_PEER).is_some(),
+                "{bad:?} is inadmissible (§6.5; 400 invalid_path)"
+            );
+            // And through both members of the whole resource.
+            let as_target = ResourceTarget {
+                targets: vec![bad.to_string()],
+                exclude: vec![],
+            };
+            let as_exclude = ResourceTarget {
+                targets: vec![format!("/{}/app/a", LOCAL_PEER)],
+                exclude: vec![bad.to_string()],
+            };
+            assert!(
+                admit_resource_target(&as_target, LOCAL_PEER).is_err(),
+                "{bad:?} as a target"
+            );
+            assert!(
+                admit_resource_target(&as_exclude, LOCAL_PEER).is_err(),
+                "{bad:?} as an EXCLUDE — the half that was not admitted at all before \
+                 the fold"
+            );
+        }
+
+        // ⛔ **Admitted, and each of these is a direction a wider rule breaks.**
+        for ok in [
+            // A pattern whose first segment is `*`: `validate_absolute_path`
+            // refuses it, admission must not (go's measured defect).
+            "/*/secret",
+            "/*/*",
+            // Peer-relative and bare-wildcard forms.
+            "app/x",
+            "*",
+            "app/*",
+            // A first segment that is not a peer-id: a fault, but not an
+            // admission fault — scope answers it.
+            "/not-a-peer-id/x",
+            // A trailing slash is DATA for the tree's prefix operations.
+            "app/test/follow/",
+            // ⚠ **The `entity://` form**, whose scheme contains `//` and is not
+            // an empty segment. Written without the strip, this seat's own
+            // cross-peer reactive push stopped delivering.
+            "entity://2KJxiTX9edZhVe7NwkH4DMrQ19RdpZTeFFMNsyL1ZeKuwk/system/sdk/subs/1",
+        ] {
+            assert!(
+                inadmissible_resource_entry(ok, LOCAL_PEER).is_none(),
+                "{ok:?} is admissible — admission is a null byte, an empty segment or a \
+                 NEVER_MATCH form, and nothing else"
+            );
+        }
     }
 
     /// A malformed target **stays in the effective list** (§5.2's comment:

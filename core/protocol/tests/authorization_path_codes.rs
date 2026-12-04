@@ -27,18 +27,36 @@ use entity_protocol::ProtocolError as E;
 
 /// One constructed instance of every `ProtocolError` variant.
 ///
-/// ⚠ **Hand-maintained, and the compiler does NOT check it is complete** —
-/// `ProtocolError` is not `#[non_exhaustive]` but there is no reflection to
-/// enumerate variants from. `every_variant_is_listed_here` is the control: it
+/// ⛔ **COMPLETENESS IS THE COMPILER'S NOW, AND THE CONTROL THAT CLAIMED IT
+/// BEFORE WAS CHECKING NOTHING** (found sweeping F159, `0.8.3.29`).
+///
+/// What stood here said: *"`every_variant_is_listed_here` is the control: it
 /// compares this list's length against a count asserted below, so adding a
-/// variant without adding it here fails rather than silently shrinking the
-/// sweep.
+/// variant without adding it here fails."* **That sentence is false.** The
+/// assertion was `every_variant().len() == 29` — a hand-written list against a
+/// hand-written number, both edited by the same hand in the same commit. It
+/// catches a typo in the count. It cannot see a variant added to the **enum**,
+/// which is the only event it exists for.
+///
+/// ⚠ **And a variant was missing: `PeerRevoked`.** It sat in the enum, absent
+/// from this list, while the count read 29 and this test passed — so the sweep
+/// that is supposed to answer *"does every authorization-status variant carry
+/// a defined code"* never saw the one variant whose code is defined in no
+/// specification at all. *A control whose two sides are maintained together is
+/// not a control.*
+///
+/// [`variant_name`] is the fix: an **exhaustive `match`**, so a variant added
+/// to `ProtocolError` fails to compile *in this file* until somebody gives it
+/// an arm — and the arm is three lines from the list they then have to extend.
 fn every_variant() -> Vec<E> {
     vec![
         E::HashMismatch,
-        E::MissingSignature,
-        E::InvalidSignature,
-        E::SignerMismatch,
+        // ⛔ **`MissingSignature`, `InvalidSignature` and `SignerMismatch` are
+        // DELETED** (F159, `0.8.3.29`) — the chain link's three questions
+        // became one, answered `403 capability_denied`. Two of the three were
+        // emitting a code with no spec home; see the note at the enum. The
+        // count below moves 29 → 27 (see the note there: two variants were
+        // never in this list in the first place).
         E::GranteeMismatch,
         E::ChainTooDeep,
         E::NotLocalPeer,
@@ -52,6 +70,13 @@ fn every_variant() -> Vec<E> {
         E::AttenuationViolation,
         E::Invalid("probe".into()),
         E::CapabilityInvalid("probe".into()),
+        // ⚠ **`RequestExpired` was the SECOND variant missing from this list**,
+        // and the compiler-checked `variant_name` found it the moment it
+        // existed — `PeerRevoked` was the first. Two of the enum's variants
+        // were outside a sweep whose doc comment claimed it covered *every*
+        // one. Its code (`request_expired`) is defined, so nothing shipped
+        // wrong through it; that is luck, not the control working.
+        E::RequestExpired("probe".into()),
         E::UnresolvableGrantee,
         E::CapabilityRevoked,
         E::UnsupportedContentHashFormat(0x7f),
@@ -176,21 +201,83 @@ fn the_default_follows_the_status_class() {
     );
 }
 
-/// The sweep's completeness control. See [`every_variant`] — without this, a
-/// new variant makes the sweep quietly narrower rather than failing.
+/// ⛔ **THE ENFORCEMENT POINT: an exhaustive `match` over `ProtocolError`.**
+///
+/// A variant added to the enum has no arm here, so `cargo test -p
+/// entity-protocol` **fails to compile** until somebody writes one — and the
+/// panic message below tells them the other half of the job. This is what
+/// `every_variant_is_listed_here` only claimed to do; see [`every_variant`].
+///
+/// ⚠ **Do NOT add a `_ => ` arm.** The wildcard is the whole defect: it makes
+/// this function compile forever and turns the gate back into the one that
+/// passed while `PeerRevoked` was unlisted.
+fn variant_name(e: &E) -> &'static str {
+    match e {
+        E::HashMismatch => "HashMismatch",
+        E::GranteeMismatch => "GranteeMismatch",
+        E::ChainTooDeep => "ChainTooDeep",
+        E::NotLocalPeer => "NotLocalPeer",
+        E::MissingCapability => "MissingCapability",
+        E::MissingCapabilityEntity => "MissingCapabilityEntity",
+        E::CapabilityExpired => "CapabilityExpired",
+        E::CapabilityNotYetValid => "CapabilityNotYetValid",
+        E::PermissionDenied(_) => "PermissionDenied",
+        E::MissingField(_) => "MissingField",
+        E::MissingEntity(_) => "MissingEntity",
+        E::AttenuationViolation => "AttenuationViolation",
+        E::Invalid(_) => "Invalid",
+        E::CapabilityInvalid(_) => "CapabilityInvalid",
+        E::RequestExpired(_) => "RequestExpired",
+        E::UnresolvableGrantee => "UnresolvableGrantee",
+        E::CapabilityRevoked => "CapabilityRevoked",
+        E::UnsupportedContentHashFormat(_) => "UnsupportedContentHashFormat",
+        E::IncompatibleHashFormat => "IncompatibleHashFormat",
+        E::IncompatibleProtocol => "IncompatibleProtocol",
+        E::InvalidRequest(_) => "InvalidRequest",
+        E::UnsupportedKeyType(_) => "UnsupportedKeyType",
+        E::UnsupportedHashType(_) => "UnsupportedHashType",
+        E::CapabilityFormatCodeMismatch(_, _) => "CapabilityFormatCodeMismatch",
+        E::AuthenticationFailed(_) => "AuthenticationFailed",
+        E::IdentityMismatch(_) => "IdentityMismatch",
+        E::ConnectionError(_) => "ConnectionError",
+    }
+}
+
+/// The sweep's completeness control — now with teeth. The compiler guarantees
+/// [`variant_name`] covers every variant; this asserts that every **name** it
+/// can produce also appears in [`every_variant`], which is what the sweep
+/// iterates.
 #[test]
 fn every_variant_is_listed_here() {
+    use std::collections::BTreeSet;
+    let listed: BTreeSet<&str> = every_variant().iter().map(variant_name).collect();
+    assert_eq!(
+        listed.len(),
+        every_variant().len(),
+        "`every_variant()` constructs the same variant twice — {} entries, {} distinct: {:?}",
+        every_variant().len(),
+        listed.len(),
+        listed
+    );
     assert_eq!(
         every_variant().len(),
         // 30 → 29: `InvalidNonce` is DELETED (§4.7 *Retired*, 0.8.3.26 — the
         // session's binding `h` replaces the issued nonce, and a peer MUST NOT
         // emit the code). Removing a variant is breaking for the same reason
         // adding one is, and the count moving down is the gate recording that.
-        29,
-        "`ProtocolError` gained or lost a variant. Add it to `every_variant()` and \
-         update this count — the sweep above is only as wide as this list, and a \
-         variant missing from it is a variant nothing checks. (Adding a variant is \
-         also a BREAKING change: the enum is not `#[non_exhaustive]` and is matched \
-         exhaustively downstream.)"
+        //
+        // 29 → 27: four variants DELETED and one that was never listed
+        // accounted for (F159's sweep, `0.8.3.29`) — `MissingSignature`,
+        // `InvalidSignature` and `SignerMismatch` lost their only producer to
+        // F159, `PeerRevoked` lost its specification to revision 12's
+        // withdrawal of S-9 and had never been in this list at all. 29 − 3 = 26
+        // listed before, + 1 for the unlisted `PeerRevoked` = 27 in the enum,
+        // − 1 for deleting it = **27 arms in `variant_name`, 27 here**.
+        27,
+        "`ProtocolError` gained or lost a variant. Add it to `every_variant()` AND \
+         give it an arm in `variant_name` — the compiler already stopped you at the \
+         second, which is why you are reading this. The sweep above is only as wide \
+         as this list. (Changing the variant set is also a BREAKING change: the enum \
+         is not `#[non_exhaustive]` and is matched exhaustively downstream.)"
     );
 }

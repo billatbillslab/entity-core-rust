@@ -147,14 +147,23 @@ fn authenticate_declares_exactly_3_8s_members() {
 /// §3): `channel` names the binding the value came from, `declarations` is the
 /// content hash of the declaration the proof travels with.
 ///
-/// ⚠ **Optional HERE and REQUIRED of our own emissions**, which is the only
-/// shape that is honest during *emit first, enforce second* (F113): the wire
-/// member is genuinely absent on a proof from a peer built to the landed text,
-/// and a secure binding accepts one until the fold — while
-/// `session_proof::author` takes both as required parameters, so no
-/// construction of ours can omit either. `AGENTS.md`'s rule about `Option` on a
-/// required member is satisfied by the **builder**, not by this listing, and
-/// that split is deliberate.
+/// ⛔ **REQUIRED SINCE THE SWITCH, AND THE TRANSITION'S SPLIT IS CLOSED**
+/// (`0.8.3.29` §1.1). These were `optional` here while F113's *emit first,
+/// enforce second* window was open — the honest shape then, because a proof
+/// from a peer built to the landed text genuinely omitted them and a secure
+/// binding accepted it. §4.6 step 1 now refuses that proof **on every
+/// binding**, so the listing follows the wire.
+///
+/// ⚠ **The optionality outlived the wire change by one commit, and only go saw
+/// it.** `type_system_protocol_connect_session_proof_match` reported *field
+/// "channel": spec mismatch (local: primitive/string, remote:
+/// primitive/string?)* — `local` is go, `remote` is us — **after** our own
+/// `session_proof::verify` had been made to refuse the absence. Every
+/// `session_layer` row was green and this is a WARN, so no category total and
+/// nothing in this tree would ever have reported it. *A descriptor that lags
+/// its own wire is a divergence with no code path to find it* — third instance
+/// in this file, and the first where the lag was an OPTIONALITY rather than a
+/// missing member.
 ///
 /// ⭐ **This gate is why they are here at all.** K-1 and K-2 were built on the
 /// wire — every `session_layer` row green against go — and these two lines were
@@ -170,8 +179,8 @@ fn session_proof_declares_exactly_3_8s_members() {
             ("role", false),
             ("peer_id", false),
             ("binding", false),
-            ("channel", true),
-            ("declarations", true),
+            ("channel", false),
+            ("declarations", false),
         ],
     );
 }

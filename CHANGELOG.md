@@ -13,6 +13,206 @@ release. Published numbers are oracle-pinned and reproducible.
 
 Development lands on `dev`; `master` carries the last release.
 
+### Changed — `ENTITY-CORE-PROTOCOL` `0.8.3.29` is built whole: the switch is thrown, the boundary is cause-major, and member types exists
+
+**Breaking: yes.** A wire break with `0.8.3.26`, as the fold states, plus three refusal-pair
+changes and two Rust-API breaks named below.
+
+`0.8.3.29` is `0.8.3.27`'s fold, `0.8.3.28`'s re-read and the amendment's DRAFTs 2–4. All twelve
+items of its §1, its §2 (F159, built the round before) and keystone's G-K30-2.
+
+**Cross-impl evidence**, `entity-core-go`'s `validate-peer` against a live peer, A/B against this
+round's parent on a second port, both with operator grants provisioned:
+
+| | total | P | W | F | S |
+|---|---|---|---|---|---|
+| parent | 1723 | 1618 | 28 | 40 | 37 |
+| **this cut** | 1723 | **1636** | **27** | **23** | 37 |
+
+**17 failures closed, 0 new, 1 WARN closed.** The 23 remaining fail at **both** cuts and are all
+`EXTENSION-HISTORY` rows plus `w6_caller_cap_absent` — a surface this round did not touch.
+`session_layer` is **75 P / 0 F** (58 P / 17 F at the parent). ⚠ On a peer with no operator
+policy it reads 75 P / 5 F, and four of the five say *"the control failed, so the row is not
+driven"*; both numbers are real and the difference is policy, not conformance.
+
+**The switch (§3.3, §3.8, §4.6, §3a).** Every response is signed and names the envelope it
+answers; a session proof signs `channel` and `declarations`. On **every** binding — the
+transitional arms are **deleted, not defaulted**: `verify_response` loses its `require_signed`
+parameter and `session_proof::verify` its two `is_secure` guards, because a parameter with a safe
+default is one a future call site can still pass. A peer at `0.8.3.26` no longer interoperates.
+
+**Member types (§5.2's first step; §4.7 step 1a) did not exist here.** `execute.data`'s members
+were typed only as a side effect of field decoding, whose misses are silent and are not refusals:
+a wrongly-typed `uri` read as *absent*, a wrongly-typed `resource` read as *no resource at all*,
+and `targets: []`, `request_id: ""` and a `params` whose hash does not bind were all **admitted**.
+Now judged through every type the declaration names, with presence and the two stated minimums —
+and judging **only** §3.2's members, so an extension's member is never a core `400` (D-9).
+
+**The receive boundary is cause-major (§4.11, D-4/D-12).** Each cause runs over every entity and
+hash before the next. It was *entry*-major — one pass per `included` entry — so for a frame whose
+entry A fails the entity test and entry B is mis-keyed, **the sender chose the code** by choosing
+the entries. Within the format cause a malformed hash now wins over an unsupported one, in two
+sub-passes. The root's `content_hash` binding moves from `verify_request` (i.e. after member
+types) to the boundary, where §6.5 puts it — so a frame failing both now answers `400
+hash_mismatch` rather than `400 invalid_request`.
+
+**The order (§5.2 = §6.5's chain).** Resource admission (`400 invalid_path`) now precedes handler
+resolution (`404`), which precedes scope (`403`). The `handlers`-dimension check ran **above**
+`resolve_handler`, so a path with no handler that the caller's scope also did not cover answered
+`403 capability_denied` where the fold says `404`. And `once` moves below operation-existence: a
+`once: true` request on an unimplemented operation answered `501 once_unsupported` where the fold
+says `501 unsupported_operation` — the same status, the wrong code.
+
+**F157 — resource admission covers `exclude`, and nothing beyond three causes.** `exclude` was
+**not admitted at all**, which compounds with F156: an unmatchable exclude covers no target, so
+the request ran **wider than it asked to**. And admission over-refused in the other direction, by
+running `validate_absolute_path` on non-pattern targets — whose peer-id test the ruling says is
+not an admission rule, *because an entry may be a pattern*.
+
+**F156** — an unmatchable caller exclude narrows the effective set to empty, before any target is
+tested. Reachable only in-process, because admission now refuses the input from the wire.
+
+**Connect operations (§4.7 step 4; D-6/D-7/D-13).** A connect EXECUTE carrying `author`,
+`capability`, `audience`, `expires_at` or `once: true` is `400 invalid_request`, after step 2's
+`501` and step 3's `409`. **And the sender half was ours too:** the keepalive was always bare, but
+`Peer::execute` → `send_execute` authored anything it was given, connect path included — so our
+own `ping` through the general path drew `400` from our own peer the moment the receiving half
+landed. Fixed at `send_execute`, the one outbound authoring path.
+
+**D-10** — a `get` with no `resource` is checked on its prefix, **the root**. Ours checked
+`/{peer}/system/tree`, the handler's own pattern, so the omission was answered *differently* from
+`targets: [""]` — which §6.3 forbids in terms.
+
+**D-8** — a refusal that read no `request_id` carries `""`, never a minted `"unknown"`.
+
+**keystone G-K30-2** — a present `authenticate.grant` is the bare record `{token}` or `400
+invalid_request`. It was read **as absent**, which is go's own measured defect: an envelope-form
+grant established the session. The all-zero token is refused with it (G-I-3).
+
+**The handler grant's one declared absence** is narrowed to a compiled handler whose grant scope
+is empty; a bound grant that fails a check is `403 permission_denied` for every handler.
+
+#### Three codes, and one of them was defined in no specification
+
+- ⛔ **`invalid_resource_path` has no home in any spec** — grepped across
+  `entity-core-protocol/specs/` and `entity-system-architecture/`. It was the §6.5
+  resource-admission refusal here; §6.5 says that step is `400 invalid_path`, which is what it
+  emits now. **Third undefined code found in this tree in two days**, after `peer_revoked` and
+  `missing_signature`. Routed.
+- `WireError::RootHashMismatch` is a **new variant** on an enum matched exhaustively downstream —
+  breaking, and taken deliberately rather than folded into `IncludedKeyMismatch`, which carries
+  the same code and a different fact.
+- The §6.5 admission pair changes from `(400, invalid_resource_path)` to `(400, invalid_path)`,
+  and the two order moves change which of `(400 invalid_path | 404 handler_not_found | 403
+  capability_denied)` a request failing several of them receives.
+
+#### Three defects only the outside instrument could see
+
+Found by `validate-peer` after the twelve items were green here:
+
+- **Member types never ran on the pre-establishment `authenticate` (D-1).** The step was wired
+  into the post-`Established` dispatcher, so the one frame every session begins with was never
+  typed: a mistyped `audience` **established the session**. ⚠ No row we can write would have
+  caught it — our order harness drives an established session, which is what a harness holding a
+  connection can do.
+- **A response was ANSWERED.** Every §4.11 refusal site emitted a coded frame without asking what
+  the frame's root was, so a response-typed frame that failed the boundary drew an
+  EXECUTE_RESPONSE **back at its sender** — an amplifier, a loop between two peers, and forgeable
+  from either peer's address by a third party with no authority at all. Discarded and counted now
+  (`PeerShared::discarded_response_frames`).
+- **The session-proof type descriptor still published K-1/K-2 as optional**, one commit after the
+  wire was made to refuse their absence. go's descriptors are reflected from its wire structs and
+  ours are hand-written, so only its `type_system_*_match` sees the drift — as a **WARN**, while
+  every category reads green.
+
+#### One divergence from `entity-core-go`, routed rather than resolved
+
+`entity://{peer}/x` is a legitimate resource target (arch's ruling 24; `canonicalize` resolves
+it; a `deliver_token`'s `resources` scope is written that way), and the `//` in its scheme is not
+an empty segment. go's admission is a bare `strings.Contains(p, "//")`, so go refuses that form
+`400 invalid_path`. We strip the scheme first. One input, two answers. Measured, not foreseen:
+written without the strip, admission refused this seat's own cross-peer reactive push.
+
+#### Owed, and named rather than quietly skipped
+
+§4.0's `Close` rules are **unbuilt**: `503 session_closing` is referenced in three comments and
+emitted nowhere, and *"after sending `CLOSE`, a peer still delivers responses to its own
+requests"* (§4.0 *Close* (2)) has no code path. Found reading `0.8.3.27`'s *"also changed at this
+revision"* list against the tree, which is what go asked for. Not in §1's twelve, not built here.
+
+Gates: `core/peer/tests/fold_refusal_order.rs` (12 wire rows, every one driving an input that
+fails two steps), `core/protocol/src/member_types.rs` (7 unit rows with controls), three
+cause-order rows in `closed_wire_wrapper.rs`, `d10_an_absent_resource_answers_what_the_empty_target_answers`,
+`a_present_authenticate_grant_is_a_bare_record_or_400`,
+`an_unmatchable_caller_exclude_narrows_the_effective_set_to_empty`,
+`resource_admission_is_three_causes_over_both_members`. **Each was driven red by its own
+mutation**, and the mutations are named in the commits.
+
+### Fixed — a signature that does not verify no longer hides one that does (F159), and four error variants go with it
+
+**Breaking: yes**, in the public API. **On the wire it only removes refusals**, plus one code
+change named below.
+
+**Security.** `ENTITY-CORE-PROTOCOL` `0.8.3.29` §5.2 `signature_verifies`: *"true when **any**
+signature in `included` with this target **and** this signer verifies."* Every signature lookup
+in this tree returned a **single** candidate which the caller then verified alone, so anyone who
+can add to `included` — any party on the path over a binding that is not secure, the carrier of a
+carried request — planted a signature over an already-signed target and had the honest request,
+chain link, constituent or handshake **refused**. Nothing is accepted that was refused before:
+the only answer that changes is the attack's.
+
+- **It was live at nine sites, where the ruling names four.** The four: the request's own
+  signature, the single-sig chain link, the multi-sig constituent, the writer check. The five
+  found by sweeping the *locator* rather than the list: **§4.6 step 2's session proof** (an honest
+  `authenticate` answered `401`, before any session exists — the cheapest place the attack runs,
+  and the only one not behind an established session), **grant acceptance** (a correctly issued
+  reciprocal grant rejected, silently: the handshake completes carrying no authority), **the
+  `deliver_to` bundle** (the wrong signature *carried*, so the delivery dispatch refused an
+  authorized `deliver_to`), and **both extension helpers** — `EXTENSION-ATTESTATION` §4.2 and
+  `EXTENSION-QUORUM` §4.1, which read the envelope's `included` **before** the §3.5 tree slot and
+  so are attacker-writable at this seat.
+- **It was deterministic here, not intermittent.** `Envelope::included` is a `BTreeMap<Hash, _>`
+  iterated in content-hash order, so a decoy whose own hash sorts below the genuine signature wins
+  **every** time. The same input is a coin flip in an implementation with randomised map order.
+- **The fix is a return type, not a comparison.** `entity_entity::signatures_by_signer` and
+  `signatures_for_target` return `Vec`; `entity_handler::any_signature_verifies` is the one
+  predicate every named-signer check uses. **Removed from the public API:**
+  `entity_entity::find_signature_for_target`, `find_signature_by_signer`,
+  `Envelope::find_signature_for`, `entity_protocol::RevocationView::signature_for` (uncalled since
+  revision 14 moved the multi-granter count into §5.5 M4) and `IncludedLookup::find_signature`.
+- **`ProtocolError` loses four variants** — `MissingSignature`, `InvalidSignature`,
+  `SignerMismatch` (the chain link's three questions became one) and `PeerRevoked`. The enum is
+  not `#[non_exhaustive]` and is matched exhaustively downstream, so this is breaking.
+- **One wire code changes: a chain-link signature refusal is `403 capability_denied`**, per §5.2's
+  chain step. It was `403 missing_signature` or `403 invalid_signature` — **`missing_signature` is
+  defined in no specification**, and §3.3 names `invalid_signature` a superseded spelling
+  implementations *"should migrate"* off. `peer_revoked` is retired for the same reason: S-9
+  allocated it and **revision 12 withdrew S-9**, leaving the code with no definition and the
+  variant with no producer.
+- **Three gates widened, and each widening found something.** `status_code_vocabulary.rs` gained a
+  **sixth refusal carrier** — an error enum's own `wire_error_code` map, which is not a call site
+  and so was invisible to all five argument-position carriers; it surfaced 22 live wire codes,
+  seven of which join the freeze and one (`peer_revoked`) which is retired. Measured, not asserted:
+  with a `missing_signature` arm planted the scan reports `NEW: ["missing_signature"]`.
+  `authorization_path_codes.rs`'s completeness control compared a hand-written list's length to a
+  hand-written number — it could not see a variant added to the enum, and **two were missing**
+  (`PeerRevoked`, `RequestExpired`); it is now an exhaustive `match`, so the build fails until a
+  new variant is listed. `signature_lookup_sites.rs` is new: it fails on a re-introduced
+  `Option`-returning locator and on any reduction of a plural locator's result to one element.
+- **Rows.** `f159_any_verifying_signature.rs` drives all five verifying sites with **both** decoy
+  shapes (one by another signer, which defeats a by-target lookup; one naming the right signer that
+  does not verify, which defeats a by-signer lookup), asserts a decoy sorts *before* the genuine
+  signature so the row cannot pass vacuously, and keeps two fail-closed controls. Against a
+  first-match mutant: **five of seven red, the two controls green.**
+- **Two rows re-taken rather than ported.** `test_q1_phase2_references_only_wielding_*` pinned
+  `missing_signature` to tell *refused at the chain walk* from *refused as a missing capability* —
+  a distinction the collapsed code can no longer carry, so the instrument moved to the walk's own
+  refusal sentence, and traced (not assumed) to the step each of its two inputs now reaches.
+- **One pre-existing flake fixed at its cause.** `c10_minted_under_is_never_presented.rs` read the
+  clock once per token, so a millisecond tick between building a root and its child made the
+  child's `expires_at` outlive its parent's — a widening, so the chain failed attenuation. The row
+  it broke was a **positive control**.
+
 ### Changed in ways that can break an existing caller — a response names the ENVELOPE, and a frame's wrapper is closed
 
 **Breaking: yes**, on the wire and in the public API.

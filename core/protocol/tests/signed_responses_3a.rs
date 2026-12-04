@@ -103,7 +103,7 @@ fn a_signed_response_naming_its_request_is_accepted() {
     let k = kp(2);
     let request = Hash::compute("system/protocol/execute", b"mine");
     let (env, identity, _) = signed(&k, Some(request), 200);
-    entity_protocol::verify_response(&env, &identity, request, true)
+    entity_protocol::verify_response(&env, &identity, request)
         .expect("signed by the peer we asked, naming the request we sent");
 }
 
@@ -123,7 +123,7 @@ fn a_response_signed_by_another_key_or_over_other_bytes_is_discarded() {
     let (env, _, _) = signed(&imposter, Some(request), 200);
     let our_identity = ours.peer_entity().unwrap();
     assert_eq!(
-        entity_protocol::verify_response(&env, &our_identity, request, true),
+        entity_protocol::verify_response(&env, &our_identity, request),
         Err(ResponseRejection::BadSignature),
         "a response from another key is not an answer from the peer we asked"
     );
@@ -134,7 +134,7 @@ fn a_response_signed_by_another_key_or_over_other_bytes_is_discarded() {
     let (other, _, _) = signed(&ours, Some(request), 500);
     env.included = other.included.clone();
     assert_eq!(
-        entity_protocol::verify_response(&env, &identity, request, true),
+        entity_protocol::verify_response(&env, &identity, request),
         Err(ResponseRejection::BadSignature),
         "a signature whose target is another response does not cover this one"
     );
@@ -150,51 +150,62 @@ fn a_signed_response_naming_another_request_is_discarded() {
     let (env, identity, _) = signed(&k, Some(answered), 200);
     let mine = Hash::compute("system/protocol/execute", b"mine");
     assert_eq!(
-        entity_protocol::verify_response(&env, &identity, mine, true),
+        entity_protocol::verify_response(&env, &identity, mine),
         Err(ResponseRejection::WrongRequest),
         "`request` must name the request THIS caller sent — correlation by `request_id` \
          alone cannot tell two authors on one session apart (§6.11 (b))"
     );
 }
 
-/// ⭐ **EMIT FIRST, ENFORCE SECOND — the one transitional case** (F113).
+/// ⛔ **THE SWITCH IS THROWN: A RESPONSE CARRYING NEITHER FIELD IS DISCARDED,
+/// AND THE BINDING IS NOT AN INPUT `[MUST]`** (`0.8.3.29` §1.1).
 ///
-/// A response carrying **neither** field is what a peer built to the landed
-/// §3.3 sends. Over a secure binding a caller still hears it until the fold;
-/// over a binding that is not secure it does not, because nothing protects it
-/// there and no peer runs such a binding without §3a (channel §4.4 rule 5).
+/// ⚠ **RE-TAKEN, NOT PORTED, and the old row is the reason the rule needs one.**
+/// This was `a_response_with_neither_field_follows_the_binding`, and it asserted
+/// F113's *emit first, enforce second* transition in both directions — `Ok(())`
+/// over a secure binding, `Unsigned` over one that is not. The fold **withdraws**
+/// the first of those, so porting the row under a new name would have left a
+/// withdrawn rule under test and reading green. `AGENTS.md`: *re-take a moved or
+/// withdrawn check's rows; do not port them.*
+///
+/// ⭐ **The instrument is now the SIGNATURE, not an assertion.** The transition
+/// was a `bool` parameter, and what pins the off arm shut is that there is no
+/// longer a parameter to pass — a row asserting *"`false` also refuses"* cannot
+/// be written, because `false` cannot be expressed. That is the enforcement
+/// point, and it is why the parameter was deleted rather than defaulted to
+/// `true`: a defaulted parameter is one a future call site can still pass.
 #[test]
-fn a_response_with_neither_field_follows_the_binding() {
+fn a_response_with_neither_field_is_discarded_on_every_binding() {
     let k = kp(6);
     let identity = k.peer_entity().unwrap();
     let mine = Hash::compute("system/protocol/execute", b"mine");
-    // The landed shape: built, not signed, no `request`.
+    // The pre-fold shape: built, not signed, no `request`. A peer at
+    // `0.8.3.26` sends exactly this, and it no longer interoperates.
     let landed = entity_protocol::build_execute_response("r-1", 200, result_entity()).unwrap();
 
     assert_eq!(
-        entity_protocol::verify_response(&landed, &identity, mine, false),
-        Ok(()),
-        "over a secure binding, until the fold: the channel protects it and the sender \
-         is conformant to the landed text"
-    );
-    assert_eq!(
-        entity_protocol::verify_response(&landed, &identity, mine, true),
+        entity_protocol::verify_response(&landed, &identity, mine),
         Err(ResponseRejection::Unsigned),
-        "over a binding that is not secure, from the first build"
+        "a response carrying neither a signature nor `request` is discarded — there is no \
+         binding on which it is heard, and the request stays outstanding to its deadline"
     );
 }
 
-/// ⛔ **A response carrying EITHER field is held to BOTH, on every binding,
-/// always** — otherwise a party on the path strips one and gets the other
-/// unchecked.
+/// ⛔ **A response carrying EITHER field is held to BOTH** — otherwise a party
+/// on the path strips one and gets the other unchecked.
+///
+/// ⚠ **This row OUTLIVES the transition it was named for.** It was
+/// `carrying_one_field_does_not_buy_the_transition_for_the_other`, and the
+/// transition is gone; the rule it drives is not, because *neither* and *one of
+/// two* are still different inputs and only the first was ever heard.
 #[test]
-fn carrying_one_field_does_not_buy_the_transition_for_the_other() {
+fn carrying_one_field_still_requires_the_other() {
     let k = kp(7);
     let identity = k.peer_entity().unwrap();
     let mine = Hash::compute("system/protocol/execute", b"mine");
 
-    // `request` present, signature absent — and `require_signed` false, i.e.
-    // the secure-binding transition. It must STILL be refused.
+    // `request` present, signature absent. Refused as `BadSignature` — the
+    // sender built §3a, so both halves are owed.
     let plain = entity_protocol::build_execute_response("r-1", 200, result_entity()).unwrap();
     let with_request_unsigned = {
         let signed_env =
@@ -209,10 +220,9 @@ fn carrying_one_field_does_not_buy_the_transition_for_the_other() {
         e
     };
     assert_eq!(
-        entity_protocol::verify_response(&with_request_unsigned, &identity, mine, false),
+        entity_protocol::verify_response(&with_request_unsigned, &identity, mine),
         Err(ResponseRejection::BadSignature),
-        "the transition is for a response carrying NEITHER field. One present means the \
-         sender built §3a, so both are required"
+        "one field present means the sender built §3a, so both are required"
     );
 }
 
@@ -244,7 +254,7 @@ fn a_signed_refusal_naming_no_request_ends_nothing() {
     let (env, identity, _) = signed(&k, None, 400);
     let mine = Hash::compute("system/protocol/execute", b"mine");
     assert_eq!(
-        entity_protocol::verify_response(&env, &identity, mine, true),
+        entity_protocol::verify_response(&env, &identity, mine),
         Err(ResponseRejection::NoName),
         "signed and naming no request: DISCARDED. The request stays outstanding and fails \
          as `recv_timeout` if nothing valid arrives (DRAFT 6 §3a)"
@@ -262,7 +272,7 @@ fn a_signed_refusal_naming_no_request_ends_nothing() {
     for status in [400u32, 401, 403, 500, 503] {
         let (refusal, id, _) = signed(&k, None, status);
         assert_eq!(
-            entity_protocol::verify_response(&refusal, &id, mine, true),
+            entity_protocol::verify_response(&refusal, &id, mine),
             Err(ResponseRejection::NoName),
             "status {status}: a no-name refusal ends nothing at ANY status. The deleted \
              id-only arm fired on `status >= 400`, so that is the shape this pins against"

@@ -445,17 +445,56 @@ impl AuthenticateData {
                 }
                 Some("hash_formats") => hash_formats = Some(str_array(v)),
                 Some("key_types") => key_types = Some(str_array(v)),
-                // A bare map `{token: system/hash}` — see the field's note. A
-                // malformed one reads as absent: `grant` is optional, and the
-                // responder's own grant does not depend on it.
+                // ⛔ **`grant` IS A BARE RECORD `{token}`, AND A PRESENT ONE
+                // THAT IS NOT IS `400 invalid_request` `[MUST]`** (§3.8;
+                // `ENTITY-NATIVE-TYPE-SYSTEM` §2.8: *a named `type_ref` is
+                // never wrapped*; keystone G-K30-2, go `-18-c` §5).
+                //
+                // ⛔ **IT READ AS ABSENT, WHICH IS GO'S OWN MEASURED DEFECT AT
+                // THIS SEAT.** The old arm said *"a malformed one reads as
+                // absent: `grant` is optional, and the responder's own grant
+                // does not depend on it."* That is the inverse-shaped half of
+                // what keystone found across five servers: four accepted
+                // **only** the envelope form, and go *"read an envelope as no
+                // grant, and the session established."* So did this. An
+                // initiator that writes `{type, data, content_hash}` is
+                // non-conformant, and answering it *as if it had asked for
+                // nothing* establishes a session on a declaration neither end
+                // agrees about.
+                //
+                // ⚠ **`optional: true` is about ABSENCE, not about garbage.**
+                // §4.7 step 4 is explicit: *"a field the connect type declares
+                // without `optional: true` absent, **or any declared field not
+                // of its declared type**"*. The second clause covers an
+                // optional field that is present, and an envelope wrapper is
+                // not a `system/capability/grant`.
+                //
+                // ⛔ **A ZERO `token` IS NOT A WELL-FORMED REFERENCE EITHER**
+                // (§3.9; go's `session_amend_zero_authenticate_grant_token_400`,
+                // G-I-3): it names no entity at any peer, and admitting it is
+                // the same *read it as nothing* move one level down.
                 Some("grant") => {
-                    grant = v.as_map().and_then(|m| {
-                        m.iter().find_map(|(gk, gv)| {
-                            (gk.as_text() == Some("token"))
-                                .then(|| gv.as_bytes().and_then(|b| Hash::from_bytes(b).ok()))
-                                .flatten()
+                    let token = v
+                        .as_map()
+                        .and_then(|m| {
+                            m.iter()
+                                .find(|(gk, _)| gk.as_text() == Some("token"))
+                                .map(|(_, gv)| gv)
                         })
-                    });
+                        .and_then(|gv| gv.as_bytes())
+                        .and_then(|b| Hash::from_bytes(b).ok())
+                        .ok_or(ProtocolError::InvalidRequest(
+                            "authenticate.grant is present and is not a `system/capability/grant`: \
+                             it is a bare record `{token: system/hash}`, never an entity \
+                             wrapper (§3.8, NTS §2.8; §4.7 step 4)",
+                        ))?;
+                    if token == Hash::zero() {
+                        return Err(ProtocolError::InvalidRequest(
+                            "authenticate.grant.token is the all-zero hash, which references \
+                             no entity at any peer (§3.9; §4.7 step 4)",
+                        ));
+                    }
+                    grant = Some(token);
                 }
                 _ => {}
             }
@@ -1837,6 +1876,11 @@ mod connect_error_contract_tests {
         /// The format the `authenticate` entity is authored under. The floor is
         /// correct (§4.5a item 1b).
         format: u8,
+        /// **§4.4's optional `grant` axis** (keystone G-K30-2). `None` emits no
+        /// key, which is what this seat's own initiator does; a `Some` emits
+        /// the value verbatim, so a row can write the envelope form or a zero
+        /// token.
+        grant: Option<entity_ecf::Value>,
     }
 
     impl<'a> Authenticate<'a> {
@@ -1856,6 +1900,7 @@ mod connect_error_contract_tests {
                 hash_formats: vec!["ecfv1-sha256".to_string()],
                 key_types: vec!["ed25519".to_string(), "ed448".to_string()],
                 format: FMT,
+                grant: None,
             }
         }
 
@@ -1894,6 +1939,9 @@ mod connect_error_contract_tests {
                     entity_ecf::text("key_types"),
                     entity_ecf::Value::Array(self.key_types.iter().map(entity_ecf::text).collect()),
                 ));
+            }
+            if let Some(ref g) = self.grant {
+                entries.push((entity_ecf::text("grant"), g.clone()));
             }
             Entity::new_with_format(
                 TYPE_AUTHENTICATE,
@@ -2025,32 +2073,64 @@ mod connect_error_contract_tests {
         );
     }
 
-    /// ⭐ **EMIT FIRST, ENFORCE SECOND — the transition, and the row that says
-    /// what we currently accept** (DRAFT 4 §3, go A-79; the sibling's §3a shares
-    /// this one trigger).
+    /// ⛔ **THE FOLD LANDED AND THE TOLERANCE IS INVERTED: OVER `ecs` TOO, A
+    /// PROOF WITH NEITHER MEMBER IS `401` `[MUST]`** (§4.6 step 1 as folded —
+    /// *"A proof with no `channel` or no `declarations` fails this step, on every
+    /// binding"*; `0.8.3.29` §1.1).
     ///
-    /// Over a **secure** binding a proof with neither member is accepted **until
-    /// the fold**: it is what a peer built to the landed `0.8.3.26` text sends,
-    /// and *"an absent field cannot be stripped from a signed proof by a party
-    /// on the path, so accepting it admits only a peer built to the landed
-    /// text."*
+    /// ⭐ **The dated tolerance paid for itself, and that is worth one line.**
+    /// This row was `over_ecs_a_proof_with_neither_member_is_still_accepted_until_the_fold`,
+    /// written as a single test whose comment said *"at the fold it flips to a
+    /// refusal, and it is written as one test so the flip is one edit with one
+    /// name — rather than a silence that nobody finds."* The fold landed, the
+    /// row went red on the first run, and the flip was that one edit. A
+    /// transition expressed as a **tolerated-`Ok` assertion** is findable; the
+    /// same transition expressed as a missing row is not.
     ///
-    /// ⚠ **This row is a dated tolerance, not an invariant.** At the fold it
-    /// flips to a refusal, and it is written as one test so the flip is one
-    /// edit with one name — rather than a silence that nobody finds.
+    /// ⚠ **Both members are driven, separately, because `verify` has two arms**
+    /// and one `None` arm left behind would pass a row that only varies the
+    /// other.
     #[test]
-    fn over_ecs_a_proof_with_neither_member_is_still_accepted_until_the_fold() {
+    fn over_ecs_a_proof_with_neither_member_is_401_since_the_fold() {
         let remote = kp(9);
+
+        // Neither member: the shape a peer at `0.8.3.26` sends.
         let mut a = Authenticate::good(&remote);
         a.proof_channel = None;
         a.proof_declarations = Declarations::Absent;
-        let mut conn = responder();
+        let conn = responder();
         assert_eq!(conn.channel, crate::channel::CHANNEL_ECS);
-        conn.process_authenticate(&a.envelope()).expect(
-            "until the fold, a secure binding accepts a proof built to the landed text. \
-             When the fold lands, this expectation inverts — and K-1/K-2's mismatch rows \
-             above already hold today",
+        assert_eq!(
+            pair_for(&a.envelope()),
+            (401, "authentication_failed".to_string()),
+            "a secure binding no longer excuses an absent K-1/K-2: the wire break is \
+             deliberate and a `0.8.3.26` peer does not interoperate"
         );
+
+        // K-1 alone absent, over `ecs`.
+        let mut a = Authenticate::good(&remote);
+        a.proof_channel = None;
+        assert_eq!(
+            pair_for(&a.envelope()),
+            (401, "authentication_failed".to_string()),
+            "K-1 absent over a secure binding is refused too"
+        );
+
+        // K-2 alone absent, over `ecs`.
+        let mut a = Authenticate::good(&remote);
+        a.proof_declarations = Declarations::Absent;
+        assert_eq!(
+            pair_for(&a.envelope()),
+            (401, "authentication_failed".to_string()),
+            "K-2 absent over a secure binding is refused too"
+        );
+
+        // ⭐ **The control**: over `ecs`, a proof carrying both members still
+        // authenticates — so the three rows above measure absence and not the
+        // switch having broken the handshake outright.
+        let mut conn = responder();
+        conn.process_authenticate(&Authenticate::good(&remote).envelope())
+            .expect("control: with K-1 and K-2 present, an `ecs` session authenticates");
     }
 
     /// ⛔ **OVER A BINDING THAT IS NOT SECURE, ABSENCE IS REFUSED FROM THE
@@ -2095,6 +2175,95 @@ mod connect_error_contract_tests {
         a.proof_channel = Some(crate::channel::CHANNEL_PLAIN.to_string());
         conn.process_authenticate(&a.envelope())
             .expect("control: with K-1 and K-2 present, a `plain` session authenticates");
+    }
+
+    /// ⛔ **keystone G-K30-2 — `authenticate.grant` IS A BARE RECORD
+    /// `{token}`, AND A PRESENT ONE THAT IS NOT IS `400 invalid_request`
+    /// `[MUST]`** (§3.8; NTS §2.8 *a named `type_ref` is never wrapped*;
+    /// §4.7 step 4).
+    ///
+    /// ⛔ **MEASURED HERE AS GO'S OWN DEFECT.** `AuthenticateData::from_entity`
+    /// read a malformed `grant` **as absent**, with the comment *"`grant` is
+    /// optional, and the responder's own grant does not depend on it"* — so an
+    /// envelope-form `grant` established a session, which is exactly what
+    /// keystone found at go (*"an envelope decoded to a zero token, go read it
+    /// as no grant, and the session established"*). `optional: true` is about
+    /// **absence**: §4.7 step 4 refuses *"any declared field not of its
+    /// declared type"*, and a present-but-wrong field is that.
+    ///
+    /// ⚠ **Four shapes, because *read it as nothing* has four doors**: the
+    /// envelope wrapper, a map with no `token`, a `token` that is not a
+    /// `system/hash`, and the all-zero token (go's
+    /// `session_amend_zero_authenticate_grant_token_400`, G-I-3).
+    #[test]
+    fn a_present_authenticate_grant_is_a_bare_record_or_400() {
+        let remote = kp(2);
+        let token = Hash::compute("system/capability", b"a token");
+
+        let shapes: Vec<(&str, entity_ecf::Value)> = vec![
+            (
+                "the ENVELOPE form — the one four of keystone's five servers took",
+                entity_ecf::Value::Map(vec![
+                    (
+                        entity_ecf::text("content_hash"),
+                        entity_ecf::Value::Bytes(token.to_bytes().to_vec()),
+                    ),
+                    (entity_ecf::text("data"), entity_ecf::Value::Map(vec![])),
+                    (
+                        entity_ecf::text("type"),
+                        entity_ecf::text("system/capability/grant"),
+                    ),
+                ]),
+            ),
+            (
+                "a map with no `token`",
+                entity_ecf::Value::Map(vec![(
+                    entity_ecf::text("capability"),
+                    entity_ecf::Value::Bytes(token.to_bytes().to_vec()),
+                )]),
+            ),
+            (
+                "a `token` that is not a `system/hash`",
+                entity_ecf::Value::Map(vec![(
+                    entity_ecf::text("token"),
+                    entity_ecf::text(token.to_string()),
+                )]),
+            ),
+            (
+                "the ALL-ZERO token, which references no entity at any peer (G-I-3)",
+                entity_ecf::Value::Map(vec![(
+                    entity_ecf::text("token"),
+                    entity_ecf::Value::Bytes(Hash::zero().to_bytes().to_vec()),
+                )]),
+            ),
+        ];
+        for (why, shape) in shapes {
+            let mut a = Authenticate::good(&remote);
+            a.grant = Some(shape);
+            assert_eq!(
+                pair_for(&a.envelope()),
+                (400, "invalid_request".to_string()),
+                "{why}: a present `grant` that is not `{{token: system/hash}}` is refused                  at §4.7 step 4, never read as absent"
+            );
+        }
+
+        // ⭐ **Two controls, and both are needed.** The first: a well-formed
+        // bare record establishes — otherwise this row passes against a peer
+        // that refuses every `grant`. The second: NO `grant` key establishes —
+        // which is what this seat's own initiator sends, so a row that only
+        // drove refusals could have broken our own handshake.
+        let mut a = Authenticate::good(&remote);
+        a.grant = Some(entity_ecf::Value::Map(vec![(
+            entity_ecf::text("token"),
+            entity_ecf::Value::Bytes(token.to_bytes().to_vec()),
+        )]));
+        let mut conn = responder();
+        conn.process_authenticate(&a.envelope())
+            .expect("control: a bare record `{token}` is the declared shape");
+
+        let mut conn = responder();
+        conn.process_authenticate(&Authenticate::good(&remote).envelope())
+            .expect("control: an absent `grant` is absent — `optional: true` means this");
     }
 
     /// §4.7's proof-signature row — an `authenticate` whose proof signature does
@@ -3409,4 +3578,56 @@ mod connect_refusal_order_tests {
             );
         }
     }
+}
+
+/// ⛔ **§4.7 STEP 4 ON A CONNECT EXECUTE: IT CARRIES NONE OF `author`,
+/// `capability`, `audience`, `expires_at`, AND NO `once: true` `[MUST]`**
+/// (`0.8.3.29`; D-6, D-7, D-13; §4.2a is the sender's half).
+///
+/// > *"Each binds a request to an author, and a connect operation has no author
+/// > and no signature, so on one they are claims nobody signed; honouring one
+/// > and ignoring it answer one input two ways."*
+///
+/// ⛔ **IT RUNS AFTER STEP 2's `501` AND STEP 3's `409`, AND THAT ORDERING IS
+/// THE RULE'S OWN SENTENCE:** *"Because this step follows steps 2 and 3, an
+/// unimplemented operation is still `501` and a second `authenticate` still
+/// `409`, whatever these members hold."* So this is called **below** the
+/// unimplemented-operation refusal and below the state arms, never above them.
+///
+/// ⚠ **`once: false` is not refused** — it is the same request as no `once`
+/// (§3.2, §4.2b), on a connect operation as anywhere else. Only `once: true`
+/// is a claim, and on a frame with no author it has no record key either
+/// (§4.2b item 1).
+///
+/// ⚠ **`audience` is in the list, which is the part that does not follow from
+/// the others.** §4.2a requires `audience` *with `author`*, so a reader could
+/// conclude an `audience` alone is harmless. It is not: it is a claim about the
+/// receiver on a frame nobody signed, and go served one as the session's own
+/// until D-6 was built.
+pub fn connect_execute_member_refusal(
+    fields: &crate::ExecuteFields,
+) -> Option<crate::carried::StepRefusal> {
+    let offending = if fields.author.is_some() {
+        "author"
+    } else if fields.capability.is_some() {
+        "capability"
+    } else if fields.audience.is_some() {
+        "audience"
+    } else if fields.expires_at.is_some() {
+        "expires_at"
+    } else if fields.once == Some(true) {
+        "once: true"
+    } else {
+        return None;
+    };
+    Some((
+        400,
+        "invalid_request",
+        format!(
+            "a connect EXECUTE carries none of `author`, `capability`, `audience`, \
+             `expires_at` and no `once: true`, and this one carries `{offending}` — it is \
+             the session's own operation, with no author and no signature, so each of \
+             those is a claim nobody signed (§4.2a, §4.7 step 4; 0.8.3.29)"
+        ),
+    ))
 }

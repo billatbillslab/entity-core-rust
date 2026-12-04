@@ -17,10 +17,10 @@ use std::collections::BTreeMap;
 // off-wasm.
 
 use entity_capability::{CapabilityToken, Granter};
-use entity_crypto::{verify_for_key_type, KeyType};
+use entity_crypto::KeyType;
 use entity_entity::{Entity, Envelope};
 use entity_hash::{invariant_signature_path, Hash};
-use entity_types::{PeerData, SignatureData, TYPE_CAP_TOKEN, TYPE_PEER};
+use entity_types::{PeerData, TYPE_CAP_TOKEN, TYPE_PEER};
 use thiserror::Error;
 
 use crate::ProtocolError;
@@ -28,32 +28,24 @@ use crate::ProtocolError;
 /// Max capability chain depth (§5.5).
 pub const MAX_CHAIN_DEPTH: u64 = 64;
 
-/// Verify a signature against a signer's `system/peer` data, dispatching the
-/// algorithm on the signer's `key_type` (v7.67 Phase 2 — MATRIX-M2). Returns
-/// `true` iff the `key_type` is allocated, the public-key length matches the
-/// scheme, and the signature checks out. Used by the chain-walk sites that
-/// `continue` on failure.
-fn peer_data_sig_ok(id: &PeerData, message: &[u8], signature: &[u8]) -> bool {
-    match KeyType::from_label(&id.key_type) {
-        Ok(kt) => verify_for_key_type(kt, &id.public_key, message, signature).is_ok(),
-        Err(_) => false,
-    }
-}
-
-/// Strict variant of [`peer_data_sig_ok`] for sites that propagate a typed
-/// error rather than skipping. Maps an unallocated `key_type` to
-/// [`ProtocolError::Invalid`] and a bad signature to
-/// [`ProtocolError::InvalidSignature`].
-fn verify_peer_data_sig(
-    id: &PeerData,
-    message: &[u8],
-    signature: &[u8],
-) -> Result<(), ProtocolError> {
-    let kt =
-        KeyType::from_label(&id.key_type).map_err(|e| ProtocolError::Invalid(e.to_string()))?;
-    verify_for_key_type(kt, &id.public_key, message, signature)
-        .map_err(|_| ProtocolError::InvalidSignature)
-}
+// ⛔ **`peer_data_sig_ok` AND `verify_peer_data_sig` ARE DELETED, AND THEIR
+// ABSENCE IS AN ENFORCEMENT POINT** (F159, `0.8.3.29`).
+//
+// They were *"verify THIS signature against this signer's key"* — one
+// skipping on failure, one propagating a typed error — and between them they
+// served every named-signer check in this file: the request's own signature,
+// each single-sig chain link, each multi-sig constituent, the writer check.
+// Under F159 none of those questions can be asked about a single signature any
+// more, so both helpers lost their last caller the moment the four sites moved
+// to `entity_handler::any_signature_verifies`.
+//
+// ⭐ **Keeping either one would be keeping the loaded gun on the table.** A
+// `fn(&PeerData, &[u8], &[u8]) -> bool` in the chain verifier's own module is
+// what a future site reaches for, and the call looks correct at every call
+// site — that is the whole reason F159 survived four revisions of review in
+// three implementations. The one-signature primitive still exists where it
+// belongs: `entity_handler::signature_verifies`, beside the bind choke point,
+// documented as *not* the rule a verifier applies.
 
 /// Verified request data extracted during verification.
 #[derive(Debug)]
@@ -287,21 +279,22 @@ pub fn verify_request_judging(
 
     // 3. Find and verify signature. §5.2 step-2 is authentication (401),
     //    distinct from the step-3+ capability-chain signature checks (403).
-    let sig_entity = envelope.find_signature_for(&execute.content_hash).ok_or(
-        ProtocolError::AuthenticationFailed("missing execute signature"),
-    )?;
-
-    let sig_data = SignatureData::from_entity(sig_entity)
-        .map_err(|e| ProtocolError::Invalid(e.to_string()))?;
-
-    // Signer must match author
-    if sig_data.signer != author_hash {
-        return Err(ProtocolError::AuthenticationFailed(
-            "execute signer does not match author",
-        ));
-    }
-
-    // 4. Verify author identity exists and signature is valid
+    //
+    // ⛔ **ANY signature over the root BY THE AUTHOR that verifies suffices
+    // `[MUST]`** (F159 / D-5, `0.8.3.29`): *"other signatures over the root
+    // are ignored. First-match would let a third party deny an honest request
+    // on a channel that is not secure by adding any signature over its root,
+    // and no guarantee rests on the channel (§4.0)."*
+    //
+    // ⚠ **The identity is resolved BEFORE the signature now, and the order is
+    // forced rather than chosen.** The predicate needs the author's key to
+    // answer at all, so *"is there a signature"* and *"does it verify"* stop
+    // being separable questions — which is the point: a signature by someone
+    // else is no longer an input that can produce any answer.
+    //
+    // The two refusals that remain are both `401`: an author we cannot resolve
+    // or type, and no verifying signature by that author. `400` stays for an
+    // unallocated `key_type` — malformed, not unauthenticated.
     let author_entity =
         envelope
             .find_included(&author_hash)
@@ -316,19 +309,27 @@ pub fn verify_request_judging(
     let author_identity =
         PeerData::from_entity(author_entity).map_err(|e| ProtocolError::Invalid(e.to_string()))?;
 
-    verify_peer_data_sig(
+    // ⚠ **An unallocated `key_type` keeps its `400`, and it is checked here
+    // rather than inferred from the predicate's `false`.**
+    // `any_signature_verifies` answers one bit, so an unverifiable key type
+    // and a forged signature would collapse into one `401` — where
+    // `verify_peer_data_sig` separated them (`Invalid` → `400`,
+    // `InvalidSignature` → the `401` mapping below). The predicate is
+    // fail-closed either way; this keeps the two remedies apart, which is the
+    // same rule F159 itself turns on.
+    KeyType::from_label(&author_identity.key_type)
+        .map_err(|e| ProtocolError::Invalid(e.to_string()))?;
+
+    if !entity_handler::any_signature_verifies(
+        envelope.included.values(),
+        &execute.content_hash,
+        &author_hash,
         &author_identity,
-        &execute.content_hash.to_bytes(),
-        &sig_data.signature,
-    )
-    .map_err(|e| match e {
-        // §5.2 step-2 EXECUTE-signature failure is authentication (401).
-        // An unallocated key_type stays `Invalid` (→400, malformed).
-        ProtocolError::InvalidSignature => {
-            ProtocolError::AuthenticationFailed("invalid execute signature")
-        }
-        other => other,
-    })?;
+    ) {
+        return Err(ProtocolError::AuthenticationFailed(
+            "no signature over the request's root by its author verifies (§5.2 step 2)",
+        ));
+    }
 
     // ── §5.2, THE AUTHOR'S DEADLINE — after the signature, before the chain ──
     //
@@ -1015,41 +1016,26 @@ pub trait RevocationView {
 
     // ⛔ **`withdrawn` is DELETED with withdrawals** (revision 12).
 
-    /// `signer`'s signature over `target`, if this view can find one.
-    ///
-    /// ⛔ **The default reads the §3.5 invariant pointer, and that is NOT
-    /// enough on the dispatch path — which is a live defect this method
-    /// exists to fix.**
-    ///
-    /// §6.5's signature ingest runs **after** `verify_request`, so on a peer's
-    /// *first* request under a multi-granter root **none of the constituents'
-    /// signatures are bound yet** — they are still only in `included`. The
-    /// count came out below `threshold` and a **valid, fully-signed K-of-N
-    /// capability was refused**. (The refusal used to be `403
-    /// capability_revoked`, because the count sat inside `is_revoked`; revision
-    /// 14 moved the count out, so the same gap now presents at chain
-    /// verification instead. **The resolution defect is identical and so is the
-    /// fix.**) Measured by `entity-core-go`'s
-    /// `multisig.valid_2of3_peer_signed_accepted` (*"peer rejected a VALID
-    /// 2-of-3 multi-sig cap it co-signed — fail-closed on multi-granter
-    /// rather than a genuine K-of-N implementation"*), which took five more
-    /// multisig rows down with it because each uses that root as its positive
-    /// control.
-    ///
-    /// ⚠ **A fail-closed default is still a defect when the state it reads is
-    /// merely not there YET.** Ordering made the check vacuous in the
-    /// refusing direction, and the symptom — a 403 on a good capability —
-    /// reads as a strictness bug rather than as a resolution gap.
-    ///
-    /// An implementor whose `resolve` reaches an envelope's `included`
-    /// overrides this to look there too.
-    fn signature_for(&self, target: &Hash, signer: &Hash) -> Option<Entity> {
-        let identity = self.resolve(signer)?;
-        let peer = PeerData::from_entity(&identity).ok()?;
-        let signer_pid = peer.canonical_peer_id()?;
-        let sig_hash = self.locate(&entity_hash::invariant_signature_path(&signer_pid, target))?;
-        self.resolve(&sig_hash)
-    }
+    // ⛔ **`signature_for` IS DELETED, AND IT HAD NO CALLER — F159's sweep is
+    // what found that out** (`0.8.3.29`).
+    //
+    // It was this trait's answer to *"did this signer sign that"*, with an
+    // override in `core/peer` that read the envelope's `included` and then the
+    // §3.5 pointer. **Revision 14 moved the multi-granter signature count out
+    // of `is_revoked` into landed §5.5 M4**, and M4 runs inside
+    // `verify_capability_chain_structure`, which holds `included` directly and
+    // takes the pointer through `LocalPeer::signature_for` instead. Nothing
+    // has called the view's method since. The override, its doc, and
+    // `IncludedLookup::find_signature` beneath it went with it.
+    //
+    // ⚠ **It read as the enforcement point for a rule it was not enforcing**,
+    // which is why it is named here rather than quietly removed: a first-match
+    // lookup on a **public trait**, carrying the longest doc comment in the
+    // file about why its resolution order mattered, is exactly what a reader
+    // auditing F159 would check and then believe they had covered the view
+    // path. *A dead override is indistinguishable from a live one at the
+    // definition site*, and the thing that distinguished them was asking who
+    // calls it.
 }
 
 /// §5.1 `is_revoked` — **a chain is revoked if ANY link is `[MUST]`**
@@ -1244,18 +1230,6 @@ where
                 if !multi.signers.iter().any(|s| s == identity) {
                     continue;
                 }
-                let sig = match entity_entity::find_signature_by_signer(
-                    included.values(),
-                    &entity.content_hash,
-                    identity,
-                ) {
-                    Some(s) => s,
-                    None => continue,
-                };
-                let sig_data = match SignatureData::from_entity(sig) {
-                    Ok(s) => s,
-                    Err(_) => continue,
-                };
                 let writer_identity_entity = match resolve(identity) {
                     Some(e) => e,
                     None => continue,
@@ -1264,10 +1238,17 @@ where
                     Ok(i) => i,
                     Err(_) => continue,
                 };
-                if peer_data_sig_ok(
+                // ⛔ **ANY signature over this link BY THE WRITER that verifies
+                // `[MUST]`** (M7, F159, `0.8.3.29`). First-match by signer let
+                // a planted non-verifying signature naming the writer answer
+                // *"did not participate"* about a constituent who did — and
+                // the caller mapping turns that into `403
+                // embedded_cap_unauthorized` on an honest install.
+                if entity_handler::any_signature_verifies(
+                    included.values(),
+                    &entity.content_hash,
+                    identity,
                     &writer_identity,
-                    &entity.content_hash.to_bytes(),
-                    &sig_data.signature,
                 ) {
                     found = true;
                     break;
@@ -1600,25 +1581,69 @@ pub fn verify_capability_chain_structure(
         match &fields.granter {
             // ---------- Single-sig path (V7 §5.5, unchanged) ----------
             Granter::Single(granter_id) => {
-                let sig =
-                    entity_entity::find_signature_for_target(included.values(), &current_hash)
-                        .ok_or(ProtocolError::MissingSignature)?;
-                let sig_data = SignatureData::from_entity(sig)
-                    .map_err(|e| ProtocolError::Invalid(e.to_string()))?;
-                if sig_data.signer != *granter_id {
-                    return Err(ProtocolError::SignerMismatch);
-                }
-
                 let granter_entity = included
                     .get(granter_id)
                     .ok_or(ProtocolError::MissingEntity("granter identity"))?;
                 let granter_identity = PeerData::from_entity(granter_entity)
                     .map_err(|e| ProtocolError::Invalid(e.to_string()))?;
-                verify_peer_data_sig(
+
+                // ⛔ **ANY signature over this link BY ITS GRANTER that
+                // verifies suffices `[MUST]`** (§5.5 single-sig path, F159,
+                // `0.8.3.29`). The lookup was by **target alone** and then
+                // compared the signer, so a signature over the link by anybody
+                // — which anyone who can add to `included` can supply, and
+                // `included` is outside the signed root — refused an honest
+                // chain outright.
+                //
+                // ⛔ **ONE REFUSAL, `403 capability_denied` — and THREE
+                // `ProtocolError` variants are deleted with the three
+                // questions it replaces `[MUST]`** (§5.2's chain step: *"the
+                // chain: … linkage, signatures, attenuation and caveats … 403
+                // `capability_denied`"*; §5.5's verdict is `DENY`).
+                //
+                // What stood here asked three separable questions and had a
+                // variant for each — `MissingSignature` (no signature for this
+                // target), `SignerMismatch` (its signer is not the granter),
+                // `InvalidSignature` (it does not verify). Under F159 the
+                // middle one is not a refusal at all, and the other two are
+                // one question asked of a *set*: does any signature by the
+                // granter verify.
+                //
+                // ⚠ **TWO OF THOSE VARIANTS WERE EMITTING CODES WITH NO SPEC
+                // HOME, on a live wire path, for as long as they have
+                // existed.** `missing_signature` is defined in **no**
+                // specification; `invalid_signature` is named in §3.3 as *"the
+                // pre-v7.61 spelling … superseded by `authentication_failed`;
+                // impls emitting `invalid_signature` … should migrate"* and
+                // again in the `handshake_failed` / `unknown_operation`
+                // minted-synonym list. The connect path migrated (see
+                // `connect.rs`'s two mutation notes, which assert that
+                // *restoring* either variant there fails); the **chain** path
+                // never did.
+                //
+                // ⚠ **`status_code_vocabulary.rs` could not see either one**,
+                // and that is the ratified *"a gate is only as wide as the
+                // shapes in it"* lesson landing a second time on the same
+                // file: it scans four **call-site carriers**
+                // (`error_entity(`, `bad_request(`, `error_message:`, the
+                // refusal tuple), and `ProtocolError::wire_error_code`'s own
+                // map is a **fifth** — a `code` that reaches the wire without
+                // ever appearing as an argument at a call site. The scan now
+                // reads it; see that file's `enum_codes` half.
+                KeyType::from_label(&granter_identity.key_type)
+                    .map_err(|e| ProtocolError::Invalid(e.to_string()))?;
+                if !entity_handler::any_signature_verifies(
+                    included.values(),
+                    &current_hash,
+                    granter_id,
                     &granter_identity,
-                    &current_hash.to_bytes(),
-                    &sig_data.signature,
-                )?;
+                ) {
+                    return Err(ProtocolError::CapabilityInvalid(
+                        "no signature over this chain link by its granter verifies (§5.5 \
+                         single-sig path; any verifying signature suffices, F159)"
+                            .into(),
+                    ));
+                }
 
                 if i + 1 < chain.len() {
                     let (parent_entity, parent_fields) = &chain[i + 1];
@@ -1761,38 +1786,39 @@ pub fn verify_capability_chain_structure(
                         Ok(i) => i,
                         Err(_) => continue,
                     };
-                    // ⛔ **`included` FIRST, THEN THE §3.5 INVARIANT POINTER** —
-                    // see `LocalPeer::signature_for`. A signature the request
-                    // could not have carried (the local peer's own, over a
-                    // client-built root) lives only at the pointer, and reading
-                    // `included` alone made every 2-of-3 root this peer
-                    // co-signed fall short of `threshold`.
+                    // ⛔ **`included` AND THE §3.5 INVARIANT POINTER, and every
+                    // candidate from both `[MUST]`** (F159, `0.8.3.29`). A
+                    // signature the request could not have carried (the local
+                    // peer's own, over a client-built root) lives only at the
+                    // pointer, and reading `included` alone made every 2-of-3
+                    // root this peer co-signed fall short of `threshold` — see
+                    // `LocalPeer::signature_for`.
                     //
-                    // ⚠ **The order matters and `included` stays first.** Both
-                    // are verified below against the signer's key, so neither is
-                    // trusted for being present — but a request's own carriage
-                    // is the fresher statement, and preferring the durable one
-                    // would make a rebound pointer outrank the bytes in hand.
-                    let from_pointer = local
+                    // ⭐ **The ORDER between the two is no longer a question,
+                    // and F159 is what dissolved it.** This used to read
+                    // `included` first *and take that one*, with a note
+                    // explaining why the fresher statement should outrank the
+                    // durable one. Under *any candidate that verifies* there is
+                    // nothing left to prefer: a non-verifying signature in
+                    // `included` no longer suppresses a verified binding at the
+                    // pointer, which is exactly the suppression S-10 closed at
+                    // the write side and this closes at the read side.
+                    //
+                    // ⚠ **A planted signature naming a constituent used to
+                    // remove that constituent from the count** — first-match by
+                    // signer, then verify, then `continue`. Below `threshold`
+                    // the root is `403 capability_denied`, so the attack is a
+                    // denial that reads as a grant still being assembled.
+                    let from_pointer: Vec<Entity> = local
                         .signature_for
-                        .and_then(|f| f(&current_hash, candidate));
-                    let sig_data = match entity_entity::find_signature_by_signer(
-                        included.values(),
+                        .and_then(|f| f(&current_hash, candidate))
+                        .into_iter()
+                        .collect();
+                    if !entity_handler::any_signature_verifies(
+                        included.values().chain(from_pointer.iter()),
                         &current_hash,
                         candidate,
-                    )
-                    .cloned()
-                    .or(from_pointer)
-                    .as_ref()
-                    .map(SignatureData::from_entity)
-                    {
-                        Some(Ok(s)) => s,
-                        _ => continue,
-                    };
-                    if !peer_data_sig_ok(
                         &candidate_identity,
-                        &current_hash.to_bytes(),
-                        &sig_data.signature,
                     ) {
                         continue;
                     }

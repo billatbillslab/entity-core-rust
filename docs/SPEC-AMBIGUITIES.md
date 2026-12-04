@@ -13,6 +13,67 @@ passage, what is unclear, and the interim implementation choice (if any).
 
 ---
 
+## CORE §6.5 / §1.4 — does `entity://{peer}/x` carry an empty segment at resource admission?
+
+> **OPEN, routed 2026-10-18 (go `G-18-1`). Interim choice: the scheme is stripped before the
+> empty-segment test, so the `entity://` form is ADMITTED.**
+
+`0.8.3.29` F157 makes §6.5's resource admission exactly three causes over each entry of
+`targets` **and** `exclude`, judged as written: a null byte, an **empty segment**, or a form that
+canonicalizes to `NEVER_MATCH`. Nothing else.
+
+**The ambiguity is whether an entry's scheme is in scope for the empty-segment test.**
+`entity://{peer}/x` is a legitimate resource target — arch's ruling 24 (the entry above) makes
+it and `/{peer}/x` the same address, `canonicalize` resolves it, and a `deliver_token`'s
+`resources` scope is written in exactly that form. But `entity://` contains `//`.
+
+- **`entity-core-rust`** strips the `entity://` prefix before the test, so the form is admitted
+  and goes on to be resolved by `canonicalize` as ruling 24 requires.
+- **`entity-core-go`**'s `inadmissibleResourcePath` is a bare `strings.Contains(p, "//")`
+  (`core/protocol/execute.go` at `13352ad`), so the same entry is `400 invalid_path`.
+
+**One input, two answers, and both readings are defensible from the text** — §1.4's path rules
+are about path segments, and a scheme is not a segment; but F157 says *as written*, and as
+written there is a `//` in it.
+
+⭐ **Measured rather than foreseen, which is why it is filed rather than argued.** Written
+without the strip, admission refused this seat's own cross-peer reactive push —
+`follow_payload_delivers_reactively_cross_peer` and two sibling SDK rows went red naming the
+*delivery*, not the path, because the subscription machinery addresses `system/sdk/subs/{id}` in
+the `entity://` form. A seat whose own internals never write that form would not notice either
+answer.
+
+**What a ruling needs to say:** whether the empty-segment cause is evaluated on the entry's
+**path portion** (our reading) or on its raw bytes (go's). If go's, ruling 24's `entity://`
+targets become inexpressible in a `resource`, and `deliver_token` scopes have to be rewritten in
+the absolute form — which is a wider change than it looks.
+
+Gate either way: `resource_admission_is_three_causes_over_both_members`
+(`core/capability/src/lib.rs`), whose admitted list names this form explicitly.
+
+## CORE §6.5 — `invalid_resource_path` is defined in no specification
+
+> **FILED 2026-10-18 as code hygiene, not a question (go `G-18-2`). RESOLVED HERE: the code is
+> deleted and §6.5's `invalid_path` emitted instead.**
+
+Our §6.5 resource-admission refusal emitted `400 invalid_resource_path`. **That spelling has no
+home in any specification** — grepped by subject across `entity-core-protocol/specs/` and
+`entity-system-architecture/`, both at their 2026-10-18 tips. §6.5's own text says the step is
+`400 invalid_path`.
+
+`AGENTS.md`'s rule is that *every `code` we emit owes a definition in a specification* (§3.3's
+Default-code force). This is the **third** undefined code found in this tree in two days, after
+`peer_revoked` (allocated by S-9, which revision 12 withdrew — the variant outlived its
+definition) and `missing_signature`. All three were ours; none was reported by any gate until the
+gate was widened to look.
+
+⚠ **Recorded here because the pattern is the finding, not the code.** The vocabulary gate
+(`status_code_vocabulary.rs`) freezes the spellings this tree emits, and it caught the *removal*
+— it printed `GONE: ["invalid_resource_path"]` and demanded a reason. What it cannot do is tell a
+frozen spelling that has a definition from one that never had one: the freeze records what we
+emit, not what the specs define. **A code-hygiene gate that reads only our own tree cannot answer
+"is this defined anywhere", and that is the check still owed.**
+
 ## CAPABILITY §5.5 / SUBSCRIPTION §4.2 — `entity://` deliver_uri vs capability-scope canonicalization
 
 > **RULED 2026-07-16 — arch ruling 24. RESOLVED; the core half is fixed
