@@ -29,8 +29,8 @@ use entity_hash::Hash;
 use entity_store::{ContentStore, LocationIndex};
 
 use crate::peer_status::{
-    PeerStatusData, PEER_STATUS_DISCONNECTED, PEER_STATUS_REASON_KEEPALIVE_MISS,
-    PEER_STATUS_REASON_TRANSPORT_ERROR, PEER_STATUS_SUSPECT,
+    PeerStatusData, PEER_STATUS_CONNECTED, PEER_STATUS_DISCONNECTED,
+    PEER_STATUS_REASON_KEEPALIVE_MISS, PEER_STATUS_REASON_TRANSPORT_ERROR, PEER_STATUS_SUSPECT,
 };
 use crate::remote::RemoteEndpoint;
 use crate::PeerShared;
@@ -127,6 +127,76 @@ pub(crate) async fn read_peer_status(
         return Ok(None);
     };
     Ok(PeerStatusData::from_entity(&entity).ok())
+}
+
+/// ⛔ **K-76: NO SESSION SURVIVES THE PROCESS THAT HELD IT, SO NO LIVENESS
+/// RECORD SAYS ONE DID.** Run once per start, before any listener binds or any
+/// dial can run, and before the subscription engine loads (so it fans out to
+/// nobody — interim, routed to arch).
+///
+/// - **`system/connection/*` is removed** (§3.13, 0.8.3.27): *"It is never
+///   persisted: a peer holds no `system/connection` entry at boot — a crash is
+///   a failure for which no close runs."*
+/// - **A `connected` or `suspect` status becomes `disconnected`**, with no
+///   `connection` (§3.13: *"absent when no session with the peer is live"*) and
+///   no `reason` (§2.11 has no restart row, and coining one is protocol design;
+///   `reason` is OPTIONAL). `failing_since` is KEPT where an episode was open —
+///   §2.2.1's restart resume reads it — and otherwise opens at this start, the
+///   first instant the failure is observed. `last_seen` is kept: it is evidence
+///   from before the crash, and still true.
+///
+/// The status rule is a GAP, not a reading: §3.13 says nothing of a status at
+/// boot (`docs/SPEC-AMBIGUITIES.md`), and GUIDE-OPERATIONAL-STATE §9 step 3
+/// (informative) is the only text that says *mark them disconnected*.
+/// browser-rust measured 10 of 12 records `connected` across ~19 days of
+/// killed hosts, and built a *Requests* view on them.
+///
+/// ⛔ **A record this peer cannot list, read or rewrite FAILS THE START**: a
+/// `connected` left standing is the defect this exists to end, and a peer that
+/// cannot clear it is not one whose liveness records can be believed.
+pub(crate) async fn sweep_liveness_at_boot(
+    content_store: &dyn ContentStore,
+    pipeline: &dyn entity_store::WritePipeline,
+    local_peer_id: &str,
+) -> Result<(), entity_store::StoreError> {
+    let connections = format!(
+        "/{}/{}/",
+        local_peer_id,
+        crate::connection_state::TYPE_CONNECTION
+    );
+    for entry in entity_store::scan_all(pipeline, &connections).await? {
+        let (_, cascade) = pipeline
+            .remove_async(&entry.path, entity_store::ExecutionContext::default())
+            .await;
+        entity_handler::refused_as_store_error(&cascade, &entry.path)?;
+    }
+
+    let statuses = format!("/{}/system/peer/status/", local_peer_id);
+    let now = now_ms();
+    for entry in entity_store::scan_all(pipeline, &statuses).await? {
+        let Some(entity) = content_store.load(&entry.hash).await? else {
+            continue;
+        };
+        let Ok(was) = PeerStatusData::from_entity(&entity) else {
+            // Not a record this peer wrote in a shape it can read: not ours to
+            // rewrite, and nothing here can say what it claimed.
+            tracing::warn!(path = %entry.path, "boot sweep: undecodable peer-status left as it is");
+            continue;
+        };
+        if was.status != PEER_STATUS_CONNECTED && was.status != PEER_STATUS_SUSPECT {
+            continue;
+        }
+        let mut data = PeerStatusData::bare(was.peer_id.clone(), PEER_STATUS_DISCONNECTED);
+        data.failing_since = Some(was.failing_since.unwrap_or(now));
+        data.last_seen = was.last_seen;
+        let hash = content_store.put(data.to_entity())?;
+        let cascade = pipeline
+            .set_async(&entry.path, hash, entity_store::ExecutionContext::default())
+            .await;
+        entity_handler::refused_as_store_error(&cascade, &entry.path)?;
+        tracing::debug!(path = %entry.path, was = %was.status, "boot sweep: no session survived the restart");
+    }
+    Ok(())
 }
 
 /// The §A6.5 `failing_since` stamp for a demotion write (rulings 7/8):

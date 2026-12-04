@@ -6,8 +6,8 @@
 //! Narrowing a policy entry (`configure`) ends nothing already issued. A token
 //! minted under the old entry is honoured until it expires — `request` step 4:
 //! *the entry's `ttl_ms` is the withdrawal latency for tokens already issued* —
-//! and a handshake's lifetime is `HANDSHAKE_TOKEN_TTL_MS`, a day, unless the
-//! entry sets one. Ending it is `revoke`: one marker per token, after which the
+//! and a handshake token's lifetime is its entry's `ttl_ms`, or none (§4.4), so
+//! without one it is honoured indefinitely. Ending it is `revoke`: one marker per token, after which the
 //! handshake and `connect:renew` refuse to hand that token back and mint fresh
 //! under the policy as it now stands.
 //!

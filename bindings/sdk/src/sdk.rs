@@ -3819,15 +3819,39 @@ impl PeerContext {
         handler: impl Into<String>,
         operation: impl Into<String>,
         params: Entity,
-        mut opts: entity_handler::ExecuteOptions,
+        opts: entity_handler::ExecuteOptions,
         carry: Vec<Hash>,
     ) -> impl std::future::Future<Output = Result<entity_handler::HandlerResult, SdkError>> + 'static
+    {
+        self.execute_carrying_found(
+            handler,
+            operation,
+            params,
+            opts,
+            std::future::ready(Ok(carry)),
+        )
+    }
+
+    /// [`Self::execute_carrying`], for a caller that must READ to learn what
+    /// to carry — compute's `install`, whose literal capabilities sit in the
+    /// stored subgraph rather than in params. `find` runs first.
+    pub(crate) fn execute_carrying_found<F>(
+        &self,
+        handler: impl Into<String>,
+        operation: impl Into<String>,
+        params: Entity,
+        mut opts: entity_handler::ExecuteOptions,
+        find: F,
+    ) -> impl std::future::Future<Output = Result<entity_handler::HandlerResult, SdkError>> + 'static
+    where
+        F: std::future::Future<Output = Result<Vec<Hash>, SdkError>> + 'static,
     {
         let shared = self.shared.clone();
         let owner_cap = self.owner_self_cap.clone();
         let handler = handler.into();
         let operation = operation.into();
         async move {
+            let carry = find.await?;
             // ⛔ **Each capability is carried WITH ITS CHAIN** (`-41-B` G7,
             // E2): the receiver walks an embedded capability's chain from
             // what the request carries and nothing else, so a leaf carried

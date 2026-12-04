@@ -16,7 +16,9 @@ Development lands on `dev`; `master` carries the last release.
 This section is the net change from `0.10.0` to the next release. Each item is stated once, in its final
 form. An item whose effect was later undone is not listed.
 
-The release is built to `ENTITY-CORE-PROTOCOL` 0.8.3.33 (with its post-0.8.3.33 proposals through 0.8.3.40, which removes `once`) and `EXTENSION-ROLE` 2.9. **It does not
+The protocol text this release implements is `ENTITY-CORE-PROTOCOL` 0.8.4 (`specs/ENTITY-CORE-PROTOCOL.md`, sha256
+`79f84bb1b76d3e05dfbba9690b745bda845f9965eab1fa6cb2d9e35157548668`), and `EXTENSION-ROLE` 2.9. 0.8.4 is a
+wire break with 0.8.3 despite its patch-level number; the protocol's own changelog says what moved. **It does not
 interoperate with 0.10.0 on the wire**: the connection handshake changed (see
 [Session and handshake](#session-and-handshake)).
 
@@ -133,6 +135,11 @@ Each line links to the area that describes it. Every item there carries **Breaki
   ([Relay](#relay-and-handshake-advertisement))
 - **Published type descriptors:** ten added, three removed, several changed.
   ([Descriptors](#published-type-descriptors))
+- **Liveness records:** a starting peer rewrites every `connected`/`suspect` peer status as `disconnected`
+  and removes every `system/connection` entry; a closed session's record is removed, never rewritten
+  `closed`. ([Changed](#changed-in-ways-that-can-break-an-existing-caller))
+- **Network:** overlapping `maintain-peer` calls for one peer answer as one-at-a-time calls; a waiter on a
+  failed first connection is `502`, not `200`. ([Changed](#changed-in-ways-that-can-break-an-existing-caller))
 
 ### Upgrade notes
 
@@ -219,6 +226,29 @@ session with no byte whatever it is, an `authenticate` included, because neither
 invalid_request` with no `request`. On an established session nothing changes. **The declared nesting
 bound is 64**, §4.10(d)'s recommended default, counted over array, map and tag heads with the outermost
 item at depth 1; it was an undeclared 128. API: `entity_wire::is_nesting_bound_error` (new).
+
+**Breaking: yes. A responder enforces the pre-authentication bounds of `ENTITY-CORE-PROTOCOL` §4.10 (e)
+to (h), and a refused `authenticate` is drained before the transport closes.** Before, none of the four was
+enforced. Each one now ends the session with no byte:
+- **(g):** more than 64 KiB received before establishment. The count runs from the session's first byte, the
+  channel binding's exchange included, through the end of the first `authenticate` and the protection after
+  it in the unit its binding reads whole. That unit is the transport message under `ecs` and `plain` and the
+  TLS record under `tls13`. What that unit carries after the `authenticate` is not counted.
+- **(f):** no `authenticate` read within 10 s of accept.
+- **(e):** more than 256 sessions whose initiator is not yet authenticated. The oldest is dropped.
+- **(h):** more than 1000 handshakes begun in one second, or more than 200 from one source (an IPv4 address,
+  or an IPv6 /64). A `connect:renew` counts against the same bound, and past it is answered `429
+  rate_limited`.
+
+Until the `authenticate` is decided, a responder holds no input past that unit.
+
+A refused `authenticate` is answered, then the responder sends `CLOSE`, then it reads and discards. The drain
+ends at the initiator's `CLOSE`, at the transport's end, at a message that fails to open, or when (e) drops the
+session. **A refused session ends within 10 s of the decision to refuse it**, the refusal's write and the
+`CLOSE`'s included, so an initiator that never reads cannot hold it open. Before, the transport closed right after the `CLOSE` with the initiator's input
+unread, and over TCP the reset that followed could destroy the refusal. API: `entity_peer::preauth` (new: the
+declared bounds, `PreauthGauge`, `PreauthSlots`, `HandshakeRate`, `source_key`); `PeerShared::preauth_slots`
+and `PeerShared::handshake_rate` (new public fields).
 
 - **The wire surface is authored under the connection's negotiated hash format, not the peer's home format**
   (`ENTITY-CORE-PROTOCOL` §4.5a items 1 and 1b). A SHA-384 peer that negotiates down to SHA-256 now hashes
@@ -674,6 +704,11 @@ past `expires_at` plus its clock-skew allowance, at start and every ten minutes;
 
 #### Fixed
 
+- **A handshake token minted under the floor alone carries no `expires_at`, and one minted under a policy
+  entry carries exactly that entry's `ttl_ms`, `default` included** (core §4.4). The floor's token expired
+  after 24 hours, and a `default` entry's token was capped at 24 hours or given one when it set no `ttl_ms`;
+  both followed a draft rule the specification did not adopt. A live entry's own `expires_at` still caps
+  the token. `entity_capability::HANDSHAKE_TOKEN_TTL_MS` is kept and no longer sets any lifetime.
 - **A capability that is held and does not decode is refused, never passed unjudged.** A subscription's
   `deliver_token` that does not decode is the `capability_denied` rejection (its expiry check was skipped
   and the notification delivered), and a handler grant whose `minted_under` link does not decode is `403
@@ -1356,6 +1391,12 @@ handler or installing a subgraph admits no node by itself.
 
 ### SDK and bindings
 
+- **`ComputeOps::install` carries the chain of every literal capability in the subgraph it installs**
+  (`GUIDE-CAPABILITIES` §8.5). The responder reads such a capability's chain from the request alone, and the
+  SDK sent none, so installing any subgraph whose `compute/apply` names a literal capability failed `404
+  chain_unreachable`. The Godot and shell `compute install` paths call it and are fixed with it. The SDK's
+  `compute` feature now depends on `entity-compute` directly.
+
 #### Breaking
 
 **Breaking: yes.**
@@ -1491,6 +1532,23 @@ tree: read it as the correction, not as a late addition.
 An empty `pattern` and a `pattern` that is not text were treated as absent, and the handler was installed at
 the resource's pattern. Both are now `400 manifest_pattern_mismatch`, and nothing is installed. A null
 `pattern` is absent.
+
+**A peer's start leaves no liveness record claiming a live session** (core §3.13). Before it accepts a
+connection, a starting peer rewrites every `system/peer/status` entry reading `connected` or `suspect` as
+`disconnected`, with no `connection` and no `reason`; an open failure episode's `failing_since` is kept, and
+otherwise set to the start. It removes every `system/connection` entry. A peer that was killed, rather than
+shut down, used to restart with its old `connected` records standing, sometimes for weeks. A store that
+cannot list, read or rewrite these records now fails `build()`. **A closed or failed session's
+`system/connection` record is removed**, no longer rewritten with status `closed`: §3.13 keeps no record of
+a closed session, and `CONNECTION_STATUS_CLOSED` is no longer written. A reader that looked for `closed`
+finds no record.
+
+**Overlapping `maintain-peer` calls for one peer answer as if made one at a time** (EXTENSION-NETWORK
+§4.1). Calls that waited on a first connection that failed answered `200` naming a session that had just
+been dropped, and left a retry continuation bound; they now answer `502 connection_failed` and leave
+nothing. Calls that connect together install one set of lifecycle subscriptions and answer one
+`session_id`. A continuation graph that survived a restart counts as an existing relationship. A first
+call to an unreachable peer is `502`, as before.
 
 **A published file is gone.** `conformance/vectors-v1.cbor` has been in every release
 since `v0.8.0` and is **not** in this one. The corpus it carried was superseded and

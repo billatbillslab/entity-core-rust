@@ -1123,33 +1123,41 @@ that while the note stands the cache is not a "means" at all** — whether a pee
 decides whether an `authenticate` is refused, which is wire-observable, so two conformant
 peers disagree about admission on the same bytes.
 
-### The scoping: a stranger's authority expires, a named key's is its entry's
+### The scoping: a handshake mint's lifetime is its entry's, and the floor sets none
 
-Rev 9's *"every handshake mint carries `expires_at`"* was correct about free identities and
-wrong about everyone else. **Landed §6.9a.2 makes the handshake's policy grant the only path
-by which a remote peer receives authority over this peer's namespace** — so expiring it
-expired the operator's own remote authority, and with it every durable installation made
-over the wire: `EXTENSION-CONTINUATION` §4.2's cross-peer dispatch chains,
-`EXTENSION-COMPUTE` §7.2's installation grants, `EXTENSION-ROLE` §5.1/§5.3's remotely
-derived tokens.
+⛔ **WITHDRAWN AND RAN HERE ANYWAY (found 2026-12-01, go `R-30q-1`).** Rev 10's split — *a key
+no entry names expires at this peer's own value; `default` gets the lesser of its `ttl_ms` and
+ours* — **did not survive the fold.** Rev 15 S-6 says only *"What the floor alone grants is
+minted as landed §4.4 says"*, and landed §4.4 (0.8.3.26) reads: *"A token the handshake or
+`renew` mints under a policy entry — `default` included — carries that entry's `ttl_ms` …;
+with no `ttl_ms`, no `expires_at`. … What the floor alone grants is minted as above."* go and
+py minted no `expires_at` for a floor-only key; we minted 24 h for **eight weeks**, every row
+green, because our rows pinned the revision rather than the fold. **The bound on a stranger's
+records is §5.1's record drop (*"SHOULD drop first those a holder can re-establish by itself,
+such as a handshake token"*), not a lifetime.** Lesson, same as the K-1 retirement: **a
+revision's rule is not the fold's; re-read the folded sentence before trusting a row that
+cites a rev.**
+
+Rev 9's *"every handshake mint carries `expires_at`"* broke durable remote authority —
+**landed §6.9a.2 makes the handshake's policy grant the only path by which a remote peer
+receives authority over this peer's namespace** — so expiring it expired the operator's own
+remote authority, and with it every durable installation made over the wire:
+`EXTENSION-CONTINUATION` §4.2's cross-peer dispatch chains, `EXTENSION-COMPUTE` §7.2's
+installation grants, `EXTENSION-ROLE` §5.1/§5.3's remotely derived tokens.
 
 ⛔ **This is the R-1 class again, in the temporal direction**: a rule that narrows what
 *persists* breaks every reader that resolved it, each failing **later** and **closed**, naming
 something else. The first class was *stops persisting*; this one is *stops lasting*. Ask it of
 any lifetime change: **what did somebody root in this, and does that thing outlive it?**
 
-The shape, in `connection.rs::handshake_mint_expiry`:
+The shape, in `connection.rs::handshake_mint_expiry` (since go `R-30q-1`):
 
 | matched | `ttl_ms` | `expires_at` |
 |---|---|---|
-| an entry **naming** the key | set | `created_at + ttl_ms` |
-| an entry **naming** the key | absent | **none** — durable, deliberately |
-| `default` only | set | min(entry's, this peer's) |
-| `default` only | absent | this peer's |
-| nothing | — | this peer's |
+| any entry, `default` included | set | `created_at + ttl_ms`, capped by a **live** entry's `expires_at` (C-9) |
+| any entry, `default` included | absent | **none** |
+| nothing (the floor alone) | — | **none** |
 
-- **`default` names nobody**, so it can never confer the durable tier however it is written.
-  A mint that treats the fallback as a named entry hands every stranger a non-expiring token.
 - **The §6.5 (b) reciprocal mint is a handshake mint.** Ours used one fixed lifetime for
   everyone, so the same key got two different lifetimes depending on who dialled.
 - ⚠ **R3a reuse must check the lifetime policy gives NOW, both directions.** Without the
@@ -2205,6 +2213,17 @@ nothing a caller can choose to learn, and stays.
 (red with the own-identity read skipped), `an_uncarried_chain_link_at_install_is_unreachable_whatever_the_store_holds`
 (held, held-unreadable, not held → one pair). **Grep before removing any store read:** every caller of the function
 (is a SENDER leaning on it?), and every key the read takes (is it a caller's hash or ours?).
+
+**The third sender, missed by the first sweep (2026-12-02, go `-02-a` §2 on `GUIDE-CAPABILITIES` §8.5).**
+`ComputeOps::install` sent no `included` at all, and the compute responder walks each static literal
+`compute/apply.capability`'s chain from `included` only — so every install of a subgraph naming one was `404
+chain_unreachable` at our own responder for two days. The first sweep went by the capability **in params**
+(`follow`, continuation's `dispatch_capability`); compute's sits **in the stored subgraph**, so a grep for
+params-carried capabilities could not find it. **Ask of every sender: where does the responder find the capability
+it walks — params, the subgraph, a stored record — and does the sender read the same place?** Fix: the SDK runs the
+responder's own audit walk (`compute::static_literal_capabilities`, `audit_subgraph_with`) and carries through
+`execute_carrying_found`. Row `compute::tests::install_carries_a_literal_capabilitys_chain`, red with exactly that
+pair when the carry is emptied; it runs in the `make godot` lane, where `compute` is on.
 
 ## ⛔ A write scope commits what its body wrote even when the body returns `Err` — a multi-write step owes its own order and undo (R-29c-2, 2026-11-30)
 

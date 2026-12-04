@@ -593,3 +593,20 @@ witness it.** Grep: `cfg(not(target_arch = "wasm32"))` on an `impl Drop`.
 body removed, 2026-11-30). ⚠ **Not covered:** a browser run. No lane runs `entity-peer` under wasm; browser-rust's
 socket count is the measurement. `server.rs`'s wasm accept tasks still have no stop ("live until Worker
 termination"). That is the inbound side, not measured.
+
+## ⛔ A deadline that starts after a write does not bound the write: the peer that never reads controls it (2026-12-03, R-03a-1)
+
+*Candidate (first occurrence).* A refused `authenticate` was answered by an untimed `write_frame`, and the refusal
+deadline (`REFUSAL_DRAIN_DEADLINE`) started inside `preauth::close_refused`, after it. An initiator that never reads
+fills the send path, the write never returns, and the session (and a slot of §4.10(e)) is held without end. 0.8.4
+§4.2 counts the deadline from no later than the decision, *"the refusal's write and the `CLOSE`'s included"*. **Every
+row was green, because every row's transport buffered the refusal**: a refusal and a `CLOSE` never fill a TCP or
+64 KiB duplex buffer. Fix: the refusal frame is an argument of `close_refused`, written inside its `within`, with the
+clock read at the decision. **When a phase is bounded, list its awaits and ask which one the counterparty can stall —
+a write is one.** Grep: `write_frame(` in `connection::handle_connection` not inside `preauth::within` or
+`close_refused`.
+
+**Enforcement:** `a_refused_session_ends_when_the_initiator_never_reads`
+(`core/peer/tests/the_pre_authentication_bounds_and_the_refusal_drain.rs`), over a writer that stops taking bytes
+after the first frame; red with the fix reverted (2026-12-03). ⚠ **Not covered:** the same shape on an established
+session's writer task (its own bounds, not §4.2's).

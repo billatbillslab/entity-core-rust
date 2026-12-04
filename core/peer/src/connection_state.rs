@@ -10,7 +10,8 @@
 //! **Write discipline** is §3.13's write-on-transition: `active` at
 //! establishment (dialer side — the responder holds no dialable address
 //! for the remote and records nothing, same as a §6.11(b) reentry
-//! binding), `closed` at the demotion/eviction seams — never
+//! binding), REMOVED at the demotion/eviction seams and at boot
+//! (0.8.3.27: never persisted, none kept for a closed session) — never
 //! per-activity. The `system/peer/status` entity references this one
 //! via its `connection` path field (dialer-side writes only).
 
@@ -26,7 +27,9 @@ pub const CONNECTION_STATUS_ACTIVE: &str = "active";
 /// Graceful shutdown in progress (§3.13 enum) — reserved; no Rust
 /// write-site emits it yet.
 pub const CONNECTION_STATUS_DRAINING: &str = "draining";
-/// The connection is gone — closed or failed (§3.13 enum).
+/// ⚠ **No longer written, and no longer in §3.13's enum** (0.8.3.27): a closed
+/// session's record is removed (`mark_connection_closed`). Kept because it is
+/// public.
 pub const CONNECTION_STATUS_CLOSED: &str = "closed";
 
 /// Decoded `system/connection/{peer}` entity (§3.13).
@@ -230,19 +233,18 @@ pub(crate) async fn write_connection_active(
     }
 }
 
-/// The §3.13 close/failure transition ("updated on close or failure"):
-/// read-modify-write the existing connection entity to `closed`,
-/// preserving transport/address/established_at (and any parameters) so
-/// the closed record still answers "how WAS I attached". A missing
-/// entity is a no-op — nothing was recorded at establish (e.g. a
-/// §6.11(b) reentry binding whose dialer is the remote), so there is no
-/// transition to record. Idempotent when already closed.
+/// The §3.13 close/failure transition: **the record is REMOVED** (0.8.3.27,
+/// `[MUST]`): *"A record of a session lives exactly as long as its session. It
+/// is … removed when the session closes or fails. … no entry for a closed
+/// session is kept."* It was rewritten to `closed` and kept, a value §3.13's
+/// enum no longer has (`active`, `draining`) — and on a crash, where no close
+/// runs, an `active` outlived its process (K-76; the boot half is
+/// `liveness::sweep_liveness_at_boot`). A missing record is a no-op.
 ///
-/// ⛔ **A record that could not be READ is not rewritten** (logged): the
-/// transition is written over what was recorded, so a guess at it would
-/// write an attachment nobody observed. The no-op arm, as for no record.
+/// ⛔ **A removal the pipeline refused is logged, never reported done.** The
+/// name is kept: it is the `PeerLink` seam's.
 pub(crate) async fn mark_connection_closed(
-    content_store: &dyn ContentStore,
+    _content_store: &dyn ContentStore,
     pipeline: &dyn entity_store::WritePipeline,
     local_peer_id: &str,
     remote_identity_hash: &Hash,
@@ -252,41 +254,15 @@ pub(crate) async fn mark_connection_closed(
         local_peer_id,
         ConnectionData::relative_path(remote_identity_hash)
     );
-    let read = match pipeline.lookup(&path).await {
-        Ok(Some(h)) => content_store.load(&h).await,
-        Ok(None) => Ok(None),
-        Err(e) => Err(e),
-    };
-    let found = match read {
-        Ok(found) => found,
-        Err(e) => {
-            tracing::warn!(path = %path, error = %e, "connection-state record could not be read; closed transition not written");
-            return;
+    let (removed, cascade) = pipeline
+        .remove_async(&path, entity_store::ExecutionContext::default())
+        .await;
+    match entity_handler::refused_as_store_error(&cascade, &path) {
+        Ok(()) if removed.is_some() => {
+            tracing::debug!(path = %path, "connection-state record removed at close")
         }
-    };
-    let Some(existing) = found.and_then(|e| ConnectionData::from_entity(&e).ok()) else {
-        return;
-    };
-    if existing.status == CONNECTION_STATUS_CLOSED {
-        return;
-    }
-    let mut data = existing;
-    data.status = CONNECTION_STATUS_CLOSED.to_string();
-    match content_store.put(data.to_entity()) {
-        Ok(hash) => {
-            let cascade = pipeline
-                .set_async(&path, hash, entity_store::ExecutionContext::default())
-                .await;
-            match entity_handler::refused_as_store_error(&cascade, &path) {
-                Ok(()) => tracing::debug!(path = %path, "connection-state closed write"),
-                Err(e) => {
-                    tracing::warn!(path = %path, error = %e, "connection-state closed write refused")
-                }
-            }
-        }
-        Err(e) => {
-            tracing::warn!(path = %path, error = %e, "connection-state closed write failed");
-        }
+        Ok(()) => {}
+        Err(e) => tracing::warn!(path = %path, error = %e, "connection-state removal refused"),
     }
 }
 
@@ -345,8 +321,13 @@ mod tests {
         assert_eq!(transport_label("no-scheme"), "unknown");
     }
 
+    /// ⛔ **A closed session's record is REMOVED, not rewritten `closed`**
+    /// (§3.13, 0.8.3.27: *"no entry for a closed session is kept"*). Re-taken,
+    /// not ported: the row it replaces asserted the `closed` record this rule
+    /// withdrew. **Mutation:** write `closed` and keep the record (the old body);
+    /// the first `is_none` goes red.
     #[tokio::test]
-    async fn mark_closed_preserves_attachment_fields_and_is_idempotent() {
+    async fn a_closed_sessions_record_is_removed_and_a_second_close_is_a_noop() {
         let cs = entity_store::MemoryContentStore::new();
         let li = entity_store::Unhooked::new(std::sync::Arc::new(
             entity_store::MemoryLocationIndex::new(),
@@ -369,37 +350,27 @@ mod tests {
             path,
             format!("/localPeer/{}", ConnectionData::relative_path(&remote_hash))
         );
-
-        mark_connection_closed(&cs, &li, "localPeer", &remote_hash).await;
-        let closed = cs
-            .load(&li.get(&path).expect("closed record bound"))
-            .await
-            .unwrap()
-            .and_then(|e| ConnectionData::from_entity(&e).ok())
-            .expect("closed record readable");
-        assert_eq!(closed.status, CONNECTION_STATUS_CLOSED);
-        assert_eq!(
-            closed.transport, "tcp",
-            "closed record answers how I WAS attached"
+        assert!(
+            li.get(&path).is_some(),
+            "control: the live session has its record"
         );
-        assert_eq!(closed.address, "tcp://10.0.0.7:4040");
-        assert!(closed.established_at > 0);
-        let h1 = li.get(&path).unwrap();
 
-        // Idempotent under concurrent demotion: re-closing rebinds nothing.
         mark_connection_closed(&cs, &li, "localPeer", &remote_hash).await;
-        assert_eq!(li.get(&path).unwrap(), h1);
+        assert!(
+            li.get(&path).is_none(),
+            "a closed session's record was kept"
+        );
+
+        // Concurrent demotions both close: the second finds nothing.
+        mark_connection_closed(&cs, &li, "localPeer", &remote_hash).await;
+        assert!(li.get(&path).is_none());
     }
 
-    /// ⛔ **CH-PY-3 — `parameters.channel` is on every record, and the closed
-    /// record keeps it.**
-    ///
-    /// ⚠ **The second half is the one worth a row**: `mark_connection_closed`
-    /// is a read-modify-write, and *"a record of how I WAS attached"* that
-    /// dropped the binding would answer the question §4.3 added the field for
-    /// with silence.
+    /// ⛔ **CH-PY-3 — `parameters.channel` is on every record.** (Its second
+    /// half, *the closed record keeps it*, went with the closed record:
+    /// 0.8.3.27 keeps none.)
     #[tokio::test]
-    async fn the_record_names_the_binding_and_the_closed_record_keeps_it() {
+    async fn the_record_names_the_binding() {
         let cs = entity_store::MemoryContentStore::new();
         let li = entity_store::Unhooked::new(std::sync::Arc::new(
             entity_store::MemoryLocationIndex::new(),
@@ -439,13 +410,6 @@ mod tests {
             Some("ecs"),
             "CH-PY-3: the field is written for `ecs` too — a default would make *ran on \
              ecs* and *the peer did not write the field* one observable"
-        );
-
-        mark_connection_closed(&cs, &li, "localPeer", &remote_hash).await;
-        assert_eq!(
-            channel_of(&path).await.as_deref(),
-            Some("ecs"),
-            "the closed record still answers which binding it ran over"
         );
 
         // And the one caller with no registered binding records no name rather

@@ -27,7 +27,7 @@
 
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -70,6 +70,11 @@ pub struct SessionReader {
     /// *outcome unknown* for every clean close, which is the weaker of the two
     /// answers and the one §4.0's *What a caller learns* says it must not get.
     recv_closed: Arc<AtomicBool>,
+    /// Plaintext the binding beneath holds and this reader has not yet taken
+    /// — rustls's, under `tls13`; `None` where the binding holds nothing
+    /// (`ecs`, `plain`). Read only for §4.10(g)'s count
+    /// ([`Self::held_past_read`]).
+    held_below: Option<Arc<AtomicUsize>>,
 }
 
 /// A writer half that seals what is written to it into `DATA` messages.
@@ -105,6 +110,23 @@ impl SessionReader {
     /// was green with the `ecs` constant hard-coded over `plain`.
     pub fn message_count(&self) -> u64 {
         self.session.lock().expect("session lock").counters().1
+    }
+
+    /// Input read off the transport and not yet handed to the caller: the
+    /// opened body still unread, a partial next message, and what the binding
+    /// beneath holds.
+    ///
+    /// ⭐ **At an `authenticate`'s end this is exactly what the unit carrying
+    /// its last byte carries after it** (DRAFT 6 §4.10(g)), because this reader
+    /// asks for one transport message at a time and only when the frame above
+    /// still wants bytes — so `raw read − this` is (g)'s count
+    /// (`preauth::counted_through_the_authenticate`).
+    pub(crate) fn held_past_read(&self) -> u64 {
+        let below = self
+            .held_below
+            .as_ref()
+            .map_or(0, |h| h.load(Ordering::Acquire));
+        ((self.plain.len() - self.plain_at) + self.raw.len() + below) as u64
     }
 }
 
@@ -453,6 +475,7 @@ fn wrap(
             plain: Vec::new(),
             plain_at: 0,
             recv_closed: Arc::clone(&recv_closed),
+            held_below: None,
         },
         writer: SessionWriter {
             inner: writer,
@@ -541,8 +564,11 @@ pub(crate) fn wrap_len_framed(
     writer: Box<dyn AsyncWrite + Unpin + Send>,
     binding: [u8; 32],
     channel: &'static str,
+    held_below: Option<Arc<AtomicUsize>>,
 ) -> SessionLink {
-    wrap(reader, writer, Session::len_framed(binding), channel)
+    let mut link = wrap(reader, writer, Session::len_framed(binding), channel);
+    link.reader.held_below = held_below;
+    link
 }
 
 fn failed(what: &str, e: impl std::fmt::Display) -> PeerError {
@@ -790,9 +816,31 @@ impl Accepting {
 /// answer and an empty reply is not evidence of a defect** — §4.4 rule 3's
 /// check drives exactly this.
 pub async fn respond_any(
+    reader: Box<dyn AsyncRead + Unpin + Send>,
+    writer: Box<dyn AsyncWrite + Unpin + Send>,
+    accepting: Accepting,
+) -> Result<SessionLink, PeerError> {
+    respond_any_counted(
+        reader,
+        writer,
+        accepting,
+        crate::preauth::PreauthGauge::inert(),
+    )
+    .await
+}
+
+/// [`respond_any`] for a responder that judges §4.10(g): `gauge` is the one its
+/// raw reader counts into, and while it is armed a `tls13` responder reads one
+/// TLS record at a time (DRAFT 6: the unit `tls13` reads whole).
+pub(crate) async fn respond_any_counted(
     mut reader: Box<dyn AsyncRead + Unpin + Send>,
     writer: Box<dyn AsyncWrite + Unpin + Send>,
     accepting: Accepting,
+    #[cfg_attr(
+        not(all(feature = "tls13", not(target_arch = "wasm32"))),
+        allow(unused_variables)
+    )]
+    gauge: Arc<crate::preauth::PreauthGauge>,
 ) -> Result<SessionLink, PeerError> {
     let mut head = [0u8; 3];
     reader
@@ -814,7 +862,7 @@ pub async fn respond_any(
     // wasm`, where no `tls13` listener exists to reach.
     #[cfg(all(feature = "tls13", not(target_arch = "wasm32")))]
     if head[0] == TLS_HANDSHAKE_RECORD && accepting.tls13 {
-        return crate::tls13::respond(replay(head.to_vec(), reader), writer).await;
+        return crate::tls13::respond_bounded(replay(head.to_vec(), reader), writer, gauge).await;
     }
     if head == *ecs {
         return respond(replay(head.to_vec(), reader), writer).await;

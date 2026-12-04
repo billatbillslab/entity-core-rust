@@ -44,6 +44,7 @@ pub mod peer_status;
 /// it dials, because it is defined in terms of those routes' URL layout.
 #[cfg(all(feature = "http-live", not(target_arch = "wasm32")))]
 pub mod poll_read;
+pub mod preauth;
 pub mod published_root;
 /// The §7 punch wired behind the §10.3 seam. Opt-in (`signaling`) and native
 /// only — the choreography is substrate-agnostic, but this wiring is TCP.
@@ -505,6 +506,12 @@ pub struct PeerShared {
     /// each snapshot copied would stop admitting on some sessions and not
     /// others, which is the one outcome worse than not having it.
     pub session_closing: Arc<std::sync::atomic::AtomicBool>,
+    /// §4.10(e): the sessions this peer holds whose initiator is not yet
+    /// authenticated. `Arc` for the same reason as `session_closing`: a table
+    /// each `Peer::shared()` snapshot copied would bound each listener alone.
+    pub preauth_slots: Arc<preauth::PreauthSlots>,
+    /// §4.10(h): handshakes begun per second, shared by every snapshot.
+    pub handshake_rate: Arc<preauth::HandshakeRate>,
 }
 
 /// A running peer instance.
@@ -596,6 +603,10 @@ pub struct Peer {
     discarded_response_frames: Arc<std::sync::atomic::AtomicU64>,
     /// §4.0 *Close* step 1 — see `PeerShared::session_closing`.
     session_closing: Arc<std::sync::atomic::AtomicBool>,
+    /// §4.10(e) — see `PeerShared::preauth_slots`.
+    preauth_slots: Arc<preauth::PreauthSlots>,
+    /// §4.10(h) — see `PeerShared::handshake_rate`.
+    handshake_rate: Arc<preauth::HandshakeRate>,
     /// The IndexedDB store's handle, present only when the peer was built with
     /// `.idb()`: read for its `health()` (memory, cache, disk errors). ⛔ Not a
     /// save state: a dispatch is kept before it answers (`entity_store::scope`).
@@ -709,6 +720,8 @@ impl Peer {
             last_marker_collect_ms: self.last_marker_collect_ms.clone(),
             discarded_response_frames: self.discarded_response_frames.clone(),
             session_closing: self.session_closing.clone(),
+            preauth_slots: self.preauth_slots.clone(),
+            handshake_rate: self.handshake_rate.clone(),
         })
     }
 
@@ -2098,6 +2111,11 @@ impl PeerBuilder {
             write_peer_self_status(PeerPhase::Starting, None, &content_store, &pipeline, &pid)
                 .await?;
         }
+
+        // ⛔ K-76: no session survived the last process — before any listener,
+        // dial or subscription load (`liveness::sweep_liveness_at_boot`).
+        crate::liveness::sweep_liveness_at_boot(content_store.as_ref(), pipeline.as_ref(), &pid)
+            .await?;
 
         // --- Custom handlers ---
         // ⛔ BR-26d-1: ONE pattern, TWO consumers — the manifest below is written
@@ -3597,6 +3615,8 @@ impl PeerBuilder {
             last_marker_collect_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             discarded_response_frames: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             session_closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            preauth_slots: preauth::PreauthSlots::new(preauth::PRE_AUTH_SESSION_BOUND),
+            handshake_rate: preauth::HandshakeRate::new(),
             #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
             idb_checkpoint: self.idb_checkpoint,
             #[cfg(all(target_arch = "wasm32", feature = "wasm-persist"))]
@@ -15271,8 +15291,9 @@ mod tests {
         );
 
         // Close/failure transition: drop the server, let keepalive
-        // escalate; the record flips to closed and still answers how we
-        // WERE attached.
+        // escalate; the record is REMOVED (§3.13, 0.8.3.27: *"no entry for a
+        // closed session is kept"*) — re-taken from the row that asserted a
+        // kept `closed` record.
         server_handle.abort();
         wait_liveness_status(
             &client_shared,
@@ -15280,12 +15301,14 @@ mod tests {
             crate::peer_status::PEER_STATUS_DISCONNECTED,
         )
         .await;
-        let closed = read_conn()
-            .await
-            .expect("closed record must remain readable");
-        assert_eq!(closed.status, connection_state::CONNECTION_STATUS_CLOSED);
-        assert_eq!(closed.transport, "memory");
-        assert_eq!(closed.established_at, active.established_at);
+        assert_eq!(
+            active.transport, "memory",
+            "control: the live record was read"
+        );
+        assert!(
+            read_conn().await.is_none(),
+            "a failed session's `system/connection` record was kept"
+        );
     }
 
     /// §A4 (rung-2 ruling 1) pinned as an invariant: the status entity

@@ -12,7 +12,7 @@ It is byte-identical fleet-wide: edit it only as a deliberate act (the next publ
 
 ## Overview
 
-Rust implementation of `ENTITY-CORE-PROTOCOL` 0.8.3.33, replacing `entity-core-rs`. It
+Rust implementation of `ENTITY-CORE-PROTOCOL` 0.8.4, replacing `entity-core-rs`. It
 **implements** the spec. Three deployment roles from one codebase:
 data toolkit, embedded peer, standalone server. Crate DAG and rationale: `docs/ARCHITECTURE.md`;
 WASM and the worker stack: `docs/ARCHITECTURE-WASM-AND-TRANSPORT.md`.
@@ -275,8 +275,9 @@ single-sig for a peer, QUORUM's registered verifier for a quorum, item 26). Gate
 
 ⛔ **A RECORD IS BOUND ONLY WHEN ITS LIFETIME IS KNOWN HERE, ELSE THE REVOKE IS REFUSED** — S-7
 rev 10; else **`404
-target_unresolved`**, nothing recorded. **Authority a STRANGER can obtain expires; a key a policy
-entry NAMES takes that entry's `ttl_ms`. Carrying persists nothing.** ⚠ **A rule that stops
+target_unresolved`**, nothing recorded. **A handshake mint takes its entry's `ttl_ms` (`default`
+too), else none; the floor alone sets none** (§4.4; rev 10's *"a stranger's expires"* was
+withdrawn; go R-30q-1). **Carrying persists nothing.** ⚠ **A rule that stops
 PERSISTING something breaks every reader that resolved it from the store, each failing closed
 while naming something else.** Gates: `rev10_scoped_expiry_and_seam_root.rs`,
 `rev9_lifetime_and_carriage.rs`, `frame_never_defaults_to_the_verifier.rs`. **Read
@@ -345,8 +346,8 @@ operator's act). One listener; `respond_any` reads the binding off three bytes. 
 (`plain://`/`tls13://`, absent = `ecs`), **never as a fallback**. K-1 means the proof names the
 binding that RAN — thread `link.channel`, never a literal (a literal made `is_secure` true over
 `plain` at py, and §4.2a's `expires_at` went unenforced).
-⛔ **ONE `poll_write` IS ONE TRANSPORT MESSAGE**, and ⚠ **a binding or capability nobody serves
-has no failing row** (our declined `tls13` printed NOT RUN for weeks, all verbs green).
+⛔ **ONE `poll_write` IS ONE TRANSPORT MESSAGE**, and ⚠ **a binding, capability or declared bound
+nobody serves has no failing row** (`tls13` NOT RUN for weeks; §4.10 (e)–(h) unbuilt ten).
 `WIRE-AND-ENCODING.md`; gates `one_write_per_frame_so_one_transport_message_per_frame`,
 `channel_binding_vectors.rs`.
 ⛔ **ONE VALUE, EVERY CONSUMER — AND ONE RULE, EVERY STATEMENT.** *(Ratified: S-26's split value;

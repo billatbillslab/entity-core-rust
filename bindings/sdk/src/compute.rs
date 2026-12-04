@@ -282,8 +282,12 @@ impl<'a> ComputeOps<'a> {
         options: InstallOptions,
     ) -> impl std::future::Future<Output = Result<ComputeInstallResult, SdkError>> + Send + 'static
     {
-        let (params, opts) = install_request(root_expression_path, options);
-        let fut = self.ctx.execute(HANDLER, OP_INSTALL, params, opts);
+        let root = root_expression_path.into();
+        let find = static_literal_capabilities(self.ctx.shared.clone(), root.clone());
+        let (params, opts) = install_request(root, options);
+        let fut = self
+            .ctx
+            .execute_carrying_found(HANDLER, OP_INSTALL, params, opts, find);
         async move { finish_install(fut.await?) }
     }
 
@@ -294,8 +298,12 @@ impl<'a> ComputeOps<'a> {
         root_expression_path: impl Into<String>,
         options: InstallOptions,
     ) -> impl std::future::Future<Output = Result<ComputeInstallResult, SdkError>> + 'static {
-        let (params, opts) = install_request(root_expression_path, options);
-        let fut = self.ctx.execute(HANDLER, OP_INSTALL, params, opts);
+        let root = root_expression_path.into();
+        let find = static_literal_capabilities(self.ctx.shared.clone(), root.clone());
+        let (params, opts) = install_request(root, options);
+        let fut = self
+            .ctx
+            .execute_carrying_found(HANDLER, OP_INSTALL, params, opts, find);
         async move { finish_install(fut.await?) }
     }
 
@@ -418,6 +426,38 @@ pub fn install_request(
     (
         build_install_params(options.result_path),
         path_resource_opts(root_expression_path.into()),
+    )
+}
+
+/// The static literal `compute/apply.capability` hashes of the subgraph rooted
+/// at `root`, found by the walk the responder's install audit runs.
+///
+/// ⛔ **An install carries each one WITH ITS CHAIN** (`GUIDE-CAPABILITIES` §8.5
+/// at `0.8.4`; `-41-B` G7): the responder walks a literal capability's chain
+/// from the request's `included` only, so an install that sent none was `404
+/// chain_unreachable` at every seat, ours included, for any subgraph holding
+/// one. A subgraph this peer cannot read carries nothing, and the responder
+/// answers it as it would.
+pub(crate) async fn static_literal_capabilities(
+    shared: std::sync::Arc<entity_peer::PeerShared>,
+    root: String,
+) -> Result<Vec<Hash>, SdkError> {
+    let bare = entity_entity::EntityUri::strip_peer_prefix(&root).to_string();
+    let qualified = entity_compute::eval::qualify_path(&bare, shared.peer_id.as_str());
+    let Ok(Some(hash)) = shared.location_index.lookup(&qualified).await else {
+        return Ok(Vec::new());
+    };
+    let Ok(Some(expression)) = shared.content_store.load(&hash).await else {
+        return Ok(Vec::new());
+    };
+    let none = std::collections::HashMap::new();
+    Ok(
+        entity_store::load_for_sync_walk(shared.content_store.as_ref(), &none, |resolve| {
+            entity_compute::walker::audit_subgraph_with(&expression, resolve, Some(&bare))
+        })
+        .await
+        .map(|auditor| auditor.static_literal_capabilities)
+        .unwrap_or_default(),
     )
 }
 
@@ -675,6 +715,65 @@ mod tests {
             .generate_keypair()
             .build()
             .expect("PeerContext build should succeed")
+    }
+
+    /// ⛔ **An install carries its subgraph's literal capabilities with their
+    /// chains** (`GUIDE-CAPABILITIES` §8.5; `-41-B` G7). The responder walks a
+    /// literal `compute/apply.capability` from the request's `included` only,
+    /// so this install was `404 chain_unreachable` while the SDK sent none —
+    /// at our own responder, with the owner's own capability.
+    #[tokio::test(flavor = "current_thread")]
+    async fn install_carries_a_literal_capabilitys_chain() {
+        use ciborium::Value;
+        let ctx = make_ctx();
+        let pid = ctx.peer_id().to_string();
+        let put = |name: &str, e: Entity| {
+            let path = format!("/{pid}/cp/{name}");
+            let store = ctx.store();
+            async move {
+                store.put_async(&path, e.clone()).await.unwrap();
+                e.content_hash
+            }
+        };
+        let cap_lit = Entity::new(
+            entity_compute::types::TYPE_LITERAL,
+            entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+                "value" => Value::Bytes(ctx.owner_capability_hash().to_bytes().to_vec())
+            }),
+        )
+        .unwrap();
+        let res_lit = Entity::new(
+            entity_compute::types::TYPE_LITERAL,
+            entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+                "value" => Value::Map(vec![
+                    (Value::Text("targets".into()), Value::Array(vec![Value::Text("app/x".into())])),
+                    (Value::Text("exclude".into()), Value::Array(vec![])),
+                ])
+            }),
+        )
+        .unwrap();
+        let cap_h = put("cap", cap_lit).await;
+        let res_h = put("res", res_lit).await;
+        let apply = Entity::new(
+            entity_compute::types::TYPE_APPLY,
+            entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+                "operation" => entity_ecf::text("get"),
+                "path" => entity_ecf::text("system/tree"),
+                "capability" => Value::Bytes(cap_h.to_bytes().to_vec()),
+                "resource" => Value::Bytes(res_h.to_bytes().to_vec())
+            }),
+        )
+        .unwrap();
+        put("root", apply).await;
+
+        let r = ctx
+            .compute()
+            .install(format!("/{pid}/cp/root"), InstallOptions::default())
+            .await;
+        assert!(
+            r.is_ok(),
+            "the literal capability travels with its chain, so the install is admitted: {r:?}"
+        );
     }
 
     /// `eval` against a path with no entity returns 404 `not_found`.

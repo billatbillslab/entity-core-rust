@@ -17,9 +17,14 @@ pub use validity::{
     RECOMMENDED_SKEW_MS, S_MAX_MS, W_DEFAULT_MS,
 };
 
-/// ⛔ **The lifetime of every capability the handshake or `connect:renew` mints**
-/// (S-7 rev 9: *"Every capability the handshake or `connect:renew` mints carries
-/// `expires_at` [MUST]. Its value is local policy"*).
+/// ⚠ **No longer the handshake's lifetime.** Landed §4.4 (0.8.3.26) gives a
+/// handshake mint its policy entry's `ttl_ms`, `default` included, and none for
+/// what the floor alone grants; this seat's handshake reads no default since go
+/// R-30q-1. Kept because it is public. What follows is the history of the value.
+///
+/// Was: **the lifetime of every capability the handshake or `connect:renew`
+/// mints** (S-7 rev 9: *"Every capability the handshake or `connect:renew`
+/// mints carries `expires_at` [MUST]. Its value is local policy"*).
 ///
 /// ⭐ **This constant is what replaced the quota.** Revisions 4 to 8 bounded the
 /// revocation store by counting records per party; rev 9 bounds it by lifetime —

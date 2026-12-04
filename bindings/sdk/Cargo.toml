@@ -32,6 +32,8 @@ entity-tree.workspace = true
 # feature flags below, and consumers select the WebSocket transport via
 # the `native-ws` flag — none of these should leak in by default.
 entity-peer = { path = "../../core/peer", default-features = false }
+# compute `install` walks its subgraph for the literal capabilities to carry.
+entity-compute = { workspace = true, optional = true }
 async-trait.workspace = true
 ciborium.workspace = true
 thiserror.workspace = true
@@ -49,7 +51,7 @@ clock = ["entity-peer/clock"]
 revision = ["entity-peer/revision"]
 query = ["entity-peer/query"]
 history = ["entity-peer/history"]
-compute = ["entity-peer/compute"]
+compute = ["entity-peer/compute", "dep:entity-compute"]
 handlers = ["entity-peer/handlers"]
 attestation = ["entity-peer/attestation"]
 quorum = ["entity-peer/quorum"]

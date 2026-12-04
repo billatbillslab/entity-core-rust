@@ -17,6 +17,11 @@
 //! > `default` always gets one: the lesser of `default`'s `ttl_ms` and the
 //! > peer's own value."*
 //!
+//! ⛔ **The scoping quoted above is WITHDRAWN** (go `R-30q-1`, 2026-12-01): the
+//! fold (rev 15 S-6) keeps none of it, and landed §4.4 gives every handshake mint
+//! its entry's `ttl_ms`, `default` included, and none for the floor. The lifetime
+//! rows below are re-taken against §4.4; the seam rows are unchanged.
+//!
 //! ⚠ **Four rows, and three of them are about a token NOT expiring**, which is
 //! the direction that reads as a regression. The discriminator is *who the
 //! operator named*: a stranger's token expiring is the rule, a named key's
@@ -164,23 +169,23 @@ async fn responder(
     (shared, pid, handle, probe)
 }
 
-/// ⛔ **A key NO policy entry names gets `expires_at` — the rule rev 9 wrote
-/// and rev 10 kept, now as the narrow case `[MUST]`.**
+/// ⛔ **What the floor alone grants carries NO `expires_at` `[MUST]`** (§4.4,
+/// 0.8.3.26: *"with no `ttl_ms`, no `expires_at`. … What the floor alone grants
+/// is minted as above"*). Re-taken, not ported: this row asserted rev 10's *"a
+/// key that no policy entry names … carries `expires_at`"*, which the fold
+/// withdrew; go and py minted none, we minted 24 h (go `R-30q-1`).
+/// **Mutation:** initialise `assemble_inbound_grants`' `expires_at` to
+/// `Some(now + HANDSHAKE_TOKEN_TTL_MS)`; this goes red.
 #[tokio::test]
-async fn a_stranger_s_handshake_token_expires() {
+async fn a_floor_only_handshake_token_carries_no_expiry() {
     let registry = Arc::new(transport::MemoryTransportRegistry::new());
     let (shared, pid, handle, _) = responder([0xa1u8; 32], &registry).await;
 
     let token = minted_token_for(&shared, &pid, &registry, [0xa2u8; 32]).await;
-    let now = entity_capability::wall_clock_ms();
-    let expires_at = token.expires_at.expect(
-        "S-7 `[MUST]`: a key the operator has not named is a free identity, and every \
-         record a free identity can cause must expire with the token that caused it",
-    );
-    assert!(expires_at > now);
-    assert!(
-        expires_at <= now + entity_capability::HANDSHAKE_TOKEN_TTL_MS + 5_000,
-        "…and the lifetime is this peer's declared value, not an arbitrary far future"
+    assert_eq!(
+        token.expires_at, None,
+        "§4.4: a key matched by no policy entry is minted under the floor alone, with \
+         no `ttl_ms` and so no `expires_at`"
     );
 
     handle.abort();
@@ -243,52 +248,46 @@ async fn a_named_entrys_ttl_is_the_handshake_tokens_lifetime() {
     handle.abort();
 }
 
-/// ⛔ **A key matched only by `default` ALWAYS gets a lifetime — the lesser of
-/// the entry's and this peer's own `[MUST]`.**
-///
-/// ⚠ **`default` names nobody**, so it cannot confer durable authority however
-/// it is written. The discriminating input is a `default` `ttl_ms` **shorter**
-/// than this peer's value: a mint that read the entry as a *named* one would
-/// honour an absent `ttl_ms` as *no expiry*, and a mint that ignored the entry
-/// would issue the full 24 h.
+/// ⛔ **A key matched only by `default` takes `default`'s `ttl_ms` EXACTLY**
+/// (§4.4: *"under a policy entry — `default` included — carries that entry's
+/// `ttl_ms`"*). Re-taken: this asserted *the lesser of `default`'s and this
+/// peer's 24 h* with a 30 s `ttl_ms`, an input on which the withdrawn rule and
+/// the folded one agree. Two days discriminates. **Mutation:** restore the
+/// `exact` split in `handshake_mint_expiry`; the lifetime becomes 24 h.
 #[tokio::test]
-async fn a_default_only_key_gets_the_lesser_of_the_entrys_and_this_peers() {
+async fn a_default_only_key_takes_defaults_ttl_exactly() {
     let registry = Arc::new(transport::MemoryTransportRegistry::new());
     let (shared, pid, handle, _) = responder([0xa7u8; 32], &registry).await;
 
-    bind_policy(&shared, "default", Some(30_000));
+    let two_days = 2 * 86_400_000_u64;
+    bind_policy(&shared, "default", Some(two_days));
 
     let token = minted_token_for(&shared, &pid, &registry, [0xa8u8; 32]).await;
-    let expires_at = token.expires_at.expect(
-        "a key matched only by `default` always expires: the entry names nobody, so it \
-         is not the operator's decision to give this key durable authority",
-    );
+    let expires_at = token
+        .expires_at
+        .expect("`default` set a `ttl_ms`, so the token carries one");
     assert_eq!(
         expires_at - token.created_at,
-        30_000,
-        "the lesser of `default`'s 30 s and this peer's 24 h"
+        two_days,
+        "`default`'s two days, not capped by a value of this peer's"
     );
 
     handle.abort();
 }
 
-/// ⛔ **A `default` entry with NO `ttl_ms` still expires — at this peer's own
-/// value.** The `(false, None)` arm, which the three rows above do not reach:
-/// an absent `ttl_ms` means *no lifetime* only for an entry that names the key.
+/// ⛔ **A `default` entry with NO `ttl_ms` mints NO `expires_at`** (§4.4).
+/// Re-taken from the row that asserted this peer's 24 h. **Mutation:** as above.
 #[tokio::test]
-async fn a_default_entry_with_no_ttl_still_expires_at_this_peers_value() {
+async fn a_default_entry_with_no_ttl_mints_no_expiry() {
     let registry = Arc::new(transport::MemoryTransportRegistry::new());
     let (shared, pid, handle, _) = responder([0xa9u8; 32], &registry).await;
 
     bind_policy(&shared, "default", None);
 
     let token = minted_token_for(&shared, &pid, &registry, [0xaau8; 32]).await;
-    let expires_at = token
-        .expires_at
-        .expect("`default` names nobody, so an absent `ttl_ms` is not a durable grant");
     assert_eq!(
-        expires_at - token.created_at,
-        entity_capability::HANDSHAKE_TOKEN_TTL_MS
+        token.expires_at, None,
+        "§4.4: with no `ttl_ms`, no `expires_at`"
     );
 
     handle.abort();

@@ -162,6 +162,8 @@ web-sys = { version = "0.3", features = [
 
 [dev-dependencies]
 tempfile = "3"
+# A paused clock, so §4.10(f)'s 10 s row runs without waiting 10 s.
+tokio = { version = "1", features = ["test-util"] }
 # -K rows inject a full store (`ColdBodiesStore::set_full`).
 entity-store = { workspace = true, features = ["testing"] }
 # An INDEPENDENT X.509 parser for `src/tls13/cert.rs`'s hand-written DER — it

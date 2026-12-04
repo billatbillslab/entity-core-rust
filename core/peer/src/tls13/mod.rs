@@ -45,6 +45,7 @@
 mod cert;
 mod kx;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -304,12 +305,166 @@ pub async fn respond(
     reader: Box<dyn AsyncRead + Unpin + Send>,
     writer: Box<dyn AsyncWrite + Unpin + Send>,
 ) -> Result<crate::session_link::SessionLink, PeerError> {
+    respond_bounded(reader, writer, crate::preauth::PreauthGauge::inert()).await
+}
+
+/// [`respond`] for a responder judging §4.10(g) through `gauge`.
+///
+/// ⛔ **`tls13`'s unit read whole is the TLS RECORD** (`-42-A` DRAFT 6 §2a;
+/// K-02c-1). While `gauge` is armed the raw reads under rustls stop at each
+/// record's end ([`RecordBounded`]), and rustls reads no further once a record
+/// yields plaintext (`wants_read`), so before the `authenticate` is decided
+/// this responder holds nothing past the record carrying its last byte; and
+/// [`HeldPlaintext`] publishes what rustls holds, which (g)'s count gives back.
+pub(crate) async fn respond_bounded(
+    reader: Box<dyn AsyncRead + Unpin + Send>,
+    writer: Box<dyn AsyncWrite + Unpin + Send>,
+    gauge: Arc<crate::preauth::PreauthGauge>,
+) -> Result<crate::session_link::SessionLink, PeerError> {
+    let reader: Box<dyn AsyncRead + Unpin + Send> = Box::new(RecordBounded::new(reader, gauge));
     let tls = tokio_rustls::TlsAcceptor::from(Arc::new(server_config()?))
         .accept(JoinedStream::new(reader, writer))
         .await
         .map_err(|e| failed("handshake", e))?;
     let binding = check_and_bind(tls.get_ref().1)?;
-    Ok(split_into_link(tls, binding))
+    let held = Arc::new(AtomicUsize::new(0));
+    let (r, w) = tokio::io::split(HeldPlaintext {
+        tls,
+        held: Arc::clone(&held),
+    });
+    Ok(crate::session_link::wrap_len_framed(
+        Box::new(r),
+        Box::new(w),
+        binding,
+        entity_protocol::channel::CHANNEL_TLS13,
+        Some(held),
+    ))
+}
+
+/// TLS's record header: type, legacy version, `len16`.
+const RECORD_HEADER_LEN: usize = 5;
+
+/// A raw reader that never hands rustls bytes past the end of the current TLS
+/// record while `gauge` is armed — the hold DRAFT 6 §4.2 puts on a responder
+/// before it decides the `authenticate`. Disarmed, it passes reads through.
+///
+/// ⚠ **Its position is only meaningful from the stream's first byte**, which
+/// is why it wraps the replayed reader (the three bytes `respond_any` peeked
+/// are the first record's header) and never re-arms.
+struct RecordBounded {
+    inner: Box<dyn AsyncRead + Unpin + Send>,
+    gauge: Arc<crate::preauth::PreauthGauge>,
+    header: [u8; RECORD_HEADER_LEN],
+    header_have: usize,
+    body_left: usize,
+}
+
+impl RecordBounded {
+    fn new(
+        inner: Box<dyn AsyncRead + Unpin + Send>,
+        gauge: Arc<crate::preauth::PreauthGauge>,
+    ) -> Self {
+        Self {
+            inner,
+            gauge,
+            header: [0; RECORD_HEADER_LEN],
+            header_have: 0,
+            body_left: 0,
+        }
+    }
+}
+
+impl AsyncRead for RecordBounded {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll;
+        let me = &mut *self;
+        if !me.gauge.is_armed() {
+            return std::pin::Pin::new(&mut me.inner).poll_read(cx, buf);
+        }
+        let limit = if me.body_left > 0 {
+            me.body_left
+        } else {
+            RECORD_HEADER_LEN - me.header_have
+        };
+        let want = buf.remaining().min(limit);
+        let mut sub = tokio::io::ReadBuf::new(buf.initialize_unfilled_to(want));
+        let poll = std::pin::Pin::new(&mut me.inner).poll_read(cx, &mut sub);
+        let n = sub.filled().len();
+        if me.body_left > 0 {
+            me.body_left -= n;
+        } else {
+            me.header[me.header_have..me.header_have + n].copy_from_slice(sub.filled());
+            me.header_have += n;
+            if me.header_have == RECORD_HEADER_LEN {
+                me.body_left = u16::from_be_bytes([me.header[3], me.header[4]]) as usize;
+                me.header_have = 0;
+            }
+        }
+        buf.advance(n);
+        match poll {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            other => other,
+        }
+    }
+}
+
+/// The server's TLS stream, publishing after every read how much plaintext
+/// rustls holds that nobody has taken — the `tls13` half of
+/// `SessionReader::held_past_read`.
+struct HeldPlaintext {
+    tls: tokio_rustls::server::TlsStream<JoinedStream>,
+    held: Arc<AtomicUsize>,
+}
+
+impl AsyncRead for HeldPlaintext {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let me = &mut *self;
+        let poll = std::pin::Pin::new(&mut me.tls).poll_read(cx, buf);
+        if poll.is_ready() {
+            // tokio-rustls processes every record it reads before returning,
+            // so this processes nothing new; it only reports the state.
+            let held = me
+                .tls
+                .get_mut()
+                .1
+                .process_new_packets()
+                .map_or(0, |s| s.plaintext_bytes_to_read());
+            me.held.store(held, Ordering::Release);
+        }
+        poll
+    }
+}
+
+impl AsyncWrite for HeldPlaintext {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.tls).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.tls).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.tls).poll_shutdown(cx)
+    }
 }
 
 /// Hand the established TLS stream to the session layer as two halves.
@@ -332,6 +487,7 @@ where
         Box::new(w),
         binding,
         entity_protocol::channel::CHANNEL_TLS13,
+        None,
     )
 }
 

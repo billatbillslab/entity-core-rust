@@ -91,7 +91,7 @@ async fn request_timeout<T>(
 /// Await `fut` until `deadline`. `Err(())` if the deadline passed first; the
 /// future is dropped, which is how an abandoned dial releases its socket.
 #[cfg(not(target_arch = "wasm32"))]
-async fn until_deadline<F: std::future::Future>(
+pub(crate) async fn until_deadline<F: std::future::Future>(
     deadline: web_time::Instant,
     fut: F,
 ) -> Result<F::Output, ()> {
@@ -102,7 +102,7 @@ async fn until_deadline<F: std::future::Future>(
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn until_deadline<F: std::future::Future>(
+pub(crate) async fn until_deadline<F: std::future::Future>(
     deadline: web_time::Instant,
     fut: F,
 ) -> Result<F::Output, ()> {
@@ -1821,6 +1821,11 @@ async fn dial_under_gate(
 
     tracing::debug!(remote_peer = %peer_id, addr = %addr, transport = connector.transport_type(), "connecting to remote peer");
 
+    // ⛔ K-73 / §4.10(i) (`-41-B` G14, DRAFT 10): ONE deadline for the
+    // establishment — every transport road below, its connect AND the
+    // handshake after it.
+    let deadline = web_time::Instant::now() + DEFAULT_ESTABLISH_TIMEOUT;
+
     // R1 (PROPOSAL-TRANSPORT-FAMILY-LIVE-REACHABILITY §7.3): branch
     // by URL scheme. `http://` / `https://` use the request/response
     // HttpConnection path (POST per EXECUTE, X-Entity-Session
@@ -1831,9 +1836,21 @@ async fn dial_under_gate(
     #[cfg(all(feature = "http-live", not(target_arch = "wasm32")))]
     {
         if addr.starts_with("http://") || addr.starts_with("https://") {
-            let http = crate::http_connection::HttpConnection::connect(&addr, keypair, home_format)
-                .await
-                .map_err(|e| {
+            // Fenced today (A-R14-2: no I/O, an immediate refusal), and under
+            // the deadline anyway, so un-fencing it cannot bring back an
+            // unbounded connect (go G-01d-2).
+            let http = until_deadline(
+                deadline,
+                crate::http_connection::HttpConnection::connect(&addr, keypair, home_format),
+            )
+            .await
+            .map_err(|()| {
+                PeerError::ConnectionError(format!(
+                    "http connect to {} at {}: no connection within the {:?} establishment deadline",
+                    peer_id, addr, DEFAULT_ESTABLISH_TIMEOUT
+                ))
+            })?
+            .map_err(|e| {
                     PeerError::ConnectionError(format!(
                         "http connect to {} at {}: {}",
                         peer_id, addr, e
@@ -1911,8 +1928,6 @@ async fn dial_under_gate(
     // see the second site at all. The instrument was the cross-impl row, as
     // `CONFORMANCE-GATES.md` says it is for anything with a seam in it.
     let (_binding, transport_addr) = crate::session_link::split_dial_address(&addr);
-    // ⛔ K-73: one deadline for the connect AND the handshake after it.
-    let deadline = web_time::Instant::now() + DEFAULT_ESTABLISH_TIMEOUT;
     let transport_conn = until_deadline(deadline, connector.connect(&transport_addr))
         .await
         .map_err(|()| {
@@ -3630,6 +3645,8 @@ async fn perform_connect_granting_unbounded(
             // carried the home on a connection that negotiated down (G-22d-1).
             active_hash_format: session.active_hash_format,
             channel: session.channel.clone(),
+            // A dialed session observed no source; (h)'s total still applies.
+            handshake_source: String::new(),
         }),
         // ⛔ **§3a: the identity of the peer we asked.** It is the `system/peer`
         // the handshake verified, taken from `auth_included` by the hash we

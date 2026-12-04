@@ -623,6 +623,11 @@ pub struct NetworkHandler {
     /// Weak self-handle for timer tasks (set by [`bind`](Self::bind)).
     self_weak: RwLock<Weak<NetworkHandler>>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    /// M3's per-peer gate (`PROPOSAL-CONCURRENT-MAINTAIN-PEER-CALLS-ANSWER-
+    /// AS-ONE-AT-A-TIME-…`): `maintain-peer` decides, answers and installs
+    /// under it, one call at a time per `peer_id`. One entry per peer ever
+    /// maintained in this process; the dial is never under it.
+    maintain_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// §6.7.4 per-requester budget for `observe-address`.
     reflect_limiter: ReflectLimiter,
     /// §6.7.2 per-requester budget for `check-reachability`. Deliberately much
@@ -695,6 +700,7 @@ impl NetworkHandler {
             link: RwLock::new(None),
             self_weak: RwLock::new(Weak::new()),
             sessions: Mutex::new(HashMap::new()),
+            maintain_gates: Mutex::new(HashMap::new()),
         }
     }
 
@@ -746,6 +752,32 @@ impl NetworkHandler {
         });
         sessions.insert(peer_id.to_string(), session.clone());
         (session, false)
+    }
+
+    /// The M3 gate for `peer_id`.
+    fn maintain_gate(&self, peer_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.maintain_gates
+            .lock()
+            .unwrap()
+            .entry(peer_id.to_string())
+            .or_default()
+            .clone()
+    }
+
+    /// M1: a §4.1 graph bound in the tree is a relationship, whether this
+    /// process installed it or it survived a restart (the lifecycle
+    /// subscriptions it pairs with are tree-resident and reloaded at open).
+    async fn has_tree_resident_graph(&self, peer_id: &str) -> Result<bool, StoreError> {
+        for path in [
+            self.backoff_path(peer_id),
+            self.on_disconnect_path(peer_id),
+            self.on_reconnect_path(peer_id),
+        ] {
+            if self.location_index.probe(&path).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Removes and returns the session; a pending backoff timer that fires
@@ -1060,13 +1092,13 @@ impl NetworkHandler {
     /// lifecycle continuation graph + lifecycle subscriptions, return
     /// session info.
     ///
-    /// Ordering nuance vs the §4.1 pseudocode (connect first, 502 with no
-    /// graph on failure): that holds for the FIRST imperative call. On a
-    /// re-entry for an existing session (the backoff continuation
-    /// re-EXECUTing maintain-peer after a failed reconnect), a connect
-    /// failure must NOT strand the retry loop — the one-shot backoff
-    /// continuation is re-installed and the next delayed advance scheduled
-    /// before the 502 returns.
+    /// M1–M3 (`PROPOSAL-CONCURRENT-MAINTAIN-PEER-CALLS-ANSWER-AS-ONE-AT-A-
+    /// TIME-AND-A-RELATIONSHIP-BEGINS-WHEN-IT-IS-ESTABLISHED`, DRAFT 1):
+    /// calls for one `peer_id` answer as if run one at a time. A failed
+    /// connect is `502` with nothing installed and nothing bound, except on a
+    /// call with `reconnect` on where a relationship (an installed graph, in
+    /// memory or in the tree) exists: then the retry is re-armed and the
+    /// answer is that relationship's `200`.
     async fn handle_maintain_peer(
         &self,
         ctx: &HandlerContext,
@@ -1123,42 +1155,83 @@ impl NetworkHandler {
         let resubscribe_enabled = params.resubscribe;
         let address = params.address.clone();
 
-        let (session, existed) = self.get_or_create_session(&peer_id, params.clone());
-
         // 1. Connect if needed (§4.1 step 1). The establish path writes
         // the §3.13 `connected` status + connection entity and pool insert
         // starts keepalive — §4.1 steps 2 and 5 are ambient in core/peer;
         // the handler adds no second write or loop (§A4).
-        match link.ensure_connected(&peer_id, address.as_deref()).await {
-            Ok(conn) => {
-                let mut st = session.state.lock().unwrap();
-                // Recovery ends the failure episode. The establish path
-                // already cleared the TREE's stamp (the `connected` write
-                // omits it); this clears the never-connected fallback, so
-                // the next episode starts a fresh curve rather than
-                // resuming this one.
-                st.failing_since = None;
-                st.params = params;
-                st.remote_hash = Some(conn.identity_hash);
+        //
+        // The dial runs OUTSIDE the M3 gate: concurrent calls coalesce onto
+        // one establishment (§10.3 obligation 5) and each answers as its own
+        // dial would have (core §4.10(i)). Under the gate, N waiters on a
+        // silent peer would be N sequential bounds.
+        let connected = link.ensure_connected(&peer_id, address.as_deref()).await;
+
+        // M3: from here — whether a relationship exists, the answer, and what
+        // is installed — calls for one `peer_id` run one at a time. The old
+        // re-entry branch keyed on a session a concurrent FIRST call created
+        // before its dial ended, so the waiters on a failed first establishment
+        // answered `200` naming a dropped session and bound the backoff
+        // continuation (G14-a, all three seats).
+        let gate = self.maintain_gate(&peer_id);
+        let guard = gate.lock().await;
+
+        // M1: a relationship exists once a call has connected AND installed
+        // the graph — in memory, or in the tree across a restart (adopted with
+        // `graph_installed`, so no second set of lifecycle subscriptions).
+        let mut session = self.get_session(&peer_id);
+        let mut relationship = session
+            .as_ref()
+            .is_some_and(|s| s.state.lock().unwrap().graph_installed);
+        if !relationship {
+            match self.has_tree_resident_graph(&peer_id).await {
+                Ok(true) => {
+                    let (adopted, _) = self.get_or_create_session(&peer_id, params.clone());
+                    adopted.state.lock().unwrap().graph_installed = true;
+                    session = Some(adopted);
+                    relationship = true;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    return Ok(entity_handler::store_refusal_result(
+                        &e,
+                        "maintain-peer: the relationship's graph could not be read",
+                    ))
+                }
             }
+        }
+
+        let conn = match connected {
+            Ok(conn) => conn,
             Err(e) => {
-                if existed && reconnect_enabled {
-                    // Re-entry from the backoff continuation: keep the
-                    // retry loop alive — re-arm the standing resident and
-                    // schedule the next derived advance.
-                    if let Err(arm_err) = self.arm_backoff_retry(ctx, &session, &link).await {
+                if let Some(session) = session
+                    .as_ref()
+                    .filter(|_| relationship && reconnect_enabled)
+                {
+                    // M2: a failed connect on an existing relationship with
+                    // `reconnect` on keeps the retry loop alive — re-arm the
+                    // standing resident and schedule the next derived advance.
+                    //
+                    // The arm runs AFTER the gate is released: a bounded
+                    // policy's give-up writes the terminal status, whose
+                    // lifecycle delivery can reach `maintain-peer` again
+                    // (on-disconnect's `on_error` → the backoff advance), and
+                    // the gate is not re-entrant. Arming twice is idempotent
+                    // (the bind is content-idempotent; a newer schedule
+                    // supersedes by epoch).
+                    drop(guard);
+                    if let Err(arm_err) = self.arm_backoff_retry(ctx, session, &link).await {
                         tracing::warn!(
                             peer = %peer_id,
                             error = %arm_err,
                             "maintain-peer: re-arm backoff failed"
                         );
                     }
-                    // 200, not 502 (arch ruling 2). maintain-peer's contract
-                    // is MAINTAIN, not "connect now": with the retry armed the
-                    // operation did what it promises — the relationship is
-                    // being kept alive, and the peer being unreachable this
-                    // instant is the condition it exists to handle, not a
-                    // failure of it.
+                    // 200, not 502 (arch ruling 2; M2). maintain-peer's
+                    // contract is MAINTAIN, not "connect now": with the retry
+                    // armed the operation did what it promises — the
+                    // relationship is being kept alive, and the peer being
+                    // unreachable this instant is the condition it exists to
+                    // handle, not a failure of it.
                     //
                     // 502 here also made the backoff continuation's own
                     // re-EXECUTE look like a failed chain dispatch, so the
@@ -1174,26 +1247,43 @@ impl NetworkHandler {
                         error = %e,
                         "maintain-peer: unreachable, retry armed — 200 (maintain, not connect-now)"
                     );
-                    return self.maintain_result(&session);
+                    return self.maintain_result(session);
                 }
-                if !existed {
-                    // First imperative call failed — no session, no graph
-                    // (§4.1 step 1's 502 contract).
+                if !relationship && session.is_some() {
+                    // A session with no graph (an install that failed after
+                    // its connect) is not a relationship (M1); a failed
+                    // connect leaves nothing behind (M2).
                     self.drop_session(&peer_id);
                 }
-                // 502 stands for `reconnect: false`, where "connect now" IS
-                // the whole contract and there is no retry to succeed later.
+                // M2: `502` for `reconnect: false`, where "connect now" IS the
+                // whole contract, and for every call with no relationship —
+                // nothing installed, nothing bound.
                 return Ok(error_result(
                     STATUS_BAD_GATEWAY,
                     "connection_failed",
                     &format!("connect to {}: {}", peer_id, e),
                 ));
             }
+        };
+
+        let (session, _) = self.get_or_create_session(&peer_id, params.clone());
+        {
+            let mut st = session.state.lock().unwrap();
+            // Recovery ends the failure episode. The establish path
+            // already cleared the TREE's stamp (the `connected` write
+            // omits it); this clears the never-connected fallback, so
+            // the next episode starts a fresh curve rather than
+            // resuming this one.
+            st.failing_since = None;
+            st.params = params;
+            st.remote_hash = Some(conn.identity_hash);
         }
 
         // 2–4. Install the continuation graph + lifecycle subscriptions
-        // once per session (continuation re-puts are content-idempotent;
-        // subscriptions must not accumulate).
+        // once per relationship (continuation re-puts are content-idempotent;
+        // subscriptions must not accumulate). Under the gate, the read of
+        // `graph_installed` and its set are one step, so calls that connect
+        // together install one set and answer one `session_id` (M3).
         let graph_needed = !session.state.lock().unwrap().graph_installed;
         if graph_needed {
             let grant_hash = match self.handler_grant_hash(ctx).await {
@@ -1261,6 +1351,7 @@ impl NetworkHandler {
             st.subscription_ids = sub_ids;
             st.graph_installed = true;
         }
+        drop(guard);
 
         // 6. Session info (§2.4).
         self.maintain_result(&session)
@@ -4048,6 +4139,283 @@ mod tests {
         assert!(
             index.get(&resident).is_none(),
             "the resident is still bound"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // M1–M3 (PROPOSAL-CONCURRENT-MAINTAIN-PEER-CALLS-ANSWER-AS-ONE-AT-A-
+    // TIME-AND-A-RELATIONSHIP-BEGINS-WHEN-IT-IS-ESTABLISHED, DRAFT 1).
+    // -----------------------------------------------------------------
+
+    /// A link whose dial holds every caller at a barrier, so the calls are
+    /// all inside the dial at once (the coalesced waiters of §10.3
+    /// obligation 5), then answers `connects`. A subscribe answers `200`
+    /// with a fresh id after a yield, so a check-then-act around the install
+    /// interleaves.
+    struct BarrierLink {
+        barrier: tokio::sync::Barrier,
+        connects: bool,
+        subscribes: Mutex<usize>,
+        schedules: Mutex<usize>,
+    }
+
+    impl BarrierLink {
+        fn new(callers: usize, connects: bool) -> Self {
+            Self {
+                barrier: tokio::sync::Barrier::new(callers),
+                connects,
+                subscribes: Mutex::new(0),
+                schedules: Mutex::new(0),
+            }
+        }
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+    impl PeerLink for BarrierLink {
+        async fn probe_address(&self, _address: &str) -> bool {
+            false
+        }
+        async fn ensure_connected(
+            &self,
+            peer_id: &str,
+            _address: Option<&str>,
+        ) -> Result<ConnectedPeer, String> {
+            self.barrier.wait().await;
+            if self.connects {
+                Ok(ConnectedPeer {
+                    peer_id: peer_id.to_string(),
+                    identity_hash: Hash::compute("t", peer_id.as_bytes()),
+                })
+            } else {
+                Err("dial bound reached".into())
+            }
+        }
+        fn evict(&self, _peer_id: &str) {}
+        fn is_connected(&self, _peer_id: &str) -> bool {
+            self.connects
+        }
+        fn identity_hash_of(&self, _peer_id: &str) -> Option<Hash> {
+            None
+        }
+        async fn self_execute(
+            &self,
+            _uri: &str,
+            operation: &str,
+            _params: Entity,
+            _opts: ExecuteOptions,
+        ) -> Result<HandlerResult, HandlerError> {
+            assert_eq!(operation, "subscribe", "only the lifecycle subscribes");
+            tokio::task::yield_now().await;
+            let n = {
+                let mut n = self.subscribes.lock().unwrap();
+                *n += 1;
+                *n
+            };
+            let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
+                entity_ecf::text("subscription_id"),
+                entity_ecf::text(format!("sub-{n}")),
+            )]));
+            Ok(HandlerResult::ok(
+                Entity::new("system/subscription/subscribe-result", data).unwrap(),
+            ))
+        }
+        async fn mint_deliver_token(
+            &self,
+            _deliver_uri: &str,
+        ) -> Result<(Entity, Entity, Entity), String> {
+            let e = || Entity::new("primitive/any", vec![0xa0]).unwrap();
+            Ok((e(), e(), e()))
+        }
+        async fn write_released(&self, _peer_id: &str, _identity_hash: &Hash) {}
+        async fn write_retry_exhausted(&self, _p: &str, _i: &Hash, _f: u64) {}
+        async fn mark_connection_closed(&self, _identity_hash: &Hash) {}
+        fn schedule(&self, _delay_ms: u64, _task: ScheduledTask) {
+            *self.schedules.lock().unwrap() += 1;
+        }
+    }
+
+    fn barrier_handler(
+        index: Arc<entity_store::MemoryLocationIndex>,
+        local: &str,
+        link: Arc<BarrierLink>,
+    ) -> Arc<NetworkHandler> {
+        let pipeline = Arc::new(entity_store::NotifyingLocationIndex::new(
+            index,
+            Arc::new(|_| {}),
+        ));
+        let h = Arc::new(NetworkHandler::new(
+            Arc::new(entity_store::MemoryContentStore::new()),
+            pipeline,
+            local.to_string(),
+        ));
+        h.bind(link);
+        h
+    }
+
+    fn maintain_params_reconnect(peer: &str, reconnect: bool) -> Entity {
+        Entity::new(
+            TYPE_MAINTAIN_REQUEST,
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                (entity_ecf::text("peer_id"), entity_ecf::text(peer)),
+                (
+                    entity_ecf::text("reconnect"),
+                    entity_ecf::bool_val(reconnect),
+                ),
+            ])),
+        )
+        .unwrap()
+    }
+
+    fn bound_under(index: &entity_store::MemoryLocationIndex, local: &str, peer: &str) -> usize {
+        index
+            .list(&format!("/{local}/system/network/peers/{peer}/"))
+            .len()
+            + index
+                .list(&format!("/{local}/system/inbox/network/{peer}/"))
+                .len()
+    }
+
+    /// ⛔ **N-a: the waiters on a failed FIRST establishment answer `502` and
+    /// leave nothing.** Three calls are inside one dial when it fails. They
+    /// keyed the re-entry branch on a session the first call had created
+    /// before its dial ended, so two answered `200` naming a session the first
+    /// had just dropped, and bound the backoff continuation that a later call
+    /// then read as a relationship. **Control:** a fourth call afterwards is
+    /// still `502` — nothing was left to read as one.
+    ///
+    /// **Mutation:** key `relationship` on `self.get_session(..).is_some()`
+    /// (the old `existed`) and create the session before the dial; two
+    /// answers become `200` and this goes red.
+    #[tokio::test]
+    async fn n_a_waiters_on_a_failed_first_establishment_answer_502_and_leave_nothing() {
+        let local = real_peer();
+        let remote = real_peer();
+        let index = Arc::new(entity_store::MemoryLocationIndex::new());
+        let link = Arc::new(BarrierLink::new(3, false));
+        let h = barrier_handler(index.clone(), &local, link.clone());
+        let grant = Some(Hash::compute("t", b"grant"));
+        let c = || op_ctx("maintain-peer", maintain_params(&remote), grant);
+        let (c1, c2, c3) = (c(), c(), c());
+        let (a, b, d) = tokio::join!(h.handle(&c1), h.handle(&c2), h.handle(&c3));
+        let failed = Some("connection_failed".to_string());
+        for r in [a, b, d] {
+            assert_eq!(pair(&r.unwrap()), (502, failed.clone()));
+        }
+        assert_eq!(
+            bound_under(&index, &local, &remote),
+            0,
+            "a failed connect bound a resident"
+        );
+        assert_eq!(*link.schedules.lock().unwrap(), 0, "a retry was armed");
+        assert!(
+            h.get_session(&remote).is_none(),
+            "a session outlived its failed dial"
+        );
+
+        let link = Arc::new(BarrierLink::new(1, false));
+        let h2 = barrier_handler(index.clone(), &local, link);
+        *h2.sessions.lock().unwrap() = std::mem::take(&mut *h.sessions.lock().unwrap());
+        let r = h2.handle(&c()).await.unwrap();
+        assert_eq!(
+            pair(&r),
+            (502, failed),
+            "control: no relationship was left behind"
+        );
+    }
+
+    /// ⛔ **N-b: calls that connect together install ONE graph and answer ONE
+    /// `session_id`.** Each read *no graph installed* before any set it, so
+    /// each created its own pair of lifecycle subscriptions; one pair was
+    /// recorded and the rest stayed live and untracked.
+    ///
+    /// **Mutation:** drop the gate (`let guard = …` → nothing); the subscribe
+    /// count becomes 6 and this goes red.
+    #[tokio::test]
+    async fn n_b_calls_that_connect_together_install_one_graph_and_answer_one_session() {
+        let local = real_peer();
+        let remote = real_peer();
+        let index = Arc::new(entity_store::MemoryLocationIndex::new());
+        let link = Arc::new(BarrierLink::new(3, true));
+        let h = barrier_handler(index.clone(), &local, link.clone());
+        let grant = Some(Hash::compute("t", b"grant"));
+        let c = || op_ctx("maintain-peer", maintain_params(&remote), grant);
+        let (c1, c2, c3) = (c(), c(), c());
+        let (a, b, d) = tokio::join!(h.handle(&c1), h.handle(&c2), h.handle(&c3));
+        let ids: Vec<(Option<String>, Option<String>)> = [a, b, d]
+            .into_iter()
+            .map(|r| {
+                let r = r.unwrap();
+                assert_eq!(r.status, STATUS_OK, "{:?}", pair(&r));
+                (
+                    decode_text_field(&r.result.data, "session_id"),
+                    decode_text_field(&r.result.data, "chain_id"),
+                )
+            })
+            .collect();
+        assert!(
+            ids[0].0.is_some() && ids.iter().all(|i| *i == ids[0]),
+            "{ids:?}"
+        );
+        assert_eq!(
+            *link.subscribes.lock().unwrap(),
+            2,
+            "one lifecycle subscription per kind for the peer"
+        );
+    }
+
+    /// ⛔ **M1/M2: a graph that survived a restart in the tree IS a
+    /// relationship.** No session in memory, the on-disconnect resident bound:
+    /// a failed connect with `reconnect` on answers `200` with the retry armed,
+    /// and installs no second set of subscriptions. Then a call with
+    /// `reconnect: false` on the same relationship is `502` and leaves the
+    /// relationship bound.
+    ///
+    /// **Mutation:** make `has_tree_resident_graph` answer `Ok(false)`; the
+    /// first answer becomes `502` and this goes red.
+    #[tokio::test]
+    async fn a_graph_that_survived_a_restart_is_a_relationship_and_keeps_its_retry() {
+        let local = real_peer();
+        let remote = real_peer();
+        let index = Arc::new(entity_store::MemoryLocationIndex::new());
+        let resident = format!("/{local}/system/inbox/network/{remote}/on-disconnect");
+        index.set(&resident, Hash::compute("t", b"resident"));
+        let link = Arc::new(BarrierLink::new(1, false));
+        let h = barrier_handler(index.clone(), &local, link.clone());
+        let grant = Some(Hash::compute("t", b"grant"));
+
+        let r = h
+            .handle(&op_ctx("maintain-peer", maintain_params(&remote), grant))
+            .await
+            .unwrap();
+        assert_eq!(r.status, STATUS_OK, "{:?}", pair(&r));
+        assert_eq!(
+            *link.schedules.lock().unwrap(),
+            1,
+            "the retry was not armed"
+        );
+        assert_eq!(
+            *link.subscribes.lock().unwrap(),
+            0,
+            "a second set was subscribed"
+        );
+
+        let r = h
+            .handle(&op_ctx(
+                "maintain-peer",
+                maintain_params_reconnect(&remote, false),
+                grant,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(pair(&r), (502, Some("connection_failed".to_string())));
+        assert!(
+            index.get(&resident).is_some(),
+            "reconnect:false tore the relationship down"
+        );
+        assert!(
+            h.get_session(&remote).is_some(),
+            "reconnect:false dropped the relationship"
         );
     }
 }

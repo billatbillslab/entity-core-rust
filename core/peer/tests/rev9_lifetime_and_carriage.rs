@@ -8,9 +8,9 @@
 //! both are properties of the *dispatcher* and no in-process unit can see them:
 //!
 //! 1. **S-7:** *"Every capability the handshake or `connect:renew` mints carries
-//!    `expires_at`."* Then every record any identity can cause with what the
-//!    floor grants it expires, and the store is bounded by the admission rate
-//!    times the lifetimes issued.
+//!    `expires_at`."* ⛔ **WITHDRAWN by the fold** (landed §4.4: the floor alone
+//!    sets no `expires_at`; go `R-30q-1`). Its row is re-taken against §4.4 and
+//!    keeps go's T-1 clock check.
 //! 2. **S-10:** *"Carrying a thing persists nothing."* What an envelope's
 //!    `included` carries is request-scoped **for every caller** — and an
 //!    operation that binds an entity binds the verified signatures carried over
@@ -73,19 +73,16 @@ fn signature_over(kp: &Keypair, signer: entity_hash::Hash, target: entity_hash::
     .expect("signature entity encodes")
 }
 
-/// ⛔ **S-7 rev 9 — the handshake-minted capability carries `expires_at`.**
-///
-/// The responder's minted token is the one every floor caller wields, so its
-/// lifetime is what bounds every record such a caller can cause. Read from the
-/// responder's own session entity — the R3a anchor — because that is where the
-/// granter records what it minted.
-///
-/// ⚠ **`None` here is the whole of the old behaviour**, and it reads as benign:
-/// a token with no expiry is simply a token that keeps working. What it meant
-/// was that a fresh identity's revocation records were permanent and the quota
-/// was the only thing standing between the store and unbounded growth.
+/// ⛔ **A floor-only handshake mint carries NO `expires_at`, and is stamped on
+/// `F`** (§4.4, 0.8.3.26). Re-taken, not ported: this row asserted S-7 rev 9's
+/// *"every capability the handshake mints carries `expires_at`"*, which the fold
+/// withdrew, and it pinned the withdrawn rule green here for eight weeks while
+/// go and py minted none (go `R-30q-1`). Read from the responder's own session
+/// entity — the R3a anchor — because that is where the granter records what it
+/// minted. **Mutation:** initialise `assemble_inbound_grants`' `expires_at` to
+/// `Some(now + HANDSHAKE_TOKEN_TTL_MS)`; this goes red.
 #[tokio::test]
-async fn every_capability_the_handshake_mints_carries_an_expiry() {
+async fn a_floor_only_handshake_mint_carries_no_expiry_and_is_stamped_on_f() {
     use transport::{MemoryConnector, MemoryListener, MemoryTransportRegistry};
 
     let registry = MemoryTransportRegistry::new();
@@ -141,22 +138,15 @@ async fn every_capability_the_handshake_mints_carries_an_expiry() {
     let token = entity_capability::CapabilityToken::from_entity(&token_entity)
         .expect("the minted token decodes");
 
-    let expires_at = token.expires_at.expect(
-        "S-7 rev 9 `[MUST]`: every capability the handshake mints carries `expires_at`. \
-         Without it, every record a floor caller can cause is permanent, and the quota \
-         revision 9 withdrew was the only bound on the store.",
+    // ⛔ Re-taken (go `R-30q-1`): rev 9's *"every capability the handshake mints
+    // carries `expires_at`"* did not survive the fold. Landed §4.4: *"What the
+    // floor alone grants is minted as above"* — no `ttl_ms`, no `expires_at`.
+    // The bound on the records a floor caller causes is §5.1's record drop.
+    assert_eq!(
+        token.expires_at, None,
+        "§4.4: a floor-only handshake mint carries no `expires_at`"
     );
     let now = entity_capability::wall_clock_ms();
-    assert!(
-        expires_at > now,
-        "the mint is live when it is issued (created_at ≤ F < expires_at)"
-    );
-    assert!(
-        expires_at <= now + entity_capability::HANDSHAKE_TOKEN_TTL_MS + 5_000,
-        "and its lifetime is the declared local policy, not an arbitrary far future: \
-         `expires_at` {expires_at} is past F + {} ms",
-        entity_capability::HANDSHAKE_TOKEN_TTL_MS
-    );
     assert!(
         token.created_at <= now + 5_000 && token.created_at + 5_000 >= now,
         "⛔ go's trap T-1: a mint stamps by the clock its validity is judged on (`F`, \

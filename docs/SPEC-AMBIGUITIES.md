@@ -6762,11 +6762,25 @@ on a live endpoint — and a consumer that reads the status to decide *whether* 
 peer (the browser's rendezvous keeper does) never does. In a browser a reload is a restart, and the
 tree is on IndexedDB.
 
-**What we shipped.** Nothing; the stale row is the current behaviour. We did not add a start-time
-reset because every shape of it is a choice the spec has not made: which status (`disconnected`
-opens a failure episode and sets `failing_since` for a failure that was not observed; `suspect`
-asserts a transport error), which `reason` (none of the eight fits, and minting one is protocol
-design), and whether it fires the lifecycle subscribers every write to this entity fans out to.
+**What we shipped (until 2026-12-01).** Nothing; the stale row was the behaviour. We did not add a
+start-time reset because every shape of it is a choice the spec has not made: which status
+(`disconnected` opens a failure episode and sets `failing_since` for a failure that was not
+observed; `suspect` asserts a transport error), which `reason` (none of the eight fits, and minting
+one is protocol design), and whether it fires the lifecycle subscribers every write to this entity
+fans out to. ⚠ **This entry was never routed** — the cost was K-76 (below), eleven weeks later.
+
+**Interim choice, built 2026-12-01 (K-76).** `entity-browser-rust`
+`ROUTING-2026-11-30-c-entity-core-rust-K-76-A-PEER-STAYS-CONNECTED-IN-ITS-STATUS-RECORD-ACROSS-A-RESTART`
+measured it on a desktop host: 10 of 12 records `connected`, up to ~19 days stale, and a
+*Requests* view built on them. `liveness::sweep_liveness_at_boot`, once per start before any
+listener, dial or subscription load: a `connected`/`suspect` becomes a bare `disconnected` — no
+`reason`, no `connection` (§3.13: *"absent when no session with the peer is live"*), `last_seen`
+kept, `failing_since` kept where an episode was open and otherwise opened at the start. It fans out
+to **nobody** (the engine is not loaded yet), so a §4.1 graph that survived the restart is not
+re-armed by it. GUIDE-OPERATIONAL-STATE §9 step 3 (informative) is the only text that says this;
+go and py do not do it (read at go `be689b4c`, py `6b78d49`). Gate
+`core/peer/tests/no_session_survives_a_restart.rs`. **Routed** with the fan-out question:
+`ROUTING-2026-12-01-c-entity-system-architecture-a-peers-start-is-unspecified-for-its-liveness-records-one-sentence-for-3-13-and-whether-the-reset-re-arms` (this seat).
 
 **Ask.** Rule what a restarting peer MUST (or MAY) do with a pre-restart `connected`/`suspect` row.
 Candidates: (a) a start-time write to `disconnected` with a new `reason` (e.g. `local-restart`,

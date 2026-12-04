@@ -979,3 +979,28 @@ in a sibling's tree; it is worth re-reading, not filing as closed.
 - The **`relay` category stays 18/18 either way** and the 7c destination rows deliver Mode F's raw inner, so
   neither ever saw this gap — *a green cross-impl category is not coverage of the surface it is named for*
   (above), measured again.
+
+## ⛔ A MUST whose value no wire carries has no failing row, and the cohort reads green while it is missing (2026-12-02)
+
+**Symptom you arrive with:** a counterpart's packet says a bound is missing here (go `-02-d` R-02d-1: *"named
+searches … found no pre-establishment byte count"*), and you are about to build only that one.
+
+**Mechanism.** `ENTITY-CORE-PROTOCOL` §4.10 (e)–(h) have been MUSTs since `0.8.3.26`, each *"finite and
+declared"*. **This tree enforced none of the four until 2026-12-02**, and every gate and every cohort run was green
+for ten weeks: (e), (f) and (h) turn on values the responder declares and no wire carries, and (g)'s rows arrived
+only with `-42-A`. A silent initiator was held forever. Reading for (g) found the other three. **(h) looked
+built**: the comment on `renew` called it *"the per-session budget"* every EXECUTE passes, which is not what (h)
+bounds. A comment that restates a rule wrongly turns an unbuilt MUST into a built-looking one, and grepping our
+own tree for the rule's letter finds the comment.
+
+**Do.** When a row-less obligation is reported missing, read **its whole paragraph** in the spec and grep each
+clause **by its normative noun** (*"handshakes begun"*, *"concurrent sessions"*, *"time from accept"*), not by
+our name for it. Treat a comment as a claim to verify. Then build a row that drives the real entry point for each
+one. DRAFT 6 §4 makes those rows ours to own.
+
+**Enforcement.** `core/peer/tests/the_pre_authentication_bounds_and_the_refusal_drain.rs` (the drain, (g), (f) on a
+paused clock), `preauth::tests` ((e)'s eviction, (g)'s backstop, (h) per source and in total, the /64 key) and
+`connection::connect_renew_tests::a_renew_past_h_is_429_rate_limited`. Each was red under its mutation.
+⚠ **go's `resource_bounds.r3_connection_flood` (a §4.10(c) row) PASSES here because of (h)**, not (c), which is
+unbuilt: the flood crosses 200 handshakes per second from one source. Do not cite r3 as (c).
+

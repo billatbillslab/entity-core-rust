@@ -9,7 +9,7 @@ use entity_entity::{EntityUri, Envelope};
 use entity_handler::{
     ExecuteFn, ExecuteOptions, HandlerContext, HandlerError, STATUS_AUTH_FAILED,
     STATUS_BAD_REQUEST, STATUS_CONFLICT, STATUS_FORBIDDEN, STATUS_INTERNAL_ERROR, STATUS_NOT_FOUND,
-    STATUS_NOT_SUPPORTED, STATUS_PAYLOAD_TOO_LARGE,
+    STATUS_NOT_SUPPORTED, STATUS_PAYLOAD_TOO_LARGE, STATUS_RATE_LIMITED,
 };
 use entity_protocol::{
     build_error_response, build_execute_response, build_execute_response_with_included, Connection,
@@ -249,9 +249,16 @@ fn send_preadmission_refusal(
 ///
 /// Arm (f) does not arise here: pre-`Established` there are no admitted requests
 /// to destroy, so the caller closes afterwards and §4.11 leaves that to it.
+///
+/// ⛔ **Then it closes the refused session, and the write is inside that
+/// session's deadline** (0.8.4 §4.2; go `-03-a` R-03a-1) — `decided` is when
+/// the refusal was decided, and `preauth::close_refused` counts from it.
 #[allow(clippy::too_many_arguments)]
-async fn write_preadmission_refusal<W: tokio::io::AsyncWrite + Unpin>(
-    writer: &mut W,
+async fn write_preadmission_refusal(
+    writer: &mut crate::session_link::SessionWriter,
+    reader: &mut crate::session_link::SessionReader,
+    slot: &crate::preauth::PreauthSlot,
+    decided: web_time::Instant,
     shared: &PeerShared,
     request: Option<entity_hash::Hash>,
     request_id: &str,
@@ -260,14 +267,14 @@ async fn write_preadmission_refusal<W: tokio::io::AsyncWrite + Unpin>(
     message: &str,
     format: u8,
 ) {
-    if let Ok(resp) = build_error_response(request_id, status, code, message) {
+    let frame = build_error_response(request_id, status, code, message)
+        .ok()
         // §3a, on the pre-establishment half too. ⚠ **This is one of the four
         // reader-level paths go found unsigned**: a counterpart mid-handshake
         // that discards it learns nothing until its own deadline, which is
         // exactly the silence §4.11 exists to remove.
-        let signed = sign_outbound_response(shared, resp, request, format);
-        let _ = write_frame(writer, &encode_envelope(&signed)).await;
-    }
+        .map(|resp| encode_envelope(&sign_outbound_response(shared, resp, request, format)));
+    crate::preauth::close_refused(writer, reader, slot, decided, frame.as_deref()).await;
 }
 
 /// The `(status, code)` §4.11 assigns a [`entity_wire::WireError`] arising at a
@@ -400,9 +407,34 @@ pub async fn handle_connection(
     // authenticated. That includes *"not an `ECS` 0x01 stream"* — which is
     // what a pre-`.26` peer dialling us now looks like, and `CH-R6`'s
     // four-byte check is the mirror of this at an old listener.
-    let link =
-        crate::session_link::respond_any(conn.reader, conn.writer, shared.config.accepting())
-            .await?;
+    //
+    // ⛔ **§4.10 (e), (f) and (g) run from here — every byte of the session's
+    // input from its first, the binding's exchange included** (`0.8.3.27`).
+    // The slot is (e)'s; `decide_by` is (f)'s; the gauge counts (g) beneath the
+    // binding, and the binding's exchange is part of what it counts. Each ends
+    // the session with no byte. `crate::preauth` says what each declares.
+    let source = crate::preauth::source_key(&conn.remote_addr);
+    if !shared.handshake_rate.admit(&source) {
+        return Err(PeerError::ConnectionError(format!(
+            "§4.10(h): past the handshakes begun per second (from {source}); ended with no byte"
+        )));
+    }
+    let slot = shared.preauth_slots.admit();
+    let gauge = crate::preauth::PreauthGauge::armed();
+    let decide_by = web_time::Instant::now() + crate::preauth::PRE_AUTH_DECISION_DEADLINE;
+    let counted: Box<dyn tokio::io::AsyncRead + Unpin + Send> =
+        Box::new(crate::preauth::Counted::new(conn.reader, gauge.clone()));
+    let link = crate::preauth::within(
+        &slot,
+        decide_by,
+        crate::session_link::respond_any_counted(
+            counted,
+            conn.writer,
+            shared.config.accepting(),
+            gauge.clone(),
+        ),
+    )
+    .await??;
     let (mut reader, mut writer, binding) = (link.reader, link.writer, link.binding);
 
     // §4.1: a responder is never in `AwaitingHello` — it speaks first.
@@ -449,9 +481,13 @@ pub async fn handle_connection(
         &conn.channel,
     )
     .map_err(|e| PeerError::ConnectionError(format!("build the first frame: {}", e)))?;
-    write_frame(&mut writer, &encode_envelope(&first_frame))
-        .await
-        .map_err(|e| PeerError::ConnectionError(format!("write the first frame: {}", e)))?;
+    crate::preauth::within(
+        &slot,
+        decide_by,
+        write_frame(&mut writer, &encode_envelope(&first_frame)),
+    )
+    .await?
+    .map_err(|e| PeerError::ConnectionError(format!("write the first frame: {}", e)))?;
 
     // --- §4.6: receive authenticate → send the grant ---
     tracing::debug!("awaiting remote authenticate");
@@ -461,7 +497,13 @@ pub async fn handle_connection(
     // refused before its `uri` and `operation` can be read, so it ends the
     // session with **no byte: no frame and no `CLOSE`**. This arm answered a
     // coded §4.11 refusal and a `CLOSE`; a `CLOSE` is a byte.
-    let frame = match read_frame(&mut reader, DEFAULT_MAX_FRAME_SIZE).await {
+    let frame = match crate::preauth::within(
+        &slot,
+        decide_by,
+        read_frame(&mut reader, DEFAULT_MAX_FRAME_SIZE),
+    )
+    .await?
+    {
         Ok(f) => f,
         Err(e) => {
             return Err(PeerError::ConnectionError(format!(
@@ -469,6 +511,29 @@ pub async fn handle_connection(
             )));
         }
     };
+    // ⛔ **§4.10(g), judged where the first frame ends** (`-42-A` DRAFT 6, go's
+    // R-02d-1): every byte from the session's first through the `authenticate`'s
+    // last and the protection after it in the unit its binding reads whole —
+    // `ecs`'s message, `tls13`'s record, `plain`'s message — and none of what
+    // that unit carries after it. Past the bound the session ends with no byte,
+    // whatever the frame, and before anything reads its `uri`.
+    //
+    // ⚠ **A frame that is not an `authenticate` ends with no byte either way**,
+    // so judging here, before the frame is classified, changes no answer for
+    // one — and it is the only place the count is exact: nothing past this
+    // unit has been read (the reader asks for a message only when the frame
+    // still wants bytes), which is also DRAFT 6 §4.2's hold.
+    let counted_bytes = crate::preauth::counted_through_the_authenticate(&gauge, &reader);
+    if counted_bytes > crate::preauth::PRE_ESTABLISHMENT_BYTE_BOUND {
+        return Err(PeerError::ConnectionError(format!(
+            "§4.10(g): {counted_bytes} bytes before establishment through the first frame, past \
+             {}; ended with no byte",
+            crate::preauth::PRE_ESTABLISHMENT_BYTE_BOUND
+        )));
+    }
+    // Decided from here on: no later byte counts, and a refusal's drain is not
+    // (g)'s (DRAFT 5 K-02b-4).
+    gauge.disarm();
     let auth_envelope = match decode_envelope(&frame) {
         Ok(e) => e,
         // ⛔ G1 (DRAFT 6): a frame past §4.10(d)'s nesting bound ends the
@@ -491,8 +556,12 @@ pub async fn handle_connection(
             // The frame arrived whole and did not decode as an envelope, so
             // the root cannot be named either (§3a, F114's second half: a
             // refusal names what it can, and here that is nothing).
+            let decided = web_time::Instant::now();
             write_preadmission_refusal(
                 &mut writer,
+                &mut reader,
+                &slot,
+                decided,
                 &shared,
                 no_name_for_undecoded_frame(),
                 "",
@@ -502,7 +571,6 @@ pub async fn handle_connection(
                 conn.active_hash_format,
             )
             .await;
-            let _ = writer.send_close().await;
             return Err(PeerError::ConnectionError(format!(
                 "decode authenticate: {}",
                 e
@@ -525,9 +593,16 @@ pub async fn handle_connection(
     // not, which is why the writer task sends it only once the response channel
     // has drained.
     //
-    // ⚠ `let _ =` on both, deliberately: a counterparty that has already gone
-    // away is not this peer's failure to report, and the refusal frame is the
-    // obligation — the close is the courtesy that follows it.
+    // ⛔ **And the drain is a DRAIN, ended only by DRAFT 6 §4.2's closed list**
+    // (`preauth::close_refused`). This returned straight after `CLOSE`, so the
+    // transport closed with the initiator's input unread and the kernel reset
+    // it — go's R-02f-1, P4-b's teeth: *"connection reset by peer"* on the
+    // probe's next write, at `ecs` and `tls13`.
+    //
+    // ⛔ **The refusal's write is inside the refused session's deadline**,
+    // counted from the decision (0.8.4 §4.2; go `-03-a` R-03a-1): it was an
+    // untimed `write_frame` here, before `close_refused` started the clock, so
+    // an initiator that never read held the session open without end.
     //
     // ⛔ **§3a applies to these too** (carried-request DRAFT 3): a refused
     // `authenticate` is answered with a **signed** response naming the
@@ -535,6 +610,7 @@ pub async fn handle_connection(
     // there is always a request to name — unlike the two reader arms above.
     macro_rules! refuse_and_close {
         ($writer:expr, $refusal:expr) => {{
+            let decided = web_time::Instant::now();
             // F117: the recomputed hash of the `authenticate` being refused.
             // §4.5a: the floor until `authenticate`'s step 6 negotiates.
             let signed = sign_outbound_response(
@@ -544,8 +620,7 @@ pub async fn handle_connection(
                 conn.active_hash_format,
             );
             let frame = encode_envelope(&signed);
-            let _ = write_frame($writer, &frame).await;
-            let _ = $writer.send_close().await;
+            crate::preauth::close_refused($writer, &mut reader, &slot, decided, Some(&frame)).await;
         }};
     }
 
@@ -687,6 +762,8 @@ pub async fn handle_connection(
     write_frame(&mut writer, &auth_frame)
         .await
         .map_err(|e| PeerError::ConnectionError(format!("write auth response: {}", e)))?;
+    // Established: its initiator is authenticated, so it leaves (e).
+    drop(slot);
 
     // `remote_peer_id` is now populated on conn after authenticate.
     let remote_peer_id = conn
@@ -706,8 +783,9 @@ pub async fn handle_connection(
     // than re-read per request, and that is the honest shape**: these four
     // values are fixed for the life of the session — `authenticate` is the only
     // thing that sets them and a second `authenticate` is `409`.
-    let authenticated_session =
+    let mut authenticated_session =
         AuthenticatedSession::of(&conn).expect("the session identity is set after authenticate");
+    authenticated_session.handshake_source = source;
     // §4.5a item 1: every frame this session sends from here on is authored
     // under what the handshake negotiated — fixed for the session's life.
     let active_format = authenticated_session.active_hash_format;
@@ -2048,11 +2126,16 @@ pub(crate) async fn assemble_inbound_grants(
     // registered (no-op when absent — backward-compat for peers without
     // the §6.2 handler).
     //
-    // ⛔ **And the matched entry decides the LIFETIME (S-7 rev 10).** A key no
-    // entry names gets this peer's own value and MUST get one; a key an entry
-    // names gets that entry's `ttl_ms`, and none if it sets none; a key matched
-    // only by `default` gets the lesser of `default`'s and this peer's own.
-    let mut expires_at = Some(now_ms + entity_capability::HANDSHAKE_TOKEN_TTL_MS);
+    // ⛔ **And the matched entry decides the LIFETIME — the floor alone sets
+    // none** (§4.4 `[MUST]`, 0.8.3.26): *"A token the handshake or `renew`
+    // mints under a policy entry — `default` included — carries that entry's
+    // `ttl_ms` …; with no `ttl_ms`, no `expires_at`. … What the floor alone
+    // grants is minted as above."* S-7 rev 10's *"a key no entry names …
+    // carries `expires_at`"* did not survive the fold (rev 15 S-6), and this
+    // seat kept it: a floor-only token expired in 24 h here and never at go or
+    // py (go R-30q-1). What bounds the records a stranger can cause is §5.1's
+    // record drop, not this lifetime.
+    let mut expires_at = None;
     if shared
         .handler_registry
         .get(&format!("/{}/system/capability", shared.peer_id))
@@ -2115,15 +2198,14 @@ pub(crate) async fn assemble_inbound_grants(
 }
 
 /// ⛔ **THE HANDSHAKE MINT'S LIFETIME, from the entry that matched `[MUST]`**
-/// (S-7 rev 10, scoping rev 9's blanket MUST).
+/// (§4.4, 0.8.3.26): *"A token the handshake or `renew` mints under a policy
+/// entry — `default` included — carries that entry's `ttl_ms` (§5.6's rules,
+/// `0` included); with no `ttl_ms`, no `expires_at`."*
 ///
-/// > *"Every capability the handshake or `connect:renew` mints for a key **that
-/// > no policy entry names** — from the floor and the `default` entry alone —
-/// > carries `expires_at`. … **A policy entry that names a key sets the
-/// > lifetime of what the handshake and renewal mint for that key, by its
-/// > existing `ttl_ms`**; absent, the token has no `expires_at`. A key matched
-/// > only by `default` always gets one: the lesser of `default`'s `ttl_ms` and
-/// > the peer's own value."*
+/// ⚠ **S-7 rev 10's split is WITHDRAWN** — *"a key that no policy entry names
+/// … carries `expires_at`"* and *"a key matched only by `default` always gets
+/// one: the lesser of `default`'s `ttl_ms` and the peer's own value"*. The fold
+/// (rev 15 S-6) kept neither, and this seat ran both until go's R-30q-1.
 ///
 /// ⚠ **Rev 9's blanket MUST expired the operator's own remote authority**, and
 /// through it every durable remote installation — a continuation's cross-peer
@@ -2165,16 +2247,9 @@ fn lifetime_agrees(cached: Option<u64>, due: Option<u64>, now_ms: u64) -> bool {
 }
 
 fn handshake_mint_expiry(now_ms: u64, matched: &MatchedPolicy) -> Option<u64> {
-    let own = now_ms + entity_capability::HANDSHAKE_TOKEN_TTL_MS;
-    let from_ttl = match (matched.exact, matched.ttl_ms) {
-        // An entry that names the key: its lifetime, or none.
-        (true, Some(ttl)) => Some(now_ms.saturating_add(ttl)),
-        (true, None) => None,
-        // `default` names nobody, so the token always expires — at the lesser
-        // of what the entry allows and what this peer issues.
-        (false, Some(ttl)) => Some(own.min(now_ms.saturating_add(ttl))),
-        (false, None) => Some(own),
-    };
+    // §4.4: the matched entry's `ttl_ms`, `default` included — with none, no
+    // `expires_at`. `matched.exact` no longer asks anything here (go R-30q-1).
+    let from_ttl = matched.ttl_ms.map(|ttl| now_ms.saturating_add(ttl));
     // ⛔ **THE ENTRY'S OWN `expires_at` CAPS THIS MINT WHILE THE ENTRY IS LIVE,
     // AND ONLY THEN, AND ONLY WHEN `ttl_ms` SET A LIFETIME TO CAP** (B C-9 as
     // ruled 2026-10-13; go `-10-13-e` §1, `-10-14-a` §4).
@@ -2327,6 +2402,10 @@ pub(crate) struct AuthenticatedSession {
     /// §4.2a). A request whose author is this session's peer needs no
     /// `expires_at` over a secure binding and MUST carry one otherwise.
     pub(crate) channel: String,
+    /// What a `connect:renew` on this session counts against under §4.10(h):
+    /// the accepted transport's source (`preauth::source_key`). Empty on a
+    /// dialed session, which observed no source; the total still applies.
+    pub(crate) handshake_source: String,
 }
 
 impl AuthenticatedSession {
@@ -2352,6 +2431,7 @@ impl AuthenticatedSession {
             remote_identity: conn.remote_identity.clone(),
             active_hash_format: conn.active_hash_format,
             channel: conn.channel.clone(),
+            handshake_source: String::new(),
         })
     }
 }
@@ -2837,6 +2917,7 @@ pub(crate) async fn build_connection_grant_response(
         remote_identity: _,
         active_hash_format,
         channel: _,
+        handshake_source: _,
     } = session;
     let remote_peer_id = remote_peer_id.clone();
 
@@ -3597,12 +3678,23 @@ async fn dispatch_request_unsaved(
                         // `lifetime_agrees` all come along. See
                         // `build_connection_grant_response`.
                         //
-                        // §4.10(h): it *"counts against"* the per-session
-                        // budget, which is the same accounting every inbound
-                        // EXECUTE on this session already passes through — a
-                        // `renew` arrives as an ordinary admitted EXECUTE and
-                        // is admitted by the same path.
+                        // ⛔ **§4.10(h): it *"counts against"* the handshakes
+                        // begun per second, and past them is `429
+                        // rate_limited`** (`0.8.3.29`). This comment used to
+                        // call (h) *"the per-session budget"* every EXECUTE
+                        // passes — which is not what (h) bounds, and is how
+                        // (h) read as built while nothing enforced it.
                         "renew" => match session {
+                            Some(s) if !shared.handshake_rate.admit(&s.handshake_source) => {
+                                build_error_response(
+                                    &fields.request_id,
+                                    STATUS_RATE_LIMITED,
+                                    "rate_limited",
+                                    "connect:renew past the handshakes begun per second \
+                                     (§4.10(h))",
+                                )
+                                .unwrap_or_else(|_| Envelope::new(envelope.root.clone()))
+                            }
                             Some(s) => {
                                 // The response must answer THIS request, so the
                                 // request_id is the caller's, not a minted one.
@@ -10206,20 +10298,23 @@ mod revision_15_and_b_c9_tests {
              lifetime `ttl_ms` never set"
         );
 
-        // `default` matches nobody, so its token always expires — at the lesser
-        // of the entry's allowance and this peer's own value. Unchanged by C-9,
-        // pinned here because the `live` rewrite passes through this arm.
-        let own = now + entity_capability::HANDSHAKE_TOKEN_TTL_MS;
+        // ⛔ **`default` takes its own `ttl_ms` exactly, and none without one**
+        // (§4.4 `[MUST]`, 0.8.3.26: *"under a policy entry — `default`
+        // included — carries that entry's `ttl_ms` …; with no `ttl_ms`, no
+        // `expires_at`"*). Re-taken, not ported: this pair pinned S-7 rev 10's
+        // *"`default` always gets one, the lesser of its and the peer's own"*,
+        // which the fold withdrew (go R-30q-1). **Mutation:** restore the
+        // `exact` split; both asserts go red.
         assert_eq!(
             handshake_mint_expiry(now, &entry(None, None, false, true)),
-            Some(own),
-            "a key matched only by `default` always gets an `expires_at`"
+            None,
+            "a key matched only by a `default` with no `ttl_ms` gets no `expires_at`"
         );
+        let two_days = 2 * 86_400_000_u64;
         assert_eq!(
-            handshake_mint_expiry(now, &entry(Some(1_000), None, false, true)),
-            Some(now + 1_000),
-            "`default` with a tighter `ttl_ms` than the peer's own value takes the \
-             tighter one"
+            handshake_mint_expiry(now, &entry(Some(two_days), None, false, true)),
+            Some(now + two_days),
+            "`default`'s `ttl_ms` is the lifetime, not capped by a value of this peer's"
         );
     }
 }
@@ -10259,6 +10354,7 @@ mod connect_renew_tests {
             remote_identity: remote.peer_entity().ok(),
             active_hash_format: entity_hash::HASH_ALGORITHM_SHA256,
             channel: entity_protocol::channel::CHANNEL_ECS.to_string(),
+            handshake_source: String::new(),
         };
         (shared, session)
     }
@@ -10326,6 +10422,38 @@ mod connect_renew_tests {
     /// ⭐ **`renew` answers `200` with a `system/capability/grant`, carrying
     /// the token, the granter identity and the signature** (§4.4) — and it does
     /// it with **no `author` and no `capability`** in the request (§4.2a).
+    #[tokio::test]
+    /// ⛔ **§4.10(h): a `connect:renew` past the handshakes begun per second is
+    /// `429 rate_limited`** (`0.8.3.29`), counted against the session's source.
+    /// Red while (h) was read as *"the per-session budget"*: every renew was
+    /// answered `200`.
+    async fn a_renew_past_h_is_429_rate_limited() {
+        let (shared, mut session) = peer_and_session(0xd5, 0xd6);
+        session.handshake_source = "198.51.100.77".to_string();
+        let answered = loop {
+            let second = crate::preauth::HandshakeRate::now_second();
+            while shared
+                .handshake_rate
+                .admit_at(second, &session.handshake_source)
+            {}
+            let response = dispatch_request_on_session(
+                &renew_envelope("renew-h"),
+                shared.clone(),
+                None,
+                Some(&session),
+            )
+            .await;
+            if crate::preauth::HandshakeRate::now_second() == second {
+                break response;
+            }
+        };
+        assert_eq!(
+            status_and_code(&answered),
+            (429, "rate_limited".to_string()),
+            "§4.10(h): renew counts against the handshake rate"
+        );
+    }
+
     #[tokio::test]
     async fn renew_delivers_a_grant_on_a_request_carrying_no_author_and_no_capability() {
         let (shared, session) = peer_and_session(0xd1, 0xd2);
