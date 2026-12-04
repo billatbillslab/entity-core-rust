@@ -821,6 +821,29 @@ constant format; the pinned ones are `system/peer` (§4.5a item 1a) and both `he
 `ROUTING-2026-10-05-a-entity-core-rust-entity-core-py-build-0-8-3-24-…`; measured here before
 fixing.
 
+### The inverse: a home value reached through the FLOOR constructor (2026-11-22, go G-22c-2)
+
+Same coincidence, other direction. `ConstraintRef::content_hash` (`core/types`) called
+`Hash::compute`, which is **always SHA-256**, while `ConstraintRef::to_entity` and the descriptor
+around it used `Entity::new` (home). At a SHA-256 home the two agree, so every test passed. On a
+SHA-384 peer every constrained built-in published a 49-byte descriptor over 33-byte constraint
+hashes, and go's `type_system` `*_match` rows reported five WARNs (`compatibility-report`,
+`compatible-request`, `converge-request`, `reconcile-request`, `violation`). As WARNs they did
+not move the freeze, and go could not say whose bug it was. **`Hash::compute`'s own doc said
+"the process default for non-connection-bound authoring", which was false and is what made the
+call look right**; the doc is corrected.
+
+The sweep it started found two more of the same: `storage-substitute-sources`'
+`entity_hash_matches` recomputed at the floor, so a SHA-384 fetch could never match; and
+`build_202_response` hand-built its null entity at the floor, which `entity_protocol`'s
+`null_result_entity` claimed to equal. ⚠ **The first sweep cut each file at its first
+`#[cfg(test)]` and missed a live site** (`compute/src/lib.rs`); strip by brace counting.
+
+**Enforcement.** `core/hash/tests/floor_constructor_sites.rs` (every production
+`Hash::compute(` is a closed list with its reason, and one entry is marked CANDIDATE);
+`core/types/tests/constraint_hash_follows_home_format.rs` (reads the published descriptor bytes
+at `0x00` and `0x01`). Both were mutation-checked against the old line.
+
 ## Strict canonical admission can EMPTY a fixture class, and the emptiness needs its own alarm
 
 **Mechanism.** A byte-fidelity row needs a fixture that is **admissible and lossy** — bytes the

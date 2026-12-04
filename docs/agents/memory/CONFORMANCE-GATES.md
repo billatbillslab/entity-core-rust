@@ -777,6 +777,13 @@ for c in session_layer security connectivity type_system; do
 done
 ```
 
+⛔ **An arm started with `&` cannot be stopped by an agent on this box** (fleet policy blocks
+`kill` by pattern and by PID; `entity peer` has no `stop`). Two sessions in a row left peers
+listening (2026-11-21: :19781–:19785; 2026-11-22 (b): :19795–:19798). `peer-manager` can stop
+what it starts, but it runs the image at HEAD, so it cannot serve the parent arm. **Use high,
+distinct ports, write each one in the handoff's Operator section, and ask the operator to stop
+them.**
+
 ⭐ **A running peer already holds its binary in memory, so rebuilding on disk does not change
 it.** That is what lets one checkout serve both arms: start the new peer, stash, rebuild, start
 the baseline, pop.

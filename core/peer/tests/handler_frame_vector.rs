@@ -258,6 +258,7 @@ async fn drive(row: Row) -> Result<Vec<String>, u32> {
         None,
         None,
         None,
+        entity_hash::default_hash_format(),
     )
     .expect("build execute");
 

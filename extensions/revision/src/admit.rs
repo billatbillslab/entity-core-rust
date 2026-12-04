@@ -131,14 +131,38 @@ impl Servable {
     }
 }
 
-/// One trie walk under a `may_get` that is pure, memoized across every root
-/// it is asked about: `(any readable, any unreadable)` beneath a node. A node
-/// not held binds nothing here.
+/// ⛔ **The ONE per-path predicate of a history** (-L Amendment 3 item 6; A-67
+/// §15.3): may the principal `get` the binding whose key, relative to the
+/// history's tree prefix, is `key`? Every operation that answers per path —
+/// `fetch`, `fetch-diff`, `fetch-entities`, `diff`, `status` — asks it here,
+/// so the rule is stated once ([`RevisionHandler::may_get`], memoized per
+/// path).
+pub(crate) struct PathReader<'a> {
+    handler: &'a RevisionHandler,
+    ctx: &'a HandlerContext,
+    tree_prefix: String,
+    memo: std::sync::Mutex<HashMap<String, bool>>,
+}
+
+impl PathReader<'_> {
+    pub(crate) fn may_read(&self, key: &str) -> bool {
+        let path = format!("{}{key}", self.tree_prefix);
+        let mut memo = self.memo.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ok) = memo.get(&path) {
+            return *ok;
+        }
+        let ok = self.handler.may_get(self.ctx, &path);
+        memo.insert(path, ok);
+        ok
+    }
+}
+
+/// One trie walk under a [`PathReader`], memoized across every root it is
+/// asked about: `(any readable, any unreadable)` beneath a node. A node not
+/// held binds nothing here.
 struct ServableWalk<'r, 'p> {
     read: trie::NodeReader<'r>,
-    tree_prefix: &'p str,
-    may_get: &'p dyn Fn(&str) -> bool,
-    may: HashMap<String, bool>,
+    paths: &'p PathReader<'p>,
     stats: HashMap<Hash, (bool, bool)>,
     leaves_ok: HashSet<Hash>,
     leaves_seen: HashSet<Hash>,
@@ -157,12 +181,7 @@ impl ServableWalk<'_, '_> {
             match entry {
                 trie::Entry::Bucket(b) => {
                     for (key, value) in b {
-                        let path = format!("{}{key}", self.tree_prefix);
-                        let may_get = self.may_get;
-                        let ok = *self
-                            .may
-                            .entry(path.clone())
-                            .or_insert_with(|| may_get(&path));
+                        let ok = self.paths.may_read(key);
                         self.leaves_seen.insert(*value);
                         if ok {
                             s.0 = true;
@@ -206,11 +225,14 @@ impl RevisionHandler {
         self.may_get(ctx, &self.qualify_tree_prefix(prefix))
     }
 
-    /// Amendment 5 item 2 at an operation that reads a history from its head
-    /// (`fetch`, `fetch-diff`, `log`): **`403 capability_denied`**, decided by
-    /// the caller's capability alone and never by what the store holds (go
-    /// `-21-b` §1.3 item 4). Without it a caller under a short grant was
-    /// served `200` with everything withheld and converged to nothing.
+    /// Amendment 5 item 2 at every operation that reads a history's references
+    /// or walks from them (A-67 §15.3: `log`, `fetch`, `fetch-diff`, `diff`,
+    /// `find-ancestor`, `status`, and `branch` and `tag` `list`):
+    /// **`403 capability_denied`**, decided by the caller's capability alone,
+    /// before anything is read and never by what the store holds (go `-21-b`
+    /// §1.3 item 4) — one answer whether or not the history exists. Without it
+    /// a caller under a short grant was served `200` with everything withheld
+    /// and converged to nothing.
     pub(crate) fn history_refusal(
         &self,
         ctx: &HandlerContext,
@@ -228,6 +250,20 @@ impl RevisionHandler {
                 ),
             )
         })
+    }
+
+    /// The [`PathReader`] over `prefix`'s history for the principal of `ctx`.
+    pub(crate) fn path_reader<'a>(
+        &'a self,
+        ctx: &'a HandlerContext,
+        prefix: &str,
+    ) -> PathReader<'a> {
+        PathReader {
+            handler: self,
+            ctx,
+            tree_prefix: self.qualify_tree_prefix(prefix),
+            memo: Default::default(),
+        }
     }
 
     /// Every reference the history at `ph` keeps that anchors admission:
@@ -464,8 +500,7 @@ impl RevisionHandler {
         if reader(ctx) == Reader::Owner {
             return Ok(Servable::everything());
         }
-        let tree_prefix = self.qualify_tree_prefix(prefix);
-        let may_get = |p: &str| self.may_get(ctx, p);
+        let paths = self.path_reader(ctx, prefix);
         let roots = roots.to_vec();
         let out = entity_store::load_for_sync_walk(
             self.content_store.as_ref(),
@@ -473,9 +508,7 @@ impl RevisionHandler {
             |read| {
                 let mut w = ServableWalk {
                     read,
-                    tree_prefix: &tree_prefix,
-                    may_get: &may_get,
-                    may: HashMap::new(),
+                    paths: &paths,
                     stats: HashMap::new(),
                     leaves_ok: HashSet::new(),
                     leaves_seen: HashSet::new(),
@@ -539,14 +572,12 @@ impl RevisionHandler {
                 roots.push(entry.root);
             }
         }
-        let tree_prefix = self.qualify_tree_prefix(prefix);
-        let may_get = |p: &str| self.may_get(ctx, p);
+        let paths = self.path_reader(ctx, prefix);
         let set = entity_store::load_for_sync_walk(
             self.content_store.as_ref(),
             &Default::default(),
             |read| {
                 let mut out: HashSet<Hash> = HashSet::new();
-                let mut may: HashMap<String, bool> = HashMap::new();
                 let mut stack: Vec<Hash> = roots.clone();
                 while let Some(h) = stack.pop() {
                     if h.is_zero() || out.contains(&h) {
@@ -560,8 +591,7 @@ impl RevisionHandler {
                         match entry {
                             trie::Entry::Bucket(b) => {
                                 for (key, value) in b {
-                                    let path = format!("{tree_prefix}{key}");
-                                    if *may.entry(path.clone()).or_insert_with(|| may_get(&path)) {
+                                    if paths.may_read(key) {
                                         out.insert(*value);
                                     }
                                 }

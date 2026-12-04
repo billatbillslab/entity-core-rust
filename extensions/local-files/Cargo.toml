@@ -45,5 +45,7 @@ glob = "0.3"
 
 [dev-dependencies]
 entity-store = { workspace = true, features = ["testing"] }
+# A real peer id, so a principal's granter frame resolves to this peer.
+entity-crypto.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt", "time"] }

@@ -166,6 +166,7 @@ async fn get_at(
         }),
         None,
         None,
+        entity_hash::default_hash_format(),
     )
     .unwrap();
     let resp = link

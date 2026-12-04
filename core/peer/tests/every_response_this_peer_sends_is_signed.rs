@@ -176,6 +176,7 @@ async fn a_served_response_and_a_dispatcher_refusal_are_both_signed_and_name_the
         None,
         None,
         None,
+        entity_hash::default_hash_format(),
     )
     .expect("build");
     // ⛔ **The ENVELOPE's name** (DRAFT 6), not `bad.root.content_hash`. This
@@ -226,6 +227,7 @@ async fn a_served_response_and_a_dispatcher_refusal_are_both_signed_and_name_the
         None,
         None,
         None,
+        entity_hash::default_hash_format(),
     )
     .expect("build");
     let request = entity_wire::envelope_name(&good);

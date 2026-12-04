@@ -3736,62 +3736,6 @@ impl entity_handler::Dispatcher for PeerContext {
 }
 
 impl PeerContext {
-    /// Whether `cap_hash` is operator-class for `target_pattern` per
-    /// `GUIDE-CAPABILITIES.md` §10 (v1.2.1 Ruling 1). A capability chain
-    /// is operator-class iff (1) it roots at this peer's L0 bootstrap
-    /// identity, AND (2) every link's `resources` field explicitly
-    /// enumerates the target as a literal pattern (wildcards never
-    /// count, regardless of match).
-    ///
-    /// **App-tier defense-in-depth.** The substrate enforces refusal at
-    /// the extension layer (subscription handler refuses sensitive
-    /// prefixes for non-operator scopes). App code consults this method
-    /// to surface "this operation will fail" UX *before* dispatching,
-    /// without re-implementing the chain walk.
-    ///
-    /// `Ok(false)` on any chain-walk failure (unreachable parent,
-    /// malformed cap entity, multi-sig root). Fails closed — never
-    /// `true` on uncertainty. **`Err` when a link this peer holds cannot be
-    /// read** (K-57): that is not an answer about the chain.
-    ///
-    /// Per Dom feedback (Ask (c)). The chain is loaded through the awaited
-    /// read, then judged by `entity_protocol::is_operator_class_for` over what
-    /// was loaded; the SDK boundary is the right place to consult it so app
-    /// code doesn't reach into `entity_protocol` directly.
-    pub fn is_operator_class_for(&self, cap_hash: &Hash, target_pattern: &str) -> SdkFuture<bool> {
-        /// Deeper than any chain the kernel's walk accepts.
-        const MAX_LINKS: usize = 64;
-        let content_store = self.shared.content_store.clone();
-        let root = self.shared.identity_hash;
-        let (leaf, target) = (*cap_hash, target_pattern.to_string());
-        Box::pin(async move {
-            let mut chain: std::collections::HashMap<Hash, Entity> =
-                std::collections::HashMap::new();
-            let mut next = Some(leaf);
-            while let Some(h) = next.take() {
-                if chain.len() >= MAX_LINKS || chain.contains_key(&h) {
-                    break;
-                }
-                let Some(link) = content_store.load(&h).await.map_err(|e| {
-                    SdkError::HandlerError(format!("capability {h} could not be read: {e}"))
-                })?
-                else {
-                    break;
-                };
-                next = entity_capability::CapabilityToken::from_entity(&link)
-                    .ok()
-                    .and_then(|t| t.parent);
-                chain.insert(h, link);
-            }
-            Ok(entity_protocol::is_operator_class_for(
-                &leaf,
-                &target,
-                &root,
-                |h| chain.get(h).cloned(),
-            ))
-        })
-    }
-
     /// `system/tree` `operation` over `target`, dispatched as the peer
     /// itself — what `Peer::execute_with_options` dispatches — as an
     /// **owning** future: it holds no borrow of `self`, so a caller can
@@ -6288,28 +6232,6 @@ mod tests {
         }
     }
 
-    /// K-57: a link of the chain this peer holds and cannot read is `Err`,
-    /// never an answer about the chain.
-    #[tokio::test(flavor = "current_thread")]
-    async fn is_operator_class_for_refuses_a_link_it_cannot_read() {
-        let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
-        let ctx = PeerContextBuilder::new()
-            .generate_keypair()
-            .content_store(store.clone())
-            .build()
-            .unwrap();
-        let cap = ctx.owner_capability_hash();
-        assert!(ctx
-            .is_operator_class_for(&cap, "system/capability/grants/foo")
-            .await
-            .is_ok());
-        store.make_unreadable(cap);
-        assert!(ctx
-            .is_operator_class_for(&cap, "system/capability/grants/foo")
-            .await
-            .is_err());
-    }
-
     /// K-57: last session's owner self-cap that cannot be read fails the
     /// mint; it is never answered as *no cap* and re-minted over.
     #[tokio::test(flavor = "current_thread")]
@@ -8204,12 +8126,17 @@ mod tests {
         entity_handler::HandlerResult::error(status, entity_handler::error_entity(code, message))
     }
 
+    /// Re-taken from the withdrawn `sensitive_path` row (GUIDE-CAPABILITIES
+    /// §10 deleted; no path family is refused to a grant that covers it). A
+    /// `subscribe` the caller's grant does not cover — its `exclude` names the
+    /// family — is refused by core §5.2 as `403 capability_denied`, and that
+    /// is the code a consumer must see.
     #[test]
     fn from_handler_result_preserves_substrate_code_on_forbidden() {
         let result = sample_error_result(
             403,
-            "sensitive_path",
-            "subscriptions to system/capability/, system/runtime/, or system/continuation/ require operator-class authority",
+            "capability_denied",
+            "the capability's resources exclude system/capability/grants/*",
         );
         let err = SdkError::from_handler_result(&result, "subscribe: system/capability/grants/*")
             .expect("403 must map to Some(SdkError)");
@@ -8222,11 +8149,11 @@ mod tests {
                 assert_eq!(status, 403);
                 assert_eq!(
                     code.as_deref(),
-                    Some("sensitive_path"),
-                    "Ruling 1 reason code MUST reach the consumer — see B2 in inspectability cycle"
+                    Some("capability_denied"),
+                    "the substrate's reason code MUST reach the consumer"
                 );
                 assert!(
-                    message.contains("operator-class"),
+                    message.contains("resources exclude"),
                     "substrate message MUST reach the consumer, not synthetic fallback context; got: {message}"
                 );
             }

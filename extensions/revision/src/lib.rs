@@ -1357,17 +1357,32 @@ impl RevisionHandler {
 impl RevisionHandler {
     async fn handle_status(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
         let prefix = decode_prefix_only(&ctx.params.data)?;
+        // ⛔ A-67 §15.3: `status` discloses the history's references (`head`,
+        // `remotes`), so it takes the history gate, before anything is read.
+        if let Some(refused) = self.history_refusal(ctx, &prefix, "status") {
+            return Ok(refused);
+        }
+        // ⛔ A-67 §15.3 (-L Amendment 3 item 6): and it answers per path. A
+        // path the principal may not `get` is counted neither as a conflict
+        // nor as pending.
+        let paths = self.path_reader(ctx, &prefix);
+        let readable = |b: BTreeMap<String, Hash>| -> BTreeMap<String, Hash> {
+            b.into_iter().filter(|(k, _)| paths.may_read(k)).collect()
+        };
 
         let abs_prefix = resolve_prefix(&prefix, &self.local_peer_id);
         let ph = prefix_hash(&abs_prefix);
         let head_path = rev_head_path(&self.local_peer_id, &ph);
         let head_hash = self.location_index.lookup(&head_path).await?;
 
-        // Count conflicts
+        // Count conflicts at readable paths (`conflicts/{path}`, `path`
+        // relative to the prefix, as `store_conflict_async` writes it).
         let conflict_prefix = rev_conflicts_prefix(&self.local_peer_id, &ph);
         let conflict_count = entity_store::scan_all(self.location_index.as_ref(), &conflict_prefix)
             .await?
-            .len();
+            .iter()
+            .filter(|e| paths.may_read(e.path.strip_prefix(&conflict_prefix).unwrap_or("")))
+            .count();
 
         // Read remote heads
         let remotes_prefix = rev_remotes_prefix(&self.local_peer_id, &ph);
@@ -1400,8 +1415,8 @@ impl RevisionHandler {
         // W1: pending = number of path changes since last version
         let pending_count = match head_hash {
             Some(h) => {
-                let current = self.compute_snapshot_bindings(&prefix).await?;
-                match self.get_version_bindings(h).await {
+                let current = readable(self.compute_snapshot_bindings(&prefix).await?);
+                match self.get_version_bindings(h).await.map(readable) {
                     Ok(head_bindings) => {
                         let mut diff = 0usize;
                         for (p, hash) in &current {
@@ -1422,7 +1437,7 @@ impl RevisionHandler {
                     Err(RevError::Handler(_)) => 0,
                 }
             }
-            None => self.compute_snapshot_bindings(&prefix).await?.len(),
+            None => readable(self.compute_snapshot_bindings(&prefix).await?).len(),
         };
         fields.push((
             entity_ecf::text("pending"),
@@ -1459,6 +1474,12 @@ impl RevisionHandler {
 impl RevisionHandler {
     async fn handle_find_ancestor(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
         let (prefix, version_a, version_b) = decode_ancestor_params(&ctx.params.data)?;
+        // ⛔ A-67 §15.3: `find-ancestor` walks from the history's references,
+        // so it takes the history gate on the capability alone, before either
+        // version is admitted (it answered admission's `404`).
+        if let Some(refused) = self.history_refusal(ctx, &prefix, "find-ancestor") {
+            return Ok(refused);
+        }
         // A-67 §3 (G-20a-3, kept by §13.1): `prefix` names the anchor and is
         // required. Each version is admitted in that prefix's history, or the
         // answer is `404 version_not_found` — never *no ancestor* (§14.1:
@@ -1562,11 +1583,22 @@ impl RevisionHandler {
 
                 self.bind(&branch_path, version_hash).await?;
 
-                let data = entity_ecf::to_ecf(&entity_ecf::cbor_map! {
-                    "branch" => entity_ecf::text(&branch_name),
-                    "status" => entity_ecf::text("created"),
-                    "version" => entity_ecf::Value::Bytes(version_hash.to_bytes().to_vec())
-                });
+                // G-22a-2: `create` is not read-gated — and so it discloses no
+                // version hash to a caller the history gate would refuse
+                // (A-67 §15.3). With no `from` the pointer is the HEAD, which
+                // such a caller could not otherwise learn; `version` is
+                // optional in `branch-result` and is omitted for it.
+                let mut fields = vec![
+                    (entity_ecf::text("branch"), entity_ecf::text(&branch_name)),
+                    (entity_ecf::text("status"), entity_ecf::text("created")),
+                ];
+                if self.history_readable(ctx, &prefix) {
+                    fields.push((
+                        entity_ecf::text("version"),
+                        entity_ecf::Value::Bytes(version_hash.to_bytes().to_vec()),
+                    ));
+                }
+                let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(fields));
                 let result = Entity::new("system/revision/branch-result", data)
                     .map_err(|e| HandlerError::Internal(e.to_string()))?;
                 Ok(HandlerResult {
@@ -1576,6 +1608,11 @@ impl RevisionHandler {
                 })
             }
             "list" => {
+                // ⛔ A-67 §15.3 (go G-22a-2): `list` discloses the history's
+                // version hashes, so it takes the history gate.
+                if let Some(refused) = self.history_refusal(ctx, &prefix, "branch list") {
+                    return Ok(refused);
+                }
                 let branch_pfx = rev_branches_prefix(&self.local_peer_id, &ph);
                 let entries =
                     entity_store::scan_all(self.location_index.as_ref(), &branch_pfx).await?;
@@ -1709,11 +1746,19 @@ impl RevisionHandler {
 
                 self.bind(&tag_path, version_hash).await?;
 
-                let data = entity_ecf::to_ecf(&entity_ecf::cbor_map! {
-                    "status" => entity_ecf::text("created"),
-                    "tag" => entity_ecf::text(&tag_name),
-                    "version" => entity_ecf::Value::Bytes(version_hash.to_bytes().to_vec())
-                });
+                // G-22a-2, as `branch create`: no version hash for a caller the
+                // history gate would refuse.
+                let mut fields = vec![
+                    (entity_ecf::text("status"), entity_ecf::text("created")),
+                    (entity_ecf::text("tag"), entity_ecf::text(&tag_name)),
+                ];
+                if self.history_readable(ctx, &prefix) {
+                    fields.push((
+                        entity_ecf::text("version"),
+                        entity_ecf::Value::Bytes(version_hash.to_bytes().to_vec()),
+                    ));
+                }
+                let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(fields));
                 let result = Entity::new("system/revision/tag-result", data)
                     .map_err(|e| HandlerError::Internal(e.to_string()))?;
                 Ok(HandlerResult {
@@ -1723,6 +1768,10 @@ impl RevisionHandler {
                 })
             }
             "list" => {
+                // ⛔ A-67 §15.3 (go G-22a-2): as `branch list`.
+                if let Some(refused) = self.history_refusal(ctx, &prefix, "tag list") {
+                    return Ok(refused);
+                }
                 let tag_pfx = rev_tags_prefix(&self.local_peer_id, &ph);
                 let entries =
                     entity_store::scan_all(self.location_index.as_ref(), &tag_pfx).await?;
@@ -2495,6 +2544,11 @@ impl RevisionHandler {
 impl RevisionHandler {
     async fn handle_diff(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
         let (prefix, base_version, target_version) = decode_diff_params(&ctx.params.data)?;
+        // ⛔ A-67 §15.3: `diff` reads the history, so it takes the history
+        // gate on the capability alone, before either version is admitted.
+        if let Some(refused) = self.history_refusal(ctx, &prefix, "diff") {
+            return Ok(refused);
+        }
 
         // ⛔ A-67 §3 (REVISION diff): every version named is admitted — in this
         // prefix's history, which the caller may read — or the answer is the
@@ -2531,6 +2585,15 @@ impl RevisionHandler {
             }
         }
         all_paths.sort();
+
+        // ⛔ A-67 §15.3 (-L Amendment 3 item 6): within an admitted history,
+        // `diff` answers per path. A path the principal may not `get` appears
+        // in none of `added`, `removed`, `changed` and is not counted in
+        // `unchanged`; an emptied readable set is `200` with what it may read,
+        // never a withheld count (§15.8). It returned every path after the
+        // prefix-level gate alone: the caller's `exclude` did nothing.
+        let paths = self.path_reader(ctx, &prefix);
+        all_paths.retain(|p| paths.may_read(p));
 
         for path in &all_paths {
             let base_hash = base_bindings.get(path);
@@ -9678,13 +9741,389 @@ mod tests {
                 if readable {
                     assert_eq!(r.status, STATUS_OK, "control ({label}): diff");
                 } else {
+                    // A-67 §15.3 (arch `-22-a` G-21b-9): `diff` takes the
+                    // history gate, so this is the capability's `403`, decided
+                    // before either version is admitted. It was `404
+                    // version_not_found` from admission.
                     assert_eq!(
                         status_and_code(&r),
-                        (STATUS_NOT_FOUND, Some("version_not_found".to_string())),
+                        (STATUS_FORBIDDEN, Some("capability_denied".to_string())),
                         "{label}: diff of the history's own versions"
                     );
                 }
             }
+        }
+
+        /// The keys of a result map field (`added`/`removed`/`changed`).
+        fn map_keys(result: &Entity, field: &str) -> Vec<String> {
+            let mut keys: Vec<String> = decode_result_field(result, field)
+                .and_then(|v| v.as_map().cloned())
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|(k, _)| k.as_text().map(str::to_string))
+                .collect();
+            keys.sort();
+            keys
+        }
+
+        fn uint_field(result: &Entity, field: &str) -> u64 {
+            decode_result_field(result, field)
+                .and_then(|v| v.as_integer())
+                .map(|i| u64::try_from(i).unwrap())
+                .unwrap_or_else(|| panic!("no {field}"))
+        }
+
+        /// `data/` committed as `v1` and then `v2`, each with a readable and a
+        /// `private/` instance of every diff class: changed (`foo`,
+        /// `private/s`), added (`bar`, `private/new`), removed (`gone`,
+        /// `private/gone`), unchanged (`keep`, `private/same`).
+        async fn per_path_peer() -> (Peer, Hash, Hash) {
+            let a = peer(false).await;
+            let (store, li) = (a.store.as_ref(), a.li.as_ref());
+            let pid = test_peer_id();
+            for (p, c) in [
+                ("data/keep", "k"),
+                ("data/gone", "g"),
+                ("data/private/s", "s1"),
+                ("data/private/same", "same"),
+                ("data/private/gone", "pg"),
+            ] {
+                put_entity(store, li, p, c);
+            }
+            let v1 = commit_at(&a.handler, "data/").await;
+            put_entity(store, li, "data/foo", "v3");
+            put_entity(store, li, "data/bar", "b");
+            put_entity(store, li, "data/private/s", "s2");
+            put_entity(store, li, "data/private/new", "n");
+            li.remove(&format!("/{pid}/data/gone"));
+            li.remove(&format!("/{pid}/data/private/gone"));
+            let v2 = commit_at(&a.handler, "data/").await;
+            (a, v1, v2)
+        }
+
+        /// ⛔ **A-67 §15.3: within an admitted history, `diff` answers per
+        /// path** (arch `-22-a` G-21b-9; go `-22-a` §1 item 1). A caller whose
+        /// one grant includes `/*/*` and excludes `data/private/*` — a real
+        /// exclude, not `*` on `*`, which reads through any exclude — sees no
+        /// `private/` path in `added`, `removed` or `changed`, and `unchanged`
+        /// counts only what it may read. The readable change of every class is
+        /// still shown. The same diff under `full()` is the control that the
+        /// fixture HAS a `private/` entry of every class, so the filtered row
+        /// cannot pass on an empty fixture.
+        ///
+        /// Mutations run (2026-11-22): `handle_diff`'s `retain` answering
+        /// `true` → RED at both excluding rows, both `full()` rows GREEN, no
+        /// other row in the crate red; `PathReader::may_read` answering `true`
+        /// → RED here, at the status row and at two `fetch`/`fetch-entities`
+        /// rows (the one predicate, every consumer).
+        #[tokio::test]
+        async fn diff_answers_per_path_under_an_exclude() {
+            let (a, v1, v2) = per_path_peer().await;
+            let diff = |cap, base: Hash, target: Hash| {
+                as_caller(
+                    "diff",
+                    params(
+                        "system/revision/diff-params",
+                        vec![
+                            ("prefix", entity_ecf::text("data/")),
+                            ("base", hash_bytes(base)),
+                            ("target", hash_bytes(target)),
+                        ],
+                    ),
+                    cap,
+                )
+            };
+            // A path unbound between two commits is carried in the later one
+            // as §6.1's deletion marker, so forward it is `changed`; `removed`
+            // is driven by the reverse diff.
+            let mut failed = Vec::new();
+            for (label, cap, (base, target), added, removed, changed, unchanged) in [
+                (
+                    "control, full, v1 → v2",
+                    full(),
+                    (v1, v2),
+                    vec!["bar", "private/new"],
+                    vec![],
+                    vec!["foo", "gone", "private/gone", "private/s"],
+                    2u64,
+                ),
+                (
+                    "excluding data/private/, v1 → v2",
+                    partial(),
+                    (v1, v2),
+                    vec!["bar"],
+                    vec![],
+                    vec!["foo", "gone"],
+                    1u64,
+                ),
+                (
+                    "control, full, v2 → v1",
+                    full(),
+                    (v2, v1),
+                    vec![],
+                    vec!["bar", "private/new"],
+                    vec!["foo", "gone", "private/gone", "private/s"],
+                    2u64,
+                ),
+                (
+                    "excluding data/private/, v2 → v1",
+                    partial(),
+                    (v2, v1),
+                    vec![],
+                    vec!["bar"],
+                    vec!["foo", "gone"],
+                    1u64,
+                ),
+            ] {
+                let r = a.handler.handle(&diff(cap, base, target)).await.unwrap();
+                assert_eq!(r.status, STATUS_OK, "{label}: {:?}", status_and_code(&r));
+                let got = (
+                    map_keys(&r.result, "added"),
+                    map_keys(&r.result, "removed"),
+                    map_keys(&r.result, "changed"),
+                    uint_field(&r.result, "unchanged"),
+                );
+                let want = (
+                    added.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                    removed.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                    changed.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                    unchanged,
+                );
+                if got != want {
+                    failed.push(format!("{label}: got {got:?}, want {want:?}"));
+                }
+            }
+            assert!(failed.is_empty(), "{failed:#?}");
+        }
+
+        /// ⛔ **A-67 §15.3: `status` answers per path** (go G-22a-1). Under the
+        /// same exclude, `pending` counts only readable changes and
+        /// `conflicts` only conflicts recorded at a readable path; `head` is a
+        /// version hash behind the history gate and is answered. `full()` is
+        /// the control that the fixture holds a `private/` change and conflict.
+        ///
+        /// Mutations run (2026-11-22), each RED here alone with the `full()`
+        /// row GREEN: the conflict filter answering `true` → `conflicts` 2;
+        /// the pending filter dropped → `pending` 5.
+        #[tokio::test]
+        async fn status_answers_per_path_under_an_exclude() {
+            let (a, _v1, v2) = per_path_peer().await;
+            let (store, li) = (a.store.as_ref(), a.li.as_ref());
+            let pid = test_peer_id();
+            let ph = test_ph("data/");
+            // Pending since v2: a readable change and two private ones, plus
+            // v2's two deletion markers (`gone`, `private/gone`), which the
+            // tree does not bind: 2 readable, 5 in all.
+            put_entity(store, li, "data/foo", "v4");
+            put_entity(store, li, "data/private/s", "s3");
+            li.remove(&format!("/{pid}/data/private/same"));
+            // A conflict at a readable path and one at a private path.
+            for p in ["keep", "private/new"] {
+                let h = put_entity(store, li, &format!("data/.c/{p}"), "conflict");
+                li.remove(&format!("/{pid}/data/.c/{p}"));
+                li.set(&rev_conflict_path(&pid, &ph, p), h);
+            }
+            let mut failed = Vec::new();
+            for (label, cap, pending, conflicts) in [
+                ("control, full", full(), 5u64, 2u64),
+                ("excluding data/private/", partial(), 2u64, 1u64),
+            ] {
+                let r = a
+                    .handler
+                    .handle(&as_caller("status", make_params("data/", vec![]), cap))
+                    .await
+                    .unwrap();
+                assert_eq!(r.status, STATUS_OK, "{label}: {:?}", status_and_code(&r));
+                let got = (
+                    uint_field(&r.result, "pending"),
+                    uint_field(&r.result, "conflicts"),
+                );
+                if got != (pending, conflicts) {
+                    failed.push(format!(
+                        "{label}: (pending, conflicts) = {got:?}, want {:?}",
+                        (pending, conflicts)
+                    ));
+                }
+                let head =
+                    decode_result_field(&r.result, "head").and_then(|v| v.as_bytes().cloned());
+                if head.as_deref() != Some(v2.to_bytes().as_slice()) {
+                    failed.push(format!("{label}: head {head:?}"));
+                }
+            }
+            assert!(failed.is_empty(), "{failed:#?}");
+        }
+
+        /// ⛔ **A-67 §15.3: every operation that reads a history's references
+        /// or walks from them takes the history gate** — `status`, `diff`,
+        /// `find-ancestor`, and `branch`/`tag` `list` (arch `-22-a` G-21b-9;
+        /// go G-22a-2) — **`403 capability_denied` on the capability alone**,
+        /// through `handle`. A caller whose `get` reaches only `data/sub/*`
+        /// has no `get` on the prefix itself. The refusal is asserted as the
+        /// PAIR and by the gate's own message, which no other site writes (the
+        /// admission step below it answers `404 version_not_found`, and before
+        /// the gate `status`/`list` answered `200`). The control is the same
+        /// request under `get` over `data/*`: `200` at every row, so nothing
+        /// earlier refuses it.
+        ///
+        /// Mutations run (2026-11-22): each of the five gate calls removed in
+        /// turn → RED at exactly that operation's row (`status`, `branch`,
+        /// `tag` answered `200`; `diff`, `find-ancestor` admission's `404
+        /// version_not_found`), every other row and the control GREEN.
+        /// Removing `diff`'s also reddens
+        /// `a_history_is_read_only_under_get_of_the_prefix_itself`.
+        #[tokio::test]
+        async fn every_reference_reader_needs_get_on_the_prefix_itself() {
+            let pid = test_peer_id();
+            let a = peer(false).await;
+            let pfx = || ("prefix", entity_ecf::text("data/"));
+            let rows = |a: &Peer| {
+                vec![
+                    ("status", make_params("data/", vec![])),
+                    (
+                        "diff",
+                        params(
+                            "system/revision/diff-params",
+                            vec![
+                                pfx(),
+                                ("base", hash_bytes(a.v1)),
+                                ("target", hash_bytes(a.v2)),
+                            ],
+                        ),
+                    ),
+                    (
+                        "find-ancestor",
+                        params(
+                            "system/revision/ancestor-params",
+                            vec![
+                                pfx(),
+                                ("version_a", hash_bytes(a.v1)),
+                                ("version_b", hash_bytes(a.v2)),
+                            ],
+                        ),
+                    ),
+                    (
+                        "branch",
+                        params(
+                            "system/revision/branch-params",
+                            vec![pfx(), ("action", entity_ecf::text("list"))],
+                        ),
+                    ),
+                    (
+                        "tag",
+                        params(
+                            "system/revision/tag-params",
+                            vec![pfx(), ("action", entity_ecf::text("list"))],
+                        ),
+                    ),
+                ]
+            };
+            let mut failed = Vec::new();
+            for (label, cap, readable) in [
+                (
+                    "get under data/sub/ only",
+                    row1_cap(&[&format!("/{pid}/data/sub/*")]),
+                    false,
+                ),
+                (
+                    "control, get over data/*",
+                    row1_cap(&[&format!("/{pid}/data/*")]),
+                    true,
+                ),
+            ] {
+                for (op, p) in rows(&a) {
+                    let r = a
+                        .handler
+                        .handle(&as_caller(op, p, cap.clone()))
+                        .await
+                        .unwrap();
+                    if readable {
+                        if r.status != STATUS_OK {
+                            failed.push(format!("{label}: {op} {:?}", status_and_code(&r)));
+                        }
+                        continue;
+                    }
+                    let msg = entity_handler::decode_error_entity(&r.result)
+                        .and_then(|(_, m)| m)
+                        .unwrap_or_default();
+                    if status_and_code(&r)
+                        != (STATUS_FORBIDDEN, Some("capability_denied".to_string()))
+                        || !msg.contains("needs system/tree get on the prefix itself")
+                    {
+                        failed.push(format!("{label}: {op} {:?} {msg:?}", status_and_code(&r)));
+                    }
+                }
+            }
+            assert!(failed.is_empty(), "{failed:#?}");
+        }
+
+        /// G-22a-2: **`branch`/`tag` `create` is not read-gated.** A caller
+        /// with no `get` on the prefix creates a branch and a tag at the head
+        /// (`200`, the pointers bound). ⛔ But the head it pointed at is a
+        /// version hash of a history it may not read, so the result carries no
+        /// `version` for it (A-67 §15.3: a reference is disclosed only behind
+        /// the history gate). The control reader gets `version`. go's
+        /// G-22a-2 premise is *"create returns no hash"*; ours and go's both
+        /// returned the head here, so the omission is what makes it true.
+        ///
+        /// Mutations run (2026-11-22): `branch`'s and then `tag`'s
+        /// readability test answering `true` → RED at exactly that row.
+        #[tokio::test]
+        async fn create_is_not_read_gated_and_discloses_no_head_to_a_non_reader() {
+            let pid = test_peer_id();
+            let ph = test_ph("data/");
+            let mut failed = Vec::new();
+            for (label, cap, readable) in [
+                (
+                    "get under data/sub/ only",
+                    row1_cap(&[&format!("/{pid}/data/sub/*")]),
+                    false,
+                ),
+                (
+                    "control, get over data/*",
+                    row1_cap(&[&format!("/{pid}/data/*")]),
+                    true,
+                ),
+            ] {
+                let a = peer(false).await;
+                for (op, ty, path) in [
+                    (
+                        "branch",
+                        "system/revision/branch-params",
+                        rev_branch_path(&pid, &ph, "b"),
+                    ),
+                    (
+                        "tag",
+                        "system/revision/tag-params",
+                        rev_tag_path(&pid, &ph, "b"),
+                    ),
+                ] {
+                    let p = params(
+                        ty,
+                        vec![
+                            ("prefix", entity_ecf::text("data/")),
+                            ("action", entity_ecf::text("create")),
+                            ("name", entity_ecf::text("b")),
+                        ],
+                    );
+                    let r = a
+                        .handler
+                        .handle(&as_caller(op, p, cap.clone()))
+                        .await
+                        .unwrap();
+                    if r.status != STATUS_OK {
+                        failed.push(format!("{label}: {op} {:?}", status_and_code(&r)));
+                        continue;
+                    }
+                    if a.li.get(&path) != Some(a.v2) {
+                        failed.push(format!("{label}: {op} bound nothing at the head"));
+                    }
+                    let version = decode_result_field(&r.result, "version");
+                    if version.is_some() != readable {
+                        failed.push(format!("{label}: {op} version {version:?}"));
+                    }
+                }
+            }
+            assert!(failed.is_empty(), "{failed:#?}");
         }
 
         /// ⛔ A-67 §14.1: **`find-ancestor` answers `null` only for two

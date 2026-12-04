@@ -292,6 +292,7 @@ async fn execute(
         resource,
         None,
         None,
+        entity_hash::default_hash_format(),
     )
     .expect("build execute");
 

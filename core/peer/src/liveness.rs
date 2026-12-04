@@ -380,6 +380,9 @@ mod tests {
     }
 
     impl RemoteEndpoint for FakeEndpoint {
+        fn active_hash_format(&self) -> u8 {
+            entity_hash::default_hash_format()
+        }
         fn remote_peer_id(&self) -> &str {
             &self.peer_id
         }

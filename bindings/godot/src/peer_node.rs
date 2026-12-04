@@ -1531,61 +1531,6 @@ impl EntityPeer {
     }
 
     // -----------------------------------------------------------------
-    // Capability inspection (T3.0.d — operator-mode UX prereq)
-    // -----------------------------------------------------------------
-
-    /// Check whether a capability is an operator-class grant for the
-    /// given target pattern. SDK boundary check per
-    /// GUIDE-INSPECTABILITY v1.2.1 §10 (operator-class authority) +
-    /// Dom's SDK-boundary feedback, Ask (c).
-    ///
-    /// `cap_hash` is the 33-byte wire-format Hash of the capability
-    /// entity; `target_pattern` is a handler-pattern string
-    /// (e.g. `"system/tree"`). Returns `false` for invalid hash bytes,
-    /// for a peer that hasn't started, or for any capability that
-    /// doesn't meet the operator-class predicate.
-    ///
-    /// Use this to gate the operator-mode toggle UX: only show the
-    /// toggle when the holder's cap is operator-class for the panel's
-    /// target. Wraps `PeerContext::is_operator_class_for`.
-    #[func]
-    fn is_operator_class_for(&self, cap_hash: PackedByteArray, target_pattern: GString) -> bool {
-        let Some(ctx) = self.ctx.as_ref() else {
-            godot_error!("EntityPeer.is_operator_class_for: peer not started");
-            return false;
-        };
-        let hash = match entity_hash::Hash::from_bytes(&cap_hash.to_vec()) {
-            Ok(h) => h,
-            Err(e) => {
-                godot_error!(
-                    "EntityPeer.is_operator_class_for: invalid cap_hash ({} bytes): {}",
-                    cap_hash.len(),
-                    e
-                );
-                return false;
-            }
-        };
-        // Fails closed: an unreadable link or no runtime is `false`, with the
-        // reason logged (K-57).
-        match self
-            .runtime
-            .wait_on(ctx.is_operator_class_for(&hash, &target_pattern.to_string()))
-        {
-            Some(Ok(answer)) => answer,
-            Some(Err(e)) => {
-                godot_error!("EntityPeer.is_operator_class_for: {}", e);
-                false
-            }
-            None => {
-                godot_error!(
-                    "EntityPeer.is_operator_class_for: no runtime, or the read was dropped"
-                );
-                false
-            }
-        }
-    }
-
-    // -----------------------------------------------------------------
     // Cross-peer capability chain (T3.0.g + h — T4 dispatch prereq)
     // -----------------------------------------------------------------
 

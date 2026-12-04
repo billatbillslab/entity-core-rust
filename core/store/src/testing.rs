@@ -45,6 +45,11 @@ impl ColdBodiesStore {
         Self::default()
     }
 
+    /// Every body held, cold or not ([`MemoryContentStore::entries`]).
+    pub fn entries(&self) -> Vec<(Hash, Entity)> {
+        self.inner.entries()
+    }
+
     /// `load`s of a body made cold: the reads a cold-body store does from disk.
     pub fn loads(&self) -> usize {
         self.loads.load(Ordering::Relaxed)

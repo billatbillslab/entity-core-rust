@@ -322,13 +322,17 @@ impl ComputeHandler {
         let writes = self.writes();
         let tree = tree_effects::TreeEffects::new(writes.as_ref(), store_context(ctx));
         let evaluated = loop {
+            // The index is read ahead for one thing only: the listing A-67
+            // §15.4's *bound at a path the caller may `get`* is answered from
+            // (`EvalContext::listing`). Tree reads stay `TreeEffects`'.
             let pass = entity_store::read_ahead(
                 self.content_store.as_ref(),
-                &entity_store::MemoryLocationIndex::new(),
+                self.location_index.as_ref(),
                 &std::collections::HashMap::new(),
                 |ra| {
                     let bodies = ra.resolver();
                     let incomplete = || ra.incomplete();
+                    let listing = |prefix: &str| ra.list(prefix);
                     let tree = tree.pass();
                     let mut budget = init_budget(
                         params_data.as_ref(),
@@ -356,7 +360,14 @@ impl ComputeHandler {
                     .with_dispatch_execute(dispatch_execute)
                     .with_bodies(Some(&bodies))
                     .with_incomplete(Some(&incomplete))
-                    .with_tree(Some(&tree));
+                    .with_tree(Some(&tree))
+                    .with_listing(Some(&listing))
+                    // ⛔ §6.8 row 3 — the owner's peer-root `eval` — is the
+                    // peer's own act, which core `-L` does not judge (as
+                    // `core/tree`'s `admission_applies`, REVISION's
+                    // `Reader::Owner`). Every other caller's held program
+                    // node resolves only as A-67 §15.4 admits it.
+                    .with_peer_own_act(ctx.peer_root);
                     eval::evaluate(&expression, &Scope::new(), &mut budget, &mut eval_ctx)
                 },
             )
@@ -1295,13 +1306,15 @@ pub async fn dispatch_entity_native_async(
         },
     );
     let dispatched = loop {
+        // The index is read ahead for A-67 §15.4's listing only (`eval`'s).
         let pass = entity_store::read_ahead(
             content_store.as_ref(),
-            &entity_store::MemoryLocationIndex::new(),
+            location_index.as_ref(),
             &std::collections::HashMap::new(),
             |ra| {
                 let bodies = ra.resolver();
                 let incomplete = || ra.incomplete();
+                let listing = |prefix: &str| ra.list(prefix);
                 let tree = tree.pass();
                 dispatch_entity_native_over(
                     &expression,
@@ -1312,7 +1325,7 @@ pub async fn dispatch_entity_native_async(
                     local_peer_id,
                     ctx,
                     output_type,
-                    (&bodies, &incomplete, &tree),
+                    (&bodies, &incomplete, &tree, &listing),
                     &memo,
                 )
             },
@@ -1369,6 +1382,7 @@ fn dispatch_entity_native_over(
         eval::BodyResolver<'_>,
         &dyn Fn() -> bool,
         &dyn eval::TreeAccess,
+        eval::ListingResolver<'_>,
     ),
     memo: &DispatchMemo,
 ) -> Result<HandlerResult, HandlerError> {
@@ -1432,7 +1446,12 @@ fn dispatch_entity_native_over(
     .with_dispatch_execute(dispatch_execute)
     .with_bodies(Some(read_ahead.0))
     .with_incomplete(Some(read_ahead.1))
-    .with_tree(Some(read_ahead.2));
+    .with_tree(Some(read_ahead.2))
+    // ⛔ G-22a-5 / A-67 §15.4: a handler's authority is its grant, including
+    // reading its own program. Never the peer's own act, whoever called: a
+    // program node resolves when the request supplied it or the handler grant
+    // may `get` a path binding it, else `compute/error{not_found}`.
+    .with_listing(Some(read_ahead.3));
 
     let result = eval::evaluate(expression, &scope, &mut budget, &mut eval_ctx);
 
@@ -1968,8 +1987,9 @@ mod entity_native_tests {
         let construct = Entity::new(TYPE_CONSTRUCT, entity_ecf::to_ecf(&construct_data)).unwrap();
         let construct_h = cs.put(construct).unwrap();
 
-        // Bind expression at app/echo/expr
+        // Bind expression at app/echo/expr, and its field where the grant reads it.
         li.set(&format!("/{}/app/echo/expr", TEST_PID), construct_h);
+        bind_program(li.as_ref(), &[scope_lookup_h]);
 
         let grant = wildcard_grant();
         let ctx = make_handler_context("run");
@@ -2193,6 +2213,7 @@ mod entity_native_tests {
 
         let expr_path = format!("/{}/app/work/expr", TEST_PID);
         li.set(&expr_path, index_h);
+        bind_program(li.as_ref(), &[arr_h, idx_h]);
 
         let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string());
         let mut ctx = make_handler_context("eval");
@@ -2307,6 +2328,7 @@ mod entity_native_tests {
         let index_expr = Entity::new(TYPE_INDEX, entity_ecf::to_ecf(&index_data)).unwrap();
         let index_h = cs.put(index_expr).unwrap();
         li.set(&format!("/{}/app/echo/expr", TEST_PID), index_h);
+        bind_program(li.as_ref(), &[arr_h, idx_h]);
 
         let grant = wildcard_grant();
         let ctx = make_handler_context("run");
@@ -3548,6 +3570,7 @@ mod entity_native_tests {
             },
         );
         li.set(&format!("/{TEST_PID}/{at}"), root);
+        bind_program(li, &[apply, body]);
         vec![apply, handler, iface, body]
     }
 
@@ -3756,7 +3779,9 @@ mod entity_native_tests {
             entity_ecf::cbor_map! { "value" => entity_ecf::integer(1) },
         );
         let mut at = one;
+        let mut program = vec![one];
         for _ in 0..40 {
+            program.push(at);
             at = put_expr(
                 cs.as_ref(),
                 TYPE_ARITHMETIC,
@@ -3768,6 +3793,7 @@ mod entity_native_tests {
             );
         }
         li.set(&format!("/{TEST_PID}/app/work/expr"), at);
+        bind_program(li.as_ref(), &program);
         let handler = ComputeHandler::new(cs.clone(), li, TEST_PID.to_string());
         let result = block_on(handler.handle_eval(&eval_ctx_for("app/work/expr", None)))
             .expect("handle_eval ok");
@@ -3828,6 +3854,7 @@ mod entity_native_tests {
             },
         );
         li.set(&format!("/{TEST_PID}/app/work/expr"), store);
+        bind_program(li.as_ref(), &[one, two, sum, path]);
         let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string());
         let result = block_on(handler.handle_eval(&eval_ctx_for("app/work/expr", None)))
             .expect("handle_eval ok");
@@ -3905,6 +3932,29 @@ mod entity_native_tests {
         )
     }
 
+    /// ⛔ **A-67 Amendment 3 §15.4 (core `-L`): a held program node resolves
+    /// only where the evaluation's authority may `get` it**, or when the
+    /// request supplied it. A row about something else binds its program
+    /// here, where every row's wildcard grant may read it, so it measures
+    /// what it is about and not Tier 1. Bound on the index directly, as the
+    /// fixtures' other bindings are.
+    pub(super) fn bind_program(li: &dyn LocationIndex, nodes: &[Hash]) {
+        for h in nodes {
+            li.set(&format!("/{TEST_PID}/app/program/{}", h.to_hex()), *h);
+        }
+    }
+
+    /// [`bind_program`] over every compute-typed entity `held` — a row whose
+    /// program is built by helpers that return only its root.
+    pub(super) fn bind_held_program(li: &dyn LocationIndex, held: Vec<(Hash, Entity)>) {
+        let nodes: Vec<Hash> = held
+            .into_iter()
+            .filter(|(_, e)| is_compute_type(e))
+            .map(|(h, _)| h)
+            .collect();
+        bind_program(li, &nodes);
+    }
+
     /// ⛔ §3.5 *Sequencing side effects*: **a `store` completes before the next
     /// binding begins, so a later `compute/lookup/tree` of its path in the same
     /// evaluation reads what was stored.** The reading that defers the bind
@@ -3918,6 +3968,7 @@ mod entity_native_tests {
         let read = tree_lookup_expr(cs.as_ref(), "app/y");
         let expr = let_expr(cs.as_ref(), &[("_1", store)], read);
         li.set(&format!("/{TEST_PID}/app/work/expr"), expr);
+        bind_held_program(li.as_ref(), cs.entries());
         let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string());
         let result = block_on(handler.handle_eval(&eval_ctx_for("app/work/expr", None)))
             .expect("handle_eval ok");
@@ -3936,7 +3987,8 @@ mod entity_native_tests {
     /// so the row asserts it.
     #[test]
     fn a_store_the_pipeline_refuses_is_an_error_value_not_true() {
-        let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let mem = Arc::new(MemoryContentStore::new());
+        let cs: Arc<dyn ContentStore> = mem.clone();
         let inner: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
         let pipeline = Arc::new(BindsWaitOnce(
             entity_store::Unhooked::new(inner.clone()),
@@ -3945,6 +3997,7 @@ mod entity_native_tests {
         let one = int_literal(cs.as_ref(), 1);
         let store = store_expr(cs.as_ref(), "app/refused", one);
         inner.set(&format!("/{TEST_PID}/app/work/expr"), store);
+        bind_held_program(inner.as_ref(), mem.entries());
         let handler = ComputeHandler::new(cs.clone(), inner.clone(), TEST_PID.to_string())
             .with_engine(engine_over(&cs, pipeline));
         let result = block_on(handler.handle_eval(&eval_ctx_for("app/work/expr", None)))
@@ -4001,6 +4054,8 @@ mod entity_native_tests {
             body,
         );
         li.set(&format!("/{TEST_PID}/app/work/expr"), expr);
+        // Bound under `app/program/`, never at `x`: the row counts `x`'s writes.
+        bind_held_program(li.as_ref(), cs.entries());
         let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string());
         let result = block_on(handler.handle_eval(&eval_ctx_for("app/work/expr", None)))
             .expect("handle_eval ok");
@@ -4150,7 +4205,8 @@ mod entity_native_tests {
     /// it waited — the synchronous write's shape — nothing was bound at all.
     #[test]
     fn a_store_whose_bind_waits_lands_before_the_lookup_after_it() {
-        let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let mem = Arc::new(MemoryContentStore::new());
+        let cs: Arc<dyn ContentStore> = mem.clone();
         let inner: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
         let pipeline = Arc::new(BindsWaitOnce(
             entity_store::Unhooked::new(inner.clone()),
@@ -4161,6 +4217,7 @@ mod entity_native_tests {
         let read = tree_lookup_expr(cs.as_ref(), "app/y");
         let expr = let_expr(cs.as_ref(), &[("_1", store)], read);
         inner.set(&format!("/{TEST_PID}/app/work/expr"), expr);
+        bind_held_program(inner.as_ref(), mem.entries());
         let handler = ComputeHandler::new(cs.clone(), inner.clone(), TEST_PID.to_string())
             .with_engine(engine_over(&cs, pipeline));
         let result = block_on(handler.handle_eval(&eval_ctx_for("app/work/expr", None)))
@@ -4185,6 +4242,11 @@ mod entity_native_tests {
         let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string());
         let mut ctx = eval_ctx_for("app/work/expr", None);
         ctx.caller_capability = None;
+        // No capability reads no binding (A-67 §15.4), so the request
+        // supplies its program: the row reaches `store`'s own check.
+        for (h, e) in cs.entries() {
+            ctx.included.insert(h, e);
+        }
         let result = block_on(handler.handle_eval(&ctx)).expect("handle_eval ok");
         let data = decode_data(&result.result).unwrap();
         assert_eq!(
@@ -4299,5 +4361,271 @@ mod entity_native_tests {
             "a supplied binding is admitted: {:?}",
             supplied.result
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // ⛔ A-67 Amendment 3 §15.4 (arch `-22-a` A-LC-1): COMPUTE Tier 1 admits
+    // by supply, by this evaluation, by the sealed set, or by a readable path
+    // — never by being a compute type. Every row drives a real entry point.
+    // -----------------------------------------------------------------------
+
+    /// A grant reading `include` less `exclude`, every handler and operation
+    /// — `wildcard_grant` narrowed on the one axis Tier 1 reads.
+    fn grant_reading(include: &[&str], exclude: &[&str]) -> entity_capability::CapabilityToken {
+        let mut g = wildcard_grant();
+        g.grants[0].resources = entity_capability::PathScope::with_exclude(
+            include.iter().map(|s| s.to_string()).collect(),
+            exclude.iter().map(|s| s.to_string()).collect(),
+        );
+        g
+    }
+
+    /// Another principal's data, wrapped as a compute type: `compute/literal`
+    /// carries arbitrary data (A-67 §15.4).
+    fn held_literal() -> Entity {
+        Entity::new(
+            TYPE_LITERAL,
+            entity_ecf::to_ecf(&entity_ecf::cbor_map! { "value" => entity_ecf::text("pin 4711") }),
+        )
+        .unwrap()
+    }
+
+    /// Where the literal is, for one `eval`.
+    #[derive(Clone, Copy)]
+    struct Placed<'a> {
+        held: bool,
+        bound_at: Option<&'a str>,
+        supplied: bool,
+        /// `included` carries ANOTHER literal under the literal's hash.
+        mis_keyed: bool,
+        peer_root: bool,
+    }
+
+    const NOWHERE: Placed<'static> = Placed {
+        held: true,
+        bound_at: None,
+        supplied: false,
+        mis_keyed: false,
+        peer_root: false,
+    };
+
+    /// `eval` of `lookup/hash(H(literal))`, bound at `app/work/expr`, by a
+    /// caller holding `cap`, with the literal placed as `at` says.
+    fn eval_naming_the_literal(
+        cap: entity_capability::CapabilityToken,
+        at: Placed<'_>,
+    ) -> HandlerResult {
+        let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let literal = held_literal();
+        if at.held {
+            cs.put(literal.clone()).unwrap();
+        }
+        if let Some(path) = at.bound_at {
+            li.set(&format!("/{TEST_PID}/{path}"), literal.content_hash);
+        }
+        let root = put_expr(
+            cs.as_ref(),
+            TYPE_LOOKUP_HASH,
+            entity_ecf::cbor_map! {
+                "hash" => Value::Bytes(literal.content_hash.to_bytes().to_vec())
+            },
+        );
+        li.set(&format!("/{TEST_PID}/app/work/expr"), root);
+        let handler = ComputeHandler::new(cs, li, TEST_PID.to_string());
+        let mut ctx = eval_ctx_for("app/work/expr", None);
+        ctx.caller_capability = Some(cap);
+        ctx.peer_root = at.peer_root;
+        if at.mis_keyed {
+            let other = Entity::new(
+                TYPE_LITERAL,
+                entity_ecf::to_ecf(
+                    &entity_ecf::cbor_map! { "value" => entity_ecf::text("pin 4711!") },
+                ),
+            )
+            .unwrap();
+            ctx.included.insert(literal.content_hash, other);
+        }
+        if at.supplied {
+            ctx.included.insert(literal.content_hash, literal);
+        }
+        block_on(handler.handle_eval(&ctx)).expect("handle_eval ok")
+    }
+
+    /// `(status, result type, compute/error code)`.
+    fn answer(result: &HandlerResult) -> (u32, String, Option<String>) {
+        let code = decode_data(&result.result).and_then(|d| data_str(&d, "code"));
+        (result.status, result.result.entity_type.clone(), code)
+    }
+
+    fn not_found() -> (u32, String, Option<String>) {
+        (200, TYPE_ERROR.to_string(), Some("not_found".to_string()))
+    }
+
+    /// Whether `eval` answered the literal's value.
+    fn resolved(result: &HandlerResult) -> bool {
+        result.status == 200
+            && result.result.entity_type == TYPE_RESULT
+            && result.result.data.windows(8).any(|w| w == b"pin 4711")
+    }
+
+    /// ⛔ **Held, not supplied, bound nowhere: not found** — and byte for byte
+    /// what a peer that never held it answers (L2). Before §15.4 Tier 1
+    /// returned it because it is a `compute/literal`.
+    #[test]
+    fn tier1_a_held_compute_literal_the_request_did_not_supply_is_not_found() {
+        let held = eval_naming_the_literal(wildcard_grant(), NOWHERE);
+        assert_eq!(answer(&held), not_found(), "{:?}", held.result);
+        let unheld = eval_naming_the_literal(
+            wildcard_grant(),
+            Placed {
+                held: false,
+                ..NOWHERE
+            },
+        );
+        assert_eq!(
+            (held.status, &held.result.entity_type, &held.result.data),
+            (
+                unheld.status,
+                &unheld.result.entity_type,
+                &unheld.result.data
+            ),
+            "held-not-admitted must answer exactly as not-held"
+        );
+    }
+
+    /// The positive half: **supplied in `included` resolves**, held or not.
+    #[test]
+    fn tier1_a_supplied_compute_literal_resolves() {
+        for held in [true, false] {
+            let r = eval_naming_the_literal(
+                wildcard_grant(),
+                Placed {
+                    held,
+                    supplied: true,
+                    ..NOWHERE
+                },
+            );
+            assert!(resolved(&r), "supplied (held={held}): {:?}", r.result);
+        }
+    }
+
+    /// *Supplied* is keyed by the hash the peer COMPUTES: an `included` entry
+    /// under H(literal) whose entity is something else supplies nothing, and
+    /// the held literal stays unadmitted.
+    #[test]
+    fn tier1_supplied_is_keyed_by_the_hash_the_peer_computes() {
+        let r = eval_naming_the_literal(
+            wildcard_grant(),
+            Placed {
+                mis_keyed: true,
+                ..NOWHERE
+            },
+        );
+        assert_eq!(answer(&r), not_found(), "{:?}", r.result);
+    }
+
+    /// ⛔ **Bound only where the caller's grant excludes: not found**; the
+    /// control, bound at a path the same grant may `get`, resolves (go's
+    /// `compute.tier1_held_literal_bound_only_where_excluded_is_not_found`).
+    #[test]
+    fn tier1_a_literal_bound_only_where_excluded_is_not_found_and_readable_resolves() {
+        let cap = || grant_reading(&["*"], &["app/private/*"]);
+        let excluded = eval_naming_the_literal(
+            cap(),
+            Placed {
+                bound_at: Some("app/private/pin"),
+                ..NOWHERE
+            },
+        );
+        assert_eq!(answer(&excluded), not_found(), "{:?}", excluded.result);
+        let readable = eval_naming_the_literal(
+            cap(),
+            Placed {
+                bound_at: Some("app/public/pin"),
+                ..NOWHERE
+            },
+        );
+        assert!(
+            resolved(&readable),
+            "control: bound where the caller may get resolves: {:?}",
+            readable.result
+        );
+    }
+
+    /// The owner's peer-root `eval` (§6.8 row 3) is the peer's own act, which
+    /// core `-L` does not judge (`core/tree`, REVISION's `Owner`): a held node
+    /// resolves for it. The rows above, one flag apart.
+    #[test]
+    fn tier1_the_peers_own_eval_reads_what_it_holds() {
+        let own = eval_naming_the_literal(
+            wildcard_grant(),
+            Placed {
+                peer_root: true,
+                ..NOWHERE
+            },
+        );
+        assert!(resolved(&own), "{:?}", own.result);
+    }
+
+    /// `add(1, 2)` as an entity-native handler's program: the root at
+    /// `app/echo/expr`, each operand bound at `app/program/ops/{n}`,
+    /// dispatched under `grant` (go's
+    /// `entity_native.handler_grant_must_cover_its_program`, COMPUTE §4.1 D6).
+    fn run_add_under(grant: &entity_capability::CapabilityToken) -> HandlerResult {
+        let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let one = int_literal(cs.as_ref(), 1);
+        let two = int_literal(cs.as_ref(), 2);
+        li.set(&format!("/{TEST_PID}/app/program/ops/1"), one);
+        li.set(&format!("/{TEST_PID}/app/program/ops/2"), two);
+        let add = put_expr(
+            cs.as_ref(),
+            TYPE_ARITHMETIC,
+            entity_ecf::cbor_map! {
+                "left" => Value::Bytes(one.to_bytes().to_vec()),
+                "op" => entity_ecf::text("add"),
+                "right" => Value::Bytes(two.to_bytes().to_vec())
+            },
+        );
+        li.set(&format!("/{TEST_PID}/app/echo/expr"), add);
+        let ctx = make_handler_context("run");
+        block_on(dispatch_entity_native_async(
+            "app/echo/expr",
+            grant,
+            cs,
+            entity_store::Unhooked::over(li),
+            TEST_PID,
+            &ctx,
+            None,
+        ))
+        .expect("dispatch ok")
+    }
+
+    /// ⛔ **G-22a-5: a handler's authority is its grant, including reading its
+    /// own program.** Registration admits nothing: a grant naming only the
+    /// root answers `200 compute/error{not_found}`. Control: the grant naming
+    /// the root and both operands evaluates — so neither a broken program nor
+    /// a missing surface can pass as the refusal.
+    #[test]
+    fn a_handler_grant_must_cover_its_program() {
+        let full = run_add_under(&grant_reading(
+            &["app/echo/expr", "app/program/ops/1", "app/program/ops/2"],
+            &[],
+        ));
+        assert_eq!(
+            (full.status, full.result.entity_type.as_str()),
+            (200, "primitive/any"),
+            "control: {:?}",
+            full.result
+        );
+        assert_eq!(
+            ciborium::from_reader::<Value, _>(full.result.data.as_slice()).ok(),
+            Some(entity_ecf::integer(3)),
+            "control: add(1, 2): {:?}",
+            full.result
+        );
+        let root_only = run_add_under(&grant_reading(&["app/echo/expr"], &[]));
+        assert_eq!(answer(&root_only), not_found(), "{:?}", root_only.result);
     }
 }

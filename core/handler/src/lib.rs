@@ -741,6 +741,34 @@ impl HandlerContext {
         handler_pattern: &str,
         local_peer_id: &str,
     ) -> Result<(), Row1Refusal> {
+        self.check_caller_path_under(
+            operation,
+            path,
+            handler_pattern,
+            local_peer_id,
+            self.serve_bound.as_ref(),
+        )
+    }
+
+    /// [`Self::check_caller_path`] under the ceiling of **the handler that owns
+    /// the read**, when that is not the handler running the check (§6.3's frame
+    /// rule; core `-L` Amendment 5 item 3).
+    ///
+    /// ⛔ **For a read another handler owns, asked from this one.** A
+    /// `local/files` content-mode `write` asks *"could this principal already
+    /// `get` this content leaf?"*: a `system/content` read, so the ceiling is
+    /// `system/content`'s serve bound. Under `local/files`' own bound (which
+    /// names `system/content` exactly, never its leaves) no live caller could
+    /// pass, and admission would collapse to *supplied* alone. `None` denies,
+    /// as an absent `ctx.serve_bound` does.
+    pub fn check_caller_path_under(
+        &self,
+        operation: &str,
+        path: &str,
+        handler_pattern: &str,
+        local_peer_id: &str,
+        ceiling: Option<&ServeBound>,
+    ) -> Result<(), Row1Refusal> {
         // §6.3: *"if authority is null or not decodable as a capability: return
         // DENY"* (0.8.3.17). An access classified as caller-serving that has no
         // principal is not an access with nothing to check — it is one whose
@@ -752,7 +780,7 @@ impl HandlerContext {
         // is mandatory at dispatch. A context without one was not assembled by a
         // dispatcher, and guessing a permissive default here is how a ceiling
         // becomes decoration.
-        let Some(ceiling) = self.serve_bound.as_ref() else {
+        let Some(ceiling) = ceiling else {
             return Err(Row1Refusal::NoCeiling);
         };
         // PR-8: the principal's `resources` patterns canonicalize against its
@@ -779,6 +807,15 @@ impl HandlerContext {
         } else {
             Err(Row1Refusal::Denied)
         }
+    }
+
+    /// ⛔ **An entity this request SUPPLIED** (core `-L` §3 arm 1): carried in
+    /// `included` under the hash the PEER computes. A mis-keyed or mis-stamped
+    /// entry supplies nothing: the map key is only the caller's claim.
+    pub fn supplied(&self, h: &Hash) -> Option<&Entity> {
+        self.included
+            .get(h)
+            .filter(|e| e.content_hash == *h && e.validate().is_ok())
     }
 
     /// §6.8 **row 2** for ONE access — a path the handler touches **on its own
@@ -1899,10 +1936,13 @@ mod tests {
 
     #[test]
     fn decode_error_entity_round_trips_code_and_message() {
-        let entity = error_entity("sensitive_path", "operator-class required");
+        let entity = error_entity("capability_denied", "the grant does not cover the resource");
         let (code, message) = decode_error_entity(&entity).expect("system/protocol/error decodes");
-        assert_eq!(code.as_deref(), Some("sensitive_path"));
-        assert_eq!(message.as_deref(), Some("operator-class required"));
+        assert_eq!(code.as_deref(), Some("capability_denied"));
+        assert_eq!(
+            message.as_deref(),
+            Some("the grant does not cover the resource")
+        );
     }
 
     #[test]

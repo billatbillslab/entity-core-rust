@@ -282,6 +282,7 @@ async fn drive(row: Row) -> Answer {
         resource.as_ref(),
         None,
         None,
+        entity_hash::default_hash_format(),
     )
     .expect("build execute");
 

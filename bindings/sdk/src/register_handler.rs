@@ -109,15 +109,21 @@ impl HandlerSpec {
 /// The SDK wraps this in an internal adapter that implements the core
 /// [`Handler`] trait. `'static` lifetime and `Send + Sync` are required
 /// for dispatch from arbitrary runtime contexts.
-pub type HandlerBody = Arc<
-    dyn Fn(
-            &HandlerContext,
-        ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<HandlerResult, HandlerError>> + Send>,
-        > + Send
-        + Sync
-        + 'static,
+pub type HandlerBody = Arc<dyn Fn(&HandlerContext) -> HandlerBodyFuture + Send + Sync + 'static>;
+
+/// What a [`HandlerBody`] returns: `Send` on native, **not on wasm** — the
+/// split [`Handler`] itself makes (`async_trait(?Send)` there), and the one
+/// `entity_store::LoadFuture` / `IndexFuture` make. Without it, a body that
+/// awaits a store read (`ContentStore::load`, `LocationIndex::lookup`) cannot
+/// be written for wasm at all, because those futures are not `Send` there.
+#[cfg(not(target_arch = "wasm32"))]
+pub type HandlerBodyFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<HandlerResult, HandlerError>> + Send>,
 >;
+/// What a [`HandlerBody`] returns (wasm: not `Send`).
+#[cfg(target_arch = "wasm32")]
+pub type HandlerBodyFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<HandlerResult, HandlerError>>>>;
 
 /// Handle returned by [`PeerContext::register_handler`].
 ///

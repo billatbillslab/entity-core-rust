@@ -7791,10 +7791,12 @@ the judgement is per hash, as go's. Both answer what is withheld as not held, by
 **Spec:** core `-L` Amendment 3 item 6 (*"readable is per path"* for operations that answer per path at the holder:
 `log`, `diff`); go `-21-b` G-21b-9 (whether `branch`/`tag` `list` and `status`, which disclose version hashes, need
 the Amendment 5 item 2 gate).
-**Status:** found 2026-11-21; not built, open at go too (G-21b-9).
+**Status:** found 2026-11-21; **ruled a hole** (arch `-22-a` §2 G-21b-9, A-67 §15.3) and **built 2026-11-22**.
 
-**Interim choice.** `diff`'s versions are admitted (history readable at the prefix), but its listing is not
-filtered per path. `status`, `branch list` and `tag list` are not gated. Same as go.
+**As built.** `diff` and `status` answer per path through `PathReader::may_read`. `status`, `diff`, `find-ancestor`
+and `branch`/`tag` `list` take the history gate (`403 capability_denied`, capability alone). `create` is not
+read-gated (go G-22a-2) but omits `version` for a caller the gate would refuse: with no `from` it returned the head
+hash, here and at go (routed, our `-22-a` §3.1).
 
 ## `A-LC-1` — what *readable* means for a request-named closure's environment and bindings
 
@@ -7815,6 +7817,17 @@ whole-store arm admits. The tier-1 residue closes with the placeholder's `resolv
 earlier evaluation stored (a `result_path`, a `store`) and a reactive re-evaluation applies is now
 `scope_unreachable` for a non-compute binding outside the sealed set: §14.1 says so, and no row of ours relied on it.
 
+**Ruled 2026-11-22** (arch `ROUTING-2026-11-22-a-entity-core-go-A-GRANT-MEANS-WHAT-IT-SAYS-ALL-NINE-AND-RUSTS-SIXTEEN-RULED-AND-THREE-HOLES-CLOSE-BEFORE-THE-FREEZE`
+§3 A-LC-1, home A-67 Amendment 3 §15.4): **a hole in A-67's text, closed before the tag.** Tier 1 admits a
+compute-typed entity by supply, by this evaluation, by the sealed set, or by a path the principal may `get`.
+**Built** (`EvalContext::held_admitted`, `resolve::resolve`'s `held_admitted` predicate), so a held environment or
+compute-typed binding is admitted only on those roads too. **One reading of ours, stated:** the owner's
+peer-root `eval` (§6.8 row 3) is the peer's own act and reads what the peer holds, as `core/tree`'s
+`admission_applies` and REVISION's `Reader::Owner` read `-L`. go marks only a dispatch with **no** capability
+and peer origin as its own act (`PeerOwnAct`), so go's owner SDK is judged by its owner capability. No wire row
+can see the difference (a peer-root dispatch is local). Entity-native dispatch and reactive re-evaluation are
+never the peer's own act here (G-22a-5).
+
 ## `A-LN-1` — whether install's *carried only* binds the peer's own act
 
 **Spec:** A-67 DRAFT 2 §4, the *"CONTINUATION §1.1, §3.2 step 4"* row (*"a capability not carried is not
@@ -7832,3 +7845,16 @@ minted cross-peer one. Step 4 answers `404 dispatch_capability_not_found` before
 CONTINUATION's pseudocode does not order (it has no `missing_author`). Not built either way: the chain walk's parent
 links and granter identities still fall back to the store (A-67 §13.2's placeholder), and `advance` still wields what
 the entry at the path names (verified at use by `stored_capability_verifies`).
+
+## `A-LF-1` — whether a principal-less, non-peer-root dispatch admits a bound content blob
+
+**Spec:** A-67 §15.5 (LOCAL-FILES content-mode `write` admits by `-L` Am. 5 item 3); `-L` §3 (*"A peer's own act,
+exercising no principal's authority (row 2 above), is not judged by it"*); core §6.8 row 2.
+**Status:** found 2026-11-22; built, routed for information (our `-22-a` §3.2), nothing asked.
+
+**Ambiguity.** CONTENT's predicate (`entity_content::admit_content_leaf`) does not judge a §6.8 row 2 dispatch, so
+an in-process sub-dispatch of `local/files:write` with no principal admits a blob bound in `system/content`. go
+admits nothing there.
+
+**Interim choice.** As built: row 2 is the peer's own act and `-L` §3 does not judge it. No inbound wire road reaches
+row 2, so no row can see the difference.

@@ -29,9 +29,9 @@ pub use chunker::{
     FastCdcChunker,
 };
 pub use closure::{at_peer, ensure_closure, EnsureClosureError, GET_BATCH_SIZE};
-pub use handler::SystemContentHandler;
+pub use handler::{admit_content_leaf, content_serve_bound, Admission, SystemContentHandler};
 pub use miss_hook::{MissOutcome, MissResolver};
 pub use verify::{
-    blob_chunk_hashes_async, blob_chunk_size, reassemble_async, reassemble_stream_async,
-    verify_content_async, VerifyError,
+    blob_chunk_hashes_async, blob_chunk_size, blob_entity_chunk_hashes, reassemble_async,
+    reassemble_stream_async, verify_content_async, VerifyError,
 };

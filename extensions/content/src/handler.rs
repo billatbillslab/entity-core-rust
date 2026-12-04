@@ -299,63 +299,25 @@ impl SystemContentHandler {
         HandlerResult::ok_with_included(result, included)
     }
 
-    /// ⛔ **Is `h` admitted for this request under `namespace_uri`?** (core
-    /// `-L` L1–L3; A-67 DRAFT 3 §3's CONTENT §6.2 row; `-L` Amendment 5 item 3.)
-    ///
-    /// 1. **Row 1 — a principal is present** (and this is not a peer-root
-    ///    dispatch): `get` of the leaf `{namespace}/{hex(H)}` must pass
-    ///    `check_caller_path` **in `system/content`'s frame** — the principal's
-    ///    capability AND this handler's serve bound (`max_scope`). A tree-frame
-    ///    reading would erase CONTENT §6.4.3's probe-by-hash row (Amendment 5
-    ///    item 3). Refused → [`Admission::Refused`], decided from the grant
-    ///    alone, **before** anything is read, so neither the answer nor the
-    ///    outbound work depends on what this peer holds or binds.
-    /// 2. **The namespace binds it**: `{namespace}/{hex(H)} → H`, written by
-    ///    `ingest` (§6.4.2). Anything else is [`Admission::Unbound`] — the
-    ///    namespace does not contain it, however the store came to hold it (L3).
-    ///
-    /// ⚠ **No principal is §6.8 row 2** (a deputy's own work, already bounded
-    /// by §5.2 at its sub-dispatch seam), which `-L` does not judge — *"a peer's
-    /// own act … is not judged by it"* — and a peer-root dispatch takes no
-    /// Level-2 check (§6.8 row 3). Both still need the binding: that is the
-    /// namespace-scoped topology (§6.4.1–§6.4.2), not the caller rule.
-    ///
-    /// ⛔ **A binding that cannot be read is not an absent one** (A-17f-3):
-    /// `Err` answers the refusal's own pair (`500 storage_error`).
+    /// [`admit_content_leaf`] for this handler's own `get`: the ceiling is the
+    /// dispatcher's `ctx.serve_bound`, which here IS `system/content`'s.
     async fn admit_leaf(
         &self,
         ctx: &HandlerContext,
         namespace_uri: &str,
         h: &Hash,
     ) -> Result<Admission, HandlerResult> {
-        let leaf = namespace_leaf(namespace_uri, h);
-        if !ctx.peer_root && ctx.principal_capability.is_some() {
-            if let Err(refusal) =
-                ctx.check_caller_path("get", &leaf, CONTENT_FRAME, &self.local_peer_id)
-            {
-                // The operator may know why; the caller is answered as for a
-                // hash not held.
-                tracing::debug!(
-                    request_id = %ctx.request_id,
-                    leaf = %leaf,
-                    refusal = ?refusal,
-                    "content get: a leaf the principal may not get is answered as not held (-L L2)"
-                );
-                return Ok(Admission::Refused);
-            }
-        }
-        let Some(index) = self.pipeline.as_ref() else {
-            // No index wired: no namespace binds anything here.
-            return Ok(Admission::Unbound);
-        };
-        match index.lookup(&leaf).await {
-            Ok(Some(bound)) if bound == *h => Ok(Admission::Bound),
-            Ok(_) => Ok(Admission::Unbound),
-            Err(e) => Err(entity_handler::store_refusal_result(
-                &e,
-                "content get: the namespace binding could not be read",
-            )),
-        }
+        admit_content_leaf(
+            ctx,
+            self.pipeline
+                .as_deref()
+                .map(|p| p as &dyn entity_store::LocationIndex),
+            &self.local_peer_id,
+            namespace_uri,
+            h,
+            ctx.serve_bound.as_ref(),
+        )
+        .await
     }
 
     /// Offer a local-store miss to the substitute-source hook.
@@ -669,10 +631,92 @@ impl Handler for SystemContentHandler {
 
     /// The ceiling for the caller-named content paths `get`/`ingest` serve.
     fn max_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
-        Some(entity_capability::serve_bound_scope(
-            &["system/content", "system/tree"],
-            &["get", "put", "ingest"],
-        ))
+        Some(content_max_scope())
+    }
+}
+
+/// `system/content`'s declared `max_scope`: one value, read by
+/// [`Handler::max_scope`] and by [`content_serve_bound`].
+fn content_max_scope() -> Vec<entity_capability::GrantEntry> {
+    entity_capability::serve_bound_scope(
+        &["system/content", "system/tree"],
+        &["get", "put", "ingest"],
+    )
+}
+
+/// `system/content`'s serve bound — the ceiling a content `get` is read under
+/// (§6.3 `serve_bound`: the declared `max_scope`). For a handler OTHER than
+/// `system/content` that asks *"could this principal already `get` this
+/// content leaf?"* (core `-L` Amendment 5 item 3): pass it to
+/// [`admit_content_leaf`], never the asking handler's own `ctx.serve_bound`.
+pub fn content_serve_bound() -> entity_capability::ServeBound {
+    entity_capability::ServeBound::declared(content_max_scope())
+}
+
+/// ⛔ **Is `h` admitted under the content namespace `namespace_uri`?** (core
+/// `-L` L1–L3; A-67 DRAFT 3 §3's CONTENT §6.2 row; `-L` Amendment 5 item 3;
+/// A-67 §15.5.) **The one statement of the rule**: CONTENT's own `get` and
+/// every other handler that resolves a content hash its caller names
+/// (`local/files` content-mode `write`) call this, never a copy of it.
+///
+/// 1. **Row 1 — a principal is present** (and this is not a peer-root
+///    dispatch): `get` of the leaf `{namespace}/{hex(H)}` must pass
+///    `check_caller_path` **in `system/content`'s frame** — the principal's
+///    capability AND `ceiling`, which is `system/content`'s serve bound
+///    (`max_scope`): `ctx.serve_bound` inside CONTENT, [`content_serve_bound`]
+///    from anywhere else. A tree-frame reading would erase CONTENT §6.4.3's
+///    probe-by-hash row (Amendment 5 item 3). Refused →
+///    [`Admission::Refused`], decided from the grant alone, **before**
+///    anything is read, so neither the answer nor the outbound work depends on
+///    what this peer holds or binds (A-67 §15.6, the check order).
+/// 2. **The namespace binds it**: `{namespace}/{hex(H)} → H`, written by
+///    `ingest` (§6.4.2). Anything else is [`Admission::Unbound`] — the
+///    namespace does not contain it, however the store came to hold it (L3).
+///    `index: None` binds nothing.
+///
+/// ⚠ **No principal is §6.8 row 2** (a deputy's own work, already bounded
+/// by §5.2 at its sub-dispatch seam), which `-L` does not judge — *"a peer's
+/// own act … is not judged by it"* — and a peer-root dispatch takes no
+/// Level-2 check (§6.8 row 3). Both still need the binding: that is the
+/// namespace-scoped topology (§6.4.1–§6.4.2), not the caller rule.
+///
+/// ⛔ **A binding that cannot be read is not an absent one** (A-17f-3):
+/// `Err` answers the refusal's own pair (`500 storage_error`).
+pub async fn admit_content_leaf(
+    ctx: &HandlerContext,
+    index: Option<&dyn entity_store::LocationIndex>,
+    local_peer_id: &str,
+    namespace_uri: &str,
+    h: &Hash,
+    ceiling: Option<&entity_capability::ServeBound>,
+) -> Result<Admission, HandlerResult> {
+    let leaf = namespace_leaf(namespace_uri, h);
+    if !ctx.peer_root && ctx.principal_capability.is_some() {
+        if let Err(refusal) =
+            ctx.check_caller_path_under("get", &leaf, CONTENT_FRAME, local_peer_id, ceiling)
+        {
+            // The operator may know why; the caller is answered as for a
+            // hash not held.
+            tracing::debug!(
+                request_id = %ctx.request_id,
+                leaf = %leaf,
+                refusal = ?refusal,
+                "content get: a leaf the principal may not get is answered as not held (-L L2)"
+            );
+            return Ok(Admission::Refused);
+        }
+    }
+    let Some(index) = index else {
+        // No index wired: no namespace binds anything here.
+        return Ok(Admission::Unbound);
+    };
+    match index.lookup(&leaf).await {
+        Ok(Some(bound)) if bound == *h => Ok(Admission::Bound),
+        Ok(_) => Ok(Admission::Unbound),
+        Err(e) => Err(entity_handler::store_refusal_result(
+            &e,
+            "content get: the namespace binding could not be read",
+        )),
     }
 }
 
@@ -680,9 +724,9 @@ impl Handler for SystemContentHandler {
 /// *"`EXTENSION-CONTENT`'s `get` passes `system/content`"*).
 const CONTENT_FRAME: &str = "system/content";
 
-/// What `SystemContentHandler::admit_leaf` decided for one requested hash.
+/// What [`admit_content_leaf`] decided for one hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Admission {
+pub enum Admission {
     /// The principal may not `get` the leaf: answered as not held, and the
     /// miss-hook is NOT offered it (core `-L` Amendment 4).
     Refused,

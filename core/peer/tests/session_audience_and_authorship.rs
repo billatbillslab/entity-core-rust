@@ -254,6 +254,7 @@ async fn row1_a_request_naming_this_peer_as_its_audience_is_served() {
         Some(&resource),
         None,
         None,
+        entity_hash::default_hash_format(),
     )
     .expect("build execute");
 
@@ -300,6 +301,7 @@ async fn row2_a_request_addressed_to_another_peer_is_400_invalid_request() {
         Some(&in_grant_resource(&link.server_pid)),
         None,
         None,
+        entity_hash::default_hash_format(),
     )
     .expect("build execute");
 
@@ -476,6 +478,7 @@ async fn row4_a_carried_request_is_carried_and_never_lent_the_carriers_authority
             None,
             None,
             terms,
+            entity_hash::default_hash_format(),
         )
         .expect("build execute")
     };
@@ -577,6 +580,7 @@ async fn row5_the_refusal_order_is_structure_then_signature_then_deadline_then_c
             None,
             None,
             terms,
+            entity_hash::default_hash_format(),
         )
         .expect("build execute")
     };

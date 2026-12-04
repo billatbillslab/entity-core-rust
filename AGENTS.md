@@ -14,8 +14,8 @@ publish reconciles — but that is a deliberate act, not tidying.
 
 ## Overview
 
-Rust implementation of `ENTITY-CORE-PROTOCOL` 0.8.3.33, replacing `entity-core-rs`. This repo
-**implements** the spec; it does not design protocol. Three deployment roles from one codebase:
+Rust implementation of `ENTITY-CORE-PROTOCOL` 0.8.3.33, replacing `entity-core-rs`. It
+**implements** the spec. Three deployment roles from one codebase:
 data toolkit, embedded peer, standalone server. Crate DAG and rationale: `docs/ARCHITECTURE.md`;
 WASM and the worker stack: `docs/ARCHITECTURE-WASM-AND-TRANSPORT.md`.
 
@@ -114,17 +114,15 @@ cap**: landing a rule here means compressing or relocating one in the same edit,
 is not a reason to skip the ratchet.
 
 ⭐ **An entry that could become a check SHOULD become one — and is then deleted from memory.**
-Memory is where a finding waits *while it is still only prose*, not where findings retire. The
-ratchet binds either way: same session, this file **or** a memory file. **If it didn't land, it
-didn't land.**
+Memory is where a finding waits *while it is still only prose*, not where findings retire.
 
 ## Setup / environment
 
 - **Cargo workspace.** Build via `make` over podman (host needs only `make` + podman); see
   `Makefile` for the verb set. **Edition 2021; toolchain pinned to 1.94.1** via
   `rust-toolchain.toml` (ships `clippy`, `rustfmt` and `wasm32-unknown-unknown`).
-- Idioms: `tokio` (async, base `features = ["sync"]`), `ciborium`, `thiserror`, `async-trait`.
-  Godot: `gdext 0.4`; FFI: `cdylib` + `cbindgen`.
+- Idioms: `tokio` (base `features = ["sync"]`), `ciborium`, `thiserror`, `async-trait`; Godot
+  `gdext 0.4`; FFI `cdylib` + `cbindgen`.
 
 ## Build & test
 
@@ -224,12 +222,14 @@ responder did not enforce it either (*cohort-consistent, not independent converg
 wire* during a transition the enforcement point moves to the BUILDER** — K-1/K-2 are `Option` on
 receive and required parameters of `session_proof::author`. `WIRE-AND-ENCODING.md`.
 
-⛔ **A value the spec PINS to a constant format must not be reached through a configurable
-default** (`0.8.3.24`). Three are pinned — the identity entity, the **responder's first frame**,
-**`authenticate`** (§4.5a 1a/1b): `new_with_format(.., HASH_ALGORITHM_SHA256)`, never
-`Entity::new`. ⚠ **A claim that holds by coincidence of a default reads exactly like one that
-holds by construction** — so a value a *binding* pins (K-1's `channel`) is a parameter, not a
-literal. Gate `hello_floor_authoring.rs`; `TESTING-AND-EVIDENCE.md`.
+⛔ **A FORMAT IS PINNED, ACTIVE OR HOME, EACH WITH ITS OWN CONSTRUCTOR.** *(Ratified; G-22d-1 the
+third.)* **Pinned** — the identity entity, the responder's first frame, `authenticate`
+root and params (§4.5a 1a/1b): `new_with_format(.., HASH_ALGORITHM_SHA256)`. **Active** — EXECUTE and
+response framing and their signatures (item 1): the connection's format, a required parameter.
+**Home** — content: `Entity::new`, never `Hash::compute` (floor). ⚠ **Tests run home = active =
+floor, so coincidence reads as construction**: what a binding or connection fixes is a parameter.
+Gates `hello_floor_authoring.rs`, `floor_constructor_sites.rs`,
+`the_wire_surface_follows_the_active_format.rs`.
 
 - **Byte fidelity:** entity `data` is preserved as-is — never decode+re-encode. **ECF is
   deterministic:** sorted keys, minimal integers, definite lengths. **Hash input is only

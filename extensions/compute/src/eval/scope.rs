@@ -229,13 +229,10 @@ fn resolve_scope_entity(hash: &Hash, ctx: &EvalContext<'_>) -> Option<Entity> {
 /// `-L` L1–L3): *supplied* — in the request's `included`, under the hash the
 /// peer COMPUTES, never the map's key — or *readable* through the
 /// evaluation's own access model (`resolve` with no `included`: the
-/// encountered set, then the store only for what that model admits — a
-/// compute-typed entity or the installed sealed set). Never because the
-/// content store holds it.
-///
-/// ⚠ `resolve`'s tier 1 still reads ANY compute-typed entity from the store;
-/// that is A-67's placeholder row (*COMPUTE `resolve` falls back to the
-/// content store for any compute-typed entity*, §13.2), not this row.
+/// encountered set, then the store only for what that model admits — the
+/// installed sealed set, or a compute-typed entity A-67 §15.4 admits: the
+/// peer's own act, or bound at a path the evaluation may `get`). Never
+/// because the content store holds it.
 fn admit_scope_entity(hash: &Hash, ctx: &EvalContext<'_>) -> Option<Entity> {
     if let Some(e) = ctx
         .included
@@ -250,6 +247,7 @@ fn admit_scope_entity(hash: &Hash, ctx: &EvalContext<'_>) -> Option<Entity> {
         &ctx.encountered,
         &|h| ctx.read_body(h),
         &ctx.authorized_data_hashes,
+        &|h| ctx.held_admitted(h),
     )
 }
 

@@ -702,6 +702,7 @@ async fn established_refusal(payload: Vec<u8>) -> (Option<Coded>, bool) {
         }),
         None,
         None,
+        entity_hash::default_hash_format(),
     )
     .expect("build the arm-(f) control EXECUTE");
     write_frame_raw(&mut dialed, &entity_wire::encode_envelope(&control)).await;

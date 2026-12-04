@@ -695,8 +695,13 @@ async fn ping(
     // The fully-qualified §4.3 spelling, which is what an established peer uses.
     let uri = format!("/{}/{}", ctx.peer_id, entity_protocol::CONNECT_PATH);
     let request_id = endpoint.next_request_id();
-    let Ok(execute) = entity_protocol::build_connect_execute_at(&uri, &request_id, "ping", &params)
-    else {
+    let Ok(execute) = entity_protocol::build_connect_execute_at(
+        &uri,
+        &request_id,
+        "ping",
+        &params,
+        endpoint.active_hash_format(),
+    ) else {
         return false;
     };
     let frame = entity_wire::encode_envelope(&entity_entity::Envelope::new(execute));
@@ -902,6 +907,9 @@ mod tests {
     }
 
     impl RemoteEndpoint for WireProbe {
+        fn active_hash_format(&self) -> u8 {
+            entity_hash::default_hash_format()
+        }
         fn remote_peer_id(&self) -> &str {
             "probe"
         }

@@ -238,6 +238,17 @@ pub trait RemoteEndpoint: Send + Sync {
         entity_protocol::channel::CHANNEL_ECS
     }
 
+    /// The `content_hash_format` this connection's wire surface is authored
+    /// under: the EXECUTE root and the signature over it (§4.5a item 1).
+    ///
+    /// ⛔ **The negotiated active value, never the home** — a SHA-384 home that
+    /// negotiated down to SHA-256 authored its requests at `0x01` on a `0x00`
+    /// connection, and no run caught it because every run put both ends at one
+    /// format (go `-22-d`, G-22d-1). ⚠ **Required, with no default, on
+    /// purpose**: a default is the home or the floor, and either one is wrong
+    /// on some connection without failing anywhere.
+    fn active_hash_format(&self) -> u8;
+
     fn auth_included(&self) -> &HashMap<Hash, Entity>;
     fn next_request_id(&self) -> String;
     fn transport_type(&self) -> &'static str;
@@ -424,6 +435,10 @@ pub struct RemoteConnection {
     /// than *what ran* — which is the exact distinction CH-PY-3 makes the field
     /// required to preserve.
     channel: String,
+    /// §4.5a item 1: the active `content_hash_format` the handshake negotiated,
+    /// taken from the session that ran — what every EXECUTE this connection
+    /// sends is authored under.
+    active_hash_format: u8,
     /// ⛔ **§4.0 STEP 3 — DID THIS SESSION END AT A RECEIVED `CLOSE`?** Shared
     /// with the session reader, which sets it when a `CLOSE` message opens.
     /// Read together with [`Self::channel`] through
@@ -512,6 +527,9 @@ impl RemoteEndpoint for RemoteConnection {
     // defaulted — see the field's own note.
     fn channel(&self) -> &str {
         &self.channel
+    }
+    fn active_hash_format(&self) -> u8 {
+        self.active_hash_format
     }
     fn remote_peer_id(&self) -> &str {
         &self.remote_peer_id
@@ -735,17 +753,23 @@ pub struct InboundReentryEndpoint {
     /// *"an end that wakes shortly after answering the other end's ping observes
     /// recent activity and sends nothing."*
     last_activity_ms: AtomicU64,
+    /// §4.5a item 1: the active format the accepted session negotiated.
+    active_hash_format: u8,
 }
 
 impl InboundReentryEndpoint {
+    /// `active_hash_format` is the accepted session's negotiated format
+    /// (§4.5a item 1), what every EXECUTE this endpoint sends is authored under.
     pub fn new(
         remote_peer_id: String,
         remote_identity_hash: Hash,
         capability: Entity,
         writer_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
         pending: Pending,
+        active_hash_format: u8,
     ) -> Self {
         Self {
+            active_hash_format,
             writer_tx: Mutex::new(Some(writer_tx)),
             pending,
             remote_peer_id,
@@ -813,6 +837,9 @@ impl InboundReentryEndpoint {
 }
 
 impl RemoteEndpoint for InboundReentryEndpoint {
+    fn active_hash_format(&self) -> u8 {
+        self.active_hash_format
+    }
     /// 1.15 ① at the accepting end: gated until the initiator has pinged us.
     /// See [`InboundReentryEndpoint::note_initiator_serves_inbound`].
     fn may_originate_keepalive(&self) -> bool {
@@ -2225,8 +2252,13 @@ async fn renew_held_grant_unscoped(
         entity_hash::HASH_ALGORITHM_SHA256,
     )
     .map_err(|e| PeerError::ConnectionError(format!("connect:renew params: {e}")))?;
-    let execute = entity_protocol::build_connect_execute(&request_id, "renew", &params)
-        .map_err(|e| PeerError::ConnectionError(format!("connect:renew frame: {e}")))?;
+    let execute = entity_protocol::build_connect_execute(
+        &request_id,
+        "renew",
+        &params,
+        endpoint.active_hash_format(),
+    )
+    .map_err(|e| PeerError::ConnectionError(format!("connect:renew frame: {e}")))?;
     let resp = endpoint
         .dispatch_envelope(request_id, Envelope::new(execute))
         .await?;
@@ -3275,7 +3307,10 @@ pub async fn perform_connect_with_dispatch(
             // just proved it. The dialer does not retain the raw key (above),
             // but it does keep the entity it verified.
             remote_identity: session.remote_identity.clone(),
-            active_hash_format: entity_hash::default_hash_format(),
+            // ⛔ §4.5a item 1: what the handshake NEGOTIATED. This read the
+            // home, so the responses this dialer sends back over its own dial
+            // carried the home on a connection that negotiated down (G-22d-1).
+            active_hash_format: session.active_hash_format,
             channel: session.channel.clone(),
         }),
         // ⛔ **§3a: the identity of the peer we asked.** It is the `system/peer`
@@ -3308,6 +3343,7 @@ pub async fn perform_connect_with_dispatch(
         discarded_responses,
         // CH-PY-3: what ran, taken from the session that ran it.
         channel: session.channel.clone(),
+        active_hash_format: session.active_hash_format,
         close_received,
     })
 }
@@ -3400,6 +3436,7 @@ pub(crate) fn build_reentry_grant_envelope(
         "connect-reentry-grant",
         "reentry-grant",
         &cap_entity,
+        active_format,
     )
     .map_err(|e| PeerError::ConnectionError(format!("build reentry-grant execute: {}", e)))?;
     let mut envelope = Envelope::new(exec);
@@ -3546,6 +3583,13 @@ fn spawn_reader_loop(
     // sign that someone on the path is writing them."*
     discarded: Arc<AtomicU64>,
 ) -> ReaderTaskHandle {
+    // §4.5a item 1: the format this dialed session negotiated, which every
+    // response this reader sends is authored under. No session (an in-memory
+    // fixture with no handshake) is the floor, as before negotiation.
+    let active_format = session
+        .as_ref()
+        .map(|s| s.active_hash_format)
+        .unwrap_or(entity_hash::HASH_ALGORITHM_SHA256);
     spawn_reader_task(async move {
         loop {
             let frame = match read_frame(&mut reader, DEFAULT_MAX_FRAME_SIZE).await {
@@ -3672,6 +3716,7 @@ fn spawn_reader_loop(
                                     sh,
                                     pong,
                                     pong_request,
+                                    active_format,
                                 ),
                                 None => pong,
                             };
@@ -3719,6 +3764,7 @@ fn spawn_reader_loop(
                                 &shared_for_sign,
                                 response,
                                 crate::connection::established_name(&envelope),
+                                active_format,
                             );
                             let resp_frame = encode_envelope(&response);
                             let mut w = writer.lock().await;
@@ -3942,6 +3988,7 @@ pub fn build_authenticated_execute(
     resource: Option<&entity_capability::ResourceTarget>,
     deliver_to_params: Option<&DeliverToParams>,
     bounds: Option<&entity_handler::Bounds>,
+    format: u8,
 ) -> Result<Envelope, PeerError> {
     build_authenticated_execute_with(
         keypair,
@@ -3957,6 +4004,7 @@ pub fn build_authenticated_execute(
         deliver_to_params,
         bounds,
         AuthoredTerms::default(),
+        format,
     )
 }
 
@@ -3985,6 +4033,11 @@ pub struct AuthoredTerms {
 
 /// [`build_authenticated_execute`] with the author's own lifetime terms
 /// ([`AuthoredTerms`]).
+///
+/// ⛔ **`format` is the connection's active `content_hash_format`** (§4.5a
+/// item 1): the EXECUTE root and the signature over it are wire surface. Pass
+/// [`RemoteEndpoint::active_hash_format`], never the home — `params`, the
+/// capability chain and the identity keep their own formats (items 1a, 2, 5).
 #[allow(clippy::too_many_arguments)]
 pub fn build_authenticated_execute_with(
     keypair: &IdentityKeypair,
@@ -4000,6 +4053,7 @@ pub fn build_authenticated_execute_with(
     deliver_to_params: Option<&DeliverToParams>,
     bounds: Option<&entity_handler::Bounds>,
     terms: AuthoredTerms,
+    format: u8,
 ) -> Result<Envelope, PeerError> {
     let identity = keypair
         .peer_entity()
@@ -4146,7 +4200,9 @@ pub fn build_authenticated_execute_with(
         &entity_wire::encode_entity(params),
     )
     .map_err(|e| PeerError::ConnectionError(format!("build execute params: {}", e)))?;
-    let execute = Entity::new(entity_types::TYPE_EXECUTE, data)
+    // §4.5a item 1: under the connection's active format, not `Entity::new`'s
+    // home (G-22d-1).
+    let execute = Entity::new_with_format(entity_types::TYPE_EXECUTE, data, format)
         .map_err(|e| PeerError::ConnectionError(format!("build execute: {}", e)))?;
 
     // Sign the EXECUTE entity
@@ -4165,7 +4221,7 @@ pub fn build_authenticated_execute_with(
             entity_ecf::Value::Bytes(execute.content_hash.to_bytes().to_vec()),
         ),
     ]));
-    let sig_entity = Entity::new(entity_entity::TYPE_SIGNATURE, sig_data)
+    let sig_entity = Entity::new_with_format(entity_entity::TYPE_SIGNATURE, sig_data, format)
         .map_err(|e| PeerError::ConnectionError(format!("build signature: {}", e)))?;
 
     // Build envelope
@@ -4272,9 +4328,14 @@ pub async fn send_execute(
         uri,
     )) == entity_protocol::CONNECT_PATH
     {
-        let execute =
-            entity_protocol::build_connect_execute_at(uri, &request_id, operation, params)
-                .map_err(|e| PeerError::ConnectionError(e.to_string()))?;
+        let execute = entity_protocol::build_connect_execute_at(
+            uri,
+            &request_id,
+            operation,
+            params,
+            conn.active_hash_format(),
+        )
+        .map_err(|e| PeerError::ConnectionError(e.to_string()))?;
         let frame = entity_wire::encode_envelope(&Envelope::new(execute));
         return conn.dispatch_raw(request_id, frame).await;
     }
@@ -4394,6 +4455,7 @@ pub async fn send_execute(
         deliver_to_params,
         bounds,
         terms,
+        conn.active_hash_format(),
     )?;
 
     tracing::debug!(
@@ -5670,6 +5732,7 @@ mod tests {
             None,
             None,
             Some(&bounds),
+            entity_hash::default_hash_format(),
         )
         .unwrap();
 
@@ -5699,6 +5762,7 @@ mod tests {
             None,
             None,
             None,
+            entity_hash::default_hash_format(),
         )
         .unwrap();
         assert!(
@@ -5749,6 +5813,7 @@ mod tests {
             None,
             None,
             None,
+            entity_hash::default_hash_format(),
         )
         .unwrap();
         assert_eq!(
@@ -5779,6 +5844,7 @@ mod tests {
             None,
             None,
             None,
+            entity_hash::default_hash_format(),
         )
         .unwrap();
         assert_eq!(execute_capability_hash(&env2), conn_cap.content_hash);
@@ -5829,6 +5895,7 @@ mod tests {
             None,
             None,
             None,
+            entity_hash::default_hash_format(),
         )
         .unwrap();
 
@@ -5976,6 +6043,7 @@ mod tests {
             remote_identity_hash: Hash::zero(),
             discarded_responses: Arc::new(AtomicU64::new(0)),
             channel: entity_protocol::channel::CHANNEL_ECS.to_string(),
+            active_hash_format: entity_hash::default_hash_format(),
             // The fixture has no §4.0 session beneath it, so no `CLOSE` can
             // arrive: §4.0 step 3's answer for it is *truncated, outcome
             // unknown*, which is what `false` resolves to.
@@ -6039,9 +6107,14 @@ mod tests {
             )
             .unwrap();
             let plain = entity_protocol::build_execute_response(&request_id, 200, result).unwrap();
-            let env =
-                entity_protocol::sign_response(&kp, identity.content_hash, plain, Some(request))
-                    .unwrap();
+            let env = entity_protocol::sign_response(
+                &kp,
+                identity.content_hash,
+                plain,
+                Some(request),
+                entity_hash::default_hash_format(),
+            )
+            .unwrap();
             let frame = encode_envelope(&env);
             write_frame(&mut writer, &frame).await.unwrap();
         }
@@ -6290,6 +6363,7 @@ mod tests {
             Entity::new("test/cap", b"\xa0".to_vec()).unwrap(),
             writer_tx,
             new_pending(),
+            entity_hash::default_hash_format(),
         );
 
         // The accept loop exits — its teardown guard says so.
@@ -6429,6 +6503,9 @@ mod tests {
     }
 
     impl RemoteEndpoint for CapturingEndpoint {
+        fn active_hash_format(&self) -> u8 {
+            entity_hash::default_hash_format()
+        }
         fn channel(&self) -> &str {
             self.channel
         }

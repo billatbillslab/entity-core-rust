@@ -380,26 +380,29 @@ read `/*/` (fail-closed, -M §7's class); HISTORY 1.8's
 `canonicalize_pattern` (bare `*` → `/{local}/*`, `*/rest` → `/*/rest`) and `pattern_exclude` are unbuilt here.
 
 
-## A pattern that COVERS a sensitive family is sensitive — ask the overlap question, never compare segments (2026-11-21)
+## WITHDRAWN 2026-11-22 — the sensitive-family gate; no path family is refused to a grant that covers it
 
-**Symptom:** a `subscribe` on `*`, `/*`, `/*/*` or `/{P}/*` by a wildcard bearer is accepted and delivered
-`system/capability/grants/…` (signature material), although `system/capability/x` is refused `403 sensitive_path`.
+**What stood here (2026-11-21):** *a pattern that covers a sensitive family is sensitive* — `pattern_is_sensitive`
+(SUBSCRIPTION) widened from a segment comparison to `entity_capability::patterns_overlap` against
+`system/{capability,runtime,continuation}`, so `*`, `/*/*` and `/{P}/*` were refused `403 sensitive_path` without
+GUIDE-CAPABILITIES §10 operator-class authority — which a covering pattern can never have. That refused the owner's
+own `*`-scoped self-capability on `/{P}/*` (browser-rust's seven windows went dark).
 
-**Cause:** `pattern_is_sensitive` (SUBSCRIPTION) looked for `system/<family>` as a segment pair at the head of the
-pattern, which asks *is this pattern UNDER the family*. GUIDE-CAPABILITIES §10's question is *could this pattern be
-delivered a path in the family*, and that is an overlap question.
+**Ruling:** `PROPOSAL-A-GRANT-IS-READ-ONE-WAY-AND-NO-PATH-FAMILY-IS-REFUSED-REGARDLESS-OF-ITS-GRANT` (arch
+`ROUTING-2026-11-22-a-entity-core-go-A-GRANT-MEANS-WHAT-IT-SAYS-ALL-NINE-AND-RUSTS-SIXTEEN-RULED-AND-THREE-HOLES-CLOSE-BEFORE-THE-FREEZE`
+§1): *"What a principal may do at a path is what its grant says, read the one way the core reads every grant."*
+GUIDE-CAPABILITIES §10 is deleted; INBOX 5.15, CONTINUATION 1.32, REVISION §12 and SUBSCRIPTION 3.22 lose their
+refusals. A grant too wide is fixed in the grant (`exclude`), and core §5.2 refuses it `403 capability_denied`.
+The gate, `is_operator_class_for` (protocol, SDK, Godot) and `sensitive_path` are removed; the code is in
+`status_code_vocabulary.rs`'s `RETIRED`.
 
-**Rule:** a "does this pattern reach family F" check canonicalizes the pattern (bare `*` → `/{P}/*`) and calls
-`entity_capability::patterns_overlap` (core §5.2, -M; now `pub`) against F's node AND F's subtree, both spelled
-over the peer wildcard (`/*/system/capability`, `/*/system/capability/*`). Its wrong answers are `true`s (the
-character-prefix arm over-answers `/{P}/s/*`), which here is a refusal, never a leak. ⚠ A covering pattern can
-never be operator-class (GUIDE-CAPABILITIES §10: a resource with `*` never *explicitly enumerates*), so a
-catch-all subscription is now refused outright. That is the text's answer, not a side effect.
+**What to keep:** the test any future family rule is read against is `EXTENSION-TREE` §8.7, *"a handler's authority
+is its grant"*. A refusal keyed to a path family **beside** the grant is a second permission system; it refused
+`subscribe` and never `get` over the same grant, which is how to see it was closing nothing. The overlap lesson
+itself (*"does pattern P reach family F"* is `patterns_overlap`, never a segment comparison) stands for any
+reach question, and `patterns_overlap` stays `pub`.
 
-**Enforcement:** `extensions/subscription` rows `a_pattern_that_covers_a_sensitive_family_is_sensitive` (unit, nine
-spellings) and `reload_tests::a_pattern_covering_a_sensitive_family_is_refused_at_subscribe` (handler entry point,
-`(403, sensitive_path)` pair, `/*/*` and `*`). Both went red with the segment comparison restored (2026-11-21).
-**Not built, recorded:** EXTENSION-INBOX §11 says a subscription on `system/inbox/*` MUST be refused without
-operator-class authority. Our families are capability/runtime/continuation only, and inbox is not one of them.
-Adding it changes which SDK and NETWORK subscriptions (deliveries land under `system/inbox/`) are admitted, so it
-needs its own build.
+**Enforcement:** `core/peer/tests/subscribe_is_authorized_by_its_grant_alone.rs` (wire: a `/*/*` and a `/{P}/*`
+grant subscribe to `/{P}/*` and each family `(200, None)`; an `exclude: ["system/capability/*"]` grant is refused
+`(403, capability_denied)` there and admitted at `/{P}/app/*`) and `reload_tests::a_pattern_covering_a_family_subscribes_under_a_grant_that_covers_it`
+(handler entry point). Both go red with the gate restored.

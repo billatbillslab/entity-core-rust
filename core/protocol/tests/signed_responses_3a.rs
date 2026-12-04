@@ -45,8 +45,14 @@ fn signed(
     let identity = keypair.peer_entity().unwrap();
     let plain =
         entity_protocol::build_execute_response("r-1", status, result_entity()).expect("build");
-    let env = entity_protocol::sign_response(keypair, identity.content_hash, plain, request)
-        .expect("sign");
+    let env = entity_protocol::sign_response(
+        keypair,
+        identity.content_hash,
+        plain,
+        request,
+        entity_hash::default_hash_format(),
+    )
+    .expect("sign");
     let root = env.root.content_hash;
     (env, identity, root)
 }
@@ -208,8 +214,14 @@ fn carrying_one_field_still_requires_the_other() {
     // sender built §3a, so both halves are owed.
     let plain = entity_protocol::build_execute_response("r-1", 200, result_entity()).unwrap();
     let with_request_unsigned = {
-        let signed_env =
-            entity_protocol::sign_response(&k, identity.content_hash, plain, Some(mine)).unwrap();
+        let signed_env = entity_protocol::sign_response(
+            &k,
+            identity.content_hash,
+            plain,
+            Some(mine),
+            entity_hash::default_hash_format(),
+        )
+        .unwrap();
         // Strip every signature, keeping the root that names the request.
         let mut e = Envelope::new(signed_env.root.clone());
         for (_, inc) in signed_env.included {

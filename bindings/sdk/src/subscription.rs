@@ -966,10 +966,11 @@ impl PeerContext {
                     Ok(r) if r.status == 200 => r,
                     Ok(r) => {
                         // Preserve substrate `code` + `message` from the
-                        // `system/protocol/error` body (e.g., B2 returns
-                        // `sensitive_path` with the operator-class explanation).
-                        // Falling back to the synthetic "subscribe: <pattern>"
-                        // string here loses Ruling 1's reason vocabulary.
+                        // `system/protocol/error` body (e.g., `403
+                        // capability_denied` when the caller's grant does not
+                        // cover the pattern, core §5.2). Falling back to the
+                        // synthetic "subscribe: <pattern>" string here loses
+                        // the substrate's reason vocabulary.
                         return Err(SdkError::from_handler_result(
                             &r,
                             format!("subscribe: {}", pattern),

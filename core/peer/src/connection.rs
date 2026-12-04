@@ -83,16 +83,25 @@ use entity_wire::{
 /// failure would mean the keypair could not sign its own bytes; answering
 /// unsigned is strictly better than answering nothing, and the counterpart's
 /// own §3a test is what decides what to do with it.
+///
+/// ⛔ **`format` is the connection's active `content_hash_format`, the floor
+/// before negotiation** (§4.5a items 1 and 1b). It was the home — a SHA-384
+/// home negotiated down to SHA-256 signed every response at `0x01` (go `-22-d`,
+/// `response_framing_under_the_active_format`, G-22d-1). Read it off the
+/// `Connection` / `AuthenticatedSession`, never `default_hash_format()`; the one
+/// home caller is `http`, which negotiates nothing.
 pub(crate) fn sign_outbound_response(
     shared: &PeerShared,
     resp: Envelope,
     request: Option<entity_hash::Hash>,
+    format: u8,
 ) -> Envelope {
     match entity_protocol::sign_response(
         &shared.keypair,
         shared.identity_hash,
         resp.clone(),
         request,
+        format,
     ) {
         Ok(signed) => signed,
         Err(e) => {
@@ -203,6 +212,7 @@ fn discard_rather_than_answer(shared: &PeerShared, frame: &[u8], why: &str) -> b
     is_response
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_preadmission_refusal(
     resp_tx: &tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     shared: &PeerShared,
@@ -211,10 +221,11 @@ fn send_preadmission_refusal(
     status: u32,
     code: &str,
     message: &str,
+    format: u8,
 ) {
     if let Ok(resp) = build_error_response(request_id, status, code, message) {
         // §3a: a refusal is a response, and is signed like any other.
-        let signed = sign_outbound_response(shared, resp, request);
+        let signed = sign_outbound_response(shared, resp, request, format);
         let _ = resp_tx.send(encode_envelope(&signed));
     }
 }
@@ -238,6 +249,7 @@ fn send_preadmission_refusal(
 ///
 /// Arm (f) does not arise here: pre-`Established` there are no admitted requests
 /// to destroy, so the caller closes afterwards and §4.11 leaves that to it.
+#[allow(clippy::too_many_arguments)]
 async fn write_preadmission_refusal<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
     shared: &PeerShared,
@@ -246,13 +258,14 @@ async fn write_preadmission_refusal<W: tokio::io::AsyncWrite + Unpin>(
     status: u32,
     code: &str,
     message: &str,
+    format: u8,
 ) {
     if let Ok(resp) = build_error_response(request_id, status, code, message) {
         // §3a, on the pre-establishment half too. ⚠ **This is one of the four
         // reader-level paths go found unsigned**: a counterpart mid-handshake
         // that discards it learns nothing until its own deadline, which is
         // exactly the silence §4.11 exists to remove.
-        let signed = sign_outbound_response(shared, resp, request);
+        let signed = sign_outbound_response(shared, resp, request, format);
         let _ = write_frame(writer, &encode_envelope(&signed)).await;
     }
 }
@@ -480,6 +493,7 @@ pub async fn handle_connection(
                     status,
                     code,
                     &e.to_string(),
+                    conn.active_hash_format,
                 )
                 .await;
                 // §4.2's close, for the same reason as the coded refusals
@@ -510,6 +524,7 @@ pub async fn handle_connection(
                 status,
                 code,
                 &e.to_string(),
+                conn.active_hash_format,
             )
             .await;
             let _ = writer.send_close().await;
@@ -546,8 +561,13 @@ pub async fn handle_connection(
     macro_rules! refuse_and_close {
         ($writer:expr, $refusal:expr) => {{
             // F117: the recomputed hash of the `authenticate` being refused.
-            let signed =
-                sign_outbound_response(&shared, $refusal, established_name(&auth_envelope));
+            // §4.5a: the floor until `authenticate`'s step 6 negotiates.
+            let signed = sign_outbound_response(
+                &shared,
+                $refusal,
+                established_name(&auth_envelope),
+                conn.active_hash_format,
+            );
             let frame = encode_envelope(&signed);
             let _ = write_frame($writer, &frame).await;
             let _ = $writer.send_close().await;
@@ -707,8 +727,13 @@ pub async fn handle_connection(
     // for the second and finding only the first reads the response as unsigned,
     // which is why `verify_response` matches on `target == root.content_hash`
     // and not merely on *a signature is present*.
-    let auth_response =
-        sign_outbound_response(&shared, auth_response, established_name(&auth_envelope));
+    // §4.5a item 1: negotiated by now (step 6), so the active format.
+    let auth_response = sign_outbound_response(
+        &shared,
+        auth_response,
+        established_name(&auth_envelope),
+        conn.active_hash_format,
+    );
     let auth_frame = encode_envelope(&auth_response);
     write_frame(&mut writer, &auth_frame)
         .await
@@ -734,6 +759,9 @@ pub async fn handle_connection(
     // thing that sets them and a second `authenticate` is `409`.
     let authenticated_session =
         AuthenticatedSession::of(&conn).expect("the session identity is set after authenticate");
+    // §4.5a item 1: every frame this session sends from here on is authored
+    // under what the handshake negotiated — fixed for the session's life.
+    let active_format = authenticated_session.active_hash_format;
     tracing::info!("handshake complete with {}", remote_peer_id);
 
     // --- Message loop ---
@@ -832,6 +860,7 @@ pub async fn handle_connection(
                     cap,
                     resp_tx.clone(),
                     reentry_pending.clone(),
+                    active_format,
                 ));
                 let endpoint: Arc<dyn crate::remote::RemoteEndpoint> = concrete.clone();
                 reentry_concrete = Some(concrete);
@@ -1008,6 +1037,7 @@ pub async fn handle_connection(
                     status,
                     code,
                     &e.to_string(),
+                    active_format,
                 );
                 return Ok(());
             }
@@ -1160,6 +1190,7 @@ pub async fn handle_connection(
                         STATUS_BAD_REQUEST,
                         "hash_mismatch",
                         &e.to_string(),
+                        active_format,
                     );
                     continue;
                 }
@@ -1229,6 +1260,7 @@ pub async fn handle_connection(
                     status,
                     code,
                     &format!("frame is not admissible ECF: {e}"),
+                    active_format,
                 );
                 continue;
             }
@@ -1388,6 +1420,7 @@ pub async fn handle_connection(
                     "root entity is `{}`, which is neither EXECUTE nor EXECUTE_RESPONSE",
                     envelope.root.entity_type
                 ),
+                active_format,
             );
             continue;
         }
@@ -1499,7 +1532,7 @@ pub async fn handle_connection(
             // green on the day.
             let request = established_name(&envelope);
             let response_envelope =
-                sign_outbound_response(&shared_task, response_envelope, request);
+                sign_outbound_response(&shared_task, response_envelope, request, active_format);
             let response_frame = encode_envelope(&response_envelope);
             // §2.1 #5 wire-send hook. Fires before pushing the frame onto
             // the writer channel — the envelope is in scope so request_id
@@ -5824,11 +5857,11 @@ pub(crate) fn deliver_carried_refusal(
 
 /// Build a 202 Accepted response for async delivery acknowledgement (INBOX spec §4.5).
 pub fn build_202_response(request_id: &str) -> Result<Envelope, entity_protocol::ProtocolError> {
-    let null_entity = entity_entity::Entity {
-        entity_type: "primitive/null".to_string(),
-        data: vec![0xf6], // CBOR null
-        content_hash: entity_hash::Hash::compute("primitive/null", &[0xf6]),
-    };
+    // `Entity::new`, as `entity_protocol`'s `null_result_entity` is, so the
+    // two stay one value off the SHA-256 home format too (V7 §1.2). This was
+    // a hand-built entity hashed at the floor, equal to it only by default.
+    let null_entity = entity_entity::Entity::new("primitive/null", vec![0xf6]) // CBOR null
+        .map_err(|e| entity_protocol::ProtocolError::Invalid(e.to_string()))?;
     build_execute_response_with_included(request_id, 202, null_entity, HashMap::new())
 }
 
@@ -9439,6 +9472,9 @@ mod reentry_grant_tests {
     }
 
     impl crate::remote::RemoteEndpoint for RecordingEndpoint {
+        fn active_hash_format(&self) -> u8 {
+            entity_hash::default_hash_format()
+        }
         fn remote_peer_id(&self) -> &str {
             "recording"
         }
@@ -9582,6 +9618,7 @@ mod reentry_grant_tests {
             "connect-reentry-grant",
             "reentry-grant",
             &not_a_cap,
+            entity_hash::default_hash_format(),
         )
         .unwrap();
         let mut envelope = Envelope::new(exec);
@@ -10236,8 +10273,13 @@ mod connect_renew_tests {
         )
         .expect("empty params");
         Envelope::new(
-            entity_protocol::build_connect_execute(request_id, "renew", &params)
-                .expect("connect execute"),
+            entity_protocol::build_connect_execute(
+                request_id,
+                "renew",
+                &params,
+                entity_hash::default_hash_format(),
+            )
+            .expect("connect execute"),
         )
     }
 

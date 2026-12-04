@@ -553,9 +553,22 @@ impl ConstraintRef {
 
     /// Content hash of the constraint entity. Hashes `{type, data}` per
     /// V7 §7 — `data` is ECF-encoded first.
+    ///
+    /// **Under the home format, as [`Self::to_entity`] is** (V7 §1.2: a
+    /// descriptor is content, and content is uniformly the home format). This
+    /// was `Hash::compute`, the SHA-256 floor constructor, so on a SHA-384 peer
+    /// the inline `content_hash` a descriptor published and the hash
+    /// `to_entity` produced were two values for one constraint, and every
+    /// constrained built-in descriptor hashed differently from go's
+    /// (`type_system` `*_match`, go G-22c-2).
     pub fn content_hash(&self) -> Hash {
         let data_bytes = entity_ecf::to_ecf(&self.data);
-        Hash::compute(&self.constraint_type, &data_bytes)
+        Hash::compute_format(
+            &self.constraint_type,
+            &data_bytes,
+            entity_hash::default_hash_format(),
+        )
+        .expect("the home format is a supported format, or Entity::new refuses all authoring")
     }
 
     /// Materialize as an `Entity` for dispatch.
@@ -1109,8 +1122,18 @@ impl SignatureData {
         })
     }
 
-    /// Encode to an entity.
+    /// Encode to an entity, under the home format.
     pub fn to_entity(&self) -> Result<Entity, TypesError> {
+        self.to_entity_with_format(entity_hash::default_hash_format())
+    }
+
+    /// Encode to an entity under `format`.
+    ///
+    /// ⛔ **A signature on the wire surface takes the connection's active
+    /// format** (§4.5a item 1), which is not the home on a connection that
+    /// negotiated down. Wire-surface callers use this; [`Self::to_entity`] is
+    /// the home, for a signature that is content.
+    pub fn to_entity_with_format(&self, format: u8) -> Result<Entity, TypesError> {
         let value = entity_ecf::Value::Map(vec![
             (
                 entity_ecf::text("signature"),
@@ -1126,7 +1149,8 @@ impl SignatureData {
             ),
         ]);
         let data = entity_ecf::to_ecf(&value);
-        Entity::new(TYPE_SIGNATURE, data).map_err(|e| TypesError::EntityError(e.to_string()))
+        Entity::new_with_format(TYPE_SIGNATURE, data, format)
+            .map_err(|e| TypesError::EntityError(e.to_string()))
     }
 }
 

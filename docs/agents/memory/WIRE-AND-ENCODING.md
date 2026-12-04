@@ -1091,3 +1091,28 @@ reader. ⭐ **The check this should become:** `connect_types_match_3_8.rs`'s clo
 connect types to every descriptor whose struct exists. Until then, `validate-peer -category type_system` A/B is the
 instrument, and a WARN there is read against the spec, never against go.
 
+## ⛔ THE THIRD FORMAT: ACTIVE — framing follows the CONNECTION (G-22d-1, 2026-11-22)
+
+**Symptom.** A peer started `--hash-type sha384` is refused `400 invalid_request` at `authenticate` by
+every go peer at go `6bd9be7f` or later (liveness, network and relay passes go PARTIAL), and go's PASS 9
+says *"root and signature at 0x01 on a 0x00 connection"*. Every same-format run is green.
+
+**Cause.** §4.5a has three formats, not two. **Pinned** (floor): the identity, the first frame, and
+`authenticate`, **root as well as params**. **Active**: every EXECUTE / EXECUTE_RESPONSE root and the
+signature over it. **Home**: content. We had pinned and home. Framing used `Entity::new`, which is the home,
+so a SHA-384 home negotiated down to SHA-256 framed at `0x01`. Step 4 judged only `params`, so go's probe
+(which re-authors the root alone) was admitted. Four separate sites, all fixed at `27977d4`: `sign_response`,
+`build_authenticated_execute`, `build_connect_execute`, and the two pre-negotiation defaults
+(`set_local_advertisement`, the dialer's `AuthenticatedSession`).
+
+**Enforcement.** The format is a required parameter everywhere framing is built, and
+`RemoteEndpoint::active_hash_format` has no default. Gate `the_wire_surface_follows_the_active_format.rs`
+runs in its own process at a SHA-384 home, and each row first asserts the posture (negotiated below the
+home). Eleven mutations were all red. ⚠ **Not rowed at two formats:** the dialer answering over its own dial,
+and the renew / keepalive / reentry-grant builders.
+
+**Open, information only (G-22d-3, §4.5a item 5).** The handshake grant mints under the active format and
+refuses a cached token of another format. **Deliver tokens (`generate_result_deliver_token`), the
+CAPABILITY extension's mint and COMPUTE's grants author under the home (`to_entity()`)**, so on a
+negotiated-down connection they would carry a home-format chain. Unbuilt; go has not audited its side either.
+

@@ -730,6 +730,8 @@ async fn handle_execute_post(
                             shared.as_ref(),
                             resp,
                             crate::connection::no_name_for_undecoded_frame(),
+                            // `http` negotiates nothing (no §4.0 session): home.
+                            entity_hash::default_hash_format(),
                         ),
                     ))))
                     .unwrap_or_else(|_| {
@@ -775,6 +777,9 @@ async fn handle_execute_post(
         signer.as_ref(),
         response_envelope,
         crate::connection::established_name(&envelope),
+        // `http` negotiates nothing (no §4.0 session), so there is no active
+        // format to follow: the home, as before §4.5a was threaded here.
+        entity_hash::default_hash_format(),
     );
     let response_bytes = encode_envelope(&response_envelope);
 

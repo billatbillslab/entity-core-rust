@@ -137,6 +137,7 @@ async fn the_host_admits_a_one_handler_token_at_a_deep_inbox_path() {
         Some(&resource),
         None,
         None,
+        entity_hash::default_hash_format(),
     )
     .unwrap();
     let resp = link

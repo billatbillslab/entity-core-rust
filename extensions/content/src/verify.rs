@@ -160,6 +160,13 @@ pub async fn blob_chunk_hashes_async(
     decode_blob_async(store, blob_hash).await
 }
 
+/// [`blob_chunk_hashes_async`] over a blob entity already in hand (one a
+/// request supplied, say) — `(total_size, chunk_hashes_in_order)`, with no
+/// store read. A non-blob is [`VerifyError::NotABlob`].
+pub fn blob_entity_chunk_hashes(blob: &Entity) -> Result<(u64, Vec<Hash>), VerifyError> {
+    decode_blob_entity(blob)
+}
+
 /// Read the `chunk_size` field off a `system/content/blob` entity
 /// (CONTENT v3.5 §3.5 — recorded per-blob at chunking time).
 ///

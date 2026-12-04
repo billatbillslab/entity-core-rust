@@ -14,6 +14,7 @@
 // (`LocationIndex::{get, set, list, ...}`), which step 5 keeps.
 #![allow(clippy::disallowed_methods)]
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use ciborium::Value;
@@ -80,6 +81,64 @@ fn write_params(bytes: Option<Vec<u8>>, content_hash: Option<entity_hash::Hash>)
     }
     let data = entity_ecf::to_ecf(&Value::Map(entries));
     Entity::new("local/files/write-request", data).unwrap()
+}
+
+/// The blob `blob` and every chunk it lists, as a request's `included`.
+///
+/// ⛔ A content-mode `write` admits a blob it was SUPPLIED, or one bound and
+/// readable in `system/content` (A-67 §15.5); this peer HOLDING it admits
+/// nothing. These rows are about dedup and streaming, so they carry the blob,
+/// as go's validator row `write_content_mode_dedup` does. The admission rows
+/// are `tests/a_write_names_a_hash.rs`.
+async fn carried(
+    cs: &Arc<dyn ContentStore>,
+    blob: entity_hash::Hash,
+) -> HashMap<entity_hash::Hash, Entity> {
+    let (_, chunks) = entity_content::blob_chunk_hashes_async(cs, &blob)
+        .await
+        .unwrap();
+    let mut out = HashMap::new();
+    for h in std::iter::once(blob).chain(chunks) {
+        out.insert(h, cs.load(&h).await.unwrap().unwrap());
+    }
+    out
+}
+
+/// Bind `hashes` in `/{TEST_PEER}/system/content` the honest way, through
+/// `system/content:ingest` (which writes the §6.4.2 binding a content-mode
+/// `write` admits against).
+async fn ingest_into_content(
+    cs: &Arc<dyn ContentStore>,
+    li: &Arc<dyn LocationIndex>,
+    hashes: &[entity_hash::Hash],
+) {
+    let content = entity_content::SystemContentHandler::new(TEST_PEER, cs.clone())
+        .with_pipeline(Arc::new(entity_store::Unhooked::new(li.clone())));
+    for h in hashes {
+        let e = cs.load(h).await.unwrap().unwrap();
+        let data: Value = ciborium::from_reader(e.data.as_slice()).unwrap();
+        let params = Entity::new(
+            "system/content/ingest-request",
+            entity_ecf::to_ecf(&Value::Map(vec![(
+                entity_ecf::text("entity"),
+                Value::Map(vec![
+                    (entity_ecf::text("type"), entity_ecf::text(&e.entity_type)),
+                    (entity_ecf::text("data"), data),
+                ]),
+            )])),
+        )
+        .unwrap();
+        let ctx = HandlerContext::builder(params.clone(), params)
+            .pattern(format!("/{}/system/content", TEST_PEER))
+            .operation("ingest")
+            .resource_target(ResourceTarget {
+                targets: vec!["system/content".to_string()],
+                exclude: vec![],
+            })
+            .build();
+        let res = content.handle(&ctx).await.unwrap();
+        assert_eq!(res.status, 200, "fixture: the ingest landed");
+    }
 }
 
 #[tokio::test]
@@ -185,10 +244,9 @@ async fn write_content_mode_dedup() {
     .unwrap();
 
     let params = write_params(None, Some(blob_hash));
-    let res = h
-        .handle(&make_ctx("write", "local/files/shared/dedup.txt", params))
-        .await
-        .unwrap();
+    let mut ctx = make_ctx("write", "local/files/shared/dedup.txt", params);
+    ctx.included = carried(&cs, blob_hash).await;
+    let res = h.handle(&ctx).await.unwrap();
     assert_eq!(res.status, 200);
     let result_blob = file_content_hash(&res.result);
     assert_eq!(
@@ -479,10 +537,9 @@ async fn streaming_content_mode_write_round_trip_above_threshold() {
     .unwrap();
 
     let params = write_params(None, Some(blob_hash));
-    let res = h
-        .handle(&make_ctx("write", "local/files/shared/big.bin", params))
-        .await
-        .unwrap();
+    let mut ctx = make_ctx("write", "local/files/shared/big.bin", params);
+    ctx.included = carried(&cs, blob_hash).await;
+    let res = h.handle(&ctx).await.unwrap();
     assert_eq!(res.status, 200);
 
     let disk = std::fs::read(tmp.path().join("big.bin")).unwrap();
@@ -929,6 +986,11 @@ async fn read_over_an_unreadable_blob_is_a_storage_error_not_a_missing_blob() {
 /// read is `500 storage_error`**, never `400 internal_error` ("decode blob"):
 /// the blob is read where a read can wait and fail, before the blocking disk
 /// write. Nothing reaches the disk.
+///
+/// The blob and its chunks are BOUND in `system/content` (ingested), so the
+/// write admits them (A-67 §15.5) and the unreadable chunk is reached; a blob
+/// merely held would be `404 content_not_found` before any read. The control
+/// is the same write before the chunk is made unreadable.
 #[tokio::test]
 async fn a_content_mode_write_over_an_unreadable_chunk_is_a_storage_error() {
     let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
@@ -938,7 +1000,7 @@ async fn a_content_mode_write_over_an_unreadable_chunk_is_a_storage_error() {
     let h = Arc::new(LocalFilesHandler::new(
         TEST_PEER.to_string(),
         cs.clone(),
-        li,
+        li.clone(),
     ));
     h.add_root_async(
         "shared",
@@ -955,6 +1017,19 @@ async fn a_content_mode_write_over_an_unreadable_chunk_is_a_storage_error() {
     let (_, chunks) = entity_content::blob_chunk_hashes_async(&cs, &blob)
         .await
         .unwrap();
+    let bound: Vec<_> = std::iter::once(blob)
+        .chain(chunks.iter().copied())
+        .collect();
+    ingest_into_content(&cs, &li, &bound).await;
+    let control = h
+        .handle(&make_ctx(
+            "write",
+            "local/files/shared/control.bin",
+            write_params(None, Some(blob)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(control.status, 200, "control: the bound blob is admitted");
     store.make_unreadable(chunks[0]);
 
     let res = h

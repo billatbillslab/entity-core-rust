@@ -138,6 +138,12 @@ const RETIRED: &[(&str, &str)] = &[
     // Retired for a ruling: A-67 DRAFT 3 §3's `fetch-diff` row — beside `404
     // base_not_found` it was a three-valued oracle over the store (held and a
     // version / held and not / not held). One answer for the object now.
+    // Retired for a withdrawn RULE once more: the operator-class family gate
+    // (GUIDE-CAPABILITIES §10, GUIDE-INSPECTABILITY §3.4.1) was its only
+    // producer, and both texts lose it — *"no path family is refused to a
+    // grant that covers it"*. An uncovered pattern is core §5.2's `403
+    // capability_denied`.
+    ("sensitive_path", "PROPOSAL-A-GRANT-IS-READ-ONE-WAY-AND-NO-PATH-FAMILY-IS-REFUSED-REGARDLESS-OF-ITS-GRANT (folded 2026-11-22): the family gate is withdrawn with GUIDE-CAPABILITIES §10; an uncovered subscription is 403 capability_denied"),
     ("base_not_a_version", "A-67 DRAFT 3 §3 / Amendment 2 §14.1: retired — a held base that is not a version is 404 base_not_found, as a base not held"),
     ("assigner_authority_insufficient", "POST-0.8.3.31-A DRAFT 3 E7: ROLE's RL2 coverage check is core §6.2 rule 1's mint refusal, 403 scope_exceeds_authority"),
     ("controller_invalid", "companion DRAFT 12 item 36: §6.0a phase 3 is removed and the code retired; an unverified controller cert is ignored by phase 2"),
@@ -338,7 +344,6 @@ const FROZEN: &[&str] = &[
     "scope_exceeds_authority",
     "scope_exceeds_delegator_authority",
     "scope_must_be_literal",
-    "sensitive_path",
     // ⛔ **§3.3's 503 DEFAULT.** Reached from `handshake_error_envelope`'s
     // §4.0-step-3 arm — a `NotAdmitted`/`ConnectionBroken` is a caller-side
     // fact and cannot arrive there, but the arm maps it honestly rather than

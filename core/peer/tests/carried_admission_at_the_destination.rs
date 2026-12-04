@@ -214,6 +214,7 @@ fn author_request(author: &Party, dest: &Dest, row: &str, inner: Inner) -> Envel
             expires_at: inner.expires_at,
             once: None,
         },
+        entity_hash::default_hash_format(),
     )
     .unwrap()
 }
@@ -285,6 +286,7 @@ async fn deposit(
         }),
         None,
         None,
+        entity_hash::default_hash_format(),
     )
     .unwrap();
     let resp = tokio::time::timeout(

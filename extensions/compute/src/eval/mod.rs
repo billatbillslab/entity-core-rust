@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 use ciborium::Value;
 use entity_entity::Entity;
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::{ContentStore, LocationEntry, LocationIndex};
 
 use crate::resolve::{resolve, resolve_or_error};
 use crate::types::*;
@@ -104,6 +104,12 @@ pub trait TreeAccess {
 /// `entity_store::load_for_sync_walk`, not loaded yet).
 pub type BodyResolver<'a> = &'a dyn Fn(&Hash) -> Option<Entity>;
 
+/// A synchronous listing of the index under a prefix (qualified), in path
+/// order: under a read-ahead, `entity_store::ReadAhead::list`, so a listing
+/// that would wait marks the pass incomplete and one that fails refuses the
+/// evaluation (`500`), never an empty one read as *bound nowhere*.
+pub type ListingResolver<'a> = &'a dyn Fn(&str) -> Vec<LocationEntry>;
+
 pub struct EvalContext<'a> {
     pub content_store: &'a dyn ContentStore,
     pub location_index: &'a dyn LocationIndex,
@@ -167,6 +173,21 @@ pub struct EvalContext<'a> {
     /// holds within one evaluation only*). Private so that nothing outside
     /// the evaluator can declare a scope its own.
     pub(crate) created_scopes: HashSet<Hash>,
+    /// Where the evaluation lists the index to learn which paths bind a hash
+    /// (A-67 §15.4's *bound at a path the principal may `get`*). `None`
+    /// admits nothing by a binding: the lookup fails closed.
+    pub listing: Option<ListingResolver<'a>>,
+    /// ⛔ **This evaluation is the peer's own act** (§6.8 row 3: the owner's
+    /// peer-root dispatch of `eval`), the one evaluation core `-L` does not
+    /// judge: a held compute-typed entity resolves for it as before. Private
+    /// to the crate, so nothing outside the evaluator can declare an
+    /// evaluation unscoped; never set for an entity-native handler (its
+    /// authority is its grant, G-22a-5) nor a reactive re-evaluation (the
+    /// installation grant's).
+    pub(crate) peer_own_act: bool,
+    /// Every path binding each hash, listed once per pass through
+    /// [`Self::listing`] when a held hash first needs one.
+    bound_paths: std::cell::OnceCell<HashMap<Hash, Vec<String>>>,
 }
 
 impl<'a> EvalContext<'a> {
@@ -193,6 +214,9 @@ impl<'a> EvalContext<'a> {
             incomplete: None,
             tree: None,
             created_scopes: HashSet::new(),
+            listing: None,
+            peer_own_act: false,
+            bound_paths: std::cell::OnceCell::new(),
         }
     }
 
@@ -217,9 +241,23 @@ impl<'a> EvalContext<'a> {
         };
         let bodies: BodyResolver<'a> = Box::leak(Box::new(read));
         let tree: &'a dyn TreeAccess = Box::leak(Box::new(RowTree(location_index)));
+        let list = move |prefix: &str| {
+            let mut f = Box::pin(entity_store::scan_all(location_index, prefix));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            match std::future::Future::poll(f.as_mut(), &mut cx) {
+                std::task::Poll::Ready(r) => r.expect("a fixture index's listing failed"),
+                std::task::Poll::Pending => panic!("a fixture index would wait"),
+            }
+        };
+        let listing: ListingResolver<'a> = Box::leak(Box::new(list));
+        // A row is the peer's own act — the meaning every row was written
+        // under. A row about A-67 §15.4 says otherwise
+        // ([`Self::with_peer_own_act`]).
         Self::new(content_store, location_index, included, local_peer_id)
             .with_bodies(Some(bodies))
             .with_tree(Some(tree))
+            .with_listing(Some(listing))
+            .with_peer_own_act(true)
     }
 
     pub fn with_capability(mut self, cap: Option<&'a entity_capability::CapabilityToken>) -> Self {
@@ -262,6 +300,18 @@ impl<'a> EvalContext<'a> {
         self
     }
 
+    /// List the index through `listing` (see [`Self::listing`]).
+    pub fn with_listing(mut self, listing: Option<ListingResolver<'a>>) -> Self {
+        self.listing = listing;
+        self
+    }
+
+    /// Mark this evaluation the peer's own act (see [`Self::peer_own_act`]).
+    pub(crate) fn with_peer_own_act(mut self, own: bool) -> Self {
+        self.peer_own_act = own;
+        self
+    }
+
     /// Read and write the tree through `tree` (see [`Self::tree`]).
     pub fn with_tree(mut self, tree: Option<&'a dyn TreeAccess>) -> Self {
         self.tree = tree;
@@ -299,6 +349,60 @@ impl<'a> EvalContext<'a> {
         self.bodies.and_then(|bodies| bodies(hash))
     }
 
+    /// ⛔ **Whether the evaluation's authority may `get` `path` in the tree**
+    /// — the one statement of the rule, read by `compute/lookup/tree` and by
+    /// Tier 1's *bound at a path the principal may `get`* (A-67 §15.4). No
+    /// capability may get nothing.
+    pub fn may_get(&self, path: &str) -> bool {
+        let Some(cap) = self.capability else {
+            return false;
+        };
+        let resource = entity_capability::ResourceTarget {
+            targets: vec![path.to_string()],
+            exclude: vec![],
+        };
+        let tree_pattern = format!("/{}/system/tree", self.local_peer_id);
+        entity_capability::check_permission(
+            "get",
+            &tree_pattern,
+            self.local_peer_id,
+            Some(&resource),
+            cap,
+            self.local_peer_id,
+        )
+    }
+
+    /// ⛔ **A-67 Amendment 3 §15.4: whether a HELD hash is admitted** — the
+    /// store's holding it admits it for no one. It is when this evaluation is
+    /// the peer's own act, when this evaluation captured it, or when it is
+    /// bound at a path the evaluation's authority may `get` ([`Self::may_get`];
+    /// the caller's capability on `eval`, the handler's grant on entity-native
+    /// dispatch, the installation grant on a reactive re-evaluation). What the
+    /// request supplied and what this evaluation created or read are admitted
+    /// before the store is reached ([`crate::resolve::resolve`]).
+    pub(crate) fn held_admitted(&self, hash: &Hash) -> bool {
+        self.peer_own_act || self.created_scopes.contains(hash) || self.bound_readable(hash)
+    }
+
+    fn bound_readable(&self, hash: &Hash) -> bool {
+        if self.capability.is_none() {
+            return false;
+        }
+        let Some(listing) = self.listing else {
+            return false;
+        };
+        let bound = self.bound_paths.get_or_init(|| {
+            let mut by_hash: HashMap<Hash, Vec<String>> = HashMap::new();
+            for entry in listing("/") {
+                by_hash.entry(entry.hash).or_default().push(entry.path);
+            }
+            by_hash
+        });
+        bound
+            .get(hash)
+            .is_some_and(|paths| paths.iter().any(|p| self.may_get(p)))
+    }
+
     pub fn resolve(&self, hash: &Hash) -> Option<Entity> {
         resolve(
             hash,
@@ -306,6 +410,7 @@ impl<'a> EvalContext<'a> {
             &self.encountered,
             &|h| self.read_body(h),
             &self.authorized_data_hashes,
+            &|h| self.held_admitted(h),
         )
     }
 
@@ -316,6 +421,7 @@ impl<'a> EvalContext<'a> {
             &self.encountered,
             &|h| self.read_body(h),
             &self.authorized_data_hashes,
+            &|h| self.held_admitted(h),
             label,
         )
     }

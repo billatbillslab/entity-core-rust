@@ -143,6 +143,13 @@ impl HttpConnection {
 }
 
 impl RemoteEndpoint for HttpConnection {
+    /// ⚠ **The home: `http` negotiates nothing.** It establishes no session
+    /// (§4.0), so there is no active format to follow and §4.5a item 1's
+    /// per-connection rule has no connection to read. Unchanged from before the
+    /// rule was threaded through this trait.
+    fn active_hash_format(&self) -> u8 {
+        entity_hash::default_hash_format()
+    }
     fn remote_peer_id(&self) -> &str {
         &self.remote_peer_id
     }

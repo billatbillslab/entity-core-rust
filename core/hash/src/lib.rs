@@ -277,9 +277,14 @@ impl Hash {
     }
 
     /// Compute the content hash under the SHA-256 floor (`0x00`). Infallible.
-    /// This is the process default for non-connection-bound authoring
-    /// (peer-startup local state); connection-bound authoring selects the
-    /// negotiated active format via [`Hash::compute_format`] (V7 §4.5a).
+    ///
+    /// ⚠ **The floor, NOT the home format.** Home authoring (stored content,
+    /// descriptors, handler results) is [`default_hash_format`], reached
+    /// through `Entity::new` or `compute_format(.., default_hash_format())`;
+    /// connection-bound authoring is the active format (V7 §4.5a). Reach for
+    /// this only for a value the spec pins to the floor (`system/peer`, a
+    /// derive-to-meet segment). Every production call site is a closed list in
+    /// `core/hash/tests/floor_constructor_sites.rs`.
     pub fn compute(entity_type: &str, data: &[u8]) -> Self {
         let digest: [u8; SHA256_DIGEST_LEN] = digest_entity::<Sha256>(entity_type, data).into();
         Self::new(HASH_ALGORITHM_SHA256, digest)

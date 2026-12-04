@@ -801,14 +801,17 @@ impl Connection {
 
     /// Configure this connection's advertised negotiation surface from the
     /// peer's home authoring format and own identity `key_type` (§4.5).
-    /// Sets `active_hash_format` to `home_format` as the pre-negotiation
-    /// default — overwritten once hello negotiation resolves the active
-    /// value. Call immediately after [`Connection::new`].
+    /// Leaves `active_hash_format` at the **floor**, ECFv1-SHA-256, until
+    /// negotiation resolves it: before a format is negotiated the wire surface
+    /// is authored under the floor (§4.5a item 1b), so a refusal sent before
+    /// `authenticate`'s step 6 is a floor frame. This set the home here, which
+    /// put a SHA-384 home's pre-negotiation refusals at `0x01` (G-22d-1). Call
+    /// immediately after [`Connection::new`].
     pub fn set_local_advertisement(&mut self, home_format: u8, own_key_type: &str) {
         self.local_hash_formats = default_advertised_hash_formats(home_format);
         self.local_key_types = default_advertised_key_types();
         self.local_key_type = own_key_type.to_string();
-        self.active_hash_format = home_format;
+        self.active_hash_format = entity_hash::HASH_ALGORITHM_SHA256;
     }
 
     /// Initiator-side §4.5 negotiation: derive the active format from the
@@ -1243,7 +1246,15 @@ impl Connection {
         // supported format other than the floor"* is named in step 4's own
         // member list. A format we do not support at all is the pre-admission
         // row and never reaches here.
-        if exec.params.content_hash.format_code() != entity_hash::HASH_ALGORITHM_SHA256 {
+        //
+        // ⛔ **The ROOT is the `authenticate`, and it is judged first** — this
+        // read only `params`, so an EXECUTE re-authored at `0x01` around floor
+        // params was admitted (go `-22-d`, `authenticate_outside_the_floor_is_
+        // invalid_request`, G-22d-1). Both are refused: the proof covers
+        // `params` (K-2) and the root is what step 4 names.
+        if envelope.root.content_hash.format_code() != entity_hash::HASH_ALGORITHM_SHA256
+            || exec.params.content_hash.format_code() != entity_hash::HASH_ALGORITHM_SHA256
+        {
             return Err(ProtocolError::InvalidRequest(
                 "authenticate MUST be authored under the floor content_hash_format \
                  ECFv1-SHA-256 (0x00) (§4.5a item 1b, §4.7 step 4)",
@@ -1638,12 +1649,19 @@ fn parse_connect_execute(execute: &Entity) -> Result<ConnectExecute, ProtocolErr
 /// Build an EXECUTE entity for a connect operation (§4.1).
 ///
 /// The params entity is embedded as a nested CBOR map in the EXECUTE data.
+///
+/// ⛔ **`format` is the connection's active `content_hash_format`** (§4.5a item
+/// 1: the EXECUTE framing is wire surface), and **the floor for `authenticate`**,
+/// which crosses before one is negotiated (item 1b). Never the home by default:
+/// a home that negotiated down authored this root at its home, and a responder
+/// judging §4.7 step 4 refuses that `authenticate` `400 invalid_request`.
 pub fn build_connect_execute(
     request_id: &str,
     operation: &str,
     params_entity: &Entity,
+    format: u8,
 ) -> Result<Entity, ProtocolError> {
-    build_connect_execute_at(CONNECT_PATH, request_id, operation, params_entity)
+    build_connect_execute_at(CONNECT_PATH, request_id, operation, params_entity, format)
 }
 
 /// [`build_connect_execute`] with the `uri` spelled explicitly.
@@ -1662,6 +1680,7 @@ pub fn build_connect_execute_at(
     request_id: &str,
     operation: &str,
     params_entity: &Entity,
+    format: u8,
 ) -> Result<Entity, ProtocolError> {
     let params_encoded = entity_wire::encode_entity(params_entity);
 
@@ -1690,7 +1709,8 @@ pub fn build_connect_execute_at(
     entity_ecf::encode_cbor_text(&mut data, "request_id");
     entity_ecf::encode_cbor_text(&mut data, request_id);
 
-    Entity::new(TYPE_EXECUTE, data).map_err(|e| ProtocolError::Invalid(e.to_string()))
+    Entity::new_with_format(TYPE_EXECUTE, data, format)
+        .map_err(|e| ProtocolError::Invalid(e.to_string()))
 }
 
 /// Build the **responder's first frame** — `hello` at the root, the proof and
@@ -1835,7 +1855,16 @@ pub fn build_authenticate_envelope(
         &auth_entity,
     )?;
 
-    let exec_entity = build_connect_execute("connect-authenticate", "authenticate", &auth_entity)?;
+    // ⛔ **The ROOT too, not only `params`** (§4.7 step 4 judges the
+    // `authenticate`, and the root is the EXECUTE). The params were floor and
+    // the root was `Entity::new`'s home, so a SHA-384 home's every dial was
+    // refused at step 4 by a responder that judged it (G-22d-1).
+    let exec_entity = build_connect_execute(
+        "connect-authenticate",
+        "authenticate",
+        &auth_entity,
+        entity_hash::HASH_ALGORITHM_SHA256,
+    )?;
     let mut envelope = Envelope::new(exec_entity);
     envelope.include(auth_entity);
     envelope.include(peer_entity);
@@ -2087,8 +2116,13 @@ mod connect_error_contract_tests {
             ]));
             let sig_entity = Entity::new_with_format(TYPE_SIGNATURE, sig_data, FMT).unwrap();
 
-            let exec = build_connect_execute("connect-authenticate", "authenticate", &auth_entity)
-                .unwrap();
+            let exec = build_connect_execute(
+                "connect-authenticate",
+                "authenticate",
+                &auth_entity,
+                entity_hash::HASH_ALGORITHM_SHA256,
+            )
+            .unwrap();
             let mut envelope = Envelope::new(exec);
             envelope.include(auth_entity);
             envelope.include(identity);
@@ -2919,7 +2953,13 @@ mod connect_refusal_order_tests {
             )
             .unwrap();
 
-            let exec = build_connect_execute("order-probe", "authenticate", &auth_entity).unwrap();
+            let exec = build_connect_execute(
+                "order-probe",
+                "authenticate",
+                &auth_entity,
+                entity_hash::HASH_ALGORITHM_SHA256,
+            )
+            .unwrap();
             let mut env = Envelope::new(exec);
             env.include(auth_entity);
             env.include(identity);

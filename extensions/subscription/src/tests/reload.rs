@@ -375,7 +375,6 @@ impl Fixture {
             self.store.clone(),
             self.index.clone(),
             self.pid.clone(),
-            self.local_identity.content_hash,
         );
         let r = self.subscribe(&handler, cap, cap_sig, false).await;
         (
@@ -423,7 +422,6 @@ impl Fixture {
             self.store.clone(),
             self.index.clone(),
             self.pid.clone(),
-            self.local_identity.content_hash,
         )
     }
 }
@@ -862,17 +860,29 @@ async fn a_record_naming_no_disclosure_arms_nothing() {
     assert!(delivered.is_empty());
 }
 
-/// ⛔ **(d) A pattern that COVERS a sensitive family is refused at
-/// `subscribe`** — `/*/*` and bare `*` match `system/capability/grants/…`,
-/// so they need operator-class authority, and a wildcard capability is never
-/// operator-class (GUIDE-CAPABILITIES §10). Asserts the pair. Mutation: the
-/// overlap question replaced by the segment comparison → both are accepted.
+/// ⛔ **(d) No path family is refused to a grant that covers it** — re-taken
+/// as the inverse of the withdrawn `a_pattern_covering_a_sensitive_family_is_refused_at_subscribe`
+/// (`PROPOSAL-A-GRANT-IS-READ-ONE-WAY-AND-NO-PATH-FAMILY-IS-REFUSED-REGARDLESS-OF-ITS-GRANT`;
+/// `EXTENSION-SUBSCRIPTION` 3.22; GUIDE-CAPABILITIES §10 deleted). A `/*/*`
+/// grant subscribing on a pattern that covers, or sits in, `system/capability`
+/// is answered as any other pattern is. Asserts the pair. Mutation: the
+/// withdrawn `pattern_is_sensitive` gate restored → `403 sensitive_path` on
+/// every row. The core's own refusal of an `exclude`d family is a wire row:
+/// `core/peer/tests/subscribe_is_authorized_by_its_grant_alone.rs`.
 #[tokio::test]
-async fn a_pattern_covering_a_sensitive_family_is_refused_at_subscribe() {
-    for target in ["/*/*", "*"] {
+async fn a_pattern_covering_a_family_subscribes_under_a_grant_that_covers_it() {
+    let pid = Fixture::new().pid;
+    for target in [
+        "/*/*".to_string(),
+        "*".to_string(),
+        format!("/{pid}/*"),
+        format!("/{pid}/system/capability/*"),
+        format!("/{pid}/system/runtime/*"),
+        format!("/{pid}/system/continuation/*"),
+    ] {
         let f = Fixture::new();
         let (cap, sig) = f.subscriber_cap(true).await;
-        let r = f.subscribe_at(&f.handler(), &cap, &sig, target).await;
+        let r = f.subscribe_at(&f.handler(), &cap, &sig, &target).await;
         let code = ciborium::from_reader::<ciborium::Value, _>(r.result.data.as_slice())
             .ok()
             .and_then(|v| {
@@ -883,8 +893,8 @@ async fn a_pattern_covering_a_sensitive_family_is_refused_at_subscribe() {
             });
         assert_eq!(
             (r.status, code.as_deref()),
-            (STATUS_FORBIDDEN, Some("sensitive_path")),
-            "a subscription on {target} covers system/capability/*"
+            (STATUS_OK, None),
+            "a /*/* grant covers {target}: no path family is refused to it"
         );
     }
 }

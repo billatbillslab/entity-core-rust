@@ -18,10 +18,8 @@ entity-capability.workspace = true
 # §5.4 byte fidelity — `cbor_map_set_raw` splices an entity's `data` without a
 # decode+re-encode; see the doc comment there for why a `Value` cannot.
 entity-wire.workspace = true
-# Direct dep on entity-protocol so the SDK can surface
-# `is_operator_class_for` (GUIDE-CAPABILITIES §10) at the consumer
-# boundary — app code consults via SDK, not by reaching into
-# entity-protocol directly. Already a transitive dep through entity-peer.
+# Direct dep on entity-protocol for `DurableRevocationView` (the SDK's
+# revocation read). Already a transitive dep through entity-peer.
 entity-protocol.workspace = true
 # Direct dep on entity-tree so `BootstrapInputs` can name `Arc<TreeHandler>`
 # (the owned snapshot used by `IdentityOps::bootstrap` /

@@ -1862,7 +1862,8 @@ including an H bound nowhere in that namespace (go's hole row `content_get_names
 so **the fixtures encoded *held = served*, which is the defect** (core `-L` L3).
 
 **The rule** (core `-L` L1–L3 and Amendments 4–5; A-67 DRAFT 3 §3; arch `ROUTING-2026-11-21-l` §1). Each requested
-H goes through `SystemContentHandler::admit_leaf`, in this order:
+H goes through `SystemContentHandler::admit_leaf` (since 2026-11-22 a call to the shared
+`entity_content::admit_content_leaf`, which LOCAL-FILES also calls), in this order:
 1. **Row 1, from the grant alone, before the index or the store is read.** `ctx.check_caller_path("get", leaf,
    "system/content", ..)`. The frame is the content handler's own (Amendment 5 item 3), so the ceiling is its
    `max_scope`, which already covers `system/content get` on `/*/*`. A refusal goes to `missing` and is **never
@@ -2000,8 +2001,73 @@ plus the `eval` road row `eval_of_a_request_named_closure_admits_a_binding_by_su
 `a_dispatch_capability_held_but_not_carried_answers_as_not_held`,
 `a_carried_dispatch_capability_is_keyed_by_the_hash_the_peer_computes`. Each mutation-checked red, text found once
 (`created = true`; hash check dropped; env back to `Ok(Scope::new())`; capture not recorded; install check
-`false &&`). **Not built (residue, A-67 §13.2):** `resolve` tier 1 reads any compute-typed entity from the store; the
-install walk's parent links fall back to the store; `advance` wields what the entry names. `A-LC-1`, `A-LN-1`.
+`false &&`). **Not built (residue, A-67 §13.2):** the install walk's parent links fall back to the store; `advance`
+wields what the entry names. `A-LN-1`. Tier 1 is built (next entry).
+
+## ⛔ Being a compute type admits nothing: Tier 1 is supplied, created, sealed or bound-readable (A-67 Am. 3 §15.4, 2026-11-22)
+
+**Mechanism.** `validate_compute_resolvable` returned any held entity whose type was a compute type, for any
+caller naming its hash. `compute/literal` carries arbitrary data and `compute/result` another principal's result,
+so `lookup/hash(H)` (or H as any operand) was a by-hash read of every compute-typed entity the peer holds.
+**The rule as built.** `resolve::resolve` admits `included` only under the computed hash, then the encountered set
+(what this evaluation made or read through an admitted `lookup/tree`), and reads the store **only** for a sealed
+hash or one `EvalContext::held_admitted` admits: `peer_own_act` (set only by `eval` from `ctx.peer_root`), a
+captured scope, or `bound_readable`. That one lists the index once per pass (`EvalContext::listing`, the road's
+`ReadAhead::list("/")`, so a listing that fails is `500`) and asks `may_get` of each path binding the hash.
+`may_get` is also `lookup/tree`'s check: one statement of the rule. Entity-native dispatch is never own act
+(G-22a-5), and reactive runs under the installation grant.
+**The fixtures were the defect again.** 15 compute rows put a program in the store, bound only its root, and
+leaned on held = read. They were re-taken with `bind_program`/`bind_held_program` (`lib.rs` tests), or by
+supplying the program where the row has no capability. `EvalContext::for_rows` marks a row as own act, the meaning
+it was written under. A new row about Tier 1 must turn that off or drive a real road.
+**Enforcement.** `lib.rs` `entity_native_tests::tier1_*` (5) and `a_handler_grant_must_cover_its_program`;
+`engine.rs` `a_reevaluation_reads_its_program_only_where_the_installation_grant_may`. Each was red under its
+mutation, with the text found once: admission off (5 red), `may_get` ignored (3), own act ignored (1), included key
+unchecked (1), entity-native as own act (1), no listing on the reactive road (1) and on `eval` (1).
+⚠ **Not seen by any gate:** a NEW road that builds an `EvalContext` without `with_listing`. It fails closed
+(not_found), so it shows up as a consumer breaking rather than as a hole. **Cost:** `bound_readable` lists the
+whole index once per pass when a held node is not otherwise admitted, because there is no reverse index
+(go has `PathsBinding`). **Residue:** install's audit walk (`audit_subgraph_with`) still reads held nodes by hash to
+audit them, and its 403 message names a path it found inside one.
+
+## ⛔ A content hash another handler names is admitted by CONTENT's predicate, under CONTENT's ceiling (core -L, LOCAL-FILES content mode, 2026-11-22)
+
+**Mechanism.** DOMAIN-LOCAL-FILES §4.3 content mode resolved `content: H` with `cs.has` + reassembly from the store,
+so a caller holding `write` on a root copied any blob this peer held into a file it could read (A-67 §15.5, arch
+`ROUTING-2026-11-22-a-…` R-21d-2). Every content-mode row in `handler_ops.rs` seeded the blob with
+`create_blob_fastcdc` and no binding: **the fixtures encoded *held = written***, as CONTENT's did before its pass.
+
+**The rule as built.** `operations.rs::admit_content_blob`, called in `handle_write` before the K-59 preload: the
+blob and EACH listed chunk admit when supplied (`HandlerContext::supplied`) or `entity_content::admit_content_leaf`
+says `Bound` in `/{peer}/system/content` (go's G-22a-4: the namespace LOCAL-FILES' own grant names). Else `404
+content_not_found`; a supplied wrong-type blob or chunk `400 invalid_params`; supplied entities stored only after
+every hash admits (go `ca7d40b5`'s finding). `admit_content_leaf` is now the ONE statement of the content leaf rule;
+CONTENT's `admit_leaf` is a call to it.
+
+⛔ **The trap, measured: the ceiling is the OWNING handler's, and the asking handler's ceiling refuses everyone.**
+`ctx.check_caller_path` intersects with `ctx.serve_bound` — LOCAL-FILES' own grant, whose content entry names
+`system/content` exactly and no leaf. Under it arm (b) admits no live caller and the fix silently becomes
+*supplied only*; every refusal row stays green. Hence `HandlerContext::check_caller_path_under(.., ceiling)` and
+`entity_content::content_serve_bound()`. Mutation `Some(&ceiling)` → `ctx.serve_bound` reddens exactly the
+bound-and-readable row. **Grep before asking a read another handler owns: `check_caller_path(` with a frame
+literal that is not the running handler's pattern.**
+
+⚠ **Divergence from go, row 2:** a dispatch with no principal and not peer-root admits a bound blob here (the
+content predicate's row 2 is unjudged, as CONTENT's `get` is); go's `principalMayGet` reads nothing there (`-C`
+Am. 1). No inbound wire road reaches row 2.
+
+**Enforcement.** `extensions/local-files/tests/a_write_names_a_hash.rs`, 6 rows under a least grant, each asserting
+the disk and the store, mutation-checked 2026-11-22 (text found once each): admission call off → 5 red; supplied arm
+off → supplied + wrong-type red; bound arm off → bound row red; ceiling swapped → bound row red;
+`check_caller_path_under` in `admit_content_leaf` off → both exclusion rows red (and CONTENT's two); chunk loop off →
+3 red; chunk type check off → `200` with a garbage file; blob type check (both halves) off → `404`.
+`handler_ops.rs`' dedup and streaming rows were re-taken to carry the blob, K-59's to ingest it first (with a `200`
+control). **Not built (residue):** §5.2–§5.3 reverse write follows `file.content` from a caller-written file
+entity under the handler's grant — A-67 §2 lists it as carried by LOCAL-FILES' v1.6 proposal, not this release.
+**QUERY §4.1 (checked, nothing owed):** every candidate comes from an index row keyed by a binding path
+(`indexing::maintain` from the hook's `event.path` and `rebuild`'s `scan_all`), and `path_is_storable` refuses
+`""` at every backend, so `filter_by_capability`'s pathless `content_store` arm is unreachable. **If an indexer
+ever adds a store-only row, that arm becomes a by-hash read: delete it in the same edit.**
 
 ## ⛔ A stored record a `put` can write is not authority — the boot road re-decides it, and the fixtures were the attack
 
@@ -2057,3 +2123,23 @@ asserts the members AND that the changed hash and path are absent from the bytes
 text found once each). Descriptor: `connect_types_match_3_8.rs`'s closed sets for `system/subscription` and
 `system/subscription/notification` (`uri` optional). Cross-impl: go's hole register `subscribe_lean_without_get`
 HOLDS. `A-S21-2` holds the no-principal and no-verdict choices.
+
+## ⛔ An exemption from a read gate carries a premise about the RESPONSE, and the premise can be false at every seat (G-21b-9, G-22a-2)
+
+**Mechanism.** A-67 §15.3 gates every REVISION operation that reads a history's references, and go's G-22a-2
+exempted `branch`/`tag` `create` *"because it returns no hash and discloses nothing."* At both go and here,
+`create` with no `from`/`version` points at the HEAD and returned it in `version`, so a caller with no `get` on the
+prefix could read the head hash the `403` on `status` and `list` exists to withhold. The exemption was right and its
+reason was false. Taking the reading as written would have shipped the hole beside its own fix.
+
+**Same session, a prefix gate is not a per-path answer.** `diff` and `status` ran the history gate (or nothing) on
+the prefix string and then returned every path beneath it, so an `exclude` under a readable prefix did nothing. This
+is *"the authorizer evaluates the string, the handler acts on the set"* again. The fix is the one predicate
+`PathReader::may_read` (`admit.rs`), which `fetch`, `fetch-diff`, `fetch-entities`, `diff` and `status` all ask.
+
+**Enforcement.** For every operation a ruling exempts from a gate, decode its success RESULT under a caller the gate
+would refuse and check that no gated value is in it. Rows (`extensions/revision`, `l_admission`):
+`create_is_not_read_gated_and_discloses_no_head_to_a_non_reader`, `every_reference_reader_needs_get_on_the_prefix_itself`
+(five gate sites, each mutation red at its own row only), `diff_answers_per_path_under_an_exclude`,
+`status_answers_per_path_under_an_exclude`. ⚠ **Fixture trap:** a commit writes a deletion marker for an unbound
+path, so a forward diff reports it as `changed`. Only the reverse diff produces `removed`. Drive both.

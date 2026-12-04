@@ -38,11 +38,6 @@ pub struct SubscriptionHandler {
     location_index: Arc<dyn LocationIndex>,
     local_peer_id: String,
     qualified_pattern: String,
-    /// Local L0 bootstrap identity entity's content hash — used by the
-    /// GUIDE-CAPABILITIES §10 operator-class check (v1.2.1 Ruling 1) to
-    /// gate subscriptions against sensitive prefix families
-    /// (`system/capability/**`, `system/runtime/**`, `system/continuation/**`).
-    identity_hash: Hash,
 }
 
 impl SubscriptionHandler {
@@ -51,7 +46,6 @@ impl SubscriptionHandler {
         content_store: Arc<dyn ContentStore>,
         location_index: Arc<dyn LocationIndex>,
         local_peer_id: String,
-        identity_hash: Hash,
     ) -> Self {
         let qualified_pattern = format!("/{}/system/subscription", local_peer_id);
         Self {
@@ -60,40 +54,8 @@ impl SubscriptionHandler {
             location_index,
             local_peer_id,
             qualified_pattern,
-            identity_hash,
         }
     }
-}
-
-/// The sensitive prefix families GUIDE-CAPABILITIES §10 / GUIDE-INSPECTABILITY
-/// §3.4.1 v1.2.1 gate behind operator-class authority, as patterns over ANY
-/// peer: each family's node and its subtree.
-const SENSITIVE_FAMILIES: [&str; 6] = [
-    "/*/system/capability",
-    "/*/system/capability/*",
-    "/*/system/runtime",
-    "/*/system/runtime/*",
-    "/*/system/continuation",
-    "/*/system/continuation/*",
-];
-
-/// Whether a subscription on `pattern` could be delivered a path in one of the
-/// sensitive families — **the overlap question, never segment equality**.
-///
-/// ⛔ **A pattern that COVERS a family is as sensitive as one under it.** The
-/// copy this replaced compared segments, so it flagged `system/capability/x`
-/// and passed `/{P}/*`, `/*/*`, `/*` and bare `*` — every one of which matches
-/// `system/capability/grants/…` (core §5.4) and so delivered signature
-/// material to a wide `subscribe` bearer, the very harvest §10 names
-/// (`docs/agents/memory/PATHS-AND-VALIDATION.md`, -M). The pattern is
-/// canonicalized against this peer (bare `*` is `/{P}/*`, core §5.4) and asked
-/// [`entity_capability::patterns_overlap`] — core §5.2's function, whose wrong
-/// answers fall on the `true` side (-M M2): a refusal, never a leak.
-fn pattern_is_sensitive(pattern: &str, local_peer_id: &str) -> bool {
-    let canonical = entity_capability::canonicalize(pattern, local_peer_id);
-    SENSITIVE_FAMILIES
-        .iter()
-        .any(|family| entity_capability::patterns_overlap(&canonical, family))
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
@@ -348,67 +310,14 @@ impl SubscriptionHandler {
             Err(e) => return Ok(e),
         };
 
-        // GUIDE-CAPABILITIES §10 (v1.2.1 Ruling 1) — operator-class gate for
-        // sensitive prefix families. system/capability/**, system/runtime/**,
-        // and system/continuation/** subscriptions require the caller's
-        // capability chain to (a) root at the local peer's L0 bootstrap
-        // identity AND (b) every link to explicitly enumerate the target
-        // pattern (no wildcards). Defense-in-depth: the subscription engine
-        // would otherwise let a wide cap-bearer (`*` scope) harvest signature
-        // material, identity tokens, or chain-error markers from these
-        // path families — the L3-app-attack named in
-        // reviews/SECURITY-AUDIT-INSPECTABILITY-BASELINE §5.1.
-        if pattern_is_sensitive(&pattern, &self.local_peer_id) {
-            let cap_hash = match ctx.capability_hash {
-                Some(h) => h,
-                None => {
-                    return Ok(error_result(
-                        STATUS_FORBIDDEN,
-                        "sensitive_path",
-                        "subscriptions to system/capability/, system/runtime/, \
-                         or system/continuation/ require operator-class authority",
-                    ));
-                }
-            };
-            // ⛔ A link this peer could not READ is `500`/`507`, never
-            // `403 sensitive_path`.
-            let carried_none = std::collections::HashMap::new();
-            let operator_class = match entity_store::load_for_sync_walk(
-                self.content_store.as_ref(),
-                &carried_none,
-                |resolve| {
-                    entity_protocol::is_operator_class_for(
-                        &cap_hash,
-                        &pattern,
-                        &self.identity_hash,
-                        |h: &Hash| resolve(h),
-                    )
-                },
-            )
-            .await
-            {
-                Ok(o) => o,
-                Err(e) => {
-                    return Ok(entity_handler::store_refusal_result(
-                        &e,
-                        "subscription:subscribe: the capability's chain",
-                    ))
-                }
-            };
-            if !operator_class {
-                tracing::warn!(
-                    request_id = %ctx.request_id,
-                    pattern = %pattern,
-                    "subscription refused — sensitive prefix requires operator-class authority"
-                );
-                return Ok(error_result(
-                    STATUS_FORBIDDEN,
-                    "sensitive_path",
-                    "subscriptions to system/capability/, system/runtime/, \
-                     or system/continuation/ require operator-class authority",
-                ));
-            }
-        }
+        // ⛔ **No path family is refused to a grant that covers it**
+        // (`PROPOSAL-A-GRANT-IS-READ-ONE-WAY-AND-NO-PATH-FAMILY-IS-REFUSED-REGARDLESS-OF-ITS-GRANT`,
+        // folded 2026-11-22; `EXTENSION-SUBSCRIPTION` 3.22). The operator-class
+        // gate that stood here (`403 sensitive_path` on any pattern covering
+        // `system/capability`, `system/runtime` or `system/continuation`) is
+        // withdrawn with GUIDE-CAPABILITIES §10: a subscription is authorized
+        // by the dispatcher's grant check over its pattern (core §5.2), and a
+        // grant too wide is narrowed by its own `exclude`.
 
         // EXTENSION-SUBSCRIPTION §2.3 v3.13: include_payload read authorization.
         // Subscribing is a distinct capability from reading. If the caller asks
@@ -1698,8 +1607,7 @@ mod tests {
             entity_store::Unhooked::over(index.clone()),
             test_peer_id(),
         ));
-        let handler =
-            SubscriptionHandler::new(engine.clone(), store, index, test_peer_id(), Hash::zero());
+        let handler = SubscriptionHandler::new(engine.clone(), store, index, test_peer_id());
         (handler, engine)
     }
 
@@ -2525,13 +2433,8 @@ mod tests {
             )
             .with_retentions(retentions.clone()),
         );
-        let handler = SubscriptionHandler::new(
-            engine.clone(),
-            store.clone(),
-            index.clone(),
-            test_peer_id(),
-            Hash::zero(),
-        );
+        let handler =
+            SubscriptionHandler::new(engine.clone(), store.clone(), index.clone(), test_peer_id());
         let kp = entity_crypto::Keypair::from_seed([0x31; 32]);
         let granter = kp.peer_entity().unwrap();
         // The subscriber is the deliver token's granter (§3.1a in-chain check).
@@ -2630,81 +2533,38 @@ mod tests {
         );
     }
 
-    #[test]
-    fn b2_pattern_is_sensitive_recognizes_three_families() {
-        // GUIDE-CAPABILITIES §10 + GUIDE-INSPECTABILITY §3.4.1 v1.2.1
-        // sensitive prefix families.
-        let s = |p: &str| pattern_is_sensitive(p, "test-peer");
-        assert!(s("system/capability/grants/x"));
-        assert!(s("system/capability/"));
-        assert!(s("system/capability"));
-        assert!(s("system/runtime/chain-errors/x"));
-        assert!(s("system/continuation/foo"));
-        assert!(s("/peer-abc/system/capability/grants"));
-        assert!(s("/peer-abc/system/runtime/tap/x"));
-        // Non-sensitive
-        assert!(!s("app/data"));
-        assert!(!s("app/*"));
-        assert!(!s("/*/app/*"));
-        assert!(!s("system/tree/snapshots"));
-        assert!(!s("system/subscription/x"));
-        assert!(!s("/peer-abc/app/feed"));
-    }
-
-    /// ⛔ **A pattern that COVERS a sensitive family is sensitive** — the
-    /// overlap question (core §5.2 `patterns_overlap`, -M), not segment
-    /// equality. Each of these matches `/{P}/system/capability/grants/…`
-    /// under core §5.4, and the segment comparison passed every one.
-    #[test]
-    fn a_pattern_that_covers_a_sensitive_family_is_sensitive() {
-        for p in [
-            "*",
-            "/*",
-            "/*/*",
-            "/test-peer/*",
-            "/test-peer/system/*",
-            "system/*",
-            "/*/system/*",
-            "/*/system/capability/*",
-            "/*/system/runtime/tap/*",
-        ] {
-            assert!(
-                pattern_is_sensitive(p, "test-peer"),
-                "{p} overlaps a sensitive family and must be gated"
-            );
-        }
-    }
-
+    /// ⛔ **The handler refuses no path family** (`EXTENSION-SUBSCRIPTION`
+    /// 3.22; GUIDE-CAPABILITIES §10 withdrawn). Re-taken from the withdrawn
+    /// `b2_refuses_sensitive_pattern_without_operator_class`, whose `403
+    /// sensitive_path` is no longer emitted: the subscription's authority is
+    /// the dispatcher's grant check over its pattern, so the handler answers a
+    /// pattern under `system/capability/` as it answers any other. The wire
+    /// row (a wide grant admitted, an `exclude` refused by the core) is
+    /// `core/peer/tests/subscribe_is_authorized_by_its_grant_alone.rs`.
     #[tokio::test]
-    async fn b2_refuses_sensitive_pattern_without_operator_class() {
-        // GUIDE-CAPABILITIES §10 v1.2.1: subscriptions to sensitive prefix
-        // families MUST refuse callers that are not operator-class for the
-        // target. Here: no capability_hash on the ctx → fail closed with
-        // STATUS_FORBIDDEN + code "sensitive_path".
+    async fn the_handler_refuses_no_path_family() {
         let (handler, _) = make_handler();
         let author = Hash::compute("test", b"author-A");
         let token = make_delivery_token(author, author, None);
         let token_hash = token.content_hash;
         let included: std::collections::HashMap<Hash, Entity> =
             [(token_hash, token.clone())].into();
-        let mut ctx = make_subscribe_ctx(author, token_hash, "user/inbox", included);
-        ctx.resource_target = Some(entity_capability::ResourceTarget {
-            targets: vec!["system/capability/grants/*".to_string()],
-            exclude: vec![],
-        });
-
-        let result = handler.handle(&ctx).await.unwrap();
-        assert_eq!(
-            result.status, STATUS_FORBIDDEN,
-            "sensitive prefix without operator-class must return 403"
-        );
-        let val: ciborium::Value = ciborium::from_reader(result.result.data.as_slice()).unwrap();
-        let map = val.as_map().unwrap();
-        let code = map
-            .iter()
-            .find(|(k, _)| k.as_text() == Some("code"))
-            .and_then(|(_, v)| v.as_text());
-        assert_eq!(code, Some("sensitive_path"));
+        for family in [
+            "system/capability/grants/*",
+            "system/runtime/*",
+            "system/continuation/*",
+        ] {
+            let mut ctx = make_subscribe_ctx(author, token_hash, "user/inbox", included.clone());
+            ctx.resource_target = Some(entity_capability::ResourceTarget {
+                targets: vec![family.to_string()],
+                exclude: vec![],
+            });
+            let result = handler.handle(&ctx).await.unwrap();
+            assert_eq!(
+                result.status, STATUS_OK,
+                "{family}: no family is refused at the handler"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3075,13 +2935,8 @@ mod tests {
             entity_store::Unhooked::over(index.clone()),
             test_peer_id(),
         ));
-        let handler = SubscriptionHandler::new(
-            engine,
-            store.clone(),
-            index.clone(),
-            test_peer_id(),
-            Hash::zero(),
-        );
+        let handler =
+            SubscriptionHandler::new(engine, store.clone(), index.clone(), test_peer_id());
         let owner = Hash::compute("system/peer", b"owner-a");
         let other = Hash::compute("system/peer", b"caller-b");
         let sub = SubscriptionData {
@@ -3182,7 +3037,6 @@ mod tests {
             store.clone(),
             pipeline.clone(),
             peer.to_string(),
-            Hash::zero(),
         );
         let owner = Hash::compute("system/peer", b"owner-a");
         let sub = SubscriptionData {

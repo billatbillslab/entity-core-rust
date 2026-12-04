@@ -247,19 +247,21 @@ impl ComputeEngine {
         // store in a re-evaluation is a write of the cascade, at its depth).
         let tree = crate::tree_effects::TreeEffects::new(self.location_index.as_ref(), ctx.clone());
         let evaluated = loop {
+            // The index is read ahead for A-67 §15.4's listing only.
             let pass = entity_store::read_ahead(
                 self.content_store.as_ref(),
-                &entity_store::MemoryLocationIndex::new(),
+                self.location_index.as_ref(),
                 &HashMap::new(),
                 |ra| {
                     let bodies = ra.resolver();
                     let incomplete = || ra.incomplete();
+                    let listing = |prefix: &str| ra.list(prefix);
                     let tree = tree.pass();
                     self.evaluate_with(
                         &expression,
                         &installed,
                         grant_token.as_ref(),
-                        (&bodies, &incomplete, &tree),
+                        (&bodies, &incomplete, &tree, &listing),
                     )
                 },
             )
@@ -300,6 +302,7 @@ impl ComputeEngine {
             eval::BodyResolver<'_>,
             &dyn Fn() -> bool,
             &dyn eval::TreeAccess,
+            eval::ListingResolver<'_>,
         ),
     ) -> Evaluated {
         // §7.4: Reactive budget bounded by installation grant constraints
@@ -320,7 +323,11 @@ impl ComputeEngine {
         .with_subgraph_root(Some(installed.root_path.clone()))
         .with_bodies(Some(read_ahead.0))
         .with_incomplete(Some(read_ahead.1))
-        .with_tree(Some(read_ahead.2));
+        .with_tree(Some(read_ahead.2))
+        // ⛔ A-67 §15.4: a re-evaluation's held program node resolves only
+        // when the installation grant may `get` a path binding it (or it is
+        // in the sealed set). Installing admits no node by holding it.
+        .with_listing(Some(read_ahead.3));
 
         let scope = crate::types::Scope::new();
         let result = eval::evaluate(expression, &scope, &mut budget, &mut eval_ctx);
@@ -1450,6 +1457,11 @@ mod tests {
             },
         );
         li.set(&format!("/{}/app/expr/1", TEST_PID), store);
+        // ⛔ A-67 §15.4: a re-evaluation reads a held program node only where
+        // the installation grant may `get` it.
+        for (i, h) in [one, two, sum, out].into_iter().enumerate() {
+            li.set(&format!("/{}/app/program/{i}", TEST_PID), h);
+        }
         let token = entity_capability::CapabilityToken {
             minted_under: None,
             grants: entity_capability::wildcard_handler_grant(),
@@ -1515,6 +1527,121 @@ mod tests {
         let bound = li.get(&out_path).expect("bound");
         let entity = cs.load(&bound).await.unwrap().expect("held");
         assert_eq!(entity.entity_type, "primitive/any", "{entity:?}");
+    }
+
+    /// `add(1, 2)` installed at `app/expr/1`, its operands bound at
+    /// `app/program/{1,2}`, re-evaluated under an installation grant reading
+    /// `resources`; the entity written at the result path.
+    async fn reevaluate_add_under(resources: entity_capability::PathScope) -> Entity {
+        let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
+            Arc::new(MemoryLocationIndex::new()),
+        ));
+        let one = cs.put(make_literal_int(1)).unwrap();
+        let two = cs.put(make_literal_int(2)).unwrap();
+        li.set(&format!("/{}/app/program/1", TEST_PID), one);
+        li.set(&format!("/{}/app/program/2", TEST_PID), two);
+        let add = cs
+            .put(
+                Entity::new(
+                    TYPE_ARITHMETIC,
+                    entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+                        "left" => Value::Bytes(one.to_bytes().to_vec()),
+                        "op" => entity_ecf::text("add"),
+                        "right" => Value::Bytes(two.to_bytes().to_vec())
+                    }),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        li.set(&format!("/{}/app/expr/1", TEST_PID), add);
+        let mut grants = entity_capability::wildcard_handler_grant();
+        grants[0].resources = resources;
+        let token = entity_capability::CapabilityToken {
+            minted_under: None,
+            grants,
+            granter: entity_capability::Granter::Single(Hash::compute("t", b"granter")),
+            grantee: Hash::compute("t", b"grantee"),
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+            nonce: None,
+        };
+        let grant = cs.put(token.to_entity().unwrap()).unwrap();
+        let meta = cs
+            .put(
+                Entity::new(
+                    TYPE_SUBGRAPH,
+                    entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+                        "installation_grant" => Value::Bytes(grant.to_bytes().to_vec()),
+                        "installed_by" => Value::Bytes(Hash::compute("test", b"author").to_bytes().to_vec()),
+                        "result_path" => entity_ecf::text("app/results/1"),
+                        "root_expression" => Value::Bytes(add.to_bytes().to_vec()),
+                        "root_expression_path" => entity_ecf::text("app/expr/1"),
+                        "status" => entity_ecf::text("active")
+                    }),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        li.set(
+            &format!("/{}/system/compute/processes/test1", TEST_PID),
+            meta,
+        );
+        let engine = ComputeEngine::new(
+            cs.clone(),
+            li.clone(),
+            TEST_PID.to_string(),
+            Hash::compute("test", b"identity"),
+        );
+        let data_path = format!("/{}/app/data/x", TEST_PID);
+        engine.dependency_index.add(
+            &data_path,
+            DependencyEntry {
+                expression_uri: "app/expr/1".into(),
+                subgraph_path: "system/compute/processes/test1".into(),
+            },
+        );
+        let h = cs.put(make_literal_int(5)).unwrap();
+        let event = TreeChangeEvent {
+            path: data_path,
+            hash: h,
+            previous_hash: None,
+            new_hash: Some(h),
+            change_type: entity_store::ChangeType::Modified,
+            context: None,
+        };
+        engine
+            .on_tree_change_async(&event, &mut ExecutionContext::default())
+            .await
+            .expect("re-evaluates");
+        let written = li
+            .get(&format!("/{}/app/results/1", TEST_PID))
+            .expect("a result was written");
+        cs.load(&written).await.unwrap().expect("held")
+    }
+
+    /// ⛔ **A-67 §15.4 on the reactive road: a re-evaluation reads a held
+    /// program node only where the installation grant may `get` it.** Install
+    /// admits nothing by holding. Control: the grant reading the operands
+    /// evaluates.
+    #[tokio::test]
+    async fn a_reevaluation_reads_its_program_only_where_the_installation_grant_may() {
+        let full = reevaluate_add_under(entity_capability::PathScope::all()).await;
+        assert_eq!(full.entity_type, TYPE_RESULT, "control: {full:?}");
+        let excluded = reevaluate_add_under(entity_capability::PathScope::with_exclude(
+            vec!["*".into()],
+            vec!["app/program/*".into()],
+        ))
+        .await;
+        let code = decode_data(&excluded).and_then(|d| data_str(&d, "code"));
+        assert_eq!(
+            (excluded.entity_type.as_str(), code.as_deref()),
+            (TYPE_ERROR, Some("not_found")),
+            "{excluded:?}"
+        );
     }
 
     /// ⛔ **The boot rebuild refuses over a subgraph it could not READ, and

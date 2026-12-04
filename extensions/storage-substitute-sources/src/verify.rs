@@ -55,6 +55,33 @@ pub async fn verify_entry_signature_against(
 /// Used after a convention handler returns the fetched entity as its
 /// `result` — per §2.2 / §5.1 of the proposal, hash-mismatch discards the
 /// entity silently (NOT persisted) and advances to the next chain entry.
+///
+/// Recomputed under the format `expected` declares (V7 §1.8), never the
+/// SHA-256 floor: a floor-only recompute can never equal a SHA-384 hash, so
+/// every substitute fetch on a SHA-384 peer was discarded as a mismatch.
 pub fn entity_hash_matches(expected: &Hash, entity: &Entity) -> bool {
-    Hash::compute(&entity.entity_type, &entity.data) == *expected
+    Hash::validate(&entity.entity_type, &entity.data, expected).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use entity_hash::{HASH_ALGORITHM_SHA256, HASH_ALGORITHM_SHA384};
+
+    #[test]
+    fn a_fetched_entity_matches_under_the_format_its_requested_hash_declares() {
+        for format in [HASH_ALGORITHM_SHA256, HASH_ALGORITHM_SHA384] {
+            let e = Entity::new_with_format("test/blob", vec![0x41], format).unwrap();
+            assert!(
+                entity_hash_matches(&e.content_hash, &e),
+                "format {format:#04x}"
+            );
+
+            let other = Entity::new_with_format("test/blob", vec![0x42], format).unwrap();
+            assert!(
+                !entity_hash_matches(&e.content_hash, &other),
+                "format {format:#04x}"
+            );
+        }
+    }
 }

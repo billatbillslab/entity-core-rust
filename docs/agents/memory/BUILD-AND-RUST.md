@@ -153,7 +153,8 @@ wins), with a copied registry so no network is needed:
 ⚠ **Separate caches do not help with ONE tree mounted twice**: the source mount (`$(CURDIR):/work:Z`)
 is relabelled too (2026-11-18: a scratch-target `cargo test` beside a running `make test` failed
 both, every time). **One container per tree at a time**: while a gate runs in the background,
-do host-only work. ⚠ **A separate `CARGO_TARGET_DIR` alone is not separate caches**: the
+do host-only work. ⚠ **It also presents as ``Error: file `/work/…` does not exist``** from `cargo fmt`, with
+every later verb exiting 2 (2026-11-22 (b): one targeted `cargo test` beside a background gate). ⚠ **A separate `CARGO_TARGET_DIR` alone is not separate caches**: the
 REGISTRY volume is relabelled too (2026-11-18 (i): a baseline build in its own worktree with its own
 target, sharing the registry, failed itself and the gate's `make lint`). Copy the registry, or wait.
 
@@ -370,3 +371,18 @@ branch missing a field another branch added** (`CapabilityToken.nonce` at 6 site
 compile catches those, so `cargo check --workspace --tests` in a target dir no worktree shares, after each merge.
 **Merge order that worked:** one branch at a time, the full `make` gate after the first four and again at the end,
 and no merge while a gate runs over the tree.
+
+## ⛔ An agent worktree is cut from `origin/HEAD`, which is `master` — the RELEASE CUT, not `dev` (2026-11-22)
+
+**Symptom:** an agent in an `isolation: worktree` reports a file you can see on `dev` missing (`admit.rs` *"does
+not exist"*), or its fix lands against code that was replaced weeks ago. **Mechanism:** the worktree is created at
+`origin/HEAD`, and `origin/HEAD -> origin/master`, which here is the last release cut (2026-11-22: `0.10.0`, **500
+commits behind `dev`**). Nothing in the agent's view says it is old: the tree builds and the tests pass, against
+the wrong code. All four agents of the 2026-11-22 build caught it only because each happened to compare against
+`dev`. **Rule:** every worktree-agent prompt says *"first: `git merge-base --is-ancestor <dev tip> HEAD` or
+`git merge --ff-only <dev tip>`"*, and **before merging an agent branch, check its base**
+(`git merge-base --is-ancestor <dev tip at dispatch> <branch>`): a branch cut from `master` merges into `dev`
+as a 500-commit revert attempt, not a fix.
+⚠ **Same build: parallel podman runs sharing the cargo REGISTRY** (`~/.cache/cargo-entity-core-rust`, `:Z`) hit
+`os error 13` repeatedly, and once had source files vanish mid-build, as each container relabelled the shared
+mount. A private `TARGET_CACHE` is not enough; one agent copied the registry too. Expect re-runs; it is not code.

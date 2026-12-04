@@ -214,6 +214,16 @@ pub(crate) async fn handle_write(h: &LocalFilesHandler, ctx: &HandlerContext) ->
         _ => {}
     }
 
+    // ⛔ A-67 §15.5: a content-mode `write` reassembles a blob the caller NAMES,
+    // so the blob and every chunk it lists are admitted by core `-L` before
+    // anything is read for the disk, persisted, or written. Held admits
+    // nothing.
+    if let Some(bh) = params.content {
+        if let Err(refused) = admit_content_blob(h, ctx, bh).await {
+            return refused;
+        }
+    }
+
     // v1.3 C-2 — chunking + reassembly + disk write run in spawn_blocking.
     // The bytes-mode and content-mode branches have different CPU
     // profiles (bytes: chunk new content; content: pull chunks from
@@ -672,6 +682,129 @@ pub(crate) async fn handle_watch(h: &LocalFilesHandler, ctx: &HandlerContext) ->
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// The content namespace a content-mode `write` admits from: `system/content`,
+/// the one this handler's own grant names (go's G-22a-4 reading of A-67
+/// §15.5's `{namespace}`; the request names none).
+fn content_namespace(h: &LocalFilesHandler) -> String {
+    format!("/{}/system/content", h.local_peer_id)
+}
+
+/// ⛔ **A-67 §15.5 at DOMAIN-LOCAL-FILES §4.3 content mode: the blob `blob`
+/// names, and every chunk it lists, is admitted only by core `-L` Amendment 5
+/// item 3** — never by this peer holding it, since the store holds blobs for
+/// every principal at once and a `write` would otherwise copy any of them into
+/// a file the caller can read.
+///
+/// Each hash admits when it is:
+/// - **supplied** in this request's `included`, under the hash the peer
+///   computes ([`HandlerContext::supplied`]); or
+/// - **bound and readable** in `system/content`: bound at
+///   `{namespace}/{hex(H)}` with the principal's `get` of that leaf passing
+///   in `system/content`'s frame, under `system/content`'s serve bound —
+///   [`entity_content::admit_content_leaf`], the same function CONTENT's own
+///   `get` calls.
+///
+/// A chunk rides on nothing: a chunk hash is what the blob's AUTHOR wrote,
+/// so it admits by the same two arms and never by being listed in an admitted
+/// blob (`-L` Amendment 5 item 4).
+///
+/// Anything else is **`404 content_not_found`**, the answer for a blob not
+/// held, so the refusal says nothing about what this peer holds (L2). A
+/// SUPPLIED entity of the wrong type — a blob that is not a
+/// `system/content/blob`, a listed chunk that is not a `system/content/chunk`
+/// — is **`400 invalid_params`**: the caller sent the bytes, so naming the
+/// type discloses nothing (A-67 §15.6); named and not supplied, a wrong type is
+/// the not-held answer. **Every refusal is decided before anything persists**;
+/// only once every hash is admitted is each supplied entity stored, so the
+/// reassembly that follows reads exactly the admitted hashes.
+///
+/// ⛔ A bound hash the store holds and cannot read stays `500 storage_error`
+/// (K-59), never `404`.
+async fn admit_content_blob(
+    h: &LocalFilesHandler,
+    ctx: &HandlerContext,
+    blob: Hash,
+) -> Result<(), HandlerResult> {
+    use entity_content::Admission;
+    use entity_types::{TYPE_CONTENT_BLOB, TYPE_CONTENT_CHUNK};
+
+    let namespace = content_namespace(h);
+    let ceiling = entity_content::content_serve_bound();
+    let not_held = || not_found("content_not_found", "blob not found in content store");
+    let wrong_type = |what: &str| bad_request("invalid_params", what);
+    let unreadable = |hash: &Hash, why: String| {
+        HandlerResult::error(
+            entity_handler::STATUS_INTERNAL_ERROR,
+            entity_handler::error_entity(
+                "storage_error",
+                &format!("content {hash} is held and could not be read: {why}"),
+            ),
+        )
+    };
+    let bound = |hash: Hash| {
+        let namespace = namespace.clone();
+        let ceiling = ceiling.clone();
+        async move {
+            entity_content::admit_content_leaf(
+                ctx,
+                Some(h.location_index.as_ref()),
+                &h.local_peer_id,
+                &namespace,
+                &hash,
+                Some(&ceiling),
+            )
+            .await
+            .map(|a| a == Admission::Bound)
+        }
+    };
+
+    let mut to_persist: Vec<Entity> = Vec::new();
+    let blob_entity = if let Some(supplied) = ctx.supplied(&blob) {
+        if supplied.entity_type != TYPE_CONTENT_BLOB
+            || entity_content::blob_entity_chunk_hashes(supplied).is_err()
+        {
+            return Err(wrong_type("content does not name a system/content/blob"));
+        }
+        to_persist.push(supplied.clone());
+        supplied.clone()
+    } else {
+        if !bound(blob).await? {
+            return Err(not_held());
+        }
+        match h.content_store.load(&blob).await {
+            Ok(Some(e)) if e.entity_type == TYPE_CONTENT_BLOB => e,
+            Ok(_) => return Err(not_held()),
+            Err(e) => return Err(unreadable(&blob, e.to_string())),
+        }
+    };
+    let chunks = match entity_content::blob_entity_chunk_hashes(&blob_entity) {
+        Ok((_, chunks)) => chunks,
+        Err(_) => return Err(not_held()),
+    };
+    for chunk in chunks {
+        if let Some(supplied) = ctx.supplied(&chunk) {
+            if supplied.entity_type != TYPE_CONTENT_CHUNK {
+                return Err(wrong_type("a listed chunk is not a system/content/chunk"));
+            }
+            to_persist.push(supplied.clone());
+            continue;
+        }
+        if !bound(chunk).await? {
+            return Err(not_held());
+        }
+        match h.content_store.header(&chunk) {
+            Some(header) if header.entity_type == TYPE_CONTENT_CHUNK => {}
+            _ => return Err(not_held()),
+        }
+    }
+    for entity in to_persist {
+        h.content_store.put(entity).map_err(|e| {
+            entity_handler::store_refusal_result(&e, "local/files: storing supplied content")
+        })?;
+    }
+    Ok(())
+}
 
 /// Store `entity` and bind it at the qualified `bare_tree_path`. `Err` is the
 /// answer: a store failure as before (`storage_error`), a binding that did

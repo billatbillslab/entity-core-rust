@@ -270,7 +270,8 @@ fn answer(res: &HandlerResult) -> (u32, Hash, Vec<Hash>) {
 /// `missing`, nothing is included, and the answer is **byte-identical** to the
 /// one a caller with the whole namespace gets for an H this peer never held.
 ///
-/// **Mutation:** delete the `check_caller_path` block in `admit_leaf` — H is
+/// **Mutation:** delete the `check_caller_path_under` block in
+/// `admit_content_leaf` (which `admit_leaf` calls) — H is
 /// served (`found`, in `included`) and this row goes red.
 #[test]
 fn a_leaf_the_grant_excludes_is_answered_exactly_as_a_hash_never_held() {

@@ -130,6 +130,7 @@ async fn get_seeded(
         }),
         None,
         None,
+        entity_hash::default_hash_format(),
     )
     .unwrap();
     let resp = link

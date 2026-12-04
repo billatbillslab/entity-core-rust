@@ -368,8 +368,13 @@ fn agility_unknown_1_wire_handshake_returns_400_unsupported_key_type() {
         entity_hash::HASH_ALGORITHM_SHA256,
     )
     .expect("build authenticate entity");
-    let execute = build_connect_execute("test-req-agility-unknown", "authenticate", &auth_entity)
-        .expect("build connect execute");
+    let execute = build_connect_execute(
+        "test-req-agility-unknown",
+        "authenticate",
+        &auth_entity,
+        entity_hash::HASH_ALGORITHM_SHA256,
+    )
+    .expect("build connect execute");
     let envelope = Envelope::new(execute);
 
     let local_kp = Keypair::from_seed([0xDE; 32]);

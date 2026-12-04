@@ -79,39 +79,25 @@ pub(super) fn eval_lookup_tree(
     // MUST cover the tree read before we touch the index. For reactive mode this is
     // a redundant check (install audit covers it), but uniform enforcement is required
     // for explicit eval and entity-native dispatch which have no upfront audit.
-    match ctx.capability {
-        Some(cap) => {
-            let resource = entity_capability::ResourceTarget {
-                targets: vec![resolved_path.clone()],
-                exclude: vec![],
-            };
-            let tree_pattern = format!("/{}/system/tree", ctx.local_peer_id);
-            if !entity_capability::check_permission(
-                "get",
-                &tree_pattern,
-                ctx.local_peer_id,
-                Some(&resource),
-                cap,
-                ctx.local_peer_id,
-            ) {
-                return EvalResult::Value(
-                    ComputeError::PermissionDenied(format!(
-                        "Capability does not cover tree read: {}",
-                        resolved_path
-                    ))
-                    .to_value(),
-                );
-            }
-        }
-        None => {
-            return EvalResult::Value(
-                ComputeError::PermissionDenied(format!(
-                    "No capability available for tree read: {}",
-                    resolved_path
-                ))
-                .to_value(),
-            );
-        }
+    // One statement of the rule (`EvalContext::may_get`), shared with Tier
+    // 1's *bound at a path the principal may `get`* (A-67 §15.4).
+    if ctx.capability.is_none() {
+        return EvalResult::Value(
+            ComputeError::PermissionDenied(format!(
+                "No capability available for tree read: {}",
+                resolved_path
+            ))
+            .to_value(),
+        );
+    }
+    if !ctx.may_get(&resolved_path) {
+        return EvalResult::Value(
+            ComputeError::PermissionDenied(format!(
+                "Capability does not cover tree read: {}",
+                resolved_path
+            ))
+            .to_value(),
+        );
     }
 
     if let Some(ref mut deps) = ctx.dependency_paths {

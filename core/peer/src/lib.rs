@@ -2224,7 +2224,6 @@ impl PeerBuilder {
                 content_store.clone(),
                 notifying_li.clone(),
                 pid.clone(),
-                identity_hash,
             ));
             handler_registry.register(subscription);
             bootstrap_handler(
@@ -5921,6 +5920,7 @@ mod tests {
             None,
             None,
             None,
+            entity_hash::default_hash_format(),
         )
         .expect("build execute");
 
@@ -8468,8 +8468,13 @@ mod tests {
         )
         .unwrap();
         let request_id = remote.next_request_id();
-        let exec_entity =
-            entity_protocol::build_connect_execute(&request_id, "authenticate", &params).unwrap();
+        let exec_entity = entity_protocol::build_connect_execute(
+            &request_id,
+            "authenticate",
+            &params,
+            entity_hash::HASH_ALGORITHM_SHA256,
+        )
+        .unwrap();
         let envelope = entity_entity::Envelope::new(exec_entity);
 
         let resp = remote
@@ -9235,6 +9240,7 @@ mod tests {
                 expires_at: Some(ahead),
                 once: None,
             },
+            entity_hash::default_hash_format(),
         )
         .unwrap();
         // The opaque inner: a `system/envelope` entity whose data is the
@@ -9512,6 +9518,7 @@ mod tests {
                 expires_at: Some(ahead),
                 once: None,
             },
+            entity_hash::default_hash_format(),
         )
         .unwrap();
         let inner_entity = wrap_carried(&a_kp, &inner_env, &d_pid, ahead);
@@ -11167,6 +11174,7 @@ mod tests {
             Some(&resource),
             None,
             None,
+            entity_hash::default_hash_format(),
         )
         .expect("the acceptor can author its origination");
 
@@ -11383,9 +11391,14 @@ mod tests {
                     entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![])),
                 )
                 .expect("params");
-                let root =
-                    entity_protocol::build_connect_execute_at(&uri, "c13-probe", "get", &params)
-                        .expect("a bare EXECUTE at an arbitrary uri");
+                let root = entity_protocol::build_connect_execute_at(
+                    &uri,
+                    "c13-probe",
+                    "get",
+                    &params,
+                    entity_hash::default_hash_format(),
+                )
+                .expect("a bare EXECUTE at an arbitrary uri");
                 let resp = connection::dispatch_request_on_session(
                     &entity_entity::Envelope::new(root),
                     shared,
@@ -11617,6 +11630,7 @@ mod tests {
                 }),
                 None,
                 None,
+                entity_hash::default_hash_format(),
             )
             .expect("the caller can author the frame")
         };
@@ -11676,6 +11690,7 @@ mod tests {
             }),
             None,
             None,
+            entity_hash::default_hash_format(),
         )
         .expect("the caller can author the frame");
         let reply = connection::dispatch_request_on_session(&get, shared.clone(), None, None).await;
@@ -11797,6 +11812,7 @@ mod tests {
                 }),
                 None,
                 None,
+                entity_hash::default_hash_format(),
             )
             .expect("the caller can author the frame");
             let Some(raw) = extra else { return env };
@@ -12012,6 +12028,7 @@ mod tests {
                 Some(&resource),
                 None,
                 None,
+                entity_hash::default_hash_format(),
             )
             .expect("the caller can author the frame");
             let shared = shared.clone();
@@ -12154,8 +12171,13 @@ mod tests {
         )
         .expect("junk params");
         let unimplemented_op = entity_entity::Envelope::new(
-            entity_protocol::build_connect_execute("fm1-control", "goodbye", &junk)
-                .expect("connect execute"),
+            entity_protocol::build_connect_execute(
+                "fm1-control",
+                "goodbye",
+                &junk,
+                entity_hash::default_hash_format(),
+            )
+            .expect("connect execute"),
         );
 
         // An `authenticate` whose params are not an authenticate: it passes the
@@ -12163,8 +12185,13 @@ mod tests {
         // fails inside `process_authenticate` — the only way left to reach
         // `handshake_error_envelope`'s default.
         let malformed_authenticate = entity_entity::Envelope::new(
-            entity_protocol::build_connect_execute("fm1-malformed", "authenticate", &junk)
-                .expect("connect execute"),
+            entity_protocol::build_connect_execute(
+                "fm1-malformed",
+                "authenticate",
+                &junk,
+                entity_hash::HASH_ALGORITHM_SHA256,
+            )
+            .expect("connect execute"),
         );
 
         /// Drive one frame as the first thing a session ever carries.
@@ -12331,8 +12358,13 @@ mod tests {
             // `renew` is implemented (§4.4) and is an established-session
             // operation, so it is exactly §4.2's *anything else*.
             let renew = entity_entity::Envelope::new(
-                entity_protocol::build_connect_execute("row7", "renew", &junk)
-                    .expect("connect execute"),
+                entity_protocol::build_connect_execute(
+                    "row7",
+                    "renew",
+                    &junk,
+                    entity_hash::default_hash_format(),
+                )
+                .expect("connect execute"),
             );
             write_frame(&mut dialed.writer, &entity_wire::encode_envelope(&renew))
                 .await
@@ -12413,8 +12445,14 @@ mod tests {
         // addressed to us and the §1.4 gate has nothing to say about it.
         let execute_relative = |rid: &str| {
             entity_entity::Envelope::new(
-                entity_protocol::build_connect_execute_at("system/tree", rid, "get", &params)
-                    .expect("execute"),
+                entity_protocol::build_connect_execute_at(
+                    "system/tree",
+                    rid,
+                    "get",
+                    &params,
+                    entity_hash::default_hash_format(),
+                )
+                .expect("execute"),
             )
         };
         // Same operation, fully qualified at OUR peer-id — §4.3 permits either
@@ -12428,6 +12466,7 @@ mod tests {
                     rid,
                     "get",
                     &params,
+                    entity_hash::default_hash_format(),
                 )
                 .expect("execute"),
             )
@@ -12449,6 +12488,7 @@ mod tests {
                     rid,
                     "get",
                     &params,
+                    entity_hash::default_hash_format(),
                 )
                 .expect("execute"),
             )
@@ -12815,6 +12855,7 @@ mod tests {
                     rid,
                     "hello",
                     &hello.to_entity().expect("hello entity"),
+                    entity_hash::default_hash_format(),
                 )
                 .expect("connect execute"),
             )
@@ -12922,8 +12963,13 @@ mod tests {
             )
             .expect("ping params");
             let ping = entity_entity::Envelope::new(
-                entity_protocol::build_connect_execute("row9-ping", "ping", &ping_params)
-                    .expect("connect execute"),
+                entity_protocol::build_connect_execute(
+                    "row9-ping",
+                    "ping",
+                    &ping_params,
+                    entity_hash::default_hash_format(),
+                )
+                .expect("connect execute"),
             );
             let status =
                 entity_protocol::parse_execute_response(&round_trip(&mut dialed, ping).await)
@@ -13051,8 +13097,13 @@ mod tests {
             )
             .expect("params");
             entity_entity::Envelope::new(
-                entity_protocol::build_connect_execute("fm2-unknown", "frobnicate", &params)
-                    .expect("connect execute"),
+                entity_protocol::build_connect_execute(
+                    "fm2-unknown",
+                    "frobnicate",
+                    &params,
+                    entity_hash::default_hash_format(),
+                )
+                .expect("connect execute"),
             )
         };
 
@@ -13172,6 +13223,7 @@ mod tests {
                         entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![])),
                     )
                     .expect("ping params"),
+                    entity_hash::default_hash_format(),
                 )
                 .expect("connect execute"),
             ));
@@ -13286,6 +13338,7 @@ mod tests {
                         entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![])),
                     )
                     .expect("params"),
+                    entity_hash::default_hash_format(),
                 )
                 .expect("connect execute"),
             );
@@ -13350,6 +13403,7 @@ mod tests {
                             ])),
                         )
                         .expect("ping params"),
+                        entity_hash::default_hash_format(),
                     )
                     .expect("connect execute"),
                 ),
@@ -14395,6 +14449,7 @@ mod tests {
             "silent-ping",
             "ping",
             &ping_params,
+            entity_hash::default_hash_format(),
         )
         .expect("ping execute");
         write_frame(

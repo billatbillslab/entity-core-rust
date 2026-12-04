@@ -27,6 +27,9 @@ Each line links to the area that describes it. Every item there carries **Breaki
 - **Wire:** every connection begins with a key exchange; the responder speaks first; the nonce is gone; the
   session proof names its channel. A 0.10.0 peer cannot connect. ([Session](#session-and-handshake))
 - **Wire:** the `http` transport no longer establishes a session. ([Session](#session-and-handshake))
+- **Wire:** a peer whose home format is SHA-384 hashes its requests, responses and their signatures
+  under the format the connection negotiated, and its `authenticate` under SHA-256. A responder refuses an
+  `authenticate` hashed under any other format. ([Session](#session-and-handshake))
 - **Wire:** every response is signed and names the request envelope; an authored request must name its
   `audience`; a frame's envelope wrapper is closed; non-canonical ECF is refused. Several refusals changed
   their `status`/`code` pair. ([Requests and responses](#requests-responses-and-the-receive-boundary))
@@ -43,9 +46,13 @@ Each line links to the area that describes it. Every item there carries **Breaki
   ([Authorization](#authorization-and-capabilities), [Upgrade notes](#upgrade-notes))
 - **Wire:** a subscriber without tree `get` over its pattern is told only that something changed: its
   notifications carry `subscription_id` and `event`, with no `uri` and no hash, and `uri` is optional in
-  the published descriptor. A pattern that covers `system/capability`, `system/runtime` or
-  `system/continuation` (`*`, `/*/*`) needs operator-class authority. `L1SubscriptionEvent.path` is an
-  `Option`. ([Authorization](#authorization-and-capabilities), [SDK](#sdk-and-bindings))
+  the published descriptor. `L1SubscriptionEvent.path` is an `Option`.
+  ([Authorization](#authorization-and-capabilities), [SDK](#sdk-and-bindings))
+- **Authority:** no path family is refused to a grant that covers it. The operator-class check on
+  subscriptions to `system/capability`, `system/runtime` and `system/continuation`, and its
+  `403 sensitive_path`, are removed, and so are `entity_protocol::is_operator_class_for`,
+  `PeerContext::is_operator_class_for` and the Godot `EntityPeer.is_operator_class_for`.
+  ([Authorization](#authorization-and-capabilities), [SDK](#sdk-and-bindings))
 - **Error enums** (matched exhaustively, so every added or removed variant breaks a `match`):
   `ProtocolError`, `WireError`, `PeerError`, `StoreError`, `CasError`, `TreeError`,
   `entity_content::VerifyError`, `VerifyCertError`, `QuorumError`, `CompareError`, `ForwardOutcome`,
@@ -64,9 +71,15 @@ Each line links to the area that describes it. Every item there carries **Breaki
   `content_remove` are `async`. ([SDK](#sdk-and-bindings))
 - **Compute:** `store` is an awaited pipeline write; `EvalContext` gains fields and cannot be built with a
   struct literal; a closure the request names reads only bindings it supplied or may read
-  (`scope_unreachable` otherwise). ([Compute](#compute))
+  (`scope_unreachable` otherwise); a program node is read only when it was supplied, made by the evaluation,
+  sealed at install, or bound where the evaluation's authority may `get` it (`not_found` otherwise), so an
+  entity-native handler's grant must cover its own program. ([Compute](#compute),
+  [Upgrade notes](#upgrade-notes))
 - **Continuation:** `install` takes its `dispatch_capability` only from the request's `included`; one merely
   held is `404 dispatch_capability_not_found`. ([Authorization](#authorization-and-capabilities))
+- **Local files:** a content-mode `write` takes its blob only from the request's `included` or from
+  `system/content` where the caller may `get` it; one merely held is `404 content_not_found`.
+  ([Authorization](#authorization-and-capabilities))
 - **Revision:** prefixes are absolute everywhere, and `/` now means every namespace this peer holds.
   ([Revision](#revision-tree-and-history))
 - **Revision:** `checkout`, `merge`, `cherry-pick` and `revert` check the caller's `put` on every path they
@@ -76,8 +89,10 @@ Each line links to the area that describes it. Every item there carries **Breaki
   history (its head, branches and tags), read by a caller with tree `get` on the prefix itself; otherwise the
   answer is the one a hash not held gets. Several `status`/`code` pairs changed (`version_not_found`,
   `snapshot_not_found`, `base_not_found`, `branch_not_found`; `base_not_a_version` is gone); `fetch`,
-  `fetch-diff` and `log` are `403` without that `get`; `find-ancestor` requires `prefix`; every writing
-  operation that serves no principal is `403`. ([Revision](#revision-tree-and-history))
+  `fetch-diff`, `log`, `diff`, `find-ancestor`, `status` and `branch`/`tag` `list` are `403` without that
+  `get`; `diff` and `status` leave out every path the caller may not `get`; `find-ancestor` requires
+  `prefix`; every writing operation that serves no principal is `403`.
+  ([Revision](#revision-tree-and-history))
 - **Identity, quorum, attestation, signatures:** `system/signature` loses `algorithm`; `keep` is the one
   way to store a signature; many identity and quorum answers changed.
   ([Signatures and identity](#signatures-attestation-quorum-and-identity))
@@ -141,12 +156,35 @@ from the same build.
 - Handlers you register or compile: one that relied on the default self-grant must now declare its scope
   (`requested_scope`/`internal_scope`), or it is refused at its first impure operation.
 
+**Compute programs.** A program evaluated for a caller other than the peer itself needs every node it
+reaches by hash to be supplied or readable:
+- **`eval` from a remote caller:** carry the program's nodes in `included`, or bind each one at a path the
+  caller's capability may `get`.
+- **Entity-native handlers:** the handler's grant must cover `system/tree` `get` on a path binding each node
+  of its program, operands included. A grant that names only the expression path now evaluates to
+  `compute/error{not_found}`.
+- **Installed subgraphs:** the installation grant must cover a path binding each node of the program. Bind
+  the nodes in the tree, not only in the content store.
+
 **Transports.** Dial over `tcp`, `websocket` or a reliable ordered data channel. An `http` dial now fails
 with `PeerError::ConnectionError`.
 
 ### Session and handshake
 
 #### Breaking
+
+- **The wire surface is authored under the connection's negotiated hash format, not the peer's home format**
+  (`ENTITY-CORE-PROTOCOL` §4.5a items 1 and 1b). A SHA-384 peer that negotiates down to SHA-256 now hashes
+  the EXECUTE and EXECUTE_RESPONSE roots it sends, and the signatures over them, under SHA-256. Before, it
+  used SHA-384, and a responder that enforces §4.7 refused its `authenticate`. The `authenticate` EXECUTE
+  root is hashed under SHA-256, as its parameters already were. Before negotiation, `Connection` uses
+  SHA-256 (it used the home format). An `authenticate` whose root is hashed under a supported format other
+  than SHA-256 is now refused `400 invalid_request`. Before, only its parameters were checked. Results and
+  other content keep their own format. API: `entity_protocol::sign_response`,
+  `build_connect_execute`, `build_connect_execute_at`, `remote::build_authenticated_execute` and
+  `build_authenticated_execute_with` take a format argument; `RemoteEndpoint` requires
+  `active_hash_format()`; `InboundReentryEndpoint::new` takes the session's format; `SignatureData` gains
+  `to_entity_with_format`. **Breaking: yes** (wire, between SHA-384 peers and SHA-256 counterparts; API).
 
 - **An acceptor carries the reciprocal reentry grant's proof when it wields it** (`EXTENSION-SIGNALING`,
   step 1 of two): the grant, the granter's signature over it and the granter identity ride in every request
@@ -396,6 +434,18 @@ past `expires_at` plus its clock-skew allowance, at start and every ten minutes;
   find it in the store: a writer in its chain installed a continuation under it, and one outside it got
   `403 embedded_cap_unauthorized`. An unheld `dispatch_capability` was `404 chain_unreachable`. The SDK's
   `ContinuationOps::install` and `follow` now carry the capability they name.
+- **No path family is refused to a grant that covers it.** What a caller may do at a path is what its
+  capability grants there, read the one way every grant is read. A `subscribe` on a pattern under
+  `system/capability/`, `system/runtime/` or `system/continuation/` used to be refused `403 sensitive_path`
+  unless the caller's chain was *operator-class* (rooted at this peer's identity, every link naming the
+  pattern literally, with no wildcard). That check is withdrawn from the specifications and removed here:
+  such a subscription is authorized by the capability's grant over its pattern, like any other, and a
+  grant that does not cover it is refused `403 capability_denied`. To keep a wide grant out of those
+  families, exclude them in the grant (`resources: {include: ["*"], exclude: ["system/capability/*"]}`),
+  which every delegate inherits. `sensitive_path` is no longer emitted. **Breaking: yes** (behaviour and
+  API). Removed: `entity_protocol::is_operator_class_for`, `entity_sdk::PeerContext::is_operator_class_for`
+  and the Godot method `EntityPeer.is_operator_class_for`. `SubscriptionHandler::new` no longer takes the
+  peer's identity hash. `entity_capability::patterns_overlap` is now public.
 
 #### Changed
 
@@ -459,13 +509,6 @@ past `expires_at` plus its clock-skew allowance, at start and every ten minutes;
   not armed. A body (`include_payload`) is bundled only at `hashes`. **Breaking: yes** (wire and API).
   `SubscriptionData` gains the public field `disclosure: Option<Disclosure>`, and the enum
   `entity_subscription::engine::Disclosure` is added.
-- **A subscription pattern that covers a sensitive family needs operator-class authority.** The check for
-  `system/capability/*`, `system/runtime/*` and `system/continuation/*` compared path segments, so it
-  caught `system/capability/x` and let through `*`, `/*`, `/*/*` and `/{peer}/*`, although each of those
-  matches every path in those families. It now asks whether the pattern overlaps any of the families, so
-  those patterns are refused with `403 sensitive_path` unless the caller's chain is operator-class. A
-  wildcard grant never is. **Breaking: yes:** a catch-all subscription (`*`) is refused.
-  `entity_capability::patterns_overlap` is now public.
 - **A handshake whose every candidate token is already revoked is refused** with `500 internal_error`
   (`PeerError::NoUnrevokedCandidate`). After eight collisions the responder recorded, signed and delivered
   the last candidate, which a revocation marker named.
@@ -478,6 +521,20 @@ past `expires_at` plus its clock-skew allowance, at start and every ten minutes;
   substitute-source miss hook. A namespace binding that cannot be read answers `500 storage_error`. Content
   stored without `ingest` into a namespace is no longer served from it. A caller with no `get` on the
   namespace is refused as before.
+- **A `local/files` content-mode `write` admits the blob it names only if the caller supplied it or may
+  already read it.** Before this, a caller holding `write` on a root could name any blob this peer held by
+  its hash and have it reassembled into a file the caller can read. The blob, and every chunk it lists, is
+  now admitted only when it is carried in the request's `included` (keyed by the hash the peer computes), or
+  when it is bound at `system/content/{hex(H)}` and the caller's capability covers `get` on that leaf in
+  `system/content`'s frame. A chunk is admitted on its own terms, never by being listed in an admitted blob.
+  Anything else is `404 content_not_found`, the answer for a blob not held, and nothing is written. A carried
+  blob that is not a `system/content/blob`, or a carried listed chunk that is not a `system/content/chunk`,
+  is `400 invalid_params`. Every refusal is decided before anything the request carried is stored.
+  **Breaking: yes** (behaviour): a content-mode write of a blob that is held but neither carried nor ingested
+  into `system/content` now answers `404`. Carry the blob and its chunks, as a `read` returns them. Added
+  (additive): `HandlerContext::check_caller_path_under`, `HandlerContext::supplied`,
+  `ServeBound::declared`, and in `entity_content` the functions `admit_content_leaf`,
+  `content_serve_bound` and `blob_entity_chunk_hashes` and the enum `Admission`.
 
 ### Signatures, attestation, quorum and identity
 
@@ -831,7 +888,29 @@ read** (`EXTENSION-COMPUTE` §2.3 N4 as bounded by A-67's COMPUTE row):
   holds is `scope_unreachable`, the same answer as one not held. Such closures used to return any held entity.
 - A closure whose environment is not held is `scope_unreachable`. It used to run over an empty scope.
 
+**Breaking: yes. Being a compute type no longer makes a held entity readable** (`EXTENSION-COMPUTE` §4.2
+Tier 1, as A-67 Amendment 3 §15.4 rewrites it). A program node the evaluation reaches by hash (an operand,
+a `lookup/hash` target, a closure body, a closure's environment) resolves only when one of these holds:
+- the request supplied it in `included`, under the hash this peer computes;
+- this evaluation made it, or read it through a `lookup/tree` its authority covered;
+- it is in the installed subgraph's sealed set (Tier 2);
+- it is bound at a path the evaluation's authority may `get` in `system/tree`. That authority is the
+  caller's capability on `eval`, the handler's grant on entity-native dispatch, and the installation grant
+  on a reactive re-evaluation.
+
+Otherwise the answer is `200` with `compute/error{not_found}`, byte for byte the answer for a node this peer
+does not hold. Tier 1 used to return any held `compute/literal`, `compute/result` or other compute-typed
+entity to any caller who named its hash, which was a read of every such entity the peer holds. The owner's
+own `eval` through the SDK is the peer acting as itself and still reads what the peer holds. Registering a
+handler or installing a subgraph admits no node by itself.
+
 **Breaking: yes. API:**
+- `entity_compute::resolve::{resolve, resolve_or_error}` take a `held_admitted` predicate, and a held
+  entity is read only when it is sealed or the predicate admits it. An `included` entry counts only under
+  the hash its entity computes to.
+- `EvalContext` gains the public field `listing` (`with_listing`, type `eval::ListingResolver`), the index
+  listing it learns a hash's bindings from, and `EvalContext::may_get`. An evaluation built without a
+  listing admits no held program node by a binding.
 - `EvalContext` gains public fields `bodies` (a body resolver, `with_bodies`), `incomplete`
   (`with_incomplete`) and `tree` (`with_tree`, new trait `eval::TreeAccess`). An evaluation built without a
   `tree` refuses every `store`. It also gains a crate-private field (the scopes the evaluation created), so it
@@ -900,8 +979,16 @@ read** (`EXTENSION-COMPUTE` §2.3 N4 as bounded by A-67's COMPUTE row):
     at any hash, held or not).
   - **`find-ancestor` requires `prefix`** (`400 invalid_params` without it), and answers no ancestor
     only for two admitted versions.
-  - **`fetch`, `fetch-diff` and `log` are `403 capability_denied`** for a caller without tree `get` on
-    the prefix itself; `get` under a subtree reads no history.
+  - **`fetch`, `fetch-diff`, `log`, `diff`, `find-ancestor`, `status`, and `branch` and `tag` `list`
+    are `403 capability_denied`** for a caller without tree `get` on the prefix itself, decided by the
+    capability alone before anything is read; `get` under a subtree reads no history. `diff` and
+    `find-ancestor` answered `404 version_not_found` here, and `status` and `list` answered `200`.
+    `branch` and `tag` `create` are not gated, and a caller without that `get` is not told the version
+    hash in `version`.
+  - **`diff` and `status` answer per path** (A-67 §15.3). A path the caller may not `get` is not in
+    `diff`'s `added`, `removed` or `changed` and is not counted in `unchanged`. It is not counted in
+    `status`'s `pending` or `conflicts`. Both returned every path under the prefix, so an `exclude` under
+    a readable prefix hid nothing.
   - **`fetch-entities`**: a snapshot that is not the root of a version of the history is **`404
     snapshot_not_found`** (was `400 snapshot_not_found`, and `404 no_head` for a prefix with none).
   - **A trie node with any binding the caller may not `get` is withheld** as not held: `missing` at
@@ -1059,6 +1146,11 @@ the `409` on a replayed durable request and the `412` are gone, and nothing is p
   `system/protocol/execute` (`audience`, `expires_at`, `once`; no `durability_request`),
   `system/subscription` (`subscriber_capability?`, `disclosure?`), and
   `system/subscription/notification` (`uri` is optional).
+- **Changed at a SHA-384 home format only:** the five built-ins that carry inline field
+  constraints (`system/type/compatibility-report`, `system/type/compatible-request`,
+  `system/type/converge-request`, `system/type/reconcile-request`, `system/type/violation`) hash
+  each constraint under the home format, as the descriptor itself is hashed. They used SHA-256, so
+  on a SHA-384 peer those five descriptors' hashes change. Nothing changes at SHA-256.
 
 No published artifact path moved other than the removed `extensions/durability/` crate.
 
@@ -1284,6 +1376,10 @@ been true at this seat. Pass 1 **1611 · 1601P · 10W · 0F · 0S**; pass 1b **7
 
 ### Fixed
 
+- **Hashes a peer authors or checks follow its format, not SHA-256.** On a SHA-384 home format, a
+  substitute-source fetch is checked under the format of the hash it was asked for (it could never
+  match before, so every fetch was discarded), and the `202` acknowledgement's null result is hashed
+  under the home format, as a parsed one is.
 - §4.4.17 V6 exclude-pattern validation at the writer, covering `exclude_types` as
   well as `exclude`; the REGISTRY §4 dispatch grammar refuses nothing, and says so
   at the matcher.

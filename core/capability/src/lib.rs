@@ -2386,6 +2386,14 @@ impl ServeBound {
         }
     }
 
+    /// The bound of a handler that DECLARES a `max_scope` — [`Self::for_handler`]'s
+    /// first arm, for a caller that holds the declaration and no grant: a
+    /// handler asking a read another built-in owns (core `-L` Amendment 5
+    /// item 3), under that built-in's compiled declaration.
+    pub fn declared(max_scope: Vec<GrantEntry>) -> Self {
+        Self { grants: max_scope }
+    }
+
     /// [`Self::for_handler`] reading `max_scope` straight off the
     /// `system/handler` manifest the dispatcher resolved (§3.7).
     ///

@@ -302,6 +302,16 @@ pub struct ParsedResponse {
 /// from, and a pre-admission refusal of a root that did not decode, which
 /// carries `request_id` alone.
 ///
+/// ⛔ **`format` is the CONNECTION'S active `content_hash_format`, and both the
+/// root and the signature are authored under it `[MUST]`** (§4.5a item 1: *"the
+/// EXECUTE and EXECUTE_RESPONSE envelope framing … and signatures"*). Before
+/// negotiation that is the floor (item 1b). It is a parameter, never read off
+/// the process home: a SHA-384 home that negotiated down to SHA-256 authored
+/// this framing at `0x01` on a `0x00` connection, and only a run whose target
+/// and validator sit at two formats could see it (go `-22-d`, G-22d-1). The
+/// `result` and everything else in `included` is content and keeps its own
+/// format (item 2).
+///
 /// ⚠ **The root is RE-AUTHORED, so the hash the signature targets is the one
 /// the caller recomputes.** `result`'s bytes are spliced from the raw slice and
 /// never re-encoded — an entity's `data` does not survive a decode (§5.4), and
@@ -311,6 +321,7 @@ pub fn sign_response(
     identity_hash: Hash,
     envelope: Envelope,
     request: Option<Hash>,
+    format: u8,
 ) -> Result<Envelope, ProtocolError> {
     if envelope.root.entity_type != TYPE_EXECUTE_RESPONSE {
         // Not a response: the responder's first frame is a `hello`, which
@@ -331,11 +342,11 @@ pub fn sign_response(
     // exists: the function read as safe, every caller was in-tree, and the
     // signed value was still a number someone else put in a struct.
     let with_request = match request {
-        Some(h) => reauthor_response_with_request(&envelope.root, h)?,
+        Some(h) => reauthor_response_with_request(&envelope.root, h, format)?,
         None => Entity::new_with_format(
             &envelope.root.entity_type,
             envelope.root.data.clone(),
-            envelope.root.content_hash.algorithm,
+            format,
         )
         .map_err(|e| ProtocolError::Invalid(e.to_string()))?,
     };
@@ -346,7 +357,7 @@ pub fn sign_response(
         signer: identity_hash,
         signature,
     }
-    .to_entity()
+    .to_entity_with_format(format)
     .map_err(|e| ProtocolError::Invalid(e.to_string()))?;
 
     let mut out = Envelope::new(with_request);
@@ -364,7 +375,11 @@ pub fn sign_response(
 /// byte length then lexicographically, which puts `request` (8 encoded bytes)
 /// after `result` and `status` (7 each) and before `request_id` (11). Getting it wrong would produce non-canonical ECF
 /// that every counterpart refuses at the decode boundary.
-fn reauthor_response_with_request(root: &Entity, request: Hash) -> Result<Entity, ProtocolError> {
+fn reauthor_response_with_request(
+    root: &Entity,
+    request: Hash,
+    format: u8,
+) -> Result<Entity, ProtocolError> {
     let value: ciborium::Value = ciborium::from_reader(root.data.as_slice())
         .map_err(|e| ProtocolError::Invalid(format!("response does not decode: {e}")))?;
     let map = value
@@ -398,11 +413,11 @@ fn reauthor_response_with_request(root: &Entity, request: Hash) -> Result<Entity
     entity_ecf::encode_cbor_text(&mut data, "request_id");
     entity_ecf::encode_cbor_text(&mut data, &request_id);
 
-    // ⛔ **Authored under the SAME format the response already had**, not the
-    // process home: `Entity::new` reads the home, and this function re-authors
-    // a frame that may be an `authenticate` response at the floor (§4.5a item
-    // 1b). The `0.8.3.24` defect shape, in a place that re-encodes.
-    Entity::new_with_format(TYPE_EXECUTE_RESPONSE, data, root.content_hash.algorithm)
+    // ⛔ **Authored under the connection's active format, which the caller
+    // names** (§4.5a item 1). This read `root.content_hash.algorithm` — the
+    // format the builder happened to use, which is `Entity::new`'s home — so a
+    // home that negotiated down kept its home on the wire (G-22d-1).
+    Entity::new_with_format(TYPE_EXECUTE_RESPONSE, data, format)
         .map_err(|e| ProtocolError::Invalid(e.to_string()))
 }
 
