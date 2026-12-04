@@ -65,21 +65,10 @@ pub struct VerifiedRequest {
     pub request_id: String,
     pub uri: String,
     pub operation: String,
-    /// ⛔ **S-7 case (b): this is a granter revoking a link it granted, and it
-    /// needs NO capability `[MUST]`.**
-    ///
-    /// *"Case (b) needs no capability: it is self-certifying, and a granter can
-    /// only shrink authority it conferred."* So the dispatcher's
-    /// `check_permission` is **skipped** when this is set — the authority was
-    /// established by the chain predicate, not by scope.
-    ///
-    /// ⚠ **The dispatcher MUST read this field.** A verifier that admits a
-    /// case-(b) revoke and then runs the ordinary scope check refuses it with
-    /// `403 capability_denied` — which is precisely what both this seat and go
-    /// measured (`security.revocation_by_granter_without_revoke_cap`), and it
-    /// looks like the case-(b) logic was never written rather than like it ran
-    /// and was overruled one layer up.
-    pub case_b_revoke: bool,
+    // ⛔ **`case_b_revoke` is DELETED — revision 12 withdrew S-7 case (b).**
+    // There is no longer a verdict a dispatcher must read to know that scope was
+    // already established by a chain predicate: `revoke` is authorized by an
+    // ordinary capability, like every other operation.
 }
 
 /// ⛔ **Who "this peer" is, in BOTH spellings §5.5 needs `[MUST]`.**
@@ -98,18 +87,80 @@ pub struct VerifiedRequest {
 /// correct from inside this tree, because nothing here can see the other seat.
 /// So the identity hash is **carried**, not derived.
 ///
-/// Both fields are bare, never `Option`: a required value that can be `None` is
-/// an omission that is both representable and invisible (`hello.timestamp`).
-#[derive(Debug, Clone, Copy)]
+/// ⚠ **The two IDENTITY fields are bare, never `Option`: a required value that
+/// can be `None` is an omission that is both representable and invisible
+/// (`hello.timestamp`).** `signature_for` is a third field and it IS an
+/// `Option`, deliberately — it is not an identity, it is a *capability of the
+/// caller*, and `None` means **`included`-only**, which is the correct and
+/// complete behaviour for every caller with no store in hand. The rule is
+/// "match what the value actually is", not "no `Option`s here".
+#[derive(Clone, Copy)]
 pub struct LocalPeer<'a> {
     pub peer_id: &'a str,
     /// The content hash of **this peer's own `system/peer` entity**.
     pub identity: Hash,
+    /// ⛔ **`(target, signer) → signature`, through the §3.5 INVARIANT POINTER
+    /// — and §5.5 M4's count is wrong without it `[MUST]`.**
+    ///
+    /// ⛔ **This is a regression this seat shipped and `entity-core-go`'s
+    /// validator caught, and the comment predicting it was already in the
+    /// tree.** Revision 14 took the multi-granter liveness count out of
+    /// `is_revoked`, and that count resolved each constituent signature through
+    /// a [`RevocationView`] — `included` **first, then the §3.5 pointer**. The
+    /// surviving count in `verify_capability_chain_structure` reads
+    /// `included` alone. So a 2-of-3 root the **local peer co-signed** stopped
+    /// reaching `threshold`: the peer's own signature is at its invariant
+    /// pointer and a client cannot carry it. Measured as
+    /// `multisig.valid_2of3_peer_signed_accepted`, which took
+    /// `local_listed_not_signed_rejected` and
+    /// `multisig_root_forged_local_signature_binds_nothing` down with it —
+    /// both use that root as their positive control.
+    ///
+    /// ⭐ **`RevocationView::signature_for`'s own doc comment says this will
+    /// happen**: *"revision 14 moved the count out, so the same gap now
+    /// presents at chain verification instead. The resolution defect is
+    /// identical and so is the fix."* **Writing the prediction down is not the
+    /// same as acting on it** — the comment landed in the same commit as the
+    /// deletion, and only an outside measurement closed the loop.
+    ///
+    /// `None` is **`included`-only**, which is correct for every caller with no
+    /// store in hand (an install-time creator check, a unit fixture building its
+    /// own map). The dispatcher, which has one, supplies it.
+    pub signature_for: Option<&'a SignatureFromPointer<'a>>,
+}
+
+/// `(target, signer) → the signature entity`, resolved however the caller can —
+/// in practice the §3.5 invariant pointer under the signer's own namespace.
+pub type SignatureFromPointer<'a> = dyn Fn(&Hash, &Hash) -> Option<Entity> + Send + Sync + 'a;
+
+// `Debug` by hand: the closure is not printable, and `LocalPeer` appears in
+// diagnostics often enough that losing the derive would cost more than the ten
+// lines. The lookup prints as present/absent, which is the only thing about it
+// a log line ever wants.
+impl std::fmt::Debug for LocalPeer<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalPeer")
+            .field("peer_id", &self.peer_id)
+            .field("identity", &self.identity)
+            .field("signature_for", &self.signature_for.is_some())
+            .finish()
+    }
 }
 
 impl<'a> LocalPeer<'a> {
     pub fn new(peer_id: &'a str, identity: Hash) -> Self {
-        Self { peer_id, identity }
+        Self {
+            peer_id,
+            identity,
+            signature_for: None,
+        }
+    }
+
+    /// Carry the §3.5 pointer lookup §5.5 M4's count needs for a signature the
+    /// request cannot have carried — the local peer's own.
+    pub fn with_signature_lookup(mut self, f: &'a SignatureFromPointer<'a>) -> Self {
+        self.signature_for = Some(f);
+        self
     }
 }
 
@@ -268,69 +319,30 @@ pub fn verify_request(
         other => other,
     })?;
 
-    // ⛔ **S-7 case (b) is decided HERE, before verification, from the
-    // request's FORM `[MUST]`.**
+    // ⛔ **S-7 CASE (b) IS DELETED — revision 12 withdrew it, with its
+    // carriage** (`entity-core-protocol` `d46f852`). Revision 14 §0.4 gives the
+    // reason in full: *"A record at the root peer caused by a party holding no
+    // token there is a record nothing bounds: a delegator can mint any number
+    // of links offline and revoke each, and the root peer cannot tell which of
+    // them will ever be presented. A delegator protects itself with
+    // `expires_at` on what it delegates (S-8) and with renewal (S-6); or the
+    // root peer's operator grants it revoke authority."*
     //
-    // *"A granter revoking a link it granted (or one below it) presents **that
-    // link** as the request's `capability`. The chain step checks the target's
-    // chain by signature and root, and the author as a granter at or above the
-    // target. It does not check the target's expiry or revocation."*
+    // So `revoke` is authorized as landed and nothing else: a token covering
+    // `system/capability:revoke` on the target, whose `resources` cover the
+    // marker path it writes (S-7, revision 13's F94). There is no
+    // self-certifying arm, no `CaseBVerdict`, and no `normalize` remapping of
+    // case (a)'s code.
     //
-    // ⚠ **The ordering is the whole of it, and getting it wrong is invisible.**
-    // The ordinary path below checks `grantee == author` and the target's
-    // expiry, and **either one refuses a granter's revoke before any case-(b)
-    // logic could run** — a delegator B is not the grantee of the link it
-    // granted to C, and a revoke of an already-expired link is the common
-    // case. So a seat that implements case (b) *after* the ordinary checks has
-    // written code that never executes, and its tests pass if they drive only
-    // case (a). go hit exactly this (`-07-c` §3.1) and so would we.
-    //
-    // The predicate picks ONE verifier, and a request that is not case (b)
-    // falls through to case (a) rather than being refused — rev 5: *"The
-    // request is decided as case (b) when that predicate holds, and otherwise
-    // as case (a)"*, which is what makes a holder presenting its own token to
-    // revoke it authorized by that token's own scope.
-    let case_b = try_case_b_revoke(
-        envelope,
-        &execute_data,
-        &capability_hash,
-        &author_hash,
-        local,
-    )?;
-    if let Some(verified) = case_b.verified {
-        return Ok(verified);
-    }
-
-    // ⛔ **A revoke in case (b)'s CARRIAGE that case (a) refuses answers
-    // `403 capability_denied` `[MUST]`** (S-7: *"Any other failure is 403
-    // `capability_denied`"*).
-    //
-    // Rev 5 decides such a request as case (a) when the predicate does not
-    // hold — and case (a) may legitimately **authorize** it (a holder
-    // presenting its own token is authorized by that token's own scope, which
-    // is why this is not a blanket refusal). What S-7 pins is the code when it
-    // does *not*: a constituent revoking below a K-of-N root reported `401
-    // unresolvable_grantee`, because the ordinary path's own first failing
-    // check answered for it. The refusal was right and the code was not —
-    // `entity-core-go`'s `multisig.constituent_revoke_below_root_denied`:
-    // *"refused, and the link below survives, but answered 401
-    // unresolvable_grantee; S-7 names 403 capability_denied."*
-    //
-    // ⚠ **The wrong-but-legal code is the expensive half**: every security
-    // property held, the link survived, and the only thing broken was the
-    // branch a caller takes — *renew or ask for more authority* versus *prove
-    // who you are*.
-    let normalize = |e: ProtocolError| -> ProtocolError {
-        if case_b.had_case_b_form {
-            ProtocolError::CapabilityInvalid(format!(
-                "a revoke carrying its target as `capability` that case (b) does not \
-                 admit is decided as case (a), and any other failure there is \
-                 `capability_denied` (S-7): {e}"
-            ))
-        } else {
-            e
-        }
-    };
+    // ⚠ **The ordering lesson outlives the feature and is why this comment
+    // stays.** Case (b) had to be decided BEFORE the ordinary checks, because
+    // `grantee == author` and the target's expiry each refuse a granter's
+    // revoke first — so a seat that implemented it after had written code that
+    // never executed, and its tests passed if they drove only case (a). go hit
+    // exactly that and so would we. **A branch placed after the check that
+    // pre-empts it is a branch that cannot run**, and nothing about that
+    // depends on case (b).
+    let normalize = |e: ProtocolError| -> ProtocolError { e };
 
     // 5. Verify capability
     let cap_entity = envelope
@@ -413,7 +425,6 @@ pub fn verify_request(
         request_id: execute_data.request_id,
         uri: execute_data.uri,
         operation: execute_data.operation,
-        case_b_revoke: false,
     })
 }
 
@@ -512,502 +523,21 @@ pub fn chain_validity(
     entity_capability::Validity::Valid
 }
 
-/// The `system/capability` operation a case-(b) revoke must name.
-const REVOKE_OPERATION: &str = "revoke";
+// ⛔ **`REVOKE_OPERATION`, `CaseBVerdict` and `try_case_b_revoke` are DELETED
+// with S-7 case (b)** (revision 12). See the note at the former call site in
+// `verify_request` for why, and for the one lesson that outlives it.
+// ⛔ **`chain_signature_and_root_ok`, `uri_targets_capability_handler` and
+// `revoke_request_token` are DELETED** (revision 12). All three existed for
+// S-7 case (b) and for `chain_verifies_rooted_here`; with both gone they had no
+// callers left.
+//
+// ⚠ **Nothing was lost by deleting the signature/linkage/root checker.** It was
+// case (b)'s *second* walk over a chain — the ordinary path has always verified
+// signatures, linkage, attenuation and caveats in
+// `verify_capability_chain_structure`, and a multi-granter root's `threshold` is
+// counted there under §5.5 M4. Two implementations of one rule was the cost
+// case (b) imposed; it came out with the feature.
 
-/// S-7 case (b) — **a granter of a link on the target's chain at or above the
-/// target may revoke it, with no capability.**
-///
-/// `verified` is `Some` when the predicate holds (the caller returns it as the
-/// verdict) and `None` to fall through to case (a). Never refuses on its own:
-/// *"Any other failure is `403 capability_denied`"* is case (a)'s verdict,
-/// reached by falling through.
-///
-/// `had_case_b_form` says the request was **carried** as a case-(b) revoke —
-/// a `revoke` at the capability handler whose `capability` is its own `token`
-/// — whether or not the predicate then held. The caller uses it to give case
-/// (a)'s refusal the code S-7 names, instead of whichever of the ordinary
-/// checks happened to fail first.
-struct CaseBVerdict {
-    verified: Option<VerifiedRequest>,
-    had_case_b_form: bool,
-}
-
-fn try_case_b_revoke(
-    envelope: &Envelope,
-    execute_data: &ExecuteFields,
-    capability_hash: &Hash,
-    author_hash: &Hash,
-    local: &LocalPeer<'_>,
-) -> Result<CaseBVerdict, ProtocolError> {
-    // ⚠ **Every arm below logs WHY it declined, and that is not decoration.**
-    // A case-(b) predicate that returns `None` and a case-(b) predicate that
-    // was never written produce the identical observable — `403
-    // capability_denied` on the revoke — so without these lines the only way
-    // to tell them apart is to re-read the source. They cost one `debug!`
-    // per revoke that falls to case (a), and they are how the `params`-decoder
-    // defect at this site was found after the predicate, its thirteen tests
-    // and its dispatcher bypass had all gone green.
-    //
-    // (1) The form: a `revoke` whose `capability` IS its `token`.
-    if execute_data.operation != REVOKE_OPERATION {
-        return Ok(CaseBVerdict {
-            verified: None,
-            had_case_b_form: false,
-        });
-    }
-    if !uri_targets_capability_handler(&execute_data.uri) {
-        tracing::debug!(uri = %execute_data.uri, "case-b: uri is not the capability handler");
-        return Ok(CaseBVerdict {
-            verified: None,
-            had_case_b_form: false,
-        });
-    }
-    let Some(token) = revoke_request_token(&envelope.root.data) else {
-        tracing::debug!("case-b: could not read params.token from the revoke request");
-        return Ok(CaseBVerdict {
-            verified: None,
-            had_case_b_form: false,
-        });
-    };
-    if token != *capability_hash {
-        // *"A revoke presenting anything other than its target is case (a)."*
-        tracing::debug!("case-b: capability is not the target — case (a)");
-        return Ok(CaseBVerdict {
-            verified: None,
-            had_case_b_form: false,
-        });
-    }
-
-    // (2) *"By signature and root" is exactly three checks (rev 5)*: every
-    //     link's signature verifies against its `granter`; each link's
-    //     `granter` is its parent's `grantee`; and the root is rooted at this
-    //     peer. **Attenuation, caveats and representability are NOT checked**
-    //     (Q-32) — *"a revocation only shrinks authority, and refusing to
-    //     revoke a malformed link is the one outcome that keeps it alive."*
-    let Some(target_entity) = envelope.find_included(&token) else {
-        tracing::debug!("case-b: the target is not in `included`");
-        return Ok(CaseBVerdict {
-            verified: None,
-            // The carriage WAS case (b)'s — the predicate is what failed —
-            // so case (a)'s refusal takes S-7's code.
-            had_case_b_form: true,
-        });
-    };
-    if target_entity.entity_type != TYPE_CAP_TOKEN {
-        tracing::debug!(ty = %target_entity.entity_type, "case-b: the target is not a cap token");
-        return Ok(CaseBVerdict {
-            verified: None,
-            // The carriage WAS case (b)'s — the predicate is what failed —
-            // so case (a)'s refusal takes S-7's code.
-            had_case_b_form: true,
-        });
-    }
-    // *"Each link is resolved as §5.2 and §5.5 resolve a chain: taken from
-    // `included` … by its parent hash and **rehashed**, never keyed by a hash
-    // the wire supplied, so a forged ancestor naming the author as `granter`
-    // cannot pass"* (Q-17). `verify_included_key_binding`, already run by the
-    // caller, is what makes the map key equal the hash of its value; this walk
-    // then addresses every link by its parent's `parent` field.
-    let Ok(chain) = collect_authority_chain(&token, |h| envelope.find_included(h).cloned()) else {
-        tracing::debug!("case-b: the target's chain does not walk from `included`");
-        return Ok(CaseBVerdict {
-            verified: None,
-            // The carriage WAS case (b)'s — the predicate is what failed —
-            // so case (a)'s refusal takes S-7's code.
-            had_case_b_form: true,
-        });
-    };
-    // ⛔ **A WITHDRAWAL DOES NOT WAIT FOR THE ROOT TO REACH `threshold`
-    // `[MUST]`** (S-7, rev 5's sentence, and rev 6/7's conditions).
-    //
-    // > *"A withdrawal does not wait for the root to reach `threshold`: it is
-    // > accepted when `audience` is the local peer, the author is in `signers`,
-    // > **the author's own signature on the root verifies**, and the local peer
-    // > holds the root's group or has itself signed the root."*
-    //
-    // **`threshold` is not one of those four conditions**, and this site
-    // required it — so the whole pre-threshold case, which is the one the
-    // clause exists for, fell through to case (a) and answered `403
-    // capability_denied`. go measured both halves:
-    // `withdrawal_group_held_before_threshold` (*"with the group held, the
-    // pre-threshold withdrawal answered 403"*) and
-    // `withdrawal_charged_to_constituent_without_cosignatures` (*"carrying only
-    // its own signature, answered 403"*).
-    //
-    // ⚠ **The comment at `try_withdrawal` asserted the premise that broke it** —
-    // *"the signature was verified by the case-(b) chain predicate, which
-    // counted `threshold` valid signatures over this very entity"* — true, and
-    // the reason the clause could never fire. *(A constituent who signed during
-    // the approval window and then learns the coordinator is compromised must
-    // be able to withdraw **before the last signature arrives**.)*
-    //
-    // So for a constituent withdrawing from the root it signed, the root link's
-    // requirement is **its own signature**, not the count. The other three
-    // conditions are the withdrawal handler's (`audience`, membership, and the
-    // group-held-or-signed-here bound); this one is the signature.
-    let withdrawing_constituent = CapabilityToken::from_entity(target_entity)
-        .ok()
-        .and_then(|t| match t.granter {
-            Granter::Multi(m) if m.signers.contains(author_hash) => Some(*author_hash),
-            _ => None,
-        });
-    if !chain_signature_and_root_ok(
-        &chain,
-        &envelope.included,
-        local,
-        withdrawing_constituent.as_ref(),
-    ) {
-        tracing::debug!(
-            links = chain.len(),
-            "case-b: the chain failed signature/linkage/root"
-        );
-        return Ok(CaseBVerdict {
-            verified: None,
-            // The carriage WAS case (b)'s — the predicate is what failed —
-            // so case (a)'s refusal takes S-7's code.
-            had_case_b_form: true,
-        });
-    }
-
-    // (3) *"the request's `author` is a granter of a link at or above the
-    //     target"* — the target's own granter, or any granter upstream of it.
-    //     `chain` is leaf-to-root with the target at index 0, so *every*
-    //     element is at or above the target.
-    let author_is_granter = chain.iter().any(|(entity, f)| match &f.granter {
-        Granter::Single(h) => h == author_hash,
-        // ⛔ **A constituent of a multi-granter root is a granter only to
-        // withdraw its own signature from the ROOT `[MUST]`** (rev 5, Q-11).
-        //
-        // *"It is not a granter of any link delegated below the root: alone it
-        // conferred nothing, and letting one of N revoke below a K-of-N root
-        // gives one of N a veto the threshold exists to deny."*
-        //
-        // ⚠ **`entity.content_hash == token`, and the first version of this
-        // compared `chain[0]` to the token instead — which the walk makes
-        // ALWAYS TRUE, because the walk starts at the token.** So any
-        // constituent could revoke any link below the root:
-        // `entity-core-go`'s `multisig.constituent_revoke_below_root_denied`
-        // measured *"a constituent's revoke of a link below the root was
-        // ACCEPTED (200) — one of N vetoed a K-of-N grant."* **A predicate
-        // that reads like a guard and evaluates to a constant is the worst
-        // shape there is**: it passes review, it passes the row that drives
-        // the root itself, and it is switched off.
-        Granter::Multi(m) => entity.content_hash == token && m.signers.contains(author_hash),
-    });
-    if !author_is_granter {
-        tracing::debug!(
-            links = chain.len(),
-            author = %author_hash,
-            "case-b: the author is not a granter at or above the target"
-        );
-        return Ok(CaseBVerdict {
-            verified: None,
-            // The carriage WAS case (b)'s — the predicate is what failed —
-            // so case (a)'s refusal takes S-7's code.
-            had_case_b_form: true,
-        });
-    }
-
-    let token_decoded = CapabilityToken::from_entity(target_entity)
-        .map_err(|e| ProtocolError::Invalid(format!("revoke target decode: {e}")))?;
-
-    Ok(CaseBVerdict {
-        verified: Some(VerifiedRequest {
-            author_hash: *author_hash,
-            capability_hash: *capability_hash,
-            capability: token_decoded,
-            request_id: execute_data.request_id.clone(),
-            uri: execute_data.uri.clone(),
-            operation: execute_data.operation.clone(),
-            case_b_revoke: true,
-        }),
-        had_case_b_form: true,
-    })
-}
-
-/// The three checks, and only the three (Q-32).
-///
-/// `withdrawing_constituent` is `Some(author)` when this is a constituent
-/// withdrawing its own signature from a multi-granter root it is listed in. For
-/// **that root link only**, the requirement becomes *the author's own signature
-/// verifies* rather than *`threshold` signatures verify* — see the long note at
-/// the call site. `None` everywhere else, including every ordinary chain walk.
-fn chain_signature_and_root_ok(
-    chain: &[(Entity, CapabilityChainFields)],
-    included: &std::collections::BTreeMap<Hash, Entity>,
-    local: &LocalPeer<'_>,
-    withdrawing_constituent: Option<&Hash>,
-) -> bool {
-    for (i, (entity, fields)) in chain.iter().enumerate() {
-        // (a) Every link's signature verifies against its `granter`.
-        let signers: Vec<Hash> = match &fields.granter {
-            Granter::Single(h) => vec![*h],
-            Granter::Multi(m) => m.signers.clone(),
-        };
-        // A withdrawing constituent's root link needs ONE signature — the
-        // withdrawer's own. Narrowed to exactly that: a multi-granter granter,
-        // the author among its signers, and the author is who we count.
-        let withdrawal_signer = match (&fields.granter, withdrawing_constituent) {
-            (Granter::Multi(m), Some(author)) if m.signers.contains(author) => Some(*author),
-            _ => None,
-        };
-        let threshold = match (&fields.granter, withdrawal_signer) {
-            (_, Some(_)) => 1,
-            (Granter::Single(_), _) => 1,
-            (Granter::Multi(m), _) => m.threshold,
-        };
-        let signers: Vec<Hash> = match withdrawal_signer {
-            // ⚠ **Counting ONLY the withdrawer**, not "threshold of 1 from
-            // anyone". A threshold of 1 over the whole set would let any single
-            // constituent's signature stand in for the withdrawer's, which is
-            // the veto rev 5's Q-11 refused.
-            Some(author) => vec![author],
-            None => signers,
-        };
-        let mut valid: u64 = 0;
-        for signer in &signers {
-            let Some(id_entity) = included.get(signer) else {
-                continue;
-            };
-            if id_entity.entity_type != TYPE_PEER {
-                continue;
-            }
-            let Ok(peer) = PeerData::from_entity(id_entity) else {
-                continue;
-            };
-            let Some(sig) = entity_entity::find_signature_by_signer(
-                included.values(),
-                &entity.content_hash,
-                signer,
-            ) else {
-                continue;
-            };
-            let Ok(sig_data) = SignatureData::from_entity(sig) else {
-                continue;
-            };
-            if peer_data_sig_ok(&peer, &entity.content_hash.to_bytes(), &sig_data.signature) {
-                valid += 1;
-            }
-        }
-        if valid < threshold {
-            return false;
-        }
-
-        // (b) Each link's `granter` is its parent's `grantee`. (The root has
-        //     no parent, so the loop skips it.)
-        if let Some((_, parent_fields)) = chain.get(i + 1) {
-            match &fields.granter {
-                Granter::Single(h) if h == &parent_fields.grantee => {}
-                // A multi-granter is root-only (M3), so it never has a parent;
-                // reaching here with one is a malformed chain.
-                _ => return false,
-            }
-        }
-    }
-
-    // (c) The root is rooted at this peer.
-    let Some((_, root_fields)) = chain.last() else {
-        return false;
-    };
-    match &root_fields.granter {
-        Granter::Single(h) => {
-            included
-                .get(h)
-                .and_then(|e| PeerData::from_entity(e).ok())
-                .and_then(|p| p.canonical_peer_id())
-                .as_deref()
-                == Some(local.peer_id)
-        }
-        // A multi-granter root is rooted at this peer when this peer is its
-        // `audience` (§5.5 M6, rev 4) — the one peer at which the root is
-        // valid.
-        // ⛔ **M6, rev 6: the root is valid here only when `audience` is the
-        // content hash of THIS peer's `system/peer`** — a byte compare, where
-        // rev 4's peer-id form needed the audience's identity entity and so
-        // could not run at all for a listed signer that had not signed.
-        Granter::Multi(m) => m.audience == Some(local.identity),
-    }
-}
-
-/// ⛔ **S-7 rev 9 — IS THIS TARGET'S CHAIN ONE WHOSE LIFETIME IS KNOWN HERE?**
-///
-/// > *"A record is bound in the grow-only subtree only when its lifetime is
-/// > known here: the target's chain verifies to this peer by signature and root
-/// > — case (b) always presents it; case (a) presents it, or the store holds it
-/// > — or the revoke is authored by this peer itself. A revoke whose target this
-/// > peer cannot resolve to a chain rooted here is held in a bounded cache …
-/// > **a record of unknown lifetime would be a record that never expires**, and
-/// > the revoker's remedy is to present the chain."*
-///
-/// ⭐ **This is what replaced the quota and the chosen set** (revisions 4–8,
-/// withdrawn by rev 9 §15). The store is bounded by *lifetime*: a marker lives
-/// as long as its chain's earliest `expires_at`, and every capability the
-/// handshake mints now carries one — so the only unbounded record left is one
-/// whose lifetime nobody can compute, which is exactly what this refuses to
-/// bind.
-///
-/// ⚠ **Fails closed to the CACHE, not to a refusal.** *"A revocation is never
-/// refused for want of a budget: refusing to record a revocation keeps the
-/// revoked authority alive — it is the fail-open direction."* So every
-/// uncertainty here answers `200` with `cached: true` and the revoke still takes
-/// effect while the entry survives; what is bounded is permanence.
-///
-/// The same three checks as an inbound chain (`chain_signature_and_root_ok`
-/// with no withdrawing constituent), over a bundle built the way a cross-peer
-/// chain is: the links, each granter's and grantee's `system/peer`, and each
-/// link's signature read from `included` first and then from the §3.5 invariant
-/// pointer. A link the store holds was bound with its signatures (S-10 rev 9),
-/// so a case-(a) revoke of a token this peer minted need carry nothing.
-pub fn chain_verifies_rooted_here<R, L>(
-    leaf: &Hash,
-    local: &LocalPeer<'_>,
-    resolve: R,
-    locate: L,
-    carried: &[Entity],
-) -> bool
-where
-    R: Fn(&Hash) -> Option<Entity>,
-    L: Fn(&str) -> Option<Hash>,
-{
-    let Ok(chain) = collect_authority_chain(leaf, &resolve) else {
-        return false;
-    };
-    // ⚠ **NOT `collect_chain_bundle`, and the difference is a whole class of
-    // revoke.** That builder is for *transporting* a chain to another peer, so
-    // §4.3 makes it fail unless every **grantee**'s `system/peer` resolves too
-    // (PR-3's per-link resolution at the far side). Here the question is only
-    // *does this chain verify and root here*, which reads granters and
-    // signatures and never a grantee — and under rev 9 an inbound caller's
-    // identities are not persisted, so requiring grantees would send a
-    // perfectly resolvable chain to the cache. One shape short of that and the
-    // marker a holder asked for silently stops being permanent.
-    //
-    // ⛔ **`carried` is the request's own `included`, and it is a parameter
-    // rather than something `resolve` can answer.** A signature is found by
-    // *scanning* for `(target, signer)` — it is keyed in `included` by its own
-    // content hash, which nothing names — so a by-hash resolver cannot produce
-    // it. Case (a)'s commonest shape is a holder revoking the very token it
-    // presents, whose signature is in that envelope and nowhere else yet; with
-    // no way to enumerate, every one of those would answer `cached: true`.
-    let mut bundle: std::collections::BTreeMap<Hash, Entity> = carried
-        .iter()
-        .map(|e| (e.content_hash, e.clone()))
-        .collect();
-    for (entity, fields) in &chain {
-        bundle.insert(entity.content_hash, entity.clone());
-        let signers: Vec<Hash> = match &fields.granter {
-            Granter::Single(h) => vec![*h],
-            Granter::Multi(m) => m.signers.clone(),
-        };
-        for signer in signers {
-            let Some(id_entity) = resolve(&signer) else {
-                continue;
-            };
-            if id_entity.entity_type != TYPE_PEER {
-                continue;
-            }
-            let signer_pid = PeerData::from_entity(&id_entity)
-                .ok()
-                .and_then(|d| d.canonical_peer_id());
-            bundle.insert(id_entity.content_hash, id_entity);
-            // The signature over this link: whatever `resolve` already shows
-            // (this request's `included`), else the §3.5 invariant pointer a
-            // bind left behind. *"A link the store holds was bound with its
-            // signatures (S-10 rev 9), so a case-(a) revoke need carry none."*
-            if entity_entity::find_signature_by_signer(
-                bundle.values(),
-                &entity.content_hash,
-                &signer,
-            )
-            .is_none()
-            {
-                if let Some(pid) = signer_pid {
-                    if let Some(sig) = locate(&invariant_signature_path(&pid, &entity.content_hash))
-                        .and_then(|h| resolve(&h))
-                    {
-                        bundle.insert(sig.content_hash, sig);
-                    }
-                }
-            }
-        }
-    }
-    // Nothing here is trusted for being present: `chain_signature_and_root_ok`
-    // verifies every signature against its granter's key and checks the root is
-    // ours, exactly as the inbound path does.
-    chain_signature_and_root_ok(&chain, &bundle, local, None)
-}
-
-/// Does any link of `leaf`'s chain name `key` as a granter or as the grantee?
-///
-/// S-9 rev 9's second retention tier — *"the revocation arrives beside a chain
-/// rooted at this peer that verifies here **and names the key**"*. A
-/// multi-granter root's constituents are **not** names for this purpose: a
-/// revoked constituent costs the root one signature, not the root (S-7), so its
-/// revocation is not the thing that cancels this chain.
-pub fn chain_names_key<R>(leaf: &Hash, key: &Hash, resolve: R) -> bool
-where
-    R: Fn(&Hash) -> Option<Entity>,
-{
-    let Ok(chain) = collect_authority_chain(leaf, &resolve) else {
-        return false;
-    };
-    chain.iter().any(|(_, fields)| {
-        &fields.grantee == key
-            || match &fields.granter {
-                Granter::Single(h) => h == key,
-                Granter::Multi(_) => false,
-            }
-    })
-}
-
-/// Does `uri` address `system/capability` at this peer?
-///
-/// Form-tolerant on purpose: the dispatcher canonicalizes a peer-relative URI
-/// later, and this runs **before** that, so it matches the handler pattern at
-/// the end of the path rather than assuming one spelling.
-fn uri_targets_capability_handler(uri: &str) -> bool {
-    let trimmed = uri.trim_end_matches('/');
-    trimmed == "system/capability"
-        || trimmed.ends_with("/system/capability")
-        || trimmed == "/system/capability"
-}
-
-/// The `token` field of a `system/capability/revoke-request` carried as this
-/// EXECUTE's `params`.
-fn revoke_request_token(execute_data: &[u8]) -> Option<Hash> {
-    // ⛔ **Through `entity_wire::decode_entity`, and the first version of this
-    // function was a second decoder for the same shape — which is why it did
-    // not work.**
-    //
-    // It read `params` as a `ciborium::Value` map and pulled `data` out as a
-    // `bstr`, which is one of the forms an inline entity takes and not the one
-    // `entity-core-go` sends. The case-(b) predicate therefore never fired on
-    // the wire: three `security.revocation_by_granter_*` rows stayed `403
-    // capability_denied` **while the whole predicate, its tests and its
-    // dispatcher bypass were all correct and green**. The symptom was
-    // identical to not having implemented case (b) at all.
-    //
-    // ⚠ **`core/protocol`'s own `parse_connect_execute` already says this**, a
-    // few hundred lines away, in its own margin: *"a helper that exists is a
-    // helper the next decode-an-inline-entity site will reach for"* — written
-    // when `decode_entity_from_value` was deleted for being a second decoder.
-    // This site is that next one, and it reached for a hand-rolled read
-    // instead. **`decode_entity` tolerates both the 3-key and 2-key forms and
-    // preserves `data` byte-for-byte**; nothing else may be used here.
-    let params_raw = entity_wire::cbor_map_field_raw(execute_data, "params")?;
-    let params = entity_wire::decode_entity(params_raw).ok()?;
-    let decoded: ciborium::Value = ciborium::from_reader(params.data.as_slice()).ok()?;
-    decoded
-        .as_map()?
-        .iter()
-        .find(|(k, _)| k.as_text() == Some("token"))
-        .and_then(|(_, v)| v.as_bytes())
-        .and_then(|b| Hash::from_bytes(b).ok())
-}
-
-/// V7 §5.2 verify_request context.
-///
 /// ⛔ **`supports_revocation` is GONE, and its `false` arm with it `[MUST]`**
 /// (S-7, post-`0.8.3.25`). §5.1 let a peer set `supports_revocation = false`
 /// and skip the check *while `revoke` still answered `200`* — a revocation
@@ -1361,28 +891,27 @@ where
     Ok(bundle)
 }
 
-// The reserved prefixes and their path builders live in `core/hash`
-// (`entity_hash::{REVOCATIONS_PREFIX, …, revocation_marker_path,
-// withdrawal_path}`) — one home, read by the index's reservation, this walk,
-// the `revoke` handler and the revision exclusions alike. Re-exported here so
-// §5.1's reader finds them beside the algorithm that uses them.
-pub use entity_hash::{
-    peer_deny_path, peer_revocation_path, peer_succession_path, revocation_marker_path,
-    withdrawal_path, PEER_DENY_PREFIX, PEER_REVOCATIONS_PREFIX, PEER_SUCCESSIONS_PREFIX,
-    REVOCATIONS_PREFIX, WITHDRAWALS_PREFIX,
-};
+// The marker path and its prefix live in `core/hash` — one home, read by this
+// walk and by the `revoke` handler alike. Re-exported here so §5.1's reader
+// finds them beside the algorithm that uses them.
+//
+// ⛔ **The S-9, S-14 and withdrawal paths are gone with their items** (revision
+// 12), and so is the grow-only reservation that was the third reader. One
+// prefix is left, and it is the only one revision 14's S-7 names.
+pub use entity_hash::{revocation_marker_path, REVOCATIONS_PREFIX};
 
-/// Everything §5.1's revocation walk and §7.7's key checks read.
+/// Everything §5.1's revocation walk reads.
 ///
-/// ⭐ **A trait rather than four closures, because the three rules below have
-/// to be ONE implementation.** S-7's walk, S-9's `any_key_revoked` and S-7's
-/// multi-granter count all ask the store the same questions, and a seat that
-/// spells "is this key revoked" differently at the handshake, at the author
-/// check and inside the chain walk has three predicates that agree by
-/// coincidence — the shape `AGENTS.md` records as the expensive half, because
-/// each site reads as conformant on its own. The defaults below are the rule;
-/// an implementor overrides `key_revoked` only to *widen* it with state the
-/// tree cannot hold (S-9's bounded cache of floor-only revocations).
+/// ⭐ **A trait rather than loose closures, because the rule has to be ONE
+/// implementation.** A seat that spells *"is this link revoked"* differently at
+/// the handshake, at the author check and inside the chain walk has three
+/// predicates that agree by coincidence — the shape `AGENTS.md` records as the
+/// expensive half, because each site reads as conformant on its own.
+///
+/// ⚠ **It is much smaller than it was.** S-9's key tier and the withdrawal
+/// lookup are gone (revision 12), so what is left is content resolution, the
+/// location index, this peer's id, the marker read, and the signature lookup
+/// landed §5.5's threshold count needs.
 pub trait RevocationView {
     /// Content lookup. By §5.1's convention for revocation, **store-first,
     /// then the envelope's `included`.**
@@ -1395,94 +924,27 @@ pub trait RevocationView {
     /// bare paths; this tree's location index is peer-rooted.
     fn local_peer_id(&self) -> &str;
 
-    /// S-9 §7.7 — **is this identity key revoked or denied `[MUST]`?**
-    ///
-    /// `peer_entity` is the content hash of the key's `system/peer` entity, the
-    /// same value `signers`, `granter` and `grantee` carry.
-    ///
-    /// Three durable facts make a key revoked, and a **revocation is total**
-    /// (rev 4): every statement the key ever signed stops counting, whatever
-    /// its `created_at`, *because a thief chooses its own timestamps*. So there
-    /// is no date comparison here.
-    ///
-    /// ⚠ **A deny entry WITH `before` is deliberately not read here.** It
-    /// applies to links and statements whose `created_at`/`issued_at` is at or
-    /// before it, so it needs the statement's own timestamp and is evaluated by
-    /// the caller that holds one ([`Self::key_denied_before`]). Collapsing the
-    /// two would make a dated deny entry revoke a key outright.
-    fn key_revoked(&self, peer_entity: &Hash) -> bool {
-        self.key_revoked_durable(peer_entity)
-    }
-
-    /// The **durable** half of [`Self::key_revoked`] — the three grow-only
-    /// subtrees, and nothing else.
-    ///
-    /// Separate from `key_revoked` so that an implementor adding S-9's bounded
-    /// cache widens the predicate by *calling* this rather than restating it.
-    /// ⚠ **Do not override this one.** An override of `key_revoked` that
-    /// reimplemented the subtree reads instead would be a second copy of the
-    /// rule, and a second copy is what the trait exists to prevent.
-    fn key_revoked_durable(&self, peer_entity: &Hash) -> bool {
-        let pid = self.local_peer_id();
-        // (1) The key's own signed revocation. The only party that can speak
-        //     for a key without a third party is the key itself.
-        if self
-            .locate(&peer_revocation_path(pid, peer_entity))
-            .is_some()
-        {
-            return true;
-        }
-        // (2) A counted succession (S-14 rev 5) revokes its predecessor.
-        if self
-            .locate(&peer_succession_path(pid, peer_entity))
-            .is_some()
-        {
-            return true;
-        }
-        // (3) The operator's deny entry — but only one with no `before`,
-        //     which is the "everything" form.
-        match self.locate(&peer_deny_path(pid, peer_entity)) {
-            None => false,
-            Some(entry_hash) => self
-                .resolve(&entry_hash)
-                .map(|e| deny_entry_before(&e).is_none())
-                // A deny entry we cannot read is a deny entry: fail closed.
-                .unwrap_or(true),
-        }
-    }
-
-    /// S-9 §7.7 — a deny entry with `before`, against a statement's own
-    /// timestamp. Returns `true` when the key is denied **for this statement**.
-    fn key_denied_before(&self, peer_entity: &Hash, statement_time: Option<u64>) -> bool {
-        let path = peer_deny_path(self.local_peer_id(), peer_entity);
-        let Some(entry_hash) = self.locate(&path) else {
-            return false;
-        };
-        let Some(entry) = self.resolve(&entry_hash) else {
-            return true;
-        };
-        match deny_entry_before(&entry) {
-            // No `before` — everything. `key_revoked` already covers it; this
-            // arm keeps the two consistent for a caller that only calls here.
-            None => true,
-            // *"applies to links and statements whose `created_at` (or
-            // `issued_at`) is at or before it"* — **at or** before, so `<=`.
-            // A statement carrying no timestamp cannot be shown to be after
-            // the cut, so it is denied (confirmed by arch, rev 4 §10.2:
-            // *"S-8 with no `issued_at` against a `before` deny → refused"*).
-            Some(before) => statement_time.is_none_or(|t| t <= before),
-        }
-    }
+    // ⛔ **`key_revoked`, `key_revoked_durable` and `key_denied_before` are
+    // DELETED — S-9 is withdrawn entirely** (revision 12). Revision 14 §0.4:
+    // *"A stolen identity key is that identity. What it holds beyond any fresh
+    // identity is exactly what policy entries and tokens grant it: the operator
+    // withdraws the policy entry (`configure` or `tree:put`) and `revoke`s the
+    // tokens it knows."* §1.12's *Not provided* list says the same in the
+    // threat model — *"protection from a stolen identity key — to whoever dials
+    // its `peer_id` or verifies its signatures the thief IS that peer"*.
+    //
+    // So no key is consulted here. Revision 14's `is_revoked` reads markers and
+    // parent links, and nothing else.
 
     /// §5.1 `marker_exists` — **is THIS link revoked?**
     ///
-    /// Separate from [`Self::marker_exists_durable`] for the same reason
-    /// `key_revoked` is separate from `key_revoked_durable`: rev 7 adds a
-    /// **bounded cache** for a floor-rooted case-(b) revoke, which is
-    /// *"consulted wherever the marker subtree is"*, and an implementor widens
-    /// the predicate by overriding **this** and calling the durable half —
-    /// never by restating the subtree read. ⚠ **Do not override the durable
-    /// one.** A second copy of a reservation is a reservation with a hole.
+    /// ⛔ **The durable marker subtree is the WHOLE of the answer** (revision
+    /// 10's A-32 withdrew the marker cache, and revisions 12–14 keep it
+    /// withdrawn). The split from [`Self::marker_exists_durable`] survives only
+    /// so that an implementor who ever widens this does it by calling the
+    /// durable half rather than by restating the subtree read. ⚠ **Do not
+    /// override the durable one** — a second copy of a path rule is a rule with
+    /// a hole.
     fn marker_exists(&self, link: &Hash) -> bool {
         self.marker_exists_durable(link)
     }
@@ -1494,11 +956,7 @@ pub trait RevocationView {
             .is_some()
     }
 
-    /// S-7 rev 5 — has `signer` withdrawn its signature from `token`?
-    fn withdrawn(&self, token: &Hash, signer: &Hash) -> bool {
-        self.locate(&withdrawal_path(self.local_peer_id(), token, signer))
-            .is_some()
-    }
+    // ⛔ **`withdrawn` is DELETED with withdrawals** (revision 12).
 
     /// `signer`'s signature over `target`, if this view can find one.
     ///
@@ -1506,13 +964,15 @@ pub trait RevocationView {
     /// enough on the dispatch path — which is a live defect this method
     /// exists to fix.**
     ///
-    /// §6.5's signature ingest runs **after** `verify_request`, so when
-    /// `is_revoked` evaluates a multi-granter root's signature count on a
-    /// peer's *first* request under that root, **none of the constituents'
+    /// §6.5's signature ingest runs **after** `verify_request`, so on a peer's
+    /// *first* request under a multi-granter root **none of the constituents'
     /// signatures are bound yet** — they are still only in `included`. The
-    /// count came out below `threshold`, `any_key_revoked` read the root as
-    /// revoked, and a **valid, fully-signed K-of-N capability was refused
-    /// `403 capability_revoked`**. Measured by `entity-core-go`'s
+    /// count came out below `threshold` and a **valid, fully-signed K-of-N
+    /// capability was refused**. (The refusal used to be `403
+    /// capability_revoked`, because the count sat inside `is_revoked`; revision
+    /// 14 moved the count out, so the same gap now presents at chain
+    /// verification instead. **The resolution defect is identical and so is the
+    /// fix.**) Measured by `entity-core-go`'s
     /// `multisig.valid_2of3_peer_signed_accepted` (*"peer rejected a VALID
     /// 2-of-3 multi-sig cap it co-signed — fail-closed on multi-granter
     /// rather than a genuine K-of-N implementation"*), which took five more
@@ -1535,19 +995,8 @@ pub trait RevocationView {
     }
 }
 
-/// `system/peer/deny`'s optional `before` field. Absent means *everything*.
-fn deny_entry_before(entity: &Entity) -> Option<u64> {
-    let value: ciborium::Value = ciborium::from_reader(entity.data.as_slice()).ok()?;
-    value
-        .as_map()?
-        .iter()
-        .find(|(k, _)| k.as_text() == Some("before"))
-        .and_then(|(_, v)| v.as_integer())
-        .and_then(|i| u64::try_from(i).ok())
-}
-
 /// §5.1 `is_revoked` — **a chain is revoked if ANY link is `[MUST]`**
-/// (S-7, post-`0.8.3.25`).
+/// (S-7, revision 14).
 ///
 /// ```text
 /// is_revoked(capability, ctx):
@@ -1556,51 +1005,53 @@ fn deny_entry_before(entity: &Entity) -> Option<u64> {
 ///     if current.content_hash in visited: return true          ; cycle
 ///     visited.add(current.content_hash)
 ///     if marker_exists(current.content_hash, ctx): return true
-///     if any_key_revoked(current, ctx): return true            ; S-9
 ///     if current.data.parent is null: return false             ; root reached
-///     parent = resolve(current.data.parent)
+///     parent = resolve(current.data.parent, ctx)
 ///     if parent is null: return true                           ; unresolvable
 ///     current = parent
 /// ```
 ///
-/// ⛔ **What this replaces, and why it was a no-op.** The previous
-/// implementation walked to the root and then checked **only the root's**
-/// marker, so `revoke` of any delegated token or any intermediate link
-/// *changed nothing* — the marker was written, `revoke` answered `200`, and
-/// the next request under the revoked token was admitted. Measured live at
-/// this seat by `entity-core-go`'s `security.revocation_leaf_link_denied` and
-/// `_intermediate_link_denied`. A delegation chain confers authority only if
-/// every link does, which is why X.509 path validation checks every
-/// certificate.
+/// ⭐ **That is the whole algorithm, and revision 14 made it smaller twice
+/// over.** Markers and parent links; no key check, no signature count, no
+/// cache, no path binding.
 ///
-/// ⛔ **The path-binding mechanism is DELETED, not demoted.** The old code
-/// treated a missing or rebound `capability_path_for(root)` as revocation.
-/// S-7: *"A capability's storage path is an index: a missing or rebound path is
-/// not evidence either way."* It was unsound in **both** directions — a
-/// renewal that rebinds the path revoked every delegation through the old
-/// token, and binding the path again undid a revocation — so the parameter is
-/// gone rather than kept as a weaker signal. **Markers are the sole revocation
-/// authority**, and the grow-only reservation (enforced at every write path) is
-/// what makes that safe.
+/// ⛔ **The S-9 key tier is DELETED** (revision 12 withdrew S-9), and so is the
+/// multi-granter liveness count. The count has not been lost — landed §5.5 M4
+/// enforces `threshold` inside `verify_capability_chain_structure`, which is
+/// where revision 14 leaves it, and revision 14's S-7 is explicit about the
+/// K-of-N case instead: *"A K-of-N root has a root peer per signer. Each reads its own
+/// markers; a `revoke` at one stops that one honouring the root, and a revoker
+/// that wants all of them to stop revokes at each."*
 ///
-/// **The ancestor short-circuit is deleted too.** §5.2's old performance note
-/// let "not revoked at T" be cached and the walk stop at a cached ancestor,
-/// which skips every descendant's marker — i.e. it reintroduces exactly the
-/// defect above. A negative cache is permitted only where every marker write
-/// invalidates it synchronously; this tree has none.
+/// ⛔ **What this replaced, and why it was a no-op.** The pre-S-7 implementation
+/// walked to the root and checked **only the root's** marker, so `revoke` of any
+/// delegated token or intermediate link *changed nothing* — the marker was
+/// written, `revoke` answered `200`, and the next request under the revoked
+/// token was admitted. Measured live at this seat by `entity-core-go`'s
+/// `security.revocation_leaf_link_denied` and `_intermediate_link_denied`. A
+/// delegation chain confers authority only if every link does, which is why
+/// X.509 path validation checks every certificate. **That half is untouched by
+/// revisions 11–14 and is the one thing in S-7 that has never moved.**
+///
+/// ⛔ **The path-binding mechanism stays DELETED.** S-7: *"A capability's
+/// storage path is an index: a missing or rebound path is not evidence either
+/// way."* It was unsound in **both** directions — a renewal that rebinds the
+/// path revoked every delegation through the old token, and binding the path
+/// again undid a revocation.
+///
+/// ⚠ **The grow-only reservation that used to make "markers are the sole
+/// authority" safe is gone too** (revision 12), and revision 14 replaced it with
+/// a sentence rather than a mechanism (A-52). So a holder of write authority
+/// over `system/capability/revocations/` can now unbind a marker and un-revoke
+/// a chain. This function is unchanged by that; it reads what is bound.
+///
+/// **The ancestor short-circuit stays deleted.** §5.2's old performance note let
+/// "not revoked at T" be cached and the walk stop at a cached ancestor, which
+/// skips every descendant's marker — i.e. it reintroduces the defect above. A
+/// negative cache is permitted only where every marker write invalidates it
+/// synchronously; this tree has none.
 ///
 /// Returns `true` (revoked) on any resolution failure — fail-closed per §1.11.
-///
-/// **Closures:**
-/// - `resolve(hash)` — content lookup; store-first then `included` (§5.1).
-/// - `locate(path)` — location-index lookup, for `marker_exists`.
-/// - `view` — the store reads ([`RevocationView`]), which also carries S-9's
-///   `any_key_revoked`. That predicate is applied to **every granter and the
-///   grantee of every link**, because a revoked key neither grants nor holds
-///   (§7.7's enforcement list). A multi-granter root is the one exception and
-///   is counted separately: its constituents' signatures count against
-///   `threshold`, so losing one key costs one signature rather than the whole
-///   root (S-7, rev 4) — which is what K-of-N exists for.
 pub fn is_revoked<V: RevocationView + ?Sized>(leaf_hash: &Hash, view: &V) -> bool {
     let mut visited: std::collections::HashSet<Hash> = std::collections::HashSet::new();
     let mut current = match view.resolve(leaf_hash) {
@@ -1630,11 +1081,6 @@ pub fn is_revoked<V: RevocationView + ?Sized>(leaf_hash: &Hash, view: &V) -> boo
             Err(_) => return true,
         };
 
-        // S-9 `any_key_revoked` — every granter and the grantee.
-        if any_key_revoked(&current, &fields, view) {
-            return true;
-        }
-
         let parent_hash = match fields.parent {
             // Root reached and no link was revoked.
             None => return false,
@@ -1646,92 +1092,6 @@ pub fn is_revoked<V: RevocationView + ?Sized>(leaf_hash: &Hash, view: &V) -> boo
             None => return true,
         };
     }
-}
-
-/// S-9's `any_key_revoked` for one chain link: the grantee, and the granter.
-fn any_key_revoked<V: RevocationView + ?Sized>(
-    entity: &Entity,
-    fields: &CapabilityChainFields,
-    view: &V,
-) -> bool {
-    // A revoked key holds nothing — true of every link, root or not.
-    if view.key_revoked(&fields.grantee) {
-        return true;
-    }
-    match &fields.granter {
-        // A revoked key granted nothing.
-        Granter::Single(h) => view.key_revoked(h),
-        // ⚠ **A multi-granter root is a COUNT, not a key.** S-7 rev 4
-        // replaced "any revoked constituent kills the root" with a count
-        // against `threshold`, so a root signed by more than `threshold`
-        // survives losing one key. Treating a revoked constituent as a revoked
-        // granter here would restore the rule rev 4 deleted, and it would do
-        // so silently: every K-of-K root behaves identically under both rules,
-        // so a test at `threshold == signers.len()` cannot tell them apart.
-        Granter::Multi(multi) => !multi_granter_root_live(entity, multi, view),
-    }
-}
-
-/// S-7 rev 4/5 — **a multi-granter root is valid while at least `threshold` of
-/// its constituent signatures verify, belong to keys that are not revoked, and
-/// have not been withdrawn.**
-///
-/// ⛔ **Count VERIFIED signatures, never present ones.** A junk signature in a
-/// signer's slot must not count: without the verification, any party that can
-/// write a signer's invariant pointer — or put an entity in `included` —
-/// raises the count and revives a root the constituents killed. (This is
-/// S-10's rule arriving at S-7's count; the two are the same defect seen from
-/// two sides.)
-///
-/// Resolution order per go's reading, confirmed here: the signature is taken
-/// from the signer's **§3.5 invariant pointer** (`system/signature/{hex}`
-/// under the signer's own peer namespace), which is where envelope ingest
-/// binds a signature carried in `included` — and, under S-10, binds it only
-/// after it verifies.
-fn multi_granter_root_live<V: RevocationView + ?Sized>(
-    root: &Entity,
-    multi: &entity_capability::MultiGranter,
-    view: &V,
-) -> bool {
-    let target = root.content_hash;
-    let mut live: u64 = 0;
-    for signer in &multi.signers {
-        // (a) The withdrawal check is first and cheapest, and it is the one
-        //     that must not be skipped when the signature verifies: a
-        //     constituent that withdraws has removed its signature from the
-        //     count even though the signature itself still verifies forever.
-        if view.withdrawn(&target, signer) {
-            continue;
-        }
-        // (b) S-9: a revoked constituent's signature does not count.
-        if view.key_revoked(signer) {
-            continue;
-        }
-        // (c) The signature must be present AND verify. Resolved through
-        //     `signature_for`, which looks in `included` as well as at the
-        //     §3.5 invariant pointer — see that method for why the pointer
-        //     alone refused valid K-of-N capabilities.
-        let Some(identity) = view.resolve(signer) else {
-            continue;
-        };
-        let Ok(peer) = PeerData::from_entity(&identity) else {
-            continue;
-        };
-        let Some(sig_entity) = view.signature_for(&target, signer) else {
-            continue;
-        };
-        let Ok(sig) = SignatureData::from_entity(&sig_entity) else {
-            continue;
-        };
-        if sig.target != target || &sig.signer != signer {
-            continue;
-        }
-        if !peer_data_sig_ok(&peer, &target.to_bytes(), &sig.signature) {
-            continue;
-        }
-        live += 1;
-    }
-    live >= multi.threshold
 }
 
 /// V7.62 §5.1 `capability_path_for` — scan-based fallback.
@@ -2305,17 +1665,33 @@ pub fn verify_capability_chain_structure(
                         Ok(i) => i,
                         Err(_) => continue,
                     };
-                    let sig = match entity_entity::find_signature_by_signer(
+                    // ⛔ **`included` FIRST, THEN THE §3.5 INVARIANT POINTER** —
+                    // see `LocalPeer::signature_for`. A signature the request
+                    // could not have carried (the local peer's own, over a
+                    // client-built root) lives only at the pointer, and reading
+                    // `included` alone made every 2-of-3 root this peer
+                    // co-signed fall short of `threshold`.
+                    //
+                    // ⚠ **The order matters and `included` stays first.** Both
+                    // are verified below against the signer's key, so neither is
+                    // trusted for being present — but a request's own carriage
+                    // is the fresher statement, and preferring the durable one
+                    // would make a rebound pointer outrank the bytes in hand.
+                    let from_pointer = local
+                        .signature_for
+                        .and_then(|f| f(&current_hash, candidate));
+                    let sig_data = match entity_entity::find_signature_by_signer(
                         included.values(),
                         &current_hash,
                         candidate,
-                    ) {
-                        Some(s) => s,
-                        None => continue,
-                    };
-                    let sig_data = match SignatureData::from_entity(sig) {
-                        Ok(s) => s,
-                        Err(_) => continue,
+                    )
+                    .cloned()
+                    .or(from_pointer)
+                    .as_ref()
+                    .map(SignatureData::from_entity)
+                    {
+                        Some(Ok(s)) => s,
+                        _ => continue,
                     };
                     if !peer_data_sig_ok(
                         &candidate_identity,
@@ -2368,15 +1744,35 @@ pub fn verify_capability_chain_structure(
                 // passes `local_peer_signed` — so a seat that checks only the
                 // second predicate reads as implementing M6 and admits
                 // precisely the input the item is about.
-                let audience = multi.audience.ok_or(ProtocolError::CapabilityInvalid(
-                    "multi-granter root has no `audience` — required at §3.6, and a \
-                         root without one is valid nowhere, not everywhere"
-                        .into(),
-                ))?;
-                // rev 6 (#13): a **hash** compare against this peer's own
-                // `system/peer`, not a peer-id compare. See `LocalPeer`.
-                if audience != local.identity {
-                    return Err(ProtocolError::NotLocalPeer);
+                // ⛔ **`audience` IS CHECKED WHEN PRESENT AND NO LONGER
+                // REQUIRED — revision 12 withdrew the field** (*"the
+                // multi-granter `audience` (landed M6 stands)"*).
+                //
+                // ⚠ **"Landed M6 stands" is about the SIGNER RULE, not the
+                // field**, and reading it the other way is what reddened three
+                // of go's multisig rows here. Landed §5.5 M6 is *"the local
+                // peer MUST be in `signers` AND MUST have signed"* — which is
+                // the `local_peer_signed` check below, and it is now the whole
+                // of M6 for a root that names no audience.
+                //
+                // ⚠ **That restores the exposure revision 4 closed, and it is
+                // arch's choice rather than ours**: landed §5.5 *"accepted a
+                // K-of-N root at **every** constituent that signed it"*, and
+                // without a required audience it does so again — a root
+                // assembled for one constituent is admitted at every other
+                // constituent that signed. go's own
+                // `multisig.audience_other_constituent_rejected` is the row
+                // that measured it, and it is not in the revision-14 set.
+                // **Named in our report.**
+                //
+                // When the field IS present it still binds: rev 6 (#13) made it
+                // a **hash** compare against this peer's own `system/peer`, not
+                // a peer-id compare, and a root naming another peer is refused
+                // here exactly as before.
+                if let Some(audience) = multi.audience {
+                    if audience != local.identity {
+                        return Err(ProtocolError::NotLocalPeer);
+                    }
                 }
                 // ⭐ **`audience` ∈ `signers` moved to `MultiGranter::validate`
                 // (rev 6).** It used to live here because it compared a peer-id

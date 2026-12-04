@@ -75,6 +75,45 @@ impl Handler for ClockHandler {
     fn operations(&self) -> &[&str] {
         &["now", "compare", "tick"]
     }
+
+    /// ⛔ **`subscription:subscribe` on its own tick paths — `tick` delegates**
+    /// (go's `-10-12-a` §2.3 table: *"`system/clock` | `subscription:subscribe`
+    /// on `system/clock/tick/*` | `tick` delegates"*).
+    ///
+    /// This is an **own grant**: `tick` sub-dispatches a subscribe, so it needs
+    /// authority. Revision 14's S-15 took away the default that was supplying
+    /// it, and `system/clock` is the first link in every scheduled chain —
+    /// backoff seams included — so losing it stops a retry loop rather than
+    /// refusing a request.
+    fn internal_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
+        Some(vec![
+            entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(vec!["system/subscription".into()]),
+                resources: entity_capability::PathScope::new(vec![
+                    "system/clock/tick/*".into(),
+                    "system/clock/*".into(),
+                ]),
+                operations: entity_capability::IdScope::new(vec![
+                    "subscribe".into(),
+                    "unsubscribe".into(),
+                    "receive".into(),
+                ]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            },
+            entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
+                resources: entity_capability::PathScope::new(vec!["system/clock/*".into()]),
+                operations: entity_capability::IdScope::new(vec!["get".into(), "put".into()]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            },
+        ])
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -776,7 +815,6 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
-            case_b_revoke: false,
         }
     }
 

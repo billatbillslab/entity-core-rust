@@ -628,7 +628,7 @@ async fn unresolvable_granter_identity_still_fails_the_bundle() {
 /// cleanly and the 502 control above does not fire. The single defect is that
 /// **B is not A**, so under §1.4 it is not presented authority — the party that
 /// decides what may be done at A is A — and the dispatch falls to the ambient
-/// arm, where `dispatch-outbound`'s bootstrap grant (`default_handler_self_grant`,
+/// arm, where `dispatch-outbound`'s bootstrap grant (`unrestricted_handler_scope`,
 /// `peers` absent ⇒ `{include: [local]}`) does not reach A.
 ///
 /// **Asserts on wording only this peer authors.** A status code is the one part
@@ -1083,7 +1083,7 @@ async fn an_absent_authority_triple_dispatches_ambiently_and_is_refused() {
 // ---------------------------------------------------------------------------
 //
 // **Mutation 1 — the scaffold's grant goes wide** (`DispatchOutboundHandler::
-// internal_scope()` → `None`, i.e. `default_handler_self_grant()`):
+// internal_scope()` → `None`, i.e. `unrestricted_handler_scope()`):
 //
 //     8 passed; 1 failed
 //     FAILED  the_shipped_narrow_scaffold_grant_refuses_an_out_of_scope_sub_dispatch

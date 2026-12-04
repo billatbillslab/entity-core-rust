@@ -580,6 +580,20 @@ fn system_capability_policy_entry() -> TypeDefinition {
         .field("grants", arr(t("system/capability/grant-entry")))
         .field("ttl_ms", opt("primitive/uint"))
         .field("notes", opt("primitive/string"))
+        // ⛔ **S-15 at `configure` adds both of these** (revision 14's edit to
+        // §3.6): *"add `expires_at` (timestamp, optional) and `parent`
+        // (`system/hash`, optional), **set by `configure`** as above and absent
+        // on an entry the peer writes itself."*
+        //
+        // ⚠ **This changes the type hash, so it is cross-impl surface.** go
+        // reports `00fd7e1f50136b82b22b6e56365ccd23564d5109ce27b77ff6dcf1282db1300482`
+        // and keystone renders `fd7e1f50136b82b22b6e56365ccd23564d5109ce27b77ff6dcf1282db1300482`
+        // independently at all five peers — the same digest, go's carrying the
+        // `0x00` SHA-256 format byte. **Ours is compared with theirs in
+        // `policy_entry_type_hash_matches_the_cohort`**; neither seat should pin
+        // before the three agree.
+        .field("expires_at", opt("primitive/uint"))
+        .field("parent", opt("system/hash"))
         .build()
 }
 
@@ -4020,6 +4034,44 @@ mod tests {
             types.len() >= 101,
             "Expected at least 101 types, got {}",
             types.len()
+        );
+    }
+
+    /// ⛔ **THE `policy-entry` TYPE HASH, PINNED AGAINST TWO INDEPENDENT
+    /// RENDERINGS `[MUST]`** (revision 14's S-15 adds `expires_at` and `parent`
+    /// to §3.6's `system/capability/policy-entry`).
+    ///
+    /// go reports `00fd7e1f…1300482` (`-10-12-a` §2.2) and keystone renders
+    /// `fd7e1f…1300482` at **all five** of its generated peers, independently
+    /// (`-10-12-b` §2) — the same digest, go's quoted with the `0x00` SHA-256
+    /// format byte that `Hash::to_hex` also carries here.
+    ///
+    /// ⭐ **This is the one row in this round that is genuinely cross-impl
+    /// evidence rather than cohort consistency.** keystone's five peers are
+    /// generated from one lineage, so they agree with each other cheaply; go
+    /// and this tree are independent code bases. Three renderings from two
+    /// lineages agreeing on a type's content hash is what makes the field
+    /// addition safe to pin — and keystone says explicitly *"go: compare with
+    /// yours before either of us pins it."*
+    ///
+    /// ⚠ **If this row fails, DO NOT update the constant to match.** A moved
+    /// type hash means either a field was added or dropped here, or the
+    /// encoding drifted — and the second is a wire break that every peer sees.
+    /// Find which, and say so in the commit.
+    #[test]
+    fn policy_entry_type_hash_matches_the_cohort() {
+        let def = all_core_types()
+            .into_iter()
+            .find(|d| d.name == "system/capability/policy-entry")
+            .expect("the policy-entry type is published");
+        let entity = def.to_entity().expect("descriptor entity");
+        assert_eq!(
+            entity.content_hash.to_hex(),
+            "00fd7e1f50136b82b22b6e56365ccd23564d5109ce27b77ff6dcf1282db1300482",
+            "the `system/capability/policy-entry` descriptor hash must equal go's \
+             (`-10-12-a` §2.2) and keystone's five (`-10-12-b` §2). A mismatch is a field \
+             added or dropped, or an encoding drift — the second is a wire break. Do not \
+             paste the new value in; find the cause."
         );
     }
 

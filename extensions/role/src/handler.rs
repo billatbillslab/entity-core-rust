@@ -661,15 +661,17 @@ impl RoleHandler {
     /// validation terminates at the role-derived cap regardless of how
     /// narrow the handler grant is — required for non-dev peers.
     ///
-    /// ⛔ **AND IT IS THE SEAM CLAUSE'S CHOKE POINT** (§7 rev 10;
-    /// `entity-core-go`'s door 4). A role-derived cap is a **root**, and §7
-    /// admits a seam on a chain whose root names one — while the only
-    /// authority check on the derivation is RL2, *"the derived grants
-    /// attenuate the assigner's capability"*, **which a floor `*` satisfies
-    /// for any seam**. So the strip belongs here, at the single function both
-    /// `assign` and the re-derive cascade reach, and not at either caller: a
-    /// second derivation path added later inherits the rule instead of
-    /// needing to remember it.
+    /// ⛔ **The seam strip that was here is DELETED — revision 11 withdrew the
+    /// seam rule** (`entity-core-protocol` `42ee763`). This was go's "door 4"
+    /// and ours; the authority check on a derivation is RL2 alone again,
+    /// *"the derived grants attenuate the assigner's capability"*.
+    ///
+    /// ⭐ **The choke point itself was the right call and it stays.** Both
+    /// `assign` and the re-derive cascade reach this one function, so a rule
+    /// that belongs on *every* derivation lands once instead of being
+    /// remembered at each caller. S-15's extension-mint clause (revision 14 §3,
+    /// *"`EXTENSION-ROLE` assign and derive"*, listed as **to read**) is the
+    /// next rule that will want exactly this position.
     #[allow(clippy::too_many_arguments)] // SI-2 derivation inputs are all load-bearing
     fn derive_and_persist_token(
         &self,
@@ -686,21 +688,12 @@ impl RoleHandler {
             .duration_since(web_time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        // §7 rev 10: both parties, because the two questions differ — the key
-        // whose authority wrote these grants, and the key that will hold them.
-        // An author we cannot name is not a party the operator named, so it
-        // fails closed rather than skipping the clause.
-        let grants = match author {
-            Some(a) => entity_handler::grants_for_minted_root(
-                &self.local_peer_id,
-                &self.identity_hash,
-                &[a, grantee],
-                grants,
-                self.location_index.as_ref(),
-                self.content_store.as_ref(),
-            ),
-            None => entity_capability::without_seam_names(grants),
-        };
+        // ⛔ **No seam strip (revision 11).** `author` is still threaded in and
+        // is still load-bearing: S-15's extension-mint clause will need the
+        // key whose authority wrote these grants, which is a different question
+        // from the key that will hold them. Kept rather than removed because
+        // removing it is the edit that has to be undone.
+        let _ = &author;
         let token = CapabilityToken {
             grants,
             granter: Granter::Single(self.identity_hash),

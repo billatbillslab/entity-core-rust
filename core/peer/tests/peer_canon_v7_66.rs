@@ -337,6 +337,7 @@ fn agility_unknown_1_wire_handshake_returns_400_unsupported_key_type() {
         .to_string();
 
     let hello = HelloData {
+        skew_ms: None,
         peer_id: bad_peer_id,
         nonce: vec![0u8; 32],
         protocols: vec!["entity-core/1.0".into()],

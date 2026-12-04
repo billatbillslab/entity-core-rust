@@ -563,6 +563,47 @@ impl Handler for ContinuationHandler {
     fn operations(&self) -> &[&str] {
         &["install", "advance", "resume", "abandon"]
     }
+
+    /// ⛔ **THE WHOLE LOCAL SPACE, AND LANDED §5.2 E1 IS WHY — this is the one
+    /// legitimate whole-space declaration in the tree** (revision 14's S-15;
+    /// go's `-10-12-a` §4.1, which asks arch to rule it).
+    ///
+    /// > *"Landed §5.2 E1 (`0.8.2.19`) gates dimensions 1–3 of every
+    /// > **outbound** sub-dispatch on the executing handler's own grant. A
+    /// > presented target-minted credential relaxes only `peers`. A continuation
+    /// > dispatches whatever its installer authorized, under its
+    /// > `dispatch_capability`. So under revision 14 the continuation handler
+    /// > must declare handlers `*`, operations `*`, resources `/*/*`, or every
+    /// > cross-peer continuation is refused."*
+    ///
+    /// ⚠ **This is the opposite of what S-15 wants and it follows from a
+    /// LANDED rule, not from this handler being special.** Deleting the default
+    /// self-grant was supposed to end whole-store grants; E1 makes the
+    /// continuation handler's own grant the ceiling for a dispatch whose
+    /// authority is really the **installer's** `dispatch_capability`, so the
+    /// ceiling has to admit everything the installer might legitimately have
+    /// authorized. go went red on `rexec_delivered` on exactly this and
+    /// declares the same thing with the same reason.
+    ///
+    /// ⛔ **Measured here, not reasoned**: without this, `a12_retry_survives_outage`,
+    /// `a12_retry_exhausted_is_terminal_and_recorded` and
+    /// `a12_rung3_reconnect_lifecycle` all go red — the standing
+    /// network-maintain leg made **zero** dials, because every outbound
+    /// sub-dispatch it drives was refused at E1.
+    ///
+    /// **Arch's ruling is `-10-12-a` §4.1's ask** — *"for a dispatch made under
+    /// a presented `dispatch_capability`, does E1's dimensions-1–3 gate read
+    /// the handler's grant (then say the continuation handler declares the whole
+    /// space) or the presented capability?"* If arch takes the second reading,
+    /// this declaration comes out and E1 reads the presented credential instead.
+    /// **Until then the narrow choice is the one that breaks working
+    /// continuations**, so it is declared and named.
+    ///
+    /// `peers` stays **absent**, because E1 relaxes `peers` from the presented
+    /// credential and §6.2 named `peers: ["*"]` here as specifically wrong.
+    fn internal_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
+        Some(entity_capability::unrestricted_handler_scope())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4186,7 +4227,6 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
-            case_b_revoke: false,
         };
         let result = h.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_NOT_SUPPORTED);
@@ -4235,7 +4275,6 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
-            case_b_revoke: false,
         };
         let result = h.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_NOT_FOUND);
@@ -4286,7 +4325,6 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
-            case_b_revoke: false,
         };
         let result = h.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_OK);
@@ -5520,7 +5558,6 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
-            case_b_revoke: false,
         }
     }
 

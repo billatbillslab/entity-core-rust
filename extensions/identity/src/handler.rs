@@ -428,17 +428,17 @@ impl IdentityHandler {
             .duration_since(web_time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        let grants = match author {
-            Some(a) => entity_handler::grants_for_minted_root(
-                &self.local_peer_id,
-                &self.identity_hash,
-                &[a, *controller_peer],
-                grants.to_vec(),
-                self.location_index.as_ref(),
-                self.content_store.as_ref(),
-            ),
-            None => entity_capability::without_seam_names(grants.to_vec()),
-        };
+        // ⛔ **No seam strip (revision 11 withdrew the rule).** This was the
+        // fifth door — a root whose grants arrive as a **params field**
+        // (`controller_grants`), which go turned out to have as well.
+        //
+        // ⚠ **The door is still a door; only the rule fencing it is gone.**
+        // S-15 names this exact mint — revision 14 §3, *"`EXTENSION-IDENTITY`
+        // §6.0a (`controller_grants` ⊆ the caller's capability)"* — so what
+        // bounds it now is the **caller's presented capability**, which is
+        // built below rather than here.
+        let grants = grants.to_vec();
+        let _ = &author;
         let cap_token = CapabilityToken {
             grants,
             granter: Granter::Single(self.identity_hash),

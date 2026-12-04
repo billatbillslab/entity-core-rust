@@ -13,10 +13,10 @@ pub use signature_bind::{bind_verified_signature, signature_verifies, BindOutcom
 /// S-7's *"every operation that revokes writes a marker"* — see [`revoke_marker`].
 pub mod revoke_marker;
 pub use revoke_marker::{earliest_chain_expiry, write_revocation_marker};
-/// §7 rev 10's *"a root this peer mints names a seam only for a key the
-/// operator named"* — see [`seam_mint`].
-pub mod seam_mint;
-pub use seam_mint::{grants_for_minted_root, operator_named_key};
+// ⛔ **`seam_mint` is DELETED — revision 11 withdrew the seam rule**
+// (`entity-core-protocol` `42ee763`). What bounds a mint now is S-15: the
+// **caller's presented capability**, not the handler name the grants mention.
+// See `mint_bound::within_caller` for the replacement.
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -274,12 +274,52 @@ pub trait Handler: Send + Sync {
         true
     }
 
-    /// Internal scope declaring what this handler needs for its own operations (§6.9).
+    /// ⛔ **What this handler's own grant reaches — and `None` now means
+    /// NOTHING, not everything `[MUST]`** (revision 14's S-15: *"Every handler,
+    /// the peer's built-ins included, receives exactly the scope it declares; a
+    /// handler that declares none is the landed pure-functional handler, and its
+    /// serve bound admits nothing."*).
     ///
-    /// Returns `None` for the default wildcard scope (all handlers, all resources,
-    /// all operations). Handlers that need narrower self-authorization override this.
-    /// Used by the bootstrap sequence to create the handler's capability grant.
+    /// ⚠ **THE MEANING OF `None` INVERTED HERE and the signature did not
+    /// change.** It used to mean *"the default wildcard scope"*
+    /// (`unrestricted_handler_scope`: all handlers, all operations, `/*/*`). It
+    /// now means an **empty** grant. A handler that relied on the default and
+    /// still returns `None` compiles, dispatches, and is refused at its first
+    /// impure operation — which is exactly the class `AGENTS.md` records as the
+    /// expensive half, so the inversion is named here rather than left to the
+    /// call sites.
+    ///
+    /// What this grant is read for, and it is only ever these two things:
+    /// **the authority for a sub-dispatch this handler makes**, and — when
+    /// [`Self::max_scope`] is absent — **its serve bound** (§6.3).
     fn internal_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
+        None
+    }
+
+    /// ⛔ **The compiled analogue of the manifest's `max_scope` — a handler's
+    /// serve bound when it serves caller-directed paths** (§6.3; revision 14's
+    /// S-15 and §5's §6.8 edit).
+    ///
+    /// ⚠ **A COMPILED BUILT-IN HAS NO STORED MANIFEST TO READ `max_scope`
+    /// FROM, and that is why this exists.** This is the same gap S-13 had with
+    /// `constraint_keys` — the item's text says *"the stored `system/handler`"*
+    /// and a registry-resolved built-in has none, which reddened four
+    /// `query.deleg_*` rows on grants that were entirely correct (our `GO-S3`
+    /// to go and py). Revision 14 says it the right way for both: *"it ships
+    /// with the handler's code — for `register`, the stored `system/handler`;
+    /// for a built-in, the peer's own declaration."*
+    ///
+    /// ⭐ **Declare this, not a wide `internal_scope`, when a handler serves
+    /// paths its CALLER names.** The two answer different questions, and
+    /// conflating them is the trap keystone caught two of its five builders in:
+    /// giving `system/tree` a `/*/*` **own grant** re-creates the whole-store
+    /// grant under a declared name. *"The tree needs a serve bound, not
+    /// authority."*
+    ///
+    /// `None` falls back to the own grant, which under revision 14 is the
+    /// *empty* grant for a handler that declares neither — and an empty serve
+    /// bound admits nothing (§6.8, ruled as our `RZ-J` at revision 6).
+    fn max_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
         None
     }
 }
@@ -420,7 +460,7 @@ impl<'a> Dispatcher for PeerAimedDispatcher<'a> {
 }
 
 // ---------------------------------------------------------------------------
-// HandlerContext (§6.8 — 16 fields, reviewed ceiling)
+// HandlerContext (§6.8 — the reviewed ceiling)
 // ---------------------------------------------------------------------------
 
 /// Execution context provided to handlers at dispatch time.
@@ -562,27 +602,16 @@ pub struct HandlerContext {
     /// says so in-band, rather than an impl inferring it from the dispatch
     /// path. Per-dispatch, not inherited onto the continuation's onward chain.
     pub reactive_trigger: bool,
-    /// ⛔ **S-7 case (b): the dispatcher decided this is a granter revoking a
-    /// link it granted `[MUST]`.**
-    ///
-    /// The handler needs it for two decisions it cannot make from
-    /// `capability_hash` alone, because in a case-(b) revoke that field is the
-    /// **target** rather than an authority:
-    ///
-    /// 1. whether to write a marker at all (case (a) is the operator's own
-    ///    revoke and takes a capability check; case (b) took none);
-    /// 2. whether the write is a **withdrawal** rather than a marker, which it
-    ///    is when the author is a constituent of a multi-granter root
-    ///    (rev 5: *"a constituent's case-(b) revoke whose target is the root
-    ///    writes a withdrawal, never a marker"*).
-    ///
-    /// ⚠ **This is a field on the reviewed-ceiling context, and it is here
-    /// rather than re-derived on purpose.** The handler *could* re-run the
-    /// chain predicate — and then the rule would have two implementations that
-    /// agree by coincidence, which is the defect this proposal's S-9, S-10 and
-    /// S-7 are each a different instance of. One bit carrying a verdict across
-    /// a layer is cheaper than a second copy of the verdict.
-    pub case_b_revoke: bool,
+    // ⛔ **`case_b_revoke` is DELETED — revision 12 withdrew S-7 case (b).**
+    //
+    // ⭐ **The argument FOR the field was right and is worth keeping as a
+    // rule.** It carried a verdict `verify_request` had already established
+    // across a layer boundary, rather than letting the handler re-derive it:
+    // *"the handler could re-run the chain predicate — and then the rule would
+    // have two implementations that agree by coincidence."* **When a lower
+    // layer decides something an upper layer needs, carry the bit.** That
+    // generalizes past case (b), and it is the same lesson the deleted gate at
+    // `handler_authorized` in `core/peer` records from the other side.
 }
 
 /// Why a §6.8 Level-2 path check refused.
@@ -776,7 +805,6 @@ impl HandlerContext {
             is_external: false,
             peer_root: false,
             reactive_trigger: false,
-            case_b_revoke: false,
         }
     }
 }
@@ -807,9 +835,6 @@ pub struct HandlerContextBuilder {
     is_external: bool,
     peer_root: bool,
     reactive_trigger: bool,
-    /// S-7 case (b) — see [`HandlerContext::case_b_revoke`]. Defaults false:
-    /// every dispatch but a granter's own revoke is case (a).
-    case_b_revoke: bool,
 }
 
 impl HandlerContextBuilder {
@@ -907,12 +932,6 @@ impl HandlerContextBuilder {
         self
     }
 
-    /// S-7 case (b) — see [`HandlerContext::case_b_revoke`].
-    pub fn case_b_revoke(mut self, v: bool) -> Self {
-        self.case_b_revoke = v;
-        self
-    }
-
     pub fn build(self) -> HandlerContext {
         HandlerContext {
             handler_grant: self.handler_grant,
@@ -937,7 +956,6 @@ impl HandlerContextBuilder {
             is_external: self.is_external,
             peer_root: self.peer_root,
             reactive_trigger: self.reactive_trigger,
-            case_b_revoke: self.case_b_revoke,
         }
     }
 }

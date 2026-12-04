@@ -401,47 +401,59 @@ pub fn invariant_signature_path(signer_peer_id: &str, target: &Hash) -> String {
 /// authority** under S-7 (post-`0.8.3.25`).
 pub const REVOCATIONS_PREFIX: &str = "system/capability/revocations/";
 
-/// S-7 rev 5 — a constituent's withdrawal of its own signature from a
-/// multi-granter root.
-pub const WITHDRAWALS_PREFIX: &str = "system/capability/withdrawals/";
+// ⛔ **THREE OF THE FOUR RESERVED SUBTREES ARE DELETED, and the reservation
+// itself is withdrawn** (revision 12, `entity-core-protocol` `d46f852`):
+//
+// - `system/capability/withdrawals/` — withdrawals are withdrawn with the held
+//   group and the multi-granter `audience` rule (landed M6 stands);
+// - `system/peer/revocations/` and `system/peer/deny/` — **S-9 is withdrawn
+//   entirely**. Revision 12 §0.4: *"A stolen identity key is that identity.
+//   What it holds beyond any fresh identity is exactly what policy entries and
+//   tokens grant it"* — so the operator withdraws the policy entry and
+//   `revoke`s the tokens, and a broadcast self-revocation belongs in
+//   `EXTENSION-IDENTITY` if anywhere;
+// - `system/peer/successions/` — **S-14 is withdrawn**; a key type is proposed
+//   on its own analysis.
+//
+// ⚠ **And the grow-only RESERVATION is gone too, not just these members.**
+// Revision 12 deleted it, and revision 14's S-7 says what replaced it: *"raw
+// `tree:put` there is allowed as everywhere, and unbinding a marker restores
+// what it revoked"* — with the risk named in prose instead, *"write authority
+// over `system/capability/revocations/` is authority to restore anything
+// revoked"* (A-52, revision 14 `360dbc7`). That is a documentation rule, not an
+// enforcement point, and it is arch's deliberate choice.
 
-/// S-9 §7.7 — a key's own signed revocation.
-pub const PEER_REVOCATIONS_PREFIX: &str = "system/peer/revocations/";
+// ⛔ **`GROW_ONLY_PREFIXES` IS DELETED — revision 12 withdrew the grow-only
+// reservation, and revision 14 is explicit about what stands in its place.**
+//
+// S-7 (revision 14): *"A marker is written by `revoke` under the capability
+// handler's own grant; **raw `tree:put` there is allowed as everywhere**, and
+// unbinding a marker restores what it revoked."* And A-52's sentence in §6.2:
+// *"Write authority over `system/capability/revocations/` is authority to
+// restore anything revoked. Grant it as you would grant administration."*
+// **No content check is added to `tree:put`.**
+//
+// ⚠ **That trades an enforcement point for a sentence, and it is arch's call,
+// not a gap at this seat.** We raised the un-revocation hole ourselves and go
+// raised it as its `-10-11-a` §4 item 2; arch answered it with prose in
+// revision 14 rather than with a reservation. Our two `path_is_storable` layers
+// now reserve nothing, so **a capability covering
+// `system/capability/revocations/*` can unbind a marker and restore a revoked
+// chain**. That is conformant to revision 14 and is named in our report.
+//
+// ⚠ **The *other* exclusion set is NOT this one and it stays** — see
+// `REVISION_EXCLUDED_PREFIXES` below. A checkout that restored an older
+// signature slot would displace a verified binding, which S-10 forbids
+// outright, and that is independent of the grow-only reservation. The two sets
+// were one line apart and only one of them went.
 
-/// S-9 §7.7 — the operator's local deny entry.
-pub const PEER_DENY_PREFIX: &str = "system/peer/deny/";
-
-/// S-14 rev 5 — a counted succession; holding one revokes `from`.
-pub const PEER_SUCCESSIONS_PREFIX: &str = "system/peer/successions/";
-
-/// Every prefix S-7's grow-only reservation covers.
-///
-/// ⭐ **One home, and this crate is it, for the same reason
-/// [`invariant_signature_path`] lives here: bind and resolve cannot be allowed
-/// to drift.** Four layers read these strings — the location index's
-/// reservation (`core/store`), the revocation walk (`core/protocol`), the
-/// `revoke` handler (`extensions/capability`) and the revision/merge
-/// exclusions — and `core/hash` is the one crate all four already depend on.
-/// A second copy anywhere is a subtree that is reserved in one layer and open
-/// in another, which is a reservation with a hole rather than a typo.
-pub const GROW_ONLY_PREFIXES: &[&str] = &[
-    REVOCATIONS_PREFIX,
-    WITHDRAWALS_PREFIX,
-    PEER_REVOCATIONS_PREFIX,
-    PEER_SUCCESSIONS_PREFIX,
-];
-
-/// S-7 / S-11 rev 6 — where this peer binds a multi-granter **group
-/// definition** it holds, the referent of *"a group definition the local peer
-/// holds"*.
-///
-/// ⚠ **Not grow-only, and deliberately so.** *"The binding is the operator's,
-/// written by a caller holding a capability on the path, and **may be removed
-/// by the operator**"* (rev 6 #2) — so it is absent from
-/// [`GROW_ONLY_PREFIXES`]. It is reserved in the other sense that matters here:
-/// a revision operation leaves it alone, because a snapshot is not a delivery
-/// path for a group the operator chose.
-pub const MULTI_GRANTERS_PREFIX: &str = "system/capability/multi-granters/";
+// ⛔ **`MULTI_GRANTERS_PREFIX` is DELETED — revision 12 withdrew the held
+// group**, together with S-11's type list and its co-sign exception. Revision
+// 14's S-11 is one sentence about a key's *use* — *"an identity key signs only
+// (a) the content hash of an ECF entity it has decoded and decided to sign, and
+// (b) the domain-tagged inputs a specification names"* — and says nothing about
+// holding a group. Landed M6's multi-granter `audience` rule stands on its own
+// and needs no subtree here.
 
 /// The §3.5 invariant-pointer segment for a signature slot.
 pub const SIGNATURE_SEGMENT: &str = "system/signature/";
@@ -463,16 +475,32 @@ pub const SIGNATURE_SEGMENT: &str = "system/signature/";
 /// branch's* signatures and two peers would hold different slots after the same
 /// merge.
 ///
-/// The group definitions are here for the same reason: an operator's choice of
-/// who may jointly grant here is not something a branch delivers.
-pub const REVISION_EXCLUDED_PREFIXES: &[&str] = &[
-    REVOCATIONS_PREFIX,
-    WITHDRAWALS_PREFIX,
-    PEER_REVOCATIONS_PREFIX,
-    PEER_SUCCESSIONS_PREFIX,
-    MULTI_GRANTERS_PREFIX,
-    SIGNATURE_SEGMENT,
-];
+/// ⛔ **FIVE OF THE SIX MEMBERS ARE GONE AND ONLY THE SIGNATURE SLOT REMAINS**
+/// (revision 12, which deleted *"the grow-only reservation **and revision's
+/// revocation exclusions**"*).
+///
+/// Out: the revocation subtrees (S-7's reservation is withdrawn), the
+/// withdrawal subtree, S-9's and S-14's subtrees, and the held group's.
+///
+/// ⚠ **Deleting the revocation exclusion opens un-revocation by checkout, and
+/// revision 14 knows.** go raised it (`-10-11-a` §4 item 2: *"one covering
+/// `system/` can check out a revision from before a revocation"*), we raised
+/// the `tree:put` half, and arch answered **both with one sentence of prose**
+/// rather than a reservation — A-52, revision 14's §6.2 edit: *"Write
+/// authority over `system/capability/revocations/` is authority to restore
+/// anything revoked. Grant it as you would grant administration."* So this is
+/// conformant and it is a real loss of an enforcement point; it is named in our
+/// report rather than quietly kept.
+///
+/// **Why the signature slot survives when the revocation subtree does not.** It
+/// is not a reservation at all: S-10 says *"a verified binding is never
+/// displaced"*, and a checkout restoring an **older** slot displaces one. That
+/// is a standing MUST in revision 14, untouched by revision 12. Our A-1 asked
+/// whether routing these writes through the tree handler sufficed; arch ruled
+/// it does not, because a merge through the tree handler would bind the *other
+/// branch's* signatures and two peers would hold different slots after the same
+/// merge.
+pub const REVISION_EXCLUDED_PREFIXES: &[&str] = &[SIGNATURE_SEGMENT];
 
 /// Does `path` fall in a subtree a revision operation must leave alone?
 ///
@@ -484,15 +512,9 @@ pub fn path_is_revision_reserved(path: &str) -> bool {
     REVISION_EXCLUDED_PREFIXES.iter().any(|p| path.contains(p))
 }
 
-/// `/{peer}/system/capability/multi-granters/{hex(group)}` (rev 6 #2).
-pub fn multi_granter_group_path(local_peer_id: &str, group: &Hash) -> String {
-    format!(
-        "/{}/{}{}",
-        local_peer_id,
-        MULTI_GRANTERS_PREFIX,
-        group.to_hex()
-    )
-}
+// ⛔ **`multi_granter_group_path` is DELETED with the held group** (revision
+// 12). Nothing locates a group definition any more, because no rule asks
+// whether this peer holds one.
 
 /// `/{peer}/system/capability/revocations/{hex(target)}` — §5.1's marker path.
 pub fn revocation_marker_path(local_peer_id: &str, target: &Hash) -> String {
@@ -501,47 +523,6 @@ pub fn revocation_marker_path(local_peer_id: &str, target: &Hash) -> String {
         local_peer_id,
         REVOCATIONS_PREFIX,
         target.to_hex()
-    )
-}
-
-/// `/{peer}/system/capability/withdrawals/{hex(token)}/{hex(signer)}` (rev 5).
-pub fn withdrawal_path(local_peer_id: &str, token: &Hash, signer: &Hash) -> String {
-    format!(
-        "/{}/{}{}/{}",
-        local_peer_id,
-        WITHDRAWALS_PREFIX,
-        token.to_hex(),
-        signer.to_hex()
-    )
-}
-
-/// `/{peer}/system/peer/revocations/{hex(peer_entity)}` (S-9 §7.7).
-pub fn peer_revocation_path(local_peer_id: &str, peer_entity: &Hash) -> String {
-    format!(
-        "/{}/{}{}",
-        local_peer_id,
-        PEER_REVOCATIONS_PREFIX,
-        peer_entity.to_hex()
-    )
-}
-
-/// `/{peer}/system/peer/deny/{hex(peer_entity)}` (S-9 §7.7).
-pub fn peer_deny_path(local_peer_id: &str, peer_entity: &Hash) -> String {
-    format!(
-        "/{}/{}{}",
-        local_peer_id,
-        PEER_DENY_PREFIX,
-        peer_entity.to_hex()
-    )
-}
-
-/// `/{peer}/system/peer/successions/{hex(from)}` (S-14 rev 5).
-pub fn peer_succession_path(local_peer_id: &str, from: &Hash) -> String {
-    format!(
-        "/{}/{}{}",
-        local_peer_id,
-        PEER_SUCCESSIONS_PREFIX,
-        from.to_hex()
     )
 }
 

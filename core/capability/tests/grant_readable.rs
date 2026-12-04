@@ -544,8 +544,8 @@ fn the_grants_this_tree_constructs_are_all_readable() {
             entity_capability::wildcard_handler_grant(),
         ),
         (
-            "default_handler_self_grant",
-            entity_capability::default_handler_self_grant(),
+            "unrestricted_handler_scope",
+            entity_capability::unrestricted_handler_scope(),
         ),
         (
             "owner_self_grant",

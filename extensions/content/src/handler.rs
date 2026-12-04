@@ -497,6 +497,40 @@ impl Handler for SystemContentHandler {
     fn operations(&self) -> &[&str] {
         &["get", "ingest"]
     }
+
+    /// ⛔ **Substitute `try` on any handler — the miss hook** (go's
+    /// `-10-12-a` §2.3 table: *"`system/content` | substitute `try` on any
+    /// handler | the miss hook"*), plus the tree reach `ingest` needs.
+    fn internal_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
+        Some(vec![
+            entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::all(),
+                resources: entity_capability::PathScope::new(vec!["/*/*".into()]),
+                operations: entity_capability::IdScope::new(vec!["try".into()]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            },
+            entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
+                resources: entity_capability::PathScope::new(vec!["/*/*".into()]),
+                operations: entity_capability::IdScope::new(vec!["get".into(), "put".into()]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            },
+        ])
+    }
+
+    /// The ceiling for the caller-named content paths `get`/`ingest` serve.
+    fn max_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
+        Some(entity_capability::serve_bound_scope(
+            &["system/content", "system/tree"],
+            &["get", "put", "ingest"],
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------

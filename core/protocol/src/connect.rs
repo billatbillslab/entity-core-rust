@@ -68,6 +68,25 @@ pub struct HelloData {
     /// from "remember it at six call sites" to the compiler, which is the only
     /// reason the **next** required member will not land the same way.
     pub timestamp: u64,
+    /// ⛔ **`skew_ms` — this peer's declared `S` (§5.5, S-8), OPTIONAL**
+    /// (revision 13: *"The hello carries optional `skew_ms` instead of
+    /// `freshness`"*; revision 14's §3.8 hello shape).
+    ///
+    /// S-8: *"`S` its skew: at most **300 s** (a protocol constant),
+    /// RECOMMENDED 30 s, **declared in its documentation and its `hello`
+    /// (`skew_ms`)**."* A counterparty reads it to know how wide this verifier's
+    /// tolerance is, which is what makes K-24's boundary rows drivable *"at a
+    /// declared `S`"* rather than against a guess.
+    ///
+    /// ⚠ **`Option`, deliberately, and this is NOT the `hello.timestamp`
+    /// mistake repeated.** The two look identical in the type and are opposite
+    /// in the specification: `timestamp` is **required**, which is exactly why
+    /// an `Option` there made a missing key both representable and invisible
+    /// (see above). `skew_ms` is *optional* in revision 14's own §3.8 listing,
+    /// so absent is a conformant encoding and the `Option` is the honest shape.
+    /// **The rule is "match the specification's optionality", not "never use
+    /// `Option` on a hello field".**
+    pub skew_ms: Option<u64>,
 }
 
 /// A `hello.timestamp` value for a hello we are about to send: milliseconds
@@ -111,6 +130,7 @@ impl HelloData {
         let mut hash_formats: Option<Vec<String>> = None;
         let mut key_types: Option<Vec<String>> = None;
         let mut timestamp = None;
+        let mut skew_ms: Option<u64> = None;
 
         let str_array = |v: &ciborium::Value| -> Vec<String> {
             v.as_array()
@@ -131,6 +151,14 @@ impl HelloData {
                 Some("key_types") => key_types = Some(str_array(v)),
                 Some("timestamp") => {
                     timestamp = v.as_integer().and_then(|i| u64::try_from(i).ok());
+                }
+                // S-8's declared `S` (revision 13). ⚠ **An unreadable value is
+                // the same as absent here, and that is right**: §4.6 forbids
+                // refusing a `hello` for a declaration's value, and `skew_ms`
+                // is the counterparty's statement about *its own* tolerance —
+                // nothing this verifier does depends on it.
+                Some("skew_ms") => {
+                    skew_ms = v.as_integer().and_then(|i| u64::try_from(i).ok());
                 }
                 _ => {}
             }
@@ -161,6 +189,9 @@ impl HelloData {
         // **the rule it teaches is that §3.8 is the authority and this comment
         // is a reading aid.**
         Ok(HelloData {
+            // S-8's declared `S`, optional — absent means the counterparty
+            // declares none and a reader uses its own.
+            skew_ms,
             peer_id: peer_id.ok_or(ProtocolError::InvalidRequest(
                 "hello.peer_id is required (§4.7 step 4)",
             ))?,
@@ -274,6 +305,14 @@ impl HelloData {
             entity_ecf::text("timestamp"),
             entity_ecf::uinteger(self.timestamp),
         ));
+
+        // S-8's declared `S`. **Absent when we have nothing to declare** —
+        // `AGENTS.md`: *"Optional fields SHOULD be absent (key not present),
+        // not null"*, and emitting `null` here would change the hello's content
+        // hash against go's and py's for the same declaration.
+        if let Some(skew) = self.skew_ms {
+            entries.push((entity_ecf::text("skew_ms"), entity_ecf::uinteger(skew)));
+        }
 
         let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(entries));
         // `new_with_format(.., HASH_ALGORITHM_SHA256)` and NOT `Entity::new`,
@@ -806,6 +845,14 @@ impl Connection {
         // Build our hello response, advertising our negotiation surface.
         Ok((
             HelloData {
+                // ⛔ **S-8's declared `S`, and declaring it is the MUST** —
+                // *"declared in its documentation and its `hello`
+                // (`skew_ms`)"*. The value is `RECOMMENDED_SKEW_MS`, which is
+                // the same constant `Clocks::now()` verifies against, so what
+                // we advertise is what we enforce. ⚠ **A second literal here
+                // would be a declaration that drifts from the predicate**,
+                // which is the shape this tree pays for twice.
+                skew_ms: Some(entity_capability::RECOMMENDED_SKEW_MS),
                 peer_id: self.local_peer_id.as_str().to_string(),
                 nonce: self.local_nonce.clone(),
                 // The field the gate above reads, not a second hardcoded copy:
@@ -1403,6 +1450,7 @@ mod connect_error_contract_tests {
     ) -> (u32, String) {
         let mut conn = Connection::new(kp(1).peer_id());
         let hello = HelloData {
+            skew_ms: None,
             peer_id: remote.peer_id().as_str().to_string(),
             nonce: vec![42u8; 32],
             protocols: vec!["entity-core/1.0".to_string()],
@@ -1640,6 +1688,7 @@ mod connect_error_contract_tests {
         let remote = kp(2);
         let mut conn = Connection::new(kp(1).peer_id());
         let hello = HelloData {
+            skew_ms: None,
             peer_id: remote.peer_id().as_str().to_string(),
             nonce: vec![42u8; 32],
             protocols: vec!["entity-core/1.0".to_string()],
@@ -1702,6 +1751,7 @@ mod connect_error_contract_tests {
             let remote = kp(2);
             let mut conn = Connection::new(kp(1).peer_id());
             let hello = HelloData {
+                skew_ms: None,
                 peer_id: remote.peer_id().as_str().to_string(),
                 nonce: vec![42u8; 32],
                 protocols: offered.iter().map(|s| s.to_string()).collect(),
@@ -1833,6 +1883,7 @@ mod connect_refusal_order_tests {
     /// breaks along exactly the axes it is measuring.
     fn good_hello(remote: &IdentityKeypair) -> HelloData {
         HelloData {
+            skew_ms: None,
             peer_id: remote.peer_id().as_str().to_string(),
             nonce: vec![9u8; 32],
             protocols: vec!["entity-core/1.0".to_string()],

@@ -46,6 +46,7 @@ fn hello_envelope(
     key_types: Vec<String>,
 ) -> Envelope {
     let hello = HelloData {
+        skew_ms: None,
         peer_id: peer_id.to_string(),
         nonce,
         protocols: vec!["entity-core/1.0".to_string()],

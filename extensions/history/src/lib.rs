@@ -74,6 +74,21 @@ impl Handler for HistoryHandler {
     fn operations(&self) -> &[&str] {
         &["query", "rollback"]
     }
+
+    /// ⛔ **The serve bound this handler's row-1 check needs, and it was the
+    /// DEFAULT until revision 14** (S-15; go's `-10-12-a` §2.3 — *"each serves
+    /// caller-directed paths, and its serve bound **was** the default"*, which
+    /// is what took `history`, `query` and `compute` down at go).
+    ///
+    /// The frame is **`system/tree`**, not `system/history`: a tree read reached
+    /// through this handler is authorized as the operation's owner (§6.3,
+    /// `0.8.2.23`), which is what `authorize_tree_path` passes.
+    fn max_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
+        Some(entity_capability::serve_bound_scope(
+            &["system/tree"],
+            &["get", "put"],
+        ))
+    }
 }
 
 impl HistoryHandler {
@@ -604,7 +619,6 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
-            case_b_revoke: false,
         }
     }
 
@@ -712,7 +726,7 @@ mod tests {
         let granter = local_peer_entity();
         let granter_hash = granter.content_hash;
         let own = entity_capability::CapabilityToken {
-            grants: entity_capability::default_handler_self_grant(),
+            grants: entity_capability::unrestricted_handler_scope(),
             granter: entity_capability::Granter::Single(granter_hash),
             grantee: Hash::zero(),
             parent: None,

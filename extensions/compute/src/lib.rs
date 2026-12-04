@@ -805,6 +805,24 @@ impl Handler for ComputeHandler {
         &["eval", "install", "uninstall"]
     }
 
+    /// ⛔ **`install`'s row-1 ceiling, which was the DEFAULT until revision
+    /// 14** (S-15; `EXTENSION-COMPUTE` 3.34 routes the install-time coverage
+    /// checks through `check_caller_path`, and §6.3 lists §7.2 among its three
+    /// worked examples for the frame).
+    ///
+    /// ⚠ **Absent, this handler refuses `install` outright with its own
+    /// message** — *"no serve bound on the handler execution context"* — which
+    /// is the fail-closed answer and reads like a dispatcher bug.
+    ///
+    /// Frame `system/tree`: a tree read or write reached through compute is
+    /// authorized as the operation's owner (§6.3, `0.8.2.23`).
+    fn max_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
+        Some(entity_capability::serve_bound_scope(
+            &["system/tree", "system/compute"],
+            &["get", "put", "eval"],
+        ))
+    }
+
     /// S-13: `system/compute` is a nested constraint map
     /// (`max_compute_operations`, `max_compute_depth`) this handler reads at
     /// `extract_compute_constraints`. The declared key is the **container**,
@@ -1332,7 +1350,6 @@ mod entity_native_tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
-            case_b_revoke: false,
         }
     }
 
@@ -2085,7 +2102,6 @@ mod entity_native_tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
-            case_b_revoke: false,
         };
 
         let dispatch =

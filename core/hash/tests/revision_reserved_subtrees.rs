@@ -1,5 +1,5 @@
-//! ⛔ **The gate for S-7 rev 6 #10 — the subtrees a revision operation leaves
-//! alone.**
+//! ⛔ **The gate for the one subtree a revision operation still leaves alone:
+//! the §3.5 signature slot.**
 //!
 //! This was **our own A-1 ask**, and arch ruled against the narrower reading we
 //! offered: *"(b), widened: checkout, revert and merge exclude **every**
@@ -7,70 +7,76 @@
 //! through the tree handler binds the other branch's signatures, and two peers
 //! then differ after one merge."*
 //!
-//! The list is here, in `core/hash`, for the reason the grow-only prefixes are:
-//! **four layers read these strings**, and a second copy anywhere is a subtree
-//! that is reserved in one layer and open in another.
+//! ⚠ **FIVE OF THE SIX MEMBERS ARE GONE** — revision 12 withdrew *"the
+//! grow-only reservation **and revision's revocation exclusions**"*, and with
+//! them the withdrawal subtree, S-9's two subtrees, S-14's, and the held
+//! group's. What is left is the signature slot, and it survives for a reason
+//! that was never the reservation's: **S-10 forbids displacing a verified
+//! binding**, which is a standing MUST in revision 14 and is untouched by
+//! revisions 11–14.
 //!
-//! ⚠ **`REVISION_EXCLUDED_PREFIXES` is NOT `GROW_ONLY_PREFIXES`, and the
-//! difference is the whole finding.** A signature slot is not grow-only —
-//! S-10's reclaim of a slot holding a signature that does not verify is a
-//! legitimate overwrite — but a checkout that restored an **older** slot would
-//! displace a **verified** binding, which S-10 forbids outright. A seat that
-//! reused the grow-only list here would leave signature slots open to every
-//! checkout.
+//! ⛔ **So this file now proves the opposite of what it used to.** It used to
+//! assert that `REVISION_EXCLUDED_PREFIXES` was strictly *wider* than
+//! `GROW_ONLY_PREFIXES`; the grow-only list no longer exists, and a revision
+//! checkout can now restore a tree from before a revocation. **That is
+//! conformant to revision 14 and it is a real loss of an enforcement point** —
+//! go raised it as its `-10-11-a` §4 item 2, we raised the `tree:put` half, and
+//! arch answered both with one sentence of prose (A-52): *"Write authority over
+//! `system/capability/revocations/` is authority to restore anything revoked.
+//! Grant it as you would grant administration."* The row below records that
+//! rather than letting the file read as if the exclusion were still there.
 
-use entity_hash::{
-    path_is_revision_reserved, Hash, GROW_ONLY_PREFIXES, REVISION_EXCLUDED_PREFIXES,
-};
+use entity_hash::{path_is_revision_reserved, Hash, REVISION_EXCLUDED_PREFIXES};
 
 const PID: &str = "zPeerA";
 
+/// ⛔ **The exclusion list is exactly one member, and a reader who expects the
+/// revocation subtree in it should read the ruling, not add it back.**
 #[test]
-fn the_two_lists_are_not_the_same_list() {
-    assert!(
-        REVISION_EXCLUDED_PREFIXES.len() > GROW_ONLY_PREFIXES.len(),
-        "the revision exclusion is WIDER than the grow-only reservation: it adds the \
-         signature slots (not grow-only — S-10 reclaims an unverifiable one) and the held \
-         group definitions (removable by the operator). Collapsing the two leaves \
-         signature slots open to every checkout."
+fn the_exclusion_is_the_signature_slot_and_nothing_else() {
+    assert_eq!(
+        REVISION_EXCLUDED_PREFIXES,
+        &["system/signature/"],
+        "revision 12 deleted revision's revocation exclusions along with the grow-only \
+         reservation; the signature slot survives on S-10's own MUST (*a verified binding \
+         is never displaced*), not on the reservation. Adding a member back here is a \
+         conformance change and needs a ruling, not a commit."
     );
-    for p in GROW_ONLY_PREFIXES {
-        assert!(
-            REVISION_EXCLUDED_PREFIXES.contains(p),
-            "{p} is grow-only but not revision-excluded — a checkout could unbind it and \
-             resurrect what it revoked"
-        );
-    }
+}
+
+/// ⛔ **The un-revocation hole revision 14 accepts, pinned as a FACT rather
+/// than left to be discovered.**
+///
+/// A checkout of a revision from before a `revoke` restores the tree without
+/// the marker, and `is_revoked` reads markers and nothing else — so the chain
+/// is live again. Revision 14's answer is the operator's `resources`, not a
+/// mechanism.
+///
+/// ⚠ **This row asserts the hole is open.** If it ever fails, the reservation
+/// has come back — which would mean either a new ruling (update this file and
+/// say which) or a local re-addition that makes this peer refuse what the
+/// cohort admits. **The second is the defect.**
+#[test]
+fn a_revocation_marker_is_no_longer_protected_from_a_checkout() {
+    let target = Hash::compute("t", b"x");
+    let marker = format!("/{PID}/system/capability/revocations/{}", target.to_hex());
     assert!(
-        REVISION_EXCLUDED_PREFIXES.contains(&"system/signature/"),
-        "⛔ the signature slots are the half arch widened A-1 to cover"
+        !path_is_revision_reserved(&marker),
+        "revision 12 deleted revision's revocation exclusions (A-52 answers the hole in \
+         prose). A checkout CAN restore a pre-revocation tree, and this seat is conformant \
+         in allowing it — see the module doc before 'fixing' this."
     );
 }
 
 #[test]
-fn every_reserved_subtree_is_recognised_at_a_full_path() {
+fn the_signature_slot_is_recognised_at_a_full_path() {
     let target = Hash::compute("t", b"x");
-    let cases = [
-        format!("/{PID}/system/capability/revocations/{}", target.to_hex()),
-        format!(
-            "/{PID}/system/capability/withdrawals/{}/{}",
-            target.to_hex(),
-            target.to_hex()
-        ),
-        format!("/{PID}/system/peer/revocations/{}", target.to_hex()),
-        format!("/{PID}/system/peer/successions/{}", target.to_hex()),
-        format!(
-            "/{PID}/system/capability/multi-granters/{}",
-            target.to_hex()
-        ),
-        format!("/{PID}/system/signature/{}", target.to_hex()),
-    ];
-    for path in cases {
-        assert!(
-            path_is_revision_reserved(&path),
-            "a revision operation must leave `{path}` as it is"
-        );
-    }
+    let path = format!("/{PID}/system/signature/{}", target.to_hex());
+    assert!(
+        path_is_revision_reserved(&path),
+        "a revision operation must leave `{path}` as it is: S-10's *a verified binding is \
+         never displaced*"
+    );
 }
 
 /// ⛔ **A FOREIGN signer's slot too, and this is why the test is `contains`

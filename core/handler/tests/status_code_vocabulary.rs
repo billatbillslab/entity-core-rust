@@ -216,7 +216,10 @@ const FROZEN: &[&str] = &[
     "path_exists",
     "path_required",
     "payload_too_large",
-    "peer_revoked",
+    // ⛔ **`peer_revoked` came out with S-9** (revision 12 withdrew the item).
+    // It was `401` at `authenticate` and `403` on a request a revoked key
+    // authored; revision 14's §1.12 moves the whole subject into the threat
+    // model's *Not provided* list instead.
     "payload_unauthorized",
     "permission_denied",
     "policy_rejected",
@@ -244,7 +247,15 @@ const FROZEN: &[&str] = &[
     // more-specific code: `network_error` is RETIRED (its §3.2 owned-codes list
     // omits it) and `502` is in no §3.3 row at all, so the status's own default
     // is the only conformant answer.
-    "service_unavailable",
+    // ⛔ **`service_unavailable` came out with `system/validate/discovery-dial`**
+    // (revision 11 withdrew the seam rule; revision 12 deleted the handler).
+    // That handler's dial failure was this tree's ONLY emitter of the §3.3 `503`
+    // default — the gate is what told us so, which is the whole bargain.
+    //
+    // ⚠ **Not RETIRED, because it was not removed on evidence.** It is a
+    // perfectly conformant §3.3 code with nothing left to raise it, and
+    // revision 14's `503 session_closing` is the next thing that will want this
+    // row. Re-add it when a site emits it.
     "sig_encode_failed",
     "signer_set_failed",
     "snapshot_not_found",
@@ -264,7 +275,10 @@ const FROZEN: &[&str] = &[
     // is not authored by this peer (S-7)."* It replaces rev 9's `200 cached:
     // true`, so this is a widening that comes with a narrowing nobody can see
     // from the list: a `200` that recorded nothing is gone.
-    "target_unresolved",
+    // ⛔ **`target_unresolved` came out with revision 10's lifetime bound**
+    // (revisions 12–13). It was the `404` on a `revoke` whose target this peer
+    // could not resolve to a chain rooted here — a rule that existed to bound a
+    // marker store that revision 12 stopped bounding.
     "token_derivation_failed",
     "ttl_exhausted",
     "type_not_authorized",

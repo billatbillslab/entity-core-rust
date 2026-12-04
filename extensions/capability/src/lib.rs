@@ -27,11 +27,10 @@ use entity_handler::{
     error_entity, Handler, HandlerContext, HandlerError, HandlerResult, STATUS_BAD_REQUEST,
     STATUS_FORBIDDEN, STATUS_NOT_FOUND, STATUS_NOT_SUPPORTED,
 };
-use entity_hash::{invariant_signature_path, revocation_marker_path, withdrawal_path, Hash};
+use entity_hash::{invariant_signature_path, revocation_marker_path, Hash};
 use entity_store::{ContentStore, LocationIndex};
 use entity_types::{
-    PeerData, TYPE_CAP_GRANT, TYPE_CAP_POLICY_ENTRY, TYPE_CAP_REVOCATION, TYPE_CAP_TOKEN,
-    TYPE_CAP_WITHDRAWAL, TYPE_PEER,
+    PeerData, TYPE_CAP_GRANT, TYPE_CAP_POLICY_ENTRY, TYPE_CAP_REVOCATION, TYPE_CAP_TOKEN, TYPE_PEER,
 };
 
 const STATUS_UNAUTHENTICATED: u32 = 401;
@@ -79,6 +78,10 @@ struct PolicyEntry {
     /// a default TTL — it is a CEILING, and it is this peer's withdrawal
     /// latency for tokens already minted under the entry.
     ttl_ms: Option<u64>,
+    /// ⛔ **S-15: the entry's own `expires_at`, set by `configure` from the
+    /// configurer's token.** A token minted under this entry expires **no later
+    /// than** it (revision 14's `configure` bullet).
+    expires_at: Option<u64>,
 }
 
 /// `system/capability` handler implementing request / delegate / revoke.
@@ -223,61 +226,25 @@ impl CapabilityHandler {
             caller_cap.expires_at,
             policy.as_ref().and_then(|(e, _)| e.ttl_ms),
             req.ttl_ms,
+            policy.as_ref().and_then(|(e, _)| e.expires_at),
         );
 
-        // ⛔ **`request` MINTS A ROOT, SO IT IS THE OTHER WAY THE SEAMS ARE
-        // REACHED, AND STRIPPING AT THE HANDSHAKE ALONE DOES NOT CLOSE IT.**
+        // ⛔ **The seam strip on this mint is DELETED — revision 11 withdrew
+        // the seam rule** (`entity-core-protocol` `42ee763`). `request` mints
+        // what the caller asked for, bounded by the caller's own capability and
+        // by the policy entry's ceilings (landed §6.2 steps 3–4), and by
+        // nothing that reads a handler name.
         //
-        // §7 rev 10's seam gate reads *the chain's root*: a wildcard parent
-        // does not confer a seam, but **a root that names one does**. A root is
-        // exactly what this handler mints (`parent: None`), with the caller's
-        // own requested grants, bounded by the caller's capability — and on an
-        // open-access peer that bound is `*`, which covers
-        // `system/validate/clock`. So *"the root must name the seams"* is
-        // satisfiable by any authenticated stranger in two calls: `request` a
-        // token naming a seam, then use it. The handshake-side strip
-        // (`assemble_inbound_grants`) never sees this path.
-        //
-        // ⚠ **The hole is live precisely in the posture the seams run in** —
-        // conformance mode, floor `*` — which is the configuration that has the
-        // seam handlers registered at all. Measured here, and
-        // `entity-core-go`'s `WithoutSeamNames` is applied at `connect.go`
-        // only, so it is the cohort's and not this seat's. Routed as the
-        // finding on `A-R10-1`.
-        //
-        // The rule, and it is the smallest one that closes it: **a root this
-        // peer mints names a seam only for a key the operator named.** An
-        // exact-match entry is the operator's decision about this party; the
-        // `default` entry names nobody, and neither does the floor.
-        let requested_grants = if policy
-            .as_ref()
-            .is_some_and(|(_, form)| *form != PolicyMatchForm::Fallback)
-        {
-            req.grants.clone()
-        } else {
-            entity_capability::without_seam_names(req.grants.clone())
-        };
-        if requested_grants.is_empty() {
-            // Every entry asked for a seam and nothing else: there is no
-            // narrowed token to hand back, so say so rather than minting a
-            // capability that grants nothing.
-            return Ok(HandlerResult::error(
-                STATUS_FORBIDDEN,
-                error_entity(
-                    "scope_exceeds_authority",
-                    "a `system/validate/*` seam may be named only by a capability the operator \
-                     issued to this key; neither the floor nor the `default` policy entry may \
-                     cover it (§7 rev 10)",
-                ),
-            ));
-        }
-        if requested_grants.len() != req.grants.len() {
-            tracing::debug!(
-                author = %hex_of(&author),
-                "§7 rev 10: dropped a `system/validate/` handler name from a root this peer \
-                 would mint for a key no policy entry names"
-            );
-        }
+        // ⚠ **The lesson from the arm that WAS here survives the rule's
+        // withdrawal, and it is why this comment stays.** go's validator caught
+        // a defect in the strip itself: the narrowed value guarded the
+        // `is_empty()` check and the **unnarrowed** one reached the mint, so a
+        // seam-*only* request refused correctly while a **mixed** one was signed
+        // with the seam intact. An all-or-nothing row cannot see that —
+        // `is_empty()` is a different predicate from *this is what we signed*.
+        // **Assert on the bytes the peer signed, not on the status.** That rule
+        // is in `AGENTS.md` and governs every clause, not just the dead one.
+        let requested_grants = req.grants.clone();
 
         // ⛔ **`child` IS THE TOKEN, not a probe of it — the mint below reads
         // `child.grants` and never `req.grants` again.**
@@ -473,6 +440,8 @@ impl CapabilityHandler {
         let map = val.as_map()?;
         let mut grants: Option<Vec<GrantEntry>> = None;
         let mut ttl_ms: Option<u64> = None;
+        let mut expires_at: Option<u64> = None;
+        let mut parent: Option<entity_hash::Hash> = None;
         for (k, v) in map {
             match k.as_text() {
                 Some("grants") => {
@@ -487,7 +456,74 @@ impl CapabilityHandler {
                 Some("ttl_ms") => {
                     ttl_ms = entity_capability::decode_ttl_ms(v);
                 }
+                Some("expires_at") => {
+                    expires_at = v.as_integer().and_then(|i| u64::try_from(i).ok());
+                }
+                Some("parent") => {
+                    parent = v
+                        .as_bytes()
+                        .and_then(|b| entity_hash::Hash::from_bytes(b).ok());
+                }
                 _ => {}
+            }
+        }
+        // ⛔ **AN EXPIRED ENTRY, OR ONE WHOSE `parent` FAILS, IS NO ENTRY
+        // `[MUST]`** (revision 14's S-15 `configure` bullet: *"A mint under an
+        // entry (`request`, the handshake, `renew`) **refuses an expired or
+        // revoked entry as no entry**, and its token's `expires_at` is no later
+        // than the entry's."*).
+        //
+        // ⛔ **AND THAT WIDENS WHAT A `request` CAN MINT — keystone's F98, which
+        // all five M1 builders hit independently and which is OPEN at arch.**
+        //
+        // > *"An operator's delegate `configure`s an entry that **restricts**
+        // > one peer, with narrow or empty grants that suppress a wider
+        // > `default`. When the delegate's token expires or is revoked, the
+        // > entry 'is no entry', and the peer gets `default`, or no ceiling at
+        // > all. **A restriction lapsing into a wider grant is fail-open.**"*
+        //
+        // ⚠ **We follow the text, as go and all five M1 peers do**: *no entry*
+        // means fall-through, because landed CAP-3 says *"Removal restores
+        // fallback"* and §6.2's resolution says a matching entry suppresses the
+        // fallback *"even when its `grants` array is empty"*. keystone asks arch
+        // to rule that such an entry **matches and grants nothing** — still
+        // suppressing the fallback, as an empty entry does — and **we support
+        // that reading.** Until arch rules, three seats are fail-open here in
+        // the same way and say so.
+        //
+        // ⚠ **The `parent` half is read from DURABLE state**, like the handler
+        // grant's: an entry's parent is the configurer's token, and resolving it
+        // from a request's view would let a caller carry a fresh copy of a
+        // revoked parent and re-animate a ceiling.
+        if let Some(exp) = expires_at {
+            let verdict = entity_capability::capability_validity(
+                0,
+                None,
+                Some(exp),
+                &entity_capability::Clocks::now(),
+            );
+            if !verdict.is_valid() {
+                tracing::debug!(
+                    path = %path,
+                    "policy entry is past its own `expires_at` — no entry (S-15); falling \
+                     through, which is F98's open fail-open"
+                );
+                return None;
+            }
+        }
+        if let Some(p) = parent {
+            let view = LocalRevocationView {
+                local_peer_id: &self.local_peer_id,
+                content_store: self.content_store.as_ref(),
+                location_index: self.location_index.as_ref(),
+            };
+            if self.content_store.get(&p).is_none() || entity_protocol::is_revoked(&p, &view) {
+                tracing::debug!(
+                    path = %path,
+                    parent = %p,
+                    "policy entry's `parent` is revoked or unresolvable — no entry (S-15)"
+                );
+                return None;
             }
         }
         // No `grants` key at all is not a policy entry we can consult — an
@@ -495,6 +531,7 @@ impl CapabilityHandler {
         Some(PolicyEntry {
             grants: grants?,
             ttl_ms,
+            expires_at,
         })
     }
 
@@ -766,10 +803,145 @@ impl CapabilityHandler {
             }
         }
 
-        // Persist the policy entity as-is. Per §6.2 the cross-cutting
-        // timestamp convention doesn't apply to policy-entry (no
-        // server-set timestamps on this shape).
-        let entry_hash = match self.content_store.put(ctx.params.clone()) {
+        // ⛔ **S-15 — THE ENTRY IS BOUNDED BY THE CALLER'S TOKEN IN SCOPE, TIME
+        // AND REVOCATION, AND THE PEER SETS THE LAST TWO `[MUST]`** (revision
+        // 14, §6.2's *Mints at a caller's request*; `configure`'s bullet).
+        //
+        // > *"`configure`: the entry obeys 1–3. **Edit, §3.6
+        // > `system/capability/policy-entry`:** add `expires_at` (timestamp,
+        // > optional) and `parent` (`system/hash`, optional), set by `configure`
+        // > as above and absent on an entry the peer writes itself."*
+        //
+        // ⚠ **A policy entry is a CEILING, which makes rule 1 here the most
+        // load-bearing of the three.** `configure` writes what every later mint
+        // for that peer is bounded by, so an entry beyond the configurer's own
+        // authority is the confused deputy with a permanent effect — worse than
+        // `register`'s, because it survives `unregister`.
+        //
+        // ⚠ **The peer DROPS whatever `expires_at` or `parent` a caller puts on
+        // the entry**, which is go's wording and is the point of *"the peer sets
+        // it, the caller does not"*: an entry is no longer stored verbatim.
+        let (entry_expires_at, entry_parent) = match ctx.principal_capability.as_ref() {
+            Some(presented) => {
+                // Rule 1 — scope. The entry's grants ⊆ the presented
+                // capability's. The probe carries the expiry the entry will get,
+                // for the same reason `register`'s and `request`'s do: a probe
+                // with no expiry under an expiring parent measures §5.6 instead
+                // of scope.
+                if let Ok(Some(grants)) = decode_policy_grants(&ctx.params) {
+                    let probe = CapabilityToken {
+                        grants,
+                        granter: Granter::single(self.identity_hash),
+                        grantee: ctx.author.unwrap_or(self.identity_hash),
+                        parent: None,
+                        created_at: 0,
+                        expires_at: presented.expires_at,
+                        not_before: None,
+                        delegation_caveats: None,
+                    };
+                    if !is_attenuated(&probe, presented, &self.local_peer_id) {
+                        return Ok(HandlerResult::error(
+                            STATUS_FORBIDDEN,
+                            error_entity(
+                                "scope_exceeds_authority",
+                                "S-15 rule 1: a policy entry may not grant more than the \
+                                 configurer's presented capability. An entry is the ceiling \
+                                 every later mint for that peer is bounded by, so this one \
+                                 outlives the request that wrote it",
+                            ),
+                        ));
+                    }
+                }
+                (presented.expires_at, ctx.capability_hash)
+            }
+            // ⛔ **The peer's own local configuration is not at a caller's
+            // request** — S-15's last paragraph — so it carries neither field.
+            // `ctx.peer_root` is the discriminator, as at `register`.
+            None if ctx.peer_root => (None, None),
+            None => {
+                return Ok(HandlerResult::error(
+                    STATUS_FORBIDDEN,
+                    error_entity(
+                        "capability_denied",
+                        "S-15: a `configure` at a caller's request writes an entry bounded \
+                         by the caller's presented capability, and this dispatch carries no \
+                         principal and is not the peer's own act (§6.3, 0.8.3.17)",
+                    ),
+                ));
+            }
+        };
+
+        // Re-author the entry with the peer's own `expires_at` and `parent`,
+        // dropping any the caller supplied.
+        let stored_entry = match stamp_policy_entry(&ctx.params, entry_expires_at, entry_parent) {
+            Ok(e) => e,
+            Err(msg) => {
+                return Ok(HandlerResult::error(
+                    STATUS_INTERNAL,
+                    error_entity("internal_error", &msg),
+                ));
+            }
+        };
+
+        // ⛔ **S-10: `configure` PERSISTS THE PRESENTED CHAIN, for the same
+        // reason `register` does `[MUST]`** (revision 14's S-10: *"a handler
+        // that stores authority for later persists exactly what verifying it
+        // later needs — each link, each link's verified signature, and the
+        // `system/peer` of each granter and grantee"*).
+        //
+        // ⛔ **And without it rule 3 fails CLOSED at a reader in ANOTHER
+        // CRATE.** The entry records the configurer's token as `parent`; the
+        // **handshake** reader (`core/peer`'s `decode_policy_grants_at`)
+        // resolves that parent from durable state, finds nothing, and treats the
+        // entry as no entry — so the entry silently stops granting. go's
+        // `s15_configure_token_revoked_entry_mints_nothing` reported it as its
+        // **positive control** failing: *"while the configuring token stands,
+        // the identity's handshake token does not carry the entry's grant, so
+        // the row cannot discriminate."*
+        //
+        // ⭐ **That is the most useful shape of failure message in this round**:
+        // it did not say *the rule is wrong*, it said *the row cannot tell*. A
+        // deny-only row would have passed — the entry grants nothing after the
+        // revoke, which is what the row wants, for entirely the wrong reason.
+        if let Some(h) = ctx.capability_hash {
+            if let Some(e) = ctx.included.get(&h) {
+                if self.content_store.get(&h).is_none() {
+                    let _ = self.content_store.put(e.clone());
+                }
+            }
+        }
+        if let Some(presented) = ctx.principal_capability.as_ref() {
+            let mut cursor = presented.parent;
+            let mut depth = 0usize;
+            while let Some(h) = cursor {
+                depth += 1;
+                if depth > 32 {
+                    break;
+                }
+                let Some(link) = ctx.included.get(&h).cloned() else {
+                    break;
+                };
+                let next = CapabilityToken::from_entity(&link)
+                    .ok()
+                    .and_then(|t| t.parent);
+                if self.content_store.get(&h).is_none() {
+                    let _ = self.content_store.put(link);
+                }
+                cursor = next;
+            }
+            // Signatures and `system/peer` entities by TYPE — a signature is
+            // keyed in `included` by its own content hash, which nothing names,
+            // so it cannot be fetched by hash.
+            for e in ctx.included.values() {
+                if (e.entity_type == "system/signature" || e.entity_type == TYPE_PEER)
+                    && self.content_store.get(&e.content_hash).is_none()
+                {
+                    let _ = self.content_store.put(e.clone());
+                }
+            }
+        }
+
+        let entry_hash = match self.content_store.put(stored_entry.clone()) {
             Ok(h) => h,
             Err(e) => {
                 return Ok(HandlerResult::error(
@@ -787,7 +959,7 @@ impl CapabilityHandler {
         );
         self.location_index.set(&path, entry_hash);
 
-        Ok(HandlerResult::ok(ctx.params.clone()))
+        Ok(HandlerResult::ok(stored_entry))
     }
 
     fn handle_revoke(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
@@ -826,103 +998,105 @@ impl CapabilityHandler {
         // two operations. **Markers are the sole revocation authority**, and
         // `is_revoked` no longer reads a path at all.
 
-        // §5.1's marker path, which is also the grow-only reserved subtree.
+        // §5.1's marker path.
         let rev_path = revocation_marker_path(&self.local_peer_id, &rv.token);
 
-        // ⭐ **Idempotent on an already-revoked token, and this is a
-        // requirement rather than a kindness.** S-7: *"the marker is never
-        // overwritten"*. The grow-only reservation enforces that at the index,
-        // so a second `revoke` that tried to write a fresh `revoked_at` would
-        // be refused `403 permission_denied` — a *second* revoke of a revoked
-        // token answering 403 while the token is, in fact, revoked. Returning
-        // the existing marker says the true thing.
-        if let Some(existing) = self.location_index.get(&rev_path) {
-            if let Some(e) = self.content_store.get(&existing) {
-                // rev 7 G-3: *"A revoke whose record is already bound answers
-                // with the existing one — the record is never overwritten, so a
-                // repeat is idempotent and says so."*
-                return Ok(revoke_result_bound(&rev_path, &existing, e));
-            }
-        }
-
-        // S-7 rev 5 — **a constituent's case-(b) revoke of a multi-granter
-        // root writes a WITHDRAWAL, never a marker.** A withdrawal removes one
-        // signature from the `threshold` count; it does not revoke the token.
-        // *"A root signed by exactly `threshold` constituents dies when one
-        // withdraws, one signed by more survives until the count falls below
-        // `threshold` — which is what K-of-N exists for."*
-        if ctx.case_b_revoke {
-            if let Some(result) = self.try_withdrawal(ctx, &rv) {
-                return Ok(result);
-            }
-        }
-
-        let revoked_at = now_ms();
-        // `revoked_by` (§3.6, S-7) — *"the marker records who revoked"*, and
-        // `expires_at` is **the earliest `expires_at` on the target's chain**,
-        // *"because the chain dies when its first link does"*. Absent only if
-        // no link has one, in which case the marker is permanent.
-        let revoked_by = ctx.author;
-        let expires_at = self.earliest_chain_expiry(ctx, &rv.token);
-
-        // ⛔ **A RECORD IS BOUND ONLY WHEN ITS LIFETIME IS KNOWN HERE `[MUST]`**
-        // (S-7 rev 9; the quota and the chosen set are withdrawn, §15).
+        // ⛔ **`revoke`'s RESOURCE IS THE MARKER IT WRITES `[MUST]`** (revision
+        // 13's F94; revision 14 S-7: *"`revoke`'s resource is the marker it
+        // writes, `system/capability/revocations/{hex(target)}`, so a grant's
+        // `resources` bound what it may revoke as they bound every other
+        // write"*).
         //
-        // > *"A record is bound in the grow-only subtree only when its lifetime
-        // > is known here: the target's chain verifies to this peer by signature
-        // > and root — case (b) always presents it; case (a) presents it, or the
-        // > store holds it — or the revoke is authored by this peer itself. A
-        // > revoke whose target this peer cannot resolve to a chain rooted here
-        // > is held in a bounded cache … and answered `200` with `cached:
-        // > true`."*
+        // ⚠ **Dispatch cannot do this, and that is the whole finding.** The
+        // target is in `params`, not in the EXECUTE's `resource`, so the
+        // dispatcher's §5.2 resource dimension saw nothing to check and a grant
+        // covering `system/capability:revoke` on *any* resource revoked
+        // *anything*. The check has to be here, where the target is decoded.
         //
-        // ⚠ **BOTH cases now, and that is the change with teeth.** Revisions 4
-        // to 8 measured the **request's** chain and only for case (b), because a
-        // case-(a) marker is `revoke`'s own authorized effect — which left
-        // *"wherever the floor or `default` covers `revoke`, every fresh
-        // identity wrote a permanent marker, on its own token or on any hash it
-        // named."* Rev 9 measures the **target's** chain for both: what is bound
-        // is bounded by what it cancels, not by who asked.
-        //
-        // ⚠ **And it moved in the other direction too**: a floor-rooted chain
-        // presented in full is now **bound**, because every handshake-minted
-        // capability expires (below), so its marker expires with it.
-        // ⛔ **AND AN UNRESOLVABLE REVOKE IS REFUSED, NOT CACHED `[MUST]`**
-        // (S-7 rev 10, ruling A-32 on py's `SA-PY-82`).
-        //
-        // > *"Any other revoke whose target does not resolve here to a chain
-        // > rooted at this peer is refused `404 target_unresolved`: the revoker
-        // > learns at once that nothing was recorded, and its remedy is to
-        // > present the chain. A token whose chain is not rooted here confers
-        // > nothing here until it is presented, and it cannot be presented
-        // > without its chain."*
-        //
-        // ⚠ **The cache it replaces was fail-open by construction, and
-        // promotion could not fix it.** Revocations are never refused for
-        // budget, so anyone who could reach case (a) could evict a genuine
-        // held record with junk revokes — and binding on next use closes only
-        // the window *after* the first use, never *revoke, flood, use*. A
-        // `200` that may later be forgotten tells the revoker less than a
-        // refusal does.
-        if !self.revocation_lifetime_known(ctx, &rv.token) {
+        // §6.8 **ROW 1**: the access serves a principal, so it is the caller's
+        // capability **and** this handler's serve bound, both — never a bare
+        // scope test. See `AGENTS.md` on the two rows and why the call site
+        // decides.
+        if let Err(denial) =
+            ctx.check_caller_path("revoke", &rev_path, &ctx.pattern, &self.local_peer_id)
+        {
+            // ⚠ **The REFUSAL VARIANT is logged, and it earned its place.**
+            // `Row1Refusal` has five variants precisely so a log line can say
+            // which half of §6.8 row 1 said no — two of them
+            // (`NoCeiling`, `UnresolvableGranter`) are not about the caller's
+            // grant at all, and without the variant this line reads as *"the
+            // caller's grant is too narrow"* for all five.
+            //
+            // ⭐ **And the ARM is logged, which is what actually found the
+            // bug.** go's row drives a deny arm and an admit arm through this
+            // same site, so the log carries two entries per run — and reading
+            // the halves from one line while reading the refusal from the other
+            // sent this diagnosis in a circle for several cycles. **A log line
+            // for a check that runs more than once per request owes a
+            // discriminator**, and the principal's own resource pattern is the
+            // cheapest one here.
             tracing::debug!(
                 token = %rv.token,
-                "revoke whose target resolves to no chain rooted here and which this peer \
-                 did not author: 404 target_unresolved, nothing recorded — the revoker's \
-                 remedy is to present the chain (S-7 rev 10)"
+                path = %rev_path,
+                refusal = ?denial,
+                pattern = %ctx.pattern,
+                arm = ?ctx.principal_capability.as_ref().map(|p| p
+                    .grants
+                    .iter()
+                    .flat_map(|g| g.resources.include.clone())
+                    .collect::<Vec<_>>()),
+                "revoke refused at §6.8 row 1 (S-7, revision 13 F94)"
             );
             return Ok(HandlerResult::error(
-                STATUS_NOT_FOUND,
+                STATUS_FORBIDDEN,
                 error_entity(
-                    "target_unresolved",
-                    "the revoke target does not resolve here, from the store or the request's \
-                     `included`, to a chain rooted at this peer, and this peer did not author \
-                     the revoke: present the chain (§6.2, S-7 rev 10)",
+                    "capability_denied",
+                    &format!(
+                        "a revoke writes `{rev_path}` and the presented capability's \
+                         `resources` do not cover it (§6.2, S-7): {}",
+                        denial.message()
+                    ),
                 ),
             ));
         }
 
-        let rev_entity = match build_revocation_entity(&rv, revoked_at, revoked_by, expires_at) {
+        // ⭐ **Idempotent on an already-revoked token.** S-7: *"the marker is
+        // never overwritten"*, and revision 14 keeps that while deleting the
+        // grow-only reservation that used to enforce it at the index — so this
+        // arm is now the **only** thing making a repeat idempotent rather than
+        // a silent overwrite with a fresh `revoked_at`.
+        if let Some(existing) = self.location_index.get(&rev_path) {
+            if let Some(e) = self.content_store.get(&existing) {
+                return Ok(revoke_answers_the_marker(&existing, e));
+            }
+        }
+
+        // ⛔ **CASE (b), WITHDRAWALS, `revoked_by`, THE MARKER'S `expires_at`,
+        // THE LIFETIME PREDICATE AND THE `404` ARE ALL DELETED** (revisions 12
+        // and 13). What is left is landed: decode the target, check the
+        // caller's grant covers the marker path, write the marker.
+        //
+        // - **case (b)** — revision 14 §0.4: *"A record at the root peer caused
+        //   by a party holding no token there is a record nothing bounds."*
+        // - **withdrawals and the held group** — withdrawn with S-11's co-sign
+        //   exception.
+        // - **the marker's `expires_at`** — revision 14 §0.4: *"Discarding a
+        //   marker when the chain it cancels expires revives that chain if the
+        //   clock is set back. A marker is a write `revoke`'s authority caused,
+        //   and it is kept, as landed."*
+        // - **`revoked_by`** — deleted with the rest of the proposal's additions
+        //   to the type; `system/capability/revocation` is landed's type again.
+        // - **the lifetime predicate and `404 target_unresolved`** — they
+        //   existed to bound a store that is no longer bounded. A revoke of a
+        //   hash this peer cannot resolve now simply records a marker.
+        //
+        // ⚠ **That last one is a deliberate, stated regression in one
+        // direction**: wherever the floor or `default` covers `revoke` on the
+        // marker subtree, a fresh identity can write permanent markers for
+        // hashes it names. Revision 14's answer is the resource bound above —
+        // the operator's `resources` are what stop it — rather than a quota.
+        let revoked_at = now_ms();
+        let rev_entity = match build_revocation_entity(&rv, revoked_at) {
             Ok(e) => e,
             Err(msg) => {
                 return Ok(HandlerResult::error(
@@ -945,280 +1119,32 @@ impl CapabilityHandler {
         };
         self.location_index.set(&rev_path, rev_hash);
 
-        Ok(revoke_result_bound(&rev_path, &rev_hash, rev_entity))
+        Ok(revoke_answers_the_marker(&rev_hash, rev_entity))
     }
 
-    /// ⛔ **S-7 rev 9 — is the TARGET's lifetime known here?** The one predicate
-    /// deciding *bound* from *cached*, for case (a) and case (b) alike.
-    ///
-    /// Three ways, in the order they are cheap:
-    ///
-    /// 1. **this peer authored the revoke** — its own decision, and it need not
-    ///    resolve the target (`EXTENSION-ROLE`'s unassign, a cascade);
-    /// 2. **case (b)** — *"always presents it"*, and §5.2's case-(b) admission
-    ///    is exactly this check: the request reached this handler only because
-    ///    the target's chain verified by signature and root and named the author
-    ///    as a granter at or above it. Re-deriving it here would be a second
-    ///    spelling of an admission that already happened, and the two would
-    ///    agree by coincidence;
-    /// 3. **the chain verifies to this peer** — `included` first, then the
-    ///    store, with each link's signature read from `included` or its §3.5
-    ///    slot. This is the case-(a) arm, and it is what makes a revoke of
-    ///    one's own handshake-minted token bind.
-    ///
-    /// Anything else is the cache. *"The revoker's remedy is to present the
-    /// chain."*
-    fn revocation_lifetime_known(&self, ctx: &HandlerContext, target: &Hash) -> bool {
-        if ctx.author == Some(self.identity_hash) {
-            return true;
-        }
-        if ctx.case_b_revoke {
-            return true;
-        }
-        let local = entity_protocol::LocalPeer::new(&self.local_peer_id, self.identity_hash);
-        let carried: Vec<Entity> = ctx.included.values().cloned().collect();
-        entity_protocol::chain_verifies_rooted_here(
-            target,
-            &local,
-            |h| {
-                ctx.included
-                    .get(h)
-                    .cloned()
-                    .or_else(|| self.content_store.get(h))
-            },
-            |path| self.location_index.get(path),
-            &carried,
-        )
-    }
-
-    /// S-7 rev 5 — write a `system/capability/withdrawal` when the author is a
-    /// constituent of the target multi-granter root.
-    ///
-    /// `None` means *this is not a withdrawal*; the caller writes a marker.
-    ///
-    /// ⚠ **A withdrawal is not a revocation, so it has its OWN type and a
-    /// `system/capability/revocation` is never written at a withdrawal path.**
-    /// go bound a `revocation` naming the root with `revoked_by` the
-    /// constituent; arch ruled the separate type (Q-19, rev 5 §11.2), because
-    /// the two are read differently — a marker ends the token, a withdrawal
-    /// subtracts one from a count that may still reach `threshold`.
-    fn try_withdrawal(
-        &self,
-        ctx: &HandlerContext,
-        rv: &CapabilityRevocation,
-    ) -> Option<HandlerResult> {
-        let author = ctx.author?;
-        let target = ctx.included.get(&rv.token)?;
-        let token = CapabilityToken::from_entity(target).ok()?;
-        let multi = token.granter.as_multi()?;
-        if !multi.signers.contains(&author) {
-            return None;
-        }
-        // *"A withdrawal does not wait for the root to reach `threshold`"* —
-        // accepted when `audience` is the local peer, the author is in
-        // `signers`, the author's own signature on the root verifies, **and
-        // this peer holds the root's group or has itself signed the root**.
-        // The first two hold here; the signature was verified by the case-(b)
-        // chain predicate, which counted `threshold` valid signatures over
-        // this very entity.
-        //
-        // rev 6 (#13): `audience` is a hash, so this is a compare against our
-        // own `system/peer`, not against our peer-id.
-        if multi.audience != Some(self.identity_hash) {
-            return None;
-        }
-
-        // ⛔ **The fourth condition, and it is what BOUNDS the store `[MUST]`**
-        // (rev 6 #2, relaxed by rev 7 G-5/R-4).
-        //
-        // Without it, **any** identity mints a root that names itself a signer
-        // and this peer the `audience`, signs it, and withdraws — one durable
-        // write per fresh key, for ever. Revision 5 had the clause (*"`signers`
-        // and `threshold` equal a group definition the local peer holds"*) and
-        // the core never said what *holding* one was, so no seat could build
-        // it and this seat skipped it outright, with the comment below claiming
-        // a constituent *"takes nothing from anyone"* — true of the authority
-        // and false of the store, which is the half the rule is about.
-        //
-        // Two satisfiers, either one (rev 7): the group is **bound** here, or
-        // **this peer signed the root** — a peer signs only a held group
-        // (S-11 (1)), so its own signature stands for the group even if the
-        // operator later unbound it. A root with neither confers nothing here
-        // and gets no durable write.
-        let group_held = self.holds_group(multi);
-        // ⛔ **Through the SAME predicate the durable-write bound uses, which
-        // verifies.** The first version located a signature in `included` and
-        // took its word: a caller can file bytes claiming `signer = this peer`,
-        // so locating is not evidence and verifying is. One implementation
-        // (`TreeOperatorChoices::group_held_or_root_signed`) rather than a
-        // second spelling here — the two answer the same question.
-        let lookup = self.request_signature_lookup(ctx);
-        let signed_here = {
-            use entity_protocol::OperatorChoices;
-            self.operator_choices_for(&lookup)
-                .group_held_or_root_signed(&rv.token, &token.granter)
-        };
-        if !group_held && !signed_here {
-            tracing::warn!(
-                token = %rv.token,
-                "withdrawal refused: this peer neither holds the root's group \
-                 (system/capability/multi-granters/) nor signed the root — a root with \
-                 neither confers nothing here, and writing for it would be one durable \
-                 write per fresh identity (S-7 rev 6 #2, rev 7 G-5)"
-            );
-            return Some(HandlerResult::error(
-                STATUS_FORBIDDEN,
-                error_entity(
-                    "capability_denied",
-                    "the local peer neither holds this root's group definition nor signed \
-                     the root, so the root confers nothing here and no withdrawal is bound",
-                ),
-            ));
-        }
-
-        let path = withdrawal_path(&self.local_peer_id, &rv.token, &author);
-        // Grow-only, like a marker: already withdrawn ⇒ return what is bound.
-        if let Some(existing) = self.location_index.get(&path) {
-            if let Some(e) = self.content_store.get(&existing) {
-                return Some(revoke_result_bound(&path, &existing, e));
-            }
-        }
-
-        let entity = build_withdrawal_entity(
-            &rv.token,
-            &author,
-            now_ms(),
-            // *"`expires_at`: the root's, copied by the handler"* — and under
-            // rev 9 that is the whole of a withdrawal's bound. The payer
-            // (`charged_to`, rev 7 R-4's *always the withdrawing constituent*)
-            // is gone with the quota: there is nobody to charge, so the
-            // withdrawer can no longer choose a payer either, which is the
-            // defect R-4 existed to close.
-            token.expires_at,
-        )
-        .ok()?;
-        let hash = self.content_store.put(entity.clone()).ok()?;
-        self.location_index.set(&path, hash);
-        Some(revoke_result_bound(&path, &hash, entity))
-    }
-
-    /// ⛔ **Does this peer HOLD the root's group? (S-7 / S-11 rev 6 #2, with
-    /// rev 7's re-check.)**
-    ///
-    /// The group is found by **one hash, never a scan**: sort the root's
-    /// `signers` bytewise ascending, hash `{signers, threshold}` as a
-    /// `system/capability/multi-granter` entity, and look at
-    /// `system/capability/multi-granters/{hex(h)}`.
-    ///
-    /// ⚠ **The lookup re-checks what it found (rev 7, the minor item), and
-    /// each clause is load-bearing:**
-    ///
-    /// - **its content hash is `h`** — otherwise anything bound at a path
-    ///   someone computed is a group, and the path is caller-influenced;
-    /// - **`signers` sorted and distinct, M3 holds** —
-    ///   [`MultiGranter::validate_group`];
-    /// - **`audience` absent** — an entity carrying one is a *root*, and a root
-    ///   stored under a group path would vouch for its own group.
-    ///
-    /// `h` is computed under **this peer's own** content-hash format: the group
-    /// is local configuration, so the root issuer's format does not apply.
-    /// ⭐ **Delegates to the ONE implementation** —
-    /// `entity_protocol::TreeOperatorChoices::holds_group`.
-    ///
-    /// ⚠ **This handler used to carry its own copy, and the copy is the
-    /// hazard.** The dispatcher asks the same question for R-1 (may an inbound
-    /// EXECUTE's signatures bind?) and the seam gate asks it for R-3; two
-    /// spellings of a security predicate agree by coincidence and each reads as
-    /// correct on its own, which is the class `AGENTS.md` records as the
-    /// expensive half.
-    fn holds_group(&self, multi: &entity_capability::MultiGranter) -> bool {
-        self.operator_choices().holds_group(multi)
-    }
-
-    /// ⚠ **`signature_for: None` — no request in hand.** This form answers the
-    /// group question (`holds_group`), which is a pure tree read. The
-    /// *root-signed-here* disjunct needs a request's `included` and so needs
-    /// [`Self::operator_choices_for`]; a caller that uses this form where that
-    /// one is wanted gets a `false` that reads like *"we did not sign it"*.
-    pub(crate) fn operator_choices(&self) -> entity_protocol::TreeOperatorChoices<'_> {
-        entity_protocol::TreeOperatorChoices {
-            local_peer_id: &self.local_peer_id,
-            local_identity: self.identity_hash,
-            content_store: self.content_store.as_ref(),
-            location_index: self.location_index.as_ref(),
-            signature_for: None,
-        }
-    }
-
-    /// The same, with **this request's** signature lookup wired in — which is
-    /// what the *root-signed-here* disjunct of rev 7 R-4's condition needs on a
-    /// root's first use. See `TreeOperatorChoices::signature_for`.
-    pub(crate) fn operator_choices_for<'a>(
-        &'a self,
-        lookup: &'a entity_protocol::SignatureLookup<'a>,
-    ) -> entity_protocol::TreeOperatorChoices<'a> {
-        entity_protocol::TreeOperatorChoices {
-            local_peer_id: &self.local_peer_id,
-            local_identity: self.identity_hash,
-            content_store: self.content_store.as_ref(),
-            location_index: self.location_index.as_ref(),
-            signature_for: Some(lookup),
-        }
-    }
-
-    /// `(target, signer)` over this request's `included`, then the §3.5
-    /// pointer — the same two halves `RevocationView::signature_for` reads.
-    fn request_signature_lookup<'a>(
-        &'a self,
-        ctx: &'a HandlerContext,
-    ) -> impl Fn(&Hash, &Hash) -> Option<Entity> + 'a {
-        move |target, signer| {
-            if let Some(e) =
-                entity_entity::find_signature_by_signer(ctx.included.values(), target, signer)
-            {
-                return Some(e.clone());
-            }
-            let identity = self.content_store.get(signer)?;
-            let peer = PeerData::from_entity(&identity).ok()?;
-            let pid = peer.canonical_peer_id()?;
-            let h = self
-                .location_index
-                .get(&invariant_signature_path(&pid, target))?;
-            self.content_store.get(&h)
-        }
-    }
-
-    /// The earliest `expires_at` on the target's chain (S-7 rev 5).
-    ///
-    /// Resolved from `included` then the store, as every chain resolution here
-    /// is. A link that does not resolve contributes nothing — the marker is
-    /// then permanent, which is the safe direction: a marker that expires too
-    /// early resurrects a revoked capability.
-    fn earliest_chain_expiry(&self, ctx: &HandlerContext, target: &Hash) -> Option<u64> {
-        let mut earliest: Option<u64> = None;
-        let mut current = *target;
-        let mut seen = 0usize;
-        loop {
-            seen += 1;
-            if seen > 64 {
-                // Defensive: a cycle. Treat the marker as permanent.
-                return None;
-            }
-            let entity = ctx
-                .included
-                .get(&current)
-                .cloned()
-                .or_else(|| self.content_store.get(&current))?;
-            let token = CapabilityToken::from_entity(&entity).ok()?;
-            if let Some(exp) = token.expires_at {
-                earliest = Some(earliest.map_or(exp, |e: u64| e.min(exp)));
-            }
-            match token.parent {
-                None => return earliest,
-                Some(p) => current = p,
-            }
-        }
-    }
+    // ⛔ **SIX HELPERS DELETED with the rules they served** (revisions 12
+    // and 13):
+    //
+    // - `revocation_lifetime_known` — revision 9's *"a record is bound only
+    //   when its lifetime is known here"*, and its `404 target_unresolved`.
+    //   Revision 12 deleted both, because the store it bounded is no longer
+    //   bounded;
+    // - `try_withdrawal` — withdrawals are withdrawn;
+    // - `holds_group`, `operator_choices`, `operator_choices_for` — the
+    //   *"this peer holds the root's group or has itself signed the root"*
+    //   predicate, whose only caller was the withdrawal condition. The held
+    //   group went with S-11's co-sign exception;
+    // - `request_signature_lookup` — it existed to feed that predicate this
+    //   request's `included`;
+    // - `earliest_chain_expiry` — the marker's `expires_at` is deleted
+    //   (revision 13), so there is nothing to measure a chain for.
+    //
+    // ⭐ **One argument from that era is worth keeping, because it was right
+    // and is now unexercised rather than wrong.** `holds_group` delegated to a
+    // single implementation in `core/protocol` instead of carrying its own
+    // copy: *"two spellings of a security predicate agree by coincidence and
+    // each reads as correct on its own."* That is still how this handler should
+    // treat any predicate the dispatcher also asks.
 
     // ⛔ **`capability_path_for` is DELETED with the mechanism it served**
     // (S-7; §5's removal rule). It existed for two callers, both gone: the
@@ -1471,6 +1397,49 @@ impl Handler for CapabilityHandler {
 
     fn operations(&self) -> &[&str] {
         &["request", "delegate", "revoke", "configure"]
+    }
+
+    /// ⛔ **What this handler WRITES, declared** — keystone's revision-14 table
+    /// for `system/capability`: *"`put` on `system/capability/{policy,
+    /// revocations}/*`, `/*/system/signature/*`"*.
+    ///
+    /// The marker `revoke` binds, the policy entry `configure` writes, and the
+    /// signature slots a mint binds at the §3.5 invariant pointer — whose peer
+    /// segment is the **signer's**, which is why the third pattern is
+    /// `/*/system/signature/*` and not local-qualified.
+    ///
+    /// ⚠ **go declares NOTHING here and that is a real difference between the
+    /// seats, not a defect in either.** go's `-10-12-a` §2.3: *"go's compiled
+    /// built-ins write the tree directly. Their own grant is not consulted for
+    /// those writes."* Ours go through the emit path, so the declaration is
+    /// load-bearing here. go's §4.2 asks arch whether a built-in's direct
+    /// writes must be inside its own grant; **if arch says yes, go gains a
+    /// check and we already have it; if no, ours is merely stricter than
+    /// required.** Either way it is named.
+    fn internal_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
+        Some(vec![entity_capability::GrantEntry {
+            readable: true,
+            handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
+            resources: entity_capability::PathScope::new(vec![
+                "system/capability/policy/*".into(),
+                "system/capability/revocations/*".into(),
+                "system/capability/grants/*".into(),
+                "/*/system/signature/*".into(),
+            ]),
+            operations: entity_capability::IdScope::new(vec!["get".into(), "put".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        }])
+    }
+
+    /// And the ceiling for `revoke`'s row-1 check on the marker path it writes
+    /// (revision 13's F94) — the frame there is `ctx.pattern`.
+    fn max_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
+        Some(entity_capability::serve_bound_scope(
+            &["system/capability", "system/tree"],
+            &["get", "put", "request", "delegate", "revoke", "configure"],
+        ))
     }
 }
 
@@ -1967,13 +1936,27 @@ fn is_invariant_pointer_hex(s: &str) -> bool {
 ///
 /// ECF is deterministic — sorted keys — and `to_ecf` sorts, so the push order
 /// here is readability only.
-fn build_revocation_entity(
-    rv: &CapabilityRevocation,
-    revoked_at: u64,
-    revoked_by: Option<Hash>,
-    expires_at: Option<u64>,
-) -> Result<Entity, String> {
-    let mut fields: Vec<(entity_ecf::Value, entity_ecf::Value)> = Vec::with_capacity(6);
+fn build_revocation_entity(rv: &CapabilityRevocation, revoked_at: u64) -> Result<Entity, String> {
+    // ⛔ **`revoked_by`, `expires_at` and `charged_to` are DELETED — revisions
+    // 12 and 13 restored landed's `system/capability/revocation` type.**
+    //
+    // The marker is `{token, reason?, revoked_at}` again. Each of the three
+    // additions died for its own reason:
+    //
+    // - **`expires_at`** — revision 14 §0.4: *"Discarding a marker when the
+    //   chain it cancels expires revives that chain if the clock is set back.
+    //   A marker is a write `revoke`'s authority caused, and it is kept, as
+    //   landed."*
+    // - **`revoked_by`** — went with the rest of the proposal's additions.
+    //   ⚠ **It was ruled REQUIRED at revision 8 (R-h) and both other seats
+    //   moved to match**; this seat argued for it (`ARCH-A5`) and go raised the
+    //   same thing as T-1. Four revisions later the field does not exist. **A
+    //   ruling in our favour is not a guarantee the field survives the
+    //   proposal**, and a required member we argued into the text is exactly
+    //   the kind of thing to re-check against the current revision rather than
+    //   against the round that settled it.
+    // - **`charged_to`** — the quota's payer, deleted at revision 9 already.
+    let mut fields: Vec<(entity_ecf::Value, entity_ecf::Value)> = Vec::with_capacity(3);
     fields.push((
         entity_ecf::text("token"),
         entity_ecf::Value::Bytes(rv.token.to_bytes().to_vec()),
@@ -1985,124 +1968,31 @@ fn build_revocation_entity(
         entity_ecf::text("revoked_at"),
         entity_ecf::Value::Integer(ciborium::value::Integer::from(revoked_at)),
     ));
-    // S-7: *"add `expires_at` (optional — the revoked capability's, copied by
-    // the handler) and `revoked_by` (`system/hash` — the revoking caller's
-    // `system/peer`)"*. `expires_at` is what lets a marker ever be discarded
-    // (once `D ≥ expires_at + S_MAX`); **absent means permanent**, which is
-    // the right default and the safe direction.
-    //
-    // ⛔ **`revoked_by` is REQUIRED, so a marker without one is not written
-    // `[MUST]`.** The sentence above marks `expires_at` *"(optional)"* and
-    // marks `revoked_by` nothing, which makes it required — and this builder
-    // emitted it conditionally, so a revoke with no author would have produced
-    // a marker that violates our own served type definition. Refusing is the
-    // only answer that keeps the two true of each other; there is nothing to
-    // fall back to, and a marker that does not record who revoked defeats the
-    // field's purpose. Unreachable on the wire path (`verify_request` requires
-    // an author), which is why this is an internal invariant and not a status.
-    //
-    // ✅ **Rev 8 R-h ruled it REQUIRED and both other seats moved** — this was
-    // our `ARCH-A5` and go's T-1. *"py's premise — that a peer's own markers
-    // have no caller to name — is answered by naming the peer: this peer is the
-    // revoker of what it revokes on its own decision."* So a marker this peer
-    // writes for `EXTENSION-ROLE`'s unassign or `EXTENSION-IDENTITY`'s cascade
-    // passes **our own identity hash** here rather than `None`.
-    let Some(by) = revoked_by else {
-        return Err("a revocation marker records who revoked it: `revoked_by` is required                     on `system/capability/revocation` (§3.6, S-7 rev 5)"
-            .to_string());
-    };
-    fields.push((
-        entity_ecf::text("revoked_by"),
-        entity_ecf::Value::Bytes(by.to_bytes().to_vec()),
-    ));
-    if let Some(exp) = expires_at {
-        fields.push((
-            entity_ecf::text("expires_at"),
-            entity_ecf::Value::Integer(ciborium::value::Integer::from(exp)),
-        ));
-    }
-    // ⛔ **`charged_to` is GONE with the quota** (rev 9 §15). It named whose
-    // count a case-(b) marker spent; there is no count, and this marker's
-    // `expires_at` — its chain's earliest — is the whole of its bound.
     let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(fields));
     Entity::new(TYPE_CAP_REVOCATION, data).map_err(|e| e.to_string())
 }
 
-/// `system/capability/withdrawal` (§3.6, new at rev 5).
-///
-/// ```text
-/// system/capability/withdrawal := {
-///   token:      system/hash                    ; the multi-granter root
-///   signer:     system/hash                    ; the withdrawing constituent's system/peer
-///   revoked_at: primitive/uint                 ; handler-set
-///   expires_at: primitive/uint (optional)      ; the root's, copied by the handler
-/// }
-/// ```
-///
-/// `charged_to` is gone with the quota (rev 9 §15).
-fn build_withdrawal_entity(
-    token: &Hash,
-    signer: &Hash,
-    revoked_at: u64,
-    expires_at: Option<u64>,
-) -> Result<Entity, String> {
-    let mut fields: Vec<(entity_ecf::Value, entity_ecf::Value)> = vec![
-        (
-            entity_ecf::text("token"),
-            entity_ecf::Value::Bytes(token.to_bytes().to_vec()),
-        ),
-        (
-            entity_ecf::text("signer"),
-            entity_ecf::Value::Bytes(signer.to_bytes().to_vec()),
-        ),
-        (
-            entity_ecf::text("revoked_at"),
-            entity_ecf::Value::Integer(ciborium::value::Integer::from(revoked_at)),
-        ),
-    ];
-    if let Some(exp) = expires_at {
-        fields.push((
-            entity_ecf::text("expires_at"),
-            entity_ecf::Value::Integer(ciborium::value::Integer::from(exp)),
-        ));
-    }
-    // `to_ecf`'s `encode_map` sorts keys itself (length, then bytewise), so
-    // push order carries no meaning here.
-    let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(fields));
-    Entity::new(TYPE_CAP_WITHDRAWAL, data).map_err(|e| e.to_string())
-}
+// ⛔ **`build_withdrawal_entity` is DELETED with withdrawals** (revision 12).
+// `system/capability/withdrawal` was a separate type from the marker on arch's
+// Q-19 ruling, *"because the two are read differently — a marker ends the
+// token, a withdrawal subtracts one from a count that may still reach
+// `threshold`"*. With the count out of `is_revoked` and withdrawals withdrawn,
+// nothing writes it.
 
-/// ⛔ **`revoke`'s answer, and a `200` ALWAYS means a record is bound** (rev 7
-/// G-3; rev 10 removed `cached` with the cache).
+/// ⛔ **`revoke` ANSWERS THE MARKER, not a `{path, record}` wrapper** —
+/// revision 12 deleted `revoke-result`.
 ///
-/// `{path, record}`, **both required**, with the record itself in `included` so
-/// the caller can read it without a follow-up `tree:get` — which it usually
-/// cannot make, since a case-(b) revoker typically holds no read on
-/// `system/capability/`. That is the whole reason `revoke` gained a result.
+/// The `system/capability/revocation` entity *is* the result. A caller that
+/// wants the path computes it: it is `system/capability/revocations/{hex(token)}`
+/// under the responder's own namespace, which is the one place it can be.
 ///
-/// ⚠ **The two optional fields and the `cached` flag went together**, and that
-/// is the shape change on the wire: there is no longer a `200` that recorded
-/// nothing, so there is no longer an answer with no `path`. The
-/// lifetime-not-known case is `404 target_unresolved`.
-fn revoke_result_bound(path: &str, record: &Hash, entity: Entity) -> HandlerResult {
-    let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-        (entity_ecf::text("path"), entity_ecf::text(path)),
-        (
-            entity_ecf::text("record"),
-            entity_ecf::Value::Bytes(record.to_bytes().to_vec()),
-        ),
-    ]));
-    match Entity::new(entity_types::TYPE_CAP_REVOKE_RESULT, data) {
-        Ok(result) => {
-            let mut included = std::collections::HashMap::new();
-            included.insert(*record, entity);
-            HandlerResult::ok_with_included(result, included)
-        }
-        Err(e) => HandlerResult::error(
-            STATUS_INTERNAL,
-            error_entity("internal_error", &format!("revoke-result: {e}")),
-        ),
-    }
+/// ⚠ **This is a wire-shape change and it is not additive.** Revision 10's
+/// `revoke-result` carried two required members (`path`, `record`); a peer at
+/// revision 10 reading a revision-14 answer finds neither.
+fn revoke_answers_the_marker(record: &Hash, entity: Entity) -> HandlerResult {
+    let mut included = std::collections::HashMap::new();
+    included.insert(*record, entity.clone());
+    HandlerResult::ok_with_included(entity, included)
 }
 
 /// V7 §6.2 `request` step 4 — the minted token's `expires_at` is the MIN of
@@ -2139,12 +2029,23 @@ fn clamp_mint_expiry(
     caller_exp: Option<u64>,
     policy_ttl_ms: Option<u64>,
     req_ttl_ms: Option<u64>,
+    entry_expires_at: Option<u64>,
 ) -> Option<u64> {
     let from_ttl = |ttl: u64| created_at.checked_add(ttl);
     [
         caller_exp,
         policy_ttl_ms.and_then(from_ttl),
         req_ttl_ms.and_then(from_ttl),
+        // ⛔ **S-15: *"its token's `expires_at` is no later than the entry's"***
+        // (revision 14's `configure` bullet). A FOURTH ceiling, and it is an
+        // absolute instant rather than a TTL — the entry's own lifetime, which
+        // `configure` set from the configurer's token.
+        //
+        // ⚠ **Absent means it imposes nothing, not that it imposes now.** An
+        // entry the peer wrote itself carries no `expires_at`, and every entry
+        // written before revision 14 carries none either — so `None` has to be
+        // *no bound*, or upgrading a peer would expire every token it mints.
+        entry_expires_at,
     ]
     .into_iter()
     .flatten()
@@ -2178,3 +2079,111 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests;
+
+/// ⛔ **Re-author a policy entry with the PEER's `expires_at` and `parent`,
+/// dropping whatever the caller supplied `[MUST]`** (revision 14's S-15 rule
+/// 2/3 at `configure`; §3.6's `policy-entry` gains both fields).
+///
+/// ⚠ **Dropping is the point, not a side effect.** *"The peer drops whatever
+/// `expires_at` or `parent` a caller puts on a policy entry"* — otherwise rule
+/// 2 is advice: a caller would simply write an entry that never expires and the
+/// bound would be whatever it asked for.
+///
+/// ⚠ **Both fields are OPTIONAL and absent is the encoding**, per
+/// `AGENTS.md`: an entry the peer writes itself carries neither, and emitting
+/// `null` would make it a different content hash from go's and keystone's for
+/// the same entry.
+///
+/// The rest of the entry is preserved key-for-key — this is a re-author of two
+/// fields, not a re-encode of a shape we decided.
+fn stamp_policy_entry(
+    params: &Entity,
+    expires_at: Option<u64>,
+    parent: Option<Hash>,
+) -> Result<Entity, String> {
+    let value: ciborium::Value = ciborium::from_reader(params.data.as_slice())
+        .map_err(|e| format!("decode policy entry: {e}"))?;
+    let existing = value
+        .as_map()
+        .ok_or_else(|| "policy entry is not a map".to_string())?;
+    let mut fields: Vec<(entity_ecf::Value, entity_ecf::Value)> = Vec::new();
+    for (k, v) in existing {
+        let Some(key) = k.as_text() else { continue };
+        if key == "expires_at" || key == "parent" {
+            continue;
+        }
+        fields.push((entity_ecf::text(key), from_cbor_value(v)));
+    }
+    if let Some(exp) = expires_at {
+        fields.push((
+            entity_ecf::text("expires_at"),
+            entity_ecf::Value::Integer(ciborium::value::Integer::from(exp)),
+        ));
+    }
+    if let Some(p) = parent {
+        fields.push((
+            entity_ecf::text("parent"),
+            entity_ecf::Value::Bytes(p.to_bytes().to_vec()),
+        ));
+    }
+    // ECF is deterministic — sorted keys, minimal integers, definite lengths —
+    // so the encoder orders these, not this function.
+    let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(fields));
+    Entity::new(TYPE_CAP_POLICY_ENTRY, data).map_err(|e| e.to_string())
+}
+
+/// `ciborium::Value` → `entity_ecf::Value`, for the keys
+/// [`stamp_policy_entry`] carries over untouched.
+fn from_cbor_value(v: &ciborium::Value) -> entity_ecf::Value {
+    match v {
+        ciborium::Value::Text(t) => entity_ecf::text(t),
+        ciborium::Value::Integer(i) => entity_ecf::Value::Integer(*i),
+        ciborium::Value::Bytes(b) => entity_ecf::Value::Bytes(b.clone()),
+        ciborium::Value::Bool(b) => entity_ecf::bool_val(*b),
+        ciborium::Value::Null => entity_ecf::Value::Null,
+        ciborium::Value::Array(a) => {
+            entity_ecf::Value::Array(a.iter().map(from_cbor_value).collect())
+        }
+        ciborium::Value::Map(m) => entity_ecf::Value::Map(
+            m.iter()
+                .map(|(k, val)| (from_cbor_value(k), from_cbor_value(val)))
+                .collect(),
+        ),
+        // Floats and tags do not appear in a policy entry; ECF has no float
+        // and a tag here would already have failed `issuable_grants_refusal`.
+        _ => entity_ecf::Value::Null,
+    }
+}
+
+/// ⛔ **The durable-only [`entity_protocol::RevocationView`] this handler needs
+/// to read a policy entry's `parent`** (S-15 rule 3).
+///
+/// ⚠ **Durable ONLY, with no `included` and no carried entities, and that is
+/// the point.** `core/peer`'s `PeerRevocationView` resolves a request's
+/// `included` first so an in-band presented chain can be walked; an entry's
+/// `parent` is the *configurer's* token from an earlier request, and letting a
+/// later caller's `included` answer for it would let that caller carry a fresh
+/// copy of a revoked parent and re-animate a ceiling nobody authorized.
+///
+/// ⚠ **Not a second copy of the rule.** The walk itself is
+/// `entity_protocol::is_revoked` — one implementation, as §5.2's refusal order
+/// requires — and this type supplies only the three reads it needs.
+struct LocalRevocationView<'a> {
+    local_peer_id: &'a str,
+    content_store: &'a dyn ContentStore,
+    location_index: &'a dyn LocationIndex,
+}
+
+impl entity_protocol::RevocationView for LocalRevocationView<'_> {
+    fn resolve(&self, h: &Hash) -> Option<Entity> {
+        self.content_store.get(h)
+    }
+
+    fn locate(&self, path: &str) -> Option<Hash> {
+        self.location_index.get(path)
+    }
+
+    fn local_peer_id(&self) -> &str {
+        self.local_peer_id
+    }
+}

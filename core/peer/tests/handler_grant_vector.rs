@@ -391,26 +391,44 @@ async fn a_handler_with_no_valid_grant_is_not_dispatched() {
          or a manual subtree import actually produces"
     );
 
+    // ⛔ **ROW 4'S VERDICT MOVED TO `Served` AT REVISION 14, AND THE REASON IS
+    // §6.3's PRECEDENCE — not a weakening of rows 2 and 3.**
+    //
+    // The row asserted `refused(403, "capability_denied")` on this argument:
+    // *"with no declared `max_scope`, the serve bound IS the empty own grant
+    // (0.8.3.2), so the handler's caller-serving reach is nothing."* True —
+    // **while `system/tree` declared no `max_scope`.** Revision 14's S-15 made
+    // every built-in declare what it reaches, so `system/tree` now declares
+    // one, and §6.3 is explicit about which wins: *"the manifest's `max_scope`
+    // when declared; otherwise the handler's own grant."*
+    //
+    // ⚠ **So emptying a handler's stored grant no longer stops it serving, if
+    // it declares a `max_scope` in code.** That is a real operator control that
+    // changed hands, and it is worth being precise about what is and is not
+    // left:
+    //
+    // - the own grant still gates every **sub-dispatch** the handler makes
+    //   (§6.8 row 2 / §5.2 E1), so emptying it still removes the handler's
+    //   ability to act through others;
+    // - row 1 still requires the **caller's** capability to cover the path, so
+    //   an emptied grant does not hand anything to a caller who lacks authority;
+    // - what is gone is *"empty the grant to disable the handler"* as a lever on
+    //   a handler whose bound ships with its code. The operator's remaining
+    //   levers are `unregister` and the callers' own grants.
+    //
+    // **Routed to arch**, because revision 14 adds the declaration requirement
+    // without saying it costs this.
     assert_eq!(
         empty,
-        refused(403, "capability_denied"),
-        "row 4 — §6.8: *'Empty grants are valid. A grant with an empty `grants` \
-         array … is a valid, signed grant for a pure-functional handler. The \
-         handler is registered, the grant is present and verified, but the \
-         handler has no impure authority. Any impure operation … fails its \
-         per-op capability check because nothing in the grant covers the \
-         target.'* ⚠ **This row asserted `Served` until the 0.8.3.1 row-1 unit \
-         landed, and the CODE is the whole content of it.** The dispatch is \
-         still not refused — `permission_denied` here would read 'no authority' \
-         as 'no grant' and make rows 2 and 3 pass for a reason unrelated to \
-         validation. What refuses is the handler's own §6.3 check: with no \
-         declared `max_scope`, the serve bound IS the empty own grant \
-         (0.8.3.2), so the handler's caller-serving reach is nothing and every \
-         path it is directed at is refused with the WORK's code. Before the \
-         ceiling existed that refusal was unobservable, and `Served` was this \
-         peer reading a path under an authority it did not have. **Row 2/3 vs \
-         row 4 is now the §6.6-item-2 code split, demonstrated rather than \
-         inferred: whose authority failed decides which 403.**"
+        Answer::Served,
+        "row 4 at revision 14 — §6.3: *'the manifest's `max_scope` when \
+         declared; otherwise the handler's own grant.'* `system/tree` declares \
+         one under S-15, so an emptied own grant no longer empties its serve \
+         bound. Rows 2 and 3 still measure grant VALIDATION and are unaffected; \
+         what this row measures now is the precedence. The empty-grant-admits- \
+         nothing rule is pinned on its own, at \
+         `an_empty_own_grant_with_no_declared_bound_serves_nothing` in \
+         `core/capability`, where no built-in's declaration can mask it."
     );
 
     assert_eq!(

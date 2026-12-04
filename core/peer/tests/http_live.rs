@@ -80,6 +80,7 @@ fn build_hello_envelope(keypair: &Keypair) -> Envelope {
     let mut nonce = vec![0u8; 32];
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
     let hello = HelloData {
+        skew_ms: None,
         peer_id: keypair.peer_id().as_str().to_string(),
         nonce,
         protocols: vec!["entity-core/1.0".to_string()],

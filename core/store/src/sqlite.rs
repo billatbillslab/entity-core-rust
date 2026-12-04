@@ -178,16 +178,6 @@ impl LocationIndex for SqliteLocationIndex {
             );
             return;
         }
-        // S-7's grow-only reservation, layer 2. The second of the two call
-        // sites, as `path_is_storable`'s doc names them.
-        if crate::grow_only_violation(path, self.get(path), Some(hash)) {
-            tracing::warn!(
-                path = %path.escape_debug(),
-                "sqlite location index: refused an overwrite in a grow-only reserved \
-                 subtree (S-7)"
-            );
-            return;
-        }
         let hash_bytes = hash.to_bytes();
         let conn = self.conn.lock().unwrap();
         // ⛔ Was `.expect("sqlite location set failed")`. A store boundary MUST
@@ -233,14 +223,6 @@ impl LocationIndex for SqliteLocationIndex {
     }
 
     fn remove(&self, path: &str) -> Option<Hash> {
-        if crate::grow_only_violation(path, self.get(path), None) {
-            tracing::warn!(
-                path = %path.escape_debug(),
-                "sqlite location index: refused an unbind in a grow-only reserved \
-                 subtree (S-7)"
-            );
-            return None;
-        }
         let conn = self.conn.lock().unwrap();
         // Get the hash before deleting
         let hash = conn

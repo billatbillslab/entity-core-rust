@@ -532,30 +532,13 @@ impl NotifyingLocationIndex {
     }
 
     fn set_impl(&self, path: &str, hash: Hash, context: Option<ExecutionContext>) -> CascadeResult {
-        // ⛔ **S-7's grow-only reservation, layer 1 (caller-facing).**
-        // Refused for EVERY caller — `tree:put`, merge, revision, `unregister`
-        // and any handler that writes — because this is the choke point every
-        // bind passes. A reservation enforced in one handler is a reservation
-        // with four holes. See `grow_only_violation`.
-        if grow_only_violation(path, self.inner.get(path), Some(hash)) {
-            tracing::warn!(
-                path = %path,
-                "refusing to overwrite a grow-only reserved entry (S-7)"
-            );
-            return CascadeResult::rejected(
-                CascadeHalt {
-                    consumer_name: "system".to_string(),
-                    error_code: 403,
-                    wire_code: CODE_PERMISSION_DENIED.to_string(),
-                    error_message: format!(
-                        "{path} is in a grow-only reserved subtree: an entry there is                          never unbound or overwritten (S-7)"
-                    ),
-                    is_error: false,
-                },
-                0,
-            );
-        }
-
+        // ⛔ **S-7's grow-only reservation is DELETED — revision 12 withdrew
+        // it.** Revision 14's S-7 is explicit: *"raw `tree:put` there is
+        // allowed as everywhere, and unbinding a marker restores what it
+        // revoked."* The hazard is named in prose only (A-52), so a caller
+        // whose capability covers `system/capability/revocations/*` can now
+        // unbind a marker through this path. Conformant, and a real loss of an
+        // enforcement point — named in our report, not hidden here.
         if let Err(e) = entity_entity::EntityUri::validate_absolute_path(path) {
             tracing::error!(
                 path = %path,
@@ -736,33 +719,6 @@ impl NotifyingLocationIndex {
         path: &str,
         context: Option<ExecutionContext>,
     ) -> (Option<Hash>, CascadeResult) {
-        // S-7's grow-only reservation, the delete arm. *"deleting a marker
-        // through `tree`, or reverting past it → refused, and the token stays
-        // revoked"* (K-23). Measured red at this seat as
-        // `security.revocation_marker_delete_refused`: a `tree:put` delete of
-        // a marker answered `200`.
-        if grow_only_violation(path, self.inner.get(path), None) {
-            tracing::warn!(
-                path = %path,
-                "refusing to unbind a grow-only reserved entry (S-7)"
-            );
-            return (
-                None,
-                CascadeResult::rejected(
-                    CascadeHalt {
-                        consumer_name: "system".to_string(),
-                        error_code: 403,
-                        wire_code: CODE_PERMISSION_DENIED.to_string(),
-                        error_message: format!(
-                            "{path} is in a grow-only reserved subtree: an entry there is \
-                             never unbound or overwritten (S-7)"
-                        ),
-                        is_error: false,
-                    },
-                    0,
-                ),
-            );
-        }
         if let Err(e) = entity_entity::EntityUri::validate_absolute_path(path) {
             tracing::error!(
                 path = %path,
@@ -1129,75 +1085,33 @@ pub fn path_is_storable(path: &str) -> bool {
         .any(|segment| segment == "." || segment == "..")
 }
 
-/// ⛔ **The grow-only reserved subtrees `[MUST]`** (S-7, post-`0.8.3.25`;
-/// §6.3 gains this one reservation).
-///
-/// *"Markers are written only by revocation; the tree handler refuses, for
-/// **every** caller, a `put` or delete that would unbind or overwrite an entry
-/// under `system/capability/revocations/` (`403 permission_denied`)."* Revision
-/// checkout, revert and merge exclude the subtree, as they exclude
-/// `system/revision/`.
-///
-/// **Why grow-only and not "only the revocation handler writes here".** A
-/// revocation is a fact that only accumulates, and under S-7 markers are the
-/// **sole** revocation authority — so if a marker can be unbound, revocation
-/// becomes reversible by anyone holding a `tree:put` capability on the path,
-/// and the authority the whole item rests on is gone. An ownership rule would
-/// not be enough either: §5.1's old *"revocation is a tree operation:
-/// `put(path, null)`"* was undone by binding the path again, which is the
-/// defect S-7 replaces.
-///
-/// ⚠ **`[ADR-0031]`-shaped trap: the reservation binds every WRITE PATH, not
-/// one handler.** S-7 names five — `tree`, merge, revision, `system/handler`'s
-/// `unregister`, and *"every handler that writes"* — because *"a merge that
-/// writes the index directly does not bypass it"*. That is why this lives at
-/// the index rather than in `core/tree`: a reservation enforced in one handler
-/// is a reservation with four holes, each of which reads as a different
-/// feature.
-/// The reserved prefixes themselves live in `core/hash`
-/// ([`entity_hash::GROW_ONLY_PREFIXES`]) — the one crate every layer that
-/// reads them already depends on. A second copy here would be a subtree
-/// reserved at the index and open in the revocation walk.
-pub use entity_hash::GROW_ONLY_PREFIXES;
-
-/// The reserved prefix `path` falls under, if any.
-///
-/// The match is on the **peer-relative** remainder, so it holds for every
-/// peer's namespace — a path is `/{peer_id}/{relative}` here, and a reservation
-/// keyed on the local peer's id alone would leave every other namespace in the
-/// same tree unprotected. A bare (non-peer-qualified) toolkit key is matched
-/// too, by the same prefix.
-pub fn reserved_grow_only_prefix(path: &str) -> Option<&'static str> {
-    let relative = path.strip_prefix('/').unwrap_or(path);
-    // Skip the peer-id segment if there is one; also try the whole string, for
-    // the toolkit deployment where keys are not peer-qualified.
-    let after_peer = relative.split_once('/').map(|(_, rest)| rest);
-    GROW_ONLY_PREFIXES
-        .iter()
-        .copied()
-        .find(|p| relative.starts_with(p) || after_peer.is_some_and(|rest| rest.starts_with(p)))
-}
-
-/// Would this write unbind or overwrite an entry in a reserved subtree?
-///
-/// `existing` is what is bound now; `incoming` is `None` for a delete. **A
-/// first bind is permitted** — that is what "grow-only" means — and so is a
-/// rebind to the *same* hash, which is a no-op and makes the revocation
-/// handler idempotent rather than self-refusing on a second `revoke` of a
-/// token already revoked.
-pub fn grow_only_violation(path: &str, existing: Option<Hash>, incoming: Option<Hash>) -> bool {
-    if reserved_grow_only_prefix(path).is_none() {
-        return false;
-    }
-    match (existing, incoming) {
-        // Nothing bound: a first write grows the set.
-        (None, _) => false,
-        // A delete, always refused.
-        (Some(_), None) => true,
-        // An overwrite — refused unless it changes nothing.
-        (Some(old), Some(new)) => old != new,
-    }
-}
+// ⛔ **THE GROW-ONLY RESERVATION IS DELETED — revision 12 withdrew it.**
+//
+// Out with it: the `GROW_ONLY_PREFIXES` re-export, `reserved_grow_only_prefix`,
+// `grow_only_violation`, and the guard at all six call sites (layer 1 in
+// `set_impl`/`remove_impl`, layer 2 in the memory and sqlite backends).
+//
+// Revision 14's S-7 says what replaced it, and it is not another mechanism:
+// *"A marker is written by `revoke` under the capability handler's own grant;
+// **raw `tree:put` there is allowed as everywhere**, and unbinding a marker
+// restores what it revoked."* Plus A-52's §6.2 sentence: *"Write authority over
+// `system/capability/revocations/` is authority to restore anything revoked.
+// Grant it as you would grant administration."* **No content check is added to
+// `tree:put`.**
+//
+// ⚠ **This is the one revision-12 deletion that gives up a guard rather than a
+// burden, and both go and this seat routed the hole before arch ruled.** go's
+// `-10-11-a` §4 item 2 named un-revocation by write authority and by revision
+// checkout; arch answered with prose in revision 14. So: a capability covering
+// `system/capability/revocations/*` can now unbind a marker and restore a
+// revoked chain, and a capability covering `system/` can check out a revision
+// from before a revocation. Both are conformant to revision 14. Named in our
+// report; **do not reinstate a reservation here without a ruling**, because a
+// peer that refuses what the cohort admits is the other kind of defect.
+//
+// ⚠ **`path_is_storable`'s §5.4 malformed-path guard is a DIFFERENT check and
+// it stays**, at both layers. It was described in the same doc comment as the
+// reservation and shares its two-layer shape; only the reservation went.
 
 /// The code the reservation refuses with. §3.3's 403 family splits by **whose**
 /// authority failed, and this is neither: it is a reservation that binds every
@@ -1444,23 +1358,6 @@ impl LocationIndex for MemoryLocationIndex {
             );
             return;
         }
-        // ⛔ **S-7's grow-only reservation, layer 2 (the substrate).** Same
-        // two-layer shape as `path_is_storable`, for the same reason and in
-        // the same two call sites: layer 1 is what the *caller* is told
-        // (`403 permission_denied` through the emit pathway), and this is what
-        // makes the operation safe if a future call site writes through `set`
-        // directly — which several handlers do.
-        if grow_only_violation(
-            path,
-            self.paths.read().unwrap().get(path).copied(),
-            Some(hash),
-        ) {
-            tracing::warn!(
-                path = %path.escape_debug(),
-                "location index: refused an overwrite in a grow-only reserved subtree (S-7)"
-            );
-            return;
-        }
         self.paths.write().unwrap().insert(path.to_string(), hash);
     }
 
@@ -1473,13 +1370,6 @@ impl LocationIndex for MemoryLocationIndex {
     }
 
     fn remove(&self, path: &str) -> Option<Hash> {
-        if grow_only_violation(path, self.paths.read().unwrap().get(path).copied(), None) {
-            tracing::warn!(
-                path = %path.escape_debug(),
-                "location index: refused an unbind in a grow-only reserved subtree (S-7)"
-            );
-            return None;
-        }
         self.paths.write().unwrap().remove(path)
     }
 

@@ -324,12 +324,6 @@ pub struct PeerShared {
     /// The §6.5 (b) minted-and-delivered grant ledger — see
     /// [`MintedGrantLedger`].
     pub minted_reentry_grants: Arc<std::sync::Mutex<MintedGrantLedger>>,
-    /// S-9 §7.7 — the bounded cache of revocations for keys with no durable
-    /// authority here. Shared across every `Peer::shared()` snapshot, because
-    /// the retention decision is per-peer: a revocation held for a floor-only
-    /// key must refuse that key on every connection, not on the one that
-    /// delivered it. See [`revocation::BoundedRevocationCache`].
-    pub revocation_cache: Arc<revocation::BoundedRevocationCache>,
     /// Observe-only dispatch hooks registered via `PeerBuilder::with_dispatch_hook`.
     /// Fired in registration order at request-entry (before `handler.handle`)
     /// and request-exit (after the handler returns) per GUIDE-INSPECTABILITY
@@ -420,10 +414,6 @@ pub struct Peer {
     /// happens on the dial task and the supply happens on a spawned dispatch, so
     /// a per-snapshot ledger would record in one place and be read in another.
     minted_reentry_grants: Arc<std::sync::Mutex<MintedGrantLedger>>,
-    /// S-9 §7.7's bounded cache. Shared across every `shared()` snapshot: a
-    /// revocation held for a floor-only key must refuse that key on every
-    /// connection, not on the one that delivered it.
-    revocation_cache: Arc<revocation::BoundedRevocationCache>,
     /// `local/files` handler instance — held so reverse-write can be
     /// wired in `start_engines` and so external callers can register
     /// root mappings.
@@ -525,7 +515,6 @@ impl Peer {
             live_establish: self.live_establish.clone(),
             preserved_requests: self.preserved_requests.clone(),
             minted_reentry_grants: self.minted_reentry_grants.clone(),
-            revocation_cache: self.revocation_cache.clone(),
             dispatch_hooks: self.dispatch_hooks.clone(),
             wire_hooks: self.wire_hooks.clone(),
             last_marker_collect_ms: self.last_marker_collect_ms.clone(),
@@ -1998,52 +1987,24 @@ impl PeerBuilder {
                 "system/validate/dispatch-outbound",
                 &["dispatch"],
             )?;
-            // ⛔ **The two DECLARED SEAMS (core post-0.8.3.25 rev 6 #8, rev 7
-            // R-3).** *"Until a seat builds them, its K-17, K-21 and K-24 are
-            // **not driven**: unit tests are evidence for the seat, and never
-            // satisfaction for the row."*
+            // ⛔ **`system/validate/clock` and `discovery-dial` are DELETED,
+            // handler and bootstrap both** — revision 12 removed them with the
+            // seam rule, and revision 12's §0.4 removed the machinery they
+            // existed to drive: *"the clock machinery and the conformance clock
+            // handler. The only clock the core reads is the verifier's, for a
+            // capability's validity interval (S-8)."* F/R/D, `elapse`,
+            // `discard` and the `F < R` floor are all withdrawn, so `clock` had
+            // nothing left to move and `discovery-dial` had no rule fencing it.
             //
-            // Registered under the same opt-in as the other two, which is what
-            // makes rev 7 R-3's first `[MUST]` hold: with the mode off nothing
-            // under `system/validate/` is registered, so every operation there
-            // answers `404 handler_not_found` — *"the testable form of 'never
-            // in a production build'"*. The second `[MUST]` — a capability the
-            // floor never covers — is enforced at **dispatch**
-            // (`connection.rs::seam_caller_is_operator_chosen`), not by
-            // excluding `system/validate/*` from the floor's grants at mint:
-            // go tried the mint and it *"broke every child delegated from a
-            // floor capability, because a child must inherit every exclude its
-            // parent carries"*.
-            let clock = Arc::new(entity_conformance::ClockSeamHandler::new(&pid));
-            handler_registry.register(clock);
-            bootstrap_handler(
-                &content_store,
-                &notifying_li,
-                &pid,
-                "clock",
-                "system/validate/clock",
-                &["read", "step", "elapse", "discard"],
-            )?;
-            // No dialer is wired yet, so `dial` answers `501` — the honest
-            // *"declared, and this build cannot drive it"*, never a silent
-            // `200`. K-17 is NOT driven here and the report says so.
-            let dial = Arc::new(entity_conformance::DiscoveryDialSeamHandler::new(
-                &pid, None,
-            ));
-            handler_registry.register(dial);
-            bootstrap_handler(
-                &content_store,
-                &notifying_li,
-                &pid,
-                "discovery-dial",
-                "system/validate/discovery-dial",
-                &["dial"],
-            )?;
+            // ⚠ **`echo` and `dispatch-outbound` STAY.** They are
+            // `GUIDE-CONFORMANCE` §7a wire-gate handlers that exercise §6.13(a)
+            // resolve→dispatch and §6.13(b) outbound re-entry — a different
+            // subject from the seam rule, and nothing in revisions 11–14 touches
+            // them. Deleting all four because they share a path prefix is the
+            // error this comment exists to prevent.
             tracing::warn!(
                 "GUIDE-CONFORMANCE §7a handlers ENABLED (system/validate/echo + \
-                 dispatch-outbound + clock + discovery-dial) — test scaffolding; MUST NOT \
-                 be enabled in production: an operation that moves `F` from the wire is a \
-                 remote clock attack (core rev 7 R-3)"
+                 dispatch-outbound) — test scaffolding; MUST NOT be enabled in production"
             );
         }
 
@@ -2247,34 +2208,25 @@ impl PeerBuilder {
                 pid.clone(),
             ));
             emit_dispatcher.register_hook(exclusion_sweep_hook);
-
-            // ⛔ **S-9's configuration tier includes a role assignment (core rev
-            // 9) `[MUST]`.** A role-holding key's revocation is bound and
-            // permanent; left to the evictable cache, an eviction hands the role
-            // back (go's trap T-4, measured at its own seat). Registered here
-            // because core cannot import an extension — and ⚠ **an extension
-            // that keys configuration by a party and does not register is
-            // fail-open**, which is why the predicate lives beside the paths it
-            // parses rather than being re-spelled in core.
-            crate::revocation::register_party_config(
-                "role",
-                entity_role::role_assignment_names_party,
-            );
         }
 
-        // ⛔ **S-9 §7.7 — *"Binding a revocation, or a deny entry without
-        // `before`, ends every session with that key"* `[MUST]`** (rev 4).
+        // ⛔ **S-9's PARTY-CONFIGURATION REGISTRY AND ITS SESSION HOOK ARE
+        // DELETED — revision 12 withdrew S-9** (both the `register_party_config`
+        // call for `role` and `PeerRevocationSessionHook` on the emit
+        // dispatcher).
         //
-        // Registered on the emit dispatcher so it fires from **where every
-        // bind passes**, not only from envelope ingest. go's warning (`-07-c`
-        // §3.4): *"A deny entry the operator writes through `tree:put` ends
-        // sessions too"* — which is the case an ingest-only hook misses, and
-        // the case an operator reaches for when a key is known stolen.
-        emit_dispatcher.register_hook(Arc::new(revocation::PeerRevocationSessionHook::new(
-            pid.clone(),
-            content_store.clone(),
-            remote_state.clone(),
-        )));
+        // ⚠ **Each had a reason that outlives the item, so they are recorded
+        // rather than just removed.** The registry existed because *core cannot
+        // import an extension*, and **an extension that keys configuration by a
+        // party and does not register is fail-open** — so the predicate lived
+        // beside the paths it parses instead of being re-spelled in core. The
+        // hook was registered on the **emit dispatcher** rather than on envelope
+        // ingest, because that is *where every bind passes*: go's `-07-c` §3.4
+        // warned that *"a deny entry the operator writes through `tree:put` ends
+        // sessions too"*, which is exactly the case an ingest-only hook misses
+        // and exactly the case an operator reaches for when a key is known
+        // stolen. **Both shapes are the right answer for the next rule that
+        // needs them.**
 
         // EXTENSION-REGISTRY v1.0 — `system/registry` meta-resolver +
         // `system/registry/local-name` backend. Registered before the §6.9 step-6
@@ -2715,27 +2667,43 @@ impl PeerBuilder {
             h
         };
 
-        // §6.9 step 6: Create handler grants for all registered handlers.
+        // ⛔ **§6.9 step 6 — AND THERE IS NO DEFAULT SELF-GRANT ANY MORE
+        // `[MUST]`** (revision 14's S-15; `entity-core-protocol` `04e2abe`).
         //
-        // The default (no `internal_scope`) is `default_handler_self_grant`, NOT
-        // `wildcard_handler_grant`: since D1 (§5.2 resource dimension on the
-        // in-process path) this grant is the ceiling for everything the handler
-        // sub-dispatches, and the bare-`*` resource form canonicalizes to
-        // `/{local}/*` — which would forbid the peer's own engine from writing
-        // the foreign-namespace subtrees its store legitimately holds (V7 §1.4
-        // Category A). See `default_handler_self_grant` for the full argument.
+        // > *"`grant_scope = manifest.data.requested_scope or
+        // > manifest.data.internal_scope or []`. … Every handler, the peer's
+        // > built-ins included, receives exactly the scope it declares; a
+        // > handler that declares none is the landed pure-functional handler,
+        // > and its serve bound admits nothing. … A grant no one asked for is
+        // > fail-open."*
+        //
+        // So `unrestricted_handler_scope` is deleted and the fallback is `[]`.
+        // ⚠ **The `unwrap_or_default()` below is the whole behaviour change and
+        // it reads like nothing.** Every built-in that needs authority now
+        // declares `internal_scope()`, and every built-in that serves
+        // caller-directed paths declares `max_scope()`; a handler that declares
+        // neither gets an empty grant and an empty serve bound.
+        //
+        // ⚠ **`SDK-OPERATIONS` already required this of every SDK** — *"The SDK
+        // MUST NOT silently default to a wildcard grant — that is the capability
+        // equivalent of running as root"* — so the core has caught up with its
+        // own SDK rule rather than inventing one.
         //
         // Note `create_handler_grant` is install-once (Class I): a peer whose
         // tree already binds `system/capability/grants/{pattern}` keeps the grant
         // it was seeded with. That is deliberate (GUIDE-RESTART-AND-PERSISTENCE
-        // §2.2) — the shape change reaches new peers, not stores minted earlier.
+        // §2.2) — ⚠ **so this change reaches NEW peers only, and an existing
+        // store keeps its wildcard handler grants.** That is a migration fact,
+        // not a conformance one, and go's check set starts fresh peers; it is
+        // named in our report because an operator upgrading in place does not
+        // get the fix.
         let registered_patterns = handler_registry.patterns();
         for pattern in &registered_patterns {
             let bare = entity_entity::EntityUri::strip_peer_prefix(pattern).to_string();
             let scope = handler_registry
                 .get(pattern)
                 .and_then(|h| h.internal_scope())
-                .unwrap_or_else(entity_capability::default_handler_self_grant);
+                .unwrap_or_default();
             create_handler_grant(
                 &bare,
                 scope,
@@ -3071,7 +3039,6 @@ impl PeerBuilder {
             network_handler,
             preserved_requests: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             minted_reentry_grants: Arc::new(std::sync::Mutex::new(MintedGrantLedger::default())),
-            revocation_cache: Arc::new(revocation::BoundedRevocationCache::default()),
             #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
             local_files_handler,
             dispatch_hooks: self.dispatch_hooks,
@@ -4224,7 +4191,6 @@ mod tests {
                 bounds: None,
                 is_external: false,
                 reactive_trigger: false,
-                case_b_revoke: false,
             }
         };
 
@@ -5437,7 +5403,7 @@ mod tests {
             None,
             None,
             connection::DispatchCeiling::Handler(Some(Box::new(token(
-                entity_capability::default_handler_self_grant(),
+                entity_capability::unrestricted_handler_scope(),
             )))),
         );
         let mirrored = default_scope(
@@ -10567,6 +10533,7 @@ mod tests {
         // stand-in that happens to survive.
         let a_real_hello = |kp: Keypair, rid: &str| {
             let hello = entity_protocol::HelloData {
+                skew_ms: None,
                 peer_id: kp.peer_id().to_string(),
                 nonce: vec![11u8; 32],
                 protocols: vec!["entity-core/1.0".to_string()],
@@ -10967,6 +10934,7 @@ mod tests {
         // that the frame is a well-formed hello naming the dialer, twice.
         let build_hello = |nonce: u8| {
             let hello = entity_protocol::HelloData {
+                skew_ms: None,
                 peer_id: dialer.peer_id().as_str().to_string(),
                 nonce: vec![nonce; 32],
                 protocols: vec!["entity-core/1.0".to_string()],
@@ -11126,6 +11094,7 @@ mod tests {
 
         let hello_offering = |versions: &[&str]| {
             let hello = entity_protocol::HelloData {
+                skew_ms: None,
                 peer_id: dialer.peer_id().as_str().to_string(),
                 nonce: vec![11u8; 32],
                 protocols: versions.iter().map(|s| s.to_string()).collect(),
@@ -12610,6 +12579,7 @@ mod tests {
         let fmt = entity_hash::HASH_ALGORITHM_SHA256;
 
         let hello = entity_protocol::HelloData {
+            skew_ms: None,
             peer_id: dialer.peer_id().as_str().to_string(),
             nonce: vec![11u8; 32],
             protocols: entity_protocol::default_advertised_protocols(),
@@ -12812,6 +12782,7 @@ mod tests {
         let fmt = entity_hash::HASH_ALGORITHM_SHA256;
 
         let hello = entity_protocol::HelloData {
+            skew_ms: None,
             peer_id: dialer.peer_id().as_str().to_string(),
             nonce: vec![13u8; 32],
             protocols: entity_protocol::default_advertised_protocols(),

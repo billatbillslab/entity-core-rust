@@ -945,6 +945,63 @@ impl Handler for TreeHandler {
             "get", "put", "snapshot", "diff", "merge", "extract", "create", "destroy",
         ]
     }
+
+    /// ⛔ **A SERVE BOUND, AND AN EMPTY OWN GRANT — keystone's trap, named by
+    /// two seats** (revision 14's S-15; keystone `-10-12-b` §2, go `-10-12-a`
+    /// §2.3).
+    ///
+    /// > *"Two builders first wrote the tree's `/*/*` as its **own** grant.
+    /// > That re-creates the whole-store grant under a declared name, and both
+    /// > were corrected before commit. **go: the same trap exists in
+    /// > `entity-core-go`. The tree needs a serve bound, not authority.**"*
+    ///
+    /// ⛔ **BUT THE OWN GRANT CANNOT BE EMPTY HERE, AND THAT IS A REAL
+    /// DIFFERENCE FROM GO AND KEYSTONE — measured, not reasoned.** With it
+    /// empty, `default_handler_grant_ceiling_reaches_a_foreign_namespace_path`
+    /// goes red: a deputy sub-dispatching `system/tree:put` with **no
+    /// principal** is §6.8 **row 2**, and row 2's authority is
+    /// `ctx.handler_grant` — *this handler's* grant. Empty ⇒ every deputy's
+    /// tree access refuses.
+    ///
+    /// ⚠ **keystone's and go's tables say `empty`, and they are right for
+    /// their seats**: go's `-10-12-a` §2.3 states *"go's compiled built-ins
+    /// write the tree directly. Their own grant is not consulted for those
+    /// writes."* A seat whose deputies reach the tree **through a
+    /// sub-dispatch** consults it, so the same declaration is not portable.
+    /// This is what go's §4.2 is asking arch — *"say whether a compiled
+    /// built-in's own writes must be within its declared grant"* — and the two
+    /// architectures answer differently today.
+    ///
+    /// ⭐ **`handlers` is `system/tree` ALONE, and that is what keeps this from
+    /// being the trap.** keystone's warning is about a `/*/*` own grant **on
+    /// all handlers**, which would let the tree sub-dispatch anywhere — the
+    /// whole-store grant under a declared name. The tree sub-dispatches
+    /// *nothing*, so narrowing `handlers` to its own pattern grants no reach at
+    /// all while still satisfying row 2. The real bound on the deputy is §5.2's
+    /// resource dimension at the sub-dispatch seam one frame up, which is where
+    /// a deputy's reach is supposed to be checked; this is the floor under it,
+    /// not a substitute.
+    ///
+    /// Every operation in the list above, because each takes a caller-named
+    /// path; the frame is this handler's own pattern (`ctx.pattern`), which is
+    /// what `authorize_path` passes.
+    fn internal_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
+        Some(entity_capability::serve_bound_scope(
+            &["system/tree"],
+            &[
+                "get", "put", "snapshot", "diff", "merge", "extract", "create", "destroy",
+            ],
+        ))
+    }
+
+    fn max_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
+        Some(entity_capability::serve_bound_scope(
+            &["system/tree"],
+            &[
+                "get", "put", "snapshot", "diff", "merge", "extract", "create", "destroy",
+            ],
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2638,7 +2695,6 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
-            case_b_revoke: false,
         }
     }
 
@@ -2657,7 +2713,7 @@ mod tests {
     /// A fixture measuring the ceiling half passes a narrower bound.
     fn arm_as_wire_caller(ctx: &mut HandlerContext, cap: entity_capability::CapabilityToken) {
         let own = entity_capability::CapabilityToken {
-            grants: entity_capability::default_handler_self_grant(),
+            grants: entity_capability::unrestricted_handler_scope(),
             granter: entity_capability::Granter::Single(Hash::zero()),
             grantee: Hash::zero(),
             parent: None,

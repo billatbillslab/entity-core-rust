@@ -3319,7 +3319,6 @@ fn clone_ctx_with(parent: &HandlerContext, params: Entity, operation: String) ->
         // chain); a revision inner-op clone carries the parent's value
         // unchanged — neutral, since revision ops are never reactive triggers.
         reactive_trigger: parent.reactive_trigger,
-        case_b_revoke: false,
     }
 }
 
@@ -4524,7 +4523,6 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
-            case_b_revoke: false,
         }
     }
 

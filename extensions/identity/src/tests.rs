@@ -460,7 +460,6 @@ fn build_ctx(
         bounds: None,
         is_external: false,
         reactive_trigger: false,
-        case_b_revoke: false,
         session_peer_id: None,
     }
 }
@@ -833,6 +832,114 @@ async fn create_attestation_embedded_inline_matches_canonical_encoding() {
     assert_eq!(
         embedded, canonical_value,
         "R-6: inline embedded_attestation MUST match AttestationData canonical encoding"
+    );
+}
+
+/// ⛔ **S-15 RULE 1 — `controller_grants` BEYOND THE CONFIGURER'S TOKEN IS
+/// `403 scope_exceeds_authority`** (revision 14's S-15, *Extension mints*:
+/// *"`EXTENSION-IDENTITY` §6.0a (`controller_grants` ⊆ the caller's
+/// capability)"*).
+///
+/// ⚠ **This mint is the one we told go it could not have, and go had it in
+/// another shape.** Its grants arrive as a **params field**, and the only
+/// condition on the controller is a certificate verifying under a quorum
+/// **the caller names** — so on an open-access peer the caller chooses the
+/// grants, the grantee, and the quorum vouching for the grantee. The withdrawn
+/// seam rule fenced the handler-name axis of that; S-15 fences the authority
+/// axis, which was always the one that mattered.
+///
+/// ⚠ **RULES 2 AND 3 ARE DELIBERATELY NOT ASSERTED HERE.** Revision 14: *"
+/// `identity:configure`'s `controller_grants`: **rule 1 only**. Whether rules
+/// 2–3 reach the extension mints is arch §3's open item."* go built rule 1 only
+/// too. A row asserting a `parent` on this cap would pin a reading nobody has
+/// ruled.
+#[tokio::test]
+async fn s15_controller_grants_beyond_the_callers_capability_is_refused() {
+    let mut h = Harness::new();
+    h.add_peer("k1", 10);
+    h.add_peer("k2", 11);
+    h.add_peer("k3", 12);
+    h.add_peer("ctrl", 20);
+    let q_hash = h.add_quorum(&["k1", "k2", "k3"], 2);
+    h.identity_hashes.insert("quorum".into(), q_hash);
+    h.keypairs
+        .insert("quorum".into(), Keypair::from_seed([99u8; 32]));
+    h.add_identity_cert(
+        "quorum",
+        "ctrl",
+        "controller",
+        "public",
+        &["k1", "k2"],
+        None,
+    );
+
+    let handler = h.handler();
+    let pc_path = h.qualify(crate::paths::PATH_PEER_CONFIG);
+    // The caller asks for the WHOLE SPACE as the controller's grants…
+    let wildcard_grant = Value::Map(vec![
+        (
+            text("handlers"),
+            Value::Map(vec![(text("include"), Value::Array(vec![text("*")]))]),
+        ),
+        (
+            text("operations"),
+            Value::Map(vec![(text("include"), Value::Array(vec![text("*")]))]),
+        ),
+        (
+            text("resources"),
+            Value::Map(vec![(text("include"), Value::Array(vec![text("/*/*")]))]),
+        ),
+    ]);
+    let params = to_ecf(&Value::Map(vec![
+        (text("bindings"), Value::Array(vec![])),
+        (
+            text("controller_grants"),
+            Value::Array(vec![wildcard_grant]),
+        ),
+        (
+            text("trusts_quorum"),
+            Value::Bytes(q_hash.to_bytes().to_vec()),
+        ),
+    ]));
+    let mut ctx = build_ctx(&handler, "configure", Some(&pc_path), params);
+
+    // …while holding only `identity:configure` on this peer's own config path.
+    let narrow = entity_capability::CapabilityToken {
+        grants: vec![entity_capability::GrantEntry {
+            readable: true,
+            handlers: entity_capability::PathScope::new(vec!["system/identity".into()]),
+            resources: entity_capability::PathScope::new(vec![pc_path.clone()]),
+            operations: entity_capability::IdScope::new(vec!["configure".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        }],
+        granter: entity_capability::Granter::Single(h.local_identity_hash),
+        grantee: h.local_identity_hash,
+        parent: None,
+        created_at: 0,
+        expires_at: None,
+        not_before: None,
+        delegation_caveats: None,
+    };
+    ctx.principal_capability = Some(narrow.clone());
+    ctx.caller_capability = Some(narrow);
+
+    let result = handler.handle(&ctx).await.expect("handle ok");
+    assert_eq!(
+        result.status, 403,
+        "a caller holding `configure` and nothing else may not name the whole space as \
+         a third party's grants"
+    );
+    let data: Value = ciborium::from_reader(result.result.data.as_slice()).unwrap();
+    let code = data
+        .as_map()
+        .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("code")))
+        .and_then(|(_, v)| v.as_text().map(str::to_string));
+    assert_eq!(
+        code.as_deref(),
+        Some("scope_exceeds_authority"),
+        "S-15's code for a mint that exceeds its caller"
     );
 }
 

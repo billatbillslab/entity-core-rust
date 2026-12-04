@@ -146,6 +146,29 @@ impl PeerContext {
             .unwrap_or_default()
             .as_millis() as u64;
 
+        // ⛔ **AN ABSENT `expires_at` INHERITS THE PARENT'S `[MUST]`** — landed
+        // §5.6, restored by revision 14: *"a link with no `expires_at` under a
+        // parent that has one is refused, as one expiring after its parent
+        // is."*
+        //
+        // ⚠ **This is what §5.6's restoration actually costs, and it is not a
+        // test fixture.** Every SDK caller that passed `None` here was minting
+        // a child under the **handshake connection grant**, which carries
+        // `expires_at` (landed §4.4's `HANDSHAKE_TOKEN_TTL_MS`, or the matched
+        // policy entry's `ttl_ms` under S-6). Revision 5's accept arm made that
+        // legal for nine revisions; revision 14 refuses it, so
+        // `follow(Continuation)`'s standing leg went red — its `tree:extract`
+        // chain was exactly this shape. (go hit the same class on
+        // `rexec_delivered`, from E1 rather than from §5.6.)
+        //
+        // ⭐ **Inheriting is the fix rather than refusing the caller**, because
+        // the caller asked for *no bound of my own*, and under a bounded parent
+        // the honest reading of that is *the parent's*. It is also what S-15
+        // rule 2 does for a mint at a caller's request — *"the peer sets it, the
+        // caller does not"* — so the two rules agree on the shape even though
+        // this mint is the host application's own act and not S-15's subject.
+        let expires_at = expires_at.or(parent_cap_token_expiry(&parent_cap));
+
         let (cap_entity, sig_entity) = entity_capability::mint_reattenuated(
             self.shared
                 .keypair
@@ -281,6 +304,21 @@ impl PeerContext {
 
 fn mint_err_msg(e: &MintError) -> String {
     e.to_string()
+}
+
+/// The `expires_at` on a parent capability ENTITY, or `None` if it carries none
+/// or does not decode.
+///
+/// ⚠ **A parent that does not decode yields `None`, which means the child is
+/// minted with no bound — and that is safe here only because
+/// `mint_reattenuated` refuses an undecodable parent outright.** If that ever
+/// stops being true, this must fail rather than fall through: *cannot tell* is
+/// not *does not apply* (`0.8.2.29` §3.6 rule 4, the same asymmetry as an
+/// unresolvable `peers` exclude).
+fn parent_cap_token_expiry(parent: &Entity) -> Option<u64> {
+    entity_capability::CapabilityToken::from_entity(parent)
+        .ok()
+        .and_then(|t| t.expires_at)
 }
 
 #[cfg(test)]

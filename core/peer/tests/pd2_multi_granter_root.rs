@@ -173,7 +173,7 @@ async fn drive(root: Root) -> Result<(u32, String), ()> {
     // Dimensions 1-3, `peers` **absent** so it cannot reach A on its own. The
     // credential's Dimension-4 relaxation is the whole question.
     let ceiling_token = CapabilityToken {
-        grants: entity_capability::default_handler_self_grant(),
+        grants: entity_capability::unrestricted_handler_scope(),
         granter: Granter::Single(b_identity),
         grantee: b_identity,
         parent: None,

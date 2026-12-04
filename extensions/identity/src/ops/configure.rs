@@ -141,6 +141,54 @@ impl IdentityHandler {
             }
         }
 
+        // ⛔ **S-15 RULE 1 — `controller_grants` ⊆ THE CALLER'S PRESENTED
+        // CAPABILITY `[MUST]`** (revision 14's S-15, *Extension mints*:
+        // *"`EXTENSION-IDENTITY` §6.0a (`controller_grants` ⊆ the caller's
+        // capability)"*).
+        //
+        // ⚠ **This is the mint go cannot have, and we reported that go had it
+        // anyway** — in the other shape. Its grants arrive as a **params
+        // field**, and the only condition on the controller is that its
+        // certificate verifies under a quorum the *caller names*. So on an
+        // open-access peer the caller chooses the grants, the grantee, and the
+        // quorum that vouches for the grantee. The old seam strip fenced the
+        // handler-name axis of that; S-15 fences the authority axis, which is
+        // the one that was always the problem.
+        //
+        // ⚠ **RULES 2 AND 3 ARE NOT BUILT HERE AND THAT IS ARCH'S OPEN ITEM**,
+        // not an omission: revision 14's S-15 says *"`identity:configure`'s
+        // `controller_grants`: **rule 1 only**. Whether rules 2–3 reach the
+        // extension mints is arch §3's open item."* go built rule 1 only, for
+        // the same reason. **If arch rules that they do, this cap gains the
+        // caller's `expires_at` and `parent`** — and a ceremony re-run would
+        // then have to re-mint, which is why it is worth a ruling rather than a
+        // guess.
+        if let Some(presented) = ctx.principal_capability.as_ref() {
+            let probe = entity_capability::CapabilityToken {
+                grants: controller_grants.clone(),
+                granter: entity_capability::Granter::Single(self.identity_hash),
+                grantee: ctx.author.unwrap_or(self.identity_hash),
+                parent: None,
+                created_at: 0,
+                // Rule 1 only, so the probe matches the presented capability's
+                // expiry rather than asserting one: otherwise landed §5.6's
+                // nil-vs-finite rule answers this check instead of scope.
+                expires_at: presented.expires_at,
+                not_before: None,
+                delegation_caveats: None,
+            };
+            if !entity_capability::is_attenuated(&probe, presented, &self.local_peer_id) {
+                return Ok(error(
+                    STATUS_FORBIDDEN,
+                    "scope_exceeds_authority",
+                    "S-15 rule 1: `controller_grants` may not exceed the configurer's \
+                     presented capability. The grants, the grantee and the quorum that \
+                     vouches for the grantee are all the caller's choice, so the caller's \
+                     own authority is the only thing bounding this mint",
+                ));
+            }
+        }
+
         // ---------- Phase 4: issue_local_caps ----------
         // EXTENSION-IDENTITY v3.7 (A.4): MUST issue one local-peer→
         // controller capability per **distinct verified controller**, not

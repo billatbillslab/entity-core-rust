@@ -9,6 +9,7 @@ entity-ecf.workspace = true
 entity-hash.workspace = true
 entity-entity.workspace = true
 entity-store.workspace = true
+entity-capability.workspace = true
 entity-handler.workspace = true
 async-trait.workspace = true
 ciborium.workspace = true

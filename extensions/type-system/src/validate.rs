@@ -460,6 +460,25 @@ impl Handler for TypeHandler {
     fn operations(&self) -> &[&str] {
         &["validate", "compare", "compatible"]
     }
+
+    /// ⛔ **`validate` on any handler — the constraint-dispatch reach**
+    /// (go's `-10-12-a` §2.3 table: *"`system/type` | `validate` on any
+    /// handler | constraint dispatch"*).
+    ///
+    /// This is an **own grant**, not a serve bound: `system/type` *sub-dispatches*
+    /// a constraint handler's `validate`, so it needs authority rather than a
+    /// ceiling.
+    fn internal_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
+        Some(entity_capability::serve_bound_scope(&["*"], &["validate"]))
+    }
+
+    /// And the ceiling for the caller-named type paths it reads.
+    fn max_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
+        Some(entity_capability::serve_bound_scope(
+            &["system/type", "system/tree"],
+            &["get", "validate", "compare", "compatible"],
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------

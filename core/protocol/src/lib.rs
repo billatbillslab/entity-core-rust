@@ -6,7 +6,6 @@
 //! - Dispatch: verify → resolve handler → check permission → dispatch
 
 mod connect;
-mod durable;
 mod response;
 mod verify;
 
@@ -20,24 +19,25 @@ pub use connect::{
     protocols_compatible, AuthenticateData, Connection, ConnectionState, HelloData,
     CONNECT_OPERATIONS, CONNECT_PATH,
 };
-pub use durable::{
-    multi_granter_group_hash, root_grantee_of, seam_chain_allowed, seam_root_allowed_for_token,
-    sorted_signers, OperatorChoices, SignatureLookup, TreeOperatorChoices,
-};
+// ⛔ **The `durable` module is DELETED.** It held the seam gate (revision 11
+// withdrew the rule), `OperatorChoices` / `TreeOperatorChoices` (the
+// *"does this peer hold the root's group, or has it itself signed the root"*
+// predicate, whose only caller was `revoke`'s withdrawal condition), and the
+// held-group helpers `multi_granter_group_hash` / `sorted_signers` /
+// `root_grantee_of`. Revision 12 withdrew withdrawals and the held group, so
+// every one of them lost its last reader in the same revision.
 pub use response::{
     build_error_response, build_error_response_with_marker, build_execute_response,
     build_execute_response_full, build_execute_response_with_included, extract_rejected_marker,
     extract_response_request_id, parse_execute_response, ParsedResponse,
 };
 pub use verify::{
-    capability_path_for_scan, chain_names_key, chain_validity, chain_verifies_rooted_here,
-    check_creator_authority, collect_authority_chain, collect_chain_bundle, decode_execute_fields,
-    is_operator_class_for, is_revoked, revocation_marker_path, verify_capability_chain,
-    verify_capability_chain_structure, verify_request, verify_request_staged,
-    verify_request_with_ctx, withdrawal_path, ChainWalkError, CreatorAuthorityResult,
-    ExecuteFields, LocalPeer, PendingChecks, RevocationView, VerifiedRequest, VerifyContext,
-    MAX_CHAIN_DEPTH, PEER_DENY_PREFIX, PEER_REVOCATIONS_PREFIX, PEER_SUCCESSIONS_PREFIX,
-    REVOCATIONS_PREFIX, WITHDRAWALS_PREFIX,
+    capability_path_for_scan, chain_validity, check_creator_authority, collect_authority_chain,
+    collect_chain_bundle, decode_execute_fields, is_operator_class_for, is_revoked,
+    revocation_marker_path, verify_capability_chain, verify_capability_chain_structure,
+    verify_request, verify_request_staged, verify_request_with_ctx, ChainWalkError,
+    CreatorAuthorityResult, ExecuteFields, LocalPeer, PendingChecks, RevocationView,
+    VerifiedRequest, VerifyContext, MAX_CHAIN_DEPTH, REVOCATIONS_PREFIX,
 };
 
 #[derive(Debug, Error)]
@@ -830,6 +830,7 @@ mod tests {
     #[test]
     fn test_hello_data_roundtrip() {
         let hello = HelloData {
+            skew_ms: None,
             peer_id: "test-peer-123".to_string(),
             nonce: vec![1u8; 32],
             protocols: vec!["entity-core/1.0".to_string()],
@@ -849,6 +850,7 @@ mod tests {
     #[test]
     fn test_hello_data_minimal() {
         let hello = HelloData {
+            skew_ms: None,
             peer_id: "peer1".to_string(),
             nonce: vec![0u8; 16],
             protocols: vec![],
@@ -876,6 +878,7 @@ mod tests {
         let mut conn = Connection::new(local_kp.peer_id());
 
         let remote_hello = HelloData {
+            skew_ms: None,
             peer_id: remote_kp.peer_id().as_str().to_string(),
             nonce: vec![42u8; 32],
             protocols: vec!["entity-core/1.0".to_string()],
@@ -908,6 +911,7 @@ mod tests {
         // two DO have defaults, and leaving them so keeps the fixture honest
         // about which fields carry a floor.
         let remote_hello = HelloData {
+            skew_ms: None,
             peer_id: remote_kp.peer_id().as_str().to_string(),
             nonce: vec![42u8; 32],
             protocols: default_advertised_protocols(),
@@ -1727,6 +1731,7 @@ mod tests {
             );
             self
         }
+        #[allow(dead_code)]
         fn peer_revocation(mut self, key: &Hash) -> Self {
             self.li.insert(
                 format!("/{}/system/peer/revocations/{}", self.pid, key.to_hex()),
@@ -1874,129 +1879,17 @@ mod tests {
         assert!(crate::is_revoked(&selfish.content_hash, &view));
     }
 
-    /// S-9's `any_key_revoked`, reached through the chain walk: *"a chain with
-    /// a link it granted or holds is revoked"* (§7.7's enforcement list).
-    #[test]
-    fn a_revoked_granter_or_grantee_key_revokes_the_chain() {
-        let a = Hash::compute("test", b"A");
-        let b = Hash::compute("test", b"B");
-        let c = Hash::compute("test", b"C");
-        let root = make_cap_entity(a, b, None);
-        let leaf = make_cap_entity(b, c, Some(root.content_hash));
-
-        // Control: nothing revoked.
-        let base = TestView::new("peer-x").put(&root).put(&leaf);
-        assert!(!crate::is_revoked(&leaf.content_hash, &base));
-
-        // The ROOT's granter — an upstream key, two links above the leaf.
-        let granter_revoked = TestView::new("peer-x")
-            .put(&root)
-            .put(&leaf)
-            .peer_revocation(&a);
-        assert!(
-            crate::is_revoked(&leaf.content_hash, &granter_revoked),
-            "a revoked key granted nothing"
-        );
-
-        // The LEAF's grantee — the holder presenting it.
-        let holder_revoked = TestView::new("peer-x")
-            .put(&root)
-            .put(&leaf)
-            .peer_revocation(&c);
-        assert!(
-            crate::is_revoked(&leaf.content_hash, &holder_revoked),
-            "a revoked key holds nothing"
-        );
-    }
-
-    /// ⭐ **A deny entry WITH `before` must not revoke a key outright.**
-    ///
-    /// It applies to links and statements whose `created_at`/`issued_at` is at
-    /// or before it, so it needs a timestamp the chain walk does not have.
-    /// Collapsing the two reads as a stricter implementation and silently
-    /// turns a dated deny entry — the lever for request-minted tokens a
-    /// granter cannot name — into a total revocation.
-    #[test]
-    fn a_dated_deny_entry_is_not_a_total_revocation() {
-        use crate::RevocationView;
-        let key = Hash::compute("test", b"K");
-        let dated = Entity::new(
-            "system/peer/deny",
-            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-                (
-                    entity_ecf::text("peer"),
-                    entity_ecf::Value::Bytes(key.to_bytes().to_vec()),
-                ),
-                (entity_ecf::text("before"), entity_ecf::uinteger(1_000)),
-            ])),
-        )
-        .unwrap();
-        let undated = Entity::new(
-            "system/peer/deny",
-            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
-                entity_ecf::text("peer"),
-                entity_ecf::Value::Bytes(key.to_bytes().to_vec()),
-            )])),
-        )
-        .unwrap();
-
-        let mut view = TestView::new("peer-x").put(&dated);
-        view.li.insert(
-            format!("/peer-x/system/peer/deny/{}", key.to_hex()),
-            dated.content_hash,
-        );
-        assert!(
-            !view.key_revoked(&key),
-            "a deny entry with `before` is NOT a total revocation"
-        );
-        assert!(
-            view.key_denied_before(&key, Some(999)),
-            "a statement before the cut IS denied"
-        );
-        assert!(
-            view.key_denied_before(&key, Some(1_000)),
-            "`at or before it` — the boundary is inclusive"
-        );
-        assert!(
-            !view.key_denied_before(&key, Some(1_001)),
-            "a statement after the cut is not denied by this entry"
-        );
-        assert!(
-            view.key_denied_before(&key, None),
-            "a statement with no timestamp cannot be shown to be after the cut (arch, \
-             rev 4 §10.2)"
-        );
-
-        // And the undated form IS total — the control that shows the split is
-        // on `before`'s presence and not on anything else about the entry.
-        let mut view2 = TestView::new("peer-x").put(&undated);
-        view2.li.insert(
-            format!("/peer-x/system/peer/deny/{}", key.to_hex()),
-            undated.content_hash,
-        );
-        assert!(
-            view2.key_revoked(&key),
-            "a deny entry with no `before` is the `everything` form"
-        );
-    }
-
-    /// S-14 rev 5: *"A peer that holds [a counted succession] treats `from` as
-    /// revoked everywhere S-9 reads."*
-    #[test]
-    fn a_counted_succession_revokes_its_predecessor() {
-        use crate::RevocationView;
-        let key = Hash::compute("test", b"old-key");
-        let mut view = TestView::new("peer-x");
-        assert!(!view.key_revoked(&key), "control");
-        view.li.insert(
-            format!("/peer-x/system/peer/successions/{}", key.to_hex()),
-            Hash::compute("test", b"succession"),
-        );
-        assert!(
-            view.key_revoked(&key),
-            "once the algorithm falls, an unrevoked predecessor is the attacker's"
-        );
-    }
+    // ⛔ **The three S-9 rows are DELETED** — revision 12 withdrew S-9, so a
+    // key's standing is no longer part of `is_revoked`. Out: a revoked
+    // granter/grantee revoking the chain, a dated deny entry not being a total
+    // revocation, and a counted succession revoking its predecessor.
+    //
+    // ⭐ **The dated-deny row's argument is the one worth keeping**, because it
+    // is a shape and not a feature: *collapsing two predicates that read the
+    // same state reads as a stricter implementation and is a silent widening.*
+    // A deny entry with `before` needed the statement's own timestamp; folding
+    // it into the total check would have turned a dated entry into a blanket
+    // one, and every test at `before = ∞` passes under both rules.
 
     #[test]
     fn test_capability_path_for_scan_hits() {

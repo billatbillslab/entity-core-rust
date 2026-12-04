@@ -256,18 +256,118 @@ impl HandlersHandler {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
+        // ⛔ **S-15 — WHAT THIS PEER CREATES BECAUSE A CALLER ASKED IS BOUNDED
+        // BY THE CALLER'S TOKEN, IN SCOPE, TIME AND REVOCATION `[MUST]`**
+        // (revision 14, §6.2's new paragraph *Mints at a caller's request*).
+        //
+        // > *"The confused deputy. An operator grants Alice
+        // > `system/handler:register` on `app/foo` and nothing else. She
+        // > registers a handler whose code she wrote, with any `requested_scope`
+        // > or none; the peer mints the handler a grant — `requested_scope`
+        // > copied and compared with nothing, or, when she declared nothing, the
+        // > default self-grant, the whole local store — and runs her code under
+        // > it. … **A one-hour token leaves a permanent handler, and revoking
+        // > the token leaves the handler running.**"*
+        //
+        // ⚠ **The authority is `principal_capability`, NOT `caller_capability`**
+        // — §6.8 row 1's authority versus attribution. They are equal on an
+        // inbound wire dispatch and nowhere else, and reading the propagated one
+        // as an authority is the defect §6.8 exists to prevent (see
+        // `AGENTS.md`). A `register` with no principal is refused rather than
+        // defaulted: an absent authority has no grants (`0.8.3.17`).
+        // ⛔ **THE PEER'S OWN ACTS ARE EXEMPT, AND S-15 SAYS SO IN ONE
+        // SENTENCE `[MUST]`**: *"The peer's own acts — startup, local
+        // configuration, **the handlers it registers itself** — are not at a
+        // caller's request, carry no `parent`, and are bounded by what they
+        // declare."*
+        //
+        // ⚠ **`ctx.peer_root` is the discriminator, and getting this wrong
+        // refuses the peer's own bootstrap.** A peer-root dispatch is
+        // `Peer::execute` — the process that holds the keypair, acting as
+        // itself — and it carries no principal **by construction**, not by
+        // omission. Without this arm, eight `core/peer` rows failed at
+        // `register` with *"this dispatch carries no principal"*, five of them
+        // rows about *signature validation* that never reached their subject.
+        //
+        // ⚠ **Do NOT widen this to `!ctx.is_external`.** That is one bit over
+        // three dispatch kinds, and `!is_external` answers *true* for an
+        // in-process sub-dispatch too — which would exempt any deputy a caller
+        // steered here. It is the same `RZ-2` shape the tree handler's
+        // `authorize_path` records: `peer_root`, never `!is_external`.
+        let presented = match ctx.principal_capability.as_ref() {
+            Some(p) => Some(p),
+            // The peer registering its own handler: the grant is what the
+            // handler declares, with no `parent` and no inherited expiry.
+            None if ctx.peer_root => None,
+            None => {
+                return Ok(HandlerResult::error(
+                    STATUS_FORBIDDEN,
+                    error_entity(
+                        "capability_denied",
+                        "S-15: a `register` at a caller's request mints a grant bounded by \
+                         the caller's presented capability, and this dispatch carries no \
+                         principal and is not the peer's own act — an absent authority has \
+                         no grants (§6.3, 0.8.3.17)",
+                    ),
+                ));
+            }
+        };
+
+        // **Rule 1 — scope.** What it grants ⊆ what the presented capability
+        // covers. ⚠ The probe carries rule 2's `expires_at` already, because
+        // `is_attenuated` compares the two expiry fields: a probe with
+        // `expires_at: None` under a presented capability that expires is an
+        // infinite child under a finite parent, which landed §5.6 refuses — so
+        // building the probe with the expiry the grant will actually get is the
+        // difference between measuring scope and measuring §5.6. (The same trap
+        // `request` documents at its own probe, and `EXTENSION-ROLE` v1.7 §5.3
+        // names for the RL2 hypothetical.)
+        //
+        // **Rule 2 — time.** *"It carries `expires_at` no later than the
+        // presented capability's; **the peer sets it, the caller does not**. A
+        // presented capability with no `expires_at` imposes none."*
+        let grant_expires_at = presented.and_then(|p| p.expires_at);
         let grant_token = entity_capability::CapabilityToken {
             grants: grant_scope,
             granter: entity_capability::Granter::Single(self.identity_hash),
             grantee: self.identity_hash,
-            // V7 §6.8 attenuation chain: link new grant to the handlers handler's
-            // own grant — runtime chain verification (§5.5) walks back to peer root.
-            parent: ctx.handler_grant_hash,
+            // ⛔ **Rule 3 — `parent` is the PRESENTED CAPABILITY'S hash, not
+            // this handler's own grant.** It was `ctx.handler_grant_hash`, which
+            // rooted the chain at the peer's own bootstrap grant and therefore
+            // survived the caller's token being revoked — *"revoking the token
+            // leaves the handler running"*, which is the half of the confused
+            // deputy that outlives the request.
+            //
+            // ⚠ **`parent` here is NOT a §5.5 link** (keystone §3.3.1): this
+            // grant's granter is the local peer and its parent's grantee is the
+            // caller, so linkage across it would always fail. Dispatch reads it
+            // for validity and revocation only — `load_local_handler_grant` in
+            // `core/peer`, where the K-38/F99 code question is recorded.
+            parent: if presented.is_some() {
+                ctx.capability_hash
+            } else {
+                None
+            },
             created_at: now_ms,
-            expires_at: None,
+            expires_at: grant_expires_at,
             not_before: None,
             delegation_caveats: None,
         };
+        if let Some(presented) = presented {
+            if !entity_capability::is_attenuated(&grant_token, presented, &self.local_peer_id) {
+                return Ok(HandlerResult::error(
+                    STATUS_FORBIDDEN,
+                    error_entity(
+                        "scope_exceeds_authority",
+                        "S-15 rule 1: a handler grant may not exceed the registrant's presented \
+                     capability. §3.6's `requested_scope` is now *(bounded by the \
+                     registrant's presented capability, §6.2)*, and it used to be \
+                     *(attenuated from the peer root capability)* — which compared it with \
+                     nothing a caller held",
+                    ),
+                ));
+            }
+        }
         let grant_entity = match grant_token.to_entity() {
             Ok(e) => e,
             Err(err) => {
@@ -277,6 +377,80 @@ impl HandlersHandler {
                 ))
             }
         };
+
+        // ⛔ **S-10 — THE PRESENTED CHAIN IS PERSISTED, BECAUSE S-15 RULE 3
+        // MAKES A LATER READER NEED IT `[MUST]`** (revision 14's S-10, second
+        // bullet; go `-10-12-a` §2.2: *"The token's chain is persisted so the
+        // reader can answer after the request (S-10)."*).
+        //
+        // > *"**a handler that stores authority for later** persists exactly
+        // > what verifying it later needs — each link, each link's verified
+        // > signature, and the `system/peer` of each granter and grantee — and
+        // > nothing else from `included`, **decided against durable state, not
+        // > the request's view** (`EXTENSION-CONTINUATION`'s `install` is the
+        // > first …)."*
+        //
+        // ⚠ **Without this, rule 3 fails CLOSED on every register and the
+        // symptom is not a capability error.** Dispatch reads the minted
+        // grant's `parent` from durable state; carriage persists nothing
+        // (S-10), so the caller's token is in `included` and nowhere else, and
+        // the parent does not resolve — so `load_local_handler_grant` returns no
+        // grant and **the handler is never dispatched at all** (`403
+        // permission_denied`, §6.6 item 2). Measured: eight `core/peer` rows,
+        // including four that are about *signature* validation and one about an
+        // empty `internal_scope`, all of which stopped reaching their subject.
+        //
+        // ⚠ **This is the write S-15 adds, and it is the one the mint-authority
+        // gate must classify** — `register` persists authority because a caller
+        // asked, which is the same class the gate in
+        // `core/handler/tests/mint_site_authority.rs` exists to catch.
+        {
+            let mut to_persist: Vec<Entity> = Vec::new();
+            if let Some(h) = ctx.capability_hash {
+                // The leaf: prefer the request's view, fall back to anything
+                // already durable (a re-register under the same token).
+                if let Some(e) = ctx.included.get(&h) {
+                    to_persist.push(e.clone());
+                }
+            }
+            // Each ancestor link, plus every `system/peer` and signature the
+            // request carried for them. The chain walk is over `included`
+            // because that is where a presented chain lives.
+            let mut cursor = presented.and_then(|p| p.parent);
+            let mut depth = 0usize;
+            while let Some(h) = cursor {
+                depth += 1;
+                // The §5.5 depth ceiling, spelled locally rather than taking a
+                // dependency on `core/protocol` from an extension: this is a
+                // defensive loop bound, not the normative check (the chain was
+                // already verified at dispatch).
+                if depth > 32 {
+                    break;
+                }
+                let Some(link) = ctx.included.get(&h).cloned() else {
+                    break;
+                };
+                let next = entity_capability::CapabilityToken::from_entity(&link)
+                    .ok()
+                    .and_then(|t| t.parent);
+                to_persist.push(link);
+                cursor = next;
+            }
+            // ⚠ **Signatures and identities are taken by TYPE, not by name.** A
+            // signature is keyed in `included` by its own content hash, which
+            // nothing names, so it cannot be fetched by hash — the same reason
+            // the deleted `chain_verifies_rooted_here` took a `carried` slice.
+            for e in ctx.included.values() {
+                if e.entity_type == "system/signature" || e.entity_type == entity_types::TYPE_PEER {
+                    to_persist.push(e.clone());
+                }
+            }
+            for e in to_persist {
+                if self.content_store.get(&e.content_hash).is_none() {
+                    let _ = self.content_store.put(e);
+                }
+            }
+        }
 
         let mut handler_fields: Vec<(Value, Value)> = vec![(
             Value::Text("interface".into()),
@@ -806,14 +980,48 @@ mod tests {
         // Path-as-resource: resource = system/handler/{pattern}, peer-qualified
         // (mirrors what dispatch does for real EXECUTEs).
         let resource_path = format!("/{}/system/handler/{}", TEST_PID, target_pattern);
+        // ⛔ **S-15 FORCED EVERY REGISTER FIXTURE TO CARRY AN AUTHORITY, and
+        // that change to the fixtures IS part of the finding** (revision 14).
+        // `register` now mints a grant bounded by the caller's **presented
+        // capability**, so a context with no principal is refused — which is
+        // correct, and which no fixture here had to supply before, because the
+        // mint was compared with nothing a caller held.
+        //
+        // The authority is deliberately WIDE (`/*/*`, every handler and
+        // operation) so the rows below keep measuring what they were written
+        // for — pattern derivation, codes, idempotency — and not S-15's bound.
+        // The bound has its own rows.
+        let presented = entity_capability::CapabilityToken {
+            grants: entity_capability::unrestricted_handler_scope(),
+            granter: entity_capability::Granter::Single(Hash::compute("test", b"granter")),
+            grantee: Hash::compute("test", b"author"),
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+        };
+        let presented_hash = presented.to_entity().unwrap().content_hash;
         HandlerContext {
             handler_grant: None,
-            caller_capability: None,
-            // Row-1 defaults for a hand-built context: no principal and no
-            // ceiling, which DENIES at every §6.8 row-1 site. A fixture that
-            // needs row 1 to pass arms both, the way the dispatcher does.
-            principal_capability: None,
-            serve_bound: None,
+            caller_capability: Some(presented.clone()),
+            // §6.8 row 1's authority is the PRINCIPAL; `caller_capability` is
+            // attribution and the two are equal only on an inbound wire
+            // dispatch, which is what this fixture models.
+            principal_capability: Some(presented),
+            serve_bound: Some(entity_capability::ServeBound::for_handler(
+                Some(entity_capability::unrestricted_handler_scope()),
+                &entity_capability::CapabilityToken {
+                    grants: Vec::new(),
+                    granter: entity_capability::Granter::Single(Hash::zero()),
+                    grantee: Hash::zero(),
+                    parent: None,
+                    created_at: 0,
+                    expires_at: None,
+                    not_before: None,
+                    delegation_caveats: None,
+                },
+            )),
             peer_root: false,
             execute: Entity::new(
                 "system/protocol/execute",
@@ -836,12 +1044,12 @@ mod tests {
             execute_fn: None,
             included: HashMap::new(),
             matching_grant: None,
-            capability_hash: None,
+            // S-15 rule 3: `parent` on the minted grant is THIS value.
+            capability_hash: Some(presented_hash),
             handler_grant_hash: Some(Hash::compute("test", b"hgrant")),
             bounds: None,
             is_external: false,
             reactive_trigger: false,
-            case_b_revoke: false,
             session_peer_id: None,
         }
     }
@@ -1154,14 +1362,33 @@ mod tests {
         assert_eq!(data_str(&data, "code"), Some("not_registered".into()));
     }
 
+    /// ⛔ **S-15 RULE 3 MOVED THIS GRANT'S `parent` FROM THE HANDLERS HANDLER'S
+    /// OWN GRANT TO THE CALLER'S PRESENTED CAPABILITY** (revision 14).
+    ///
+    /// The row used to assert `parent == ctx.handler_grant_hash` — *"V7 §6.8
+    /// attenuation chain: new grant.parent = handlers handler grant hash"* —
+    /// which rooted the chain at the peer's own bootstrap grant. That is exactly
+    /// why *"a one-hour token leaves a permanent handler, and **revoking the
+    /// token leaves the handler running**"*: nothing on the chain was the
+    /// caller's, so nothing the caller lost could reach it.
+    ///
+    /// `handler_grant_hash` is still set on the context and is still read — by
+    /// §6.8's own-behalf row — it is just no longer this grant's parent.
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_register_grant_chains_to_handlers_handler_grant() {
-        // V7 §6.8 attenuation chain: new grant.parent = handlers handler grant hash.
+    async fn register_chains_the_grant_to_the_callers_presented_capability() {
         let handler = test_handler();
         let req = build_register_request("app/chain", true, None);
         let mut ctx = ctx_with_params(req, "register", "app/chain");
-        let parent = Hash::compute("test", b"parent-grant");
-        ctx.handler_grant_hash = Some(parent);
+        // The handlers-handler grant hash is deliberately set to something
+        // DIFFERENT from the presented capability's, so the assertion below
+        // cannot pass by the two being equal.
+        let old_parent = Hash::compute("test", b"parent-grant");
+        ctx.handler_grant_hash = Some(old_parent);
+        let presented_hash = ctx.capability_hash.expect("fixture arms row 1");
+        assert_ne!(
+            presented_hash, old_parent,
+            "the fixture must distinguish the two, or this row is vacuous"
+        );
 
         let result = handler.handle(&ctx).await.unwrap();
         assert_eq!(result.status, 200);
@@ -1175,8 +1402,129 @@ mod tests {
         let token = entity_capability::CapabilityToken::from_entity(&grant_ent).unwrap();
         assert_eq!(
             token.parent,
-            Some(parent),
-            "grant chains to handlers handler"
+            Some(presented_hash),
+            "S-15 rule 3: the minted grant records the PRESENTED capability's content \
+             hash as `parent`, so revoking the caller's token revokes what it minted"
+        );
+    }
+
+    /// ⛔ **S-15 RULE 1 — a `register` beyond the caller's token is `403
+    /// scope_exceeds_authority`** (revision 14; K-37's first row).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn register_beyond_the_callers_capability_is_refused() {
+        let handler = test_handler();
+        // The caller holds `app/foo` and nothing else — the confused-deputy
+        // premise, verbatim from S-15's threat line.
+        let narrow = entity_capability::CapabilityToken {
+            grants: vec![GrantEntry {
+                readable: true,
+                handlers: PathScope::new(vec!["system/handler".into()]),
+                resources: PathScope::new(vec![format!("/{TEST_PID}/app/foo")]),
+                operations: IdScope::new(vec!["register".into()]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            }],
+            granter: entity_capability::Granter::Single(Hash::compute("test", b"granter")),
+            grantee: Hash::compute("test", b"author"),
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+        };
+        // …and asks for the whole store.
+        let req = build_register_request("app/foo", true, None);
+        let mut ctx = ctx_with_params(req, "register", "app/foo");
+        ctx.principal_capability = Some(narrow.clone());
+        ctx.caller_capability = Some(narrow);
+
+        let result = handler.handle(&ctx).await.unwrap();
+        assert_eq!(
+            result.status, 403,
+            "a handler grant may not exceed the registrant's token"
+        );
+        let data = decode_data(&result.result).unwrap();
+        assert_eq!(
+            data_str(&data, "code"),
+            Some("scope_exceeds_authority".into()),
+            "S-15 rule 1's code, and it is NOT `capability_denied` — that one is the \
+             dispatch check's, and revision 14 moved `revoke` onto it precisely to keep \
+             the two apart"
+        );
+        assert!(
+            handler
+                .location_index
+                .get(&format!("/{}/system/capability/grants/app/foo", TEST_PID))
+                .is_none(),
+            "and nothing is minted — a refused register leaves no grant"
+        );
+    }
+
+    /// ⛔ **S-15 RULE 2 — the minted grant expires with the caller's token, and
+    /// the PEER sets it** (revision 14; K-37's `_within_caller_is_that_grant`
+    /// row, which *"now also asserts `expires_at` and `parent`"*).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn register_under_an_expiring_token_mints_an_expiring_grant() {
+        let handler = test_handler();
+        let expiry = 1_900_000_000_000u64;
+        let mut presented = entity_capability::CapabilityToken {
+            grants: entity_capability::unrestricted_handler_scope(),
+            granter: entity_capability::Granter::Single(Hash::compute("test", b"granter")),
+            grantee: Hash::compute("test", b"author"),
+            parent: None,
+            created_at: 0,
+            expires_at: Some(expiry),
+            not_before: None,
+            delegation_caveats: None,
+        };
+        let req = build_register_request("app/timed", true, None);
+        let mut ctx = ctx_with_params(req, "register", "app/timed");
+        ctx.capability_hash = Some(presented.to_entity().unwrap().content_hash);
+        ctx.principal_capability = Some(presented.clone());
+        ctx.caller_capability = Some(presented.clone());
+
+        let result = handler.handle(&ctx).await.unwrap();
+        assert_eq!(result.status, 200, "{:?}", result.result);
+        let grant_h = handler
+            .location_index
+            .get(&format!("/{}/system/capability/grants/app/timed", TEST_PID))
+            .unwrap();
+        let token = entity_capability::CapabilityToken::from_entity(
+            &handler.content_store.get(&grant_h).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            token.expires_at,
+            Some(expiry),
+            "S-15 rule 2: `expires_at` is the presented capability's — *the peer sets \
+             it, the caller does not*"
+        );
+
+        // CONTROL: a presented capability with no `expires_at` imposes none.
+        // Without this arm the row above passes for an implementation that
+        // stamps every grant with some expiry.
+        presented.expires_at = None;
+        let req2 = build_register_request("app/untimed", true, None);
+        let mut ctx2 = ctx_with_params(req2, "register", "app/untimed");
+        ctx2.capability_hash = Some(presented.to_entity().unwrap().content_hash);
+        ctx2.principal_capability = Some(presented.clone());
+        ctx2.caller_capability = Some(presented);
+        assert_eq!(handler.handle(&ctx2).await.unwrap().status, 200);
+        let grant_h2 = handler
+            .location_index
+            .get(&format!(
+                "/{}/system/capability/grants/app/untimed",
+                TEST_PID
+            ))
+            .unwrap();
+        let token2 = entity_capability::CapabilityToken::from_entity(
+            &handler.content_store.get(&grant_h2).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            token2.expires_at, None,
+            "control: *a presented capability with no `expires_at` imposes none*"
         );
     }
 

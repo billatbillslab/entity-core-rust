@@ -318,7 +318,7 @@ pub fn owner_self_grant(peer_id: &str) -> Vec<GrantEntry> {
 /// canonicalizes to `/{local}/*` (see [`check_resource_scope`] / `canonicalize`).
 ///
 /// **This is the own-namespace form.** For the §6.9 per-handler self-grant the
-/// peer seeds at init, use [`default_handler_self_grant`] instead: that one is
+/// peer seeds at init, use [`unrestricted_handler_scope`] instead: that one is
 /// the ceiling for a handler's in-process sub-dispatches (§5.2 D1), and a peer's
 /// own store legitimately holds foreign-namespace subtrees (V7 §1.4 Category A),
 /// so confining it to `/{local}/*` forbids the peer's own engine from writing
@@ -337,15 +337,35 @@ pub fn wildcard_handler_grant() -> Vec<GrantEntry> {
     }]
 }
 
-/// Default scope for handlers that do not declare `internal_scope` (§6.2, was
-/// §6.9): all handlers, **all resources**, all operations, and **the local peer
-/// only** — `peers` is deliberately absent.
+/// ⛔ **THE WHOLE LOCAL SPACE — and this is NO LONGER A DEFAULT `[MUST]`**
+/// (revision 14's S-15 deleted the default self-grant and its three rationale
+/// paragraphs).
 ///
-/// Differs from [`wildcard_handler_grant`] in two places. "All resources" is
-/// written in the R-5 cross-namespace peer-wildcard form `/*/*` rather than the
-/// bare `*` — the same distinction, and for the same reason, as
-/// [`debug_open_grants`]. And `peers` is **omitted**, which is not the same as
-/// `*`.
+/// All handlers, all operations, **all resources across every namespace**
+/// (`/*/*`), and `peers` **absent** — which is not `*`.
+///
+/// ⚠ **It was `default_handler_self_grant` and it was what a handler declaring
+/// nothing received.** Revision 14: *"Every handler, the peer's built-ins
+/// included, receives exactly the scope it declares; a handler that declares
+/// none is the landed pure-functional handler, and its serve bound admits
+/// nothing. … **A grant no one asked for is fail-open**, and S-13 made the rest
+/// of this proposal fail-closed."* The function survives the rename because two
+/// kinds of caller legitimately want this shape; **nothing is defaulted to it.**
+///
+/// ⭐ **Caller 1: `system/continuation`, which genuinely needs the whole
+/// space** — and that is landed §5.2 E1's doing, not a shortcut. E1 (`0.8.2.19`)
+/// gates dimensions 1–3 of every **outbound** sub-dispatch on the executing
+/// handler's own grant, and a continuation dispatches whatever its installer
+/// authorized. So under revision 14 the continuation handler must declare
+/// handlers `*`, operations `*`, resources `/*/*`, or **no cross-peer
+/// continuation can run at all**. go hit this as `rexec_delivered` and declares
+/// the same thing with the reason in its manifest (`-10-12-a` §4.1); arch has
+/// not ruled it, and it is the one legitimate whole-space declaration either
+/// seat has.
+///
+/// ⭐ **Caller 2: a test fixture that wants the SERVE BOUND out of the way**, so
+/// a row measures the principal half of §6.8 row 1 rather than the ceiling. A
+/// fixture measuring the ceiling passes a narrower bound.
 ///
 /// **Why `resources` spans namespaces while `peers` does not.** The two
 /// dimensions are orthogonal and bound different things (§6.3). A peer's store
@@ -354,52 +374,18 @@ pub fn wildcard_handler_grant() -> Vec<GrantEntry> {
 /// local write, not a remote reach. The network bound is carried entirely by
 /// `peers`, which is absent here and therefore defaults to
 /// `{include: [local_peer_id]}` — **and is still checked** (§5.2 Dimension 4).
-/// A default-scope handler consequently cannot dispatch at a foreign peer,
+/// A handler on this scope consequently cannot dispatch at a foreign peer,
 /// which is the escalation that matters, while it can still write the mirrors
-/// its own store legitimately holds.
+/// its own store legitimately holds. §6.2 named `peers: ["*"]` here as
+/// *"specifically wrong"* and that paragraph is deleted with the rest, but the
+/// reasoning was right and the field stays absent.
 ///
-/// §6.2 names `peers: ["*"]` here as "specifically wrong" and the one direction
-/// that must not be widened: it authorizes sub-dispatch at *foreign peers'*
-/// handlers under a bootstrap grant nobody minted for that purpose, undoing the
-/// dimension §5.2 Dimension 4 exists to close. We shipped `IdScope::all()` until
-/// arch ruled the question (go's spec-issue `2026-08-23-a`, ruled absent and
-/// folded into §6.2). **This field is now live and it was not when it was
-/// written.** The prior sentence here read *"inert in this tree either way today
-/// — `make_execute_fn` returns at its `is_remote` branch before the ceiling
-/// check, so the path that reaches Dimension 4 always qualifies to the local
-/// peer."* True as written, and it stopped being true at 0.8.2.17, which put a
-/// four-dimension check on the outbound branch (§1.4 PD-2,
-/// `outbound_sub_dispatch_authorized`). So this is the *third* instance of the
-/// same shape in one function's doc comment: an unread field spelled correctly
-/// on the argument that a reader would one day consult it, and then consulted.
-/// The consequence of `peers: None` is now observable — a bootstrap-scope
-/// handler cannot sub-dispatch at a foreign peer on ambient authority, which is
-/// the escalation §6.2 names, and it reaches such a peer only by presenting a
-/// capability that peer minted.
-///
-/// **Why the form matters here and did not before.** §6.9 describes this default
-/// as unrestricted, and until D1 (PROPOSAL-DISPATCH-AUTHORIZATION-FRAME, §5.2
-/// resource dimension) nothing read its `resources` field at all on the
-/// in-process path — `make_execute_fn` ran no capability check of any dimension.
-/// D1 made this grant the **ceiling** for every sub-dispatch a handler performs,
-/// at which point the bare `*` silently narrowed "all resources" to
-/// `/{local}/*`. A peer's own store legitimately holds OTHER peers' subtrees at
-/// their natural universal paths (V7 §1.4 Category A — a cached foreign content
-/// site, a `follow` mirror at `/{them}/app/...`), and those writes are dispatched
-/// by the peer's own engine handlers. Under the bare-`*` ceiling the engine could
-/// not write them: `follow(Continuation)`'s standing leg 403'd at its
-/// `system/tree:merge` step, which is what
-/// `follow_continuation_standing_leg_fires_cross_peer` measures.
-///
-/// This does not blunt D1. D1's teeth are handlers that declare a **narrow**
-/// `internal_scope` (the confused-deputy shape: a deputy granted `app/*` that
-/// sub-dispatches `system/handler:register` at `system/handler/pwn`); those are
-/// unaffected. A handler on the default scope was already omnipotent inside
-/// `/{local}/*`, so restoring the cross-namespace half returns exactly the
-/// authority §6.9 says it has and nothing more — and it is still bounded by the
-/// **local** store: a write into `/{them}/...` here touches this peer's tree, not
-/// theirs (a foreign peer authorizes its own writes through `dispatch_request`).
-pub fn default_handler_self_grant() -> Vec<GrantEntry> {
+/// ⚠ **The bare `*` form would be WRONG here**: it canonicalizes to
+/// `/{local}/*` and excludes exactly the foreign-namespace paths a peer's own
+/// store legitimately holds (V7 §1.4 Category A — a cached foreign content
+/// site, a `follow` mirror at `/{them}/app/...`). Under the bare-`*` form
+/// `follow(Continuation)`'s standing leg 403'd at its `system/tree:merge` step.
+pub fn unrestricted_handler_scope() -> Vec<GrantEntry> {
     vec![GrantEntry {
         readable: true,
         handlers: PathScope::all(),
@@ -411,6 +397,40 @@ pub fn default_handler_self_grant() -> Vec<GrantEntry> {
         // ABSENT, not `*` — §6.2. Absent defaults to `{include: [local_peer_id]}`
         // and is still checked; `*` would authorize dispatch at foreign peers'
         // handlers. See the doc comment above before widening this.
+        peers: None,
+        constraints: None,
+        allowances: None,
+    }]
+}
+
+/// ⛔ **A SERVE BOUND for a handler that authorizes a path its CALLER named**
+/// (§6.3 `serve_bound`; revision 14's S-15 and §5's §6.8 edit).
+///
+/// `handlers` is the **frame** the handler passes to `check_caller_path` — the
+/// handler that owns the operation, which for a tree read reached through
+/// `query`, `history`, `subscription` or `compute` is `system/tree` and not the
+/// reaching handler's own pattern (§6.3, `0.8.2.23`). ⚠ **Getting that wrong
+/// produces a bound that refuses every access while reading as if it were
+/// about resources.**
+///
+/// `resources` is `/*/*` because a serve bound is a **ceiling on what the
+/// handler may serve, not a grant of anything**: the caller's own capability is
+/// the other half of row 1 and is what actually narrows the access. A ceiling
+/// narrower than `/*/*` here would forbid serving the foreign-namespace paths a
+/// peer's own store legitimately holds (V7 §1.4 Category A).
+///
+/// ⭐ **THIS IS THE FUNCTION TO REACH FOR, NOT [`unrestricted_handler_scope`]**,
+/// and the distinction is the trap keystone caught two of its five builders in:
+/// giving `system/tree` a `/*/*` **own grant** re-creates the whole-store grant
+/// under a declared name. *"The tree needs a serve bound, not authority."* A
+/// serve bound is read by `check_caller_path` and authorizes nothing on its own;
+/// an own grant is the authority for a sub-dispatch.
+pub fn serve_bound_scope(handlers: &[&str], operations: &[&str]) -> Vec<GrantEntry> {
+    vec![GrantEntry {
+        readable: true,
+        handlers: PathScope::new(handlers.iter().map(|h| (*h).to_string()).collect()),
+        resources: PathScope::new(vec!["/*/*".into()]),
+        operations: IdScope::new(operations.iter().map(|o| (*o).to_string()).collect()),
         peers: None,
         constraints: None,
         allowances: None,
@@ -502,21 +522,39 @@ impl MultiGranter {
         // audience clauses below are about field semantics and are only
         // meaningful once the set is a set.
         self.validate_shape()?;
-        let Some(audience) = self.audience.as_ref() else {
-            return Err(CapabilityError::Invalid(
-                "multi-granter requires `audience` — the one peer at which the root is \
-                 valid (§3.6, §5.5 M6). Landed §5.5 accepted such a root at every \
-                 constituent that signed it, which is the exposure this field closes"
-                    .into(),
-            ));
-        };
-        if !self.signers.contains(audience) {
-            return Err(CapabilityError::Invalid(
-                "multi-granter `audience` is not a member of `signers` (§3.6). A \
-                 coordinator that could name a non-signer as the audience would make \
-                 the root valid at a peer the group never chose"
-                    .into(),
-            ));
+        // ⛔ **`audience` IS NO LONGER REQUIRED — revision 12 withdrew the
+        // multi-granter `audience`** (*"the multi-granter `audience` (landed M6
+        // stands)"*).
+        //
+        // ⚠ **"Landed M6 stands" does NOT mean the field stands, and reading it
+        // that way cost three red rows.** Landed §5.5 M6 is *"the local peer
+        // MUST be in `signers` AND MUST have signed"* — a rule about the signer
+        // set. The proposal's addition was a **required `audience` field**
+        // naming the one peer at which the root is valid, and that is what
+        // went. go's `multisig.valid_2of3_peer_signed_accepted` builds a valid
+        // 2-of-3 root with **no `audience`** and expects it admitted; requiring
+        // one refused it, and took
+        // `local_listed_not_signed_rejected` and
+        // `multisig_root_forged_local_signature_binds_nothing` down with it,
+        // because both use that root as their positive control.
+        //
+        // ⭐ **Three rows, one cause, and two of them reported it honestly:**
+        // *"positive control not admitted, so the arm cannot discriminate."*
+        // A row that says it cannot tell is worth more than one that says FAIL.
+        //
+        // `audience` stays on the struct and is still **validated when
+        // present** (below): it is a landed optional field, and a root that
+        // names a non-signer is still malformed. What is gone is the
+        // requirement that it be there at all.
+        if let Some(audience) = self.audience.as_ref() {
+            if !self.signers.contains(audience) {
+                return Err(CapabilityError::Invalid(
+                    "multi-granter `audience` is present and is not a member of `signers` \
+                     (§3.6). A coordinator that could name a non-signer as the audience \
+                     would make the root valid at a peer the group never chose"
+                        .into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -2022,6 +2060,63 @@ impl ServeBound {
     /// (`0.8.2.29` §3.6 rule 4): *cannot tell* is not *does not apply*. The
     /// cost is availability — every caller-serving access through that handler
     /// refuses until the manifest is fixed — and never authority.
+    /// ⛔ **The stored manifest's `max_scope` if there is one, else the
+    /// handler's COMPILED declaration, else the own grant** (revision 14: *"it
+    /// ships with the handler's code — for `register`, the stored
+    /// `system/handler`; for a built-in, the peer's own declaration"*).
+    ///
+    /// ⚠ **This exists because [`Self::from_manifest`] alone could not see a
+    /// built-in's bound, and after revision 14 that is no longer a cosmetic
+    /// gap.** With the default self-grant deleted, a built-in whose own grant
+    /// is empty and whose `max_scope` is unreadable has a serve bound that
+    /// admits nothing — so every caller-directed path it serves refuses. That
+    /// is the 56-check failure `entity-core-go` hit after deleting the default
+    /// with its unit suite green (`-10-12-a` §1).
+    ///
+    /// The stored manifest wins when present, because `register` is where a
+    /// caller's declaration lands and S-15 bounds it; the compiled declaration
+    /// is the peer's own and cannot be written from the wire.
+    pub fn from_manifest_or_declared(
+        manifest: Option<&entity_entity::Entity>,
+        declared: Option<Vec<GrantEntry>>,
+        handler_grant: &CapabilityToken,
+    ) -> Self {
+        match Self::manifest_max_scope(manifest) {
+            Some(grants) => Self { grants },
+            None => Self::for_handler(declared, handler_grant),
+        }
+    }
+
+    /// The manifest's `max_scope`, decoded. `Some(empty)` is a real answer —
+    /// *declared and unreadable* — and is distinguished from absent by the
+    /// `Option`, so `from_manifest_or_declared` does not fall back past it.
+    fn manifest_max_scope(manifest: Option<&entity_entity::Entity>) -> Option<Vec<GrantEntry>> {
+        let manifest = manifest?;
+        if manifest.entity_type != entity_types::TYPE_HANDLER {
+            return None;
+        }
+        let declared = ciborium::from_reader::<ciborium::Value, _>(manifest.data.as_slice())
+            .ok()
+            .and_then(|v| {
+                v.as_map().and_then(|m| {
+                    m.iter()
+                        .find(|(k, _)| k.as_text() == Some("max_scope"))
+                        .map(|(_, v)| v.clone())
+                })
+            })?;
+        match declared
+            .as_array()
+            .map(|items| items.iter().map(decode_grant_entry).collect())
+        {
+            Some(Ok(grants)) => Some(grants),
+            // ⛔ **Declared and NOT readable — admits nothing, and does NOT
+            // fall through to the compiled declaration.** See
+            // [`Self::from_manifest`] for the full argument: *cannot tell* is
+            // not *does not apply*.
+            Some(Err(_)) | None => Some(Vec::new()),
+        }
+    }
+
     pub fn from_manifest(
         manifest: Option<&entity_entity::Entity>,
         handler_grant: &CapabilityToken,
@@ -2205,30 +2300,30 @@ fn is_attenuated_inner(
     // Child expiration must not exceed parent's
     if let Some(parent_exp) = parent.expires_at {
         match child.expires_at {
-            // ⭐ **ACCEPTED, and this arm is reversed `[MUST]`** (S-8 rev 5,
-            // ruling Q-13).
+            // ⛔ **REFUSED, and this arm has now been reversed TWICE `[MUST]`**
+            // (revision 14: *"Landed §5.6's nil-vs-finite rule stands
+            // unchanged: a link with no `expires_at` under a parent that has
+            // one is refused, as one expiring after its parent is."*).
             //
-            // > *"**Outside [the `max_delegation_ttl`] caveat, a link with no
-            // > `expires_at` under a parent that has one is accepted** — an
-            // > absent field is not a later value, and the link is dead when
-            // > its parent is, because every link is checked."*
+            // | revision | a child with no `expires_at` under an expiring parent |
+            // |---|---|
+            // | landed §5.6 | **refused** |
+            // | 5 (ruling Q-13) | **accepted** — *"an absent field is not a later value, and the link is dead when its parent is, because every link is checked"* |
+            // | 13 | accepted **outside** `max_delegation_ttl` too, and go's `-10-11-c` §3 told rust, py and keystone to check theirs for it |
+            // | **14** | **refused again**, and go's revision-13 advice is explicitly withdrawn |
             //
-            // The old `return false` read an absent `expires_at` as *infinite,
-            // therefore wider*, which was the right instinct under the old
-            // §5.1 where only the ROOT's marker was consulted — a child
-            // outliving its parent then really was unbounded. S-7 makes
-            // `is_revoked` check **every** link and S-8 makes the validity
-            // predicate run on every link, so the parent's own expiry already
-            // kills the chain: the child cannot outlive it however its own
-            // field reads.
+            // ⚠ **Revision 5's argument was not wrong; it was traded away.**
+            // S-7 does check every link and S-8 does run the predicate on each,
+            // so the parent's own expiry really does kill the chain. Revision 14
+            // keeps the refusal anyway — landed §5.6 is the conservative rule
+            // and the accept arm bought nothing a delegator needed. **The
+            // reasoning being sound is not the same as the rule surviving.**
             //
-            // ⚠ **Refusing it is in arch's *Not taken* list** — *"refusing an
-            // absent `expires_at` under a parent that has one"* — so this is
-            // a filed ruling, not a judgement call. The bound that DOES refuse
-            // it is the `max_delegation_ttl` caveat, in
-            // `check_delegation_caveats`, where an infinite lifetime exceeds
-            // any finite limit.
-            None => {}
+            // ⚠ **We followed go's revision-13 advice before go withdrew it**,
+            // which is the whole argument for building from the proposal rather
+            // than from a relay: this seat had the accept arm from revision 5,
+            // go's `-10-11-c` confirmed it, and revision 14 reverses both.
+            None => return false,
             Some(child_exp) if child_exp > parent_exp => return false,
             _ => {}
         }
@@ -3425,68 +3520,27 @@ pub fn decode_ttl_ms(v: &ciborium::Value) -> Option<u64> {
     u64::try_from(i).ok()
 }
 
-/// The conformance surface §7's seam rule is written about
-/// (`GUIDE-CONFORMANCE` §7a; core post-`0.8.3.25` §7, rev 7 R-3, restated
-/// rev 10).
-pub const SEAMS_PREFIX: &str = "system/validate/";
-
-/// ⛔ **Does this root grant the seams BY NAME?** (§7 rev 10; go's reading (c),
-/// `capability.RootNamesSeams`, routed to arch as `A-R10-1`.)
-///
-/// §7: a seam is authorized *"by a capability covering `system/validate/*`,
-/// which neither the floor (§4.4) nor the `default` entry may cover … The
-/// capability rule is the whole rule."* The gate runs open-access peers, so the
-/// floor is `*` — and `*` covers every handler, the seams included. Of the
-/// three ways to keep the floor off them, this is the one that **reads the
-/// token alone**: no policy lookup at dispatch, and nothing a delegator must
-/// copy down a chain.
-///
-/// ⚠ **A wildcard does not count, and the check is at the ROOT.** A child is a
-/// subset of its parent, so a holder of a `*` floor token can delegate itself a
-/// child naming `system/validate/clock`; only the root says what this peer
-/// issued. [`without_seam_names`] is the other half — it keeps a root this peer
-/// mints from naming a seam unless the operator named the key.
-pub fn root_names_seams(root: &CapabilityToken) -> bool {
-    root.grants.iter().any(|g| {
-        grant_readable(g)
-            && g.handlers
-                .include
-                .iter()
-                .any(|p| p.starts_with(SEAMS_PREFIX))
-    })
-}
-
-/// Grants with every handler include under [`SEAMS_PREFIX`] removed, and an
-/// entry left with no include dropped — the floor's and the `default` entry's
-/// grants as a mint issues them (§7 rev 10).
-///
-/// It **narrows include lists and adds no exclude**, which is the whole reason
-/// this shape and not an `exclude`: go measured the exclude form and withdrew
-/// it, because §5.6 requires a child to inherit every parent exclude, so the
-/// cost lands on every delegator at every client forever (it broke go's own
-/// continuation dispatch chains and 19 check rows). A grant set that names no
-/// seam is returned unchanged.
-pub fn without_seam_names(grants: Vec<GrantEntry>) -> Vec<GrantEntry> {
-    if !grants.iter().any(|g| {
-        g.handlers
-            .include
-            .iter()
-            .any(|p| p.starts_with(SEAMS_PREFIX))
-    }) {
-        return grants;
-    }
-    grants
-        .into_iter()
-        .filter_map(|mut g| {
-            g.handlers.include.retain(|p| !p.starts_with(SEAMS_PREFIX));
-            if g.handlers.include.is_empty() {
-                None
-            } else {
-                Some(g)
-            }
-        })
-        .collect()
-}
+// ⛔ **`SEAMS_PREFIX`, `root_names_seams` and `without_seam_names` are DELETED
+// — revision 11 withdrew the seam rule outright** (`entity-core-protocol`
+// `42ee763`, 2026-10-11): *"a token grants what it grants: the
+// conformance-handler restriction is withdrawn"*. Revision 14 §0.2 states the
+// replacement principle positively — *"nothing here restricts what a token may
+// contain, and nothing here decides by who a party is"* — and S-15 is what
+// bounds a mint instead: not by the handler it names, but by the **caller's
+// presented capability**.
+//
+// ⚠ **Three seats built this rule and two of them wrote parts of it.** Our own
+// `R-10-3` argued for a third clause widening it, go's reading (c) became
+// revision 10 §7, and on 2026-10-10 both seats spent a session closing "doors"
+// in it — each door found, fixed, tested and gated. None of those commits asked
+// whether a test-only operation should be fenced by **who the caller is**. See
+// `docs/agents/memory/SPEC-RULINGS-AND-ROUTING.md` for the ratchet entry; the
+// short form is that cohort agreement was read as evidence and is not.
+//
+// `system/validate/echo` and `system/validate/dispatch-outbound` are unaffected:
+// they are `GUIDE-CONFORMANCE` §7a wire-gate handlers, not the seam rule. The
+// two handlers that existed ONLY for the rule — `system/validate/clock` and
+// `system/validate/discovery-dial` — go with it.
 
 #[derive(Debug, Error)]
 pub enum CapabilityError {
@@ -3635,8 +3689,8 @@ mod tests {
     /// against: an unread field spelled wrong is the exact shape that produced
     /// the `resources` defect the moment D1 made this grant an enforcement input.
     #[test]
-    fn the_default_handler_self_grant_omits_peers_and_spans_namespaces() {
-        let grant = default_handler_self_grant();
+    fn the_unrestricted_handler_scope_omits_peers_and_spans_namespaces() {
+        let grant = unrestricted_handler_scope();
         assert_eq!(grant.len(), 1, "§6.2 describes a single default entry");
         assert!(
             grant[0].peers.is_none(),
@@ -5658,6 +5712,65 @@ mod tests {
     /// Here they are separate by construction: the own grant comes from
     /// `requested_scope`-else-`internal_scope`-else-`[]` and nothing in the
     /// tree reads `max_scope` as a grant.
+    /// ⛔ **AN EMPTY OWN GRANT WITH NO DECLARED BOUND SERVES NOTHING, and
+    /// `absent` is not a representable state here `[MUST]`** (revision 14's
+    /// S-15 and §5's §6.8 edit; go's `-10-12-a` §2.3 asks every seat this by
+    /// name).
+    ///
+    /// > *"A fail-open the deletion would have opened, closed first. go's
+    /// > serve-bound check reads a **nil** bound as 'none populated' and applies
+    /// > no ceiling. That path exists for hand-built test contexts. An empty own
+    /// > grant decodes with nil grants, so a handler declaring nothing would
+    /// > have served everything its caller's token allows: the opposite of
+    /// > revision 14 §5's 'its serve bound admits nothing.' … **rust, py,
+    /// > keystone: if your serve bound distinguishes absent from empty, check
+    /// > which one an empty grant produces.**"*
+    ///
+    /// ⭐ **The answer at this seat is that it CANNOT**, and that is a property
+    /// of the type rather than of a check: [`ServeBound`] holds
+    /// `Vec<GrantEntry>`, not `Option<Vec<GrantEntry>>`, so there is no nil to
+    /// mistake for *no ceiling*. `ctx.serve_bound` is an `Option` one level up
+    /// and its `None` **denies** (`Row1Refusal::NoCeiling`), which is the
+    /// opposite of go's nil arm.
+    ///
+    /// ⚠ **This row is asserted anyway, because "the type makes it impossible"
+    /// is the claim that stops being true quietly.** Someone adding an
+    /// `Option` for a hand-built context — exactly what go's nil arm exists for
+    /// — would reintroduce the fail-open with no test to catch it. The
+    /// enforcement point is this row plus `Row1Refusal::NoCeiling`.
+    #[test]
+    fn an_empty_own_grant_with_no_declared_bound_serves_nothing() {
+        let empty_own = make_token(Vec::new());
+        let bound = ServeBound::for_handler(None, &empty_own);
+        assert!(
+            bound.grants().is_empty(),
+            "an empty own grant with no declared `max_scope` yields a bound with no \
+             entries — not an absent bound, and not a permissive one"
+        );
+        assert!(
+            !check_path_permission(
+                "get",
+                &format!("/{LOCAL_PEER}/app/anything"),
+                &empty_own,
+                "system/tree",
+                LOCAL_PEER,
+                LOCAL_PEER,
+            ),
+            "and nothing matches it: revision 14 §5 — *its serve bound admits nothing, so \
+             it serves no caller-directed path*"
+        );
+
+        // CONTROL: the same empty own grant with a DECLARED bound serves what
+        // the declaration says, which is §6.3's precedence and is what row 4 of
+        // `handler_grant_vector.rs` measures on the wire.
+        let declared = ServeBound::for_handler(Some(wide_get()), &empty_own);
+        assert!(
+            !declared.grants().is_empty(),
+            "control: a declared `max_scope` is the bound regardless of the own grant — \
+             otherwise this row would pass for a seat that always returns empty"
+        );
+    }
+
     #[test]
     fn a_declared_max_scope_is_not_minted_as_the_handlers_own_grant() {
         let own = make_token(wide_get());
@@ -6146,25 +6259,26 @@ mod tests {
              compared exactly, no clock"
         );
 
-        // ⭐ **This assertion is INVERTED `[MUST]`** (S-8 rev 5, ruling Q-13;
-        // §5's removal rule).
+        // ⛔ **THIS ASSERTION HAS NOW BEEN INVERTED TWICE, and the second
+        // inversion puts it back where landed §5.6 had it** (revision 14:
+        // *"Landed §5.6's nil-vs-finite rule stands unchanged"*; go's `-10-12-a`
+        // §2.1 withdraws the revision-13 advice to accept it).
         //
-        // It read `!is_attenuated(..)` for an absent child `expires_at` under
-        // a finite parent, on the reading *absent = infinite = wider*. That
-        // was right under the old §5.1, where only the ROOT's marker was
-        // consulted and a child really could outlive its parent unbounded.
-        // S-7 makes `is_revoked` read **every** link and S-8 runs the validity
-        // predicate on every link, so the parent's own expiry kills the chain
-        // regardless of how the child's field reads: *"an absent field is not
-        // a later value, and the link is dead when its parent is, because
-        // every link is checked."* Arch lists refusing it under *Not taken*.
+        // Revision 5's ruling Q-13 accepted it — *"an absent field is not a
+        // later value, and the link is dead when its parent is, because every
+        // link is checked"* — and that argument is still true. Revision 14
+        // keeps the refusal anyway.
+        //
+        // ⚠ **A row whose verdict has flipped twice should say so rather than
+        // read as a quote from the current text**, which is what this file got
+        // wrong the first time: the comment above presented revision 5's
+        // sentence as settled and cited arch's *Not taken* list, both accurate
+        // on the day and both stale nine revisions later.
         child.expires_at = None;
         assert!(
-            is_attenuated(&child, &parent, LOCAL_PEER),
-            "S-8 rev 5: accepted OUTSIDE a `max_delegation_ttl` caveat. The bound that \
-             still refuses it is that caveat, in `check_delegation_caveats`, where an \
-             infinite lifetime exceeds any finite limit — which is where the test for \
-             it belongs."
+            !is_attenuated(&child, &parent, LOCAL_PEER),
+            "revision 14: a link with no `expires_at` under a parent that has one is \
+             refused, as one expiring after its parent is. Landed §5.6, restored."
         );
     }
 

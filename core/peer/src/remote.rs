@@ -2195,6 +2195,9 @@ pub async fn perform_connect_with_dispatch(
     // from our home format; full key_type accept-set).
     let local_hash_formats = entity_protocol::default_advertised_hash_formats(home_format);
     let hello = entity_protocol::HelloData {
+        // S-8's declared `S` — the same constant the verifier uses, never a
+        // second literal (see `connect.rs`'s responder hello).
+        skew_ms: Some(entity_capability::RECOMMENDED_SKEW_MS),
         peer_id: keypair.peer_id().to_string(),
         nonce: nonce.clone(),
         protocols: vec!["entity-core/1.0".to_string()],

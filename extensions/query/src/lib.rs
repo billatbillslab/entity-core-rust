@@ -677,6 +677,20 @@ impl Handler for QueryHandler {
         &["find", "count"]
     }
 
+    /// ⛔ **The serve bound for step 6b's per-entry filter, which was the
+    /// DEFAULT until revision 14** (S-15; one of the three handlers go's
+    /// `-10-12-a` §2.3 names as having taken its gate down).
+    ///
+    /// Frame `system/tree`, operation `get` — what step 6b passes to
+    /// `check_caller_path` for every candidate path, which is the filter §6.3's
+    /// listing MUST requires.
+    fn max_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
+        Some(entity_capability::serve_bound_scope(
+            &["system/tree"],
+            &["get"],
+        ))
+    }
+
     /// S-13: this handler enforces both of these, and has since QUERY §5.5 —
     /// so under S-13 it has to say so, or every grant carrying one becomes
     /// unusable here. `max_results` bounds a result set; `type_scope` narrows
@@ -903,7 +917,6 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
-            case_b_revoke: false,
             session_peer_id: None,
         }
     }
@@ -1313,7 +1326,7 @@ mod tests {
         // the ceiling admits everything and every row below measures the
         // PRINCIPAL half, which is what they are for.
         let own = entity_capability::CapabilityToken {
-            grants: entity_capability::default_handler_self_grant(),
+            grants: entity_capability::unrestricted_handler_scope(),
             granter: entity_capability::Granter::Single(entity_hash::Hash::zero()),
             grantee: entity_hash::Hash::zero(),
             parent: None,
@@ -1959,7 +1972,6 @@ mod sqlite_handler_tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
-            case_b_revoke: false,
             session_peer_id: None,
         }
     }

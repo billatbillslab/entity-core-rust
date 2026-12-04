@@ -161,7 +161,6 @@ fn build_ctx(
         bounds: None,
         is_external: false,
         reactive_trigger: false,
-        case_b_revoke: false,
         session_peer_id: None,
     }
 }
@@ -180,77 +179,6 @@ fn count_caps(li: &Arc<dyn LocationIndex>, cs: &Arc<dyn ContentStore>, prefix: &
                 .unwrap_or(false)
         })
         .count()
-}
-
-/// A role grant naming a `system/validate/` seam, paired with an ordinary one
-/// — the mixed shape, so *dropped the name* is distinguishable from *dropped
-/// the entry*.
-fn seam_naming_grants() -> Vec<GrantEntry> {
-    vec![
-        shared_template_grant(),
-        GrantEntry {
-            readable: true,
-            handlers: PathScope::new(vec!["system/validate/clock".into()]),
-            // ⚠ **Bare `*`, matching `wildcard_cap`'s own spelling.** `/*/*`
-            // here fails RL2 against this fixture's caller and the row would
-            // then measure the resource canonicalization (bare `*` →
-            // `/{local}/*`) instead of the seam clause — a 403 for the right
-            // reason is still the wrong row.
-            resources: PathScope::new(vec!["*".into()]),
-            operations: IdScope::all(),
-            peers: None,
-            constraints: None,
-            allowances: None,
-        },
-    ]
-}
-
-/// Bind an exact-match `system/capability/policy/{hex}` entry — the operator
-/// naming one key. Only its presence and type matter to the seam rule, so the
-/// body carries nothing but its own `peer_pattern`.
-fn bind_policy_entry(
-    cs: &Arc<dyn ContentStore>,
-    li: &Arc<dyn LocationIndex>,
-    pid: &str,
-    key: &Hash,
-) {
-    let entity = Entity::new(
-        entity_types::TYPE_CAP_POLICY_ENTRY,
-        to_ecf(&Value::Map(vec![(
-            text("peer_pattern"),
-            text(key.to_hex()),
-        )])),
-    )
-    .unwrap();
-    let h = cs.put(entity).unwrap();
-    li.set(
-        &format!("/{}/system/capability/policy/{}", pid, key.to_hex()),
-        h,
-    );
-}
-
-/// The handler includes across every grant on a role-derived token at
-/// `prefix`.
-fn derived_handler_includes(
-    li: &Arc<dyn LocationIndex>,
-    cs: &Arc<dyn ContentStore>,
-    prefix: &str,
-) -> Vec<String> {
-    let entry = li
-        .list(prefix)
-        .into_iter()
-        .find(|e| {
-            cs.get(&e.hash)
-                .map(|ent| ent.entity_type == "system/capability/token")
-                .unwrap_or(false)
-        })
-        .expect("role-derived cap entry");
-    CapabilityToken::from_entity(&cs.get(&entry.hash).unwrap())
-        .unwrap()
-        .grants
-        .iter()
-        .flat_map(|g| g.handlers.include.iter().cloned())
-        .collect()
 }
 
 fn shared_template_grant() -> GrantEntry {
@@ -1865,25 +1793,30 @@ async fn issued_cap_respects_role_ttl_when_shorter_than_caller() {
     );
 }
 
-/// ⭐ **ACCEPTS, and this test is inverted `[MUST]`** (S-8 rev 5, ruling
-/// Q-13; post-`0.8.3.25`'s §5 removal rule).
+/// ⛔ **REFUSES — and this row's verdict has now flipped TWICE** (revision 14:
+/// *"Landed §5.6's nil-vs-finite rule stands unchanged"*).
 ///
-/// It was `is_attenuated_rejects_nil_child_against_finite_parent`, pinning
-/// *"V7 §5.6: nil-child against finite-parent MUST fail"* on the reading
-/// **absent = infinite = wider**. That was right under the old §5.1, where
-/// only the ROOT's marker was consulted and the validity predicate ran on the
-/// leaf — a child outliving its parent really was unbounded then.
+/// | revision | name this row carried | verdict |
+/// |---|---|---|
+/// | landed §5.6 | `is_attenuated_rejects_nil_child_against_finite_parent` | refused |
+/// | 5 (ruling Q-13) | `..._accepts_a_nil_child_expiry_under_a_finite_parent` | accepted |
+/// | **14** | this one | **refused again** |
 ///
-/// S-7 makes `is_revoked` check **every** link and S-8 runs the validity
-/// predicate on every link, so the parent's own expiry kills the chain however
-/// the child's field reads: *"an absent field is not a later value, and the
-/// link is dead when its parent is, because every link is checked."* Arch
-/// lists refusing it under *Not taken*.
+/// Revision 5's argument stands on its facts — S-7 does check every link and
+/// S-8 does run the validity predicate on each, so the parent's own expiry
+/// kills the chain however the child's field reads. Revision 14 keeps landed's
+/// refusal anyway, and go's `-10-12-a` §2.1 explicitly withdraws the
+/// revision-13 advice to accept it.
 ///
-/// ⚠ **The bound that still refuses it is `max_delegation_ttl`**, in
-/// `check_delegation_caveats` — *"under a `max_delegation_ttl` caveat a link
-/// with no `expires_at` is refused"* — which is a different question from
-/// attenuation and is tested where it lives.
+/// ⚠ **The name is deliberately NOT flipped back.** Renaming it a third time
+/// would make the git history unsearchable for the thing that actually matters
+/// here — that this row is a weathervane. The doc table is the record.
+///
+/// ⚠ **`max_delegation_ttl` refuses it too**, in `check_delegation_caveats`,
+/// and that is a different question tested where it lives. Under revision 14
+/// both paths refuse, so a seat could pass this row with only the caveat
+/// implemented — which is why the control below drives plain attenuation with
+/// no caveat present.
 #[test]
 fn is_attenuated_accepts_a_nil_child_expiry_under_a_finite_parent() {
     use entity_capability::is_attenuated;
@@ -1908,9 +1841,10 @@ fn is_attenuated_accepts_a_nil_child_expiry_under_a_finite_parent() {
     let mut child = parent.clone();
     child.expires_at = None;
     assert!(
-        is_attenuated(&child, &parent, "test_peer"),
-        "S-8 rev 5 / Q-13: accepted — every link is checked, so the parent's expiry \
-         kills the chain and an absent child field widens nothing"
+        !is_attenuated(&child, &parent, "test_peer"),
+        "revision 14: landed §5.6's nil-vs-finite rule stands — a link with no \
+         `expires_at` under a parent that has one is refused. No caveat is present on \
+         this fixture, so this is plain attenuation and not `max_delegation_ttl`."
     );
 
     // CONTROL: a child expiry genuinely LATER than the parent's is still a
@@ -2092,134 +2026,16 @@ async fn pr1_assign_role_derived_cap_is_root_cap() {
     }
 }
 
-/// ⛔ **A ROLE-DERIVED ROOT NAMES A SEAM ONLY FOR KEYS THE OPERATOR NAMED**
-/// (§7 rev 10; `entity-core-go`'s door 4, `ROUTING-2026-10-10-a` §2.2).
-///
-/// PR-1 makes a role-derived cap a **root** (`parent: null` — the row above
-/// pins exactly that), and §7 rev 10 admits a seam on a chain whose root names
-/// one. The only authority check on the derivation is RL2: the derived grants
-/// must attenuate the caller's capability — **which a floor `*` does for any
-/// seam**. So on an open-access peer, where `system/role` is a default feature
-/// and `define`/`assign` are advertised, a fresh identity could define a role
-/// naming `system/validate/clock`, assign it to itself, and hold a
-/// peer-signed root naming the seam. `elapse` then `discard` raises `R` past
-/// every deadline, after which the peer mints and signs nothing.
-///
-/// ⚠ **RL2 passing is not the rule passing, and it reads as though it is.**
-/// Every existing row here drives an ordinary grant, where attenuation is the
-/// whole question; the seam clause asks a different one — *who did the
-/// operator name* — and nothing in `assign` asked it.
-///
-/// Mutation: pass the raw `derived_grants` to `derive_and_persist_token`
-/// instead of the choke point's narrowed set. This row goes green-to-red on
-/// the seam name while the control below stays green, which is the pair.
-#[tokio::test]
-async fn a_role_derived_root_names_no_seam_for_keys_no_policy_entry_names() {
-    let (handler, cs, li, pid, identity_hash) = fixture();
-    put_role_definition(
-        &cs,
-        &li,
-        &pid,
-        "group/team-alpha",
-        "member",
-        seam_naming_grants(),
-    );
-    let (alice, alice_seg) = make_assignee(&cs, 0xA7);
-    let assignment_path = format!(
-        "/{}/{}",
-        pid,
-        path_role_assignment("group/team-alpha", &alice_seg, "member")
-    );
-    // The author is the assignee, not this peer: the open-access shape, where
-    // a fresh identity defines a role and assigns it to itself under the
-    // floor's `*`.
-    let result = handler
-        .handle(&build_ctx(
-            "assign",
-            &assignment_path,
-            assign_params("member"),
-            Some(wildcard_cap(alice)),
-            &pid,
-            alice,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(
-        result.status,
-        STATUS_OK,
-        "RL2 passes under a floor `*`: {}",
-        String::from_utf8_lossy(&result.result.data)
-    );
-
-    let prefix = format!(
-        "/{}/{}",
-        pid,
-        prefix_role_derived_peer("group/team-alpha", &alice_seg)
-    );
-    let includes = derived_handler_includes(&li, &cs, &prefix);
-    assert!(
-        !includes
-            .iter()
-            .any(|h| h.starts_with(entity_capability::SEAMS_PREFIX)),
-        "§7 rev 10: neither the floor nor a `default` entry may carry a seam into \
-         a root this peer mints, and a role-derived cap IS a root (PR-1). The \
-         derived token's handler includes were {includes:?}"
-    );
-    assert!(
-        includes.iter().any(|h| h == "system/tree"),
-        "…and the strip is per-NAME: the ordinary grant of the same definition \
-         still derives. Got {includes:?}"
-    );
-
-    // Not this peer's identity — stated so the row cannot pass by the author
-    // having been the peer itself, which is an exempt party.
-    assert_ne!(alice, identity_hash);
-}
-
-/// ⛔ **…and it DOES name one when the operator named both parties** — the
-/// control, without which the row above is satisfied by a derivation that
-/// strips every seam unconditionally, which is a different (and unruled) rule.
-///
-/// Both parties, because the conjunction is the rule: the key whose authority
-/// wrote the grants and the key that will hold them. See
-/// `entity_handler::seam_mint`.
-#[tokio::test]
-async fn a_role_derived_root_keeps_the_seam_for_keys_the_operator_named() {
-    let (handler, cs, li, pid, _identity_hash) = fixture();
-    put_role_definition(&cs, &li, &pid, "group/ops", "oncall", seam_naming_grants());
-    let (bob, bob_seg) = make_assignee(&cs, 0xB7);
-    bind_policy_entry(&cs, &li, &pid, &bob);
-
-    let assignment_path = format!(
-        "/{}/{}",
-        pid,
-        path_role_assignment("group/ops", &bob_seg, "oncall")
-    );
-    let result = handler
-        .handle(&build_ctx(
-            "assign",
-            &assignment_path,
-            assign_params("oncall"),
-            Some(wildcard_cap(bob)),
-            &pid,
-            bob,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(result.status, STATUS_OK);
-
-    let prefix = format!(
-        "/{}/{}",
-        pid,
-        prefix_role_derived_peer("group/ops", &bob_seg)
-    );
-    let includes = derived_handler_includes(&li, &cs, &prefix);
-    assert!(
-        includes.iter().any(|h| h == "system/validate/clock"),
-        "an exact-match policy entry is the operator's decision about this key, \
-         and the operator may put a seam in a role. Got {includes:?}"
-    );
-}
+// ⛔ **The two role-derived seam rows are DELETED** — revision 11 withdrew the
+// seam rule (`entity-core-protocol` `42ee763`). This was go's "door 4"; both
+// seats built it and both deleted it. The authority check on a derivation is
+// RL2 alone again.
+//
+// ⭐ **What the pair demonstrated is worth keeping in words:** the deny row
+// needed the admit twin, because a derivation that stripped every seam
+// *unconditionally* would have satisfied the deny row while implementing a
+// different and unruled rule. Every deny row owes an admit twin — see
+// `docs/agents/memory/TESTING-AND-EVIDENCE.md`.
 
 /// TV-RD-DELEGATE-CHAIN-DEPTH: with PR-1, delegation chains collapse to
 /// depth 2 (delegation cap → role-derived root cap). Depth convention per

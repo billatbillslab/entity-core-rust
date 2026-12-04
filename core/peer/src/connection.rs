@@ -1607,13 +1607,12 @@ pub(crate) fn assemble_inbound_grants(
     } else {
         static_fallback()
     };
-    // ⛔ **§7 rev 10 — THE FLOOR MAY NOT COVER A SEAM, SO A ROOT THIS PEER
-    // MINTS UNDER IT MAY NOT NAME ONE.** A seam name written into the floor (or
-    // into the `default` entry below) is dropped here, so the only entry that
-    // can name one is an entry that names the key. This narrows include lists
-    // and adds no exclude — see `without_seam_names` for why that distinction
-    // is the whole design.
-    grants = entity_capability::without_seam_names(grants);
+    // ⛔ **The floor's seam strip is DELETED — revision 11 withdrew the seam
+    // rule** (`entity-core-protocol` `42ee763`). The floor grants what the
+    // operator's posture says it grants, seam handler names included; nothing
+    // here reads a handler name. What bounds a mint at a caller's request is
+    // S-15, and the handshake mint is not one of those: it is this peer's own
+    // act under its own policy.
     // V7.62 §4.4 policy-table consultation: union the SHOULD floor with
     // any matched `system/capability/policy/{peer_pattern}` entry for
     // the connecting peer. Conditional on the capability handler being
@@ -1634,17 +1633,18 @@ pub(crate) fn assemble_inbound_grants(
             lookup_capability_policy(shared, grantee_hash, remote_peer_id.as_str())
         {
             expires_at = handshake_mint_expiry(now_ms, &matched);
-            let extras = if matched.exact {
-                matched.grants
-            } else {
-                entity_capability::without_seam_names(matched.grants)
-            };
+            // ⛔ **No seam strip and no `exact` branch here any more** —
+            // revision 11 withdrew the rule that made a `default`-matched
+            // entry's grants different from an exact-matched entry's. An entry
+            // grants what it says it grants. `matched.exact` still decides the
+            // **lifetime** above (S-15 / landed §5.6's `ttl_ms`), which is a
+            // different question and the only one left that asks it.
             tracing::debug!(
-                added = extras.len(),
+                added = matched.grants.len(),
                 exact = matched.exact,
                 "§4.4 union: policy entry added grants to initial scope"
             );
-            grants.extend(extras);
+            grants.extend(matched.grants);
         }
     }
     // §3 advertisement discipline: a peer MUST NOT grant authority it does not
@@ -1726,7 +1726,7 @@ fn lifetime_agrees(cached: Option<u64>, due: Option<u64>, now_ms: u64) -> bool {
 
 fn handshake_mint_expiry(now_ms: u64, matched: &MatchedPolicy) -> Option<u64> {
     let own = now_ms + entity_capability::HANDSHAKE_TOKEN_TTL_MS;
-    match (matched.exact, matched.ttl_ms) {
+    let from_ttl = match (matched.exact, matched.ttl_ms) {
         // An entry that names the key: its lifetime, or none.
         (true, Some(ttl)) => Some(now_ms.saturating_add(ttl)),
         (true, None) => None,
@@ -1734,7 +1734,39 @@ fn handshake_mint_expiry(now_ms: u64, matched: &MatchedPolicy) -> Option<u64> {
         // of what the entry allows and what this peer issues.
         (false, Some(ttl)) => Some(own.min(now_ms.saturating_add(ttl))),
         (false, None) => Some(own),
-    }
+    };
+    // ⛔ **THE ENTRY'S OWN `expires_at` DOES NOT BOUND THE HANDSHAKE MINT, and
+    // this is a reading we changed after measuring against go.**
+    //
+    // S-15's `configure` bullet reads *"A mint under an entry (`request`, the
+    // handshake, `renew`) refuses an expired or revoked entry as no entry, and
+    // its token's `expires_at` is no later than the entry's"* — one sentence
+    // whose second clause looks attached to the same three sites. We built it
+    // that way and go's `handshake_token_lifetime_is_the_entry_s` went red:
+    // *"a key named by an entry with no `ttl_ms` got a handshake token expiring
+    // after 86399916 ms; want none."*
+    //
+    // ⭐ **go's reading is the better-supported one, and S-6 is why.** S-6
+    // specifies this mint's lifetime COMPLETELY: *"A token the handshake or
+    // `renew` mints under a policy entry — `default` included — carries that
+    // entry's `ttl_ms` (landed §5.6's rules, `0` included); **absent, no
+    // `expires_at`**."* A complete rule for the handshake leaves S-15's clause
+    // governing `request`, where §6.2's own MIN-of-every-defined-ceiling
+    // construction already lives — and that is where we keep it
+    // (`clamp_mint_expiry`'s fourth argument).
+    //
+    // ⚠ **The two readings are observably different and neither is a typo**:
+    // go's `configure` stamps the entry's `expires_at` from the configuring
+    // token exactly as ours does, so at both seats an entry written over the
+    // wire has one — and only one seat let it shorten a handshake token.
+    // **Routed to arch**: if S-15's clause is meant to reach the handshake, S-6
+    // needs the exception, because as written S-6 is exhaustive.
+    //
+    // ⚠ **A peer that gets this wrong hands out tokens that die early, and the
+    // counterparty sees a renewal storm rather than a refusal** — which is why
+    // it is worth a ruling instead of a shrug.
+    let _ = matched.expires_at;
+    from_ttl
 }
 
 /// The **advertised served-scope** this peer filters its §4.4 assembly
@@ -1866,40 +1898,16 @@ pub(crate) fn build_authenticate_response_envelope(
         .remote_identity_hash
         .ok_or_else(|| PeerError::ConnectionError("remote identity hash not captured".into()))?;
 
-    // ⛔ **S-9 §7.7 step 4 — *"the key is not revoked and not denied → else
-    // 401 `peer_revoked`"* `[MUST]`.**
+    // ⛔ **S-9's `401 peer_revoked` gate at `authenticate` is DELETED** —
+    // revision 12 withdrew S-9 entirely. Revision 14's §1.12 puts it in the
+    // threat model instead, under *Not provided*: *"protection from a stolen
+    // identity key — to whoever dials its `peer_id` or verifies its signatures
+    // the thief IS that peer (P-1 authenticates it), until each counterparty's
+    // operator withdraws what its policy and tokens grant that identity."*
     //
-    // §4.6's step list gains this as its last step, and the position is the
-    // ruling: **after** identity binding, because until step 3 we do not know
-    // *which* key to ask about — step 2 proves possession of the key in
-    // `public_key` and step 3 binds it to the claimed identity. Asking earlier
-    // would be asking about an identity the caller merely asserted.
-    //
-    // ⚠ **The grant is minted a few lines below, so an earlier return here is
-    // the difference between refusing a revoked key and handing it the
-    // floor.** `grantee_hash` is the authored identity hash we just verified,
-    // which is exactly the value a `system/peer/revocation` names.
-    {
-        let local_pid = shared.keypair.peer_id();
-        let view = crate::revocation::PeerRevocationView::new(
-            local_pid.as_str(),
-            shared.content_store.as_ref(),
-            shared.location_index.as_ref(),
-        )
-        .with_cache(&shared.revocation_cache);
-        use entity_protocol::RevocationView;
-        if view.key_revoked(&grantee_hash) {
-            tracing::warn!(
-                peer_id = %remote_peer_id,
-                "S-9: refusing authenticate from a revoked key"
-            );
-            return Err(PeerError::Protocol(
-                entity_protocol::ProtocolError::PeerRevoked(
-                    "the authenticating identity key is revoked or denied (§7.7, §4.6 step 4)",
-                ),
-            ));
-        }
-    }
+    // So `authenticate` asks §4.7's four questions and nothing about the key's
+    // standing. What bounds a stolen key is the operator's policy entry and
+    // `revoke` of the tokens it holds.
 
     // ⛔ **A MINT STAMPS BY THE CLOCK ITS VALIDITY IS JUDGED ON `[MUST]`**
     // (S-8; go's trap T-1, which it hit building rev 9).
@@ -2707,12 +2715,42 @@ pub(crate) async fn dispatch_request(
     let pid_string = shared.keypair.peer_id().as_str().to_string();
     // rev 6 (#13): the frame carries the peer-id AND this peer's own
     // `system/peer` hash — M6 compares `audience` against the hash.
-    let verify_ctx = entity_protocol::VerifyContext::new(entity_protocol::LocalPeer::new(
-        &pid_string,
-        shared.identity_hash,
-    ));
     let store = shared.content_store.clone();
     let li = shared.location_index.clone();
+    // ⛔ **§5.5 M4's count needs the §3.5 INVARIANT POINTER, and the dispatcher
+    // is the only caller that can supply it `[MUST]`.**
+    //
+    // A multi-granter root the **local peer co-signed** carries our signature
+    // at `system/signature/{hex(root)}` under our own namespace, and a client
+    // cannot carry it — so a count reading `included` alone never reaches
+    // `threshold` for exactly the roots this peer helped grant. Measured by
+    // `entity-core-go`'s `multisig.valid_2of3_peer_signed_accepted`, which took
+    // two of its own positive controls down with it.
+    //
+    // ⚠ **It resolves ANY signer's pointer, not only ours.** Narrowing it to
+    // the local identity would read as "the only signature a client cannot
+    // carry is ours" — true today and not a property of the rule; a chain
+    // bundle that omits one co-signer's signature is the same situation and
+    // §3.5 answers it the same way. Both are verified against the signer's key
+    // either way (`peer_data_sig_ok`), so locating one is evidence of nothing
+    // on its own.
+    let sig_store = store.clone();
+    let sig_index = li.clone();
+    let signature_from_pointer = move |target: &entity_hash::Hash,
+                                       signer: &entity_hash::Hash|
+          -> Option<entity_entity::Entity> {
+        let identity = sig_store.get(signer)?;
+        let peer = entity_types::PeerData::from_entity(&identity).ok()?;
+        let signer_pid = peer.canonical_peer_id()?;
+        let h = sig_index.get(&entity_hash::invariant_signature_path(&signer_pid, target))?;
+        sig_store.get(&h)
+    };
+    // rev 6 (#13): the frame carries the peer-id AND this peer's own
+    // `system/peer` hash — M6 compares `audience` against the hash.
+    let verify_ctx = entity_protocol::VerifyContext::new(
+        entity_protocol::LocalPeer::new(&pid_string, shared.identity_hash)
+            .with_signature_lookup(&signature_from_pointer),
+    );
     // Q1 phase (2), the half the first pass missed: the REVOCATION resolver
     // needs the supplied triple too, not just the verification envelope.
     //
@@ -2762,8 +2800,7 @@ pub(crate) async fn dispatch_request(
     // token, and rebinding it undid a revocation.
     let revocation_view =
         crate::revocation::PeerRevocationView::new(&pid_string, store.as_ref(), li.as_ref())
-            .with_included(&included_for_resolve)
-            .with_cache(&shared.revocation_cache);
+            .with_included(&included_for_resolve);
     // Q1 phase (2) — the references-only wielding path.
     //
     // The ruled shape lets an acceptor wield our §6.5 (b) reciprocal grant by
@@ -2887,93 +2924,19 @@ pub(crate) async fn dispatch_request(
             .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
     }
 
-    // ⛔ **S-9 §7.7 — accept any carried `system/peer/revocation` HERE, after
-    // signature ingest and before the author check `[MUST]`.**
+    // ⛔ **BOTH S-9 WIRE SITES ARE DELETED — revision 12 withdrew S-9**: the
+    // carried-`system/peer/revocation` ingest that ran here after signature
+    // ingest and before the author check, and the `403 peer_revoked` on a
+    // request authored by a revoked key.
     //
-    // *"A peer that receives a `system/peer/revocation` — in the `included` of
-    // any envelope, **including one whose request is then refused** —
-    // verifies that its signature's `signer` is `peer` and that it verifies
-    // against that key."* The only party that can speak for a key without a
-    // third party is the key itself, and a self-revocation signed by a thief
-    // can only destroy the key, never extend it — which is what makes
-    // accepting it from any caller safe.
-    //
-    // ⚠ **The position is load-bearing in both directions.** *After* ingest,
-    // because the self-signature is resolved through the §3.5 invariant
-    // pointer that ingest binds (and, under S-10, binds only after verifying).
-    // *Before* the author check below, so a revocation delivered in the same
-    // envelope as the revoked key's own request takes effect on that request.
-    for candidate in envelope.included.values() {
-        if candidate.entity_type != crate::revocation::TYPE_PEER_REVOCATION {
-            continue;
-        }
-        let view = crate::revocation::PeerRevocationView::new(
-            &pid_string,
-            shared.content_store.as_ref(),
-            shared.location_index.as_ref(),
-        )
-        .with_identity(shared.identity_hash)
-        .with_included(&envelope.included)
-        .with_cache(&shared.revocation_cache);
-        let retention = crate::revocation::accept_carried_peer_revocation(
-            candidate,
-            &view,
-            shared.content_store.as_ref(),
-            shared.location_index.as_ref(),
-            &shared.revocation_cache,
-        );
-        if matches!(
-            retention,
-            crate::revocation::RevocationRetention::Bound
-                | crate::revocation::RevocationRetention::Cached
-        ) {
-            if let Some(subject) = crate::revocation::peer_revocation_subject(candidate) {
-                tracing::warn!(
-                    peer = %subject,
-                    retention = ?retention,
-                    "S-9: accepted a carried peer-key revocation"
-                );
-                // *"Binding a revocation … ends every session with that key"*
-                // (rev 4). Fired from here because this is where a revocation
-                // becomes known on the wire path; the `tree:put` path fires it
-                // from the same helper.
-                crate::revocation::end_sessions_with_key(&shared, &subject);
-            }
-        }
-    }
-
-    // ⛔ **S-9 §7.7 — *"a request it authors is 403 `peer_revoked`"* `[MUST]`.**
-    //
-    // The chain walk already refuses a chain whose grantee or granter key is
-    // revoked (`any_key_revoked`), so this arm looks redundant and is not: it
-    // answers the **author's own** key, which is not necessarily any link's
-    // grantee — a case-(b) revoke carries the target as its `capability`, and
-    // a revoked granter authoring one would otherwise be admitted by the
-    // predicate that deliberately skips the target's revocation.
-    {
-        let view = crate::revocation::PeerRevocationView::new(
-            &pid_string,
-            shared.content_store.as_ref(),
-            shared.location_index.as_ref(),
-        )
-        .with_included(&envelope.included)
-        .with_cache(&shared.revocation_cache);
-        use entity_protocol::RevocationView;
-        if view.key_revoked(&verified.author_hash) {
-            tracing::warn!(
-                request_id = %verified.request_id,
-                author = %verified.author_hash,
-                "S-9: refusing a request authored by a revoked key"
-            );
-            return build_error_response(
-                &verified.request_id,
-                STATUS_FORBIDDEN,
-                "peer_revoked",
-                "the author's identity key is revoked or denied (§7.7)",
-            )
-            .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
-        }
-    }
+    // ⚠ **The ingest's POSITION was the interesting part and it is worth
+    // recording once.** It had to sit *after* signature ingest, because the
+    // self-signature resolved through the §3.5 pointer that ingest binds, and
+    // *before* the author check, so a revocation delivered in the same envelope
+    // as the revoked key's own request took effect on that request. Two
+    // orderings, each load-bearing, neither visible from the item's text. **A
+    // rule whose correctness is a position in a sequence needs the position
+    // written down** — that generalizes past S-9 and is why this comment stays.
 
     // Check for deliver_to early for logging purposes
     let has_deliver_to = extract_deliver_to(&envelope.root).is_some();
@@ -3044,32 +3007,28 @@ pub(crate) async fn dispatch_request(
     // see the comment there for why (the oracle's replay shape fails generic
     // verification before ever reaching a post-verification check). The ping
     // move is the same lesson arriving at the neighbouring operation.
-    // ⛔ **S-7 case (b) needs NO capability, so the caller-side scope checks
-    // are SKIPPED for it `[MUST]`.**
+    // ⛔ **The case-(b) bypass of the handler- and operation-scope checks is
+    // DELETED with case (b)** (revision 12). A `revoke` is authorized by an
+    // ordinary capability covering `system/capability:revoke`, whose
+    // `resources` must also cover the marker path it writes (revision 13's
+    // F94, checked in the handler because the target is in `params`).
     //
-    // *"Case (b) needs no capability: it is self-certifying, and a granter can
-    // only shrink authority it conferred."* The `capability` a case-(b) revoke
-    // carries is **the target**, not an authority — it is the link being
-    // revoked. Running the handler-scope or operation-scope check against it
-    // asks whether the revoked link grants `system/capability:revoke`, which it
-    // almost never does, and refuses with `403 capability_denied`.
-    //
-    // ⚠ **This is the half that cannot be seen from inside `verify_request`.**
+    // ⚠ **The lesson the bypass taught is about layers, not about case (b).**
     // Both this seat and `entity-core-go` measured
     // `security.revocation_by_granter_without_revoke_cap` as `403
-    // capability_denied` (go `-07-c` §2), and the symptom is identical whether
-    // the case-(b) predicate was never written or ran correctly and was
-    // overruled one layer up. `verified.case_b_revoke` is the single bit that
-    // carries the verdict across the layer.
-    let handler_authorized = verified.case_b_revoke
-        || verified.capability.grants.iter().any(|grant| {
-            entity_capability::matches_scope(
-                handler_path,
-                &grant.handlers.include,
-                &grant.handlers.exclude,
-                local_pid.as_str(),
-            )
-        });
+    // capability_denied`, and **the symptom is identical whether the predicate
+    // was never written or ran correctly and was overruled one layer up.** A
+    // verdict established in `verify_request` and then re-decided by the
+    // dispatcher needs a bit that crosses the layer, or the lower layer's work
+    // is invisible.
+    let handler_authorized = verified.capability.grants.iter().any(|grant| {
+        entity_capability::matches_scope(
+            handler_path,
+            &grant.handlers.include,
+            &grant.handlers.exclude,
+            local_pid.as_str(),
+        )
+    });
     if !handler_authorized {
         tracing::warn!(
             request_id = %verified.request_id,
@@ -3337,11 +3296,7 @@ pub(crate) async fn dispatch_request(
         ),
         None => None,
     };
-    // The second half of the case-(b) bypass — see the note at
-    // `handler_authorized`. Both checks read `verified.capability`, which in a
-    // case-(b) revoke is the TARGET, so both have to be skipped; skipping one
-    // moves the refusal rather than removing it.
-    if matching_grant.is_none() && !verified.case_b_revoke {
+    if matching_grant.is_none() {
         tracing::warn!(
             request_id = %verified.request_id,
             handler = %resolved_handler_name(&resolved),
@@ -3371,92 +3326,24 @@ pub(crate) async fn dispatch_request(
     // `capability_expired` here and `capability_denied` at a seat that ordered
     // it the other way — go's `authz_expired_out_of_scope_denied`.
     //
-    // ⛔ **Skipped for a case-(b) revoke, and that is S-7's own sentence:**
-    // *"The chain step checks the target's chain by signature and root, and the
-    // author as a granter at or above the target. **It does not check the
-    // target's expiry or revocation.**"* In case (b) `verified.capability` IS
-    // the target, so discharging here would refuse a granter's revoke of an
-    // expired link — the common case — and would make a **repeat** revoke
-    // answer `403 capability_revoked` instead of the idempotent
-    // `revoke-result` the handler is written to return. This seat ran the
-    // revocation half unconditionally until now, which is that defect; it was
-    // invisible because the suite's idempotency row drives case (a), where the
-    // caller's own capability is not the revoked one.
-    if !verified.case_b_revoke {
-        if let Err(e) = pending_checks.discharge(&revocation_view) {
-            return verification_error_response(envelope, &request_id, e);
-        }
+    // ⛔ **No longer skipped for anything** — case (b) is deleted (revision
+    // 12), so there is no request whose `capability` is the revoke *target*
+    // rather than an authority. Every dispatch discharges validity and
+    // revocation here.
+    if let Err(e) = pending_checks.discharge(&revocation_view) {
+        return verification_error_response(envelope, &request_id, e);
     }
 
-    // ⛔ **A SEAM OPERATION IS REACHABLE ONLY ON A CHAIN THE OPERATOR
-    // CONFERRED `[MUST]`** (§7 rev 7 R-3, second bullet, which rev 9 keeps).
+    // ⛔ **THE WIRE-ENTRY SEAM GATE IS DELETED — revision 11 withdrew the rule**
+    // (`entity-core-protocol` `42ee763`: *"a token grants what it grants: the
+    // conformance-handler restriction is withdrawn"*). A `system/validate/`
+    // operation is now authorized *"like any other"* with no second clause: the
+    // four §5.2 dimensions and nothing else. Revision 14 §0.2 is the principle
+    // — *"nothing here decides by who a party is"*.
     //
-    // > *"With the mode on, a seam operation is authorized like any other, by a
-    // > capability covering `system/validate/*`, which **neither the floor
-    // > (§4.4) nor the `default` entry may cover**; the harness holds one from
-    // > the operator. Without it: `403 capability_denied`."*
-    //
-    // And the reason it is a seam-specific rule rather than a scope: `elapse`
-    // then `discard` raises `R`, which never falls, past every deadline, *"after
-    // which the peer mints and signs nothing (`F < R`)"*; `discovery-dial` is an
-    // outbound dial aimed by its caller, the class of `dispatch-outbound`.
-    // Neither may be reachable by a caller the operator did not choose.
-    //
-    // ⛔ **REV 10 DELETED THE CLAUSE THIS GATE USED TO BE PHRASED IN, AND THE
-    // GATE STAYS** (ruling A-33, on this seat's `ARCH-R9-1`). §7 no longer says
-    // *"a caller the operator did not choose"* — the private copy of *chosen*
-    // this call site carried is gone, and what admits a seam now is **the
-    // chain's root naming a `system/validate/` handler**. A wildcard does not
-    // count, which is the whole problem: the gate runs open-access peers, whose
-    // floor is `*`.
-    //
-    // ⚠ **AT DISPATCH, NOT AS AN EXCLUDE, and go paid for the other order.**
-    // Its first fix minted the floor's `*` entry with
-    // `exclude: system/validate/*`, and §5.6 requires a child to inherit every
-    // parent exclude — so the cost landed on every delegator at every client
-    // and every SDK. It broke go's own continuation dispatch chains and 19
-    // check rows. Withdrawn there, never built here.
-    //
-    // ⚠ **This is go's reading (c), and NONE of the three readings is in the
-    // text** — arch owes `A-R10-1`. The configuration half is at the mint
-    // (`without_seam_names`), where this peer decides what a root of its own
-    // may say; this half reads the token alone.
-    //
-    // ⚠ **Measured at this seat by go, with the mode ON**: `clock` and
-    // `discovery-dial` answered `404` (unbuilt), and a **floor** caller reached
-    // `echo`/`dispatch-outbound` and got `501` — authorized, then no such
-    // operation. `501` after authorization is the tell that the gate was absent,
-    // not that the operation was.
-    if entity_entity::EntityUri::strip_peer_prefix(&resolved.pattern)
-        .starts_with(entity_capability::SEAMS_PREFIX)
-        && !verified.case_b_revoke
-    {
-        let conferred = entity_protocol::seam_chain_allowed(&verified.capability_hash, |h| {
-            envelope
-                .included
-                .get(h)
-                .cloned()
-                .or_else(|| shared.content_store.get(h))
-        });
-        if !conferred {
-            tracing::warn!(
-                request_id = %verified.request_id,
-                handler = %resolved.pattern,
-                "a declared seam was reached on a chain whose root names no \
-                 `system/validate/` handler — refusing (§7 rev 10). `elapse` then `discard` \
-                 raises R past every deadline, after which this peer mints and signs nothing"
-            );
-            return build_capability_denied_response(
-                &shared,
-                envelope,
-                &verified.request_id,
-                &verified.author_hash,
-                handler_path,
-                "a `system/validate/*` seam needs a capability whose root names it; neither \
-                 the floor nor the `default` policy entry may cover it (§7 rev 10)",
-            );
-        }
-    }
+    // ⚠ **Do not reinstate this on the argument that `elapse`/`discard` raise
+    // `R` past every deadline.** That machinery is withdrawn too (revision 12
+    // deleted F/R/D), so the hazard the gate was built for no longer exists.
 
     // Extract bounds from the EXECUTE entity (§5.9)
     let bounds = extract_bounds(&envelope.root);
@@ -3478,7 +3365,7 @@ pub(crate) async fn dispatch_request(
     // ceiling for any sub-dispatch this handler performs (D1) — the handler
     // about to run is the deputy.
     let bare_pattern = entity_entity::EntityUri::strip_peer_prefix(&resolved.pattern);
-    let (handler_grant, handler_grant_hash) = load_local_handler_grant(
+    let (handler_grant, handler_grant_hash, grant_refusal) = load_local_handler_grant(
         bare_pattern,
         shared.location_index.as_ref(),
         shared.content_store.as_ref(),
@@ -3536,16 +3423,35 @@ pub(crate) async fn dispatch_request(
             pattern = %resolved.pattern,
             "handler grant missing or invalid — refusing dispatch (§6.8; 0.8.3.13)"
         );
+        // ⛔ **S-15 rule 3's codes reach the wire here, and only here** —
+        // `GrantRefusal::code()` carries K-38's `capability_revoked` /
+        // `capability_expired` for a `parent` failure and §6.8's
+        // `permission_denied` for the structural checks. See `GrantRefusal` for
+        // F99, which is arch's open question about exactly this split.
         return build_error_response(
             &verified.request_id,
             STATUS_FORBIDDEN,
-            "permission_denied",
-            &format!(
-                "the handler at {} has no valid grant at \
-                 system/capability/grants/{{pattern}} — a handler is not \
-                 dispatched without its own authority (§6.8; 0.8.3.13)",
-                resolved.pattern
-            ),
+            grant_refusal.code(),
+            &match grant_refusal {
+                GrantRefusal::Structural => format!(
+                    "the handler at {} has no valid grant at \
+                     system/capability/grants/{{pattern}} — a handler is not \
+                     dispatched without its own authority (§6.8; 0.8.3.13)",
+                    resolved.pattern
+                ),
+                GrantRefusal::ParentRevoked => format!(
+                    "the grant for the handler at {} records the registrant's token as its \
+                     `parent`, and that token is revoked or no longer resolves — revoking \
+                     the caller's token revokes what it minted (S-15 rule 3)",
+                    resolved.pattern
+                ),
+                GrantRefusal::ParentExpired => format!(
+                    "the grant for the handler at {} records the registrant's token as its \
+                     `parent`, and that token is outside its validity interval — a \
+                     one-hour token no longer leaves a permanent handler (S-15 rule 3)",
+                    resolved.pattern
+                ),
+            },
         )
         .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
     }
@@ -3582,7 +3488,6 @@ pub(crate) async fn dispatch_request(
         .capability_hash(verified.capability_hash)
         // S-7 case (b) — the handler needs the verdict to choose between a
         // marker and a withdrawal, and to know it took no capability check.
-        .case_b_revoke(verified.case_b_revoke)
         // PROPOSAL-CONVERGENT-MIRRORING §2.3 D4: this is the inbound wire
         // dispatch entry — receiver-local ops use this signal to refuse
         // cross-peer invocation.
@@ -3600,8 +3505,9 @@ pub(crate) async fn dispatch_request(
         // dispatcher holds the manifest, and *"never absent"* is only true if
         // the same place that proves the grant also publishes the bound — the
         // refusal above guarantees `g` exists, so the bound does too.
-        builder = builder.serve_bound(entity_capability::ServeBound::from_manifest(
+        builder = builder.serve_bound(entity_capability::ServeBound::from_manifest_or_declared(
             resolved.manifest.as_ref(),
+            resolved.handler.as_ref().and_then(|h| h.max_scope()),
             &g,
         ));
         builder = builder.handler_grant(g);
@@ -4741,6 +4647,44 @@ fn handler_grant_path(local_pid: &str, bare_pattern: &str) -> String {
 /// On any check failure, returns `(None, None)` and logs at warn level so
 /// the dispatcher fails closed: entity-native dispatch returns 403, compiled
 /// handlers receive `None` in `HandlerContext.handler_grant`.
+/// ⛔ **K-38's code, when the refusal is the grant's `parent` rather than the
+/// grant itself** (S-15 rule 3).
+///
+/// ⚠ **This exists because §6.8 and K-38 disagree and arch has not ruled —
+/// keystone's F99.** §6.8: *"A grant that fails any check is treated identically
+/// to a missing grant: dispatch MUST return 403 `permission_denied`."* K-38:
+/// after the registering token is revoked the handler's next operation is **403
+/// `capability_revoked`**, and after it expires **403 `capability_expired`**.
+/// Revision 14 carries no §6.8 edit.
+///
+/// go and all five M1 peers follow K-38 for a `parent` failure and keep §6.8's
+/// code for the structural checks; so do we, and go's
+/// `s15_register_token_revoked_handler_refused` is what made the difference
+/// observable — it measured our `permission_denied` and wanted
+/// `capability_revoked`. **The refusal was right and only the code was wrong,
+/// which is the expensive half: every security property held and the only thing
+/// broken was the branch a caller takes.**
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GrantRefusal {
+    /// §6.8's four checks — missing, undecodable, foreign granter, bad
+    /// signature, or the grant's own interval. `permission_denied`.
+    Structural,
+    /// S-15 rule 3: the grant's `parent` is revoked or does not resolve.
+    ParentRevoked,
+    /// S-15 rule 3: the grant's `parent` is outside its validity interval.
+    ParentExpired,
+}
+
+impl GrantRefusal {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Structural => "permission_denied",
+            Self::ParentRevoked => "capability_revoked",
+            Self::ParentExpired => "capability_expired",
+        }
+    }
+}
+
 fn load_local_handler_grant(
     bare_pattern: &str,
     location_index: &dyn entity_store::LocationIndex,
@@ -4752,21 +4696,22 @@ fn load_local_handler_grant(
 ) -> (
     Option<entity_capability::CapabilityToken>,
     Option<entity_hash::Hash>,
+    GrantRefusal,
 ) {
     let grant_path = handler_grant_path(local_pid, bare_pattern);
     let cap_hash = match location_index.get(&grant_path) {
         Some(h) => h,
-        None => return (None, None),
+        None => return (None, None, GrantRefusal::Structural),
     };
     let cap_entity = match content_store.get(&cap_hash) {
         Some(e) => e,
-        None => return (None, None),
+        None => return (None, None, GrantRefusal::Structural),
     };
     let token = match entity_capability::CapabilityToken::from_entity(&cap_entity) {
         Ok(t) => t,
         Err(e) => {
             tracing::warn!(grant_path = %grant_path, error = %e, "handler grant decode failed");
-            return (None, None);
+            return (None, None, GrantRefusal::Structural);
         }
     };
 
@@ -4780,7 +4725,7 @@ fn load_local_handler_grant(
                 grant_path = %grant_path,
                 "handler grant rejected: multi-sig granter on handler self-grant"
             );
-            return (None, None);
+            return (None, None, GrantRefusal::Structural);
         }
     };
     if token_granter_single != local_identity_hash {
@@ -4790,7 +4735,7 @@ fn load_local_handler_grant(
             local = %local_identity_hash,
             "handler grant rejected: granter is not the local peer (§S2)"
         );
-        return (None, None);
+        return (None, None, GrantRefusal::Structural);
     }
 
     // §S2(c): temporal validity — **through S-8's one predicate** (§5.5).
@@ -4814,7 +4759,7 @@ fn load_local_handler_grant(
             f_ms = clocks.f_ms,
             "handler grant rejected: outside its validity interval (§S2, §5.5)"
         );
-        return (None, None);
+        return (None, None, GrantRefusal::Structural);
     }
 
     // §S2(b): signature verification. v7.74 §3.4: the sig is bound at the
@@ -4829,7 +4774,7 @@ fn load_local_handler_grant(
                 grant_path = %grant_path, sig_path = %sig_path,
                 "handler grant rejected: signature missing (§S2)"
             );
-            return (None, None);
+            return (None, None, GrantRefusal::Structural);
         }
     };
     let sig_entity = match content_store.get(&sig_hash) {
@@ -4839,14 +4784,14 @@ fn load_local_handler_grant(
                 grant_path = %grant_path, sig_hash = %sig_hash,
                 "handler grant rejected: signature entity missing from store (§S2)"
             );
-            return (None, None);
+            return (None, None, GrantRefusal::Structural);
         }
     };
     let sig_data = match entity_types::SignatureData::from_entity(&sig_entity) {
         Ok(s) => s,
         Err(e) => {
             tracing::warn!(grant_path = %grant_path, error = %e, "handler grant rejected: signature decode failed (§S2)");
-            return (None, None);
+            return (None, None, GrantRefusal::Structural);
         }
     };
     if sig_data.target != cap_hash {
@@ -4856,7 +4801,7 @@ fn load_local_handler_grant(
             cap_hash = %cap_hash,
             "handler grant rejected: signature does not target this grant (§S2)"
         );
-        return (None, None);
+        return (None, None, GrantRefusal::Structural);
     }
     if sig_data.signer != local_identity_hash {
         tracing::warn!(
@@ -4864,7 +4809,7 @@ fn load_local_handler_grant(
             signer = %sig_data.signer,
             "handler grant rejected: signer is not the local peer (§S2)"
         );
-        return (None, None);
+        return (None, None, GrantRefusal::Structural);
     }
     if entity_crypto::verify_for_key_type(
         local_key_type,
@@ -4878,10 +4823,90 @@ fn load_local_handler_grant(
             grant_path = %grant_path,
             "handler grant rejected: signature verification failed (§S2)"
         );
-        return (None, None);
+        return (None, None, GrantRefusal::Structural);
     }
 
-    (Some(token), Some(cap_hash))
+    // ⛔ **S-15 RULE 3 — DISPATCH READS THE GRANT'S `parent` FROM DURABLE
+    // STATE, BEFORE THE GRANT'S OWN INTERVAL `[MUST]`** (revision 14: *"It
+    // records the presented capability's content hash as `parent`, and whatever
+    // reads it — dispatch reading a handler's grant, a mint reading a policy
+    // entry — checks that link's validity and revocation (S-7, S-8). **Revoking
+    // the caller's token revokes what it minted.**"*).
+    //
+    // > *"Dispatch reads a handler grant's `parent` from durable state, before
+    // > the grant's own interval. Revoked or unresolvable → `403
+    // > capability_revoked`. Expired → `403 capability_expired`."* (go
+    // > `-10-12-a` §2.2, following K-38, as keystone's M1 does.)
+    //
+    // ⚠ **`parent` IS NOT A §5.5 LINK HERE and must not be linkage-checked** —
+    // keystone's §3.3.1, which asks arch to say so in the text: *"A handler
+    // grant's granter is the local peer and its `parent`'s grantee is the
+    // caller, so §5.5 linkage over it would always fail. None of the five runs
+    // linkage there. One sentence (*'`parent` here is not a §5.5 link; no
+    // linkage is checked across it'*) stops the next implementer from 'fixing'
+    // it."* So this reads validity and revocation and nothing else.
+    //
+    // ⚠ **`403 capability_revoked` / `capability_expired` here CONTRADICT
+    // landed §6.8**, which says *"A grant that fails any check is treated
+    // identically to a missing grant: dispatch MUST return 403
+    // `permission_denied`"* — and revision 14 carries no §6.8 edit. That is
+    // keystone's **F99**, open at arch. We follow K-38's codes for a `parent`
+    // failure and keep §6.8's `permission_denied` for the structural checks
+    // above, which is what go and all five M1 peers do. **If arch rules for
+    // §6.8, the two arms below collapse into the `(None, None)` path.**
+    //
+    // ⚠ **Durable state, NOT the request's view.** The caller's token is
+    // persisted by `register` (S-10's *"a handler that stores authority for
+    // later persists exactly what verifying it later needs"*), and reading it
+    // from the request's `included` would let a later caller carry a fresh copy
+    // of a revoked parent and re-animate the handler.
+    if let Some(parent_hash) = token.parent {
+        let view =
+            crate::revocation::PeerRevocationView::new(local_pid, content_store, location_index);
+        match content_store.get(&parent_hash) {
+            None => {
+                tracing::warn!(
+                    grant_path = %grant_path,
+                    parent = %parent_hash,
+                    "handler grant rejected: its `parent` does not resolve from durable \
+                     state — S-15 rule 3, `capability_revoked` (K-38)"
+                );
+                return (None, None, GrantRefusal::ParentRevoked);
+            }
+            Some(parent_entity) => {
+                if entity_protocol::is_revoked(&parent_hash, &view) {
+                    tracing::warn!(
+                        grant_path = %grant_path,
+                        parent = %parent_hash,
+                        "handler grant rejected: its `parent` is revoked — revoking the \
+                         caller's token revokes what it minted (S-15 rule 3)"
+                    );
+                    return (None, None, GrantRefusal::ParentRevoked);
+                }
+                if let Ok(parent_token) =
+                    entity_capability::CapabilityToken::from_entity(&parent_entity)
+                {
+                    let verdict = entity_capability::capability_validity(
+                        parent_token.created_at,
+                        parent_token.not_before,
+                        parent_token.expires_at,
+                        &clocks,
+                    );
+                    if !verdict.is_valid() {
+                        tracing::warn!(
+                            grant_path = %grant_path,
+                            parent = %parent_hash,
+                            "handler grant rejected: its `parent` is outside its validity \
+                             interval — S-15 rule 3 (`capability_expired` under K-38)"
+                        );
+                        return (None, None, GrantRefusal::ParentExpired);
+                    }
+                }
+            }
+        }
+    }
+
+    (Some(token), Some(cap_hash), GrantRefusal::Structural)
 }
 
 /// Who is dispatching, and therefore what bounds §5.2's resource dimension on
@@ -5915,75 +5940,12 @@ pub fn make_execute_fn(
                         ));
                     }
                 }
-                // ⛔ **AND THE SEAM GATE, HERE TOO — §5.2's dimensions are not
-                // it, because `*` passes every one of them** (§7 rev 10;
-                // `entity-core-go`'s door 2, `ROUTING-2026-10-10-a` §2.2).
-                //
-                // The wire-entry gate above reads the **caller's** chain root.
-                // Nothing read anything on this path, and a handler that
-                // declares no `internal_scope` holds
-                // `default_handler_self_grant()` — `handlers: *`, which covers
-                // `system/validate/clock`. So a handler dispatching a URI its
-                // *caller* chose (`continuation`'s installer-supplied `target`,
-                // `compute`'s graph nodes) reached a seam with **200**, with no
-                // token naming a seam anywhere in the request. Measured at this
-                // seat before this block existed:
-                // `rev10_seam_sub_dispatch.rs`.
-                //
-                // The authority a sub-dispatch runs under is the **executing
-                // grant** — §6.8 row 2's *"the executing handler's own grant,
-                // and only that"* — so that is whose root is read.
-                // ⚠ **Not `parent_caller_capability`**: the propagated field is
-                // attribution, and reading it as an authority is the defect
-                // §6.8 exists to prevent. A caller who steered a deputy here
-                // does not get to lend the deputy its own chain.
-                //
-                // ⚠ **`PeerRoot` is exempt and that is deliberate** — it is
-                // `Peer::execute`, the process that holds the keypair, which
-                // §5.2's check above already answers `true` for. The seam rule
-                // bounds *"a caller the operator did not choose"*; the
-                // operator's own process is not one. Pinned by
-                // `the_peer_dispatching_as_itself_still_reaches_its_own_seam`.
-                //
-                // ⚠ **§7a.1's narrow grant is why the rule is *the root names
-                // it* and not *no sub-dispatch reaches a seam***:
-                // `dispatch-outbound`'s `internal_scope` names
-                // `system/validate/echo`, `create_handler_grant` mints that as
-                // a root, and so it keeps the one seam it was built to reach
-                // while every `*` grant reaches none.
-                if entity_entity::EntityUri::strip_peer_prefix(&resolved.pattern)
-                    .starts_with(entity_capability::SEAMS_PREFIX)
-                {
-                    let conferred = match ceiling {
-                        DispatchCeiling::PeerRoot => true,
-                        DispatchCeiling::Handler(Some(ref grant)) => {
-                            entity_protocol::seam_root_allowed_for_token(grant, |h| {
-                                included
-                                    .get(h)
-                                    .cloned()
-                                    .or_else(|| shared.content_store.get(h))
-                            })
-                        }
-                        DispatchCeiling::Handler(None) => false,
-                    };
-                    if !conferred {
-                        tracing::warn!(
-                            handler_path = %qualified,
-                            operation = %operation,
-                            "sub-dispatch denied: a declared seam was reached on an \
-                             executing grant whose root names no `system/validate/` \
-                             handler (§7 rev 10). A wildcard does not count"
-                        );
-                        return Ok(entity_handler::HandlerResult::error(
-                            STATUS_FORBIDDEN,
-                            make_error_response_entity(
-                                "capability_denied",
-                                "a `system/validate/*` seam needs an authority whose root \
-                                 names it; a handler's wildcard self-grant does not (§7 rev 10)",
-                            ),
-                        ));
-                    }
-                }
+                // ⛔ **The sub-dispatch seam gate is DELETED with the rule**
+                // (revision 11). This was go's "door 2" and ours; both seats
+                // built it, and revision 11 withdrew the premise eleven days
+                // later. §5.2's four dimensions are the whole check on this
+                // path again.
+
                 // Ruling 9 / F1: `{step_index}` is the originating request ID,
                 // and a CONSTANT SENTINEL IS NOT CONFORMANT. This default was
                 // the literal `"internal"`, so every handler-to-handler
@@ -6018,7 +5980,7 @@ pub fn make_execute_fn(
                 // deputy for anything IT sub-dispatches, so this is the §5.2
                 // resource ceiling one level down (D1).
                 let child_bare = entity_entity::EntityUri::strip_peer_prefix(&resolved.pattern);
-                let (child_handler_grant, child_grant_hash) = load_local_handler_grant(
+                let (child_handler_grant, child_grant_hash, _) = load_local_handler_grant(
                     child_bare,
                     shared.location_index.as_ref(),
                     shared.content_store.as_ref(),
@@ -6168,10 +6130,13 @@ pub fn make_execute_fn(
                     // `resolved` is the child's resolution, so `max_scope` is
                     // read off the handler that is about to run, never
                     // inherited from the dispatcher.
-                    builder = builder.serve_bound(entity_capability::ServeBound::from_manifest(
-                        resolved.manifest.as_ref(),
-                        &g,
-                    ));
+                    builder = builder.serve_bound(
+                        entity_capability::ServeBound::from_manifest_or_declared(
+                            resolved.manifest.as_ref(),
+                            resolved.handler.as_ref().and_then(|h| h.max_scope()),
+                            &g,
+                        ),
+                    );
                     builder = builder.handler_grant(g);
                 }
                 if let Some(c) = parent_caller_capability.clone() {
@@ -6934,6 +6899,10 @@ pub(crate) struct MatchedPolicy {
     /// sets no lifetime"*, which for a named key means the token has no
     /// `expires_at` at all.
     pub(crate) ttl_ms: Option<u64>,
+    /// ⛔ **S-15: the entry's own `expires_at`** — *"its token's `expires_at` is
+    /// no later than the entry's"*. A fourth ceiling beside `ttl_ms`, and an
+    /// absolute instant rather than a duration.
+    pub(crate) expires_at: Option<u64>,
     /// `true` for the hex or Base58 form — an entry that names this key.
     pub(crate) exact: bool,
 }
@@ -6992,6 +6961,8 @@ fn decode_policy_grants_at(shared: &Arc<PeerShared>, path: &str) -> Option<Match
     let map = val.as_map()?;
     let mut grants = None;
     let mut ttl_ms = None;
+    let mut expires_at: Option<u64> = None;
+    let mut parent: Option<entity_hash::Hash> = None;
     for (k, v) in map {
         match k.as_text() {
             Some("grants") => {
@@ -7004,12 +6975,74 @@ fn decode_policy_grants_at(shared: &Arc<PeerShared>, path: &str) -> Option<Match
                 grants = Some(out);
             }
             Some("ttl_ms") => ttl_ms = entity_capability::decode_ttl_ms(v),
+            Some("expires_at") => {
+                expires_at = v.as_integer().and_then(|i| u64::try_from(i).ok());
+            }
+            Some("parent") => {
+                parent = v
+                    .as_bytes()
+                    .and_then(|b| entity_hash::Hash::from_bytes(b).ok());
+            }
             _ => {}
         }
     }
+
+    // ⛔ **S-15'S ENTRY-LIVENESS RULE HAS A SECOND READER AND THIS IS IT
+    // `[MUST]`** (revision 14: *"A mint under an entry — **`request`, the
+    // handshake, `renew`** — refuses an expired or revoked entry as no
+    // entry"*).
+    //
+    // ⛔ **THE SWEEP IS THE FINDING, NOT THE RULE.** The rule was built in
+    // `extensions/capability`'s `read_policy_entry`, which is `request`'s
+    // reader — and the **handshake** has its own decoder right here, with its
+    // own `MatchedPolicy`. go's
+    // `s15_configure_token_revoked_entry_mints_nothing` is what found the
+    // second one: *"after the configuring token was revoked, the identity's
+    // handshake token still carries the entry's grant — the entry outlives the
+    // token that wrote it."*
+    //
+    // ⭐ **This is `AGENTS.md`'s own ratified discipline landing on us again:**
+    // *"A routed pointer is a starting point, not the boundary — derive the
+    // boundary from the normative sentence, then sweep it."* The sentence names
+    // **three** readers and we built one. The grep that would have found it in
+    // the same edit: `TYPE_CAP_POLICY_ENTRY` — two decoders, two files.
+    if let Some(exp) = expires_at {
+        if !entity_capability::capability_validity(
+            0,
+            None,
+            Some(exp),
+            &entity_capability::Clocks::now(),
+        )
+        .is_valid()
+        {
+            tracing::debug!(
+                path = %path,
+                "handshake: policy entry is past its own `expires_at` — no entry (S-15)"
+            );
+            return None;
+        }
+    }
+    if let Some(p) = parent {
+        let view = crate::revocation::OwnedRevocationView {
+            local_peer_id: shared.peer_id.as_str().to_string(),
+            content_store: shared.content_store.clone(),
+            location_index: shared.location_index.clone(),
+        };
+        if shared.content_store.get(&p).is_none() || entity_protocol::is_revoked(&p, &view) {
+            tracing::debug!(
+                path = %path,
+                parent = %p,
+                "handshake: policy entry's `parent` is revoked or unresolvable — no entry \
+                 (S-15 rule 3)"
+            );
+            return None;
+        }
+    }
+
     Some(MatchedPolicy {
         grants: grants?,
         ttl_ms,
+        expires_at,
         exact: true,
     })
 }

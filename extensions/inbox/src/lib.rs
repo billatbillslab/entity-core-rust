@@ -75,6 +75,45 @@ impl Handler for InboxHandler {
     fn operations(&self) -> &[&str] {
         &["receive"]
     }
+
+    /// ⛔ **`continuation:advance` on its own paths — a receive advances a
+    /// continuation** (go's `-10-12-a` §2.3 table).
+    ///
+    /// ⚠ **AND THIS IS HALF OF GO'S THIRD READER CLASS.** go found that
+    /// *"delivery presented the **inbox's** grant as its caller capability.
+    /// That only worked because the inbox held the default."* So the inbox's own
+    /// grant was doing a job nobody wrote down: standing in as the authority for
+    /// subscription delivery. Deleting the default exposes both halves — the
+    /// inbox needs its own reach declared, **and** the delivering handler must
+    /// stop borrowing it (see `system/subscription`'s declaration).
+    fn internal_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
+        Some(vec![
+            entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(vec!["system/continuation".into()]),
+                resources: entity_capability::PathScope::new(vec![
+                    "system/inbox/*".into(),
+                    "/*/*".into(),
+                ]),
+                operations: entity_capability::IdScope::new(vec![
+                    "advance".into(),
+                    "install".into(),
+                ]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            },
+            entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
+                resources: entity_capability::PathScope::new(vec!["/*/*".into()]),
+                operations: entity_capability::IdScope::new(vec!["get".into(), "put".into()]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            },
+        ])
+    }
 }
 
 impl InboxHandler {
@@ -450,7 +489,6 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
-            case_b_revoke: false,
         }
     }
 

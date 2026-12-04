@@ -111,6 +111,60 @@ impl Handler for SubscriptionHandler {
     fn operations(&self) -> &[&str] {
         &["subscribe", "unsubscribe"]
     }
+
+    /// ⛔ **`receive` on any handler — DELIVERY, and this is go's third reader
+    /// class** (`-10-12-a` §2.3: *"`system/subscription` | `receive` on any
+    /// handler | **delivery presented the *inbox's* grant as its caller
+    /// capability. That only worked because the inbox held the default. It now
+    /// presents its own.**"*).
+    ///
+    /// ⚠ **That class is the one a unit suite cannot see, and it is worth
+    /// stating in full.** The three readers of the deleted default were (a) the
+    /// authority for a sub-dispatch, (b) the serve bound of a handler with no
+    /// `max_scope`, and (c) **a handler presenting ANOTHER handler's grant as a
+    /// caller capability**. (c) is invisible to every test of either handler
+    /// alone: the delivering handler worked, the receiving handler worked, and
+    /// what was crossing between them was a grant nobody declared. It only
+    /// shows up when the borrowed grant stops being omnipotent.
+    ///
+    /// Delivery dispatches a `receive` at whichever handler the subscriber
+    /// named, so `handlers` is `*` and the operation is the one thing it does.
+    fn internal_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
+        Some(vec![
+            entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::all(),
+                resources: entity_capability::PathScope::new(vec!["/*/*".into()]),
+                operations: entity_capability::IdScope::new(vec![
+                    "receive".into(),
+                    "advance".into(),
+                ]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            },
+            entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
+                resources: entity_capability::PathScope::new(vec!["/*/*".into()]),
+                operations: entity_capability::IdScope::new(vec!["get".into(), "put".into()]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            },
+        ])
+    }
+
+    /// ⛔ **The serve bound for `subscribe`'s caller-named pattern** — frame
+    /// `system/tree`, operation `get`, as `check_caller_path` is called with.
+    ///
+    /// Revision 14's S-15: this was the default self-grant.
+    fn max_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
+        Some(entity_capability::serve_bound_scope(
+            &["system/tree"],
+            &["get"],
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1192,7 +1246,7 @@ mod tests {
         cap.granter = entity_capability::Granter::Single(granter_hash);
 
         let own = entity_capability::CapabilityToken {
-            grants: entity_capability::default_handler_self_grant(),
+            grants: entity_capability::unrestricted_handler_scope(),
             granter: entity_capability::Granter::Single(Hash::zero()),
             grantee: Hash::zero(),
             parent: None,
@@ -1263,7 +1317,6 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
-            case_b_revoke: false,
         };
         let result = handler.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_NOT_SUPPORTED);
@@ -1329,7 +1382,6 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
-            case_b_revoke: false,
         };
         let result = handler.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_NOT_FOUND);
@@ -1882,7 +1934,6 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
-            case_b_revoke: false,
         }
     }
 
