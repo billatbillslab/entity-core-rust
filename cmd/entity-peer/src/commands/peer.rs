@@ -936,8 +936,7 @@ pub fn issue_binding(
     use entity_core::types::SignatureData;
     use entity_registry::data::KIND_PEER_ISSUED;
     use entity_registry::{
-        binding_body_path, by_name_pointer_path, normalize_name, signature_pointer_path,
-        validate_name_safety, BindingData,
+        binding_body_path, by_name_pointer_path, normalize_name, validate_name_safety, BindingData,
     };
 
     let dir = config::peer_dir(name);
@@ -1067,29 +1066,29 @@ pub fn issue_binding(
     let sig = SignatureData {
         target: binding_hash,
         signer: signer.peer_identity_hash(),
-        algorithm: signer.key_type().label().to_string(),
         signature: signer.sign(&binding_hash.to_bytes()),
     };
     let sig_entity = sig
         .to_entity()
         .map_err(|e| anyhow::anyhow!("encode signature: {e}"))?;
     let sig_hash = sig_entity.content_hash;
-    peer.content_store().put(sig_entity)?;
 
-    // Ensure the registry's identity entity is content-addressable for verifiers
-    // (resolve_peer_pubkey follows sig.signer). Idempotent / content-addressed.
-    peer.content_store().put(signer.peer_entity()?)?;
-
-    // 3. tree pointers: §3 universal binding-body path + §2.2 by-name index +
-    //    V7 §5.2 signature invariant-pointer.
+    // 3. tree pointers: §3 universal binding-body path + §2.2 by-name index.
     peer.location_index()
         .set(&binding_body_path(registry_id, &binding_hash), binding_hash);
     peer.location_index()
         .set(&by_name_pointer_path(registry_id, &norm), binding_hash);
-    peer.location_index().set(
-        &signature_pointer_path(registry_id, &binding_hash),
-        sig_hash,
-    );
+
+    // 4. the signature at its invariant pointer — through `keep` (post-
+    //    `0.8.3.30` C §2 item 3c; companion item 25), which verifies it and
+    //    stores the registry's identity with it. The body is bound above.
+    entity_core::handler::keep_bound_statement(
+        &sig_entity,
+        &signer.peer_entity()?,
+        peer.content_store().as_ref(),
+        peer.location_index().as_ref(),
+    )
+    .map_err(|r| anyhow::anyhow!("registry signature was not kept: {}", r.message()))?;
 
     println!("issued peer-issued binding");
     println!("  registry : {registry_id}");

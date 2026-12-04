@@ -843,10 +843,6 @@ async fn request_with_once(
         entity_entity::TYPE_SIGNATURE,
         entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
             (
-                entity_ecf::text("algorithm"),
-                entity_ecf::text(link.client.key_type().label()),
-            ),
-            (
                 entity_ecf::text("signature"),
                 entity_ecf::Value::Bytes(sig_bytes),
             ),

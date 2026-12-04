@@ -1814,8 +1814,16 @@ pub fn verify_capability_chain_structure(
                         .and_then(|f| f(&current_hash, candidate))
                         .into_iter()
                         .collect();
-                    if !entity_handler::any_signature_verifies(
-                        included.values().chain(from_pointer.iter()),
+                    // ⛔ **The two places have different locators** (post-
+                    // `0.8.3.30` C §2 item 2): `included` is located by
+                    // `target` and `signer`; at the pointer the path already
+                    // names both, so NO field is compared and the bytes
+                    // decide. Feeding the pointer's entity through the
+                    // `included` filter refused a relabel there — F173's
+                    // effect, one reader late.
+                    if !entity_handler::signer_signed(
+                        included.values(),
+                        from_pointer.first(),
                         &current_hash,
                         candidate,
                         &candidate_identity,

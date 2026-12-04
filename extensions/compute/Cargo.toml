@@ -33,4 +33,5 @@ wasm-bindgen-futures = "0.4"
 # install rows need a real `system/peer` entity rather than a Base58-shaped
 # string — the fixture class that reddened a whole suite at `0.8.2.29`.
 entity-crypto.workspace = true
+entity-types.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }

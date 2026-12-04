@@ -1035,11 +1035,31 @@ fn system_peer_published_root() -> TypeDefinition {
         .build()
 }
 
+/// `system/signature:keep`'s input (post-`0.8.3.30` C §2 item 3c). Registered
+/// by a peer that hosts the handler at `system/signature`, as §3's handler-op
+/// type convention says; neither type is in the §9.5 floor.
+fn system_signature_keep_request() -> TypeDefinition {
+    TypeDefBuilder::new("system/signature/keep-request")
+        .field("signature", t("system/signature"))
+        .field("identity", t("system/peer"))
+        .build()
+}
+
+/// `system/signature:keep`'s output: the invariant pointer, and whether this
+/// call stored anything.
+fn system_signature_keep_result() -> TypeDefinition {
+    TypeDefBuilder::new("system/signature/keep-result")
+        .field("path", t("primitive/string"))
+        .field("stored", t("primitive/bool"))
+        .build()
+}
+
 fn system_signature() -> TypeDefinition {
     TypeDefBuilder::new("system/signature")
         .field("target", t("system/hash"))
         .field("signer", t("system/hash"))
-        .field("algorithm", t("primitive/string"))
+        // No `algorithm` (post-`0.8.3.30` C §2 item 7a): the verifier is the
+        // signer's `key_type`.
         .field("signature", t("primitive/bytes"))
         .build()
 }
@@ -3020,6 +3040,8 @@ pub fn all_core_types() -> Vec<TypeDefinition> {
         system_network_candidate(),
         system_peer_published_root(),
         system_signature(),
+        system_signature_keep_request(),
+        system_signature_keep_result(),
         system_handler(),
         system_handler_manifest(),
         system_handler_operation_spec(),

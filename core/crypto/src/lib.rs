@@ -30,7 +30,7 @@ use std::path::Path;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use ed25519_dalek::{Signer, Verifier};
+use ed25519_dalek::Signer;
 use entity_entity::Entity;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -456,6 +456,16 @@ fn read_varint_u8(bytes: &[u8]) -> Result<(u8, usize), CryptoError> {
     Ok((value as u8, 2))
 }
 
+/// The point a 32-byte Ed25519 encoding names, **only if the encoding is the
+/// canonical one** (C §2 item 7): `y < p`, and not `x = 0` with the sign bit
+/// set. Decompression reduces `y` mod `p` and negates a zero `x` to itself, so
+/// both non-canonical forms decompress — and re-compress to different bytes,
+/// which is the test. An encoding that decodes to no point is `None` too.
+fn ed25519_canonical_point(bytes: &[u8; 32]) -> Option<curve25519_dalek::edwards::EdwardsPoint> {
+    let point = curve25519_dalek::edwards::CompressedEdwardsY(*bytes).decompress()?;
+    (point.compress().as_bytes() == bytes).then_some(point)
+}
+
 /// Entity type for peer (keypair) entities. PR-1 (PROPOSAL-SYSTEM-PEER-RENAME):
 /// V7 type tag renamed `system/identity` → `system/peer`.
 pub const TYPE_PEER: &str = "system/peer";
@@ -487,19 +497,41 @@ impl Keypair {
     }
 
     /// Verify a signature against a public key (static method).
+    ///
+    /// ⛔ **Strict, and exactly strict** (post-`0.8.3.30` C §2 item 7, §7.3
+    /// `[MUST]`): RFC 8032 §5.1.7 refusing exactly `S ≥ L`; a non-canonical
+    /// or point-less encoding of `A` or `R`; `A` or `R` of small order; and
+    /// the cofactorless equation failing. A **mixed-order** `A` whose
+    /// cofactorless equation holds is ACCEPTED — no subgroup check, which
+    /// would refuse more than the set. Two peers must agree on the same bytes.
+    ///
+    /// `ed25519_dalek`'s lenient `verify` accepted a non-canonical `A`
+    /// (`VerifyingKey::from_bytes` decompresses without a canonical test and
+    /// hashes the bytes as given) and small-order points. Its `verify_strict`
+    /// refuses `S ≥ L`, small-order `A`/`R` and — because it compares the
+    /// recomputed `R` by its canonical encoding — a non-canonical `R`; the
+    /// canonical test on `A` is ours. Instrument: keystone's
+    /// `ed25519-strict` corpus, `test-vectors/ed25519-strict/`.
     pub fn verify(
         public_key: &[u8; 32],
         message: &[u8],
         signature: &[u8],
     ) -> Result<(), CryptoError> {
-        let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(public_key)
-            .map_err(|_| CryptoError::InvalidPublicKey)?;
         let sig_bytes: [u8; 64] = signature
             .try_into()
             .map_err(|_| CryptoError::InvalidSignature)?;
+        let mut r_bytes = [0u8; 32];
+        r_bytes.copy_from_slice(&sig_bytes[..32]);
+        let a = ed25519_canonical_point(public_key).ok_or(CryptoError::InvalidSignature)?;
+        let r = ed25519_canonical_point(&r_bytes).ok_or(CryptoError::InvalidSignature)?;
+        if a.is_small_order() || r.is_small_order() {
+            return Err(CryptoError::InvalidSignature);
+        }
+        let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(public_key)
+            .map_err(|_| CryptoError::InvalidSignature)?;
         let sig = ed25519_dalek::Signature::from_bytes(&sig_bytes);
         verifying_key
-            .verify(message, &sig)
+            .verify_strict(message, &sig)
             .map_err(|_| CryptoError::InvalidSignature)
     }
 

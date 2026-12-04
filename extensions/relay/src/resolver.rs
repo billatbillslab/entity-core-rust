@@ -17,10 +17,8 @@
 
 use std::sync::Arc;
 
-use entity_crypto::{peer_identity_hash_with_key_type, verify_for_key_type, KeyType, PeerId};
-use entity_hash::invariant_signature_path;
+use entity_crypto::{KeyType, PeerId};
 use entity_store::{ContentStore, LocationIndex};
-use entity_types::SignatureData;
 
 use crate::data::InboxRelayData;
 use crate::inbox_relay_path;
@@ -101,42 +99,35 @@ impl InboxRelayResolver for TreeInboxRelayResolver {
         // 2) Decode + type-check (from_entity enforces TYPE_PEER_INBOX_RELAY).
         let decl = InboxRelayData::from_entity(&decl_entity).ok()?;
 
-        // 3) Locate the V7 §5.2 invariant-pointer signature over the declaration.
-        //    The destination signed it; the signature is bound at the
-        //    destination's pointer. Try the local namespace first (where the
-        //    fixture replicates for our view), then the destination's namespace
-        //    (REGISTRY would replicate under the publisher's authority).
-        let sig_hash = self
-            .location_index
-            .get(&invariant_signature_path(&self.local_peer_id, &decl_hash))
-            .or_else(|| {
-                self.location_index
-                    .get(&invariant_signature_path(destination, &decl_hash))
-            })?;
-        let sig_entity = self.content_store.get(&sig_hash)?;
-        let sig = SignatureData::from_entity(&sig_entity).ok()?;
-        if sig.target != decl_hash {
-            return None;
-        }
-
-        // 4) Derive the destination's (public_key, key_type) from its peer-id
+        // 3) The destination's (public_key, key_type), from its peer-id
         //    (v7.64 identity-multihash form is self-describing). SHA-256-form
         //    peer-ids carry no embedded key → fall closed (the common cohort
         //    case is identity-form).
         let (public_key, key_type_byte) = PeerId::from(destination).derive_public_key()?;
         let key_type = KeyType::from_byte(key_type_byte).ok()?;
+        let signer = entity_types::PeerData {
+            public_key,
+            key_type: key_type.label().to_string(),
+        };
 
-        // 5) Cross-check: the signer identity-hash MUST equal the destination's
-        //    canonical identity hash — i.e. the destination really signed it,
-        //    not a look-alike peer.
-        let dest_identity_hash = peer_identity_hash_with_key_type(&public_key, key_type).ok()?;
-        if sig.signer != dest_identity_hash {
+        // 4) ⛔ **The DESTINATION's pointer, and only it** (companion DRAFT 8
+        //    items 10, 21; C §2 item 2). This read the LOCAL namespace first —
+        //    the slot that claims *this* peer signed the declaration (the
+        //    peer-relative mistake companion item 19 corrects for SUBSTITUTE) —
+        //    and then compared `target` and `signer` before verifying. At a
+        //    pointer the path names the signer and the target; nothing in the
+        //    entity is compared, and the bytes verify over the declaration's
+        //    hash under the destination's key, or the declaration is unsigned
+        //    here.
+        let sig_entity = entity_handler::entity_at_pointer(
+            self.location_index.as_ref(),
+            self.content_store.as_ref(),
+            destination,
+            &decl_hash,
+        )?;
+        if !entity_handler::pointer_signature_verifies(&sig_entity, &decl_hash, &signer) {
             return None;
         }
-
-        // 6) V7 §5.2 fail-closed signature verification over the declaration's
-        //    content hash bytes.
-        verify_for_key_type(key_type, &public_key, &decl_hash.to_bytes(), &sig.signature).ok()?;
 
         Some(decl)
     }

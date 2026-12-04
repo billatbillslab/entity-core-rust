@@ -513,7 +513,6 @@ impl HandlersHandler {
         let sig_data = entity_types::SignatureData {
             target: grant_entity.content_hash,
             signer: self.identity_hash,
-            algorithm: self.keypair.key_type().label().to_string(),
             signature: sig_bytes,
         };
         let sig_entity = match sig_data.to_entity() {
@@ -537,10 +536,6 @@ impl HandlersHandler {
         // to the unsigned grant, and fail-close.
         let interface_qualified = self.qualify(&interface_path);
         let grant_qualified = self.qualify(&format!("system/capability/grants/{}", pattern));
-        // v7.74 §3.4: grant signature at the §3.5 invariant-pointer path
-        // system/signature/{grant_hash}, keyed by the grant's content hash.
-        let sig_qualified =
-            entity_hash::invariant_signature_path(&self.local_peer_id, &grant_entity.content_hash);
 
         if let Err(e) = self.put_at(&interface_qualified, interface_entity) {
             return Ok(HandlerResult::error(STATUS_INTERNAL, e));
@@ -548,8 +543,33 @@ impl HandlersHandler {
         if let Err(e) = self.put_at(&grant_qualified, grant_entity.clone()) {
             return Ok(HandlerResult::error(STATUS_INTERNAL, e));
         }
-        if let Err(e) = self.put_at(&sig_qualified, sig_entity) {
-            return Ok(HandlerResult::error(STATUS_INTERNAL, e));
+        // v7.74 §3.4: the grant's signature at its §3.5 invariant pointer —
+        // ⛔ **through `keep`** (post-`0.8.3.30` C §2 items 3a, 3c: the peer
+        // keeps the signatures over its own handler grants, and a handler of
+        // the peer's own keeps through `keep` as well). This was `put_at`, a raw
+        // put + set that `signature_bind_sites.rs` could not see. The grant is
+        // bound just above, so it is held.
+        let kept = self
+            .keypair
+            .peer_entity()
+            .map_err(|e| e.to_string())
+            .and_then(|identity| {
+                entity_handler::keep_bound_statement(
+                    &sig_entity,
+                    &identity,
+                    self.content_store.as_ref(),
+                    self.location_index.as_ref(),
+                )
+                .map_err(|r| r.message())
+            });
+        if let Err(e) = kept {
+            return Ok(HandlerResult::error(
+                STATUS_INTERNAL,
+                error_entity(
+                    "internal_error",
+                    &format!("grant signature was not kept: {e}"),
+                ),
+            ));
         }
         if let Err(e) = self.put_at(&qualified_pattern, manifest_entity) {
             return Ok(HandlerResult::error(STATUS_INTERNAL, e));
@@ -905,12 +925,18 @@ mod tests {
     const TEST_PID: &str = "2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe";
 
     fn test_handler() -> HandlersHandler {
+        // The identity hash IS the keypair's identity: the grant signature
+        // now goes through `keep`, which refuses a signature whose `signer`
+        // is not the identity it is kept with (this fixture used an arbitrary
+        // hash, which no reader could ever have verified).
+        let kp = entity_crypto::Keypair::from_seed([7u8; 32]);
+        let identity_hash = kp.peer_entity().unwrap().content_hash;
         HandlersHandler::new(
             Arc::new(MemoryContentStore::new()),
             Arc::new(MemoryLocationIndex::new()),
             TEST_PID.to_string(),
-            Hash::compute("test", b"identity"),
-            IdentityKeypair::Ed25519(entity_crypto::Keypair::from_seed([7u8; 32])),
+            identity_hash,
+            IdentityKeypair::Ed25519(kp),
         )
     }
 

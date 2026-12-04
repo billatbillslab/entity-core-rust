@@ -1437,6 +1437,9 @@ impl LocationIndex for MemoryLocationIndex {
     }
 }
 
+pub mod retention;
+pub use retention::{effect_at, is_bound_anywhere, is_held, Retentions};
+
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 

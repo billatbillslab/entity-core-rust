@@ -133,10 +133,6 @@ fn rebind_dispatch_outbound_grant(
         entity_entity::TYPE_SIGNATURE,
         entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
             (
-                entity_ecf::text("algorithm"),
-                entity_ecf::text(shared.keypair.key_type().label()),
-            ),
-            (
                 entity_ecf::text("signature"),
                 entity_ecf::Value::Bytes(sig_bytes),
             ),
@@ -420,11 +416,10 @@ async fn dispatch_outbound_roundtrip_op(
     // Takes the raw signature + label rather than a keypair: A and B carry
     // `IdentityKeypair` (any allocated key type) while C is a plain Ed25519
     // `Keypair`, and their `sign` return types differ.
-    let sig_entity_from = |sig_bytes: Vec<u8>, label: &str, signer: entity_hash::Hash| -> Entity {
+    let sig_entity_from = |sig_bytes: Vec<u8>, _label: &str, signer: entity_hash::Hash| -> Entity {
         Entity::new(
             entity_entity::TYPE_SIGNATURE,
             entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-                (entity_ecf::text("algorithm"), entity_ecf::text(label)),
                 (
                     entity_ecf::text("signature"),
                     entity_ecf::Value::Bytes(sig_bytes),

@@ -81,6 +81,12 @@ pub struct ComputeHandler {
     local_peer_id: String,
     qualified_pattern: String,
     engine: Option<Arc<engine::ComputeEngine>>,
+    /// The peer's declared retentions (companion DRAFT 8 item 20): install
+    /// retains the installation grant's chain and every static-literal chain
+    /// under `compute/install:{subgraph path}`, and §3.4 uninstall releases
+    /// it. Shared with the peer's `system/signature` handler via
+    /// [`Self::with_retentions`].
+    retentions: Arc<entity_store::Retentions>,
 }
 
 impl ComputeHandler {
@@ -96,7 +102,20 @@ impl ComputeHandler {
             local_peer_id,
             qualified_pattern,
             engine: None,
+            retentions: Arc::new(entity_store::Retentions::new()),
         }
+    }
+
+    /// Share the peer's declared retentions (see the field).
+    pub fn with_retentions(mut self, retentions: Arc<entity_store::Retentions>) -> Self {
+        self.retentions = retentions;
+        self
+    }
+
+    /// The effect an installation at `qualified_subgraph` retains its
+    /// authority's chains under.
+    fn install_effect(qualified_subgraph: &str) -> String {
+        entity_store::effect_at("compute/install", qualified_subgraph)
     }
 
     pub fn with_engine(mut self, engine: Arc<engine::ComputeEngine>) -> Self {
@@ -367,6 +386,9 @@ impl ComputeHandler {
         // cap's full chain is persisted to the local store (coherent-cap §2)
         // so reactive evaluation can resolve the literal cap by hash without
         // requiring re-delivery.
+        // The static-literal chains this install relies on at re-evaluation,
+        // kept below once the subgraph is bound (companion item 20).
+        let mut static_chains: Vec<Entity> = Vec::new();
         if !auditor.static_literal_capabilities.is_empty() {
             let author = match ctx.author {
                 Some(a) => a,
@@ -411,12 +433,9 @@ impl ComputeHandler {
             }
             // Persist only after every static-literal cap passed (proposal
             // §3.2: persistence on found=true; for CP1 we extend to "all
-            // checks passed" since one install may carry multiple chains).
-            for chain in chains_to_persist {
-                for cap_entity in chain {
-                    let _ = cs.put(cap_entity);
-                }
-            }
+            // checks passed" since one install may carry multiple chains) —
+            // retained and their signatures kept once the subgraph binds.
+            static_chains.extend(chains_to_persist.into_iter().flatten());
         }
 
         // ⛔ **§6.8 ROW 1 for the install-time coverage checks below
@@ -615,6 +634,7 @@ impl ComputeHandler {
 
         // Persist the installation grant to the content store so the reactive
         // engine can load it for §7.2 grant validation.
+        let cap_hash_for_chain = cap_entity_for_storage.as_ref().map(|e| e.content_hash);
         let cap_hash = if let Some(entity) = cap_entity_for_storage {
             let h = entity.content_hash;
             let _ = self.content_store.put(entity);
@@ -666,6 +686,38 @@ impl ComputeHandler {
             .expect("store metadata");
         let qualified_subgraph = eval::qualify_path(&subgraph_path, &self.local_peer_id);
         self.location_index.set(&qualified_subgraph, metadata_hash);
+
+        // ⛔ **Stored authority keeps its chain** (companion DRAFT 8 item 20:
+        // *"COMPUTE §3.3 stores only the leaf … and §7.2 re-evaluation
+        // dispatches through `verify_request`, which needs the chain. Install
+        // stores the chain as above. The authority ends at §3.4's
+        // uninstall."*). The installation grant's whole chain (parents from
+        // this request's `included`, then the store) and every static-literal
+        // chain are retained under this installation's effect, and each link's
+        // granter signature carried here is kept through `keep`.
+        let mut kept_chain = static_chains;
+        if let Some(leaf) = cap_hash_for_chain {
+            if let Ok(chain) = entity_protocol::collect_authority_chain(&leaf, |h| {
+                ctx.included
+                    .get(h)
+                    .cloned()
+                    .or_else(|| self.content_store.get(h))
+            }) {
+                kept_chain.extend(chain.into_iter().map(|(e, _)| e));
+            }
+        }
+        if let Err(entity_handler::KeepRefusal::Internal(e)) = entity_handler::keep_chain(
+            &kept_chain,
+            &ctx.included,
+            &Self::install_effect(&qualified_subgraph),
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+            &self.retentions,
+        ) {
+            return Err(HandlerError::Internal(format!(
+                "compute install: keep the installation's chain: {e}"
+            )));
+        }
 
         // Phase 4: Register dependencies for reactive mode (§3.3)
         if let Some(ref engine) = self.engine {
@@ -765,6 +817,9 @@ impl ComputeHandler {
         }
 
         self.location_index.remove(&qualified);
+        // The authority ends at §3.4 uninstall: release its retention
+        // (companion item 20). A link another effect retains stays held.
+        self.retentions.release(&Self::install_effect(&qualified));
 
         let status_data = entity_ecf::cbor_map! {
             "status" => entity_ecf::integer(200)
@@ -1888,6 +1943,122 @@ mod entity_native_tests {
             "and it is the CALLER's code, not the handler's: §6.8 gives the \
              principal half and the ceiling half the same refusal, because \
              naming the ceiling would leak the handler's declared reach"
+        );
+    }
+
+    /// ⛔ **Stored authority keeps its chain, and its end releases it**
+    /// (companion DRAFT 8 item 20; go's
+    /// `security.signature_keep_released_at_its_end_event`). An install that
+    /// presents a delegated link retains it, so a `keep` of the granter's
+    /// signature over it answers `200`; after §3.4 uninstall the link is held
+    /// by nothing and the same `keep` answers `404 target_not_held`.
+    #[test]
+    fn install_retains_its_chain_and_uninstall_releases_it() {
+        let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let retentions = Arc::new(entity_store::Retentions::new());
+        let expr = Entity::new(
+            "compute/lookup/tree",
+            entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+                "path" => entity_ecf::text("app/src/doc")
+            }),
+        )
+        .unwrap();
+        let expr_h = cs.put(expr).unwrap();
+        li.set(&format!("/{}/app/work/installed", TEST_PID), expr_h);
+        let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string())
+            .with_retentions(retentions.clone());
+
+        let granter_kp = entity_crypto::Keypair::from_seed([0x21; 32]);
+        let granter = granter_kp.peer_entity().unwrap();
+        let entry = |handlers: Vec<String>, ops: Vec<String>, resources: Vec<String>| {
+            entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(handlers),
+                resources: entity_capability::PathScope::new(resources),
+                operations: entity_capability::IdScope::new(ops),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            }
+        };
+        let installer = entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: vec![
+                entry(
+                    vec!["system/compute".into()],
+                    vec!["install".into(), "uninstall".into()],
+                    vec!["/*/*".into()],
+                ),
+                entry(
+                    vec!["system/tree".into()],
+                    vec!["get".into(), "put".into()],
+                    vec!["/*/*".into()],
+                ),
+            ],
+            granter: entity_capability::Granter::Single(granter.content_hash),
+            grantee: Hash::compute("test", b"grantee"),
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+        };
+        let link = installer.to_entity().unwrap();
+        let sig = entity_types::SignatureData {
+            target: link.content_hash,
+            signer: granter.content_hash,
+            signature: granter_kp.sign(&link.content_hash.to_bytes()).to_vec(),
+        }
+        .to_entity()
+        .unwrap();
+
+        let mut ctx = make_handler_context("install");
+        ctx.resource_target = Some(entity_capability::ResourceTarget {
+            targets: vec!["app/work/installed".to_string()],
+            exclude: vec![],
+        });
+        ctx.caller_capability = Some(installer.clone());
+        for e in [&link, &granter, &sig] {
+            ctx.included.insert(e.content_hash, e.clone());
+        }
+        ctx.serve_bound = Some(entity_capability::ServeBound::for_handler(
+            Some(vec![entry(
+                vec!["system/tree".into()],
+                vec!["get".into(), "put".into()],
+                vec!["/*/*".into()],
+            )]),
+            &wildcard_grant(),
+        ));
+        assert_eq!(handler.handle_install(&ctx).unwrap().status, 200);
+
+        let keep = || {
+            entity_handler::keep_with_identity(
+                &sig,
+                &granter,
+                cs.as_ref(),
+                li.as_ref(),
+                &retentions,
+            )
+        };
+        assert!(keep().is_ok(), "the installed authority's link is held");
+
+        let subgraph = li
+            .list(&format!("/{}/system/compute/processes/", TEST_PID))
+            .into_iter()
+            .next()
+            .expect("the subgraph is bound")
+            .path;
+        let mut un = make_handler_context("uninstall");
+        un.resource_target = Some(entity_capability::ResourceTarget {
+            targets: vec![subgraph],
+            exclude: vec![],
+        });
+        assert_eq!(handler.handle_uninstall(&un).unwrap().status, 200);
+        assert_eq!(
+            keep().unwrap_err(),
+            entity_handler::KeepRefusal::TargetNotHeld,
+            "after uninstall the link is held by nothing"
         );
     }
 

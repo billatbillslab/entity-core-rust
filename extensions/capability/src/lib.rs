@@ -27,7 +27,7 @@ use entity_handler::{
     error_entity, Handler, HandlerContext, HandlerError, HandlerResult, STATUS_BAD_REQUEST,
     STATUS_FORBIDDEN, STATUS_NOT_FOUND, STATUS_NOT_SUPPORTED,
 };
-use entity_hash::{invariant_signature_path, revocation_marker_path, Hash};
+use entity_hash::{revocation_marker_path, Hash};
 use entity_store::{ContentStore, LocationIndex};
 use entity_types::{
     PeerData, TYPE_CAP_GRANT, TYPE_CAP_POLICY_ENTRY, TYPE_CAP_REVOCATION, TYPE_CAP_TOKEN, TYPE_PEER,
@@ -354,7 +354,14 @@ impl CapabilityHandler {
             }
         }
 
-        self.mint_and_return(child.grants, author, None, created_at, expires_at)
+        self.mint_and_return(
+            child.grants,
+            author,
+            None,
+            created_at,
+            expires_at,
+            &ctx.included,
+        )
     }
 
     /// V7 §6.2 v7.64 dual-form policy resolution. Walks the lookup
@@ -739,6 +746,7 @@ impl CapabilityHandler {
             Some(parent_hash),
             created_at,
             expires_at,
+            &ctx.included,
         )
     }
 
@@ -1197,6 +1205,7 @@ impl CapabilityHandler {
         parent: Option<Hash>,
         created_at: u64,
         expires_at: Option<u64>,
+        carried: &std::collections::HashMap<Hash, Entity>,
     ) -> Result<HandlerResult, HandlerError> {
         let token = CapabilityToken {
             minted_under: None,
@@ -1223,10 +1232,6 @@ impl CapabilityHandler {
         };
         let sig_bytes = self.keypair.sign(&cap_entity.content_hash.to_bytes());
         let sig_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-            (
-                entity_ecf::text("algorithm"),
-                entity_ecf::text(self.keypair.key_type().label()),
-            ),
             (
                 entity_ecf::text("signature"),
                 entity_ecf::Value::Bytes(sig_bytes),
@@ -1274,27 +1279,20 @@ impl CapabilityHandler {
                 ),
             ));
         }
-        // V7 §3.5 v7.44: "an extension that locally mints a chain-
-        // participating capability MUST bind its signature here."
-        //
-        // ⭐ **Through the one choke point** (S-10): the bind verifies the
-        // signature first, which for a signature we just minted is a
-        // self-check — and that is the point. go's verify-before-bind
-        // *"immediately refused four of go's own flows"*, each filing a
-        // signature under the wrong signer's pointer. A site that binds
-        // directly is a site the rule does not reach.
-        let outcome = entity_handler::bind_verified_signature(
-            &sig_entity,
-            self.content_store.as_ref(),
-            self.location_index.as_ref(),
-            |h| self.content_store.get(h),
-        );
-        if !outcome.counts() {
+        // ⛔ **Nothing is written at an invariant pointer here** (post-`0.8.3.30`
+        // C §2 items 3a and 3c; companion item 6). The minted token is returned,
+        // not bound, so this peer does not HOLD it and `keep` would refuse it
+        // (`404 target_not_held`); and a write at the pointer outside `keep` is
+        // what companion item 6 forbids an extension. The signature is stored
+        // in the content store and carried in the result's `included` (§6.2's
+        // result envelope), and the HOLDER keeps its links' signatures while it
+        // holds the capability (C item 3a) — as go's `mintAndReturn` does.
+        if let Err(e) = self.content_store.put(sig_entity.clone()) {
             return Ok(HandlerResult::error(
                 STATUS_INTERNAL,
                 error_entity(
                     "internal_error",
-                    &format!("minted capability signature did not bind: {outcome:?}"),
+                    &format!("failed to store signature entity: {e}"),
                 ),
             ));
         }
@@ -1327,7 +1325,7 @@ impl CapabilityHandler {
         included.insert(sig_hash, sig_entity);
         included.insert(self.identity_hash, self.identity_entity.clone());
         if let Some(parent_hash) = parent {
-            self.bundle_parent_chain(parent_hash, &mut included);
+            self.bundle_parent_chain(parent_hash, carried, &mut included);
         }
 
         Ok(HandlerResult::ok_with_included(grant_entity, included))
@@ -1341,6 +1339,7 @@ impl CapabilityHandler {
     fn bundle_parent_chain(
         &self,
         leaf_parent: Hash,
+        carried: &std::collections::HashMap<Hash, Entity>,
         bundle: &mut std::collections::HashMap<Hash, Entity>,
     ) {
         let mut current = leaf_parent;
@@ -1349,7 +1348,11 @@ impl CapabilityHandler {
             if !visited.insert(current) {
                 return; // cycle — stop
             }
-            let cap_entity = match self.content_store.get(&current) {
+            let cap_entity = match self
+                .content_store
+                .get(&current)
+                .or_else(|| carried.get(&current).cloned())
+            {
                 Some(e) if e.entity_type == TYPE_CAP_TOKEN => e,
                 _ => return,
             };
@@ -1364,30 +1367,43 @@ impl CapabilityHandler {
                 Granter::Multi(m) => m.signers.clone(),
             };
             for signer_hash in &signers {
-                if let Some(id_entity) = self.content_store.get(signer_hash) {
-                    if id_entity.entity_type == TYPE_PEER {
-                        // V7 §1.5 v7.65: derive canonical wire peer_id from
-                        // (public_key, key_type); the entity no longer
-                        // carries peer_id as a hashable field.
-                        let peer_id = match PeerData::from_entity(&id_entity) {
-                            Ok(d) => match d.canonical_peer_id() {
-                                Some(p) => p,
-                                None => continue,
-                            },
-                            Err(_) => {
-                                continue;
-                            }
-                        };
-                        bundle.insert(id_entity.content_hash, id_entity);
-                        let sig_path = invariant_signature_path(&peer_id, &current);
-                        if let Some(sig_hash) = self.location_index.get(&sig_path) {
-                            if let Some(sig_entity) = self.content_store.get(&sig_hash) {
-                                if sig_entity.entity_type == TYPE_SIGNATURE {
-                                    bundle.insert(sig_entity.content_hash, sig_entity);
-                                }
-                            }
-                        }
-                    }
+                let Some(id_entity) = self
+                    .content_store
+                    .get(signer_hash)
+                    .or_else(|| carried.get(signer_hash).cloned())
+                else {
+                    continue;
+                };
+                let Ok(identity) = PeerData::from_entity(&id_entity) else {
+                    continue;
+                };
+                bundle.insert(id_entity.content_hash, id_entity.clone());
+                // ⛔ **Carried only when it is the granter's signature over this
+                // link** (post-`0.8.3.30` C §2 item 2): the request's own
+                // `included`, located by `target` and `signer` — the HOLDER
+                // keeps its links' signatures and carries them (C item 3a) —
+                // then the granter's pointer, where no field is compared and
+                // the bytes decide. Anything else at the pointer is not found
+                // here and is not bundled.
+                let carried_sig =
+                    entity_entity::signatures_by_signer(carried.values(), &current, signer_hash)
+                        .into_iter()
+                        .find(|e| {
+                            entity_types::SignatureData::from_entity(e)
+                                .is_ok_and(|sd| entity_handler::signature_verifies(&identity, &sd))
+                        })
+                        .cloned();
+                let at_pointer = identity.canonical_peer_id().and_then(|pid| {
+                    entity_handler::entity_at_pointer(
+                        self.location_index.as_ref(),
+                        self.content_store.as_ref(),
+                        &pid,
+                        &current,
+                    )
+                    .filter(|e| entity_handler::pointer_signature_verifies(e, &current, &identity))
+                });
+                if let Some(sig_entity) = carried_sig.or(at_pointer) {
+                    bundle.insert(sig_entity.content_hash, sig_entity);
                 }
             }
 

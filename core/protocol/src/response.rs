@@ -388,7 +388,6 @@ pub fn sign_response(
     let sig_entity = entity_types::SignatureData {
         target: with_request.content_hash,
         signer: identity_hash,
-        algorithm: keypair.key_type().label().to_string(),
         signature,
     }
     .to_entity()

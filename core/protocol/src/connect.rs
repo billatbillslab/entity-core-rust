@@ -2073,10 +2073,6 @@ mod connect_error_contract_tests {
             let identity = self.sign_with.peer_entity().unwrap();
             let sig_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
                 (
-                    entity_ecf::text("algorithm"),
-                    entity_ecf::text(self.sign_with.key_type().label()),
-                ),
-                (
                     entity_ecf::text("signature"),
                     entity_ecf::Value::Bytes(sig_bytes.to_vec()),
                 ),
@@ -2901,16 +2897,11 @@ mod connect_refusal_order_tests {
             let sig = entity_types::SignatureData {
                 target: proof.content_hash,
                 signer: identity.content_hash,
-                algorithm: signer.key_type().label().to_string(),
                 signature: signer.sign(&proof.content_hash.to_bytes()),
             };
             let sig_entity = Entity::new_with_format(
                 entity_entity::TYPE_SIGNATURE,
                 entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-                    (
-                        entity_ecf::text("algorithm"),
-                        entity_ecf::text(&sig.algorithm),
-                    ),
                     (
                         entity_ecf::text("signature"),
                         entity_ecf::Value::Bytes(sig.signature.clone()),
@@ -3312,10 +3303,6 @@ mod connect_refusal_order_tests {
             let sig_entity = Entity::new_with_format(
                 entity_entity::TYPE_SIGNATURE,
                 entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-                    (
-                        entity_ecf::text("algorithm"),
-                        entity_ecf::text(signer.key_type().label()),
-                    ),
                     (
                         entity_ecf::text("signature"),
                         entity_ecf::Value::Bytes(signer.sign(&proof.content_hash.to_bytes())),

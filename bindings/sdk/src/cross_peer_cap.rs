@@ -194,24 +194,39 @@ impl PeerContext {
                 SdkError::HandlerError(format!("persist re-attenuated cap signature: {}", e))
             })?;
 
-        // Bind our own signature at the V7 §3.5 invariant pointer
-        // path so bundle_cross_peer_chain can find it.
-        let local_peer_id_str = self.peer_id().to_string();
-        let sig_path =
-            entity_hash::invariant_signature_path(&local_peer_id_str, &cap_entity.content_hash);
-        if let Some(existing) = self.shared.location_index.get(&sig_path) {
-            if existing != sig_entity.content_hash {
-                return Err(SdkError::HandlerError(format!(
-                    "invariant signature path {} already bound to a different hash",
-                    sig_path
-                )));
-            }
-            // Same hash → idempotent re-mint; nothing to do.
-        } else {
-            self.shared
-                .location_index
-                .set(&sig_path, sig_entity.content_hash);
-        }
+        // Keep our own signature at its V7 §3.5 invariant pointer, so
+        // bundle_cross_peer_chain can find it — ⛔ **through `keep`**
+        // (post-`0.8.3.30` C §2 item 3c). The re-attenuated cap is returned,
+        // not bound, so it is RETAINED while we hold it: until its
+        // `expires_at` (NETWORK §6.6's end for a minted capability). The old
+        // write refused a pointer *"already bound to a different hash"* — the
+        // first-writer-wins held slot C removes.
+        let expiry = entity_capability::CapabilityToken::from_entity(&cap_entity)
+            .ok()
+            .and_then(|t| t.expires_at);
+        self.shared.retentions.retain_until(
+            &entity_store::effect_at("sdk/cross-peer-cap", &cap_entity.content_hash.to_hex()),
+            cap_entity.content_hash,
+            expiry,
+        );
+        let identity = self
+            .shared
+            .keypair
+            .peer_entity()
+            .map_err(|e| SdkError::HandlerError(format!("signer identity: {e}")))?;
+        entity_handler::keep_with_identity(
+            &sig_entity,
+            &identity,
+            self.shared.content_store.as_ref(),
+            self.shared.location_index.as_ref(),
+            &self.shared.retentions,
+        )
+        .map_err(|r| {
+            SdkError::HandlerError(format!(
+                "re-attenuated cap signature was not kept: {}",
+                r.message()
+            ))
+        })?;
 
         Ok(cap_entity)
     }

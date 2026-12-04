@@ -62,6 +62,7 @@ pub mod session_entity;
 /// The seam between §4.0's session layer and §1.6's frame stream — the only
 /// place `core/session` (a leaf, no I/O) is given a socket.
 pub mod session_link;
+pub mod signature_handler;
 /// EXTENSION-NETWORK §6.7.1 srflx gathering — the client half that turns a
 /// reflector's observation into the `srflx` candidate a punch fires at. Needs
 /// both extensions: the operation is NETWORK's, the candidate is SIGNALING's.
@@ -359,6 +360,10 @@ pub struct PeerShared {
     /// into `verify_request` (gated on architect input — see the
     /// identity architecture review).
     pub attestation_store: Arc<dyn AttestationStore>,
+    /// The peer's declared retentions (post-`0.8.3.30` C §2 item 3c's *held*,
+    /// companion item 20). ONE instance per peer: the `system/signature`
+    /// handler reads it and every keeper retains into it.
+    pub retentions: Arc<entity_store::Retentions>,
     /// Optional grant resolver consulted at AUTHENTICATE before falling
     /// back to `default_connection_grants` (EXTENSION-ROLE §4.7).
     pub grant_resolver: Option<GrantResolver>,
@@ -484,6 +489,8 @@ pub struct Peer {
     /// Identity-attestation lookup (mirror of PeerShared.attestation_store
     /// for direct access via `Peer::lookup_attestation()`).
     attestation_store: Arc<dyn AttestationStore>,
+    /// Mirror of `PeerShared.retentions`.
+    retentions: Arc<entity_store::Retentions>,
     /// Optional grant resolver wired post-construction via
     /// `Peer::set_grant_resolver`. Cloned into every `PeerShared`.
     grant_resolver: Option<GrantResolver>,
@@ -610,6 +617,7 @@ impl Peer {
             remote: self.remote.clone(),
             connector: self.connector.clone(),
             attestation_store: self.attestation_store.clone(),
+            retentions: self.retentions.clone(),
             grant_resolver: self.grant_resolver.clone(),
             live_establish: self.live_establish.clone(),
             preserved_requests: self.preserved_requests.clone(),
@@ -1693,6 +1701,7 @@ impl PeerBuilder {
             }),
         ));
         let content_store: Arc<dyn ContentStore> = content_dispatcher.clone();
+        let retentions = Arc::new(entity_store::Retentions::new());
 
         let base_location_index: Arc<dyn LocationIndex> = self
             .location_index
@@ -1717,7 +1726,7 @@ impl PeerBuilder {
         // The remote-endpoint registry, hoisted ahead of hook registration so
         // S-9's session-ending hook and `PeerShared` share **one** registry —
         // a hook with its own copy would end sessions in a pool nobody reads.
-        let remote_state = Arc::new(remote::RemoteState::new());
+        let remote_state = Arc::new(remote::RemoteState::with_retentions(retentions.clone()));
 
         // Hooks registered after engine construction via emit_dispatcher.register_hook().
         let (event_tx, _) = broadcast::channel::<TreeChangeEvent>(256);
@@ -1778,6 +1787,28 @@ impl PeerBuilder {
             "connect",
             "system/protocol/connect",
             entity_protocol::CONNECT_OPERATIONS,
+        )?;
+
+        // ⛔ **`system/signature:keep`** (post-`0.8.3.30` C §2 item 3c) — `[MUST]`
+        // for a peer that hosts any handler that keeps a signature, which this
+        // one does (continuation, compute, subscription, role, registry, the
+        // published root). Registered with NO scope: its store at the pointer is
+        // the peer's own write under `keep`'s contract, so no grant over any
+        // `system/signature/` path is issued for it (`internal_scope` absent →
+        // an empty handler grant below). It reads the peer's ONE retention set.
+        handler_registry.register(Arc::new(signature_handler::SignatureHandler::new(
+            content_store.clone(),
+            notifying_li.clone(),
+            retentions.clone(),
+            &pid,
+        )));
+        bootstrap_handler(
+            &content_store,
+            &notifying_li,
+            &pid,
+            "signature",
+            "system/signature",
+            &["keep"],
         )?;
 
         // Bootstrap: register and seed all core types into the tree
@@ -1864,11 +1895,14 @@ impl PeerBuilder {
 
         #[cfg(feature = "continuation")]
         {
-            let continuation = Arc::new(entity_continuation::ContinuationHandler::new(
-                content_store.clone(),
-                notifying_li.clone(),
-                pid.clone(),
-            ));
+            let continuation = Arc::new(
+                entity_continuation::ContinuationHandler::new(
+                    content_store.clone(),
+                    notifying_li.clone(),
+                    pid.clone(),
+                )
+                .with_retentions(retentions.clone()),
+            );
             handler_registry.register(continuation);
             bootstrap_handler(
                 &content_store,
@@ -1882,11 +1916,14 @@ impl PeerBuilder {
 
         #[cfg(feature = "subscription")]
         let sub_engine = {
-            let sub_engine = Arc::new(entity_subscription::engine::Engine::new(
-                content_store.clone(),
-                notifying_li.clone(),
-                pid.clone(),
-            ));
+            let sub_engine = Arc::new(
+                entity_subscription::engine::Engine::new(
+                    content_store.clone(),
+                    notifying_li.clone(),
+                    pid.clone(),
+                )
+                .with_retentions(retentions.clone()),
+            );
             // Restart equivalence: rebuild the routing index from
             // durable tree state. Without this call, persistent peers
             // start with an empty index and notifications silently drop
@@ -2012,7 +2049,8 @@ impl PeerBuilder {
                     notifying_li.clone(),
                     pid.clone(),
                 )
-                .with_engine(compute_engine.clone()),
+                .with_engine(compute_engine.clone())
+                .with_retentions(retentions.clone()),
             );
             handler_registry.register(compute_handler);
             bootstrap_handler(
@@ -3199,6 +3237,7 @@ impl PeerBuilder {
             content_event_tx,
             engines_started: std::sync::atomic::AtomicBool::new(false),
             attestation_store,
+            retentions,
             grant_resolver,
             #[cfg(feature = "attestation")]
             attestation_index: attestation_index.clone(),
@@ -3370,7 +3409,6 @@ fn publish_relay_self_advertise(
     let signature = entity_types::SignatureData {
         target: advertise_hash,
         signer: identity.content_hash,
-        algorithm: keypair.key_type().label().to_string(),
         signature: keypair.sign(&advertise_hash.to_bytes()).to_vec(),
     };
     let signature_entity = signature
@@ -3381,24 +3419,29 @@ fn publish_relay_self_advertise(
         .put(advertise_entity)
         .map_err(|e| PeerError::BuildError(e.to_string()))?;
 
-    // Signature first — referenced-before-reference — and through S-10's
-    // choke point, so verify-before-bind reaches this writer too.
-    if !entity_handler::bind_verified_signature(
+    // Signature first — referenced-before-reference — **through `keep`**
+    // (companion DRAFT 8 items 21, 25). `keep` refuses a target that is not
+    // held, so the advertise is retained until its own binding below holds it
+    // (`keep_ahead`); that binding is the event that ends the retention.
+    let window = entity_store::Retentions::new();
+    let (kept, effect) = entity_handler::keep_ahead(
         &signature_entity,
+        &identity,
         store.as_ref(),
         index.as_ref(),
-        |h| store.get(h),
-    )
-    .counts()
-    {
-        return Err(PeerError::BuildError(
-            "relay advertise signature did not verify at bind (S-10)".into(),
-        ));
+        &window,
+    );
+    if let Err(refusal) = kept {
+        return Err(PeerError::BuildError(format!(
+            "relay advertise signature was not kept: {}",
+            refusal.message()
+        )));
     }
     index.set(
         &entity_relay::advertise_path(peer_id, peer_id),
         advertise_hash,
     );
+    window.release(&effect);
     Ok(())
 }
 
@@ -3553,10 +3596,6 @@ fn create_handler_grant(
     let sig_bytes = keypair.sign(&cap_entity.content_hash.to_bytes());
     let sig_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
         (
-            entity_ecf::text("algorithm"),
-            entity_ecf::text(keypair.key_type().label()),
-        ),
-        (
             entity_ecf::text("signature"),
             entity_ecf::Value::Bytes(sig_bytes),
         ),
@@ -3582,17 +3621,24 @@ fn create_handler_grant(
     // the §3.5 invariant-pointer path `system/signature/{grant_hash}`, keyed
     // by the grant entity's content hash (CONVERGENT ruling — the same
     // convention used for every other detached signature in the tree).
-    if !entity_handler::bind_verified_signature(
+    //
+    // ⛔ **Through `keep`** (post-`0.8.3.30` C §2 items 3a, 3c): *"a peer
+    // keeps the signatures over its own handler grants … at its own invariant
+    // pointers"*, and a handler of the peer's own keeps one through `keep` as
+    // well. The grant is bound just above, so it is held.
+    let identity = keypair
+        .peer_entity()
+        .map_err(|e| PeerError::BuildError(format!("handler grant identity: {e}")))?;
+    if let Err(refusal) = entity_handler::keep_bound_statement(
         &sig_entity,
+        &identity,
         content_store.as_ref(),
         location_index.as_ref(),
-        |h| content_store.get(h),
-    )
-    .counts()
-    {
-        return Err(PeerError::BuildError(
-            "handler grant signature did not verify at bind (S-10)".into(),
-        ));
+    ) {
+        return Err(PeerError::BuildError(format!(
+            "handler grant signature was not kept: {}",
+            refusal.message()
+        )));
     }
 
     tracing::debug!(
@@ -6084,7 +6130,6 @@ mod tests {
         let bad_sig = entity_types::SignatureData {
             target: cap_hash,
             signer: local_identity,
-            algorithm: "ed25519".to_string(),
             signature: vec![0u8; 64],
         };
         let bad_sig_entity = bad_sig.to_entity().unwrap();
@@ -6176,7 +6221,6 @@ mod tests {
         let sig = entity_types::SignatureData {
             target: expired_hash,
             signer: local_identity,
-            algorithm: "ed25519".to_string(),
             signature: sig_bytes.to_vec(),
         };
         peer.tree()
@@ -6365,7 +6409,6 @@ mod tests {
         let sig = entity_types::SignatureData {
             target: future_hash,
             signer: local_identity,
-            algorithm: "ed25519".to_string(),
             signature: sig_bytes.to_vec(),
         };
         peer.tree()
@@ -7180,11 +7223,6 @@ mod tests {
             })
             .expect("capability signature present in auth_included");
         assert_eq!(sig.signer, server_identity_hash, "cap signed by the server");
-        assert_eq!(
-            sig.algorithm,
-            server_kt.label(),
-            "algorithm == server key_type"
-        );
         entity_crypto::verify_for_key_type(
             server_kt,
             &server_pubkey,

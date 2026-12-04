@@ -626,13 +626,19 @@ async fn delegate_response_includes_parent_chain() {
         .clone();
     let parent_hash = parent_token.content_hash;
 
-    let del_ctx = make_ctx(
+    // The HOLDER carries the parent's chain (C §2 item 3a: *"the holder of a
+    // capability keeps its links' signatures … so that it can bundle them
+    // when the chain leaves it"*). `request` no longer writes the minted
+    // signature at a pointer — the token is returned, not held here — so the
+    // parent's signature reaches this bundle only because it is carried.
+    let mut del_ctx = make_ctx(
         "delegate",
         delegate_params(parent_hash, &req_grants),
         None,
         identity_hash,
         None,
     );
+    del_ctx.included = req_res.included.clone();
     let del_res = handler.handle(&del_ctx).await.unwrap();
     assert_eq!(del_res.status, STATUS_OK);
 
@@ -645,8 +651,7 @@ async fn delegate_response_includes_parent_chain() {
     assert_eq!(tokens.len(), 2, "leaf + parent token both in included");
     assert!(del_res.included.contains_key(&parent_hash));
 
-    // Parent's signature should resolve via the §3.5 invariant pointer
-    // path (handler binds sigs there at mint time).
+    // Parent's signature: located in the carried `included` by its fields.
     let sigs: Vec<_> = del_res
         .included
         .values()
@@ -976,7 +981,6 @@ async fn a_revoke_presenting_the_chain_binds_a_marker_with_no_lifetime() {
     let sig = entity_types::SignatureData {
         target: token_hash,
         signer: identity_hash,
-        algorithm: kp.key_type().label().to_string(),
         signature: kp.sign(&token_hash.to_bytes()).to_vec(),
     }
     .to_entity()
@@ -1093,18 +1097,17 @@ async fn a_thousand_recordable_revokes_by_one_caller_are_all_accepted() {
         let sig = entity_types::SignatureData {
             target: token_hash,
             signer: identity_hash,
-            algorithm: kp.key_type().label().to_string(),
             signature: kp.sign(&token_hash.to_bytes()).to_vec(),
         }
         .to_entity()
         .unwrap();
-        assert!(entity_handler::bind_verified_signature(
-            &sig,
-            store.as_ref(),
-            handler.location_index.as_ref(),
-            |h| store.get(h),
-        )
-        .counts());
+        // Fixture: the signature at its pointer, written directly — the
+        // tokens are not bound, so `keep` would refuse them as not held.
+        store.put(sig.clone()).unwrap();
+        handler.location_index.set(
+            &entity_hash::invariant_signature_path(&pid, &token_hash),
+            sig.content_hash,
+        );
 
         let ctx = revoke_ctx(
             token_hash,

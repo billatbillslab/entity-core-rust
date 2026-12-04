@@ -594,7 +594,6 @@ mod tests {
         // Sign capability with local keypair (granter)
         let cap_sig_bytes = local_keypair.sign(&cap_hash.to_bytes());
         let cap_sig_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-            (entity_ecf::text("algorithm"), entity_ecf::text("ed25519")),
             (
                 entity_ecf::text("signature"),
                 entity_ecf::Value::Bytes(cap_sig_bytes.to_vec()),
@@ -633,7 +632,6 @@ mod tests {
         // Sign EXECUTE with author keypair
         let exec_sig_bytes = keypair.sign(&exec_entity.content_hash.to_bytes());
         let exec_sig_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-            (entity_ecf::text("algorithm"), entity_ecf::text("ed25519")),
             (
                 entity_ecf::text("signature"),
                 entity_ecf::Value::Bytes(exec_sig_bytes.to_vec()),
@@ -757,7 +755,6 @@ mod tests {
 
         let wrong_sig_bytes = wrong_kp.sign(&envelope.root.content_hash.to_bytes());
         let wrong_sig_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-            (entity_ecf::text("algorithm"), entity_ecf::text("ed25519")),
             (
                 entity_ecf::text("signature"),
                 entity_ecf::Value::Bytes(wrong_sig_bytes.to_vec()),
@@ -1596,7 +1593,6 @@ mod tests {
         let sig = entity_types::SignatureData {
             target: cap.content_hash,
             signer: signer_id.content_hash,
-            algorithm: "ed25519".into(),
             signature: signer_kp.sign(&cap.content_hash.to_bytes()).to_vec(),
         }
         .to_entity()
@@ -2158,7 +2154,6 @@ mod tests {
 
         let sig_bytes = local_kp.sign(&cap_hash.to_bytes());
         let sig_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-            (entity_ecf::text("algorithm"), entity_ecf::text("ed25519")),
             (
                 entity_ecf::text("signature"),
                 entity_ecf::Value::Bytes(sig_bytes.to_vec()),
@@ -2318,7 +2313,6 @@ mod tests {
 
         let sig_bytes = local_kp.sign(&cap_hash.to_bytes());
         let sig_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-            (entity_ecf::text("algorithm"), entity_ecf::text("ed25519")),
             (
                 entity_ecf::text("signature"),
                 entity_ecf::Value::Bytes(sig_bytes.to_vec()),

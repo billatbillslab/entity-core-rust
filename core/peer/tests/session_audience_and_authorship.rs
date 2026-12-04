@@ -390,10 +390,6 @@ async fn row3_an_authored_request_with_no_audience_at_all_is_400_invalid_request
         entity_entity::TYPE_SIGNATURE,
         entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
             (
-                entity_ecf::text("algorithm"),
-                entity_ecf::text(link.client.key_type().label()),
-            ),
-            (
                 entity_ecf::text("signature"),
                 entity_ecf::Value::Bytes(sig_bytes),
             ),
@@ -605,7 +601,6 @@ async fn row5_the_refusal_order_is_structure_then_signature_then_deadline_then_c
         let broken = entity_types::SignatureData {
             target: sig_data.target,
             signer: sig_data.signer,
-            algorithm: sig_data.algorithm.clone(),
             signature: broken_bytes,
         }
         .to_entity()

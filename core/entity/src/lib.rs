@@ -51,6 +51,11 @@ pub fn canonical_deletion_marker_hash() -> Hash {
     *CACHED.get_or_init(|| canonical_deletion_marker_entity().content_hash)
 }
 
+/// D §2 item 1's `NO_PEER`: what [`EntityUri::extract_peer`] returns for a
+/// uri `dispatch_path` refuses. Empty, so it is no peer-id — it satisfies no
+/// grant (§3.6) and never equals the local peer. Never on the wire.
+pub const NO_PEER: &str = "";
+
 /// URI scheme for entity references.
 pub const URI_SCHEME: &str = "entity://";
 
@@ -499,43 +504,53 @@ impl EntityUri {
         segment.len() == 46 && segment.bytes().all(|b| BASE58.contains(&b))
     }
 
-    /// Extract the peer a URI addresses (V7 §5.2 `extract_peer`).
+    /// The dispatch path of `uri` (§1.4 / §5.2 `dispatch_path`): qualify,
+    /// then `validate_absolute_path`. An `entity://{authority}/…` keeps its
+    /// authority as segment one, so an authority that is not a peer_id is
+    /// refused here — `400 invalid_path` at every call site that answers it.
+    ///
+    /// ⚠ Shape only: §1.5's FORM clause on the first segment lives in
+    /// `entity-crypto` (`check_path_peer_id_form`), which this crate cannot
+    /// depend on. A shape-valid, form-invalid first segment passes here and
+    /// fails closed at `peers_dimension_admits` (`is_canonical_peer_id`).
+    pub fn dispatch_path(uri: &str, local_peer_id: &str) -> Result<String, String> {
+        let qualified = Self::qualify_path(uri, local_peer_id);
+        Self::validate_absolute_path(&qualified)?;
+        Ok(qualified)
+    }
+
+    /// Extract the peer a URI addresses (§5.2 `extract_peer`, post-`0.8.3.30`
+    /// D §2 item 1, F195).
     ///
     /// ```text
     /// extract_peer(uri, local_peer_id):
-    ///   first = first_segment(uri)
-    ///   if is_peer_id(first): return first
-    ///   return local_peer_id
+    ///   canonical = dispatch_path(uri, local_peer_id)
+    ///   if canonical is error: return NO_PEER
+    ///   return split(canonical[1:], "/")[0]
     /// ```
     ///
-    /// This is the `target_peer` fed to the `peers` dimension of
-    /// [`check_permission`]. It is deliberately **not** `local_peer_id`: a
-    /// dispatch whose URI names a foreign peer must be tested against that
-    /// peer, or a grant scoped `peers: {include: [local]}` (or absent, which
-    /// defaults to the same) authorizes a *foreign* namespace. Passing `local`
-    /// here is a privilege escalation, not a conservative default.
+    /// ⛔ **One parser.** This used to read the raw uri itself and fall back
+    /// to `local_peer_id` for any first segment that was not a peer_id — so
+    /// `entity://X/…` with a malformed `X` was checked against the LOCAL
+    /// scope, which every unscoped grant covers, while the dispatch chain
+    /// refused the same uri `400 invalid_path`. Through [`Self::dispatch_path`]
+    /// the two cannot disagree. A refused uri targets [`NO_PEER`], which is
+    /// not a peer-id and so satisfies no grant (§3.6) — never the local peer.
     ///
-    /// Short-form and non-peer-prefixed absolute paths (`system/tree`,
-    /// `/system/tree`) belong to the local peer.
+    /// A peer-relative uri (`system/tree`) still targets the local peer,
+    /// because qualification prefixes it. This is the `target_peer` fed to
+    /// the `peers` dimension of [`check_permission`]; passing `local` for a
+    /// foreign uri would be a privilege escalation.
     ///
     /// [`check_permission`]: ../entity_capability/fn.check_permission.html
     pub fn extract_peer(uri: &str, local_peer_id: &str) -> String {
-        // `entity://{authority}/rest` — the authority IS the first segment.
-        // Note this cannot go through `normalize_path`, which *strips* the
-        // authority; routing it through there would read every `entity://`
-        // URI as local, which is the escalation this function exists to stop.
-        let rest = match uri.strip_prefix(URI_SCHEME) {
-            Some(rest) => rest,
-            None => uri.strip_prefix('/').unwrap_or(uri),
-        };
-        let first = match rest.find('/') {
-            Some(slash) => &rest[..slash],
-            None => rest,
-        };
-        if Self::is_peer_id(first) {
-            first.to_string()
-        } else {
-            local_peer_id.to_string()
+        match Self::dispatch_path(uri, local_peer_id) {
+            Ok(canonical) => canonical[1..]
+                .split('/')
+                .next()
+                .unwrap_or_default()
+                .to_string(),
+            Err(_) => NO_PEER.to_string(),
         }
     }
 
@@ -1283,14 +1298,31 @@ mod tests {
             "a bare peer-id is still a target peer"
         );
 
-        // Short forms and non-peer-prefixed absolutes belong to the local peer.
-        for local_form in ["system/tree", "/system/tree", ""] {
+        // A peer-relative uri belongs to the local peer: qualification
+        // prefixes it.
+        assert_eq!(
+            EntityUri::extract_peer("system/tree", local.as_str()),
+            local.to_string(),
+            "a peer-relative uri is local"
+        );
+        // ⛔ D §2 item 1 (F195): a uri `dispatch_path` refuses targets NO
+        // peer — never the local one. Each of these was read as LOCAL before
+        // D, so a sub-dispatch naming it was checked against the local scope
+        // that every unscoped grant covers.
+        for refused in [
+            "entity://notapeer/system/tree".to_string(),
+            "entity:///system/tree".to_string(),
+            "/system/tree".to_string(),
+            format!("entity://{}x/system/tree", local),
+        ] {
             assert_eq!(
-                EntityUri::extract_peer(local_form, local.as_str()),
-                local.to_string(),
-                "{local_form:?} has no authority, so it is local"
+                EntityUri::extract_peer(&refused, local.as_str()),
+                NO_PEER,
+                "{refused:?} fails dispatch_path, so it targets no peer"
             );
+            assert!(EntityUri::dispatch_path(&refused, local.as_str()).is_err());
         }
+        assert_ne!(NO_PEER, local.as_str());
         assert_eq!(
             EntityUri::extract_peer(&format!("entity://{}/system/tree", local), local.as_str()),
             local.to_string(),

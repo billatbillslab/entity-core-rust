@@ -7,7 +7,8 @@
 use std::sync::Arc;
 
 use entity_attestation::{
-    find_attestations_targeting, is_attestation_live, AttestationCtx, AttestationIndex,
+    find_attestations_targeting, is_attestation_live, verify_attestation_signature, AttestationCtx,
+    AttestationIndex,
 };
 use entity_handler::{AttestationStatus, AttestationStore};
 use entity_hash::Hash;
@@ -55,7 +56,12 @@ impl AttestationStore for IdentityAttestationStore {
             &ctx,
         );
         for (h, a) in candidates {
-            if is_attestation_live(&h, &a, &ctx, None) {
+            // ⛔ A cert counts only when its signature does (companion DRAFT 8
+            // §0: *"presence in a tree or index is neither"*). This answered
+            // `Attested` on liveness alone. An agent cert is single-sig from
+            // its issuing controller (`attesting`).
+            if verify_attestation_signature(&h, &a, &ctx) && is_attestation_live(&h, &a, &ctx, None)
+            {
                 return AttestationStatus::Attested {
                     public_identity: a.attesting,
                     attestation_hash: h,

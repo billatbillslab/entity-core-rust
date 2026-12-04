@@ -3,9 +3,7 @@
 //! target's same-tier path, per EXTENSION-IDENTITY §6 + EXTENSION-ATTESTATION
 //! §6.3.
 
-use entity_attestation::{
-    persist_attestation, walk_attesting_chain_default, AttestationData, KIND_REVOCATION,
-};
+use entity_attestation::{persist_attestation, AttestationData, KIND_REVOCATION};
 use entity_ecf::text;
 use entity_handler::{
     HandlerContext, HandlerError, HandlerResult, STATUS_BAD_REQUEST, STATUS_NOT_FOUND,
@@ -71,7 +69,7 @@ impl IdentityHandler {
         let attestation_actx = actx.attestation_ctx();
         let resolver_registry = &self.resolver_registry;
         let signer_set_cache = &self.signer_set_cache;
-        let chain = walk_attesting_chain_default(
+        let chain = entity_attestation::walk_attesting_chain_with(
             &target_hash,
             &target,
             |a, c| {
@@ -87,7 +85,14 @@ impl IdentityHandler {
                     },
                 )
             },
+            entity_attestation::DEFAULT_MAX_DEPTH,
             &attestation_actx,
+            // ⛔ IDENTITY's `admissible` (companion DRAFT 8 item 18 step 5):
+            // the walk traverses only links identity would accept. Under the
+            // substrate default (single-sig as `attesting`) a quorum's K-of-N
+            // controller cert is never a candidate, and every chain through
+            // one stopped short of the quorum.
+            &|h, a| crate::validation::identity_statement_verified(h, a, &actx),
         );
         let chain = match chain {
             Some(c) if !c.is_empty() => c,

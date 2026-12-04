@@ -32,7 +32,6 @@ use crate::data::{
     TRUST_PEER_ISSUED_PREFIX,
 };
 use crate::log::now_ms;
-use crate::resolver::resolve_peer_pubkey;
 use crate::{
     binding_body_path, by_name_pointer_path, revocation_by_target_path, revocation_prefix,
     signature_pointer_path, ResolverChainEntry,
@@ -137,40 +136,27 @@ pub fn resolve_one(
     })
 }
 
-/// Verify a `system/signature` at the invariant-pointer `/{registry}/system/
-/// signature/{hex(target)}` proves `target` was signed by the **pinned**
-/// registry key. The pin (spec-problems **P1**): the signer's identity entity,
-/// resolved from `sig.signer`, must derive to the peer-id `registry`. Ed25519
-/// only (spec-problems **P5**).
+/// Does the entity at the registry's invariant pointer
+/// `/{registry}/system/signature/{hex(target)}` prove `target` was signed by
+/// the **pinned** registry key (spec-problems **P1**)?
+///
+/// ⛔ **No field is compared at the pointer** (core C §2 item 2): this checked
+/// `sig.target == target` first, which refuses a relabel of the registry's
+/// own signature and admits nothing the math would not. The pin is that the
+/// key is the registry's — derived from its peer_id, or the kept identity that
+/// derives it — and Ed25519-only (P5) is gone with `entity_handler`'s dispatch.
 fn verify_signed_by_registry(
     content_store: &Arc<dyn ContentStore>,
     location_index: &Arc<dyn LocationIndex>,
     registry: &str,
     target: &Hash,
 ) -> bool {
-    let sig_hash = match location_index.get(&signature_pointer_path(registry, target)) {
-        Some(h) => h,
-        None => return false,
-    };
-    let sig = match content_store
-        .get(&sig_hash)
-        .and_then(|e| SignatureData::from_entity(&e).ok())
-    {
-        Some(s) => s,
-        None => return false,
-    };
-    if &sig.target != target {
-        return false;
-    }
-    let pubkey = match resolve_peer_pubkey(&sig.signer, content_store) {
-        Some(pk) => pk,
-        None => return false,
-    };
-    // The pin: the signer's key must derive to the configured registry peer-id.
-    if entity_crypto::PeerId::from_public_key(&pubkey).as_str() != registry {
-        return false;
-    }
-    entity_crypto::Keypair::verify(&pubkey, &target.to_bytes(), &sig.signature).is_ok()
+    entity_handler::pointer_signed_by_peer_id(
+        location_index.as_ref(),
+        content_store.as_ref(),
+        registry,
+        target,
+    )
 }
 
 /// True if a registry-signed `system/registry/revocation` in the registry's
@@ -445,15 +431,35 @@ async fn cache_signature_for(
     if !cache_entity(reader, content_store, endpoint, &sig_hash).await {
         return;
     }
-    location_index.set(&sig_path, sig_hash);
-
-    // The signer's identity entity — `resolve_peer_pubkey` needs it to derive
-    // the public key the pin is checked against.
-    if let Some(signer) = content_store
-        .get(&sig_hash)
-        .and_then(|e| SignatureData::from_entity(&e).ok())
+    // The signer's identity entity — `keep` needs it, and stores it, so a
+    // later reader can derive the key the pin is checked against.
+    let Some(sig_entity) = content_store.get(&sig_hash) else {
+        return;
+    };
+    let Some(signer) = SignatureData::from_entity(&sig_entity)
+        .ok()
         .map(|s| s.signer)
-    {
-        cache_entity(reader, content_store, endpoint, &signer).await;
+    else {
+        return;
+    };
+    if !cache_entity(reader, content_store, endpoint, &signer).await {
+        return;
     }
+    let Some(identity) = content_store.get(&signer) else {
+        return;
+    };
+    // ⛔ **The holder keeps the signature with the statement, through `keep`**
+    // (companion DRAFT 8 item 21: *"a holder that serves the statement keeps
+    // the signature with it"*). This bound whatever the endpoint served at the
+    // registry's pointer **before any verification**; `keep` stores it only if
+    // it verifies under the identity its `signer` names, over a target this
+    // peer holds — the body is bound before this is called. A refusal caches
+    // nothing at the pointer, and `verify_signed_by_registry` then finds
+    // nothing there.
+    let _ = entity_handler::keep_bound_statement(
+        &sig_entity,
+        &identity,
+        content_store.as_ref(),
+        location_index.as_ref(),
+    );
 }

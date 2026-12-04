@@ -109,21 +109,16 @@ impl Harness {
         let sig_data = SignatureData {
             target: att_hash,
             signer: attesting,
-            algorithm: "ed25519".into(),
             signature: sig_bytes.to_vec(),
         };
         let sig_entity = sig_data.to_entity().expect("encode signature");
         let sig_hash = sig_entity.content_hash;
         self.content_store.put(sig_entity.clone()).expect("put sig");
-        // Bind at the V7 invariant pointer path (§6.2 of identity spec /
-        // attestation §4.1). We use the identity hash as the "signer peer
-        // id" segment for test convenience; the attestation primitive's
-        // `find_signature_for` walks all paths matching the suffix.
-        let sig_path = format!(
-            "/test/{}/system/signature/{}",
-            hex_segment(&attesting),
-            hex_segment(&att_hash)
-        );
+        // Bind at the signer's V7 invariant pointer — the ONE place the read
+        // recipe looks (companion DRAFT 8 item 1). This fixture used a
+        // `/test/{identity hex}/…` path that only a suffix scan of every
+        // peer's pointers could find; that scan is gone.
+        let sig_path = entity_hash::invariant_signature_path(kp.peer_id().as_str(), &att_hash);
         self.location_index.set(&sig_path, sig_hash);
         // Index the attestation.
         self.index.insert(att_hash, att.clone());
@@ -272,18 +267,15 @@ fn tv_i4_revoked_att_still_indexed() {
     let sig_data = SignatureData {
         target: rev_hash,
         signer: alice,
-        algorithm: "ed25519".into(),
         signature: sig_bytes.to_vec(),
     };
     let sig_entity = sig_data.to_entity().unwrap();
+    let sig_hash = sig_entity.content_hash;
     h.content_store.put(sig_entity).unwrap();
+    // The signer's real invariant pointer (companion item 1).
     h.location_index.set(
-        &format!(
-            "/test/{}/system/signature/{}",
-            hex_segment(&alice),
-            hex_segment(&rev_hash)
-        ),
-        sig_data.target,
+        &entity_hash::invariant_signature_path(kp.peer_id().as_str(), &rev_hash),
+        sig_hash,
     );
     h.index.insert(rev_hash, rev);
 
@@ -488,18 +480,15 @@ fn tv_a7_self_revoked_returns_none() {
     let sig_data = SignatureData {
         target: rev_hash,
         signer: alice,
-        algorithm: "ed25519".into(),
         signature: sig_bytes.to_vec(),
     };
     let sig_entity = sig_data.to_entity().unwrap();
+    let sig_hash = sig_entity.content_hash;
     h.content_store.put(sig_entity).unwrap();
+    // The signer's real invariant pointer (companion item 1).
     h.location_index.set(
-        &format!(
-            "/test/{}/system/signature/{}",
-            hex_segment(&alice),
-            hex_segment(&rev_hash)
-        ),
-        rev_hash,
+        &entity_hash::invariant_signature_path(kp.peer_id().as_str(), &rev_hash),
+        sig_hash,
     );
     h.index.insert(rev_hash, rev);
     let bob = h.peer("bob");
@@ -507,20 +496,18 @@ fn tv_a7_self_revoked_returns_none() {
 }
 
 #[test]
-fn tv_a8_substrate_is_signature_agnostic() {
-    // Per spec v1.1 amendment (SI-1): the substrate's
-    // `default_find_authorizing` is signature-agnostic. An attestation
-    // with an invalid signature is still returned by the substrate
-    // primitive — consumers (e.g. identity's `identity_verify_cert`)
-    // layer signature validation per topology.
+fn tv_a8_an_attestation_whose_signature_does_not_verify_is_not_a_candidate() {
+    // ⛔ RE-TAKEN under companion DRAFT 8 item 16: *"TV-A8 becomes: an
+    // attestation whose signature does not verify is not a candidate
+    // (`null`)."* The v1.1 SI-1 reading — the substrate is signature-agnostic
+    // and returns A anyway — is withdrawn: the substrate does not choose the
+    // authority policy, and it never counts an unverified statement (item 15).
     let mut h = Harness::new();
     h.add_peer("alice");
     h.add_peer("bob");
-    let (a_hash, _) = h.add_attestation_unsigned("alice", "bob", vec![("kind", "x")]);
+    let _ = h.add_attestation_unsigned("alice", "bob", vec![("kind", "x")]);
     let bob = h.peer("bob");
-    let found = default_find_authorizing(&bob, &h.ctx())
-        .expect("substrate returns A even with no/invalid signature");
-    assert_eq!(found.0, a_hash);
+    assert!(default_find_authorizing(&bob, &h.ctx()).is_none());
 }
 
 #[test]
@@ -739,18 +726,15 @@ fn tv_a4c_a1_revoked_a0_revives() {
     let sig_data = SignatureData {
         target: rev_hash,
         signer: alice,
-        algorithm: "ed25519".into(),
         signature: sig_bytes.to_vec(),
     };
     let sig_entity = sig_data.to_entity().unwrap();
+    let sig_hash = sig_entity.content_hash;
     h.content_store.put(sig_entity).unwrap();
+    // The signer's real invariant pointer (companion item 1).
     h.location_index.set(
-        &format!(
-            "/test/{}/system/signature/{}",
-            hex_segment(&alice),
-            hex_segment(&rev_hash)
-        ),
-        rev_hash,
+        &entity_hash::invariant_signature_path(kp.peer_id().as_str(), &rev_hash),
+        sig_hash,
     );
     h.index.insert(rev_hash, rev);
     let a0_data = h.index.get(&a0).unwrap();
@@ -814,18 +798,15 @@ fn tv_a4d_a1_revoked_but_a2_lives_a0_stays_dead() {
     let sig_data = SignatureData {
         target: rev_hash,
         signer: alice,
-        algorithm: "ed25519".into(),
         signature: sig_bytes.to_vec(),
     };
     let sig_entity = sig_data.to_entity().unwrap();
+    let sig_hash = sig_entity.content_hash;
     h.content_store.put(sig_entity).unwrap();
+    // The signer's real invariant pointer (companion item 1).
     h.location_index.set(
-        &format!(
-            "/test/{}/system/signature/{}",
-            hex_segment(&alice),
-            hex_segment(&rev_hash)
-        ),
-        rev_hash,
+        &entity_hash::invariant_signature_path(kp.peer_id().as_str(), &rev_hash),
+        sig_hash,
     );
     h.index.insert(rev_hash, rev);
     let a0_data = h.index.get(&a0).unwrap();
@@ -994,4 +975,320 @@ fn pr7_validate_kind_rejects_bare_unnamespaced() {
 fn pr7_validate_kind_rejects_empty_prefix() {
     // Leading `-` means empty prefix → not actually namespaced.
     assert!(crate::validate_kind("-rest").is_err());
+}
+
+// ===========================================================================
+// Companion DRAFT 8 §4 — liveness counts only verified statements (item 15),
+// the walk is existential (item 16), and the read recipe (item 1).
+// ===========================================================================
+
+impl Harness {
+    /// Persist, bind and index `att`, signed by `signer` (at that signer's own
+    /// invariant pointer) or not signed at all.
+    fn add_raw(&mut self, att: AttestationData, signer: Option<&str>) -> Hash {
+        let entity = att.to_entity().unwrap();
+        let h = entity.content_hash;
+        self.content_store.put(entity).unwrap();
+        self.location_index
+            .set(&format!("/test/system/attestation/{}", hex_segment(&h)), h);
+        if let Some(name) = signer {
+            let sig = self.signature_by(name, h);
+            let sig_hash = sig.content_hash;
+            self.content_store.put(sig).unwrap();
+            let pid = self.keypairs[name].peer_id();
+            self.location_index.set(
+                &entity_hash::invariant_signature_path(pid.as_str(), &h),
+                sig_hash,
+            );
+        }
+        self.index.insert(h, att);
+        h
+    }
+
+    /// `name`'s genuine signature entity over `target`.
+    fn signature_by(&self, name: &str, target: Hash) -> Entity {
+        SignatureData {
+            target,
+            signer: self.peer(name),
+            signature: self.keypairs[name].sign(&target.to_bytes()).to_vec(),
+        }
+        .to_entity()
+        .unwrap()
+    }
+}
+
+fn att(attesting: Hash, attested: Hash, kind: &str, supersedes: Option<Hash>) -> AttestationData {
+    AttestationData {
+        attesting,
+        attested,
+        properties: vec![(text("kind"), text(kind))],
+        supersedes,
+        not_before: None,
+        expires_at: None,
+    }
+}
+
+#[test]
+fn item_15_an_unsigned_supersession_does_not_kill() {
+    let mut h = Harness::new();
+    let (alice, bob) = (h.add_peer("alice"), h.add_peer("bob"));
+    let a = h.add_raw(att(alice, bob, "x", None), Some("alice"));
+    let a_data = h.index.get(&a).unwrap();
+    // An unsigned B naming `supersedes: A`.
+    let _ = h.add_raw(
+        AttestationData {
+            properties: vec![(text("kind"), text("x")), (text("v"), text("unsigned"))],
+            ..att(alice, bob, "x", Some(a))
+        },
+        None,
+    );
+    assert!(
+        is_attestation_live(&a, &a_data, &h.ctx(), None),
+        "an unsigned successor counts for nothing"
+    );
+    // Control: B signed by A's attesting → A is superseded.
+    let _ = h.add_raw(
+        AttestationData {
+            properties: vec![(text("kind"), text("x")), (text("v"), text("signed"))],
+            ..att(alice, bob, "x", Some(a))
+        },
+        Some("alice"),
+    );
+    assert!(!is_attestation_live(&a, &a_data, &h.ctx(), None));
+}
+
+#[test]
+fn item_15_a_foreign_supersession_does_not_kill() {
+    let mut h = Harness::new();
+    let (alice, bob) = (h.add_peer("alice"), h.add_peer("bob"));
+    let mallory = h.add_peer("mallory");
+    let a = h.add_raw(att(alice, bob, "x", None), Some("alice"));
+    let a_data = h.index.get(&a).unwrap();
+    // Correctly signed — by mallory, who is not entitled to supersede A.
+    let _ = h.add_raw(att(mallory, bob, "x", Some(a)), Some("mallory"));
+    assert!(is_attestation_live(&a, &a_data, &h.ctx(), None));
+}
+
+#[test]
+fn item_15_an_unsigned_self_revocation_does_not_revive_the_predecessor() {
+    let mut h = Harness::new();
+    let (alice, bob) = (h.add_peer("alice"), h.add_peer("bob"));
+    let a0 = h.add_raw(att(alice, bob, "x", None), Some("alice"));
+    let a1 = h.add_raw(
+        AttestationData {
+            properties: vec![(text("kind"), text("x")), (text("gen"), text("1"))],
+            ..att(alice, bob, "x", Some(a0))
+        },
+        Some("alice"),
+    );
+    let (d0, d1) = (h.index.get(&a0).unwrap(), h.index.get(&a1).unwrap());
+    // An unsigned revocation of A1 naming A1's attesting.
+    let _ = h.add_raw(att(alice, a1, KIND_REVOCATION, None), None);
+    assert!(
+        is_attestation_live(&a1, &d1, &h.ctx(), None),
+        "A1 live: the revocation is unsigned"
+    );
+    assert!(
+        !is_attestation_live(&a0, &d0, &h.ctx(), None),
+        "A0 stays rotated away"
+    );
+    // Control: the revocation signed by A1's attesting.
+    let _ = h.add_raw(
+        AttestationData {
+            properties: vec![
+                (text("kind"), text(KIND_REVOCATION)),
+                (text("n"), text("2")),
+            ],
+            ..att(alice, a1, KIND_REVOCATION, None)
+        },
+        Some("alice"),
+    );
+    assert!(!is_attestation_live(&a1, &d1, &h.ctx(), None));
+    assert!(
+        is_attestation_live(&a0, &d0, &h.ctx(), None),
+        "predecessor revival, by the entitled party only"
+    );
+}
+
+#[test]
+fn item_16_the_walk_is_existential() {
+    // A controller C with its genuine chain to a terminating party Q, and a
+    // correctly signed attestation about C by an unrelated key with a LOWER
+    // content hash. A lowest-hash pick follows the decoy and never
+    // terminates; the existential walk returns the genuine chain.
+    let mut h = Harness::new();
+    let q = h.add_peer("quorum");
+    let c = h.add_peer("controller");
+    let leaf_target = h.add_peer("device");
+    let decoy_key = h.add_peer("unrelated");
+    let genuine = h.add_raw(att(q, c, "x", None), Some("quorum"));
+    let mut n = 0u32;
+    let decoy = loop {
+        let candidate = AttestationData {
+            properties: vec![(text("kind"), text("x")), (text("n"), text(n.to_string()))],
+            ..att(decoy_key, c, "x", None)
+        };
+        if candidate.to_entity().unwrap().content_hash < genuine {
+            break h.add_raw(candidate, Some("unrelated"));
+        }
+        n += 1;
+    };
+    assert!(decoy < genuine, "fixture: the decoy sorts first");
+    let start = h.add_raw(att(c, leaf_target, "x", None), Some("controller"));
+    let start_data = h.index.get(&start).unwrap();
+    let chain =
+        crate::walk_attesting_chain_default(&start, &start_data, |a, _| a.attesting == q, &h.ctx())
+            .expect("a chain exists, so the walk finds it");
+    assert_eq!(chain.last().unwrap().0, genuine);
+    // Control: the genuine link removed from the index → no chain.
+    let mut h2 = Harness::new();
+    std::mem::swap(&mut h2, &mut h);
+    h2.index.remove(&genuine);
+    assert!(crate::walk_attesting_chain_default(
+        &start,
+        &start_data,
+        |a, _| a.attesting == q,
+        &h2.ctx()
+    )
+    .is_none());
+}
+
+#[test]
+fn item_1_the_read_recipe_relabel_carried_relabel_not_found_and_f178() {
+    let mut h = Harness::new();
+    let (alice, bob) = (h.add_peer("alice"), h.add_peer("bob"));
+    let t = h.add_raw(att(alice, bob, "x", None), None);
+    let t_data = h.index.get(&t).unwrap();
+    let alice_pid = h.keypairs["alice"].peer_id();
+    let pointer = entity_hash::invariant_signature_path(alice_pid.as_str(), &t);
+    let genuine = h.signature_by("alice", t);
+    let relabel = SignatureData {
+        target: t,
+        signer: bob, // `signer` rewritten; the bytes are alice's over T
+        signature: SignatureData::from_entity(&genuine).unwrap().signature,
+    }
+    .to_entity()
+    .unwrap();
+
+    // A relabel at alice's pointer IS alice's signature over T.
+    h.content_store.put(relabel.clone()).unwrap();
+    h.location_index.set(&pointer, relabel.content_hash);
+    assert!(
+        verify_attestation_signature(&t, &t_data, &h.ctx()),
+        "relabel at the pointer"
+    );
+
+    // F178: alice's genuine signature over ANOTHER hash at her pointer for T.
+    let x = h.add_raw(att(alice, alice, "other", None), None);
+    let over_x = SignatureData {
+        target: t,
+        signer: alice,
+        signature: h.keypairs["alice"].sign(&x.to_bytes()).to_vec(),
+    }
+    .to_entity()
+    .unwrap();
+    h.content_store.put(over_x.clone()).unwrap();
+    h.location_index.set(&pointer, over_x.content_hash);
+    assert!(
+        !verify_attestation_signature(&t, &t_data, &h.ctx()),
+        "F178: not alice's over T"
+    );
+
+    // Junk at the pointer, the genuine signature carried → found (not found
+    // here is not unsigned).
+    h.included.insert(genuine.content_hash, genuine.clone());
+    assert!(
+        verify_attestation_signature(&t, &t_data, &h.ctx()),
+        "carried, not stored"
+    );
+    h.included.clear();
+    assert!(
+        !verify_attestation_signature(&t, &t_data, &h.ctx()),
+        "control: junk alone"
+    );
+
+    // A relabel carried in `included`, the pointer empty → not found.
+    h.location_index.remove(&pointer);
+    h.included.insert(relabel.content_hash, relabel);
+    assert!(
+        !verify_attestation_signature(&t, &t_data, &h.ctx()),
+        "a carried relabel is not located"
+    );
+}
+
+/// ⛔ **Item 23 — creating stores the entitled signers only.**
+/// `attestation:create` carrying the attester's signature and a second
+/// signature over the attestation by a fresh key → afterwards the attester's
+/// signature is at its pointer and the fresh key's is not (companion DRAFT 8
+/// §4 *"Creating stores the entitled signers only"*).
+#[tokio::test]
+async fn item_23_create_keeps_the_entitled_signers_signature_only() {
+    use entity_handler::Handler;
+    let mut h = Harness::new();
+    let (alice, bob) = (h.add_peer("alice"), h.add_peer("bob"));
+    let fresh = h.add_peer("fresh");
+    let local = Keypair::from_seed([0x61; 32]).peer_id().to_string();
+    let handler = crate::AttestationHandler::new(
+        h.content_store.clone(),
+        h.location_index.clone(),
+        h.index.clone(),
+        local.clone(),
+    );
+    let a = att(alice, bob, "app-x", None);
+    let a_hash = a.to_entity().unwrap().content_hash;
+    let params = Entity::new(
+        "system/attestation/create-request",
+        entity_ecf::to_ecf(&ciborium::Value::Map(vec![
+            (text("attested"), ciborium::Value::Bytes(bob.to_bytes())),
+            (text("attesting"), ciborium::Value::Bytes(alice.to_bytes())),
+            (
+                text("properties"),
+                ciborium::Value::Map(a.properties.clone()),
+            ),
+        ])),
+    )
+    .unwrap();
+    let execute = Entity::new(
+        "system/protocol/execute",
+        entity_ecf::to_ecf(&ciborium::Value::Map(vec![(
+            text("operation"),
+            text("create"),
+        )])),
+    )
+    .unwrap();
+    let attester_sig = h.signature_by("alice", a_hash);
+    let fresh_sig = h.signature_by("fresh", a_hash);
+    let mut included = HashMap::new();
+    for e in [&attester_sig, &fresh_sig] {
+        included.insert(e.content_hash, e.clone());
+    }
+    let ctx = entity_handler::HandlerContext::builder(execute, params)
+        .pattern("system/attestation")
+        .operation("create")
+        .resource_target(entity_capability::ResourceTarget {
+            targets: vec![format!("/{local}/app/attestations/one")],
+            exclude: vec![],
+        })
+        .included(included)
+        .build();
+    let r = handler.handle(&ctx).await.unwrap();
+    assert_eq!(
+        r.status,
+        200,
+        "{:?}",
+        String::from_utf8_lossy(&r.result.data)
+    );
+    let at = |name: &str| {
+        h.location_index.get(&entity_hash::invariant_signature_path(
+            h.keypairs[name].peer_id().as_str(),
+            &a_hash,
+        ))
+    };
+    assert_eq!(
+        at("alice"),
+        Some(attester_sig.content_hash),
+        "the attester's is kept"
+    );
+    assert_eq!(at("fresh"), None, "the fresh key's is not");
+    let _ = fresh;
 }

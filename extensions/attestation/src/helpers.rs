@@ -7,13 +7,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use entity_crypto::Keypair;
-use entity_entity::{Entity, TYPE_SIGNATURE};
+use entity_entity::Entity;
 use entity_hash::Hash;
 use entity_store::{ContentStore, LocationIndex};
-use entity_types::SignatureData;
+use entity_types::PeerData;
 
-use crate::data::{hex_segment, AttestationData};
+use crate::data::AttestationData;
 use crate::index::AttestationIndex;
 use crate::{DEFAULT_MAX_DEPTH, KIND_REVOCATION};
 
@@ -60,106 +59,66 @@ pub fn verify_specific_signer(
     expected_signer: &Hash,
     ctx: &AttestationCtx,
 ) -> bool {
-    let public_key = match resolve_peer(expected_signer, ctx.included, ctx.content_store) {
-        Some(pk) => pk,
-        None => return false,
-    };
-    // ⛔ **ANY candidate that verifies, never the first one located `[MUST]`**
-    // (F159, `0.8.3.29`).
-    //
-    // ⚠ **Arch's §2 says the extension texts do not have this shape, because
-    // their `find_signature_by_signer` reads the single §3.5 tree slot "which
-    // only a verified signature can hold". That reasoning does not hold at
-    // THIS seat**, and the difference is one line of our own: the lookup below
-    // reads the envelope's `included` **first** and only falls through to the
-    // slot. So the wire half is attacker-writable here even though the durable
-    // half is not, and a planted non-verifying signature naming a constituent
-    // dropped that constituent from an identity dual-sig or a quorum K-of-N
-    // count. Routed back to arch rather than fixed silently, because the
-    // reasoning is what needs correcting, not just our code.
-    candidate_signatures(att_hash, expected_signer, ctx)
-        .into_iter()
-        .any(|sig| Keypair::verify(&public_key, &att_hash.to_bytes(), &sig.signature).is_ok())
+    signature_by_signer_found(att_hash, expected_signer, ctx)
 }
 
-/// Every signature targeting `target` from `signer`. Two-phase lookup:
-/// (1) `included` map (in-flight via envelope, per EXTENSION-IDENTITY §6.2);
-/// (2) tree-resident at the V7 invariant pointer path
-/// `{signer_peer_id}/system/signature/{target_hex}`.
+/// ⛔ **§4.0's `find_signature_by_signer`, as a predicate — the read recipe,
+/// and every reader in this extension calls it** (companion DRAFT 8 item 1; core C §2 item 2).
 ///
-/// ⛔ **Plural — a locator that returns one is F159** (`0.8.3.29`). The slot
-/// holds at most one; `included` can hold any number, and the caller tries
-/// them all.
-fn candidate_signatures(target: &Hash, signer: &Hash, ctx: &AttestationCtx) -> Vec<SignatureData> {
-    let mut found: Vec<SignatureData> =
-        entity_entity::signatures_by_signer(ctx.included.values(), target, signer)
-            .into_iter()
-            .filter_map(|e| SignatureData::from_entity(e).ok())
-            .collect();
-    // Tree-resident lookup at the invariant pointer path.
-    // Identity hash format: the `signer` peer ID is derived from the identity
-    // entity hash; its tree paths are keyed by the Base58 `peer_id` string
-    // (see EntityUri). We don't have the identity→peer_id mapping at this
-    // layer; instead, scan all signature entities targeting `target` and
-    // match by signer field in the SignatureData. This is functionally
-    // equivalent and avoids cross-crate dependencies on the protocol layer.
-    let prefix_suffix = format!("system/signature/{}", hex_segment(target));
-    for entry in ctx.location_index.list("/") {
-        if !entry.path.ends_with(&prefix_suffix) {
-            continue;
-        }
-        let entity = match ctx.content_store.get(&entry.hash) {
-            Some(e) => e,
-            None => continue,
-        };
-        if entity.entity_type != TYPE_SIGNATURE {
-            continue;
-        }
-        let sig = match SignatureData::from_entity(&entity) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        if &sig.target == target && &sig.signer == signer {
-            found.push(sig);
-        }
-    }
-    found
+/// True when signer S's signature over `target` is FOUND: a candidate in
+/// `included` located by `target` and `signer` (and nothing else carried is
+/// one), then S's invariant pointer `/{S's peer_id}/system/signature/{hex}`,
+/// where **no field is compared** — the bytes verify over `target` (the hash
+/// the caller asks about, never `sig.target`) under S's key, dispatched from
+/// S's `key_type`, or the entity there is not S's signature.
+///
+/// What this replaced, and why each part was wrong under C:
+/// - it **scanned every peer's pointer** for a path ending in the target's
+///   hex and compared `signer` — a relabel at S's own pointer (S's genuine
+///   bytes, `signer` rewritten) was refused, F173 one reader late;
+/// - it verified with `Keypair::verify`, **Ed25519 only** — an Ed448 signer
+///   was never found;
+/// - F178: S's genuine signature over X at S's pointer for T is not S's over
+///   T, and verifying over the asked hash is what says so.
+///
+/// `false` is *not found here*, never *S did not sign*. ⚠ **Named for what
+/// it returns:** §4.0 calls it `find_signature_by_signer`, and that NAME is
+/// one `signature_lookup_sites.rs` refuses because an `Option`-returning
+/// locator by it was F159. This answers a bool and verifies every candidate.
+pub fn signature_by_signer_found(target: &Hash, signer: &Hash, ctx: &AttestationCtx) -> bool {
+    let Some(identity) = resolve_identity(signer, ctx.included, ctx.content_store) else {
+        return false;
+    };
+    let at_pointer = identity.canonical_peer_id().and_then(|pid| {
+        entity_handler::entity_at_pointer(
+            ctx.location_index.as_ref(),
+            ctx.content_store.as_ref(),
+            &pid,
+            target,
+        )
+    });
+    entity_handler::signer_signed(
+        ctx.included.values(),
+        at_pointer.as_ref(),
+        target,
+        signer,
+        &identity,
+    )
 }
 
-/// PR-2 (PROPOSAL-SYSTEM-PEER-RENAME): renamed from `resolve_peer_pubkey`.
-/// Spec contract `resolve_peer(peer_hash, ctx) → peer_entity` is at the
-/// substrate level (EXTENSION-ATTESTATION §4.0). This is a private helper
-/// that fuses entity lookup + pubkey extraction.
-fn resolve_peer(
+/// PR-2 (PROPOSAL-SYSTEM-PEER-RENAME): §4.0's `resolve_peer(peer_hash, ctx) →
+/// peer_entity`. Store first, then `included` — an inbound EXECUTE's
+/// `included` is request-scoped, so a signer's identity routinely exists only
+/// there, and a store-only read fails closed as *"does not verify"*.
+fn resolve_identity(
     peer_hash: &Hash,
     included: &HashMap<Hash, Entity>,
     content_store: &Arc<dyn ContentStore>,
-) -> Option<[u8; 32]> {
-    // ⛔ **`included` is consulted, and under S-7 rev 7 R-1 that is no longer
-    // belt-and-braces `[MUST]`.** §6.5's ingest used to persist every
-    // `system/peer` an inbound envelope carried, so a store-only lookup
-    // happened to work. R-1 makes an inbound EXECUTE's `included`
-    // **request-scoped** unless its chain is rooted at an operator-chosen
-    // grantee — *"nothing an inbound EXECUTE carries reaches the store"* — so a
-    // signer's identity now routinely exists only here. A store-only read fails
-    // closed, which presents as *"this signature does not verify"* on a
-    // signature that verifies perfectly.
+) -> Option<PeerData> {
     let entity = content_store
         .get(peer_hash)
         .or_else(|| included.get(peer_hash).cloned())?;
-    if entity.entity_type != entity_crypto::TYPE_PEER {
-        return None;
-    }
-    let value: ciborium::Value = ciborium::from_reader(entity.data.as_slice()).ok()?;
-    let map = value.as_map()?;
-    let pk_bytes = map.iter().find_map(|(k, v)| {
-        if k.as_text() == Some("public_key") {
-            v.as_bytes()
-        } else {
-            None
-        }
-    })?;
-    pk_bytes.as_slice().try_into().ok()
+    PeerData::from_entity(&entity).ok()
 }
 
 // ===========================================================================
@@ -167,7 +126,8 @@ fn resolve_peer(
 // ===========================================================================
 
 /// Composite liveness check (§4.3): not expired; not superseded; not
-/// self-revoked. `as_of` defaults to current epoch ms.
+/// self-revoked. `as_of` defaults to current epoch ms. The default
+/// `admissible` — see [`is_attestation_live_with`].
 ///
 /// **Spec ambiguity (logged in `docs/SPEC-AMBIGUITIES.md`).** §4.3's
 /// pseudocode reads only DIRECT supersedes successors, but TV-A4 requires
@@ -185,22 +145,70 @@ pub fn is_attestation_live(
     ctx: &AttestationCtx,
     as_of: Option<u64>,
 ) -> bool {
+    is_attestation_live_with(att_hash, att, ctx, as_of, &|h, a| {
+        verify_attestation_signature(h, a, ctx)
+    })
+}
+
+/// ⛔ **§4.3 — liveness counts only verified statements `[MUST]`**
+/// (companion DRAFT 8 item 15, absorbing A-1).
+///
+/// A successor or a revocation counts toward liveness only if `admissible`
+/// holds for it — by default [`verify_attestation_signature`], the statement
+/// verified as its `attesting` party's; a consumer MAY narrow it, never widen
+/// it — **and** only if it is the statement of the party entitled to make it:
+///
+/// - a **successor** of X counts only if its `attesting` is X's own
+///   `attesting` (the party entitled to supersede, as `:supersede`'s wrapper
+///   already requires) and it is admissible;
+/// - a **self-revocation** of X counts only if its `attesting` is X's and it
+///   is admissible — the field comparison alone decides nothing.
+///
+/// *"Signature validation is not part of liveness"* is deleted: **the
+/// substrate does not choose the authority policy, and it never counts an
+/// unverified statement.** The case it closes: an unsigned entity naming
+/// `supersedes: X` killed X; an unsigned self-revocation of a successor killed
+/// it, and predecessor revival then brought the rotated-away predecessor, and
+/// its key, back to life.
+///
+/// A successor that does not count is not walked through either: what it
+/// supersedes in turn is not X's chain.
+pub fn is_attestation_live_with(
+    att_hash: &Hash,
+    att: &AttestationData,
+    ctx: &AttestationCtx,
+    as_of: Option<u64>,
+    admissible: &dyn Fn(&Hash, &AttestationData) -> bool,
+) -> bool {
     let now = as_of.unwrap_or_else(now_epoch_ms);
     if !is_self_valid_basic(att, now) {
         return false;
     }
-    // Self-revocation check (recursive, but each rev has its own chain)
-    let revs = find_revocations_for(att_hash, ctx);
-    for (r_hash, r) in &revs {
-        if r.attesting == att.attesting && is_attestation_live(r_hash, r, ctx, Some(now)) {
-            return false;
-        }
+    if is_self_revoked(att_hash, att, ctx, now, admissible) {
+        return false;
     }
     // Forward supersedes walk — transitive (per TV-A4 intent).
-    if has_valid_descendant(att_hash, ctx, now) {
+    if has_valid_descendant(att_hash, att, ctx, now, admissible) {
         return false;
     }
     true
+}
+
+/// §4.3 `is_self_revoked`, under the same `admissible` (item 15).
+fn is_self_revoked(
+    att_hash: &Hash,
+    att: &AttestationData,
+    ctx: &AttestationCtx,
+    now: u64,
+    admissible: &dyn Fn(&Hash, &AttestationData) -> bool,
+) -> bool {
+    find_revocations_for(att_hash, ctx)
+        .iter()
+        .any(|(r_hash, r)| {
+            r.attesting == att.attesting
+                && admissible(r_hash, r)
+                && is_attestation_live_with(r_hash, r, ctx, Some(now), admissible)
+        })
 }
 
 /// Self-validity check WITHOUT recursing into supersedes-chain. Used by
@@ -219,31 +227,32 @@ fn is_self_valid_basic(att: &AttestationData, now: u64) -> bool {
     true
 }
 
-/// Walk forward through the supersedes graph from `att_hash`. Return true
-/// iff any reachable descendant is self-valid AND not self-revoked.
-///
-/// "Self-revoked" check uses the full `is_attestation_live` recursion on
-/// the revocation entry — fine because revocations don't normally form
-/// chains.
-fn has_valid_descendant(att_hash: &Hash, ctx: &AttestationCtx, now: u64) -> bool {
+/// §4.3 `has_live_transitive_descendant`: walk forward through the
+/// supersedes graph from `att`, through successors that COUNT (entitled and
+/// admissible, item 15). True iff a reachable counted descendant is
+/// self-valid and not self-revoked.
+fn has_valid_descendant(
+    att_hash: &Hash,
+    att: &AttestationData,
+    ctx: &AttestationCtx,
+    now: u64,
+    admissible: &dyn Fn(&Hash, &AttestationData) -> bool,
+) -> bool {
     use std::collections::HashSet;
-    let mut stack: Vec<Hash> = vec![*att_hash];
+    let mut stack: Vec<(Hash, AttestationData)> = vec![(*att_hash, att.clone())];
     let mut visited: HashSet<Hash> = HashSet::new();
-    while let Some(h) = stack.pop() {
+    while let Some((h, node)) = stack.pop() {
         if !visited.insert(h) {
             continue;
         }
         for (dh, d) in find_attestations_with_supersedes(&h, ctx) {
-            if is_self_valid_basic(&d, now) {
-                let revs = find_revocations_for(&dh, ctx);
-                let revoked = revs.iter().any(|(rh, r)| {
-                    r.attesting == d.attesting && is_attestation_live(rh, r, ctx, Some(now))
-                });
-                if !revoked {
-                    return true;
-                }
+            if d.attesting != node.attesting || !admissible(&dh, &d) {
+                continue;
             }
-            stack.push(dh);
+            if is_self_valid_basic(&d, now) && !is_self_revoked(&dh, &d, ctx, now, admissible) {
+                return true;
+            }
+            stack.push((dh, d));
         }
     }
     false
@@ -293,6 +302,18 @@ pub fn find_live_head(
     start: &AttestationData,
     ctx: &AttestationCtx,
 ) -> Option<(Hash, AttestationData)> {
+    find_live_head_with(start_hash, start, ctx, &|h, a| {
+        verify_attestation_signature(h, a, ctx)
+    })
+}
+
+/// [`find_live_head`] under a consumer's `admissible` (item 15).
+pub fn find_live_head_with(
+    start_hash: &Hash,
+    start: &AttestationData,
+    ctx: &AttestationCtx,
+    admissible: &dyn Fn(&Hash, &AttestationData) -> bool,
+) -> Option<(Hash, AttestationData)> {
     use std::collections::HashSet;
     let mut visited: HashSet<Hash> = HashSet::new();
     let mut best: Option<(Hash, AttestationData)> = None;
@@ -301,7 +322,7 @@ pub fn find_live_head(
         if !visited.insert(h) {
             continue;
         }
-        if is_attestation_live(&h, &a, ctx, None) {
+        if is_attestation_live_with(&h, &a, ctx, None, admissible) {
             best = match best {
                 None => Some((h, a.clone())),
                 Some((bh, ba)) => {
@@ -398,42 +419,60 @@ pub fn find_attestations_with_kind(
 // §5.1 default_find_authorizing — normative algorithm
 // ===========================================================================
 
-/// Normative `default_find_authorizing` per §5.1. Implementations MUST
-/// produce identical results across impls (TV-A1 through TV-A11).
+/// §5.1 `default_find_authorizing`: **every** admissible live head that
+/// targets `peer_hash`, in ascending `content_hash` order (companion DRAFT 8
+/// item 16). Admissible is the default (item 15): an attestation whose
+/// signature does not verify as its `attesting` party's is not a candidate
+/// (TV-A8).
 ///
 /// Algorithm:
 /// 1. Find all attestations where `attested == peer_hash`.
-/// 2. Filter to live (per `is_attestation_live`).
-/// 3. Resolve each to its live head (per `find_live_head`).
-/// 4. Single live head → return it.
-/// 5. Multiple distinct live heads → tie-break by lowest `content_hash`.
-pub fn default_find_authorizing(
+/// 2. Keep those that are admissible and live (per `is_attestation_live`).
+/// 3. Resolve each to its live head (per `find_live_head`), admissible too.
+/// 4. Distinct heads, ascending `content_hash`.
+pub fn find_authorizing_candidates(
     peer_hash: &Hash,
     ctx: &AttestationCtx,
-) -> Option<(Hash, AttestationData)> {
+) -> Vec<(Hash, AttestationData)> {
+    find_authorizing_candidates_with(peer_hash, ctx, &|h, a| {
+        verify_attestation_signature(h, a, ctx)
+    })
+}
+
+/// [`find_authorizing_candidates`] under a consumer's `admissible` (item 15:
+/// narrow it, never widen it) — IDENTITY passes its own, so its walk can only
+/// traverse links identity would accept (item 18 step 5).
+pub fn find_authorizing_candidates_with(
+    peer_hash: &Hash,
+    ctx: &AttestationCtx,
+    admissible: &dyn Fn(&Hash, &AttestationData) -> bool,
+) -> Vec<(Hash, AttestationData)> {
     let candidates = find_attestations_targeting(peer_hash, |_| true, ctx);
-    let live: Vec<_> = candidates
-        .into_iter()
-        .filter(|(h, a)| is_attestation_live(h, a, ctx, None))
-        .collect();
-    if live.is_empty() {
-        return None;
-    }
     let mut heads: Vec<(Hash, AttestationData)> = Vec::new();
-    for (h, a) in &live {
-        if let Some(head) = find_live_head(h, a, ctx) {
-            if !heads.iter().any(|(hh, _)| hh == &head.0) {
+    for (h, a) in &candidates {
+        if !admissible(h, a) || !is_attestation_live_with(h, a, ctx, None, admissible) {
+            continue;
+        }
+        if let Some(head) = find_live_head_with(h, a, ctx, admissible) {
+            if admissible(&head.0, &head.1) && !heads.iter().any(|(hh, _)| hh == &head.0) {
                 heads.push(head);
             }
         }
     }
-    if heads.is_empty() {
-        return None;
-    }
-    if heads.len() == 1 {
-        return heads.into_iter().next();
-    }
-    heads.into_iter().min_by_key(|(h, _)| *h)
+    heads.sort_by_key(|(h, _)| *h);
+    heads
+}
+
+/// The lowest-hash candidate [`find_authorizing_candidates`] returns — the
+/// TV-A answer for a graph with one terminating chain. ⚠ **A chain walk does
+/// not use this pick** (item 16): see [`walk_attesting_chain`].
+pub fn default_find_authorizing(
+    peer_hash: &Hash,
+    ctx: &AttestationCtx,
+) -> Option<(Hash, AttestationData)> {
+    find_authorizing_candidates(peer_hash, ctx)
+        .into_iter()
+        .next()
 }
 
 // ===========================================================================
@@ -444,9 +483,21 @@ pub fn default_find_authorizing(
 /// `Some(chain)` (start → ... → terminating link) or `None` if no chain
 /// terminates within `max_depth`.
 ///
-/// Default `find_authorizing` is `default_find_authorizing` (per §5.1
-/// normative). Consumers MAY supply their own for non-standard graphs
-/// (e.g., per the multi-context-peers note).
+/// ⛔ **The walk is existential `[MUST]`** (companion DRAFT 8 item 16). With
+/// the default `find_authorizing` it tries **every** candidate
+/// [`find_authorizing_candidates`] returns, in ascending `content_hash`,
+/// depth-first, and returns the first chain that reaches `terminate`; a
+/// visited set on `content_hash` and `max_depth` bound it. *"A chain is valid
+/// if one exists; the walk does not get to pick a candidate that cannot
+/// terminate."* Under the lowest-hash pick, any party able to bind its own
+/// correctly signed attestation about a controller, with a lower hash, made
+/// that controller's genuine chain fail — verification alone does not stop
+/// that; only the existential walk does. It also resolves the multi-context
+/// peers note: the walk through the wrong identity does not terminate, and the
+/// walk moves to the next candidate.
+///
+/// A consumer-supplied `find_authorizing` (a single pick) keeps its own
+/// semantics.
 pub fn walk_attesting_chain<T, A>(
     start_hash: &Hash,
     start: &AttestationData,
@@ -459,23 +510,86 @@ where
     T: Fn(&AttestationData, &AttestationCtx) -> bool,
     A: Fn(&Hash, &AttestationCtx) -> Option<(Hash, AttestationData)>,
 {
-    let mut chain: Vec<(Hash, AttestationData)> = vec![(*start_hash, start.clone())];
-    let mut current = start.clone();
-    let mut depth = 0;
-    while depth < max_depth {
-        if terminate(&current, ctx) {
-            return Some(chain);
+    if let Some(f) = &find_authorizing {
+        let mut chain: Vec<(Hash, AttestationData)> = vec![(*start_hash, start.clone())];
+        let mut current = start.clone();
+        let mut depth = 0;
+        while depth < max_depth {
+            if terminate(&current, ctx) {
+                return Some(chain);
+            }
+            let (p_hash, p) = f(&current.attesting, ctx)?;
+            chain.push((p_hash, p.clone()));
+            current = p;
+            depth += 1;
         }
-        let parent_opt = match &find_authorizing {
-            Some(f) => f(&current.attesting, ctx),
-            None => default_find_authorizing(&current.attesting, ctx),
-        };
-        let (p_hash, p) = parent_opt?;
-        chain.push((p_hash, p.clone()));
-        current = p;
-        depth += 1;
+        return None;
     }
-    None
+    walk_attesting_chain_with(start_hash, start, terminate, max_depth, ctx, &|h, a| {
+        verify_attestation_signature(h, a, ctx)
+    })
+}
+
+/// The existential walk under a consumer's `admissible` — IDENTITY's step 5
+/// passes its own, so the walk traverses only links identity would accept
+/// (companion item 18).
+pub fn walk_attesting_chain_with<T>(
+    start_hash: &Hash,
+    start: &AttestationData,
+    terminate: T,
+    max_depth: usize,
+    ctx: &AttestationCtx,
+    admissible: &dyn Fn(&Hash, &AttestationData) -> bool,
+) -> Option<Vec<(Hash, AttestationData)>>
+where
+    T: Fn(&AttestationData, &AttestationCtx) -> bool,
+{
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(*start_hash);
+    let mut chain = vec![(*start_hash, start.clone())];
+    if walk_existential(
+        &mut chain,
+        &mut visited,
+        &terminate,
+        max_depth,
+        ctx,
+        admissible,
+    ) {
+        Some(chain)
+    } else {
+        None
+    }
+}
+
+fn walk_existential<T>(
+    chain: &mut Vec<(Hash, AttestationData)>,
+    visited: &mut std::collections::HashSet<Hash>,
+    terminate: &T,
+    remaining: usize,
+    ctx: &AttestationCtx,
+    admissible: &dyn Fn(&Hash, &AttestationData) -> bool,
+) -> bool
+where
+    T: Fn(&AttestationData, &AttestationCtx) -> bool,
+{
+    let current = chain.last().expect("non-empty").1.clone();
+    if terminate(&current, ctx) {
+        return true;
+    }
+    if remaining == 0 {
+        return false;
+    }
+    for (p_hash, p) in find_authorizing_candidates_with(&current.attesting, ctx, admissible) {
+        if !visited.insert(p_hash) {
+            continue;
+        }
+        chain.push((p_hash, p));
+        if walk_existential(chain, visited, terminate, remaining - 1, ctx, admissible) {
+            return true;
+        }
+        chain.pop();
+    }
+    false
 }
 
 /// Convenience: max_depth defaults to `DEFAULT_MAX_DEPTH` (32) and

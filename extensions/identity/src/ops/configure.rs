@@ -102,7 +102,8 @@ impl IdentityHandler {
         );
         let mut live_controller_certs: Vec<(Hash, AttestationData)> = Vec::new();
         for (cert_hash, cert) in candidate_certs {
-            if entity_attestation::is_attestation_live(&cert_hash, &cert, &actx_a, None) {
+            // Live under IDENTITY's `admissible` (companion item 18).
+            if crate::validation::identity_is_live(&cert_hash, &cert, &actx) {
                 live_controller_certs.push((cert_hash, cert));
             }
         }

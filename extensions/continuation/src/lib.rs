@@ -234,6 +234,13 @@ pub struct ContinuationHandler {
     /// the sweep hangs off [`Self::write_lost_error_marker_ext`], which is a
     /// sync fn on the bind path and has nothing to await.
     last_marker_collect: std::sync::Mutex<Option<Instant>>,
+    /// The peer's declared retentions (companion DRAFT 8 item 20): install
+    /// retains the dispatch capability's links under
+    /// `continuation/install:{path}`, and the continuation's end — `abandon`,
+    /// `resume`, or its last execution — releases it. Shared with the peer's
+    /// `system/signature` handler via [`Self::with_retentions`], so a `keep`
+    /// from outside sees what this install holds.
+    retentions: Arc<entity_store::Retentions>,
 }
 
 /// v1.23 §3.4 A.1 marker collection: how often a bind pays for a sweep.
@@ -355,7 +362,20 @@ impl ContinuationHandler {
             last_join_sweep: tokio::sync::Mutex::new(None),
             marker_retention_ms: marker_collect::DEFAULT_MARKER_RETENTION_MS,
             last_marker_collect: std::sync::Mutex::new(None),
+            retentions: Arc::new(entity_store::Retentions::new()),
         }
+    }
+
+    /// Share the peer's declared retentions (see the field).
+    pub fn with_retentions(mut self, retentions: Arc<entity_store::Retentions>) -> Self {
+        self.retentions = retentions;
+        self
+    }
+
+    /// The effect a continuation installed at `qualified_path` retains its
+    /// dispatch capability's chain under.
+    fn install_effect(qualified_path: &str) -> String {
+        entity_store::effect_at("continuation/install", qualified_path)
     }
 
     /// Override the deploy-time default retention window for §3.10 chain-error
@@ -1744,6 +1764,8 @@ impl ContinuationHandler {
                     self.content_store.remove(&hash);
                 }
                 self.location_index.remove(parent_path);
+                // The authority ends here: release its retention (companion item 20).
+                self.retentions.release(&Self::install_effect(parent_path));
             }
             Some(n) => {
                 let mut updated = reset_join_round(join);
@@ -1885,6 +1907,8 @@ impl ContinuationHandler {
                     match self.location_index.compare_and_remove(path, current_hash) {
                         Ok(_) => {
                             self.content_store.remove(&current_hash);
+                            // The authority ends here: release its retention (companion item 20).
+                            self.retentions.release(&Self::install_effect(path));
                             return Ok(());
                         }
                         Err(CasError::NotFound) => return Ok(()),
@@ -2224,59 +2248,27 @@ impl ContinuationHandler {
         // that prove them nor the identities that signed them, and the deferred
         // dispatch fails to verify a chain that was perfectly good at install.
         //
-        // Persisting them is **this operation's own authorized effect** — the
-        // caller held a capability for `continuation:install` — which is the
-        // carve-out S-7's bound names, not a hole in it. Signatures go through
-        // S-10's one choke point, so they are verified before they bind.
-        let mut chain_keys: Vec<Hash> = Vec::new();
-        for cap_entity in auth_result.chain {
-            if let Ok(fields) = entity_capability::CapabilityToken::from_entity(&cap_entity) {
-                chain_keys.push(fields.grantee);
-                match &fields.granter {
-                    entity_capability::Granter::Single(h) => chain_keys.push(*h),
-                    entity_capability::Granter::Multi(m) => {
-                        chain_keys.extend(m.signers.iter().copied())
-                    }
-                }
-            }
-            // Every signature over this link, from whoever signed it. Routed
-            // through `bind_verified_signature` rather than `put` + `set`: the
-            // S-10 rule is *"bind only after it verifies"*, and a sixth way in
-            // is how go's row measured junk displacing a verified binding after
-            // the choke point had landed.
-            let target = cap_entity.content_hash;
-            for candidate in ctx.included.values() {
-                if candidate.entity_type != entity_entity::TYPE_SIGNATURE {
-                    continue;
-                }
-                let Ok(sig) = entity_types::SignatureData::from_entity(candidate) else {
-                    continue;
-                };
-                if sig.target != target {
-                    continue;
-                }
-                let _ = entity_handler::bind_verified_signature(
-                    candidate,
-                    self.content_store.as_ref(),
-                    self.location_index.as_ref(),
-                    |h| {
-                        self.content_store
-                            .get(h)
-                            .or_else(|| ctx.included.get(h).cloned())
-                    },
-                );
-            }
-            let _ = self.content_store.put(cap_entity);
-        }
-        // The identities the links and their signatures name. `bind_verified_signature`
-        // resolves a signer through the closure above, so this is what makes the
-        // **later** resolution work — and it is the half go's first fix missed.
-        for key in chain_keys {
-            if let Some(entity) = ctx.included.get(&key) {
-                if entity.entity_type == entity_types::TYPE_PEER && !self.content_store.has(&key) {
-                    let _ = self.content_store.put(entity.clone());
-                }
-            }
+        // ⛔ **Install KEEPS the chain, through `keep`** (companion DRAFT 8 item
+        // 20: CONTINUATION §3.2 step 5 is a site). Persisting links, their
+        // signatures and the identities to the content store — what this did —
+        // is not *held* (C item 3c) and reaches no pointer; and binding every
+        // carried signature over a link, from whoever signed it, wrote in
+        // signers' namespaces the caller does not reach. Now: each link is
+        // retained under this continuation's effect, and each link's
+        // signature by its ENTITLED signer is kept with that signer's identity.
+        // The continuation's end releases the effect.
+        if let Err(e) = entity_handler::keep_chain(
+            &auth_result.chain,
+            &ctx.included,
+            &Self::install_effect(&qualified_path),
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+            &self.retentions,
+        ) {
+            return Err(HandlerError::Internal(format!(
+                "continuation install: keep the dispatch capability's chain: {}",
+                e.message()
+            )));
         }
 
         // Echo back the bare install path in the result for caller convenience;
@@ -2356,6 +2348,8 @@ impl ContinuationHandler {
         // Delete the suspended entity
         self.location_index.remove(&path);
         self.content_store.remove(&hash);
+        // The authority ends here: release its retention (companion item 20).
+        self.retentions.release(&Self::install_effect(&path));
 
         // Dispatch to the suspended target. §3.7: resume is an operator-
         // authorized *fresh* dispatch — it MUST root `chain_depth` at 0, else a
@@ -2434,6 +2428,8 @@ impl ContinuationHandler {
         // Delete from tree and store
         self.location_index.remove(&path);
         self.content_store.remove(&hash);
+        // The authority ends here: release its retention (companion item 20).
+        self.retentions.release(&Self::install_effect(&path));
 
         let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
             (entity_ecf::text("abandoned"), entity_ecf::bool_val(true)),

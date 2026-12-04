@@ -68,9 +68,14 @@ const RETIRED: &[(&str, &str)] = &[
     // than the spelling quietly returning. A retirement is a question asked
     // upstream, not only a line removed here.
     ("replay", "EXTENSION-REGISTRY §6a.9 allocates `replay_detected` (R-1)"),
-    // ⛔ **`signature_path_conflict` LEFT THIS LIST ON 2026-10-20 — D-17 gave it
-    // a defining home and it is in `FROZEN` now** (post-`0.8.3.29` DRAFT 2,
-    // D-17 (F166), §3.5).
+    // ⛔ **`signature_path_conflict` IS RETIRED AGAIN, and this time the RULE is
+    // gone** (post-`0.8.3.30` C §2 item 6: *"`signature_path_conflict` is
+    // removed from the code set. No condition raises it."*). A write under
+    // `system/signature/` is governed by capability like any other path.
+    ("signature_path_conflict", "C §2 item 6 removes it from §3.3's 400 row; no condition raises it"),
+    // Its history, kept because the next reversal will want it: it LEFT this
+    // list on 2026-10-20 when D-17 gave it a defining home (post-`0.8.3.29`
+    // DRAFT 2, D-17 (F166), §3.5).
     //
     // ⭐ **It was retired here for the *opposite* reason to the others and the
     // reason was half right.** S-10 did delete §6.5's *ingestion* conflict
@@ -333,11 +338,11 @@ const FROZEN: &[&str] = &[
     // places above member types.
     "session_closing",
     "sig_encode_failed",
-    // ⛔ **D-17 (F166), §3.5 — a write at a signature slot that cannot bind
-    // there.** Moved here from `RETIRED` on 2026-10-20; §3.3's 400 row listed
-    // the spelling all along and D-17 is the section that says when it is
-    // returned. Its entry in `RETIRED` says why the retirement was ours.
-    "signature_path_conflict",
+    // ⛔ **`system/signature:keep`'s two codes** (post-`0.8.3.30` C §2 item
+    // 3c): `signature_unverified` is added to §3.3's 400 row by that item, and
+    // `404 target_not_held` is the held check's answer, defined in the same
+    // item.
+    "signature_unverified",
     "signer_set_failed",
     "snapshot_not_found",
     "stale_expected_hash",
@@ -348,6 +353,8 @@ const FROZEN: &[&str] = &[
     "store_failed",
     "subscription_not_found",
     "tag_exists",
+    // `system/signature:keep`'s held check (post-`0.8.3.30` C §2 item 3c).
+    "target_not_held",
     "tag_not_found",
     "target_not_found",
     "token_derivation_failed",
@@ -534,6 +541,33 @@ fn scan() -> (BTreeSet<String>, usize) {
         // refusal learns a new way to spell itself, it owes its shape to this
         // scan in the same edit** — the symptom otherwise is this gate
         // passing.
+        // ⛔ **THE SEVENTH CARRIER — a bare `(status, code)` TUPLE in a match
+        // arm, and a local `refused(status, code, …)` helper** (found building
+        // post-`0.8.3.30` C's `keep`, 2026-10-29).
+        //
+        // `KeepRefusal::status_code` is `match self { X => (400,
+        // "signature_unverified"), … }` and the `system/signature` handler
+        // passes the pair to `refused(status, code, msg)`. Neither is a
+        // `Some((`, a `STATUS_` constant or a method returning `Some("…")`, so
+        // this scan printed **NEW: []** over two codes `keep` introduced —
+        // the fourth bite of the carrier rule, on the day the rule's own
+        // margin was re-read.
+        for needle in ["=> (", "refused("] {
+            for (idx, _) in s.match_indices(needle) {
+                let after = s[idx + needle.len()..].trim_start();
+                let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if digits.len() != 3 {
+                    continue;
+                }
+                let Some(tail) = after[digits.len()..].trim_start().strip_prefix(',') else {
+                    continue;
+                };
+                if let Some(code) = first_arg_code(tail, &consts) {
+                    codes.insert(code);
+                    sites += 1;
+                }
+            }
+        }
         for (idx, _) in s.match_indices("=> Some(\"") {
             let after = &s[idx + "=> Some(\"".len()..];
             let Some(end) = after.find('"') else { continue };

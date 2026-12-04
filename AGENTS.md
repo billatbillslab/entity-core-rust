@@ -262,21 +262,21 @@ unassign/exclude/re-derive, IDENTITY's cascade; all four of ours revoked by unbi
 `every_role_revocation_path_writes_a_marker_not_only_an_unbind`. **Grep before touching a
 revocation path: an unbind with no marker write.** `AUTHORIZATION-AND-CAPABILITY.md`.
 
-⛔ **A signature reaches its invariant pointer through ONE function** —
-`entity_handler::bind_verified_signature` (S-10 §3.5: bind only after it verifies, reclaim a slot
-holding one that does not, **never displace a verified binding**). Seven writers; gate
-`signature_bind_sites.rs`. ⚠ **Routing the writers was not enough — `tree:put` straight at the
-slot was a sixth way in**, measured by go after our choke point with nine tests green.
+⛔ **A SIGNATURE MEANS WHAT ITS MATH SAYS** (post-`0.8.3.30` C; S-10's choke point, the write rule
+and *never displaced* are withdrawn). Read: `included` located by `target`+`signer`, a pointer
+compares **no field** (`entity_handler::signer_signed`). Store: **only through `keep`**
+(`keep_signature` and its `keep_*` entry points), over a target this peer **holds** — a binding or
+a declared `Retentions` effect, whose end event releases it. Gate `signature_bind_sites.rs`;
+⚠ its first detector missed **seven** writers (`set_with_context`, `put_at`, a `format!` path).
 ⛔ **ASK OF EVERY F160 SITE: IS ANYTHING *SELECTED* BEFORE THE VERIFY RUNS?** Any-candidate
 signature loops are not enough — the pick moves one step up, and the step above a signature loop
-is the **identity** loop. Two `system/peer`s with one key and one extra data member derive one
-`peer_id` under two content hashes, so a fixed map order hands the attacker a deterministic
-denial. ⚠ **A third shape is neither a pick nor a reduction: *exactly one or refuse*** — our
+is the **identity** loop: one key plus one extra member is one `peer_id` under two hashes, so map
+order hands the attacker a deterministic denial. ⚠ **A third shape is neither a pick nor a reduction: *exactly one or refuse*** — our
 §4.7 check refused a frame carrying two, which is the sender choosing **denial**. Gate:
 `signature_lookup_sites.rs` (`IDENTITY_SELECTIONS` and `IDENTITY_SOLE_OF_TYPE`, both empty).
 
 ⛔ **A RECORD IS BOUND ONLY WHEN ITS LIFETIME IS KNOWN HERE, ELSE THE REVOKE IS REFUSED** — S-7
-rev 10 (the quota, `charged_to`, the `429` and *chosen* are withdrawn); else **`404
+rev 10; else **`404
 target_unresolved`**, nothing recorded. **Authority a STRANGER can obtain expires; a key a policy
 entry NAMES takes that entry's `ttl_ms`. Carrying persists nothing.** ⚠ **A rule that stops
 PERSISTING something breaks every reader that resolved it from the store, each failing closed
@@ -354,15 +354,16 @@ has no failing row** (our declined `tls13` printed NOT RUN for weeks, all verbs 
 ⛔ **ONE VALUE, EVERY CONSUMER — AND ONE RULE, EVERY STATEMENT.** *(Ratified: S-26's split value,
 then F167's duplicated predicate.)* S-26: a split value reached a second consumer that did not
 split it, and **a row asserting a function's RETURN VALUE cannot see one**. F167 is it
-transposed: *"the occupant verifies"* was **stated twice** (`bind_verified_signature` and
-`core/tree`'s D-17 arm 4), we fixed one, and go's wire row failed the other — **after go had read
-that source and called it conforming.** ⭐ **Every predicate the spec NAMES is called through
-one function** (go's own F167 lesson); a rule restated is a rule that will drift. Grep every
-consumer of a value whose meaning you change, and every **statement** of a rule you correct. Gate:
+transposed: *"the occupant verifies"* was **stated twice** (S-10's choke point and
+`core/tree`'s D-17 arm 4), we fixed one, and go's wire row failed the other. ⭐ **Every
+predicate the spec NAMES is called through one function**; a rule restated is a rule that will
+drift. Grep every consumer of a value whose meaning you change, and every **statement** of a rule
+you correct. ⚠ **A default that NARROWS breaks every consumer that leaned on it**: C's verifying
+liveness default refused quorum K-of-N statements in IDENTITY's revoke walk and QUORUM's update
+chain, and only go's oracle saw it — pass the consumer's own predicate (`*_with`). Gate:
 `signature_bind_sites.rs`'s `a_signer_hash_equality_is_named_and_says_which_question_it_asks` —
 ⚠ **a signer-HASH equality asks *is this the same identity entity*, never *is this the same
-peer*** (§1.5's two questions again: a slot is keyed on a peer-id, and a same-key second
-`system/peer` derives it under another hash).
+peer*** (§1.5's two questions).
 ⛔ **A ROW THAT CALLS THE CHECKED FUNCTION DIRECTLY CANNOT WITNESS THE CALL SITE.** *(Candidate;
 same session, R-1.)* Two unit rows drove `hop_authorized` and stayed green when the call was
 deleted from `forward` — measuring a gate nobody must call. ⚠ **And the escape was INVISIBLE: the

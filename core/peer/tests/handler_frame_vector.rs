@@ -74,10 +74,6 @@ fn sign(kp: &Keypair, signer: entity_hash::Hash, target: entity_hash::Hash) -> E
         entity_entity::TYPE_SIGNATURE,
         entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
             (
-                entity_ecf::text("algorithm"),
-                entity_ecf::text(kp.key_type().label()),
-            ),
-            (
                 entity_ecf::text("signature"),
                 entity_ecf::Value::Bytes(sig_bytes.to_vec()),
             ),

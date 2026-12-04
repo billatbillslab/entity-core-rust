@@ -5,13 +5,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use entity_attestation::{
-    find_attestations_targeting, find_live_head, AttestationCtx, AttestationData, AttestationIndex,
+    find_attestations_targeting, find_live_head_with, AttestationCtx, AttestationData,
+    AttestationIndex,
 };
-use entity_crypto::Keypair;
-use entity_entity::{Entity, TYPE_SIGNATURE};
+use entity_entity::Entity;
 use entity_hash::Hash;
 use entity_store::{ContentStore, LocationIndex};
-use entity_types::{SignatureData, TYPE_QUORUM};
+use entity_types::TYPE_QUORUM;
 
 use crate::cache::{SignerSet, SignerSetCache};
 use crate::data::{hex_segment, path_quorum, QuorumData};
@@ -200,8 +200,18 @@ fn find_quorum_update_head_at(
     actx: &entity_attestation::AttestationCtx,
 ) -> Option<AttestationData> {
     if as_of.is_none() {
-        // Current-state head — delegate to substrate.
-        return find_live_head(start_hash, start, actx).map(|(_, a)| a);
+        // Current-state head — delegate to substrate, under QUORUM's own
+        // `admissible` (companion DRAFT 8 item 15: *"a consumer names any
+        // other (QUORUM's previous signer set, §3.3)"*). The substrate default
+        // verifies single-sig as `attesting`, and a quorum-update's
+        // `attesting` is the quorum id, which has no key — so under it no
+        // successor update would ever count and the chain would stop at its
+        // first link.
+        let base = quorum_base_set(start, actx);
+        return find_live_head_with(start_hash, start, actx, &|h, a| {
+            quorum_update_admissible(h, a, &base, actx)
+        })
+        .map(|(_, a)| a);
     }
     let t = as_of.unwrap();
     // Walk backward from the chain head (`start`) following `supersedes`.
@@ -219,6 +229,57 @@ fn find_quorum_update_head_at(
         let prev = actx.index.get(&prev_hash)?;
         current = prev;
     }
+}
+
+/// The base signer set an update chain starts from: the quorum entity the
+/// update targets, read from the store.
+fn quorum_base_set(
+    update: &AttestationData,
+    actx: &entity_attestation::AttestationCtx,
+) -> Option<(Vec<Hash>, u64)> {
+    let quorum = actx.content_store.get(&update.attested)?;
+    let q = QuorumData::from_entity(&quorum).ok()?;
+    Some((q.signers, q.threshold))
+}
+
+/// QUORUM's `admissible` for a statement in an update chain (companion item
+/// 15; QUORUM §3.2/§3.3): K-of-N under the signer set IN EFFECT for it — the
+/// set the update it supersedes established, or the quorum's base set for the
+/// first update. A revocation of an update is judged under the revoked
+/// update's own set.
+fn quorum_update_admissible(
+    hash: &Hash,
+    att: &AttestationData,
+    base: &Option<(Vec<Hash>, u64)>,
+    actx: &entity_attestation::AttestationCtx,
+) -> bool {
+    let prior = if att.kind() == Some(entity_attestation::KIND_REVOCATION) {
+        actx.index.get(&att.attested)
+    } else {
+        att.supersedes.and_then(|p| actx.index.get(&p))
+    };
+    let set = match prior {
+        Some(p) => quorum_update_signers(&p).zip(quorum_update_threshold(&p)),
+        None => base.clone(),
+    };
+    let Some((signers, threshold)) = set else {
+        return false;
+    };
+    let qctx_cache = SignerSetCache::default();
+    let registry = ResolverRegistry::default();
+    verify_k_of_n_signatures(
+        hash,
+        &signers,
+        threshold,
+        &QuorumCtx {
+            attestation_index: actx.index,
+            content_store: actx.content_store,
+            location_index: actx.location_index,
+            included: actx.included,
+            resolver_registry: &registry,
+            signer_set_cache: &qctx_cache,
+        },
+    )
 }
 
 fn quorum_update_signers(att: &AttestationData) -> Option<Vec<Hash>> {
@@ -307,21 +368,24 @@ pub fn verify_k_of_n_signatures(
         if signed.contains(candidate) {
             continue;
         }
-        let public_key = match resolve_peer(candidate, ctx.included, ctx.content_store) {
-            Some(pk) => pk,
-            None => continue,
-        };
-        // ⛔ **ANY candidate that verifies removes a constituent from nobody's
-        // count `[MUST]`** (F159, `0.8.3.29`). First-match-by-signer let a
-        // planted non-verifying signature naming a constituent drop that
-        // constituent, so a K-of-N that genuinely had K signatures came out
-        // below `threshold`. See `extensions/attestation`'s note on why arch's
-        // *"the extensions read the §3.5 slot"* does not describe this seat.
-        let verified = candidate_signatures(entity_hash, candidate, ctx)
-            .into_iter()
-            .any(|sig| {
-                Keypair::verify(&public_key, &entity_hash.to_bytes(), &sig.signature).is_ok()
-            });
+        // ⛔ **The ONE read recipe** (companion DRAFT 8 items 1, 7; F159):
+        // ATTESTATION §4.0's `signature_by_signer_found` — `included` located
+        // by `target` and `signer`, then the constituent's own pointer with no
+        // field compared, verified under its key from its `key_type`. This
+        // had its own copy: a scan of every peer's pointer comparing `signer`
+        // (a relabel at the constituent's pointer was not counted) and an
+        // Ed25519-only `Keypair::verify` (QUORUM §4.1's *"dispatched per
+        // sig_entity.algorithm"* → *"from the signer's `key_type`"*).
+        let verified = entity_attestation::helpers::signature_by_signer_found(
+            entity_hash,
+            candidate,
+            &entity_attestation::helpers::AttestationCtx {
+                index: ctx.attestation_index,
+                content_store: ctx.content_store,
+                location_index: ctx.location_index,
+                included: ctx.included,
+            },
+        );
         if verified {
             signed.insert(*candidate);
             if signed.len() as u64 >= threshold {
@@ -330,68 +394,4 @@ pub fn verify_k_of_n_signatures(
         }
     }
     signed.len() as u64 >= threshold
-}
-
-/// Every candidate signature over `target` by `signer` — `included` first,
-/// then the §3.5 slot. **Plural: see F159** (`0.8.3.29`).
-fn candidate_signatures(target: &Hash, signer: &Hash, ctx: &QuorumCtx) -> Vec<SignatureData> {
-    let mut found: Vec<SignatureData> =
-        entity_entity::signatures_by_signer(ctx.included.values(), target, signer)
-            .into_iter()
-            .filter_map(|e| SignatureData::from_entity(e).ok())
-            .collect();
-    let suffix = format!("system/signature/{}", hex_segment(target));
-    for entry in ctx.location_index.list("/") {
-        if !entry.path.ends_with(&suffix) {
-            continue;
-        }
-        let entity = match ctx.content_store.get(&entry.hash) {
-            Some(e) => e,
-            None => continue,
-        };
-        if entity.entity_type != TYPE_SIGNATURE {
-            continue;
-        }
-        let sig = match SignatureData::from_entity(&entity) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        if &sig.target == target && &sig.signer == signer {
-            found.push(sig);
-        }
-    }
-    found
-}
-
-/// PR-2 (PROPOSAL-SYSTEM-PEER-RENAME): renamed from `resolve_peer_pubkey`.
-fn resolve_peer(
-    peer_hash: &Hash,
-    included: &HashMap<Hash, Entity>,
-    content_store: &Arc<dyn ContentStore>,
-) -> Option<[u8; 32]> {
-    // ⛔ **`included` is consulted, and under S-7 rev 7 R-1 that is no longer
-    // belt-and-braces `[MUST]`.** §6.5's ingest used to persist every
-    // `system/peer` an inbound envelope carried, so a store-only lookup
-    // happened to work. R-1 makes an inbound EXECUTE's `included`
-    // **request-scoped** unless its chain is rooted at an operator-chosen
-    // grantee — *"nothing an inbound EXECUTE carries reaches the store"* — so a
-    // signer's identity now routinely exists only here. A store-only read fails
-    // closed, which presents as *"this signature does not verify"* on a
-    // signature that verifies perfectly.
-    let entity = content_store
-        .get(peer_hash)
-        .or_else(|| included.get(peer_hash).cloned())?;
-    if entity.entity_type != entity_crypto::TYPE_PEER {
-        return None;
-    }
-    let value: ciborium::Value = ciborium::from_reader(entity.data.as_slice()).ok()?;
-    let map = value.as_map()?;
-    let pk_bytes = map.iter().find_map(|(k, v)| {
-        if k.as_text() == Some("public_key") {
-            v.as_bytes()
-        } else {
-            None
-        }
-    })?;
-    pk_bytes.as_slice().try_into().ok()
 }

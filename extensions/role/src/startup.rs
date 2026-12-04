@@ -206,7 +206,6 @@ pub fn startup_role_assignment(
         .map_err(|e| StartupError::Store(e.to_string()))?;
     let sig_bytes = keypair.sign(&cap_entity.content_hash.to_bytes());
     let sig_data = to_ecf(&Value::Map(vec![
-        (text("algorithm"), text("ed25519")),
         (text("signature"), Value::Bytes(sig_bytes.to_vec())),
         (
             text("signer"),
@@ -230,13 +229,15 @@ pub fn startup_role_assignment(
     // transportable chain root (ROLE PR-1) — bind its signature at the
     // invariant pointer path (sole canonical location; no sibling), **through
     // S-10's choke point** so the rule reaches this site too.
-    if !entity_handler::bind_verified_signature(
+    if entity_handler::keep_bound_statement(
         &sig_entity_for_bind,
+        &keypair
+            .peer_entity()
+            .map_err(|e| StartupError::Store(e.to_string()))?,
         content_store.as_ref(),
         location_index.as_ref(),
-        |h| content_store.get(h),
     )
-    .counts()
+    .is_err()
     {
         return Err(StartupError::Store(
             "role-derived cap signature did not verify at bind (S-10)".into(),

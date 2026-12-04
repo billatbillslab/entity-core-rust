@@ -62,7 +62,6 @@ fn sign(kp: &Keypair, signer: Hash, target: Hash) -> Entity {
     SignatureData {
         target,
         signer,
-        algorithm: "ed25519".into(),
         signature: kp.sign(&target.to_bytes()).to_vec(),
     }
     .to_entity()

@@ -348,7 +348,6 @@ pub fn author(
     let sig_entity = signature_entity_at_floor(&SignatureData {
         target: proof.content_hash,
         signer: peer_entity.content_hash,
-        algorithm: keypair.key_type().label().to_string(),
         signature,
     })?;
     Ok((peer_entity, proof, sig_entity))
@@ -365,10 +364,6 @@ pub fn author(
 /// shape, in the one place the target is a floor-authored hash.
 fn signature_entity_at_floor(sig: &SignatureData) -> Result<Entity, ProtocolError> {
     let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-        (
-            entity_ecf::text("algorithm"),
-            entity_ecf::text(&sig.algorithm),
-        ),
         (
             entity_ecf::text("signature"),
             entity_ecf::Value::Bytes(sig.signature.clone()),
@@ -839,7 +834,6 @@ mod tests {
             let bad_sig = signature_entity_at_floor(&SignatureData {
                 target: proof.content_hash,
                 signer: other_peer.content_hash,
-                algorithm: other.key_type().label().to_string(),
                 signature: other.sign(&proof.content_hash.to_bytes()),
             })
             .unwrap();
@@ -879,7 +873,6 @@ mod tests {
         let mis_signed = signature_entity_at_floor(&SignatureData {
             target: proof.content_hash,
             signer: other.peer_entity().unwrap().content_hash,
-            algorithm: kp.key_type().label().to_string(),
             signature: kp.sign(&proof.content_hash.to_bytes()),
         })
         .unwrap();

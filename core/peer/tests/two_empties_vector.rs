@@ -110,7 +110,6 @@ fn sign(kp: &Keypair, signer: entity_hash::Hash, target: entity_hash::Hash) -> E
     SignatureData {
         target,
         signer,
-        algorithm: "ed25519".to_string(),
         signature: kp.sign(&target.to_bytes()).to_vec(),
     }
     .to_entity()

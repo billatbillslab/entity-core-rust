@@ -58,7 +58,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use entity_crypto::{IdentityKeypair, Keypair, PeerId};
+use entity_crypto::{IdentityKeypair, PeerId};
 use entity_ecf::{text, Value};
 use entity_handler::{
     Handler, HandlerContext, HandlerError, HandlerResult, STATUS_ACCEPTED, STATUS_AUTH_FAILED,
@@ -75,12 +75,11 @@ use crate::data::{
     STATUS_BOUND, STATUS_PENDING_REVIEW,
 };
 use crate::log::now_ms;
-use crate::resolver::{find_binding_signature, peer_pubkey_from_entity};
 use crate::result::{entity_result, error, hash_result, register_result, status_result};
 use crate::{
     binding_body_path, by_name_pointer_path, issuer_policy_path, pending_body_path,
     pending_by_request_path, pending_by_request_prefix, register_nonce_path,
-    revocation_by_target_path, revocation_prefix, signature_pointer_path,
+    revocation_by_target_path, revocation_prefix,
 };
 
 /// Layer-1 rejection code (§6a.9 ratified status table). **Normative** — this
@@ -1155,41 +1154,36 @@ impl RegisterRequestHandler {
     // Layer-1 verification + the §6a.8 sign+publish act
     // -------------------------------------------------------------------
 
-    /// Layer-1 proof: a `system/signature` (in `included` or at the invariant
-    /// pointer) targeting `request_hash`, whose signer's identity derives to
-    /// `target_peer_id`, and which crypto-verifies. Ed25519-only (P5).
+    /// Layer-1 proof — ⛔ **carried in the request's `included`, and read
+    /// there and nowhere else `[MUST]`** (companion DRAFT 8 item 11, §6a.9).
+    ///
+    /// A candidate is a `system/signature` whose `target` is the request's hash
+    /// and whose `signer` is `target_peer_id`'s identity (C §2 item 2: located
+    /// by its fields, and nothing else carried is one); it counts when its
+    /// bytes verify under that identity's key, from its `key_type`.
+    ///
+    /// What this replaced: a **first match by target alone** over `included`
+    /// then every peer's pointer (F159 — a planted signature over the request
+    /// by anyone denied it), and a pointer road beside the carried one. The
+    /// issuer holds no request before it arrives, so `keep` could never have
+    /// stored a proof ahead of it, and an issuer that also read its pointer
+    /// would accept a request another issuer refuses. One road. Ed25519-only
+    /// is gone with it.
     fn verify_layer1(
         &self,
         request_hash: &Hash,
         target_peer_id: &str,
         included: &HashMap<Hash, entity_entity::Entity>,
     ) -> bool {
-        let sig = match find_binding_signature(
-            request_hash,
-            &self.content_store,
-            &self.location_index,
-            included,
-        ) {
-            Some(s) => s,
-            None => return false,
-        };
-        let signer_entity = match included
-            .get(&sig.signer)
-            .cloned()
-            .or_else(|| self.content_store.get(&sig.signer))
-        {
-            Some(e) => e,
-            None => return false,
-        };
-        let pubkey = match peer_pubkey_from_entity(&signer_entity) {
-            Some(pk) => pk,
-            None => return false,
-        };
-        // The proof: the signer's key must derive to the claimed target_peer_id.
-        if PeerId::from_public_key(&pubkey).as_str() != target_peer_id {
+        let Some((identity_hash, identity)) = target_identity(target_peer_id, included) else {
             return false;
-        }
-        Keypair::verify(&pubkey, &request_hash.to_bytes(), &sig.signature).is_ok()
+        };
+        entity_handler::any_signature_verifies(
+            included.values(),
+            request_hash,
+            &identity_hash,
+            &identity,
+        )
     }
 
     /// The layer-1 gate for **all three write ops** (§6a.9 `[RULED 2026-08-11]`).
@@ -1367,25 +1361,64 @@ impl RegisterRequestHandler {
             .signer
             .peer_entity()
             .map_err(|e| error(STATUS_BAD_REQUEST, "encode_failed", &e.to_string()))?;
-        let _ = self.content_store.put(peer_entity);
+        let _ = self.content_store.put(peer_entity.clone());
 
         let sig = SignatureData {
             target: *target,
             signer: self.signer.peer_identity_hash(),
-            algorithm: self.signer.key_type().label().to_string(),
             signature: self.signer.sign(&target.to_bytes()),
         };
         let sig_entity = sig
             .to_entity()
             .map_err(|e| error(STATUS_BAD_REQUEST, "encode_failed", &e.to_string()))?;
-        let sig_hash = sig_entity.content_hash;
-        self.content_store
-            .put(sig_entity)
-            .map_err(|e| error(STATUS_BAD_REQUEST, "store_failed", &e.to_string()))?;
-        self.location_index
-            .set(&signature_pointer_path(&self.peer_id, target), sig_hash);
-        Ok(())
+        // ⛔ **Through `keep`** (companion DRAFT 8 item 25: REGISTRY §6a.3a's
+        // issuer keeps over its bindings, revocations and service ads). The
+        // caller binds `target` AFTER this — referenced before the reference
+        // that makes it reachable — and `keep` refuses a target that is not
+        // held, so it is retained for the keep (`keep_ahead`); the window ends
+        // with this call, and the caller's binding then holds it.
+        let window = entity_store::Retentions::new();
+        let (kept, _effect) = entity_handler::keep_ahead(
+            &sig_entity,
+            &peer_entity,
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+            &window,
+        );
+        kept.map(|_| ()).map_err(|r| {
+            error(
+                entity_handler::STATUS_INTERNAL_ERROR,
+                "store_failed",
+                &format!("registry signature was not kept: {}", r.message()),
+            )
+        })
     }
+}
+
+/// `target_peer_id`'s identity: its content hash and `(public_key,
+/// key_type)`. An identity-form peer_id embeds its key, so the floor identity
+/// derives from it; a SHA-256-form one does not, and its identity is the
+/// carried `system/peer` that derives it.
+fn target_identity(
+    target_peer_id: &str,
+    included: &HashMap<Hash, entity_entity::Entity>,
+) -> Option<(Hash, entity_types::PeerData)> {
+    if let Some((public_key, key_type_byte)) = PeerId::from(target_peer_id).derive_public_key() {
+        let key_type = entity_crypto::KeyType::from_byte(key_type_byte).ok()?;
+        let hash = entity_crypto::peer_identity_hash_with_key_type(&public_key, key_type).ok()?;
+        return Some((
+            hash,
+            entity_types::PeerData {
+                public_key,
+                key_type: key_type.label().to_string(),
+            },
+        ));
+    }
+    included.values().find_map(|e| {
+        let peer = entity_types::PeerData::from_entity(e).ok()?;
+        (peer.canonical_peer_id().as_deref() == Some(target_peer_id))
+            .then_some((e.content_hash, peer))
+    })
 }
 
 /// §6a.9.1 `[MUST, v1.11]` — apply the issuer-side ceiling to a resolved

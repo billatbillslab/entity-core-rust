@@ -481,22 +481,32 @@ impl SubscriptionHandler {
 
         // Store delivery token entity
         self.content_store
-            .put(token_entity)
+            .put(token_entity.clone())
             .map_err(|e| HandlerError::Internal(e.to_string()))?;
 
-        // Persist the deliver_token's authority chain (coherent-cap §2 chain-
-        // entity persistence — the chain is the value `check_creator_authority`
-        // returned, no re-walk). Idempotent puts; safe to combine with the
-        // broader included-map persistence below.
-        for cap_entity in auth_chain {
-            let _ = self.content_store.put(cap_entity);
-        }
-
-        // Store all included entities (granter identities, signatures, etc.).
-        // These are needed alongside the cap chain for the subscription engine
-        // to verify and re-issue notifications.
-        for entity in ctx.included.values() {
-            let _ = self.content_store.put(entity.clone());
+        // ⛔ **Stored authority keeps its chain, through `keep`** (companion
+        // DRAFT 8 item 20: *"SUBSCRIPTION §3.1 step 2b ('Persist deliver_token
+        // + chain') stores the chain's signatures as well … The authority ends
+        // when the subscription does"*). This put the chain AND every entity
+        // `included` carried into the content store — not *held* (C item 3c),
+        // reaching no pointer, and persisting whatever the caller chose to
+        // carry. Now the token and its chain are retained under this
+        // subscription's effect and each link's granter signature is kept,
+        // with its identity, through `keep`; `unsubscribe` and
+        // `terminate_subscription` release it.
+        let mut chain = vec![token_entity.clone()];
+        chain.extend(auth_chain);
+        if let Err(entity_handler::KeepRefusal::Internal(e)) = entity_handler::keep_chain(
+            &chain,
+            &ctx.included,
+            &engine::subscription_effect(&self.local_peer_id, &subscription_id),
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+            self.engine.retentions(),
+        ) {
+            return Err(HandlerError::Internal(format!(
+                "subscribe: keep the deliver_token's chain: {e}"
+            )));
         }
 
         // Register in engine
@@ -701,12 +711,33 @@ impl SubscriptionHandler {
             .map_err(|e| HandlerError::Internal(e.to_string()))?;
         self.location_index.set(&sub_path, hash);
 
-        // Store new token + all included entities (delegation chain)
+        // The renewed token and its chain: retained under the SAME
+        // subscription's effect (a renewal extends it, never releases first),
+        // with each link's granter signature kept through `keep` (companion
+        // item 20). This stored every carried entity in the content store.
         self.content_store
             .put(token_entity.clone())
             .map_err(|e| HandlerError::Internal(e.to_string()))?;
-        for entity in included.values() {
-            let _ = self.content_store.put(entity.clone());
+        let renewed_chain: Vec<Entity> =
+            entity_protocol::collect_authority_chain(&token_entity.content_hash, |h| {
+                included
+                    .get(h)
+                    .cloned()
+                    .or_else(|| self.content_store.get(h))
+            })
+            .map(|c| c.into_iter().map(|(e, _)| e).collect())
+            .unwrap_or_else(|_| vec![token_entity.clone()]);
+        if let Err(entity_handler::KeepRefusal::Internal(e)) = entity_handler::keep_chain(
+            &renewed_chain,
+            included,
+            &engine::subscription_effect(&self.local_peer_id, existing_id),
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+            self.engine.retentions(),
+        ) {
+            return Err(HandlerError::Internal(format!(
+                "renew: keep the deliver_token's chain: {e}"
+            )));
         }
 
         // Re-register in engine
@@ -784,6 +815,14 @@ impl SubscriptionHandler {
         // Remove from location index and engine
         self.location_index.remove(&sub_path);
         self.engine.remove(&subscription_id);
+        // `unsubscribe` ends the subscription's authority: release its chain's
+        // retention (companion item 20). A link another effect retains stays.
+        self.engine
+            .retentions()
+            .release(&engine::subscription_effect(
+                &self.local_peer_id,
+                &subscription_id,
+            ));
 
         let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
             entity_ecf::text("removed"),

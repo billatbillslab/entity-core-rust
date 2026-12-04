@@ -1734,7 +1734,6 @@ fn mint_owner_self_cap(
     // so chain walkers that resolve granter signatures find them.
     let sig_bytes = keypair.sign(&cap_entity.content_hash.to_bytes());
     let sig_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-        (entity_ecf::text("algorithm"), entity_ecf::text("ed25519")),
         (
             entity_ecf::text("signature"),
             entity_ecf::Value::Bytes(sig_bytes.to_vec()),
@@ -3013,7 +3012,6 @@ impl PeerContext {
             .keypair
             .sign(&cap_entity.content_hash.to_bytes());
         let sig_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-            (entity_ecf::text("algorithm"), entity_ecf::text("ed25519")),
             (
                 entity_ecf::text("signature"),
                 entity_ecf::Value::Bytes(sig_bytes.to_vec()),

@@ -33,6 +33,7 @@ wasm-idb-persist = [
 ]
 
 [dependencies]
+web-time.workspace = true
 entity-hash.workspace = true
 entity-entity.workspace = true
 thiserror.workspace = true

@@ -10,9 +10,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use entity_attestation::{
-    find_revocations_for, is_attestation_live, verify_attestation_signature,
-    verify_specific_signer, walk_attesting_chain_default, AttestationCtx, AttestationData,
-    AttestationIndex,
+    find_revocations_for, is_attestation_live_with, verify_attestation_signature,
+    verify_specific_signer, AttestationCtx, AttestationData, AttestationIndex,
 };
 use entity_entity::Entity;
 use entity_hash::Hash;
@@ -213,6 +212,59 @@ pub fn identity_topology_for(att: &AttestationData, ctx: &IdentityCtx) -> Option
 }
 
 // ===========================================================================
+// Companion DRAFT 8 items 15 and 18 — IDENTITY's `admissible`
+// ===========================================================================
+
+/// ⛔ **IDENTITY's `admissible`** (companion DRAFT 8 item 18): steps 1 and 4
+/// of `identity_verify_cert` applied to a candidate — structure, then the
+/// topology-appropriate signature (K-of-N from the quorum, single-sig from
+/// the issuing controller, dual for a rotation handoff). A statement that is
+/// not an identity kind (a revocation) gets no identity topology: it counts
+/// when **verified as its `attesting` party's statement** — K-of-N under
+/// QUORUM §4.1 when that party is a quorum, single-sig otherwise.
+///
+/// Passed to `is_attestation_live_with` at every identity call site, so a
+/// successor or revocation the substrate counts is one identity would
+/// accept; the default (single-sig as `attesting`) could not verify a
+/// quorum's own supersession at all.
+pub fn identity_statement_verified(
+    att_hash: &Hash,
+    att: &AttestationData,
+    ctx: &IdentityCtx,
+) -> bool {
+    let actx = ctx.attestation_ctx();
+    match identity_topology_for(att, ctx) {
+        Some(Topology::KofN { signers, threshold }) => {
+            verify_k_of_n_signatures(att_hash, &signers, threshold, &ctx.quorum_ctx())
+        }
+        Some(Topology::Single { expected_signer }) => {
+            att.attesting == expected_signer && verify_attestation_signature(att_hash, att, &actx)
+        }
+        Some(Topology::Dual { signers }) => signers
+            .iter()
+            .all(|s| verify_specific_signer(att_hash, att, s, &actx)),
+        None => {
+            let qctx = ctx.quorum_ctx();
+            if is_quorum_id(&att.attesting, &qctx) {
+                current_signer_set(&att.attesting, &qctx).is_ok_and(|set| {
+                    verify_k_of_n_signatures(att_hash, &set.signers, set.threshold, &qctx)
+                })
+            } else {
+                verify_attestation_signature(att_hash, att, &actx)
+            }
+        }
+    }
+}
+
+/// `is_attestation_live` under IDENTITY's `admissible` (item 18 step 2).
+pub fn identity_is_live(att_hash: &Hash, att: &AttestationData, ctx: &IdentityCtx) -> bool {
+    let actx = ctx.attestation_ctx();
+    is_attestation_live_with(att_hash, att, &actx, None, &|h, a| {
+        identity_statement_verified(h, a, ctx)
+    })
+}
+
+// ===========================================================================
 // §3.6 identity_is_authorized_revoker
 // ===========================================================================
 
@@ -226,7 +278,7 @@ pub fn identity_is_authorized_revoker(
     ctx: &IdentityCtx,
 ) -> bool {
     let actx = ctx.attestation_ctx();
-    let chain = walk_attesting_chain_default(
+    let chain = entity_attestation::walk_attesting_chain_with(
         target_cert_hash,
         target_cert,
         |a, c| {
@@ -244,7 +296,9 @@ pub fn identity_is_authorized_revoker(
                 },
             )
         },
+        entity_attestation::DEFAULT_MAX_DEPTH,
         &actx,
+        &|h, a| identity_statement_verified(h, a, ctx),
     );
     let chain = match chain {
         Some(c) => c,
@@ -355,15 +409,21 @@ pub fn identity_verify_cert(
 
     let actx = ctx.attestation_ctx();
 
-    // Liveness check (generic).
-    if !is_attestation_live(att_hash, att, &actx, None) {
+    // Liveness, under IDENTITY's `admissible` (companion item 18 step 2).
+    if !identity_is_live(att_hash, att, ctx) {
         return Err(VerifyCertError::NotLive);
     }
 
-    // Authority-revocation check (identity-specific rule).
+    // ⛔ **Authority revocation (step 3): a revocation counts only if it is
+    // VERIFIED as its `attesting` party's statement AND that party is an
+    // authorized revoker** (companion DRAFT 8 item 18). This counted a live
+    // revocation whose signature nobody checked, from a revoker named by a
+    // field — so anyone who could bind an entity naming the root quorum as
+    // `attesting` revoked any cert under it.
     let revs = find_revocations_for(att_hash, &actx);
     for (r_hash, r) in &revs {
-        if is_attestation_live(r_hash, r, &actx, None)
+        if identity_statement_verified(r_hash, r, ctx)
+            && identity_is_live(r_hash, r, ctx)
             && identity_is_authorized_revoker(&r.attesting, att_hash, att, ctx)
         {
             return Err(VerifyCertError::AuthorityRevoked);
@@ -415,7 +475,7 @@ pub fn identity_verify_cert(
     if !identity_is_quorum_link(att, ctx) {
         let resolver_registry = ctx.resolver_registry;
         let signer_set_cache = ctx.signer_set_cache;
-        let chain = walk_attesting_chain_default(
+        let chain = entity_attestation::walk_attesting_chain_with(
             att_hash,
             att,
             |a, c| {
@@ -431,7 +491,9 @@ pub fn identity_verify_cert(
                     },
                 )
             },
+            entity_attestation::DEFAULT_MAX_DEPTH,
             &actx,
+            &|h, a| identity_statement_verified(h, a, ctx),
         );
         let chain = chain.ok_or(VerifyCertError::ChainToQuorumNotFound)?;
         // Validate every link in the chain (excluding `att` itself which
@@ -454,7 +516,7 @@ fn identity_verify_cert_no_chain(
     ctx: &IdentityCtx,
 ) -> Result<(), VerifyCertError> {
     let actx = ctx.attestation_ctx();
-    if !is_attestation_live(att_hash, att, &actx, None) {
+    if !identity_is_live(att_hash, att, ctx) {
         return Err(VerifyCertError::NotLive);
     }
     let topology = match identity_topology_for(att, ctx) {
@@ -522,7 +584,7 @@ pub fn walk_cert_chain_to_current_controller(
         .collect();
     let live: Vec<_> = confers
         .into_iter()
-        .filter(|(h, a)| is_attestation_live(h, a, &actx, None))
+        .filter(|(h, a)| identity_is_live(h, a, ctx))
         .collect();
     if live.is_empty() {
         return None;

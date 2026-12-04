@@ -26,7 +26,7 @@ use std::sync::Mutex;
 
 use entity_crypto::{verify_for_key_type, IdentityKeypair, KeyType};
 use entity_entity::Entity;
-use entity_hash::{default_hash_format, invariant_signature_path, Hash};
+use entity_hash::{default_hash_format, Hash};
 use entity_store::{
     CascadeHalt, ContentStore, ExecutionContext, LocationIndex, StoreError, SyncTreeHook,
     TreeChangeEvent,
@@ -190,19 +190,38 @@ impl PublishRootEngine {
         let sig = SignatureData {
             target: hash,
             signer: self.identity_hash,
-            algorithm: self.keypair.key_type().label().to_string(),
             signature: self.keypair.sign(&hash.to_bytes()),
         };
         let sig_entity = sig
             .to_entity()
             .map_err(|e| PublishedRootError::Encode(e.to_string()))?;
-        let sig_hash = sig_entity.content_hash;
-        self.content_store.put(sig_entity)?;
-        let _ = self.location_index.set_with_context(
-            &invariant_signature_path(&self.peer_id, &hash),
-            sig_hash,
-            self.write_context(),
+        // ⛔ **Through `keep`** (companion DRAFT 8 item 25: TREE §3.3a's
+        // publisher keeps over the published root). `keep` refuses a target
+        // that is not held and the head is bound only below, so the root is
+        // retained for the keep (`keep_ahead`); the head binding then holds it.
+        let identity = self
+            .keypair
+            .peer_entity()
+            .map_err(|e| PublishedRootError::Encode(e.to_string()))?;
+        // The pointer write carries the publisher's context, so the root
+        // tracker skips it like the head write below (else the signed root is
+        // one step behind its own tree).
+        let window = entity_store::Retentions::new();
+        let (kept, _effect) = entity_handler::keep_ahead_via(
+            &sig_entity,
+            &identity,
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+            &window,
+            &|path, hash| {
+                let _ = self
+                    .location_index
+                    .set_with_context(path, hash, self.write_context());
+            },
         );
+        kept.map_err(|r| {
+            PublishedRootError::Encode(format!("signature not kept: {}", r.message()))
+        })?;
 
         // ⛔ **THE ORDER IS LOAD-BEARING — signature first, head last (NETWORK
         // §1.1: the PUBLISHER-SIDE window of the published-root verify race).**
@@ -711,6 +730,7 @@ impl ContentFetcher for HttpPollFetcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use entity_hash::invariant_signature_path;
     use std::collections::{BTreeMap, HashMap};
 
     use entity_crypto::Keypair;
@@ -721,8 +741,12 @@ mod tests {
         IdentityKeypair::Ed25519(Keypair::from_seed([7u8; 32]))
     }
 
+    /// The publishing key's real identity hash. (This was an arbitrary hash,
+    /// which no reader could ever have verified a signature under; `keep`
+    /// now refuses a signature whose `signer` is not the identity it is kept
+    /// with.)
     fn dummy_identity_hash() -> Hash {
-        Hash::compute("system/peer", b"identity")
+        kp().peer_entity().unwrap().content_hash
     }
 
     fn leaf_entity(tag: &str) -> Entity {
@@ -1122,7 +1146,6 @@ mod tests {
         let bad_sig = SignatureData {
             target: head,
             signer: dummy_identity_hash(),
-            algorithm: "ed25519".into(),
             signature: vec![0u8; 64],
         };
         *client.fetcher.forced_sig.lock().unwrap() = Some(Some(entity_wire::encode_entity(

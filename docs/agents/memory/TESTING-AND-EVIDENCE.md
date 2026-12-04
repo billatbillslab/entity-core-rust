@@ -24,6 +24,8 @@ lives here). Each is a gate that **passed** while the defect it exists for was l
 | an F160 sweep written over **signatures** | blind to a selected **identity**, one step above the loop |
 | a **path-qualified** `CODE_*` constant | the one case the scanner's constant table exists for |
 | F160 needles written over **identities** | blind to a selected **capability token** — the reentry grant, 2026-10-21 |
+| a signature-pointer writer spelled `set_with_context(`, `put_at(`, `signature_pointer_path(`, a `format!` path, or a path held in a **local** | **seven** direct writers `signature_bind_sites.rs` passed, one binding unverified bundle data — post-`0.8.3.30` C, 2026-10-29 |
+| a bare `(status, code)` **match-arm tuple**, and a local `refused(status, code, …)` | `keep`'s two new codes, and a pre-existing `500 ingest_io_error` defined nowhere — `status_code_vocabulary.rs`'s seventh carrier, 2026-10-29 |
 
 ⚠ **A widening can silently narrow.** Bounding `rsplit("::")` to the whole remainder rather than
 to the token took **twelve** frozen codes out of the scan in one run — the edit read as a

@@ -718,7 +718,6 @@ impl RoleHandler {
         // Sign the cap so chain validation accepts it (V7 §5.5).
         let sig_bytes = self.keypair.sign(&cap_entity.content_hash.to_bytes());
         let sig_data = to_ecf(&Value::Map(vec![
-            (text("algorithm"), text(self.keypair.key_type().label())),
             (text("signature"), Value::Bytes(sig_bytes)),
             (
                 text("signer"),
@@ -751,13 +750,13 @@ impl RoleHandler {
         // *"immediately refused four of go's own flows"*, each filing a
         // signature under the wrong signer's pointer. `signature_bind_sites.rs`
         // is the gate that keeps a new one from appearing.
-        if !entity_handler::bind_verified_signature(
+        if entity_handler::keep_bound_statement(
             &sig_entity,
+            &self.keypair.peer_entity().map_err(|e| e.to_string())?,
             self.content_store.as_ref(),
             self.location_index.as_ref(),
-            |h| self.content_store.get(h),
         )
-        .counts()
+        .is_err()
         {
             return Err("role-derived cap signature did not verify at bind (S-10)".into());
         }
@@ -1237,7 +1236,6 @@ impl RoleHandler {
         };
         let sig_bytes = self.keypair.sign(&cap_entity.content_hash.to_bytes());
         let sig_data = to_ecf(&Value::Map(vec![
-            (text("algorithm"), text(self.keypair.key_type().label())),
             (text("signature"), Value::Bytes(sig_bytes)),
             (
                 text("signer"),
@@ -1274,13 +1272,16 @@ impl RoleHandler {
         // *"immediately refused four of go's own flows"*, each filing a
         // signature under the wrong signer's pointer. `signature_bind_sites.rs`
         // is the gate that keeps a new one from appearing.
-        if !entity_handler::bind_verified_signature(
+        if entity_handler::keep_bound_statement(
             &sig_entity,
+            &self
+                .keypair
+                .peer_entity()
+                .map_err(|e| HandlerError::Internal(e.to_string()))?,
             self.content_store.as_ref(),
             self.location_index.as_ref(),
-            |h| self.content_store.get(h),
         )
-        .counts()
+        .is_err()
         {
             return Ok(error(
                 STATUS_BAD_REQUEST,

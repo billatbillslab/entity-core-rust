@@ -1576,7 +1576,6 @@ fn mint_delivery_grant(
     // Sign and store the signature entity.
     let sig_bytes = keypair.sign(&token_entity.content_hash.to_bytes());
     let sig_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-        (entity_ecf::text("algorithm"), entity_ecf::text("ed25519")),
         (
             entity_ecf::text("signature"),
             entity_ecf::Value::Bytes(sig_bytes.to_vec()),

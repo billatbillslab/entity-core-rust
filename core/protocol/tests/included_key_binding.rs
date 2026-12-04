@@ -101,7 +101,6 @@ fn signature_entity(signing_kp: &Keypair, target: Hash, claimed_signer: Hash) ->
     Entity::new(
         TYPE_SIGNATURE,
         entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-            (entity_ecf::text("algorithm"), entity_ecf::text("ed25519")),
             (
                 entity_ecf::text("signature"),
                 entity_ecf::Value::Bytes(sig_bytes.to_vec()),

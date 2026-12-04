@@ -437,8 +437,10 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn reconcile_unknown_remote_surfaces_error() {
         let ctx = make_ctx();
+        // A real peer_id this peer is not connected to.
+        let stranger = entity_crypto::Keypair::from_seed([0x77; 32]).peer_id();
         let r = ctx
-            .reconcile_since_last_seen("nonexistent-peer-id", "/app/", None)
+            .reconcile_since_last_seen(stranger.as_str(), "/app/", None)
             .await;
         match r {
             Err(SdkError::HandlerError(_)) => {}
@@ -447,6 +449,25 @@ mod tests {
                 ok.entities_ingested
             ),
             Err(other) => panic!("unexpected wrapper-side error: {:?}", other),
+        }
+    }
+
+    /// post-`0.8.3.30` D (F195): an authority that is not a peer_id names no
+    /// peer, and the sub-dispatch is refused `400 invalid_path` before local
+    /// versus outbound is decided — it was a transport error before D.
+    #[tokio::test(flavor = "current_thread")]
+    async fn reconcile_at_an_authority_that_is_no_peer_is_400_invalid_path() {
+        let ctx = make_ctx();
+        match ctx
+            .reconcile_since_last_seen("nonexistent-peer-id", "/app/", None)
+            .await
+        {
+            Err(SdkError::BadRequest {
+                status: 400, code, ..
+            }) => {
+                assert_eq!(code.as_deref(), Some("invalid_path"))
+            }
+            other => panic!("want 400 invalid_path, got {other:?}"),
         }
     }
 }

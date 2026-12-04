@@ -11,6 +11,24 @@ commit; that is provenance, not session narration).
 **An entry that could become a check SHOULD become one — and is then deleted
 from here.** Memory is where a finding waits while it is still only prose.
 
+## ⛔ A decoder that REQUIRES a member no reader acts on breaks interop the day the member goes
+
+**Mechanism.** `SignatureData::from_entity` refused a `system/signature` with no `algorithm`
+(`DecodeError("missing algorithm")`), although no reader in this tree ever acted on the field —
+the verifier is the signer's `key_type`. post-`0.8.3.30` C §2 item 7a removed the member, go
+stopped authoring it, and **our previous commit could not authenticate to go's oracle at all**
+(`authenticate 401`; 11 checks ran of 1,764). Same-side tests were green throughout: our encoder
+still wrote the field our decoder demanded.
+
+**The rule.** Required-on-decode is a claim the member is load-bearing. A member no reader acts
+on is decoded tolerantly and, when a specification removes it, MUST-ignored (core §3's unknown-
+member rule) — never demanded. The mirror of `AGENTS.md`'s *a REQUIRED member is a non-`Option`
+field*: the type is the enforcement point in both directions.
+
+**Enforcement.** `SignatureData` has no `algorithm` field, so the compiler found every author;
+`security.signature_algorithm_is_ignored` (go) drives the receive half on the wire.
+**Provenance.** post-`0.8.3.30` C build, 2026-10-29.
+
 ## A second decoder for a shape that already has one
 
 - **An inline entity is decoded by `entity_wire::decode_entity` and by nothing else — a

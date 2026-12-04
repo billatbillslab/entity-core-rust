@@ -67,7 +67,6 @@ fn sign_entity(keypair: &Keypair, signer: Hash, target: Hash) -> Entity {
     SignatureData {
         target,
         signer,
-        algorithm: "ed25519".into(),
         signature: signature.to_vec(),
     }
     .to_entity()

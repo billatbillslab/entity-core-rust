@@ -591,20 +591,32 @@ fn sign_and_bind_cert(
     let sig_entity = SignatureData {
         target: cert_hash,
         signer: signer_identity,
-        algorithm: signer.key_type().label().to_string(),
         signature: sig_bytes,
     }
     .to_entity()
     .map_err(|e| SdkError::HandlerError(format!("encode signature: {}", e)))?;
 
-    if !entity_handler::bind_verified_signature(&sig_entity, content_store, location_index, |h| {
-        content_store.get(h)
-    })
-    .counts()
-    {
-        return Err(SdkError::HandlerError(
-            "controller cert signature did not verify at bind (S-10)".into(),
-        ));
+    // Through `keep` (post-`0.8.3.30` C §2 item 3c; companion item 21: a
+    // published statement's signer keeps its own). The caller binds the cert
+    // AFTER this — the attestation hook verifies on bind, so the signature
+    // must already be there — and `keep` refuses a target that is not held,
+    // so the cert is retained for the keep (`keep_ahead`); the window ends
+    // with this call and the caller's binding then holds it.
+    let identity = signer
+        .peer_entity()
+        .map_err(|e| SdkError::HandlerError(format!("controller cert signer identity: {e}")))?;
+    let window = entity_store::Retentions::new();
+    if let (Err(refusal), _) = entity_handler::keep_ahead(
+        &sig_entity,
+        &identity,
+        content_store,
+        location_index,
+        &window,
+    ) {
+        return Err(SdkError::HandlerError(format!(
+            "controller cert signature was not kept: {}",
+            refusal.message()
+        )));
     }
     Ok(())
 }

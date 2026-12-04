@@ -2678,10 +2678,6 @@ pub(crate) fn build_connection_grant_response(
     let cap_sig_bytes = shared.keypair.sign(&cap_entity.content_hash.to_bytes());
     let cap_sig_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
         (
-            entity_ecf::text("algorithm"),
-            entity_ecf::text(shared.keypair.key_type().label()),
-        ),
-        (
             entity_ecf::text("signature"),
             entity_ecf::Value::Bytes(cap_sig_bytes),
         ),
@@ -2701,28 +2697,34 @@ pub(crate) fn build_connection_grant_response(
     )
     .map_err(|e| PeerError::ConnectionError(format!("build cap sig: {}", e)))?;
 
-    // ⛔ **OUR OWN signature over the token we just minted is bound HERE, as our
-    // own act** (S-10 rev 9; through the choke point, `signature_bind_sites.rs`).
+    // ⛔ **OUR OWN signature over the token we just minted is KEPT here, as
+    // our own act, through `keep`** (post-`0.8.3.30` C §2 item 3c; companion
+    // item 20's NETWORK §6.6 row: *"a granter that mints a capability it
+    // expects to be presented back keeps its own signature over it at its own
+    // pointer, through `keep`, until the capability expires or is revoked"*).
     //
     // ⚠ **Without it, a revoke of this token that does not CARRY it is cached
-    // rather than bound.** Rev 9 decides *bound* by whether the target's chain
-    // *"verifies to this peer by signature and root … case (a) presents it, or
-    // **the store holds it**"* — and the store holding the link is no use if the
-    // signature over it is nowhere, because the chain then fails verification.
-    // An operator tool revoking a handshake token by hash is exactly that
-    // caller. This is a local act over our own key, not carriage, so rev 9's
-    // *"carrying persists nothing"* does not reach it.
-    let _ = entity_handler::bind_verified_signature(
+    // rather than bound**: the store holding the link is no use if the
+    // signature over it is nowhere. The token is referenced by the session
+    // entity, not bound itself, so it is RETAINED — until its `expires_at`,
+    // which ends the retention by itself (`retain_until`).
+    let cap_expiry = entity_capability::CapabilityToken::from_entity(&cap_entity)
+        .ok()
+        .and_then(|t| t.expires_at);
+    shared.retentions.retain_until(
+        &entity_store::effect_at("connection/grant", &cap_entity.content_hash.to_hex()),
+        cap_entity.content_hash,
+        cap_expiry,
+    );
+    if let Err(refusal) = entity_handler::keep_with_identity(
         &cap_sig_entity,
+        &local_identity,
         shared.content_store.as_ref(),
         shared.location_index.as_ref(),
-        |h| {
-            shared
-                .content_store
-                .get(h)
-                .or_else(|| (h == &local_identity.content_hash).then(|| local_identity.clone()))
-        },
-    );
+        &shared.retentions,
+    ) {
+        tracing::warn!(error = %refusal.message(), "connection grant signature was not kept");
+    }
 
     let grant_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
         entity_ecf::text("token"),
@@ -3770,31 +3772,17 @@ pub(crate) async fn dispatch_request_on_session(
     //
     // ⚠ **Revisions 7 and 8 scoped this by WHOSE chain it was; rev 9 does not
     // ask.** The verified signatures are still visible for this dispatch
-    // through `ctx.included`, and what an *operation* binds is the operation's
-    // effect: `core/tree`'s put binds the signatures carried over the entity it
-    // binds, authorized by the caller's capability for the put.
-    if let Err(e) = crate::ingest::ingest_envelope_signatures_scoped(
-        Some(envelope.root.content_hash),
-        &envelope.included,
-        shared.content_store.as_ref(),
-        shared.location_index.as_ref(),
-        crate::ingest::IngestScope::RequestScoped,
-    ) {
-        // ⛔ **The conflict arm is gone with the rule** (S-10): a collision at
-        // a signer's slot is now resolved by verification, not reported, so the
-        // only remaining ingest failure is I/O. See `ingest.rs`.
-        let (status, code) = match e {
-            crate::ingest::IngestError::Io(_) => (500, "ingest_io_error"),
-        };
-        tracing::warn!(
-            request_id = %verified.request_id,
-            status = status,
-            error = %e,
-            "envelope signature ingestion failed"
-        );
-        return build_error_response(&verified.request_id, status, code, &e.to_string())
-            .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
-    }
+    // through `ctx.included`. ⛔ **And no operation binds them either** (post-
+    // `0.8.3.30` C §2 item 3: rev 9's *"an operation that binds an entity binds
+    // the verified signatures carried over it"* is removed): a party that needs
+    // one later keeps it through `system/signature:keep`.
+    //
+    // ⛔ **So there is no call here at all.** A request-scoped ingest wrote
+    // nothing and could fail only on I/O — which it then reported as
+    // `500 ingest_io_error`, a code defined in no specification and visible to
+    // `status_code_vocabulary.rs` only once its seventh carrier (the bare
+    // `(status, code)` tuple) existed. The call is gone with the effect it no
+    // longer had.
 
     // ⛔ **BOTH S-9 WIRE SITES ARE DELETED — revision 12 withdrew S-9**: the
     // carried-`system/peer/revocation` ingest that ran here after signature
@@ -5958,41 +5946,22 @@ fn load_local_handler_grant(
             return (None, None, GrantRefusal::Structural);
         }
     };
-    let sig_data = match entity_types::SignatureData::from_entity(&sig_entity) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!(grant_path = %grant_path, error = %e, "handler grant rejected: signature decode failed (§S2)");
-            return (None, None, GrantRefusal::Structural);
-        }
+    // ⛔ **At the pointer the fields locate nothing and the math judges**
+    // (post-`0.8.3.30` C §2 item 2; §6.2 / §6.9a's own-grant checks *"read the
+    // peer's own pointer and fail closed"*). This compared `target ==
+    // cap_hash` and `signer == local identity hash` before verifying — two
+    // comparisons against fields outside the signed bytes, which can only
+    // refuse a genuine signature (a relabel of our own) and never admit a
+    // false one. The path names us and the grant; the bytes verify over the
+    // grant's hash under our key, or the grant is refused.
+    let local_signer = entity_types::PeerData {
+        public_key: local_pubkey.to_vec(),
+        key_type: local_key_type.label().to_string(),
     };
-    if sig_data.target != cap_hash {
+    if !entity_handler::pointer_signature_verifies(&sig_entity, &cap_hash, &local_signer) {
         tracing::warn!(
             grant_path = %grant_path,
-            sig_target = %sig_data.target,
-            cap_hash = %cap_hash,
-            "handler grant rejected: signature does not target this grant (§S2)"
-        );
-        return (None, None, GrantRefusal::Structural);
-    }
-    if sig_data.signer != local_identity_hash {
-        tracing::warn!(
-            grant_path = %grant_path,
-            signer = %sig_data.signer,
-            "handler grant rejected: signer is not the local peer (§S2)"
-        );
-        return (None, None, GrantRefusal::Structural);
-    }
-    if entity_crypto::verify_for_key_type(
-        local_key_type,
-        local_pubkey,
-        &cap_hash.to_bytes(),
-        &sig_data.signature,
-    )
-    .is_err()
-    {
-        tracing::warn!(
-            grant_path = %grant_path,
-            "handler grant rejected: signature verification failed (§S2)"
+            "handler grant rejected: the entity at its pointer does not verify over it (§S2)"
         );
         return (None, None, GrantRefusal::Structural);
     }
@@ -6601,6 +6570,29 @@ pub fn make_execute_fn(
             let ceiling = ceiling.clone();
             Box::pin(async move {
                 let local_pid = shared.keypair.peer_id();
+
+                // ⛔ **The address is decided BEFORE local-versus-outbound**
+                // (post-`0.8.3.30` D §2 item 1 / §4, F195). `is_remote_uri`
+                // reads any non-empty `entity://` authority as a remote peer
+                // and checks no peer_id shape, so `entity://X/…` with a
+                // malformed `X` went down the outbound branch and failed as an
+                // internal error, while `entity:///x` fell through as LOCAL —
+                // the local branch strips the authority — and was dispatched.
+                // One parser now: a uri `dispatch_path` refuses is `400
+                // invalid_path` and nothing is dispatched. §1.5's form clause
+                // rides with it, as on the inbound gate.
+                if let Err(msg) = EntityUri::dispatch_path(&handler_path, local_pid.as_str())
+                    .and_then(|p| entity_crypto::check_path_peer_id_form(&p))
+                {
+                    tracing::warn!(handler_path = %handler_path, error = %msg, "internal dispatch: address refused");
+                    return Ok(entity_handler::HandlerResult::error(
+                        entity_handler::STATUS_BAD_REQUEST,
+                        entity_handler::error_entity(
+                            "invalid_path",
+                            &format!("{msg} (D: an address names a peer or is refused)"),
+                        ),
+                    ));
+                }
                 let is_remote = crate::remote::is_remote_uri(&handler_path, local_pid.as_str());
 
                 tracing::debug!(
@@ -6922,6 +6914,7 @@ pub fn make_execute_fn(
                             &ingest_set,
                             shared.content_store.as_ref(),
                             shared.location_index.as_ref(),
+                            &shared.retentions,
                         ) {
                             tracing::warn!(
                                 remote_peer = %remote_peer_id,
@@ -8496,10 +8489,6 @@ mod reentry_grant_tests {
         // dialer as `signer` — the shape a forged grant would take.
         let sig_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
             (
-                entity_ecf::text("algorithm"),
-                entity_ecf::text(impostor.key_type().label()),
-            ),
-            (
                 entity_ecf::text("signature"),
                 entity_ecf::Value::Bytes(impostor.sign(&cap.content_hash.to_bytes())),
             ),
@@ -8566,10 +8555,6 @@ mod reentry_grant_tests {
             // (a) a stranger's genuine signature over the same target.
             let by_stranger = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
                 (
-                    entity_ecf::text("algorithm"),
-                    entity_ecf::text(stranger.key_type().label()),
-                ),
-                (
                     entity_ecf::text("signature"),
                     entity_ecf::Value::Bytes(stranger.sign(&cap.content_hash.to_bytes())),
                 ),
@@ -8586,7 +8571,6 @@ mod reentry_grant_tests {
             let mut junk = vec![0x5au8; 64];
             junk[0] = salt;
             let naming_granter = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-                (entity_ecf::text("algorithm"), entity_ecf::text("ed25519")),
                 (
                     entity_ecf::text("signature"),
                     entity_ecf::Value::Bytes(junk),

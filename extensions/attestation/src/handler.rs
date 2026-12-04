@@ -399,7 +399,7 @@ impl AttestationHandler {
         resource: &str,
         _entity: Entity,
         att: &AttestationData,
-        _ctx: &HandlerContext,
+        ctx: &HandlerContext,
     ) -> Result<HandlerResult, HandlerError> {
         match persist_attestation(
             &self.content_store,
@@ -408,8 +408,54 @@ impl AttestationHandler {
             resource,
             att.clone(),
         ) {
-            Ok(hash) => Ok(create_result(hash)),
+            Ok(hash) => {
+                self.keep_entitled_signatures(&hash, att, ctx);
+                Ok(create_result(hash))
+            }
             Err(e) => Ok(error(STATUS_BAD_REQUEST, "store_failed", &e.to_string())),
+        }
+    }
+
+    /// ⛔ **`:create` (and `:supersede`, `:revoke`) keeps the signatures of
+    /// the ENTITLED signers carried with it, and nothing else** (companion
+    /// DRAFT 8 items 23 and §0; §6.1–§6.3). The entitled signer of an
+    /// attestation is its `attesting` party, which the caller cannot add to,
+    /// so one attestation keeps a bounded set: a second signature over it by
+    /// a fresh key stays where it was carried. Each through `keep`, which
+    /// verifies and stores the signer's identity; the attestation is bound
+    /// above, so it is held. A signature that is not carried is not an error
+    /// — *"The handler does NOT validate the signature"* stays: a create is
+    /// not refused for lacking one.
+    ///
+    /// ⚠ A quorum `attesting` entitles its signer set, which this substrate
+    /// cannot name; QUORUM's own create keeps those (item 2).
+    fn keep_entitled_signatures(
+        &self,
+        att_hash: &Hash,
+        att: &AttestationData,
+        ctx: &HandlerContext,
+    ) {
+        let Some(identity) = ctx
+            .included
+            .get(&att.attesting)
+            .cloned()
+            .or_else(|| self.content_store.get(&att.attesting))
+        else {
+            return;
+        };
+        for candidate in
+            entity_entity::signatures_by_signer(ctx.included.values(), att_hash, &att.attesting)
+        {
+            if entity_handler::keep_bound_statement(
+                candidate,
+                &identity,
+                self.content_store.as_ref(),
+                self.location_index.as_ref(),
+            )
+            .is_ok()
+            {
+                break;
+            }
         }
     }
 }

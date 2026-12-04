@@ -133,17 +133,14 @@ impl Harness {
             let sig_data = SignatureData {
                 target: *target,
                 signer,
-                algorithm: "ed25519".into(),
                 signature: sig_bytes.to_vec(),
             };
             let sig_entity = sig_data.to_entity().unwrap();
             let sig_hash = sig_entity.content_hash;
             self.content_store.put(sig_entity).unwrap();
-            let path = self.qualify(&format!(
-                "{}/system/signature/{}",
-                entity_attestation::hex_segment(&signer),
-                entity_attestation::hex_segment(target)
-            ));
+            // The signer's real invariant pointer — the one place the read
+            // recipe looks (companion DRAFT 8 item 1).
+            let path = entity_hash::invariant_signature_path(kp.peer_id().as_str(), target);
             self.location_index.set(&path, sig_hash);
         }
     }
@@ -1144,9 +1141,10 @@ async fn pr7_prime_configure_via_dispatch_full_acme_flow() {
         String::from_utf8_lossy(&r2.result.data)
     );
 
-    // Step 3: bind 2-of-3 founder signatures at V7 §6.5 invariant pointer
-    // paths. Wire-form: /{founder_i}/system/signature/{att_hex} (top-level
-    // peer namespace, NOT nested under local_peer).
+    // Step 3: bind 2-of-3 founder signatures at their V7 invariant
+    // pointers: /{founder_i's peer_id}/system/signature/{att_hex}. (This
+    // used the founder's identity-hash hex as the first segment, which only a
+    // suffix scan could find.)
     for n in ["k1", "k2"] {
         let kp = h.keypair(n);
         let signer = h.peer(n);
@@ -1154,17 +1152,13 @@ async fn pr7_prime_configure_via_dispatch_full_acme_flow() {
         let sig_data = SignatureData {
             target: cert_hash,
             signer,
-            algorithm: "ed25519".into(),
             signature: sig_bytes.to_vec(),
         };
         let sig_entity = sig_data.to_entity().unwrap();
         let sig_hash = sig_entity.content_hash;
         h.content_store.put(sig_entity).unwrap();
-        let sig_path = format!(
-            "/{}/system/signature/{}",
-            entity_attestation::hex_segment(&signer),
-            entity_attestation::hex_segment(&cert_hash)
-        );
+        let _ = signer;
+        let sig_path = entity_hash::invariant_signature_path(kp.peer_id().as_str(), &cert_hash);
         h.location_index.set(&sig_path, sig_hash);
     }
 
@@ -2943,5 +2937,72 @@ fn tv_i_v13b_identity_retirement_does_not_confer_function() {
     assert!(
         !identity_confers_function(&retirement, "controller", &h.ictx()),
         "retirement does NOT confer controller (terminates dead)"
+    );
+}
+
+/// ⛔ **Companion DRAFT 8 item 18 — IDENTITY §3.6 step 3 counts a revocation
+/// only when it is VERIFIED as its `attesting` party's statement** (K-of-N
+/// when that party is the quorum) and that party is an authorized revoker.
+/// A live cert and an UNSIGNED revocation naming the root quorum → the cert
+/// still validates. Control: the same revocation signed K-of-N by the
+/// quorum's constituents → `AuthorityRevoked`.
+#[test]
+fn item_18_an_unsigned_authority_revocation_revokes_nothing() {
+    let mut h = Harness::new();
+    h.add_peer("k1", 10);
+    h.add_peer("k2", 11);
+    h.add_peer("k3", 12);
+    h.add_peer("ctrl", 20);
+    h.add_peer("agent", 30);
+    let q_hash = h.add_quorum(&["k1", "k2", "k3"], 2);
+    h.identity_hashes.insert("quorum".into(), q_hash);
+    h.keypairs
+        .insert("quorum".into(), Keypair::from_seed([99u8; 32]));
+    let _ctrl_cert = h.add_identity_cert(
+        "quorum",
+        "ctrl",
+        "controller",
+        "public",
+        &["k1", "k2"],
+        None,
+    );
+    let agent_cert = h.add_identity_cert("ctrl", "agent", "agent", "internal", &["ctrl"], None);
+    let agent_data = h.attestation_index.get(&agent_cert).unwrap();
+
+    let revocation = |n: &str| AttestationData {
+        attesting: q_hash,
+        attested: agent_cert,
+        properties: vec![
+            (text("kind"), text(entity_attestation::KIND_REVOCATION)),
+            (text("n"), text(n)),
+        ],
+        supersedes: None,
+        not_before: None,
+        expires_at: None,
+    };
+    let bind = |h: &mut Harness, att: AttestationData| -> Hash {
+        let e = att.to_entity().unwrap();
+        let hash = e.content_hash;
+        h.content_store.put(e).unwrap();
+        h.location_index.set(
+            &h.qualify(&format!("app/revocations/{}", hash.to_hex())),
+            hash,
+        );
+        h.attestation_index.insert(hash, att);
+        hash
+    };
+
+    let _unsigned = bind(&mut h, revocation("unsigned"));
+    identity_verify_cert(&agent_cert, &agent_data, &h.ictx())
+        .expect("an unsigned revocation from the root quorum's hash revokes nothing");
+
+    let signed = bind(&mut h, revocation("signed"));
+    h.sign_with(&signed, &["k1", "k2"]);
+    assert!(
+        matches!(
+            identity_verify_cert(&agent_cert, &agent_data, &h.ictx()),
+            Err(crate::VerifyCertError::AuthorityRevoked)
+        ),
+        "control: signed K-of-N by the quorum → authority_revoked"
     );
 }

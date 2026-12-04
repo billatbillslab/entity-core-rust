@@ -457,7 +457,6 @@ impl IdentityHandler {
             .map_err(|e| e.to_string())?;
         let sig_bytes = self.keypair.sign(&cap_entity.content_hash.to_bytes());
         let sig_data = to_ecf(&Value::Map(vec![
-            (text("algorithm"), text(self.keypair.key_type().label())),
             (text("signature"), Value::Bytes(sig_bytes)),
             (
                 text("signer"),
@@ -469,10 +468,6 @@ impl IdentityHandler {
             ),
         ]));
         let sig_entity = Entity::new(TYPE_SIGNATURE, sig_data).map_err(|e| e.to_string())?;
-        let sig_hash = self
-            .content_store
-            .put(sig_entity)
-            .map_err(|e| e.to_string())?;
         // R-13 (cross-impl spec, Round 7): bind at the
         // controller-keyed canonical path per Go's
         // `ext/identity/paths.go::localPeerToControllerCapPath`. Pre-R-13
@@ -487,20 +482,26 @@ impl IdentityHandler {
             entity_attestation::hex_segment(controller_peer)
         ));
         self.location_index.set(&cap_path, cap_hash);
-        // EXTENSION-IDENTITY v3.6 (I-7) / v3.7 Phase 4 pseudocode
-        // companion: bind the granter's self-signature at the V7
-        // invariant pointer path `/{granter_peer_id}/system/signature/
-        // {cap_content_hash_hex}` (per V7 §3.5 v7.44 + IDENTITY §6.0e
-        // v3.6). v3.5 PI-10's `{cap_path}/signature` sibling-path
-        // convention was removed by v3.6; downstream chain validation
-        // discovers cap signatures at the invariant pointer path via
-        // `find_signature_by_signer` (EXTENSION-ATTESTATION §4.0).
-        let sig_path = format!(
-            "/{}/system/signature/{}",
-            self.local_peer_id,
-            entity_attestation::hex_segment(&cap_hash)
-        );
-        self.location_index.set(&sig_path, sig_hash);
+        // EXTENSION-IDENTITY v3.6 (I-7): the granter's self-signature at the
+        // V7 invariant pointer `/{granter_peer_id}/system/signature/{hex}` —
+        // ⛔ **through `keep`** (post-`0.8.3.30` C §2 item 3c; companion item
+        // 6: an extension stores a signature at a pointer only through `keep`,
+        // its own included). This was a raw `location_index.set` at a
+        // `format!`-built path, which `signature_bind_sites.rs`'s detector
+        // could not see. The cap is bound just above, so it is held.
+        let identity = self.keypair.peer_entity().map_err(|e| e.to_string())?;
+        entity_handler::keep_bound_statement(
+            &sig_entity,
+            &identity,
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+        )
+        .map_err(|r| {
+            format!(
+                "peer-to-controller cap signature was not kept: {}",
+                r.message()
+            )
+        })?;
         Ok(cap_hash)
     }
 }

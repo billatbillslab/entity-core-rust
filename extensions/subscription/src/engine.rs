@@ -216,6 +216,19 @@ pub struct Engine {
     /// Fired inside the async delivery worker around `deliver_fn.await`,
     /// once per outcome (Ok or Err).
     deliver_hooks: RwLock<Vec<(String, DeliverHookFn)>>,
+    /// The peer's declared retentions (companion DRAFT 8 item 20): a
+    /// subscription retains its `deliver_token`'s chain under
+    /// [`subscription_effect`], and every end §3 gives it releases the
+    /// effect — `unsubscribe`, or [`Engine::terminate_subscription`].
+    retentions: Arc<entity_store::Retentions>,
+}
+
+/// The effect a subscription retains its `deliver_token` chain under.
+pub fn subscription_effect(local_peer_id: &str, subscription_id: &str) -> String {
+    entity_store::effect_at(
+        "subscription",
+        &format!("/{local_peer_id}/system/subscription/{subscription_id}"),
+    )
 }
 
 /// Compute the shard a subscription_id routes to. Uses std `DefaultHasher`
@@ -251,7 +264,19 @@ impl Engine {
             delivery_rxs: Mutex::new(Some(delivery_rxs)),
             emit_hooks: RwLock::new(Vec::new()),
             deliver_hooks: RwLock::new(Vec::new()),
+            retentions: Arc::new(entity_store::Retentions::new()),
         }
+    }
+
+    /// Share the peer's declared retentions (see the field).
+    pub fn with_retentions(mut self, retentions: Arc<entity_store::Retentions>) -> Self {
+        self.retentions = retentions;
+        self
+    }
+
+    /// The retention set this engine (and its handler) retains into.
+    pub fn retentions(&self) -> &Arc<entity_store::Retentions> {
+        &self.retentions
     }
 
     /// Register an observe-only emit hook (GUIDE-INSPECTABILITY v1.2 §2.1 #6 /
@@ -847,6 +872,10 @@ impl Engine {
         self.remove(id);
         let path = format!("/{}/system/subscription/{}", self.local_peer_id, id);
         self.location_index.remove(&path);
+        // An end §3 gives the subscription: its authority ends, and so does
+        // the retention of its chain (companion item 20).
+        self.retentions
+            .release(&subscription_effect(&self.local_peer_id, id));
     }
 }
 

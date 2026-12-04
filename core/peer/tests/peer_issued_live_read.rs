@@ -222,7 +222,6 @@ fn sign_onto(reg: &RecordingRegistry, registry_id: &str, signer: &Keypair, targe
     let sig = entity_types::SignatureData {
         target: *target,
         signer: signer.peer_identity_hash(),
-        algorithm: "ed25519".into(),
         signature: signer.sign(&target.to_bytes()).to_vec(),
     };
     let sig_hash = reg.put_entity(sig.to_entity().expect("signature entity"));

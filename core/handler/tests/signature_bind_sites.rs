@@ -1,48 +1,65 @@
-//! ⛔ **S-10's rule reaches every bind site, and this is the enforcement
-//! point `[MUST]`** (post-`0.8.3.25`, §3.5 *Signature storage*).
+//! ⛔ **A signature reaches an invariant pointer only through `keep`, and this
+//! is the enforcement point `[MUST]`** (post-`0.8.3.30` C §2 item 3c;
+//! companion DRAFT 8 item 6: *"an extension stores a signature at an invariant
+//! pointer only through `system/signature:keep`, its own signatures included,
+//! and declares no scope that writes under any `system/signature/` path"*).
 //!
-//! `entity-core-go`'s lesson from building S-10 (`-06-g` §2.2):
+//! This file used to enforce S-10's bind choke point, `bind_verified_signature`
+//! (*"bound only after it verifies; a verified binding is never displaced"*).
+//! C withdrew the permanence and the write rule and put ONE operation in their
+//! place, so the rule this gate keeps is the same shape with a new name: every
+//! writer of a §3.5 pointer goes through `entity_handler::keep_signature` (or
+//! one of its `keep_*` entry points), which verifies under the identity the
+//! signature's `signer` names and stores only over a target this peer holds.
 //!
-//! > *"Put S-10 where every bind passes, not only at ingest. go's
-//! > verify-before-bind at its single tree-bind choke point immediately refused
-//! > four of go's own flows. Each filed a signature under the **wrong
-//! > signer's** invariant pointer … Expect the same when you build it: a gate
-//! > going red on flows that 'passed' is the check starting to work."*
-//!
-//! This tree had **six** writers of the §3.5 invariant pointer, in three
-//! crates — `core/peer` (relay advertise, handler grant), `extensions/role`
-//! (startup, derive, delegate), `extensions/capability` (mint),
-//! `extensions/handler-ops` and `bindings/sdk` (register). A rule applied at
-//! the wire-ingest site alone is a rule with five holes, and **each hole looks
-//! like a working feature**: the signature binds, the chain resolves, the test
-//! passes. Nothing short of enumerating the writers finds them.
+//! ⛔ **The first version of this gate was blind to seven writers**, found by
+//! the C sweep (2026-10-29): it matched `.set(` or `.remove(` within 160
+//! characters BEFORE an `invariant_signature_path(` mention, so it could not
+//! see `set_with_context(`, `put_at(`, a registry's own
+//! `signature_pointer_path(`, a `format!`-built `"/{}/system/signature/{}"`,
+//! or a path computed into a local and written lines later. That is
+//! `AGENTS.md`'s *"a gate is only as wide as the shapes in it"*, and the
+//! symptom was this gate passing while `extensions/identity`, `handler-ops`,
+//! `registry` (twice), `published_root`, `cmd/entity-peer` and two SDK sites
+//! wrote pointers directly — one of them unverified data from a bundle.
 //!
 //! ⚠ **This is a grep, and a grep is a weak instrument — so it is written to
 //! fail loudly rather than to be clever.** It asserts (a) that the set of
-//! files writing an invariant signature pointer is exactly the set recorded
-//! here, and (b) that the scan still finds the sites it is supposed to. Both
-//! halves matter: without (b) a scan that stops matching prints
-//! byte-identically to a clean one, which is the failure mode
-//! `status_code_vocabulary.rs` records in its own margin.
+//! files writing a signature pointer is exactly the set recorded here, and (b)
+//! that the scan still finds every shape it is supposed to (the positive
+//! control). Without (b) a scan that stops matching prints byte-identically to
+//! a clean one.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-/// ⭐ **The ONE function that may bind a signature at its invariant pointer.**
-const CHOKE_POINT: &str = "bind_verified_signature";
+/// ⭐ **The ONE function that may store a signature at its invariant pointer.**
+const KEEP: &str = "keep_signature";
 
-/// Files allowed to name `invariant_signature_path` in a **write** position —
-/// i.e. the choke point itself, and nothing else.
-///
-/// Every other file may *read* the path (resolve a signature), which is not
-/// this rule's subject: reading a slot cannot plant anything in it.
-/// ⚠ **Empty, and that is not a placeholder.** The choke point itself does
-/// *not* match the detector: it computes the path into a local and writes it a
-/// few lines later, which is precisely the shape a bypassing site does **not**
-/// have. So the allow-list is empty, and the detector's liveness is proved by
-/// a positive control instead of by its own implementation —
-/// `the_detector_matches_a_bypass_and_ignores_a_read`.
-const WRITERS: &[&str] = &[];
+/// Files allowed to WRITE a signature pointer — `keep` itself, and nothing
+/// else.
+const WRITERS: &[(&str, &str)] = &[(
+    "core/handler/src/signature.rs",
+    "`keep_signature_via` — the pointer write at the end of `keep`'s ordered checks",
+)];
+
+/// Expressions that name a §3.5 signature pointer.
+const POINTER_SHAPES: &[&str] = &[
+    "invariant_signature_path(",
+    "signature_pointer_path(",
+    "/system/signature/",
+];
+
+/// Calls that write (or unbind) a tree path.
+const WRITE_CALLS: &[&str] = &[
+    ".set(",
+    ".remove(",
+    "set_with_context(",
+    "remove_with_context(",
+    "put_at(",
+    "compare_and_swap(",
+    "compare_and_create(",
+];
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -67,27 +84,59 @@ fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Is this a *write* of a signature pointer — a `set(` whose argument is an
-/// `invariant_signature_path(..)` — rather than a read?
+/// How many places in `source` WRITE a signature pointer.
 ///
-/// Deliberately crude and deliberately **over**-inclusive: it looks for
-/// `.set(` or `.remove(` within a short window before an
-/// `invariant_signature_path` mention. A false positive costs one line in
-/// `WRITERS`; a false negative costs the rule.
+/// Two shapes, both deliberately **over**-inclusive (a false positive costs
+/// one line in `WRITERS`; a false negative costs the rule):
+///
+/// 1. **inline** — a write call within a short window before a pointer
+///    expression, with no intervening `.get(`;
+/// 2. **through a local** — `let x = <pointer expression>` and, anywhere
+///    later in the file, a write call whose first argument is `x` or `&x`.
 fn write_sites(source: &str) -> usize {
     let source = strip_non_code(source);
     let source = source.as_str();
     let mut n = 0;
-    for (idx, _) in source.match_indices("invariant_signature_path") {
-        let start = idx.saturating_sub(160);
-        let window = &source[start..idx];
-        // The last mutating call before the path expression, if any, with no
-        // intervening `.get(` (which would mean the path is being read).
-        let last_set = window.rfind(".set(").max(window.rfind(".remove("));
-        let last_get = window.rfind(".get(");
-        if let Some(s) = last_set {
-            if last_get.is_none_or(|g| g < s) {
-                n += 1;
+    for shape in POINTER_SHAPES {
+        for (idx, _) in source.match_indices(shape) {
+            let start = idx.saturating_sub(160);
+            let window = &source[start..idx];
+            let last_write = WRITE_CALLS.iter().filter_map(|c| window.rfind(c)).max();
+            let last_get = window.rfind(".get(");
+            if let Some(w) = last_write {
+                // A write whose argument list is still open at the shape.
+                let opened = &window[w..];
+                if last_get.is_none_or(|g| g < w)
+                    && opened.matches('(').count() > opened.matches(')').count()
+                {
+                    n += 1;
+                }
+            }
+        }
+    }
+    // `let x = …;` statements, which `rustfmt` breaks across lines.
+    for (idx, _) in source.match_indices("let ") {
+        let rest = &source[idx + 4..];
+        let Some(eq) = rest.find('=') else { continue };
+        let Some(semi) = rest[eq..].find(';') else {
+            continue;
+        };
+        let ident = rest[..eq].trim().trim_start_matches("mut ");
+        let ident = ident.split(':').next().unwrap_or("").trim();
+        let rhs = &rest[eq..eq + semi];
+        if ident.is_empty()
+            || !ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            || !POINTER_SHAPES.iter().any(|p| rhs.contains(p))
+        {
+            continue;
+        }
+        for call in WRITE_CALLS {
+            for arg in [
+                format!("{call}&{ident}"),
+                format!("{call}{ident},"),
+                format!("{call}{ident})"),
+            ] {
+                n += source.matches(arg.as_str()).count();
             }
         }
     }
@@ -125,7 +174,7 @@ fn strip_non_code(source: &str) -> String {
 }
 
 #[test]
-fn only_the_choke_point_binds_a_signature_at_its_invariant_pointer() {
+fn only_keep_writes_a_signature_at_its_invariant_pointer() {
     let root = repo_root();
     let mut files = Vec::new();
     for dir in ["core", "extensions", "cmd", "bindings"] {
@@ -138,17 +187,19 @@ fn only_the_choke_point_binds_a_signature_at_its_invariant_pointer() {
         files.len()
     );
 
+    let writers: BTreeSet<&str> = WRITERS.iter().map(|(f, _)| *f).collect();
     let mut offenders: BTreeSet<String> = BTreeSet::new();
-    let mut total_sites = 0usize;
+    let mut seen_writers: BTreeSet<String> = BTreeSet::new();
     for path in &files {
         let rel = path
             .strip_prefix(&root)
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
-        // Tests may plant signatures directly — that is how the negative rows
-        // in `signature_bind.rs` and `reserved_subtrees.rs` are built, and a
-        // rule that forbade it would forbid testing the rule.
+        // Tests may write pointers directly — that is how a junk occupant or
+        // a relabel is planted, and a rule that forbade it would forbid
+        // testing the read recipe. Not this file either: its prose quotes the
+        // shapes.
         if rel.contains("/tests/") || rel.ends_with("tests.rs") {
             continue;
         }
@@ -159,66 +210,57 @@ fn only_the_choke_point_binds_a_signature_at_its_invariant_pointer() {
         if sites == 0 {
             continue;
         }
-        total_sites += sites;
-        if !WRITERS.contains(&rel.as_str()) {
+        if writers.contains(rel.as_str()) {
+            seen_writers.insert(rel);
+        } else {
             offenders.insert(format!("{rel} ({sites} site(s))"));
         }
     }
 
-    // The detector's liveness is asserted by its own positive control, not by
-    // a count over the tree — see `the_detector_matches_a_bypass_and_ignores_a_read`.
-    // ⚠ **The first version of this gate asserted `total_sites >= 1` "because
-    // it must at least match the choke point", and that premise was false**:
-    // the choke point binds through a local, so the floor fired on a correct
-    // tree. A liveness floor has to be keyed on something that cannot become
-    // legitimately zero.
-    let _ = total_sites;
-
     assert!(
         offenders.is_empty(),
-        "these files bind or unbind a §3.5 invariant signature pointer directly, \
-         bypassing S-10's verify-before-bind:\n  {}\n\n\
-         Route them through `entity_handler::{CHOKE_POINT}`. S-10: *a signature is bound \
-         at its invariant pointer only after it verifies; a slot holding one that does \
-         not verify is reclaimed by one that does; a verified binding is never \
-         displaced.* A site that writes the path itself is a site the rule does not \
-         reach, and it looks like a working feature — the signature binds, the chain \
-         resolves, the test passes.\n\n\
-         ⚠ If a site legitimately needs to write there, the question to answer first is \
-         whose signature it is binding: go's build of this rule *immediately refused four \
-         of its own flows*, each filing a signature under the WRONG signer's pointer.",
+        "these files write a §3.5 signature pointer directly, bypassing `keep`:\n  {}\n\n\
+         Route them through `entity_handler::{KEEP}` (or `keep_with_identity`, \
+         `keep_bound_statement`, `keep_ahead`, `keep_chain`). Companion DRAFT 8 item 6: \
+         *an extension stores a signature at an invariant pointer only through \
+         `system/signature:keep`, its own signatures included*. `keep` verifies under \
+         the identity the signature's `signer` names, stores it at THAT signer's \
+         pointer, and refuses a target this peer does not hold — a direct write does \
+         none of the three, and looks like a working feature.",
         offenders.into_iter().collect::<Vec<_>>().join("\n  ")
+    );
+    let vanished: Vec<&str> = writers
+        .iter()
+        .filter(|w| !seen_writers.contains(**w))
+        .copied()
+        .collect();
+    assert!(
+        vanished.is_empty(),
+        "these files are recorded as the pointer's writer and the scan no longer finds \
+         a write in them:\n  {}\n\nEither `keep` moved (where to?) or the detector broke \
+         — and the second prints identically to a clean tree.",
+        vanished.join("\n  ")
     );
 }
 
-/// ⛔ **Nothing unbinds a signature.** S-7's `unregister` ruling and S-10
-/// together: *"a signature is not authority (markers are), and a verified
-/// signature binding is never displaced. An orphaned signature is harmless."*
-///
-/// Four sites in `extensions/role` and one in `extensions/handler-ops` used
-/// to remove signatures as "tree hygiene", and one of them —
-/// `unregister` — removed the signature over **whatever token
-/// `grants/{pattern}` named at the time**, a path writable by anyone holding a
-/// capability on it. The grep above already covers `.remove(`; this test
-/// states the rule separately so the reason survives independently of the
-/// implementation detail that one scan catches both.
+/// The detector's liveness, by positive control: every shape the first
+/// version of this gate could not see, plus the two it could. ⛔ **A writer
+/// that rebinds or UNBINDS a signature is a write**: C says no operation
+/// removes a kept signature at a keeper's request.
 #[test]
-fn the_detector_matches_a_bypass_and_ignores_a_read() {
-    // `write_sites` counts `.remove(` as a write, so a re-introduced unbind
-    // fails the test above. This row documents that and pins the behaviour of
-    // the detector, so a future narrowing of `write_sites` to `.set(` only
-    // fails here rather than silently reopening the unbind path.
-    let faked = r#"
-        self.location_index
-            .remove(&invariant_signature_path(&self.local_peer_id, &h));
-    "#;
-    assert_eq!(
-        write_sites(faked),
-        1,
-        "an unbind MUST count as a write site: `unregister` removed the signature over \
-         whatever token `grants/{{pattern}}` happened to name, and that path is writable \
-         by anyone holding a capability on it"
-    );
+fn the_detector_matches_every_write_shape_and_ignores_a_read() {
+    for (label, faked) in [
+        ("set", "self.location_index.set(&invariant_signature_path(&pid, &h), sig);"),
+        ("remove", "self.location_index\n    .remove(&invariant_signature_path(&self.local_peer_id, &h));"),
+        ("set_with_context", "let _ = li.set_with_context(\n    &invariant_signature_path(&self.peer_id, &hash),\n    sig_hash,\n    ctx,\n);"),
+        ("put_at", "self.put_at(&invariant_signature_path(&self.local_peer_id, &g), sig)"),
+        ("registry's own path fn", "li.set(&signature_pointer_path(registry, target), h);"),
+        ("format!-built path", "li.set(&format!(\"/{}/system/signature/{}\", pid, hex), h);"),
+        ("through a local", "let sig_path = format!(\"/{}/system/signature/{}\", pid, hex);\nlet x = 1;\nself.location_index.set(&sig_path, sig_hash);"),
+        ("through a local, put_at", "let sig_qualified =\n    entity_hash::invariant_signature_path(&self.local_peer_id, &g);\nself.put_at(&sig_qualified, e)"),
+    ] {
+        assert!(write_sites(faked) >= 1, "the detector must see the {label} shape");
+    }
 
     let read_only = r#"
         let sig_hash = self.location_index.get(&invariant_signature_path(pid, &h))?;
@@ -226,7 +268,7 @@ fn the_detector_matches_a_bypass_and_ignores_a_read() {
     assert_eq!(
         write_sites(read_only),
         0,
-        "control: RESOLVING a signature is not this rule's subject — reading a slot \
+        "control: RESOLVING a signature is not this rule's subject — reading a pointer \
          cannot plant anything in it, and a detector that flagged reads would be \
          switched off within a week"
     );
@@ -265,26 +307,17 @@ fn a_signer_hash_equality_is_named_and_says_which_question_it_asks() {
     /// ENTITIES to match — not two peers.** A site judging a slot, an
     /// occupant, or "did this peer sign it" does not belong on this list; it
     /// belongs in `occupant_verifies_at_slot` or `any_signature_verifies`.
-    const ALLOWED: &[(&str, &str)] = &[
-        (
-            "extensions/quorum/src/helpers.rs",
-            "filters `included` to the signer the CALLER named, then verifies every \
-             survivor (§4.1 K-of-N) — the signer hash is the caller's own input",
-        ),
-        (
-            "extensions/attestation/src/helpers.rs",
-            "the same filter for a §4.2 constituent",
-        ),
-        (
-            "extensions/storage-substitute-sources/src/verify.rs",
-            "the same filter for a source entry's signature",
-        ),
-        (
-            "core/protocol/src/response.rs",
-            "§3a: the responder's identity entity is known exactly — we resolved it at \
+    // `extensions/attestation`, `extensions/quorum` and
+    // `extensions/storage-substitute-sources` left this list on 2026-10-29:
+    // each read moved to `entity_handler::signer_signed` /
+    // `pointer_signature_verifies` (post-`0.8.3.30` companion items 1, 19),
+    // where `included` is located by its fields through the plural locator
+    // and the pointer compares NO field.
+    const ALLOWED: &[(&str, &str)] = &[(
+        "core/protocol/src/response.rs",
+        "§3a: the responder's identity entity is known exactly — we resolved it at \
              `authenticate` — so *this entity* is the question being asked",
-        ),
-    ];
+    )];
 
     let root = repo_root();
     let mut files = Vec::new();
@@ -307,7 +340,7 @@ fn a_signer_hash_equality_is_named_and_says_which_question_it_asks() {
         // that is allowed to answer the question, and not a `tests/` tree —
         // an adversarial row builds these comparisons on purpose.
         if rel.ends_with("tests/signature_bind_sites.rs")
-            || rel.ends_with("core/handler/src/signature_bind.rs")
+            || rel.ends_with("core/handler/src/signature.rs")
             || rel.contains("/tests/")
         {
             continue;

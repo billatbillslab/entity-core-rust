@@ -65,7 +65,6 @@ fn signature_over(kp: &Keypair, signer: entity_hash::Hash, target: entity_hash::
     SignatureData {
         target,
         signer,
-        algorithm: kp.key_type().label().to_string(),
         signature: kp.sign(&target.to_bytes()).to_vec(),
     }
     .to_entity()
@@ -260,19 +259,16 @@ async fn an_inbound_execute_binds_nothing_it_carries_even_for_a_policy_named_cal
     handle.abort();
 }
 
-/// ⛔ **S-10 rev 9's other half — an operation that BINDS an entity binds the
-/// verified signatures its `included` carries over that entity.**
-///
-/// > *"The caller's capability for the operation authorizes both, and the
-/// > statement goes on counting (§7.8 (a))."*
-///
-/// ⚠ **Without this, the rule above is a silent regression rather than a fix.**
-/// A `tree:put` of a signed entity would bind the entity and drop the
-/// signature, and §7.8 (a) counts a statement only when its signature
-/// verifies — so the entity would be *present and quiet*. Nothing refuses,
-/// nothing logs, and the next reader of that statement sees nothing wrong.
+/// ⛔ **RE-TAKEN: an operation that binds an entity binds NOTHING it carries**
+/// (post-`0.8.3.30` C §2 item 3 removes S-10 rev 9's *"an operation that binds
+/// an entity also binds the verified signatures its `included` carries over
+/// that entity"*). That bullet wrote in the SIGNER's namespace, for any signer
+/// the caller could mint a key for, outside every bound keyed to the caller's
+/// grant. *Carrying persists nothing* now holds without exception; a party
+/// that needs the signature later keeps it through `system/signature:keep`.
+/// go's row: `security.signature_carrying_persists_nothing_on_a_put`.
 #[tokio::test]
-async fn a_tree_put_binds_the_signature_carried_over_the_entity_it_binds() {
+async fn a_tree_put_binds_none_of_the_signatures_it_carries_over_its_entity() {
     use transport::{MemoryConnector, MemoryListener, MemoryTransportRegistry};
 
     let registry = MemoryTransportRegistry::new();
@@ -373,12 +369,13 @@ async fn a_tree_put_binds_the_signature_carried_over_the_entity_it_binds() {
 
     assert_eq!(
         server_shared.location_index.get(&slot),
-        Some(sig.content_hash),
-        "S-10 rev 9 `[MUST]`: *\"an operation that binds an entity also binds the \
-         verified signatures its `included` carries over that entity\"*. Dropped, the \
-         statement is present and does not count (§7.8 (a)) — and nothing refuses or \
-         logs, which is why this row exists beside the one above rather than instead \
-         of it (go's `carriage_tree_put_binds_signed_entity`)."
+        None,
+        "C §2 item 3: carrying persists nothing — the put binds its entity and no \
+         carried signature over it"
+    );
+    assert!(
+        !server_shared.content_store.has(&sig.content_hash),
+        "...and stores none in the content store either"
     );
 
     handle.abort();

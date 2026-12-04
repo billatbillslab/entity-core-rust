@@ -13,6 +13,44 @@ release. Published numbers are oracle-pinned and reproducible.
 
 Development lands on `dev`; `master` carries the last release.
 
+### Changed — post-`0.8.3.30` C DRAFT 8 + companion DRAFT 8 + D DRAFT 1: a signature means what its math says, `keep` is the one way to store one, and a removal of nothing is `404`
+
+**Breaking: yes.** On the wire: `system/signature` loses `algorithm` (a received one is
+ignored; its published type descriptor changes), `400 signature_path_conflict` is no longer
+emitted, a `tree:put` removal of an unbound path with the zero `expected_hash` answers
+`404 not_found` (was `200 {removed: false}`), and an internal sub-dispatch at an `entity://`
+authority that is not a peer_id answers `400 invalid_path`. In the crate surface:
+`SignatureData::algorithm`, `bind_verified_signature`, `occupant_verifies_at_slot`,
+`BindOutcome` and `CODE_SIGNATURE_PATH_CONFLICT` are removed; `verify_binding_signature` takes
+the issuer's peer_id; `ingest_envelope_signatures` takes the peer's retentions;
+`EntityUri::extract_peer` returns `NO_PEER` for a uri `dispatch_path` refuses. Additive: the
+`system/signature` handler with `keep`, its two types, `entity_store::Retentions`, and the
+`entity_handler` read-recipe and `keep_*` functions.
+
+- **Strict Ed25519, exactly** (C item 7). Our verifier accepted four of keystone's eleven strict
+  vectors that must be refused — a small-order `R`, a small-order `A`, the identity point as both
+  with `S = 0`, and a non-canonical `A`. All eleven now get their verdict.
+- **No write rule and no permanence at a pointer** (C items 1, 6); **carrying persists nothing**
+  (C item 3): neither a `tree:put` nor an inbound EXECUTE stores a carried signature.
+- **The read recipe** (C item 2): `included` is located by `target` and `signer`, and at a pointer
+  no field is compared — applied at multisig, attestation, quorum, relay, substitute, the handler
+  grant and the registry. Attestation and quorum lose their Ed25519-only verify.
+- **`system/signature:keep`** (C item 3c), with its ordered refusals and *held* as a binding or a
+  declared retention; **every** writer of a pointer goes through it (companion item 6) — seven did
+  not.
+- **Stored authority keeps its chain** (companion item 20): continuation, compute and subscription
+  retain their chains and release them at `abandon`/last execution, uninstall, and
+  `unsubscribe`/termination.
+- **Liveness counts only verified statements, and the chain walk is existential** (companion items
+  15–18), IDENTITY passing its own `admissible`; `attestation:create` keeps its entitled signer's
+  signature only (item 23).
+- **REGISTRY**: the ownership proof is read from `included` only (item 11);
+  `verify_binding_signature` verified a binding under whatever key its signature named, so a
+  binding signed by **anyone** verified; the resolver's cache bound a remote signature at the
+  registry's pointer before verifying it.
+- **D**: `extract_peer` is the first segment of `dispatch_path`'s result; a removal answers for the
+  binding it names, with the path check first (see `A-R31-1`).
+
 ### Fixed — DRAFT 3's F167 at **two** sites, and F160's third spelling at the reentry grant
 
 **Breaking: no.** No wire shape, no published artifact, no `code`/`status` pair moved. One

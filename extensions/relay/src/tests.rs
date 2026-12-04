@@ -960,15 +960,19 @@ fn publish_inbox_relay_decl(
     let sig = entity_types::SignatureData {
         target: decl_hash,
         signer: signer_identity.content_hash,
-        algorithm: "ed25519".into(),
         signature: signer_kp.sign(&decl_hash.to_bytes()).to_vec(),
     }
     .to_entity()
     .unwrap();
     let sig_hash = sig.content_hash;
     cs.put(sig).unwrap();
+    // At the DESTINATION's pointer, whoever signed — the strongest adversary
+    // for the forged case is one that can write there. The resolver reads
+    // only that pointer (companion items 10, 21) and the math decides. (This
+    // bound at the LOCAL peer's pointer — the slot that claims this peer
+    // signed the declaration.)
     li.set(
-        &entity_hash::invariant_signature_path(PEER, &decl_hash),
+        &entity_hash::invariant_signature_path(dest_pid, &decl_hash),
         sig_hash,
     );
 }

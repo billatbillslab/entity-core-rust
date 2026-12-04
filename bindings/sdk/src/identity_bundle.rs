@@ -539,15 +539,29 @@ async fn run_restore_from_bundle(
     //    signer bundles), the signer IS the local peer, so the
     //    signature path uses the local peer_id. Multi-signer
     //    handling is a Phase 2 follow-up.
+    //
+    //    ⛔ **Through `keep`** (post-`0.8.3.30` C §2 item 3c): a bundle is
+    //    data from outside, and this bound each signature UNVERIFIED at the
+    //    LOCAL peer's pointer whoever signed it. `keep` verifies it under the
+    //    identity its `signer` names and stores it at THAT signer's pointer.
+    //    The attestations are bound only in step 5, so they are retained for
+    //    the keep (`keep_ahead`) — `window` ends when this function returns.
+    let window = entity_store::Retentions::new();
     for s in &bundle.signatures {
-        let target_hash = extract_signature_target(s).ok_or_else(|| {
-            SdkError::HandlerError("restore: signature entity malformed (no target)".into())
+        let sig = entity_types::SignatureData::from_entity(s).map_err(|e| {
+            SdkError::HandlerError(format!("restore: signature entity malformed: {e}"))
         })?;
-        let h = cs
-            .put(s.clone())
-            .map_err(|e| SdkError::HandlerError(format!("restore signature store: {}", e)))?;
-        let sig_path = format!("/{}/system/signature/{}", pid, hex_segment(&target_hash));
-        li.set(&sig_path, h);
+        let identity = cs.get(&sig.signer).ok_or_else(|| {
+            SdkError::HandlerError(format!(
+                "restore: the identity signature {} names is not in the bundle",
+                s.content_hash
+            ))
+        })?;
+        let (kept, _effect) =
+            entity_handler::keep_ahead(s, &identity, cs.as_ref(), li.as_ref(), &window);
+        kept.map_err(|r| {
+            SdkError::HandlerError(format!("restore: signature not kept: {}", r.message()))
+        })?;
     }
 
     // 5. Bind each attestation at its canonical path (now that
@@ -699,19 +713,6 @@ fn extract_peer_public_key(entity: &Entity) -> Option<[u8; 32]> {
                     out.copy_from_slice(b);
                     return Some(out);
                 }
-            }
-        }
-    }
-    None
-}
-
-fn extract_signature_target(entity: &Entity) -> Option<Hash> {
-    let val: Value = ciborium::de::from_reader(entity.data.as_slice()).ok()?;
-    let map = val.as_map()?;
-    for (k, v) in map {
-        if k.as_text() == Some("target") {
-            if let Value::Bytes(b) = v {
-                return Hash::from_bytes(b).ok();
             }
         }
     }

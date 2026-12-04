@@ -16,7 +16,7 @@ use entity_store::{ContentStore, LocationIndex, MemoryContentStore, MemoryLocati
 use entity_types::SignatureData;
 
 use crate::cache::SignerSetCache;
-use crate::data::{hex_segment, path_quorum, path_quorum_event, QuorumData};
+use crate::data::{path_quorum, path_quorum_event, QuorumData};
 use crate::helpers::{current_signer_set, is_quorum_id, verify_k_of_n_signatures, QuorumCtx};
 use crate::resolver::ResolverRegistry;
 use crate::{KIND_QUORUM_UPDATE, RESOLUTION_CONCRETE};
@@ -97,17 +97,14 @@ impl Harness {
             let sig_data = SignatureData {
                 target: *target_hash,
                 signer,
-                algorithm: "ed25519".into(),
                 signature: sig_bytes.to_vec(),
             };
             let sig_entity = sig_data.to_entity().unwrap();
             let sig_hash = sig_entity.content_hash;
             self.content_store.put(sig_entity).unwrap();
-            let path = format!(
-                "/test/{}/system/signature/{}",
-                hex_segment(&signer),
-                hex_segment(target_hash),
-            );
+            // The signer's real invariant pointer — the one place the read
+            // recipe looks (companion DRAFT 8 item 1).
+            let path = entity_hash::invariant_signature_path(kp.peer_id().as_str(), target_hash);
             self.location_index.set(&path, sig_hash);
         }
     }

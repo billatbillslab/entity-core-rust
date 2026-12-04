@@ -21,15 +21,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use entity_crypto::Keypair;
-use entity_entity::{Entity, TYPE_SIGNATURE};
+use entity_entity::Entity;
 use entity_handler::{
     Handler, HandlerContext, HandlerError, HandlerResult, STATUS_BAD_REQUEST, STATUS_FORBIDDEN,
     STATUS_NOT_FOUND, STATUS_NOT_SUPPORTED,
 };
 use entity_hash::Hash;
 use entity_store::{ContentStore, LocationIndex};
-use entity_types::SignatureData;
 
 use crate::data::{
     decode_map, get_field, BindingData, ResolutionResult, ResolverConfigData, RevocationData,
@@ -1023,13 +1021,20 @@ pub fn disclosure_violations(config: &ResolverConfigData) -> Vec<String> {
 
 /// Verify a binding's authenticating `system/signature` (§3). Returns `true`
 /// for self-certifying (name == target_peer_id, valid V7 §1.5 structure) and
-/// local-name (user is trust source) bindings without a signature. For all
-/// other kinds, locates the signature via `included` or the invariant-pointer
-/// path `system/signature/{hex(binding_hash)}` and verifies it against the
-/// issuer's published key.
+/// local-name (user is trust source) bindings without a signature. For every
+/// other kind it asks *did the ISSUER sign this binding*, by the read recipe:
+/// a candidate in `included` located by `target` and `signer` (the issuer's
+/// identity), then the issuer's invariant pointer with no field compared.
+///
+/// ⛔ **`issuer_peer_id` is new, and its absence was a hole.** This took the
+/// first signature over the binding hash from `included`, then from ANY peer's
+/// pointer, and verified it under whatever key that signature's own `signer`
+/// named — so a binding signed by anyone at all verified (C §2 item 2a: *"the
+/// key is the expected signer's … never a key a signature entity names"*).
 pub fn verify_binding_signature(
     binding: &BindingData,
     binding_hash: &Hash,
+    issuer_peer_id: &str,
     content_store: &Arc<dyn ContentStore>,
     location_index: &Arc<dyn LocationIndex>,
     included: &HashMap<Hash, Entity>,
@@ -1043,80 +1048,28 @@ pub fn verify_binding_signature(
                     .is_ok()
         }
         _ => {
-            let sig =
-                match find_binding_signature(binding_hash, content_store, location_index, included)
-                {
-                    Some(s) => s,
-                    None => return false,
+            if entity_handler::pointer_signed_by_peer_id(
+                location_index.as_ref(),
+                content_store.as_ref(),
+                issuer_peer_id,
+                binding_hash,
+            ) {
+                return true;
+            }
+            included.values().any(|e| {
+                let Ok(identity) = entity_types::PeerData::from_entity(e) else {
+                    return false;
                 };
-            let pubkey = match resolve_peer_pubkey(&sig.signer, content_store) {
-                Some(pk) => pk,
-                None => return false,
-            };
-            Keypair::verify(&pubkey, &binding_hash.to_bytes(), &sig.signature).is_ok()
+                identity.canonical_peer_id().as_deref() == Some(issuer_peer_id)
+                    && entity_handler::any_signature_verifies(
+                        included.values(),
+                        binding_hash,
+                        &e.content_hash,
+                        &identity,
+                    )
+            })
         }
     }
-}
-
-pub(crate) fn find_binding_signature(
-    target: &Hash,
-    content_store: &Arc<dyn ContentStore>,
-    location_index: &Arc<dyn LocationIndex>,
-    included: &HashMap<Hash, Entity>,
-) -> Option<SignatureData> {
-    // (1) envelope-bundled.
-    for entity in included.values() {
-        if entity.entity_type == TYPE_SIGNATURE {
-            if let Ok(sig) = SignatureData::from_entity(entity) {
-                if &sig.target == target {
-                    return Some(sig);
-                }
-            }
-        }
-    }
-    // (2) invariant-pointer at .../system/signature/{target_hex}.
-    let suffix = format!("system/signature/{}", target.to_hex());
-    for entry in location_index.list("/") {
-        if !entry.path.ends_with(&suffix) {
-            continue;
-        }
-        if let Some(e) = content_store.get(&entry.hash) {
-            if e.entity_type == TYPE_SIGNATURE {
-                if let Ok(sig) = SignatureData::from_entity(&e) {
-                    if &sig.target == target {
-                        return Some(sig);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-pub(crate) fn resolve_peer_pubkey(
-    peer_hash: &Hash,
-    content_store: &Arc<dyn ContentStore>,
-) -> Option<[u8; 32]> {
-    peer_pubkey_from_entity(&content_store.get(peer_hash)?)
-}
-
-/// Extract the Ed25519 `public_key` digest from a `system/peer` entity (v1
-/// trust-anchor floor, §6a.5 — Ed25519-only). Shared by the resolve-side
-/// pin check and the registration-side layer-1 proof.
-pub(crate) fn peer_pubkey_from_entity(entity: &Entity) -> Option<[u8; 32]> {
-    if entity.entity_type != entity_crypto::TYPE_PEER {
-        return None;
-    }
-    let value: ciborium::Value = ciborium::from_reader(entity.data.as_slice()).ok()?;
-    let map = value.as_map()?;
-    let pk = map.iter().find_map(|(k, v)| {
-        if k.as_text() == Some("public_key") {
-            v.as_bytes()
-        } else {
-            None
-        }
-    })?;
-    pk.as_slice().try_into().ok()
 }
 
 /// §6a.9.1 `[MUST when present, v1.11]` — the **resolver's own** TTL ceiling:

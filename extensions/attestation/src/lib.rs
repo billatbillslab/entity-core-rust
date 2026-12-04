@@ -21,10 +21,11 @@ pub use data::{hex_segment, AttestationData};
 pub use handler::{persist_attestation, AttestationHandler};
 pub use helpers::{
     default_find_authorizing, find_attestations_by, find_attestations_targeting,
-    find_attestations_with_kind, find_attestations_with_supersedes, find_live_head,
-    find_revocations_for, is_attestation_live, verify_attestation_signature,
-    verify_specific_signer, walk_attesting_chain, walk_attesting_chain_default,
-    walk_supersedes_chain, AttestationCtx,
+    find_attestations_with_kind, find_attestations_with_supersedes, find_authorizing_candidates,
+    find_authorizing_candidates_with, find_live_head, find_live_head_with, find_revocations_for,
+    is_attestation_live, is_attestation_live_with, signature_by_signer_found,
+    verify_attestation_signature, verify_specific_signer, walk_attesting_chain,
+    walk_attesting_chain_default, walk_attesting_chain_with, walk_supersedes_chain, AttestationCtx,
 };
 pub use hook::AttestationIndexHook;
 pub use index::AttestationIndex;

@@ -969,9 +969,12 @@ pub struct SignatureData {
     pub target: Hash,
     /// Content hash of the signer's identity entity (NOT peer_id string).
     pub signer: Hash,
-    /// Signature algorithm (e.g., "ed25519").
-    pub algorithm: String,
     /// Raw signature bytes.
+    ///
+    /// ⛔ **No `algorithm`** (post-`0.8.3.30` C §2 item 7a, F174). The
+    /// signature does not cover it, so anyone holding the entity can rewrite
+    /// it, and the verifier is the signer's `key_type`, which the identity
+    /// binds. A received one is MUST-ignored by [`Self::from_entity`].
     pub signature: Vec<u8>,
 }
 
@@ -992,7 +995,6 @@ impl SignatureData {
 
         let mut target = None;
         let mut signer = None;
-        let mut algorithm = None;
         let mut signature = None;
 
         for (k, v) in map {
@@ -1013,7 +1015,8 @@ impl SignatureData {
                         );
                     }
                 }
-                Some("algorithm") => algorithm = v.as_text().map(|s| s.to_string()),
+                // A leftover `algorithm` (C item 7a) falls to the unknown-
+                // member arm and is MUST-ignored: nothing reads it.
                 Some("signature") => signature = v.as_bytes().map(|b| b.to_vec()),
                 _ => {}
             }
@@ -1022,8 +1025,6 @@ impl SignatureData {
         Ok(Self {
             target: target.ok_or_else(|| TypesError::DecodeError("missing target".into()))?,
             signer: signer.ok_or_else(|| TypesError::DecodeError("missing signer".into()))?,
-            algorithm: algorithm
-                .ok_or_else(|| TypesError::DecodeError("missing algorithm".into()))?,
             signature: signature
                 .ok_or_else(|| TypesError::DecodeError("missing signature".into()))?,
         })
@@ -1032,10 +1033,6 @@ impl SignatureData {
     /// Encode to an entity.
     pub fn to_entity(&self) -> Result<Entity, TypesError> {
         let value = entity_ecf::Value::Map(vec![
-            (
-                entity_ecf::text("algorithm"),
-                entity_ecf::text(&self.algorithm),
-            ),
             (
                 entity_ecf::text("signature"),
                 entity_ecf::Value::Bytes(self.signature.clone()),
@@ -1468,7 +1465,6 @@ mod tests {
         let sig = SignatureData {
             target,
             signer,
-            algorithm: "ed25519".into(),
             signature: vec![0xAA; 64],
         };
         let entity = sig.to_entity().unwrap();
@@ -1496,7 +1492,6 @@ mod tests {
         let sig = SignatureData {
             target,
             signer,
-            algorithm: "ed25519".into(),
             signature: vec![0xBB; 64],
         };
         let entity = sig.to_entity().unwrap();

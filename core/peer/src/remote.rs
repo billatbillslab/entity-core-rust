@@ -907,6 +907,13 @@ pub struct RemoteState {
     /// bounded by the peers being retried right now, not by every peer ever
     /// consulted.
     establish_backoff: Mutex<HashMap<String, EstablishBackoff>>,
+    /// The peer's ONE retention set (post-`0.8.3.30` C §2 item 3c's *held*),
+    /// so the dialer can retain the connection capability it HOLDS and keep
+    /// the responder's signature over it (C item 3a: *"the holder of a
+    /// capability keeps its links' signatures while it holds the
+    /// capability"*). [`RemoteState::new`] makes a private one; the peer
+    /// builder shares its own through [`RemoteState::with_retentions`].
+    pub retentions: Arc<entity_store::Retentions>,
 }
 
 /// One peer's consecutive-failure streak at the §10.3 seam.
@@ -927,6 +934,7 @@ impl Default for RemoteState {
             inbound: Mutex::new(HashMap::new()),
             dialing: Mutex::new(HashMap::new()),
             establish_backoff: Mutex::new(HashMap::new()),
+            retentions: Arc::new(entity_store::Retentions::new()),
         }
     }
 }
@@ -969,6 +977,14 @@ impl Drop for DialGuard<'_> {
 impl RemoteState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A pool over the peer's shared retention set.
+    pub fn with_retentions(retentions: Arc<entity_store::Retentions>) -> Self {
+        Self {
+            retentions,
+            ..Self::default()
+        }
     }
 
     /// Get an existing pooled endpoint, or None.
@@ -1621,11 +1637,26 @@ async fn adopt_transport_connection(
         // §4.6's handshake signature targets the **authenticate params entity**,
         // not the EXECUTE root, so 0.8.3.18's subject does not occur on this
         // carrier. See `ingest_envelope_signatures`' parameter doc.
+        // ⛔ **The dialer HOLDS this capability, so it keeps its granter's
+        // signature** (post-`0.8.3.30` C §2 items 3a, 3b: *"a peer that
+        // receives such a capability and will present it onward keeps its
+        // links' signatures itself"*). Carrying persists nothing, so the token
+        // is retained while it is held — until its `expires_at` — and then the
+        // responder's signature over it is kept through `keep`.
+        let held = &conn.capability;
+        pool.retentions.retain_until(
+            &entity_store::effect_at("connection/held", &held.content_hash.to_hex()),
+            held.content_hash,
+            entity_capability::CapabilityToken::from_entity(held)
+                .ok()
+                .and_then(|t| t.expires_at),
+        );
         if let Err(e) = crate::ingest::ingest_envelope_signatures(
             None,
             &included,
             content_store,
             location_index,
+            &pool.retentions,
         ) {
             tracing::warn!(
                 peer = %peer_id,
@@ -2876,10 +2907,6 @@ pub(crate) fn build_reentry_grant_envelope(
     let cap_sig_bytes = keypair.sign(&cap_entity.content_hash.to_bytes());
     let cap_sig_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
         (
-            entity_ecf::text("algorithm"),
-            entity_ecf::text(keypair.key_type().label()),
-        ),
-        (
             entity_ecf::text("signature"),
             entity_ecf::Value::Bytes(cap_sig_bytes),
         ),
@@ -3653,10 +3680,6 @@ pub fn build_authenticated_execute_with(
     let sig_bytes = keypair.sign(&execute.content_hash.to_bytes());
     let sig_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
         (
-            entity_ecf::text("algorithm"),
-            entity_ecf::text(keypair.key_type().label()),
-        ),
-        (
             entity_ecf::text("signature"),
             entity_ecf::Value::Bytes(sig_bytes),
         ),
@@ -4002,10 +4025,6 @@ pub fn generate_deliver_token(
     // Sign the token
     let sig_bytes = keypair.sign(&token_entity.content_hash.to_bytes());
     let sig_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-        (
-            entity_ecf::text("algorithm"),
-            entity_ecf::text(keypair.key_type().label()),
-        ),
         (
             entity_ecf::text("signature"),
             entity_ecf::Value::Bytes(sig_bytes),

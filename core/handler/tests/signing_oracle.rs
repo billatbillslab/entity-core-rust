@@ -109,24 +109,21 @@ fn strip_comments(source: &str) -> String {
 ///   anyone else's behalf. ⚠ These are the entries to re-read when a binding
 ///   grows a remote surface.
 const SIGNING_SITES: &[(&str, &str)] = &[
-    // (a) The S-10 choke point and the ingest path's test fixtures build the
-    //     signature entity from a target they were handed as part of a
-    //     `SignatureData` they are verifying, not signing on anyone's behalf.
-    ("core/handler/src/signature_bind.rs", "(p) verification only — it re-verifies a signature, and its `.sign` calls are in its own fixtures"),
+    // (p) C's read recipe and `keep` (it replaced S-10's choke point): they
+    //     verify and store signatures others made, and sign nothing on anyone's
+    //     behalf — the `.sign` calls are their own inline fixtures.
+    ("core/handler/src/signature.rs", "(p) verification and `keep` only — its `.sign` calls are in its own fixtures"),
     ("core/peer/src/ingest.rs", "(p) fixtures in the inline test module"),
-    // ⚠ **Added 2026-10-20 building D-17, and the gate is the reason it is
-    // here rather than unnoticed.** `core/tree` signs nothing in production —
-    // the signature-slot arm `refuse_unverified_signature_write` only
-    // *verifies* — and these `.sign(` calls are the inline D-17 rows building
-    // the four shapes §3.5 names: a signature that verifies, one over another
-    // target, a stranger's, and junk that verifies against nothing. Each is a
-    // fixture signing a bare target hash **on purpose**, because that is the
-    // input the rule refuses.
-    ("core/tree/src/lib.rs", "(p) fixtures in the inline test module — D-17's four signature-slot shapes; the handler itself only verifies"),
+    // ⚠ `core/tree` signs nothing in production. These `.sign(` calls are the
+    // inline C rows (no write rule; carrying persists nothing) building
+    // signatures over bare target hashes **on purpose**, as the inputs those
+    // rows put at a pointer or carry.
+    ("core/tree/src/lib.rs", "(p) fixtures in the inline test module — C's no-write-rule and carrying rows; the handler signs nothing"),
     // (a) Entity-derived: each binds `<entity>.content_hash` immediately above.
     ("core/peer/src/published_root.rs", "(a) the published-root head entity this peer just authored"),
     ("core/peer/src/lib.rs", "(a) the relay advertisement and the handler grant, both built here; plus inline-test fixtures"),
     ("core/protocol/src/lib.rs", "(p) inline-test fixtures"),
+    ("extensions/compute/src/lib.rs", "(p) inline-test fixture — a granter's signature over a delegated link, for the item-20 retention row"),
     ("extensions/registry/src/registration.rs", "(a) the registry ownership proof over a request entity this peer authored"),
     ("extensions/signaling/src/envelope.rs", "(b) `signing_input` — `entity-core/signaling` ‖ rendezvous key ‖ the inner entity's content hash"),
     ("extensions/identity/src/handler.rs", "(a) the controller cert / cap entity built in the same function"),

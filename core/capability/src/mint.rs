@@ -137,7 +137,6 @@ pub fn mint_reattenuated(
 
     let sig_bytes = signer.sign(&cap_entity.content_hash.to_bytes());
     let sig_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-        (entity_ecf::text("algorithm"), entity_ecf::text("ed25519")),
         (
             entity_ecf::text("signature"),
             entity_ecf::Value::Bytes(sig_bytes.to_vec()),
@@ -269,7 +268,6 @@ mod tests {
         let sd = entity_types::SignatureData::from_entity(&sig).unwrap();
         assert_eq!(sd.target, cap.content_hash);
         assert_eq!(sd.signer, inst_id.content_hash);
-        assert_eq!(sd.algorithm, "ed25519");
         assert!(
             Keypair::verify(
                 &inst_kp.public_key_bytes(),

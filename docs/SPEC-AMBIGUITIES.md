@@ -7276,3 +7276,54 @@ fits a held slot word for word, so DRAFT 2 owes a sentence saying why the held-s
 and not `409`. We built `400` as ruled.
 
 **Not yet routed.** Goes with this round's packet to `entity-system-architecture` (and go).
+
+## `A-R31-1` — D §2 item 2 orders `expected_hash` BEFORE the path check, and that order discloses what the path check hides
+
+**Passage.** `PROPOSAL-POST-0.8.3.30-D-…-A-REMOVAL-OF-NOTHING-IS-NOT-FOUND` DRAFT 1 §2 item 2:
+*"The `expected_hash` precondition is checked first, as for a write (§3.9). Then, after the path
+check (§5.4): when a binding is at the path, it is removed … When no binding is at the path,
+`put` answers `404 not_found`"*. §1 adds: *"`expected_hash` is unchanged: §3.9 already says it
+applies to both write and remove, and it is checked first."*
+
+**Ambiguity.** Read literally, a caller that may not write P sends `expected_hash` = zero and
+learns whether P is bound — `409 hash_mismatch` on a bound path, `403` on an unbound one — which
+is the disclosure D §1 says the path-check-before-binding order exists to prevent (*"a caller not
+authorized to write the path gets `403` whether or not the path is bound, and learns nothing about
+the tree it may not write"*).
+
+**Interim choice: the path check runs FIRST, then `expected_hash`, then the binding** — go's order
+(`core/tree/handler.go` `handlePut`), and go asked arch to rule it in
+`ROUTING-2026-10-26-c-entity-system-architecture-entity-core-keystone-d-and-the-draft-8s-are-built-and-d-checks-the-precondition-before-the-path-which-leaks-what-the-path-check-hides`
+§1. Every D §4 row passes under either order. Pinned by
+`a_removal_the_caller_may_not_write_is_403_bound_or_not_under_any_precondition` (`core/tree`),
+which drives all three `expected_hash` spellings on a bound and an unbound path. **We concur with
+go's ask; not separately routed beyond saying so.**
+
+## `A-R31-2` — C §2 item 7's Ed448 sentence names "the same four refusals", and the Ed448 library this seat uses refuses more
+
+**Passage.** C DRAFT 8 §2 item 7: *"Ed448 (§1.5) applies RFC 8032 §5.2.7 with the same four
+refusals."*
+
+**Ambiguity, and our gap.** The Ed25519 set is exact and has keystone's corpus. Ed448 has neither
+vectors nor a stated small-order definition (Ed448's cofactor is 4, not 8). `ed448-goldilocks`
+(0.14.0-pre.15) refuses **more** than the four: its `VerifyingKey::from_bytes` decompresses with
+a torsion-free test, so a mixed-order `A` whose cofactorless equation holds is refused (the
+Ed25519 rule accepts the analogue), and `verify_inner` refuses `S = 0`.
+
+**Interim choice: Ed448 verification is unchanged** (the library's), and the residual is stated
+rather than claimed closed. No peer's Ed448 key is mixed-order, so the divergence is unreachable by
+an honest signer; it is reachable by bytes a third party constructs, which is F181's class one key
+type over. **Asked:** an Ed448 strict corpus (keystone), and the small-order sentence for cofactor 4
+(arch). Routed in `ROUTING-2026-10-29-a-entity-core-go-entity-system-architecture-entity-core-keystone-c-draft-8-its-companion-and-d-are-built-at-rust-0-f-on-your-oracle-and-our-previous-commit-could-not-authenticate-to-it`.
+
+## `A-R31-3` — retentions are in memory, so a `keep` after a restart answers for a target held only by retention as not held
+
+**Passage.** C §2 item 3c: *"A target is held while it is bound at a path in the peer's tree, or
+retained as an effect a specification declares."*
+
+**Interim choice.** This seat records retentions in memory (`entity_store::Retentions`): a
+continuation, compute or subscription chain, a held connection grant, and the short keep-ahead
+window of a publisher. Nothing is collected when a retention lapses, and a kept signature already
+at its pointer stays, so the one observable difference is that a `keep` arriving after a restart,
+for a target held **only** by a retention, answers `404 target_not_held`. go records retentions in
+its store. Not a spec ambiguity; recorded so the difference is not rediscovered as a defect.

@@ -85,8 +85,8 @@ const DELETED_LOCATORS: &[&str] = &[
 const CONSUMERS: &[(&str, &str)] = &[
     ("core/entity/src/lib.rs", "defines them"),
     (
-        "core/handler/src/signature_bind.rs",
-        "defines the predicate over them",
+        "core/handler/src/signature.rs",
+        "defines the predicate over them, and `keep_chain` keeps every located candidate it can",
     ),
     (
         "core/protocol/src/lib.rs",
@@ -97,13 +97,19 @@ const CONSUMERS: &[(&str, &str)] = &[
         "carries every candidate into the deliver_to bundle",
     ),
     (
-        "extensions/attestation/src/helpers.rs",
-        "verifies every candidate (§4.2)",
+        "extensions/attestation/src/handler.rs",
+        "`:create` keeps the entitled signer's carried signatures — every located candidate is handed to `keep`, which verifies it",
     ),
     (
-        "extensions/quorum/src/helpers.rs",
-        "verifies every candidate (§4.1 K-of-N)",
+        "extensions/capability/src/lib.rs",
+        "bundles a carried parent-link signature only once it verifies under the granter (each candidate is verified; the first that verifies is carried)",
     ),
+    // `extensions/attestation` and `extensions/quorum` left this list on
+    // 2026-10-29: the call MOVED to `entity_handler::signer_signed` (post-
+    // `0.8.3.30` companion item 1), which reads `included` through the plural
+    // locator inside `core/handler/src/signature.rs` and the pointer with no
+    // field compared. Their private copies — a scan of every peer's pointer
+    // comparing `signer`, and an Ed25519-only verify — were deleted.
 ];
 
 /// ⛔ **THE ENTITY KINDS A FRAME'S `included` MAY CARRY MORE THAN ONE OF, AND

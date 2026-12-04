@@ -509,7 +509,6 @@ fn write_handler_grant(
     // Sign the token (same shape as bootstrap handler grants).
     let sig_bytes = keypair.sign(&cap_entity.content_hash.to_bytes());
     let sig_data = entity_ecf::to_ecf(&Value::Map(vec![
-        (text("algorithm"), text("ed25519")),
         (text("signature"), Value::Bytes(sig_bytes.to_vec())),
         (
             text("signer"),
@@ -541,20 +540,21 @@ fn write_handler_grant(
     // This mirrors `create_handler_grant` in `core/peer`, which has always bound
     // both — the two writers of the same tree shape had diverged, and only one of
     // them was exercised by a dispatch that checked.
-    // ⭐ Through S-10's choke point (`entity_handler::bind_verified_signature`),
-    // so verify-before-bind reaches this writer too. The two writers of this
-    // tree shape — here and `core/peer`'s `create_handler_grant` — had already
-    // diverged once (see above); routing both through one function is what
-    // stops them diverging again.
-    if !entity_handler::bind_verified_signature(
+    // ⭐ **Through `keep`** (post-`0.8.3.30` C §2 items 3a, 3c), the one
+    // function `core/peer`'s `create_handler_grant` calls too — the two
+    // writers of this tree shape had already diverged once (see above). The
+    // grant is bound just above, so it is held.
+    let identity = keypair.peer_entity().map_err(|e| e.to_string())?;
+    if let Err(refusal) = entity_handler::keep_bound_statement(
         &sig_entity,
+        &identity,
         content_store.as_ref(),
         location_index.as_ref(),
-        |h| content_store.get(h),
-    )
-    .counts()
-    {
-        return Err("handler grant signature did not verify at bind (S-10)".to_string());
+    ) {
+        return Err(format!(
+            "handler grant signature was not kept: {}",
+            refusal.message()
+        ));
     }
     Ok(())
 }

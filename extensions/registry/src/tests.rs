@@ -1119,12 +1119,94 @@ fn self_certifying_binding_verifies_without_signature() {
     let (cs, li) = stores();
     let included = std::collections::HashMap::new();
     let h = b.to_entity().unwrap().content_hash;
-    assert!(verify_binding_signature(&b, &h, &cs, &li, &included));
+    assert!(verify_binding_signature(&b, &h, "", &cs, &li, &included));
 
     // Tampered self-certifying (name != target) → reject.
     let mut bad = b.clone();
     bad.name = "not-the-peer-id".into();
-    assert!(!verify_binding_signature(&bad, &h, &cs, &li, &included));
+    assert!(!verify_binding_signature(&bad, &h, "", &cs, &li, &included));
+}
+
+/// ⛔ C §2 item 2a: *"the key is the expected signer's … never a key a
+/// signature entity names"*. A peer-issued binding is the ISSUER's statement;
+/// before `issuer_peer_id` existed, a binding signed by anyone verified under
+/// whatever key its signature's own `signer` named.
+#[test]
+fn a_peer_issued_binding_verifies_only_under_the_issuers_key() {
+    use crate::resolver::verify_binding_signature;
+    let issuer = entity_crypto::Keypair::from_seed([0x51; 32]);
+    let stranger = entity_crypto::Keypair::from_seed([0x52; 32]);
+    let issuer_pid = issuer.peer_id().to_string();
+    let b = BindingData {
+        name: "alice".into(),
+        kind: KIND_PEER_ISSUED.into(),
+        target_peer_id: stranger.peer_id().to_string(),
+        transports: vec![],
+        issued_at: 0,
+        ttl: None,
+        supersedes: None,
+        issuer_attestation: None,
+        metadata: None,
+    };
+    let h = b.to_entity().unwrap().content_hash;
+    let sig_by = |kp: &entity_crypto::Keypair, signer: Hash| {
+        entity_types::SignatureData {
+            target: h,
+            signer,
+            signature: kp.sign(&h.to_bytes()).to_vec(),
+        }
+        .to_entity()
+        .unwrap()
+    };
+    let stranger_id = stranger.peer_entity().unwrap();
+    let issuer_id = issuer.peer_entity().unwrap();
+
+    // A stranger's genuine signature, carried with its identity → not the issuer's.
+    let (cs, li) = stores();
+    let mut included = std::collections::HashMap::new();
+    let forged = sig_by(&stranger, stranger_id.content_hash);
+    included.insert(forged.content_hash, forged);
+    included.insert(stranger_id.content_hash, stranger_id.clone());
+    assert!(!verify_binding_signature(
+        &b,
+        &h,
+        &issuer_pid,
+        &cs,
+        &li,
+        &included
+    ));
+
+    // The issuer's, carried → verified.
+    let genuine = sig_by(&issuer, issuer_id.content_hash);
+    let mut included = std::collections::HashMap::new();
+    included.insert(genuine.content_hash, genuine);
+    included.insert(issuer_id.content_hash, issuer_id.clone());
+    assert!(verify_binding_signature(
+        &b,
+        &h,
+        &issuer_pid,
+        &cs,
+        &li,
+        &included
+    ));
+
+    // A RELABEL of the issuer's signature at the issuer's pointer → verified:
+    // no field is compared at a pointer (C §2 item 2).
+    let (cs, li) = stores();
+    let relabel = sig_by(&issuer, stranger_id.content_hash);
+    cs.put(relabel.clone()).unwrap();
+    li.set(
+        &entity_hash::invariant_signature_path(&issuer_pid, &h),
+        relabel.content_hash,
+    );
+    assert!(verify_binding_signature(
+        &b,
+        &h,
+        &issuer_pid,
+        &cs,
+        &li,
+        &std::collections::HashMap::new()
+    ));
 }
 
 // ===========================================================================
@@ -1163,7 +1245,6 @@ fn sign_into(
     let sig = entity_types::SignatureData {
         target: *target,
         signer: signer.peer_identity_hash(),
-        algorithm: "ed25519".into(),
         signature: signer.sign(&target.to_bytes()).to_vec(),
     };
     let sig_entity = sig.to_entity().unwrap();
@@ -1769,7 +1850,6 @@ fn signed_ctx(op: &str, req: Entity, signing_key: &Keypair) -> HandlerContext {
     let sig = SignatureData {
         target: request_hash,
         signer: signing_key.peer_identity_hash(),
-        algorithm: "ed25519".into(),
         signature: signing_key.sign(&request_hash.to_bytes()).to_vec(),
     };
     let sig_entity = sig.to_entity().unwrap();

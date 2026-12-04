@@ -57,7 +57,7 @@ fn wildcard_policy() -> Vec<(String, Vec<GrantEntry>)> {
 }
 
 #[tokio::test]
-async fn a_capability_minted_in_an_execute_response_lands_with_its_signature_bound() {
+async fn a_capability_minted_in_an_execute_response_is_kept_by_its_holder_not_by_receipt() {
     use transport::{MemoryConnector, MemoryListener, MemoryTransportRegistry};
 
     let registry = MemoryTransportRegistry::new();
@@ -166,36 +166,53 @@ async fn a_capability_minted_in_an_execute_response_lands_with_its_signature_bou
         .expect("and its detached signature, the one over the TOKEN")
         .clone();
 
-    // **The claim.** The signature is bound in B's OWN index at the §3.5
-    // invariant pointer path, in A's namespace (A is the signer). Only the
-    // ingestion path can have put it there — B did not mint this token and
-    // never saw it before this call.
-    let bound = b_shared
-        .location_index
-        .get(&entity_hash::invariant_signature_path(
-            &a_pid,
-            &token.content_hash,
-        ));
+    let pointer = entity_hash::invariant_signature_path(&a_pid, &token.content_hash);
+
+    // ⛔ **RE-TAKEN under post-`0.8.3.30` C §2 items 3 and 3a.** This row
+    // asserted that the core BINDS a response's carried signature on receipt
+    // (0.8.2.19 / E4). C withdraws that: *"the core consumes an envelope's
+    // signature and a signed response's within the operation, and keeps
+    // neither"*, and the HOLDER keeps its links' signatures. B does not hold
+    // the token (it was returned, not bound or retained), so on receipt
+    // nothing is kept.
     assert_eq!(
-        bound,
-        Some(sig.content_hash),
-        "§6.5 (0.8.2.19 / E4): the signature over a capability issued in an \
-         EXECUTE_RESPONSE MUST be bound at the §3.5 invariant pointer path on \
-         receipt. Unbound, `collect_chain_bundle` cannot resolve it and every \
-         chain rooted at this credential is locally unverifiable — the exact \
-         `MissingSignature` the connect-response ingest fixed one surface \
-         earlier."
+        b_shared.location_index.get(&pointer),
+        None,
+        "C §2 item 3a: receipt keeps nothing over a token this peer does not hold"
     );
 
-    // Control on the same claim: an assertion about a *binding* is worth
-    // nothing if the entity was already reachable by some other route, because
-    // then a reader cannot tell ingestion from a store that happened to have
-    // it. Assert the token itself also landed in content — the same phase-1
-    // pass — and that the peer id in the path is A's, not B's, which is the
-    // one field a naive ingest keyed on "the local peer" would get wrong.
-    assert!(
-        b_shared.content_store.has(&sig.content_hash),
-        "the signature entity itself is persisted, not just pointed at"
+    // **The holder's keep.** B decides to hold the credential — retains it,
+    // as a party that will present it onward does (C item 3b) — and keeps
+    // A's signature over it through `keep`, with A's identity as carried.
+    let identity = res
+        .included
+        .values()
+        .find(|e| {
+            e.entity_type == "system/peer"
+                && e.content_hash
+                    == entity_types::SignatureData::from_entity(&sig)
+                        .unwrap()
+                        .signer
+        })
+        .expect("the response carries the granter's identity")
+        .clone();
+    b_shared
+        .retentions
+        .retain("test/holds-credential", token.content_hash);
+    let kept = entity_handler::keep_with_identity(
+        &sig,
+        &identity,
+        b_shared.content_store.as_ref(),
+        b_shared.location_index.as_ref(),
+        &b_shared.retentions,
+    )
+    .expect("a held token's genuine signature is kept");
+    assert!(kept.stored);
+    assert_eq!(kept.path, pointer);
+    assert_eq!(
+        b_shared.location_index.get(&pointer),
+        Some(sig.content_hash),
+        "kept under the SIGNER's namespace (A), in B's index"
     );
     assert!(
         b_shared
@@ -205,8 +222,7 @@ async fn a_capability_minted_in_an_execute_response_lands_with_its_signature_bou
                 &token.content_hash
             ))
             .is_none(),
-        "and it is bound under the SIGNER's namespace (A), never the \
-         receiver's — the invariant path is `/{{signer}}/system/signature/...`"
+        "never under the receiver's namespace — the pointer is `/{{signer}}/…`"
     );
 
     a_handle.abort();
