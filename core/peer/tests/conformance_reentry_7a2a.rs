@@ -175,6 +175,35 @@ fn wildcard() -> Vec<(String, Vec<GrantEntry>)> {
     )]
 }
 
+/// ⛔ **An EXACT-MATCH entry, which is what makes its holder OPERATOR-CHOSEN**
+/// (core rev 7 R-3, R-2).
+///
+/// *"The floor and the `default` entry name no one"*, so a `system/validate/*`
+/// seam — and these rows all drive one — is unreachable on a chain rooted under
+/// `default`. The validator solves this the same way: *"it writes an
+/// exact-match policy entry for its own identity … then re-handshakes"*
+/// (`entity-core-go` `-08-b` §4.3). These fixtures write one for the dialer.
+///
+/// ⚠ **`wildcard()` plus this, not instead of it.** `default` still has to be
+/// there: it is what the §4.4 floor hands an unnamed caller, and several rows
+/// below are about what a floor-only caller may do.
+fn chosen(identity: entity_hash::Hash) -> Vec<(String, Vec<GrantEntry>)> {
+    let mut entries = wildcard();
+    entries.push((
+        identity.to_hex(),
+        vec![GrantEntry {
+            readable: true,
+            handlers: PathScope::new(vec!["*".into()]),
+            resources: PathScope::new(vec!["*".into()]),
+            operations: IdScope::new(vec!["*".into()]),
+            peers: Some(IdScope::all()),
+            constraints: None,
+            allowances: None,
+        }],
+    ));
+    entries
+}
+
 /// Append `key` + a raw pre-encoded CBOR value to a map body. The nested
 /// authority entities MUST ride byte-verbatim (§7a.2a) — a decode+re-encode
 /// would move their content hashes.
@@ -218,10 +247,17 @@ async fn dispatch_outbound_roundtrip_op(
     let registry = MemoryTransportRegistry::new();
 
     // --- B: the target under validation (the role rust plays in the harness).
+    // A's identity, needed before B is built: B's policy must name A for A to
+    // be operator-chosen at B, which rev 7 R-3 requires of any
+    // `system/validate/*` caller. Derived from the same seed A uses below.
+    let a_identity_for_policy = Keypair::from_seed([0x7au8; 32])
+        .peer_entity()
+        .expect("A identity entity")
+        .content_hash;
     let b = PeerBuilder::new()
         .keypair(Keypair::from_seed([0x7bu8; 32]))
         .with_conformance_handlers()
-        .with_seed_policy(wildcard())
+        .with_seed_policy(chosen(a_identity_for_policy))
         .build()
         .expect("target peer builds");
     let b_pid = b.peer_id().to_string();
@@ -275,11 +311,13 @@ async fn dispatch_outbound_roundtrip_op(
 
     // --- A: the validator. Serves the reentrant `echo` back over the
     // connection it dialed (§6.11 reuse — A never listens).
+    // Symmetrically: B reenters A's `echo`, so A must have chosen B.
+    let b_identity_for_policy = b_shared.identity_hash;
     let a = PeerBuilder::new()
         .keypair(Keypair::from_seed([0x7au8; 32]))
         .connector(std::sync::Arc::new(MemoryConnector::new(registry.clone())))
         .with_conformance_handlers()
-        .with_seed_policy(wildcard())
+        .with_seed_policy(chosen(b_identity_for_policy))
         .build()
         .expect("validator peer builds");
     let a_pid = a.peer_id().to_string();
@@ -318,7 +356,8 @@ async fn dispatch_outbound_roundtrip_op(
         Granted::MultiGranterIncludingTarget => Granter::Multi(entity_capability::MultiGranter {
             signers: vec![a_identity_hash, c_identity_hash],
             threshold: 2,
-            audience: Some(a_pid.clone()),
+            // rev 6 (#13): a `system/hash`, and in `signers`.
+            audience: Some(a_identity_hash),
         }),
     };
     let cap = CapabilityToken {

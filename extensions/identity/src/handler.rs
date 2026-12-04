@@ -318,7 +318,10 @@ impl IdentityHandler {
             entity_handler::write_revocation_marker(
                 &self.local_peer_id,
                 &entry.hash,
-                None,
+                // **This peer is the revoker** (rev 8 R-h): the cascade is this
+                // peer's own decision, so `revoked_by` names it rather than
+                // being omitted.
+                self.identity_hash,
                 expires_at,
                 web_time::SystemTime::now()
                     .duration_since(web_time::UNIX_EPOCH)

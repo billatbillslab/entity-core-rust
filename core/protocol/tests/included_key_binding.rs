@@ -151,6 +151,7 @@ fn an_identity_filed_under_a_foreign_hash_cannot_sign_as_that_identity() {
 
     let v_ident = victim_kp.peer_entity().unwrap();
     let v_hash = v_ident.content_hash;
+    let victim_pid = victim_kp.peer_id();
     let a_ident = attacker_kp.peer_entity().unwrap();
     let a_hash = a_ident.content_hash;
 
@@ -179,7 +180,11 @@ fn an_identity_filed_under_a_foreign_hash_cannot_sign_as_that_identity() {
     included.insert(parent_sig.content_hash, parent_sig);
     included.insert(leaf_sig.content_hash, leaf_sig);
 
-    let result = verify_capability_chain(&leaf_hash, &included, victim_kp.peer_id().as_str());
+    let result = verify_capability_chain(
+        &leaf_hash,
+        &included,
+        &entity_protocol::LocalPeer::new(victim_pid.as_str(), v_hash),
+    );
     result.expect_err(
         "CAPABILITY FORGERY: a chain verified in which the attacker's own identity entity, \
          filed under the victim's identity hash, was used to verify a delegation the victim \
@@ -203,6 +208,7 @@ fn a_correctly_filed_delegation_chain_still_verifies() {
 
     let v_ident = victim_kp.peer_entity().unwrap();
     let v_hash = v_ident.content_hash;
+    let victim_pid = victim_kp.peer_id();
     let b_ident = b_kp.peer_entity().unwrap();
     let b_hash = b_ident.content_hash;
     let c_ident = c_kp.peer_entity().unwrap();
@@ -225,7 +231,12 @@ fn a_correctly_filed_delegation_chain_still_verifies() {
     included.insert(parent_sig.content_hash, parent_sig);
     included.insert(leaf_sig.content_hash, leaf_sig);
 
-    verify_capability_chain(&leaf_hash, &included, victim_kp.peer_id().as_str()).expect(
+    verify_capability_chain(
+        &leaf_hash,
+        &included,
+        &entity_protocol::LocalPeer::new(victim_pid.as_str(), v_hash),
+    )
+    .expect(
         "CONTROL: a genuine V->B->C chain, every entity filed under its own hash, MUST verify \
          — if this fails the key check is inverted and every envelope in the system is refused",
     );

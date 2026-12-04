@@ -467,6 +467,305 @@ fn invalid(field: &str, msg: &str) -> HandlerResult {
     )
 }
 
+// ---------------------------------------------------------------------------
+// The declared seams (core post-0.8.3.25 rev 6 #8, rev 7 R-3).
+// ---------------------------------------------------------------------------
+
+/// `system/validate/clock` bare pattern.
+pub const PATTERN_CLOCK: &str = "system/validate/clock";
+/// `system/validate/discovery-dial` bare pattern.
+pub const PATTERN_DISCOVERY_DIAL: &str = "system/validate/discovery-dial";
+
+/// ⛔ **`system/validate/clock` — the declared clock seam `[MUST]` for a peer
+/// that claims K-17, K-21 or K-24** (rev 6 #8).
+///
+/// Four operations, and **K-21 and K-24 are driven through these four and a
+/// restart, and through nothing else**:
+///
+/// - `read` → `{f, r, d}` in milliseconds;
+/// - `step {delta_ms}` — moves `F` by a signed amount, **leaves the monotonic
+///   clock alone**; models a clock step and a suspend alike;
+/// - `elapse {ms}` — advances the monotonic clock **and** `F` together, which
+///   is time passing;
+/// - `discard` — runs one discard pass now under the current `D`, returns
+///   `{discarded, r}`.
+///
+/// > *"Until a seat builds them, its K-17, K-21 and K-24 are **not driven**:
+/// > unit tests are evidence for the seat, and never satisfaction for the
+/// > row."*
+///
+/// ⚠ **`discard` reports `discarded: 0` here, truthfully.** This tree keeps
+/// everything — §5 permits it (*"a seat that builds records before it builds
+/// discards loses nothing"*) — so the seam exists to let a validator *see*
+/// that rather than infer it from a `404`.
+///
+/// ⛔ **An operation that moves `F` from the wire is a remote clock attack**,
+/// so this handler is registered only under the host's conformance opt-in, over
+/// *"state it is prepared to discard"*. With the mode off every
+/// `system/validate/` operation answers **`404 handler_not_found`** (rev 7
+/// R-3), and with it on a caller needs a capability covering
+/// `system/validate/*` that **neither the floor nor the `default` entry may
+/// cover** — enforced at dispatch in `core/peer`, not here, because a mint-time
+/// exclusion breaks every child delegated from a floor capability.
+pub struct ClockSeamHandler {
+    qualified_pattern: String,
+}
+
+impl ClockSeamHandler {
+    pub fn new(local_peer_id: &str) -> Self {
+        Self {
+            qualified_pattern: qualify(local_peer_id, PATTERN_CLOCK),
+        }
+    }
+}
+
+fn uint_field(params: &Entity, key: &str) -> Option<u64> {
+    let value: ciborium::Value = ciborium::de::from_reader(params.data.as_slice()).ok()?;
+    for (k, v) in value.as_map()? {
+        if k.as_text() == Some(key) {
+            return v.as_integer().and_then(|i| u64::try_from(i).ok());
+        }
+    }
+    None
+}
+
+fn int_field(params: &Entity, key: &str) -> Option<i64> {
+    let value: ciborium::Value = ciborium::de::from_reader(params.data.as_slice()).ok()?;
+    for (k, v) in value.as_map()? {
+        if k.as_text() == Some(key) {
+            return v.as_integer().and_then(|i| i64::try_from(i).ok());
+        }
+    }
+    None
+}
+
+fn text_field(params: &Entity, key: &str) -> Option<String> {
+    let value: ciborium::Value = ciborium::de::from_reader(params.data.as_slice()).ok()?;
+    for (k, v) in value.as_map()? {
+        if k.as_text() == Some(key) {
+            return v.as_text().map(str::to_string);
+        }
+    }
+    None
+}
+
+fn text_array_field(params: &Entity, key: &str) -> Vec<String> {
+    let Ok(value) = ciborium::de::from_reader::<ciborium::Value, _>(params.data.as_slice()) else {
+        return Vec::new();
+    };
+    let Some(map) = value.as_map() else {
+        return Vec::new();
+    };
+    for (k, v) in map {
+        if k.as_text() == Some(key) {
+            if let Some(arr) = v.as_array() {
+                return arr
+                    .iter()
+                    .filter_map(|e| e.as_text().map(str::to_string))
+                    .collect();
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn uint_result(entity_type: &str, fields: &[(&str, u64)]) -> Result<HandlerResult, HandlerError> {
+    let map: Vec<(entity_ecf::Value, entity_ecf::Value)> = fields
+        .iter()
+        .map(|(k, v)| {
+            (
+                entity_ecf::text(*k),
+                entity_ecf::Value::Integer(ciborium::value::Integer::from(*v)),
+            )
+        })
+        .collect();
+    Entity::new(
+        entity_type,
+        entity_ecf::to_ecf(&entity_ecf::Value::Map(map)),
+    )
+    .map(HandlerResult::ok)
+    .map_err(|e| HandlerError::Internal(e.to_string()))
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+impl Handler for ClockSeamHandler {
+    async fn handle(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+        use entity_capability::seam;
+        match ctx.operation.as_str() {
+            "read" => {
+                let (f, r, d) = seam::read();
+                uint_result(
+                    "system/validate/clock-state",
+                    &[("f", f), ("r", r), ("d", d)],
+                )
+            }
+            "step" => {
+                // Signed: *"moves `F` by a signed amount"*. A step backwards is
+                // the half K-21 exists to drive — a repeat after it is `409`,
+                // never re-executed.
+                let Some(delta) = int_field(&ctx.params, "delta_ms") else {
+                    return Ok(HandlerResult::error(
+                        STATUS_BAD_REQUEST,
+                        error_entity("invalid_params", "step requires `delta_ms` (signed int)"),
+                    ));
+                };
+                seam::step(delta);
+                let (f, r, d) = seam::read();
+                uint_result(
+                    "system/validate/clock-state",
+                    &[("f", f), ("r", r), ("d", d)],
+                )
+            }
+            "elapse" => {
+                let Some(ms) = uint_field(&ctx.params, "ms") else {
+                    return Ok(HandlerResult::error(
+                        STATUS_BAD_REQUEST,
+                        error_entity("invalid_params", "elapse requires `ms` (uint)"),
+                    ));
+                };
+                seam::elapse(ms);
+                let (f, r, d) = seam::read();
+                uint_result(
+                    "system/validate/clock-state",
+                    &[("f", f), ("r", r), ("d", d)],
+                )
+            }
+            "discard" => {
+                let (discarded, r) = seam::discard();
+                uint_result(
+                    "system/validate/discard-result",
+                    &[("discarded", discarded), ("r", r)],
+                )
+            }
+            other => Ok(HandlerResult::error(
+                STATUS_NOT_SUPPORTED,
+                error_entity(
+                    "unsupported_operation",
+                    &format!("system/validate/clock: operation {other:?} not supported"),
+                ),
+            )),
+        }
+    }
+
+    fn pattern(&self) -> &str {
+        &self.qualified_pattern
+    }
+
+    fn name(&self) -> &str {
+        "validate/clock"
+    }
+
+    fn operations(&self) -> &[&str] {
+        &["read", "step", "elapse", "discard"]
+    }
+}
+
+/// ⛔ **`system/validate/discovery-dial` — the declared discovery seam
+/// `[MUST]` for a peer that claims K-17** (rev 6 #8).
+///
+/// `dial {address, accept}` makes the peer dial `address` as a **discovery
+/// dial**, with the decision *accept iff the received `peer_id` is in
+/// `accept`*, and returns `{peer_id, accepted}`. The check set's responder at
+/// `address` observes whether `authenticate` arrives.
+///
+/// That is what makes rev 6 #6's MUST non-vacuous: *"an implementation that
+/// decides before the hello now breaks it, and K-17 drives both branches"* —
+/// a decision that refuses the received `peer_id` ends the session **with no
+/// frame**, and one that accepts it is followed by `authenticate`.
+pub struct DiscoveryDialSeamHandler {
+    qualified_pattern: String,
+    dial: DiscoveryDialFn,
+}
+
+/// The host's discovery dialer. Takes `(address, accept_list)` and returns
+/// `(peer_id, accepted)`.
+///
+/// ⚠ **Supplied by the host rather than implemented here**, because the dial
+/// is `core/peer`'s and this crate sits above it. A peer that wires no dialer
+/// answers `501`, which is the honest *"the seam is declared and this build
+/// cannot drive it"* — never a silent `200`.
+pub type DiscoveryDialFn =
+    Option<std::sync::Arc<dyn Fn(&str, &[String]) -> Result<(String, bool), String> + Send + Sync>>;
+
+impl DiscoveryDialSeamHandler {
+    pub fn new(local_peer_id: &str, dial: DiscoveryDialFn) -> Self {
+        Self {
+            qualified_pattern: qualify(local_peer_id, PATTERN_DISCOVERY_DIAL),
+            dial,
+        }
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+impl Handler for DiscoveryDialSeamHandler {
+    async fn handle(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+        if ctx.operation != "dial" {
+            return Ok(HandlerResult::error(
+                STATUS_NOT_SUPPORTED,
+                error_entity(
+                    "unsupported_operation",
+                    &format!(
+                        "system/validate/discovery-dial: operation {:?} not supported",
+                        ctx.operation
+                    ),
+                ),
+            ));
+        }
+        let Some(address) = text_field(&ctx.params, "address") else {
+            return Ok(HandlerResult::error(
+                STATUS_BAD_REQUEST,
+                error_entity("invalid_params", "dial requires `address` (string)"),
+            ));
+        };
+        let accept = text_array_field(&ctx.params, "accept");
+        let Some(dial) = self.dial.as_ref() else {
+            return Ok(HandlerResult::error(
+                STATUS_NOT_SUPPORTED,
+                error_entity(
+                    "unsupported_operation",
+                    "the discovery-dial seam is declared but this build wires no dialer — \
+                     K-17 is NOT driven here, and saying so is the point",
+                ),
+            ));
+        };
+        match dial(&address, &accept) {
+            Ok((peer_id, accepted)) => {
+                let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                    (entity_ecf::text("accepted"), entity_ecf::bool_val(accepted)),
+                    (entity_ecf::text("peer_id"), entity_ecf::text(&peer_id)),
+                ]));
+                Entity::new("system/validate/dial-result", data)
+                    .map(HandlerResult::ok)
+                    .map_err(|e| HandlerError::Internal(e.to_string()))
+            }
+            // ⚠ **NOT `502 network_error`, and our own code gate caught the
+            // first attempt.** `network_error` was removed on evidence —
+            // `EXTENSION-SUBSTITUTE` uses it in prose but its §3.2 owned-codes
+            // list omits it — and **`502` is in no §3.3 row at all**, so
+            // nothing emitted there can be conformant. Both are routed; the
+            // interim is §3.3's `503` default.
+            Err(msg) => Ok(HandlerResult::error(
+                503,
+                error_entity("service_unavailable", &msg),
+            )),
+        }
+    }
+
+    fn pattern(&self) -> &str {
+        &self.qualified_pattern
+    }
+
+    fn name(&self) -> &str {
+        "validate/discovery-dial"
+    }
+
+    fn operations(&self) -> &[&str] {
+        &["dial"]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

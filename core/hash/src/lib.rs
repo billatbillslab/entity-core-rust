@@ -431,6 +431,69 @@ pub const GROW_ONLY_PREFIXES: &[&str] = &[
     PEER_SUCCESSIONS_PREFIX,
 ];
 
+/// S-7 / S-11 rev 6 — where this peer binds a multi-granter **group
+/// definition** it holds, the referent of *"a group definition the local peer
+/// holds"*.
+///
+/// ⚠ **Not grow-only, and deliberately so.** *"The binding is the operator's,
+/// written by a caller holding a capability on the path, and **may be removed
+/// by the operator**"* (rev 6 #2) — so it is absent from
+/// [`GROW_ONLY_PREFIXES`]. It is reserved in the other sense that matters here:
+/// a revision operation leaves it alone, because a snapshot is not a delivery
+/// path for a group the operator chose.
+pub const MULTI_GRANTERS_PREFIX: &str = "system/capability/multi-granters/";
+
+/// The §3.5 invariant-pointer segment for a signature slot.
+pub const SIGNATURE_SEGMENT: &str = "system/signature/";
+
+/// ⛔ **Every subtree a revision operation LEAVES AS IT IS `[MUST]`** (S-7 rev
+/// 6 #10 — the widened form of our own A-1).
+///
+/// checkout, revert and merge exclude all of these, **in both directions**:
+/// they neither bind what a snapshot carries nor unbind what the live tree
+/// holds. *"A revision snapshot is not a delivery path for a statement."*
+///
+/// ⚠ **This is NOT `GROW_ONLY_PREFIXES`, and the difference is the finding.**
+/// Signature slots are not grow-only — S-10's reclaim of a slot holding a
+/// signature that does not verify is a legitimate overwrite — but a checkout
+/// that restored an **older** slot would displace a **verified** binding, which
+/// S-10 forbids outright. Our A-1 asked whether (a) routing these writes
+/// through the tree handler sufficed; arch ruled **(b), widened**: it does not,
+/// because a merge through the tree handler would then bind the *other
+/// branch's* signatures and two peers would hold different slots after the same
+/// merge.
+///
+/// The group definitions are here for the same reason: an operator's choice of
+/// who may jointly grant here is not something a branch delivers.
+pub const REVISION_EXCLUDED_PREFIXES: &[&str] = &[
+    REVOCATIONS_PREFIX,
+    WITHDRAWALS_PREFIX,
+    PEER_REVOCATIONS_PREFIX,
+    PEER_SUCCESSIONS_PREFIX,
+    MULTI_GRANTERS_PREFIX,
+    SIGNATURE_SEGMENT,
+];
+
+/// Does `path` fall in a subtree a revision operation must leave alone?
+///
+/// Takes a **full** path (`/{peer}/...`) or any suffix of one: the test is
+/// `contains`, because a signature slot's peer segment is the **signer's**,
+/// never the local peer's, so a `starts_with("/{local}/…")` test would miss
+/// every foreign signer's slot — which is all of them but ours.
+pub fn path_is_revision_reserved(path: &str) -> bool {
+    REVISION_EXCLUDED_PREFIXES.iter().any(|p| path.contains(p))
+}
+
+/// `/{peer}/system/capability/multi-granters/{hex(group)}` (rev 6 #2).
+pub fn multi_granter_group_path(local_peer_id: &str, group: &Hash) -> String {
+    format!(
+        "/{}/{}{}",
+        local_peer_id,
+        MULTI_GRANTERS_PREFIX,
+        group.to_hex()
+    )
+}
+
 /// `/{peer}/system/capability/revocations/{hex(target)}` — §5.1's marker path.
 pub fn revocation_marker_path(local_peer_id: &str, target: &Hash) -> String {
     format!(

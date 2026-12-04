@@ -13,6 +13,12 @@ entity-types.workspace = true
 entity-capability.workspace = true
 entity-wire.workspace = true
 entity-handler.workspace = true
+# S-7 rev 7's durable-write bound is a tree read (the policy entry, the grants
+# directory, the held group), and it must have ONE implementation: the
+# dispatcher and the `revoke` handler both ask the same question. `entity-store`
+# is already a transitive dependency through `entity-handler`; this makes the
+# direct use explicit. The DAG is unchanged — store sits below protocol.
+entity-store.workspace = true
 ciborium.workspace = true
 rand.workspace = true
 thiserror.workspace = true

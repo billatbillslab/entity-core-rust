@@ -403,7 +403,11 @@ fn format_code_interpretation_1_unsupported_format_returns_error() {
         included: BTreeMap::new(),
     };
 
-    let err = verify_request(&envelope, "local-peer").expect_err("unallocated format rejected");
+    let err = verify_request(
+        &envelope,
+        &entity_protocol::LocalPeer::new("local-peer", entity_hash::Hash::zero()),
+    )
+    .expect_err("unallocated format rejected");
     match err {
         ProtocolError::UnsupportedContentHashFormat(b) => assert_eq!(b, 0x7E),
         other => panic!("expected UnsupportedContentHashFormat, got {:?}", other),
@@ -500,8 +504,12 @@ fn cap_freeze_1_cross_format_chain_refused() {
     included.insert(patched_parent_hash, parent_entity);
     included.insert(child_hash, child_entity);
 
-    let err = verify_capability_chain(&child_hash, &included, "local-peer")
-        .expect_err("cross-format chain rejected");
+    let err = verify_capability_chain(
+        &child_hash,
+        &included,
+        &entity_protocol::LocalPeer::new("local-peer", entity_hash::Hash::zero()),
+    )
+    .expect_err("cross-format chain rejected");
     match err {
         ProtocolError::CapabilityFormatCodeMismatch(_, _) => {}
         other => panic!("expected CapabilityFormatCodeMismatch, got {:?}", other),

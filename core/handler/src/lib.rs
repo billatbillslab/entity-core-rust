@@ -245,6 +245,31 @@ pub trait Handler: Send + Sync {
         &[]
     }
 
+    /// ⛔ **S-13 rev 6 — a constraint value is FAIL-CLOSED ALL THE WAY DOWN
+    /// `[MUST]`.**
+    ///
+    /// > *"A handler that declares a key whose value is **structured** declares
+    /// > that it understands **every field** of that value. A field inside it
+    /// > that the handler does not understand makes the entry unreadable for
+    /// > that handler, exactly as an undeclared key does. **Only the handler
+    /// > knows the value's shape, so the handler applies this rule.**"*
+    ///
+    /// Return `false` for a value carrying a field this handler cannot
+    /// enforce; the dispatcher then **skips that grant entry** and tries the
+    /// next, exactly as it does for an undeclared key — skip, not deny, because
+    /// *"grant entries are a union"*.
+    ///
+    /// ⚠ **The default is `true`, and that is correct only because a handler
+    /// that declares no keys is never asked.** The dispatcher calls this only
+    /// for keys in [`Self::constraint_keys`], so a handler with a **scalar**
+    /// value (`max_results`) needs no override and a handler with a structured
+    /// one owes exactly one: `system/compute`'s value is a map and
+    /// `type_scope`'s is an id-scope, and *"an unknown field inside either
+    /// failed open at every seat that checked only the outer keys."*
+    fn constraint_value_understood(&self, _key: &str, _value: &ciborium::Value) -> bool {
+        true
+    }
+
     /// Internal scope declaring what this handler needs for its own operations (§6.9).
     ///
     /// Returns `None` for the default wildcard scope (all handlers, all resources,

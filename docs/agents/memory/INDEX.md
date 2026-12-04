@@ -52,6 +52,10 @@ which holds the decision open. **Do not add to them.** Check with
 | a 403 on a request that should be authorized | `AUTHORIZATION-AND-CAPABILITY.md` → probes that differ from the write; the propagated caller capability is attribution |
 | a 200/disclosure on a request that should be refused | `AUTHORIZATION-AND-CAPABILITY.md` → the authorizer's subject vs the handler's derived set; two authorities that agree on every row |
 | an enumerating handler (`location_index.list`) with no per-entry filter | `AUTHORIZATION-AND-CAPABILITY.md` |
+| a revoke answering `200 cached: true` on a chain you think resolves | `AUTHORIZATION-AND-CAPABILITY.md` → rev 9's lifetime predicate: the wrong bundler requires grantees; a by-hash resolver cannot find a carried signature |
+| a stored entity whose statement has quietly stopped counting | `AUTHORIZATION-AND-CAPABILITY.md` → carriage persists nothing, so the operation that binds the entity owes the signature bind |
+| a token that is valid at the peer and expired on `F`, or a renewal that re-issues an expired one | `AUTHORIZATION-AND-CAPABILITY.md` → a mint stamps by the clock validity is judged on |
+| a revoked key whose authority comes back, a role that returns | `AUTHORIZATION-AND-CAPABILITY.md` → S-9's configuration tier is wider than policy and deny; an unregistered party-keyed extension prints nothing |
 | a caller that hangs, or a frame dropped with no answer | `WIRE-AND-ENCODING.md` → a refusal upstream of the response answers nobody |
 | an error `code` that a conformant reader cannot see | `WIRE-AND-ENCODING.md` → a code is `(status, field, spelling)`, and the failure named decides the slot |
 | a merge/put that returns `200` over bindings resolving to nothing | `WIRE-AND-ENCODING.md` → byte fidelity the type cannot express |

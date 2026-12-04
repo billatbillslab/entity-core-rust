@@ -875,3 +875,214 @@ from here.** Memory is where a finding waits while it is still only prose.
   producer of the same material. `grep -rn 'resolve_granter_peer_id' --include=*.rs`
   — every caller is a consumer of that material, and each one owes an answer to
   *where does this come from when there is no envelope?*
+
+- ⛔ **A rule that stops PERSISTING something breaks every reader that resolved
+  it from the store — and each one fails closed while naming something else.**
+  *(Fourth instance of* for any rule that relocates a verification, name the
+  artifact it consumes and find the site that PRODUCES it locally*, and the first
+  where the rule removed the producer rather than moving it. 2026-10-08, core
+  post-`0.8.3.25` rev 7 R-1.)* R-1 makes an inbound EXECUTE's `included`
+  **request-scoped**: nothing it carries reaches the content store or the tree
+  unless the chain is rooted at an operator-chosen grantee. §6.5's ingest had
+  persisted every `system/peer` and bound every `system/signature` for **any**
+  caller since `0.8.3.18`, so a store-only or pointer-only lookup downstream
+  *happened to work* — and three of them did:
+
+  | reader | resolved | presented as |
+  |---|---|---|
+  | the **tree handler's** S-10 guard (`refuse_unverified_signature_write`) | the signature's signer, store-only | **23 rows of `registry_issuer`**, every one *"publish ownership proof: tree put status 403"* |
+  | `accept_carried_peer_revocation` → `find_self_signature` | the self-signature, through the §3.5 pointer only | a carried revocation verified, was unfindable, and **the revoked key kept authenticating and kept its live session** |
+  | `attestation:verify` | the attestation, index-only | go's K-34 row could not drive its handler arm at all and **reported on the attestation instead of the signature it was testing** |
+
+  ⭐ **The tree-handler one is the shape to remember: a whole EXTENSION's
+  conformance surface broke on a CORE ingestion rule, through a handler neither
+  item mentions.** No amount of reading either item points at it. And the
+  dependency had been **written down** at the ingest call site — *"After ingest,
+  because the self-signature is resolved through the §3.5 invariant pointer that
+  ingest binds"* — and was still not swept when the thing it named changed.
+  **Enforcement:** when a rule narrows what gets persisted, grep every consumer
+  of the material it stops persisting, not the rule's own call sites:
+  `grep -rn 'invariant_signature_path\|content_store.get(' --include=*.rs core/ extensions/`
+  and ask of each hit *where does this come from when the envelope is all there
+  is?* The one implementation that reads both halves is
+  `RevocationView::signature_for`; reaching past it was the defect in two of the
+  three.
+
+- ⛔ **A predicate whose input is produced by the thing the predicate gates
+  deadlocks, and it presents three steps downstream.** R-4's *"the local peer
+  holds the root's group **or has itself signed the root**"* read only the §3.5
+  pointer. Our signature over a multi-granter root is bound by §6.5's ingest;
+  under R-1 ingest binds only when the verdict is already *chosen*; and for a
+  multi-granter root that verdict **is this predicate**. Pointer empty → not
+  chosen → request-scoped → nothing bound → pointer empty for ever. It surfaced
+  as a **withdrawal** refusal on a root *"this peer signed and has seen in use"*,
+  three layers from the cause. **Enforcement:** for any predicate that gates a
+  *write*, name the artifact it reads and ask whether that write is what creates
+  it. A cycle here is invisible to every row that supplies the artifact by hand.
+
+- ⛔ **LOCATING a caller-supplied signature is not evidence; VERIFYING it is —
+  and the row that finds the bug passes either way.** The fix to the deadlock
+  above is to read the request's `included` too. A `system/signature` there is
+  caller bytes: if locating one claiming `signer = this peer` were enough, **any
+  fresh identity would make its own multi-granter root operator-chosen and buy
+  every durable write the bound exists to deny.** Verifying it against the local
+  peer's own key costs one check and is exact — only this peer can produce one.
+  ⚠ **`withdrawal_charged_to_constituent_without_cosignatures` cannot tell the
+  two apart**: once the lookup exists the row is green, because the harness
+  supplies a genuine signature. **Enforcement:** the mutation is the row — a
+  forged `system/signature` naming the local peer as signer, over the attacker's
+  own root, must not make it chosen. Grep: a `find_signature_by_signer` whose
+  result is tested with `.is_some()` and never verified.
+
+- ⛔ **A clause in the handler, an obstacle in the verifier: S-7's pre-threshold
+  withdrawal was UNREACHABLE and nothing in the item connected the two files.**
+  S-7 lists four conditions for a withdrawal and *"does not wait for the root to
+  reach `threshold`"* is the first thing it says. But a case-(b) revoke reaches
+  the handler **through the chain predicate**, which checks §5.5 M4 — and M4 *is*
+  `threshold`. So the pre-threshold case never reached the handler: it failed M4,
+  fell to case (a), and answered `403 capability_denied`. ⚠ **Our comment beside
+  it asserted the premise that broke it** — *"the signature was verified by the
+  case-(b) chain predicate, which counted `threshold` valid signatures over this
+  very entity"*: true, and the exact reason the clause could not fire. **A note
+  explaining why a check is unnecessary is the most expensive comment to get
+  wrong, because it stops the next reader looking.** The narrowing also matters:
+  the withdrawer's root link needs **its own** signature counted over **itself
+  alone**, never a threshold of 1 over the set — that would let any constituent
+  stand in for the withdrawer, which is the veto rev 5's Q-11 refused, and both
+  spellings pass the row. **Enforcement:**
+  `rev7_order_and_codes.rs` plus go's two withdrawal rows; and when an item names
+  conditions for an operation, check what *admits* the request to that operation
+  before implementing them.
+
+## Revision 9 — what seven revisions of bookkeeping were replaced by, and the two gaps in the replacement
+
+Post-`0.8.3.25` revision 9 (proposal `18997ef`, §15) **withdrew the quota, its
+`429`, its counts, `charged_to` and the whole set of *"parties the operator
+chose"*** — with every rule conditioned on them. Nothing in this section is
+about how to implement the old mechanism; it is here because **the removal has
+failure modes of its own**, and two of them are shapes a seat reaches by
+building only half the change.
+
+- ⛔ **The bound is LIFETIME now, and the predicate is one function.**
+  `entity_protocol::chain_verifies_rooted_here` answers *is this target's
+  lifetime known here* — the target's chain verifies to this peer by signature
+  and root, or this peer authored the revoke. Otherwise `200` with `cached:
+  true`, into `BoundedMarkerCache`. **Both cases, (a) and (b)**, and that is the
+  half with teeth: revisions 4–8 measured the **request's** chain and only for
+  case (b), because a case-(a) marker is `revoke`'s own authorized effect — which
+  left *"wherever the floor or `default` covers `revoke`, every fresh identity
+  wrote a permanent marker, on its own token or on any hash it named."*
+  **Enforcement:** `revocation_case_a_unresolvable_cached` at go;
+  `a_revoke_of_a_hash_that_resolves_to_no_chain_here_is_cached_not_bound` here —
+  which is the **inverse** of the row that was there before, and the inversion is
+  the rule.
+
+- ⚠ **`collect_chain_bundle` is the WRONG bundler for this predicate, and the
+  symptom is a legitimate revoke silently going to the cache.** That builder is
+  for *transporting* a chain, so §4.3 makes it fail unless every **grantee**'s
+  `system/peer` resolves too (PR-3's per-link resolution at the far side). The
+  lifetime question reads granters and signatures and never a grantee — and under
+  rev 9 an inbound caller's identities are **not persisted**, so requiring
+  grantees sends a resolvable chain to the cache. Two unit rows in
+  `extensions/capability` went red on exactly this before the bundler was
+  rewritten inline.
+
+- ⚠ **A by-hash resolver cannot answer *"is there a signature over this?"***, and
+  case (a)'s commonest shape depends on it: a holder revoking the very token it
+  presents, whose signature is in that envelope and nowhere else. A signature is
+  keyed in `included` by **its own** content hash, which nothing names, so it is
+  found by *scanning* for `(target, signer)`. Hence `chain_verifies_rooted_here`
+  takes `carried: &[Entity]` as a parameter rather than pretending `resolve` can
+  do it. A seat that omits it answers `cached: true` to every self-revoke.
+
+- ⛔ **Carriage persists nothing — and the OTHER half has to land in the same
+  commit.** An inbound EXECUTE is `IngestScope::RequestScoped` for every caller
+  (the operator-chosen arm is deleted), and `core/tree`'s put binds the verified
+  signatures carried over the entity it binds. **Removing the first without
+  adding the second stores a signed entity and loses its signature**, and §7.8
+  (a) counts a statement only when its signature does: the entity is *present and
+  quiet*, nothing refuses, nothing logs. ⚠ go's row
+  `carriage_tree_put_binds_signed_entity` was **green at this seat for the wrong
+  reason** — the old ingest bound it because the row's caller is policy-named — so
+  the green row would have gone red at the moment the arm came out, not before.
+  **Enforcement:** `rev9_lifetime_and_carriage.rs`, whose two carriage rows are
+  each mutation-measured, in opposite directions.
+
+- ⛔ **A mint stamps by the clock its validity is judged on.** `F`, through the
+  declared seam (`entity_capability::wall_clock_ms`), never
+  `web_time::SystemTime::now()`. **Invisible until a seam moves `F`** — and then a
+  token minted at raw-wall-clock `t` on a peer whose `F` is ten years ahead is
+  already expired, and the renewal that would fix it re-issues the same expired
+  token. go hit it (its trap T-1) the moment `expires_at` became mandatory. Two
+  mint sites here: the responder's `build_authenticate_response_envelope` and the
+  §6.5 (b) reciprocal `build_reentry_grant_envelope`.
+
+- ⛔ **R3a reuse meets expiry and revocation, and it needs THREE guards plus a
+  step.** *"Two handshakes resolve to the same token"* was written before tokens
+  expired or could be revoked by their own holder:
+  1. never reuse a token a **marker** names, or one the **marker cache** names —
+     a holder that revokes its own handshake token and reconnects used to get it
+     straight back, bypassing a real, bound revocation;
+  2. reuse only while **more than half** the lifetime remains, so a reconnect
+     *extends* authority rather than handing back a token about to die (and one
+     minted before rev 9, with no `expires_at`, is replaced);
+  3. never reuse one whose `created_at` is **ahead of now** — minted under a clock
+     since set back, so not yet valid, and `cap_is_live` cannot see it because it
+     reads `not_before`, which a mint does not set;
+  4. and below the reuse layer: **a fresh mint in the same millisecond as a
+     revoked token is byte-identical to it**, hence already revoked. Step
+     `created_at` (and `expires_at` with it) until the hash is one no marker
+     names.
+
+- ⛔ **S-9's configuration tier is WIDER than policy and deny**, and every member
+  missing from it is fail-**open** on eviction. It is: a policy entry · a deny
+  entry · **a held group** (a constituent's signature counts on every root of
+  that group) · **any entry an extension keys by a party** — a role assignment
+  above all, which on eviction **hands the role back** (go's trap T-4, found at
+  its own seat) · and, on go's unruled R9-1, **a statement the key signed that is
+  bound here**. Core cannot import an extension, so the last-but-one is a
+  registration seam: `entity_peer::revocation::register_party_config`, with
+  `extensions/role` registering `role_assignment_names_party` at wiring. ⚠ **An
+  extension that keys configuration by a party and does not register prints
+  nothing.**
+  - ⚠ **And the bound-statement tier has a trap in the fixture, not the code.**
+    A test that delivers a carried revocation the way §6.5's *old* ingest did —
+    binding its self-signature at the signer's §3.5 slot first — makes that key
+    *hold a bound statement*, so **every** carried revocation lands in the
+    configuration tier and the third tier collapses to *Bound*. `open a session,
+    revoke yourself, repeat` grows the permanent subtree again, **through** the
+    retention split rather than past it. Two rows in `peer_key_revocation.rs`
+    inverted on exactly that until the fixture was moved to `included`.
+  - ⚠ **A revocation this peer KEEPS must stay verifiable, so keeping it keeps
+    its signature and its key.** Until rev 9, ingest had already persisted both,
+    so binding the revocation alone left a complete record by accident. Carriage
+    persists nothing now; a bind that keeps only the revocation leaves a permanent
+    statement whose signature exists nowhere.
+
+- ⛔ **py's noun for the R-1 reader class is `capability`, and it is the only
+  member that fails OPEN.** *"A site that resolves a presented capability's
+  granter or grantee to decide a **frame** rather than a signature is the same
+  class"* (py `-08-b` §1). Run here: both §5.5a framing sites read
+  `canonical_peer_id().unwrap_or_else(|| local_peer_id.to_string())` — three
+  lines under a comment forbidding exactly that — so a granter that did not
+  derive framed a foreign-granted bare `*` at the **verifier**, which is the V1′
+  escalation. ⚠ **It was unreachable, and only by coincidence:**
+  `canonical_peer_id` answers `None` for any `key_type` label outside {`ed25519`,
+  `ed448`} and `verify_peer_data_sig` refuses the same set — two functions in two
+  crates agreeing on a key set — **and the parent granter's signature is verified
+  at the NEXT loop iteration, not before the frame**. S-14's `ed25519-next` is a
+  third key type: added to `KeyType` and the verifier but not to
+  `PeerData::canonical_peer_id`, it opens this silently. **Enforcement:**
+  `frame_never_defaults_to_the_verifier.rs` — a **grep**, deliberately, because a
+  wire row cannot discriminate (a non-deriving granter is refused one iteration
+  later for its signature whatever the frame did, so the row prints PASS against
+  the fail-open code), with a positive control over the exact line this repo
+  shipped.
+
+- **What the withdrawn predicate still serves.** `seam_chain_allowed` (was
+  `durable_write_for_chain`) is now the **seam gate** and nothing else: §7's rev-7
+  R-3 arm, which rev 9 keeps while withdrawing the *concept* it is phrased in.
+  `entity-core-go` kept the same definition for the same consumer
+  (`seamChainAllowed`), and both seats routed the mismatch. ⚠ **A seat reading
+  only revision 9 would build neither**, which is why this is a routed ask
+  (`ARCH-R9-1`) and not a note.

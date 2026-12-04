@@ -27,6 +27,7 @@ fn make_handler() -> (
         identity_hash,
         identity_entity,
         entity_crypto::IdentityKeypair::Ed25519(kp.clone_inner()),
+        Arc::new(entity_protocol::BoundedMarkerCache::default()),
     );
     (handler, kp, identity_hash, pid, store)
 }
@@ -515,7 +516,21 @@ async fn revoke_writes_marker_for_peer_issued_token() {
     );
     let rev_res = handler.handle(&rev_ctx).await.unwrap();
     assert_eq!(rev_res.status, STATUS_OK);
-    assert_eq!(rev_res.result.entity_type, "system/capability/revocation");
+    // rev 7 (G-3): `revoke` answers a `system/capability/revoke-result`, with
+    // the marker itself in `included` — *"a case-(b) revoker usually cannot
+    // read `system/capability/`, so without it the caller cannot learn what
+    // its revoke did."*
+    assert_eq!(
+        rev_res.result.entity_type,
+        "system/capability/revoke-result"
+    );
+    assert!(
+        rev_res
+            .included
+            .values()
+            .any(|e| e.entity_type == "system/capability/revocation"),
+        "the bound marker rides in the result's `included`"
+    );
 
     let rev_path = format!(
         "/{}/system/capability/revocations/{}",
@@ -527,14 +542,26 @@ async fn revoke_writes_marker_for_peer_issued_token() {
     assert_eq!(rev_entity.entity_type, "system/capability/revocation");
 }
 
+/// ⛔ **A REVOKE OF A HASH THIS PEER CANNOT RESOLVE IS `cached: true`, NOT A
+/// BOUND MARKER `[MUST]`** (S-7 rev 9; go's row
+/// `revocation_case_a_unresolvable_cached`).
+///
+/// ⚠ **This row USED TO ASSERT THE OPPOSITE, and the inversion is the rule.**
+/// It read: *"for wire-only / unknown tokens, the handler writes the marker
+/// only … no requirement that the token be present in the local store. The
+/// dispatcher's cap check is the only gate."* That was landed §6.2 and revisions
+/// 4 to 8 kept it, because a case-(a) marker is `revoke`'s own authorized
+/// effect — which left *"wherever the floor or `default` covers `revoke`, every
+/// fresh identity wrote a permanent marker, on its own token **or on any hash it
+/// named**."*
+///
+/// Rev 9: *"a record of unknown lifetime would be a record that never expires,
+/// and the revoker's remedy is to present the chain."* So the revoke still
+/// succeeds `200`, still takes effect (the bounded marker cache is read wherever
+/// the subtree is), and binds nothing.
 #[tokio::test]
-async fn revoke_writes_marker_for_unknown_token_hash() {
-    // V7.62 §6.2 universal-revocation-entry-point: revoke is
-    // path-agnostic. For wire-only / unknown tokens, the handler writes
-    // the marker only — no granter-identity carve-out, no requirement
-    // that the token be present in the local store. The dispatcher's
-    // cap check is the only gate.
-    let (handler, _kp, _identity_hash, pid, store) = make_handler();
+async fn a_revoke_of_a_hash_that_resolves_to_no_chain_here_is_cached_not_bound() {
+    let (handler, _kp, _identity_hash, pid, _store) = make_handler();
     let token_hash = Hash::compute("system/capability/token", &[9, 9, 9]);
 
     let rev_ctx = make_ctx(
@@ -545,15 +572,191 @@ async fn revoke_writes_marker_for_unknown_token_hash() {
         None,
     );
     let res = handler.handle(&rev_ctx).await.unwrap();
-    assert_eq!(res.status, STATUS_OK);
+    assert_eq!(res.status, STATUS_OK, "a revocation is never refused");
+    assert_eq!(
+        res.result.entity_type, "system/capability/revoke-result",
+        "rev 7 G-3: the caller learns where its revoke went from the result"
+    );
+    let value: ciborium::Value = ciborium::from_reader(res.result.data.as_slice()).unwrap();
+    let cached = value
+        .as_map()
+        .unwrap()
+        .iter()
+        .find(|(k, _)| k.as_text() == Some("cached"))
+        .and_then(|(_, v)| match v {
+            ciborium::Value::Bool(b) => Some(*b),
+            _ => None,
+        });
+    assert_eq!(
+        cached,
+        Some(true),
+        "`cached: true` is the ONLY way the caller learns its record was not bound"
+    );
+
     let rev_path = format!(
         "/{}/system/capability/revocations/{}",
         pid,
         hex_of(&token_hash)
     );
-    let rev_hash = handler.location_index.get(&rev_path).unwrap();
-    let rev = store.get(&rev_hash).unwrap();
-    assert_eq!(rev.entity_type, "system/capability/revocation");
+    assert!(
+        handler.location_index.get(&rev_path).is_none(),
+        "nothing is bound in the grow-only subtree for a lifetime nobody can compute"
+    );
+    // …and the revoke TOOK EFFECT: the cache is consulted wherever the marker
+    // subtree is, so the link is refused while the entry survives.
+    assert!(
+        handler.marker_cache.contains(&token_hash),
+        "the revoke is held in the bounded marker cache, not dropped"
+    );
+}
+
+/// ⛔ **A MARKER'S `expires_at` IS ITS TARGET'S CHAIN'S EARLIEST `[MUST]`**
+/// (S-7, rev 5's rule under rev 9's bound; go's row
+/// `revocation_case_b_marker_lifetime_is_the_chain_s`).
+///
+/// *"because the chain dies when its first link does."* This is the whole of
+/// the record bound now: the quota and `charged_to` are withdrawn (rev 9 §15),
+/// so if this field is wrong the store is wrong — too late and a revoked
+/// capability comes back; absent and the marker is permanent.
+///
+/// ⚠ **The row is driven on a chain whose LEAF outlives its parent**, which go
+/// says explicitly (*"a valid chain's earliest is always its leaf's"*): a
+/// fixture where the leaf expires first passes for an implementation that reads
+/// `token.expires_at` and never walks at all.
+#[tokio::test]
+async fn a_markers_expiry_is_the_earliest_on_the_targets_chain_not_the_leafs() {
+    let (handler, kp, identity_hash, pid, store) = make_handler();
+    // The granter's own identity has to resolve: the signature bind derives the
+    // signer's peer-id from its `system/peer`, and the chain's rootedness check
+    // compares that peer-id with this one.
+    store.put(kp.peer_entity().unwrap()).unwrap();
+
+    // The root, granted by this peer, expiring SOON.
+    let root_expiry = 1_700_000_000_000u64;
+    let root = CapabilityToken {
+        grants: vec![GrantEntry {
+            readable: true,
+            handlers: PathScope::new(vec!["system/tree".into()]),
+            resources: PathScope::new(vec![canonicalize("data/*", &pid)]),
+            operations: IdScope::new(vec!["get".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        }],
+        granter: Granter::single(identity_hash),
+        grantee: caller_author_hash(),
+        parent: None,
+        created_at: 1,
+        expires_at: Some(root_expiry),
+        not_before: None,
+        delegation_caveats: None,
+    };
+    let root_entity = root.to_entity().unwrap();
+    let root_hash = root_entity.content_hash;
+    store.put(root_entity.clone()).unwrap();
+
+    // The child, expiring LATER than its parent — the discriminating shape.
+    let child = CapabilityToken {
+        parent: Some(root_hash),
+        expires_at: Some(root_expiry + 10_000_000),
+        ..root.clone()
+    };
+    let child_entity = child.to_entity().unwrap();
+    let child_hash = child_entity.content_hash;
+    store.put(child_entity).unwrap();
+
+    // This peer's own signature over each link, so the chain verifies here and
+    // the record's lifetime is known (rev 9).
+    for target in [root_hash, child_hash] {
+        let sig = entity_types::SignatureData {
+            target,
+            signer: identity_hash,
+            algorithm: kp.key_type().label().to_string(),
+            signature: kp.sign(&target.to_bytes()).to_vec(),
+        }
+        .to_entity()
+        .unwrap();
+        assert!(
+            entity_handler::bind_verified_signature(
+                &sig,
+                store.as_ref(),
+                handler.location_index.as_ref(),
+                |h| store.get(h),
+            )
+            .counts(),
+            "the fixture's own signatures bind through the S-10 choke point"
+        );
+    }
+
+    let rev_ctx = make_ctx(
+        "revoke",
+        revocation_params(child_hash),
+        None,
+        // Authored by this peer, so the lifetime is known by the first of rev
+        // 9's three ways and the row is about the VALUE, not the tier.
+        identity_hash,
+        None,
+    );
+    let res = handler.handle(&rev_ctx).await.unwrap();
+    assert_eq!(res.status, STATUS_OK);
+
+    let rev_path = format!(
+        "/{}/system/capability/revocations/{}",
+        pid,
+        hex_of(&child_hash)
+    );
+    let marker = store
+        .get(&handler.location_index.get(&rev_path).expect("bound"))
+        .unwrap();
+    let value: ciborium::Value = ciborium::from_reader(marker.data.as_slice()).unwrap();
+    let expires_at = value
+        .as_map()
+        .unwrap()
+        .iter()
+        .find(|(k, _)| k.as_text() == Some("expires_at"))
+        .and_then(|(_, v)| v.as_integer())
+        .map(|i| u64::try_from(i).unwrap());
+    assert_eq!(
+        expires_at,
+        Some(root_expiry),
+        "S-7: the marker's `expires_at` is the EARLIEST on the chain — the root's here, \
+         not the leaf's later one. Reading the leaf alone makes the marker outlive the \
+         chain it cancels, which is harmless, and reading nothing makes it permanent, \
+         which is the unbounded store rev 9 bounds by lifetime."
+    );
+}
+
+/// ⛔ **A REVOCATION IS NEVER REFUSED FOR WANT OF A BUDGET `[MUST]`** (S-7 rev
+/// 9; go's row `revocation_never_refused_for_budget`, 1,100 revokes by one
+/// identity).
+///
+/// *"Refusing to record a revocation keeps the revoked authority alive: it is
+/// the fail-open direction."* Revisions 4 to 8 answered `429 rate_limited` past
+/// a per-party quota, and that was the quota's own failure (go's F-5).
+///
+/// ⚠ **This row is cheap and it is the one that catches a seat that kept the
+/// quota**, which is otherwise invisible: a peer with a generous limit passes
+/// every other revocation row.
+#[tokio::test]
+async fn a_thousand_revokes_by_one_caller_are_all_accepted() {
+    let (handler, _kp, _identity_hash, _pid, _store) = make_handler();
+    for i in 0..1_100u32 {
+        let token = Hash::compute("system/capability/token", &i.to_be_bytes());
+        let ctx = make_ctx(
+            "revoke",
+            revocation_params(token),
+            None,
+            caller_author_hash(),
+            None,
+        );
+        let res = handler.handle(&ctx).await.unwrap();
+        assert_eq!(
+            res.status, STATUS_OK,
+            "revoke #{i} was refused {} — a revocation is never refused for want of a \
+             budget, and `429 rate_limited` is withdrawn with the quota (rev 9 §15)",
+            res.status
+        );
+    }
 }
 
 fn policy_entry_params(peer_pattern: &str, grants: &[GrantEntry]) -> Entity {
@@ -2307,5 +2510,169 @@ async fn p2_a_readable_grant_and_an_absent_grants_key_both_still_configure() {
          accepted. Got {} {}",
         res.status,
         result_code(&res)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// S-7 rev 6 #2 / rev 7 R-4 — the held group, and who pays for a withdrawal
+// ---------------------------------------------------------------------------
+
+/// Build a `system/capability/multi-granter` GROUP entity — `{signers,
+/// threshold}`, **no `audience`** — and bind it at
+/// `system/capability/multi-granters/{hex(h)}`.
+fn bind_group(handler: &CapabilityHandler, signers: &[Hash], threshold: u64) -> Hash {
+    let mut sorted = signers.to_vec();
+    sorted.sort_by_key(|a| a.to_bytes());
+    let group = entity_capability::MultiGranter {
+        signers: sorted,
+        threshold,
+        audience: None,
+    };
+    let value = entity_capability::encode_granter(&entity_capability::Granter::Multi(group));
+    // **The GROUP type** (rev 8 R-e) — `{signers, threshold}`, never the root's
+    // granter type. A fixture that writes the granter type binds an entity this
+    // peer does not hold as a group, which is the whole point of the split.
+    let entity = Entity::new(
+        entity_types::TYPE_CAP_MULTI_GRANTER_GROUP,
+        entity_ecf::to_ecf(&value),
+    )
+    .unwrap();
+    let h = entity.content_hash;
+    handler.content_store.put(entity).unwrap();
+    handler.location_index.set(
+        &entity_hash::multi_granter_group_path(&handler.local_peer_id, &h),
+        h,
+    );
+    h
+}
+
+/// ⛔ **The group hash a ROOT computes must equal the one a bound group gets,
+/// or the "one lookup, no scan" rule is a lookup that never finds anything.**
+///
+/// The root's `signers` arrive in whatever order its issuer wrote them; the
+/// group is bound sorted. A seat that hashed the root's order would find
+/// nothing for a root whose set happened to be unsorted — and would pass every
+/// test whose fixture wrote them sorted already.
+#[tokio::test]
+async fn a_root_finds_its_bound_group_whatever_order_its_signers_arrive_in() {
+    let (handler, _kp, identity_hash, _pid, _store) = make_handler();
+    let a = Hash::compute("system/peer", b"aaa");
+    let b = Hash::compute("system/peer", b"bbb");
+    let group_hash = bind_group(&handler, &[a, b, identity_hash], 2);
+
+    // The same set in a different order, as a root's granter.
+    let mut reversed = vec![a, b, identity_hash];
+    reversed.sort_by_key(|y| std::cmp::Reverse(y.to_bytes()));
+    let multi = entity_capability::MultiGranter {
+        signers: reversed,
+        threshold: 2,
+        audience: Some(identity_hash),
+    };
+    assert_eq!(
+        entity_protocol::multi_granter_group_hash(&multi),
+        Some(group_hash),
+        "the group is found by hashing the root's own signers SORTED — an unsorted hash \
+         finds nothing, and a fixture that wrote them sorted could never see it"
+    );
+}
+
+/// ⛔ **A group entity bound under a path whose hash it does not match is NO
+/// GROUP** (rev 7, the minor item).
+///
+/// A location index maps a path to a hash and does not promise the entity there
+/// is the one the path names — and the path is computed from caller-influenced
+/// bytes. Without the re-check, anything bound at a computed path is a group.
+#[tokio::test]
+async fn a_group_bound_at_the_wrong_path_is_not_a_group() {
+    let (handler, _kp, identity_hash, pid, _store) = make_handler();
+    let a = Hash::compute("system/peer", b"aaa");
+    let b = Hash::compute("system/peer", b"bbb");
+    let signers = vec![a, b, identity_hash];
+
+    // The right entity, at a path for a DIFFERENT group.
+    let real = bind_group(&handler, &signers, 2);
+    let other = Hash::compute("t", b"some-other-group");
+    handler
+        .location_index
+        .set(&entity_hash::multi_granter_group_path(&pid, &other), real);
+
+    let multi = entity_capability::MultiGranter {
+        signers: signers.clone(),
+        threshold: 3,
+        audience: Some(identity_hash),
+    };
+    // threshold 3 ≠ the bound group's 2, so its own hash differs and the lookup
+    // lands nowhere; the mis-bound path must not rescue it.
+    assert!(
+        !handler.operator_choices().holds_group(&multi),
+        "the bound entity's hash MUST equal its path's — otherwise any entity bound at a \
+         computed path is a group, and the path is caller-influenced"
+    );
+    let _ = real;
+}
+
+/// ⛔ **A ROOT stored under a group path is not a group** — and since rev 8 R-e
+/// the **type string** is what says so.
+///
+/// Revision 6 made a group *"the existing type with `audience` absent"*, so this
+/// had to be refused by a predicate on the field: an entity carrying `audience`
+/// is a root, and a root may not vouch for its own group. Rev 8 gives a group
+/// its own type, and the type is inside the hashed bytes — so a root can no
+/// longer even hash to a group's path. The row stays: it is the regression that
+/// would fire if a seat went back to one type for both shapes.
+#[tokio::test]
+async fn a_root_stored_under_a_group_path_is_not_a_group() {
+    let (handler, _kp, identity_hash, pid, _store) = make_handler();
+    let a = Hash::compute("system/peer", b"aaa");
+    let mut signers = vec![a, identity_hash];
+    signers.sort_by_key(|x| x.to_bytes());
+
+    // Same `{signers, threshold}` but WITH an audience: a root.
+    let rootish = entity_capability::MultiGranter {
+        signers: signers.clone(),
+        threshold: 2,
+        audience: Some(identity_hash),
+    };
+    let value =
+        entity_capability::encode_granter(&entity_capability::Granter::Multi(rootish.clone()));
+    let entity = Entity::new(
+        entity_types::TYPE_CAP_MULTI_GRANTER,
+        entity_ecf::to_ecf(&value),
+    )
+    .unwrap();
+    let h = entity.content_hash;
+    handler.content_store.put(entity).unwrap();
+    // Bound at ITS OWN hash, so the path/hash re-check passes — the only thing
+    // that can refuse it is `audience`'s presence.
+    handler
+        .location_index
+        .set(&entity_hash::multi_granter_group_path(&pid, &h), h);
+
+    assert!(
+        !handler.operator_choices().holds_group(&rootish),
+        "the bound entity is a `system/capability/multi-granter` — a ROOT's granter, not \
+         a group: admitting it would let a root vouch for its own group, which is the \
+         unbounded durable write rev 6 closed"
+    );
+}
+
+/// The control: with the group genuinely bound, `holds_group` says yes. Without
+/// this, the three rows above pass for a predicate that answers `false` always.
+#[tokio::test]
+async fn the_control_a_genuinely_bound_group_is_held() {
+    let (handler, _kp, identity_hash, _pid, _store) = make_handler();
+    let a = Hash::compute("system/peer", b"aaa");
+    let signers = vec![a, identity_hash];
+    bind_group(&handler, &signers, 2);
+    let multi = entity_capability::MultiGranter {
+        signers,
+        threshold: 2,
+        audience: Some(identity_hash),
+    };
+    assert!(
+        handler.operator_choices().holds_group(&multi),
+        "CONTROL: a `system/capability/multi-granter-group` bound at its own hash, \
+         signers sorted, M3 satisfied — this must be held, or the three refusals above \
+         prove nothing"
     );
 }

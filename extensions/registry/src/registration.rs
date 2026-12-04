@@ -1248,10 +1248,18 @@ impl RegisterRequestHandler {
             // `issued_at`). The ordering matters on the wire because a replay
             // of a stale request fails both dimensions, and the first gate is
             // the one the caller sees.
-            return Some(error(
+            //
+            // rev 6 (#1): **`now` is carried**, in milliseconds since the Unix
+            // epoch, so the sender can correct its offset for this audience
+            // (S-5's *"A sender's offset"*) instead of guessing. No `bound`:
+            // this is a freshness refusal, not a lifetime one, and `bound`'s
+            // absence is how the sender tells them apart.
+            return Some(crate::result::error_with_clock(
                 STATUS_AUTH_FAILED,
                 "stale_request",
                 "issued_at outside the accepted freshness window",
+                now,
+                None,
             ));
         }
         if self

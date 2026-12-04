@@ -412,3 +412,58 @@ ordinary English word returns prose.** `unauthenticated` hits ten spec files bec
 *"an unauthenticated `ping`"*; `network_error` hits two because it is genuinely defined. Both were
 reported as *"found in neither"*, so the hit count cannot have been read. **Grep for the code in a
 code position** — a table row, a backticked `status code` pair — not for the bare word.
+
+## Reading a run you are about to quote (2026-10-08)
+
+- ⛔ **A number that predates your last edit is a number about something else.**
+  The revisions 6/7 build quoted `1744 · 0 F` in a commit message from a run
+  taken **three commits earlier**; the final two runs were re-taken against the
+  committed tree and the numbers held — but they did not have to, and nothing in
+  the first run's output says which tree it measured. **Enforcement:** re-run
+  after the last code change, or quote the SHA the run actually measured and say
+  so. The check-set side of this is already a rule here (*name the tip you
+  scanned at*); the **subject** side is the same claim.
+
+- ⭐ **The per-category form found a whole-pass regression the full script could
+  not attribute, in 46 ms against 70 s.** `validate-complete.sh rust` reported
+  *"PASS 3 exit 1"* and 23 red `registry_issuer` rows — a regression we had
+  introduced, with no indication of which of nine passes' postures mattered.
+  `validate-peer -addr … -category registry_issuer`, against a peer started the
+  way pass 3 starts one (`--issuer-policy-mode open --issuer-policy-default-ttl
+  --issuer-policy-max-ttl`), reproduced it immediately **and the failure text
+  named its own cause**: *"publish ownership proof: tree put status 403"*. ⚠ **The
+  posture flags are the part worth copying out of the script**: a bare peer makes
+  three categories fail for posture reasons (`--validate` for the seams,
+  `--publish-root` for K-33, the issuer-policy trio for pass 3) and those read
+  exactly like defects. Six runs on this build, five of them diagnostic.
+
+- ⚠ **A row can fail because it could not REACH its subject, and then it reports
+  on something else.** go's `durable_write_floor_signatures_bound_nowhere` drives
+  *"a handler in the same request still finds a carried signature at its
+  pointer"* through `attestation:verify` — which refused the **attestation**
+  (index-only lookup), on an operator-chosen chain too. The row's own message
+  said so (*"its refusal is about the attestation, not the signature's
+  visibility"*), which is the most useful thing a failing row can say. **When a
+  row fails, read whether its control also failed**: a check that cannot reach
+  its subject is evidence about the harness's reach, not about the rule.
+
+## A diagnostic peer is for ONE arm at a time
+
+⚠ **The per-category loop is the right first instrument and it has an edge.**
+`validate-peer -addr <a> -category security` reproduced all ten of revision 9's
+new rows in **1.5 s** against a peer started with pass 1's posture flags, before
+any full run — the loop `AGENTS.md` says to reach for first.
+
+⛔ **Then a second back-to-back full default-category run against that same
+long-lived `--debug` peer killed it.** The log ends in a keepalive storm over the
+hundreds of pooled connections `resource_bounds.r3_connection_flood` leaves
+behind; the container was gone, and the next invocation reported `connectivity
+1 F` and 1,710 checks of noise **that read exactly like a peer defect**. Four
+categories' worth of "failures" that were nothing of the kind.
+
+**So:** one category per diagnostic peer, and restart it between arms — the
+categories mutate state (`registry_issuer` rewrites the issuer policy, the flood
+row leaves the pool full) and the script keeps them on separate peers for that
+reason. ⚠ **A diagnostic number that disagrees with the full script is the
+diagnostic's fault until bisected**, and the full script starts its own peers,
+which is why its runs were clean through all of this.

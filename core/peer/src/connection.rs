@@ -1757,7 +1757,8 @@ pub(crate) fn build_authenticate_response_envelope(
             shared.content_store.as_ref(),
             shared.location_index.as_ref(),
         )
-        .with_cache(&shared.revocation_cache);
+        .with_cache(&shared.revocation_cache)
+        .with_marker_cache(&shared.marker_cache);
         use entity_protocol::RevocationView;
         if view.key_revoked(&grantee_hash) {
             tracing::warn!(
@@ -1775,10 +1776,17 @@ pub(crate) fn build_authenticate_response_envelope(
     // Connection grants — the §4.4 assembly, shared with the §6.5 (b)
     // reciprocal mint (see `assemble_inbound_grants`).
     let grants = assemble_inbound_grants(shared, &grantee_hash, &remote_peer_id);
-    let now_ms = web_time::SystemTime::now()
-        .duration_since(web_time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
+    // ⛔ **A MINT STAMPS BY THE CLOCK ITS VALIDITY IS JUDGED ON `[MUST]`**
+    // (S-8; go's trap T-1, which it hit building rev 9).
+    //
+    // `F`, not the raw wall clock — `entity_capability::wall_clock_ms()` is the
+    // wall clock **through the declared seam's offset**, which is what §5.5's
+    // predicate reads. ⚠ **Invisible until a seam moves `F`, and then it is a
+    // live defect**: with `expires_at` now mandatory below, a token minted at
+    // raw-wall-clock `t` on a peer whose `F` is ten years ahead is **already
+    // expired** the moment it is used, and the renewal that would fix it
+    // re-issues the same already-expired token. go measured exactly that.
+    let now_ms = entity_capability::wall_clock_ms();
 
     // R6 (PROPOSAL §9 rulings) — session+capability as tree entity.
     //
@@ -1822,6 +1830,56 @@ pub(crate) fn build_authenticate_response_envelope(
         if !cap_is_live(&cap_entity, now_ms) {
             return None;
         }
+        // ⛔ **R3a's REUSE MEETS rev 9's EXPIRY, and three things have to be
+        // true now `[MUST]`** (go's trap T-2, which it hit and routed):
+        //
+        // 1. **a token a marker names is never handed back.** A holder that
+        //    revokes its own handshake token by case (a) and reconnects used to
+        //    get the same one back — the revocation was real, bound, and
+        //    bypassed;
+        // 2. **and neither is one the bounded marker cache names**, which is
+        //    where a revoke of unknown lifetime lands (S-7 rev 9);
+        // 3. **reuse only while more than HALF the lifetime remains**, so a
+        //    reconnect *extends* a holder's authority rather than handing back a
+        //    token about to die. One minted before rev 9 — no `expires_at` — is
+        //    replaced for the same reason.
+        let cached = entity_capability::CapabilityToken::from_entity(&cap_entity).ok()?;
+        let cached_expiry = cached.expires_at?;
+        // …and never one minted under a clock since set **back**: its
+        // `created_at` is ahead of now, so it is not yet valid and `cap_is_live`
+        // above cannot see it (that reads `not_before`, which a mint does not
+        // set). go's R9-3, third guard.
+        if cached.created_at > now_ms {
+            tracing::debug!(
+                path = %session_path,
+                "rev 9: the minted token is stamped ahead of this peer's F — the clock \
+                 was set back since; minting fresh"
+            );
+            return None;
+        }
+        if now_ms + entity_capability::HANDSHAKE_TOKEN_TTL_MS / 2 >= cached_expiry {
+            tracing::debug!(
+                path = %session_path,
+                "rev 9: less than half the minted token's lifetime remains; minting fresh \
+                 so the reconnect extends the holder's authority"
+            );
+            return None;
+        }
+        if shared
+            .location_index
+            .get(&entity_hash::revocation_marker_path(
+                shared.peer_id.as_str(),
+                &cap_entity.content_hash,
+            ))
+            .is_some()
+            || shared.marker_cache.contains(&cap_entity.content_hash)
+        {
+            tracing::debug!(
+                token = %cap_entity.content_hash,
+                "rev 9: the minted token this session would reuse is revoked; minting fresh"
+            );
+            return None;
+        }
         // §4.5a item 5: a cap chain has a self-consistent content_hash_format
         // and does not cross format boundaries. A cached cap minted under a
         // format other than this connection's active format MUST NOT be
@@ -1855,19 +1913,49 @@ pub(crate) fn build_authenticate_response_envelope(
     let cap_entity = if let Some(entity) = reused_cap_entity {
         entity
     } else {
-        let cap_token = entity_capability::CapabilityToken {
+        // ⛔ **EVERY CAPABILITY THE HANDSHAKE MINTS CARRIES `expires_at`
+        // `[MUST]`** (S-7 rev 9). *"Then every record any identity can cause
+        // with what the floor or `default` grants it expires, and the store is
+        // bounded by the rate the peer admits times the lifetimes it issues."*
+        // This one field is what replaced the quota, `charged_to`, the `429`
+        // and the whole chosen set.
+        let mut cap_token = entity_capability::CapabilityToken {
             grants,
             granter: entity_capability::Granter::Single(local_identity.content_hash),
             grantee: grantee_hash,
             parent: None,
             created_at: now_ms,
-            expires_at: None,
+            expires_at: Some(now_ms + entity_capability::HANDSHAKE_TOKEN_TTL_MS),
             not_before: None,
             delegation_caveats: None,
         };
-        let cap_entity = cap_token
+        let mut cap_entity = cap_token
             .to_entity_with_format(active_format)
             .map_err(|e| PeerError::ConnectionError(format!("build cap token: {}", e)))?;
+        // ⛔ **A fresh mint in the SAME MILLISECOND as a token since revoked is
+        // byte-identical to it, and so is already revoked** (go's T-2, second
+        // half). The token is a function of its fields alone, and `created_at`
+        // is the only one that moves — so step it until the hash is one no
+        // marker names. Eight attempts is a bound, not a retry loop: a ninth
+        // collision means something other than the clock is wrong.
+        for _ in 0..8 {
+            let revoked = shared
+                .location_index
+                .get(&entity_hash::revocation_marker_path(
+                    shared.peer_id.as_str(),
+                    &cap_entity.content_hash,
+                ))
+                .is_some()
+                || shared.marker_cache.contains(&cap_entity.content_hash);
+            if !revoked {
+                break;
+            }
+            cap_token.created_at += 1;
+            cap_token.expires_at = cap_token.expires_at.map(|e| e + 1);
+            cap_entity = cap_token
+                .to_entity_with_format(active_format)
+                .map_err(|e| PeerError::ConnectionError(format!("build cap token: {}", e)))?;
+        }
         // Persist the cap entity in the content store so future
         // session-entity hits resolve. Put failure is logged + ignored
         // (forces re-mint next handshake; correctness preserved).
@@ -1947,6 +2035,29 @@ pub(crate) fn build_authenticate_response_envelope(
         active_format,
     )
     .map_err(|e| PeerError::ConnectionError(format!("build cap sig: {}", e)))?;
+
+    // ⛔ **OUR OWN signature over the token we just minted is bound HERE, as our
+    // own act** (S-10 rev 9; through the choke point, `signature_bind_sites.rs`).
+    //
+    // ⚠ **Without it, a revoke of this token that does not CARRY it is cached
+    // rather than bound.** Rev 9 decides *bound* by whether the target's chain
+    // *"verifies to this peer by signature and root … case (a) presents it, or
+    // **the store holds it**"* — and the store holding the link is no use if the
+    // signature over it is nowhere, because the chain then fails verification.
+    // An operator tool revoking a handshake token by hash is exactly that
+    // caller. This is a local act over our own key, not carriage, so rev 9's
+    // *"carrying persists nothing"* does not reach it.
+    let _ = entity_handler::bind_verified_signature(
+        &cap_sig_entity,
+        shared.content_store.as_ref(),
+        shared.location_index.as_ref(),
+        |h| {
+            shared
+                .content_store
+                .get(h)
+                .or_else(|| (h == &local_identity.content_hash).then(|| local_identity.clone()))
+        },
+    );
 
     let grant_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
         entity_ecf::text("token"),
@@ -2102,6 +2213,41 @@ pub(crate) async fn dispatch_session_envelope(
         status = tracing::field::Empty,
     ),
 )]
+/// `(target, signer)` over an envelope's `included`, then the §3.5 pointer —
+/// the lookup `TreeOperatorChoices::signature_for` wants. See its field doc for
+/// why the pointer alone deadlocks the multi-granter arm.
+fn envelope_signature_lookup<'a>(
+    shared: &'a PeerShared,
+    envelope: &'a Envelope,
+) -> impl Fn(&entity_hash::Hash, &entity_hash::Hash) -> Option<entity_entity::Entity> + 'a {
+    move |target, signer| {
+        if let Some(e) =
+            entity_entity::find_signature_by_signer(envelope.included.values(), target, signer)
+        {
+            return Some(e.clone());
+        }
+        let identity = shared.content_store.get(signer)?;
+        let peer = entity_types::PeerData::from_entity(&identity).ok()?;
+        let pid = peer.canonical_peer_id()?;
+        let h = shared
+            .location_index
+            .get(&entity_hash::invariant_signature_path(&pid, target))?;
+        shared.content_store.get(&h)
+    }
+}
+
+// ⛔ **`signature_ingest_scope` is DELETED with the bound it applied** (S-10
+// rev 9; §5's removal rule). It asked *"is this inbound EXECUTE's chain rooted
+// at an operator-chosen grantee, so may its `included` be bound?"* — and the
+// chosen set is withdrawn. **Carrying a thing persists nothing, for every
+// caller**, so there is nothing left to decide at unwrap: the call site passes
+// `IngestScope::RequestScoped` unconditionally.
+//
+// ⚠ **This is where a seat can silently keep the old behaviour**, because the
+// old code reads as a safety check rather than as a grant: a peer that kept it
+// would still bind a policy-named caller's carriage, and go's
+// `carriage_operator_chain_signatures_bound_nowhere` is the row that sees it.
+
 /// The verification-failure response, extracted verbatim so both the first
 /// attempt and the §7a.2a supplied retry produce byte-identical errors.
 fn verification_error_response(
@@ -2427,7 +2573,12 @@ pub(crate) async fn dispatch_request(
     // opt-out let a peer accept a `revoke` with `200` and never apply it.
     // Every peer checks every link.
     let pid_string = shared.keypair.peer_id().as_str().to_string();
-    let verify_ctx = entity_protocol::VerifyContext::new(&pid_string);
+    // rev 6 (#13): the frame carries the peer-id AND this peer's own
+    // `system/peer` hash — M6 compares `audience` against the hash.
+    let verify_ctx = entity_protocol::VerifyContext::new(entity_protocol::LocalPeer::new(
+        &pid_string,
+        shared.identity_hash,
+    ));
     let store = shared.content_store.clone();
     let li = shared.location_index.clone();
     // Q1 phase (2), the half the first pass missed: the REVOCATION resolver
@@ -2480,7 +2631,8 @@ pub(crate) async fn dispatch_request(
     let revocation_view =
         crate::revocation::PeerRevocationView::new(&pid_string, store.as_ref(), li.as_ref())
             .with_included(&included_for_resolve)
-            .with_cache(&shared.revocation_cache);
+            .with_cache(&shared.revocation_cache)
+            .with_marker_cache(&shared.marker_cache);
     // Q1 phase (2) — the references-only wielding path.
     //
     // The ruled shape lets an acceptor wield our §6.5 (b) reciprocal grant by
@@ -2505,8 +2657,13 @@ pub(crate) async fn dispatch_request(
     // signature verify; it can only stop us from demanding our own entities back.
     let supplied_envelope;
     let mut envelope: &Envelope = envelope;
-    let verified =
-        match entity_protocol::verify_request_with_ctx(envelope, &verify_ctx, &revocation_view) {
+    // ⛔ **STAGED, because rev 7 G-1 puts SCOPE between the chain step and the
+    // validity/revocation steps `[MUST]`.** `verify_request_staged` returns the
+    // chain verdict plus a [`PendingChecks`]; `check_permission` runs below,
+    // and the pending half is discharged immediately after it. Discharging here
+    // would answer `capability_expired` to a request the grant never covered.
+    let (verified, pending_checks) =
+        match entity_protocol::verify_request_staged(envelope, &verify_ctx) {
             Ok(v) => v,
             Err(first_err) => {
                 let supply = shared
@@ -2532,11 +2689,7 @@ pub(crate) async fn dispatch_request(
                         }
                         supplied_envelope = augmented;
                         envelope = &supplied_envelope;
-                        match entity_protocol::verify_request_with_ctx(
-                            envelope,
-                            &verify_ctx,
-                            &revocation_view,
-                        ) {
+                        match entity_protocol::verify_request_staged(envelope, &verify_ctx) {
                             Ok(v) => {
                                 tracing::debug!(
                                     request_id = %request_id,
@@ -2561,11 +2714,31 @@ pub(crate) async fn dispatch_request(
     // signatures being bound at canonical V7 paths by the time they run.
     // 0.8.3.18: the EXECUTE's own signature — `target == root.content_hash` —
     // is consumed by `verify_request` above and is NOT bound here.
-    if let Err(e) = crate::ingest::ingest_envelope_signatures(
+    //
+    // ⛔ **ON AN INBOUND EXECUTE, CARRYING PERSISTS NOTHING — FOR EVERY CALLER
+    // `[MUST]`** (S-10 rev 9). This is the inbound-EXECUTE call site; the
+    // solicited surfaces (`remote.rs`'s connect response, the
+    // `EXECUTE_RESPONSE` path below) are the caller's own decision and are
+    // ingested as landed.
+    //
+    // ⚠ **A fresh identity on the floor could sign N targets of its choosing,
+    // carry them on a floor `type:get`, and get N permanent bindings** — the
+    // published root moved N times, and nothing able to remove them. Open here
+    // since `0.8.3.18`, for every caller, and it also undid revision 6's
+    // held-group fix: the attacker whose withdrawal rev 6 refused had its
+    // signature on its own root bound right here at unwrap.
+    //
+    // ⚠ **Revisions 7 and 8 scoped this by WHOSE chain it was; rev 9 does not
+    // ask.** The verified signatures are still visible for this dispatch
+    // through `ctx.included`, and what an *operation* binds is the operation's
+    // effect: `core/tree`'s put binds the signatures carried over the entity it
+    // binds, authorized by the caller's capability for the put.
+    if let Err(e) = crate::ingest::ingest_envelope_signatures_scoped(
         Some(envelope.root.content_hash),
         &envelope.included,
         shared.content_store.as_ref(),
         shared.location_index.as_ref(),
+        crate::ingest::IngestScope::RequestScoped,
     ) {
         // ⛔ **The conflict arm is gone with the rule** (S-10): a collision at
         // a signer's slot is now resolved by verification, not reported, so the
@@ -2608,8 +2781,10 @@ pub(crate) async fn dispatch_request(
             shared.content_store.as_ref(),
             shared.location_index.as_ref(),
         )
+        .with_identity(shared.identity_hash)
         .with_included(&envelope.included)
-        .with_cache(&shared.revocation_cache);
+        .with_cache(&shared.revocation_cache)
+        .with_marker_cache(&shared.marker_cache);
         let retention = crate::revocation::accept_carried_peer_revocation(
             candidate,
             &view,
@@ -2652,7 +2827,8 @@ pub(crate) async fn dispatch_request(
             shared.location_index.as_ref(),
         )
         .with_included(&envelope.included)
-        .with_cache(&shared.revocation_cache);
+        .with_cache(&shared.revocation_cache)
+        .with_marker_cache(&shared.marker_cache);
         use entity_protocol::RevocationView;
         if view.key_revoked(&verified.author_hash) {
             tracing::warn!(
@@ -2949,6 +3125,30 @@ pub(crate) async fn dispatch_request(
     // thus canonicalizes to the granter's namespace and cannot reach this
     // peer's resources. Fail-closed (deny) if the granter is unresolvable.
     let local_pid = shared.keypair.peer_id();
+    // The union of the STORED `system/handler`'s `constraint_keys` and the
+    // COMPILED handler's — both are the peer's own statement, never the
+    // request's. Hoisted out of the call because rev 6's shape predicate below
+    // borrows it.
+    let declared_keys = {
+        let mut keys = entity_capability::declared_constraint_keys(resolved.manifest.as_ref());
+        if let Some(h) = resolved.handler.as_ref() {
+            for k in h.constraint_keys() {
+                if !keys.iter().any(|existing| existing == k) {
+                    keys.push((*k).to_string());
+                }
+            }
+        }
+        keys
+    };
+    let constraint_shape = |key: &str, value: &ciborium::Value| -> bool {
+        match resolved.handler.as_ref() {
+            Some(h) => h.constraint_value_understood(key, value),
+            // No compiled handler: an entity-native dispatch, which enforces no
+            // constraint value at all. Fail closed — the entry contributes
+            // nothing and takes nothing from its siblings.
+            None => false,
+        }
+    };
     let matching_grant = match entity_capability::resolve_granter_peer_id(
         &verified.capability.granter,
         local_pid.as_str(),
@@ -2995,18 +3195,16 @@ pub(crate) async fn dispatch_request(
             // A union, not a precedence: both are the peer's own statement and
             // they should agree, so a union fails toward availability rather
             // than silently narrowing a grant the handler does honour.
-            &{
-                let mut keys =
-                    entity_capability::declared_constraint_keys(resolved.manifest.as_ref());
-                if let Some(h) = resolved.handler.as_ref() {
-                    for k in h.constraint_keys() {
-                        if !keys.iter().any(|existing| existing == k) {
-                            keys.push((*k).to_string());
-                        }
-                    }
-                }
-                keys
-            },
+            // ⛔ **S-13 rev 6: the declaration is the key names AND the
+            // handler's own shape predicate.** *"A handler that declares a key
+            // whose value is structured declares that it understands every
+            // field of that value"* — and only the handler knows the shape, so
+            // `constraint_shape` is the handler's method, not a table here.
+            // Passing the names alone is the fail-open rev 6 closed:
+            // `system/compute`'s value is a map and `type_scope`'s is an
+            // id-scope, and an unknown field inside either was admitted at
+            // **every** seat.
+            entity_capability::ConstraintDeclaration::new(&declared_keys, &constraint_shape),
         ),
         None => None,
     };
@@ -3031,6 +3229,110 @@ pub(crate) async fn dispatch_request(
             handler_path,
             "capability does not grant permission for this operation",
         );
+    }
+
+    // ⛔ **STEPS 3 and 4 OF §5.2'S ORDER, here and nowhere else `[MUST]`**
+    // (rev 7 G-1): validity, then revocation of every link and key — **after**
+    // the scope check above.
+    //
+    // *"Scope precedes validity for the reason landed §6.5 puts permission
+    // before operation-existence: the answer to a request the grant does not
+    // cover is the grant's refusal, whatever else is true of the capability."*
+    // Before this, an **expired, out-of-scope** capability answered
+    // `capability_expired` here and `capability_denied` at a seat that ordered
+    // it the other way — go's `authz_expired_out_of_scope_denied`.
+    //
+    // ⛔ **Skipped for a case-(b) revoke, and that is S-7's own sentence:**
+    // *"The chain step checks the target's chain by signature and root, and the
+    // author as a granter at or above the target. **It does not check the
+    // target's expiry or revocation.**"* In case (b) `verified.capability` IS
+    // the target, so discharging here would refuse a granter's revoke of an
+    // expired link — the common case — and would make a **repeat** revoke
+    // answer `403 capability_revoked` instead of the idempotent
+    // `revoke-result` the handler is written to return. This seat ran the
+    // revocation half unconditionally until now, which is that defect; it was
+    // invisible because the suite's idempotency row drives case (a), where the
+    // caller's own capability is not the revoked one.
+    if !verified.case_b_revoke {
+        if let Err(e) = pending_checks.discharge(&revocation_view) {
+            return verification_error_response(envelope, &request_id, e);
+        }
+    }
+
+    // ⛔ **A SEAM OPERATION IS REACHABLE ONLY ON A CHAIN THE OPERATOR
+    // CONFERRED `[MUST]`** (§7 rev 7 R-3, second bullet, which rev 9 keeps).
+    //
+    // > *"With the mode on, a seam operation is authorized like any other, by a
+    // > capability covering `system/validate/*`, which **neither the floor
+    // > (§4.4) nor the `default` entry may cover**; the harness holds one from
+    // > the operator. Without it: `403 capability_denied`."*
+    //
+    // And the reason it is a seam-specific rule rather than a scope: `elapse`
+    // then `discard` raises `R`, which never falls, past every deadline, *"after
+    // which the peer mints and signs nothing (`F < R`)"*; `discovery-dial` is an
+    // outbound dial aimed by its caller, the class of `dispatch-outbound`.
+    // Neither may be reachable by a caller the operator did not choose.
+    //
+    // ⚠ **Rev 9 withdrew the WORDS this gate is phrased in and kept the gate.**
+    // The chosen set is gone (§15) and §7's bullet still says *"a caller the
+    // operator did not choose"*, so what is left in the text is the ordinary
+    // scope check plus a configuration rule (the floor and `default` may not
+    // cover `system/validate/*`) — and rev 8's §14 records a dispatch check as
+    // *"permitted, and it agrees"*. This is that check, kept: it is a local
+    // hardening, and `entity-core-go`'s `seamChainAllowed` kept the same
+    // predicate for the same reason. Routed to arch.
+    //
+    // ⚠ **AT DISPATCH, NOT AT THE MINT, and go paid for the other order.** Its
+    // first fix excluded `system/validate/*` from the floor's grants when the
+    // floor was minted, and that *"broke every child delegated from a floor
+    // capability, because a child must inherit every exclude its parent
+    // carries"* — ordinary delegation, nothing to do with the seams.
+    //
+    // ⚠ **Measured at this seat by go, with the mode ON**: `clock` and
+    // `discovery-dial` answered `404` (unbuilt), and a **floor** caller reached
+    // `echo`/`dispatch-outbound` and got `501` — authorized, then no such
+    // operation. `501` after authorization is the tell that the gate was absent,
+    // not that the operation was.
+    if entity_entity::EntityUri::strip_peer_prefix(&resolved.pattern)
+        .starts_with("system/validate/")
+        && !verified.case_b_revoke
+    {
+        let seam_lookup = envelope_signature_lookup(&shared, envelope);
+        let seam_choices = entity_protocol::TreeOperatorChoices {
+            local_peer_id: local_pid.as_str(),
+            local_identity: shared.identity_hash,
+            content_store: shared.content_store.as_ref(),
+            location_index: shared.location_index.as_ref(),
+            signature_for: Some(&seam_lookup),
+        };
+        let seam_local = entity_protocol::LocalPeer::new(local_pid.as_str(), shared.identity_hash);
+        let conferred = entity_protocol::seam_chain_allowed(
+            &verified.capability_hash,
+            &seam_local,
+            |h| {
+                envelope
+                    .included
+                    .get(h)
+                    .cloned()
+                    .or_else(|| shared.content_store.get(h))
+            },
+            &seam_choices,
+        );
+        if !conferred {
+            tracing::warn!(
+                request_id = %verified.request_id,
+                handler = %resolved.pattern,
+                "a declared seam was reached on a chain the operator did not choose —                  refusing (core rev 7 R-3). `elapse` then `discard` raises R past every                  deadline, after which this peer mints and signs nothing"
+            );
+            return build_capability_denied_response(
+                &shared,
+                envelope,
+                &verified.request_id,
+                &verified.author_hash,
+                handler_path,
+                "a `system/validate/*` seam needs a capability from the operator; neither                  the floor nor the `default` policy entry may cover it (core rev 7 R-3)",
+            );
+        }
     }
 
     // Extract bounds from the EXECUTE entity (§5.9)
@@ -4754,7 +5056,29 @@ fn presented_credential_relaxes_peers(
     // same way, so a marker we hold for the target's namespace (V7 §1.4
     // Category A — a mirrored foreign subtree) is the one consulted; the
     // authoritative check still runs at the target on receipt.
-    if entity_protocol::verify_capability_chain(&cap_entity.content_hash, &bundle, target_peer)
+    //
+    // ⚠ **The frame needs the target's identity HASH too now (rev 6 #13),
+    // because M6 is a hash compare.** It is resolved from the bundle the far
+    // side will verify against — the `system/peer` whose derived `peer_id` is
+    // the target's — and **a bundle that carries none fails closed**: the
+    // sentinel below matches no `audience`, so a multi-granter root minted by a
+    // target whose identity we cannot see is refused here. That is the right
+    // direction for this arm, which exists to accept *single-sig*
+    // target-minted credentials; a multi-sig one gets its own check at (c2).
+    let target_identity = bundle
+        .values()
+        .filter(|e| e.entity_type == entity_types::TYPE_PEER)
+        .find(|e| {
+            entity_types::PeerData::from_entity(e)
+                .ok()
+                .and_then(|p| p.canonical_peer_id())
+                .as_deref()
+                == Some(target_peer)
+        })
+        .map(|e| e.content_hash)
+        .unwrap_or_else(entity_hash::Hash::zero);
+    let target_frame = entity_protocol::LocalPeer::new(target_peer, target_identity);
+    if entity_protocol::verify_capability_chain(&cap_entity.content_hash, &bundle, &target_frame)
         .is_err()
     {
         return false;

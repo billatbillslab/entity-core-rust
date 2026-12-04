@@ -2168,8 +2168,74 @@ impl ContinuationHandler {
         // collected by `check_creator_authority` — no third walk needed
         // (PROPOSAL-UNIFIED-CHAIN-WALK-PRIMITIVE §3.2). Caps are content-
         // addressed and `put` is idempotent, so re-persisting is safe.
+        //
+        // ⛔ **The LINKS ALONE ARE NOT ENOUGH ANY MORE `[MUST]`** (S-7 rev 7
+        // R-1; `entity-core-go`'s §4.1, which cost them a gate run).
+        //
+        // A continuation is a **deferred authority**: it is installed now and
+        // its chain is verified on a dispatch that happens much later, outside
+        // any request that carried it. Landed §6.5 bound every inbound
+        // envelope's signatures and `system/peer` entities for any caller, so
+        // CA-12's *"persist the links"* was sufficient by accident — the rest of
+        // the chain was already in the store because **ingestion** put it
+        // there. R-1 makes an inbound EXECUTE's `included` request-scoped, so
+        // the links now persist into a store that holds neither the signatures
+        // that prove them nor the identities that signed them, and the deferred
+        // dispatch fails to verify a chain that was perfectly good at install.
+        //
+        // Persisting them is **this operation's own authorized effect** — the
+        // caller held a capability for `continuation:install` — which is the
+        // carve-out S-7's bound names, not a hole in it. Signatures go through
+        // S-10's one choke point, so they are verified before they bind.
+        let mut chain_keys: Vec<Hash> = Vec::new();
         for cap_entity in auth_result.chain {
+            if let Ok(fields) = entity_capability::CapabilityToken::from_entity(&cap_entity) {
+                chain_keys.push(fields.grantee);
+                match &fields.granter {
+                    entity_capability::Granter::Single(h) => chain_keys.push(*h),
+                    entity_capability::Granter::Multi(m) => {
+                        chain_keys.extend(m.signers.iter().copied())
+                    }
+                }
+            }
+            // Every signature over this link, from whoever signed it. Routed
+            // through `bind_verified_signature` rather than `put` + `set`: the
+            // S-10 rule is *"bind only after it verifies"*, and a sixth way in
+            // is how go's row measured junk displacing a verified binding after
+            // the choke point had landed.
+            let target = cap_entity.content_hash;
+            for candidate in ctx.included.values() {
+                if candidate.entity_type != entity_entity::TYPE_SIGNATURE {
+                    continue;
+                }
+                let Ok(sig) = entity_types::SignatureData::from_entity(candidate) else {
+                    continue;
+                };
+                if sig.target != target {
+                    continue;
+                }
+                let _ = entity_handler::bind_verified_signature(
+                    candidate,
+                    self.content_store.as_ref(),
+                    self.location_index.as_ref(),
+                    |h| {
+                        self.content_store
+                            .get(h)
+                            .or_else(|| ctx.included.get(h).cloned())
+                    },
+                );
+            }
             let _ = self.content_store.put(cap_entity);
+        }
+        // The identities the links and their signatures name. `bind_verified_signature`
+        // resolves a signer through the closure above, so this is what makes the
+        // **later** resolution work — and it is the half go's first fix missed.
+        for key in chain_keys {
+            if let Some(entity) = ctx.included.get(&key) {
+                if entity.entity_type == entity_types::TYPE_PEER && !self.content_store.has(&key) {
+                    let _ = self.content_store.put(entity.clone());
+                }
+            }
         }
 
         // Echo back the bare install path in the result for caller convenience;

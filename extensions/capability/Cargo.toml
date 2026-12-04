@@ -11,6 +11,9 @@ entity-entity.workspace = true
 entity-store.workspace = true
 entity-handler.workspace = true
 entity-capability.workspace = true
+# S-7 rev 7's durable-write bound and its bounded marker cache — the predicate
+# is shared with the dispatcher, so it lives in `core/protocol`, not here.
+entity-protocol.workspace = true
 entity-crypto.workspace = true
 entity-types.workspace = true
 async-trait.workspace = true

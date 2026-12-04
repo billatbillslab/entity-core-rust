@@ -168,8 +168,14 @@ fn revoke_execute(
     env
 }
 
-fn verify(env: &Envelope, local: &str) -> Result<entity_protocol::VerifiedRequest, ProtocolError> {
-    verify_request(env, local)
+/// The verifying peer's frame — peer-id **and** `system/peer` hash (rev 6 #13,
+/// which made a multi-granter `audience` a hash, so M6 is a hash compare).
+fn frame(id: &Id) -> entity_protocol::LocalPeer<'_> {
+    entity_protocol::LocalPeer::new(&id.peer_id, id.hash)
+}
+
+fn verify(env: &Envelope, local: &Id) -> Result<entity_protocol::VerifiedRequest, ProtocolError> {
+    verify_request(env, &frame(local))
 }
 
 // ---------------------------------------------------------------------------
@@ -203,7 +209,7 @@ fn a_granter_revoking_a_link_it_granted_is_authorized_with_no_capability() {
         ],
     );
 
-    let verified = verify(&env, &a.peer_id).expect(
+    let verified = verify(&env, &a).expect(
         "S-7 case (b): B granted this link, so B may revoke it at A with no revoke \
          capability — *it is self-certifying, and a granter can only shrink authority \
          it conferred*",
@@ -250,8 +256,7 @@ fn a_granter_above_the_target_may_revoke_it_too() {
             leaf_sig,
         ],
     );
-    let verified =
-        verify(&env, &a.peer_id).expect("a granter upstream of the target may revoke it");
+    let verified = verify(&env, &a).expect("a granter upstream of the target may revoke it");
     assert!(verified.case_b_revoke);
 }
 
@@ -287,7 +292,7 @@ fn a_granter_may_revoke_an_expired_link() {
             leaf_sig,
         ],
     );
-    let verified = verify(&env, &a.peer_id).expect(
+    let verified = verify(&env, &a).expect(
         "case (b) does not check the target's expiry — the ordinary path's expiry check \
          would refuse this before case (b) could run, which is why the predicate is \
          decided from the request's FORM first",
@@ -345,7 +350,7 @@ fn a_granter_may_revoke_a_link_that_widened_its_parent() {
             leaf_sig,
         ],
     );
-    let verified = verify(&env, &a.peer_id).expect(
+    let verified = verify(&env, &a).expect(
         "Q-32: *by signature and root* is exactly three checks — signature, linkage, \
          root. Attenuation is NOT among them, because refusing to revoke a malformed \
          link is the one outcome that keeps it alive",
@@ -386,7 +391,7 @@ fn a_stranger_who_granted_nothing_falls_through_to_case_a() {
             leaf_sig,
         ],
     );
-    let err = verify(&env, &a.peer_id).expect_err(
+    let err = verify(&env, &a).expect_err(
         "Eve granted no link on this chain, so the case-(b) predicate fails and the \
          request is decided as case (a) — where she is not the grantee either",
     );
@@ -428,7 +433,7 @@ fn a_revoke_whose_capability_is_not_its_target_falls_through_to_case_a() {
             leaf_sig,
         ],
     );
-    let result = verify(&env, &a.peer_id);
+    let result = verify(&env, &a);
     match result {
         Ok(v) => assert!(
             !v.case_b_revoke,
@@ -462,7 +467,7 @@ fn a_holder_revoking_its_own_token_is_case_a_and_still_works() {
         &a.peer_id,
         vec![a.entity.clone(), b.entity.clone(), root.clone(), root_sig],
     );
-    let verified = verify(&env, &a.peer_id)
+    let verified = verify(&env, &a)
         .expect("a holder presenting its own token is authorized by that token's scope");
     assert!(
         !verified.case_b_revoke,
@@ -506,7 +511,7 @@ fn a_forged_ancestor_naming_the_author_as_granter_does_not_pass() {
             eve_sig,
         ],
     );
-    let err = verify(&env, &a.peer_id).expect_err(
+    let err = verify(&env, &a).expect_err(
         "the walk follows `parent` hashes from the target; an unrelated entity in \
          `included` is not on the chain however it is shaped",
     );
@@ -543,7 +548,7 @@ fn a_chain_rooted_at_another_peer_is_not_case_b_here() {
             leaf_sig,
         ],
     );
-    let result = verify(&env, &a.peer_id);
+    let result = verify(&env, &a);
     match result {
         Ok(v) => assert!(
             !v.case_b_revoke,
@@ -560,7 +565,7 @@ fn a_chain_rooted_at_another_peer_is_not_case_b_here() {
 fn multi_root(
     signers: &[&Id],
     threshold: u64,
-    audience: Option<String>,
+    audience: Option<Hash>,
     grantee: &Id,
 ) -> (Entity, Vec<Entity>) {
     let token = CapabilityToken {
@@ -618,11 +623,11 @@ fn a_multi_granter_root_is_valid_only_at_its_audience() {
 
     // Minted for BOB. Alice signed it and is in `signers`, so landed M6 — *is
     // the frame peer among the signers and did it sign* — passes at Alice.
-    let (cap, sigs) = multi_root(&signers, 2, Some(bob.peer_id.clone()), &grantee);
+    let (cap, sigs) = multi_root(&signers, 2, Some(bob.hash), &grantee);
     let included = multi_included(&signers, &grantee, &cap, sigs);
 
     let err =
-        entity_protocol::verify_capability_chain(&cap.content_hash, &included, &alice.peer_id)
+        entity_protocol::verify_capability_chain(&cap.content_hash, &included, &frame(&alice))
             .expect_err(
                 "a K-of-N root names ONE `audience`; at any other peer it is not a root at all. \
              *A group that wants authority at several peers issues one root for each.*",
@@ -632,7 +637,7 @@ fn a_multi_granter_root_is_valid_only_at_its_audience() {
     // Control: at BOB it verifies. Without this the test passes for a verifier
     // that refuses every multi-granter root.
     assert!(
-        entity_protocol::verify_capability_chain(&cap.content_hash, &included, &bob.peer_id)
+        entity_protocol::verify_capability_chain(&cap.content_hash, &included, &frame(&bob))
             .is_ok(),
         "control: the root IS valid at its audience"
     );
@@ -653,7 +658,7 @@ fn a_multi_granter_root_with_no_audience_is_refused() {
     let included = multi_included(&signers, &grantee, &cap, sigs);
 
     let err =
-        entity_protocol::verify_capability_chain(&cap.content_hash, &included, &alice.peer_id)
+        entity_protocol::verify_capability_chain(&cap.content_hash, &included, &frame(&alice))
             .expect_err("`audience` is required (§3.6)");
     assert_eq!(err.wire_status_code(), 403);
 }
@@ -669,12 +674,12 @@ fn a_multi_granter_root_whose_audience_is_not_a_signer_is_refused() {
     let grantee = id(9);
     let signers = [&alice, &bob, &carol];
 
-    let (cap, sigs) = multi_root(&signers, 2, Some(outsider.peer_id.clone()), &grantee);
+    let (cap, sigs) = multi_root(&signers, 2, Some(outsider.hash), &grantee);
     let mut included = multi_included(&signers, &grantee, &cap, sigs);
     included.insert(outsider.hash, outsider.entity.clone());
 
     let err =
-        entity_protocol::verify_capability_chain(&cap.content_hash, &included, &outsider.peer_id)
+        entity_protocol::verify_capability_chain(&cap.content_hash, &included, &frame(&outsider))
             .expect_err("`audience` MUST be a member of `signers`");
     assert_eq!(err.wire_status_code(), 403);
 }
@@ -692,13 +697,13 @@ fn a_root_listing_the_local_peer_but_not_signed_by_it_is_refused() {
     let signers = [&alice, &bob, &carol];
 
     // Minted for alice, but only bob and carol signed.
-    let (cap, mut sigs) = multi_root(&signers, 2, Some(alice.peer_id.clone()), &grantee);
+    let (cap, mut sigs) = multi_root(&signers, 2, Some(alice.hash), &grantee);
     // Drop alice's signature (it is first, matching `signers` order).
     sigs.remove(0);
     let included = multi_included(&signers, &grantee, &cap, sigs);
 
     let err =
-        entity_protocol::verify_capability_chain(&cap.content_hash, &included, &alice.peer_id)
+        entity_protocol::verify_capability_chain(&cap.content_hash, &included, &frame(&alice))
             .expect_err(
                 "the threshold of 2 is met by bob+carol, and `audience` is alice — so a seat \
              checking only those two predicates admits a root alice never signed",

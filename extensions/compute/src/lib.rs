@@ -813,6 +813,32 @@ impl Handler for ComputeHandler {
     fn constraint_keys(&self) -> &[&str] {
         &["system/compute"]
     }
+
+    /// ⛔ **S-13 rev 6 — fail-closed INSIDE `system/compute` `[MUST]`.**
+    ///
+    /// The value is a **map**, so it is a container. This handler enforces
+    /// `max_compute_operations` and `max_compute_depth`
+    /// (`compute_limits_from_constraints`) and nothing else; a third field
+    /// makes the entry unreadable here rather than being ignored.
+    ///
+    /// ⚠ **`EXTENSION-COMPUTE`'s own *Forward compatibility* paragraph states
+    /// the rule S-13 REPLACES** (ignore what you do not know), so a seat that
+    /// read the companion and not the core item fails open here by following
+    /// its documentation. Rev 6 §12.2 #12 names that passage for the fold.
+    fn constraint_value_understood(&self, key: &str, value: &ciborium::Value) -> bool {
+        if key != "system/compute" {
+            return true;
+        }
+        let Some(map) = value.as_map() else {
+            return false;
+        };
+        map.iter().all(|(k, _)| {
+            matches!(
+                k.as_text(),
+                Some("max_compute_operations") | Some("max_compute_depth")
+            )
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------

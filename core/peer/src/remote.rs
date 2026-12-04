@@ -2506,10 +2506,9 @@ pub(crate) fn build_reentry_grant_envelope(
     active_format: u8,
     grants: Vec<entity_capability::GrantEntry>,
 ) -> Result<Envelope, PeerError> {
-    let now_ms = web_time::SystemTime::now()
-        .duration_since(web_time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
+    // `F`, through the declared seam, because that is the clock this token's
+    // validity is judged on (S-8; go's trap T-1).
+    let now_ms = entity_capability::wall_clock_ms();
     // §4.5a item 1a — floor, not `active_format`. `active_format` still governs
     // the cap-token entity built just below (item 1); only the identity is
     // excepted.
@@ -2522,7 +2521,13 @@ pub(crate) fn build_reentry_grant_envelope(
         grantee: grantee_hash,
         parent: None,
         created_at: now_ms,
-        expires_at: None,
+        // ⛔ **The §6.5 (b) reciprocal mint is a capability THE HANDSHAKE MINTS,
+        // so it expires too `[MUST]`** (S-7 rev 9). It is the same grant
+        // `assemble_inbound_grants` would issue this counterpart on an inbound
+        // dial — *"posture, not direction"* (K-18) — so a lifetime rule that
+        // reached only the responder's mint would leave the dialer's half of the
+        // very same authority non-expiring.
+        expires_at: Some(now_ms + entity_capability::HANDSHAKE_TOKEN_TTL_MS),
         not_before: None,
         delegation_caveats: None,
     };

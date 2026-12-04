@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use entity_entity::Entity;
 use entity_handler::{
     ExecuteOptions, Handler, HandlerContext, HandlerError, HandlerResult, STATUS_BAD_GATEWAY,
-    STATUS_BAD_REQUEST, STATUS_CONFLICT, STATUS_INTERNAL_ERROR, STATUS_NOT_FOUND,
+    STATUS_BAD_REQUEST, STATUS_CONFLICT, STATUS_FORBIDDEN, STATUS_INTERNAL_ERROR, STATUS_NOT_FOUND,
     STATUS_NOT_SUPPORTED, STATUS_OK,
 };
 use entity_hash::Hash;
@@ -1854,6 +1854,17 @@ impl RevisionHandler {
         let del_ctx = ExecutionContext::default();
         for path in &merge_result.deletions {
             let full_path = format!("{}{}", self.qualify_tree_prefix(&prefix), path);
+            // ⚠ **A revision operation's SECOND write path, which
+            // `apply_snapshot_diff`'s exclusion does not reach.** Each of these
+            // operations applies its diff and then unbinds its deletion set
+            // separately; routing only the first through S-7 rev 6 (#10) would
+            // leave an unbind of a marker, a withdrawal or a signature slot
+            // live. *"A routed pointer is a starting point, not the boundary"* —
+            // the boundary is **every write the operation makes**, and there
+            // are three of these loops (merge, cherry-pick, revert).
+            if entity_hash::path_is_revision_reserved(&full_path) {
+                continue;
+            }
             let (_removed, cascade) = self
                 .location_index
                 .remove_with_context(&full_path, del_ctx.clone());
@@ -1921,6 +1932,24 @@ impl RevisionHandler {
         }
 
         let full_path = format!("{}{}", self.qualify_tree_prefix(&prefix), path);
+
+        // ⛔ **`resolve` is not one of the three operations rev 6 (#10) names,
+        // and it is guarded anyway.** A merge that excludes a reserved subtree
+        // can still have *recorded a conflict* at one, and `resolve` then binds
+        // a caller-chosen hash there — which is the displacement of a verified
+        // signature slot S-10 forbids outright, arrived at by a second hop.
+        // The normative sentence is S-10's *"a verified binding is never
+        // displaced"*, which is total; closing only the three named operations
+        // would leave the defect in the tree and the rule looking enforced.
+        if entity_hash::path_is_revision_reserved(&full_path) {
+            return Ok(error_result(
+                STATUS_FORBIDDEN,
+                "permission_denied",
+                "the path is in a reserved subtree — a marker, a withdrawal, a peer \
+                 revocation, a succession, a held group or a signature slot is a \
+                 statement, and no revision operation delivers one (S-7 rev 6, S-10)",
+            ));
+        }
 
         if let Some(hash) = resolved_hash {
             // R2: verify resolved entity exists in content store
@@ -2187,6 +2216,17 @@ impl RevisionHandler {
         let del_ctx = ExecutionContext::default();
         for path in &merge_result.deletions {
             let full_path = format!("{}{}", self.qualify_tree_prefix(&prefix), path);
+            // ⚠ **A revision operation's SECOND write path, which
+            // `apply_snapshot_diff`'s exclusion does not reach.** Each of these
+            // operations applies its diff and then unbinds its deletion set
+            // separately; routing only the first through S-7 rev 6 (#10) would
+            // leave an unbind of a marker, a withdrawal or a signature slot
+            // live. *"A routed pointer is a starting point, not the boundary"* —
+            // the boundary is **every write the operation makes**, and there
+            // are three of these loops (merge, cherry-pick, revert).
+            if entity_hash::path_is_revision_reserved(&full_path) {
+                continue;
+            }
             let (_removed, cascade) = self
                 .location_index
                 .remove_with_context(&full_path, del_ctx.clone());
@@ -2380,6 +2420,17 @@ impl RevisionHandler {
         let del_ctx = ExecutionContext::default();
         for path in &merge_result.deletions {
             let full_path = format!("{}{}", self.qualify_tree_prefix(&prefix), path);
+            // ⚠ **A revision operation's SECOND write path, which
+            // `apply_snapshot_diff`'s exclusion does not reach.** Each of these
+            // operations applies its diff and then unbinds its deletion set
+            // separately; routing only the first through S-7 rev 6 (#10) would
+            // leave an unbind of a marker, a withdrawal or a signature slot
+            // live. *"A routed pointer is a starting point, not the boundary"* —
+            // the boundary is **every write the operation makes**, and there
+            // are three of these loops (merge, cherry-pick, revert).
+            if entity_hash::path_is_revision_reserved(&full_path) {
+                continue;
+            }
             let (_removed, cascade) = self
                 .location_index
                 .remove_with_context(&full_path, del_ctx.clone());
@@ -3378,22 +3429,55 @@ impl RevisionHandler {
         // contains marker entities.
         let marker_hash = entity_entity::canonical_deletion_marker_hash();
 
+        // ⛔ **S-7 rev 6 (#10): a revision operation LEAVES every reserved
+        // subtree as it is, in BOTH directions `[MUST]`.**
+        //
+        // *"A revision snapshot is not a delivery path for a statement."* A
+        // marker, a withdrawal, a peer revocation, a succession, a group the
+        // operator bound and a **verified signature slot** are each a statement
+        // someone made, not state a branch carries — so neither loop below may
+        // touch one: not the remove loop (a checkout to a version predating a
+        // revocation would unbind the marker and resurrect what it revoked),
+        // and not the set loop (a checkout to an older version would restore an
+        // older signature slot, **displacing a verified binding**, which S-10
+        // forbids outright).
+        //
+        // ⚠ **This was OUR A-1 ask, and arch ruled against the narrower
+        // reading we offered.** We asked whether routing these writes through
+        // the tree handler — which already enforces the grow-only reservation —
+        // would suffice. It would not: a **merge** through the tree handler
+        // binds the *other branch's* signatures, and two peers then hold
+        // different slots after the same merge. The exclusion has to be here,
+        // at the operation, not at the write primitive.
+        // ⚠ **The test runs on the QUALIFIED path, never the relative one.**
+        // These keys are relative to `prefix`, so a snapshot taken at prefix
+        // `system/capability/` has the key `revocations/{hex}` — which does not
+        // contain `system/capability/revocations/` and would sail through a
+        // relative test. Qualifying first is what makes the exclusion total
+        // over the prefix a caller may choose.
+        let reserved =
+            |rel: &str| entity_hash::path_is_revision_reserved(&format!("{}{}", tree_prefix, rel));
+
         // Remove paths not in target, plus paths whose target binding
         // is the canonical deletion marker.
         for rel_path in current.keys() {
+            let full_path = format!("{}{}", tree_prefix, rel_path);
+            if entity_hash::path_is_revision_reserved(&full_path) {
+                continue;
+            }
             let should_remove =
                 !target.contains_key(rel_path) || target.get(rel_path) == Some(&marker_hash);
             if should_remove {
-                let full_path = format!("{}{}", tree_prefix, rel_path);
                 let (_removed, cascade) = self
                     .location_index
                     .remove_with_context(&full_path, ctx.clone());
                 collect_cascade_warnings(&cascade, &full_path, &mut warnings)?;
             }
         }
-        // Set/update paths in target — skip deletion markers (handled above).
+        // Set/update paths in target — skip deletion markers (handled above)
+        // and every reserved subtree (see the note on the remove loop).
         for (rel_path, hash) in target {
-            if *hash == marker_hash {
+            if *hash == marker_hash || reserved(rel_path) {
                 continue;
             }
             let full_path = format!("{}{}", tree_prefix, rel_path);

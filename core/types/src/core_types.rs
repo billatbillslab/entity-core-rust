@@ -292,6 +292,14 @@ fn system_protocol_error() -> TypeDefinition {
         // receiver-side `rejected` chain-error marker on a 403 cap-rejection.
         // Additive; envelopes without it stay valid.
         .field("rejected_marker", opt("system/hash"))
+        // ⛔ **S-5 rev 6 (#1) — the two values a `stale_request` carries, in
+        // MILLISECONDS since the Unix epoch.** `now` is the receiver's `F` when
+        // it refused and is on **every** `401 stale_request`; `bound` is the
+        // lifetime bound that applied and is present **only** on a refusal for
+        // lifetime. So a sender tells the two refusals apart by `bound`'s
+        // presence — which is the whole reason they are two fields and not one.
+        .field("now", opt("primitive/uint"))
+        .field("bound", opt("primitive/uint"))
         .build()
 }
 
@@ -396,7 +404,56 @@ fn system_capability_multi_granter() -> TypeDefinition {
         // (`multisig.audience_absent_rejected` measured `200`). Nothing may
         // read the absent case as *valid anywhere*, which is exactly what
         // landed §5.5 did.
-        .field("audience", t("system/peer-id"))
+        //
+        // ⛔ **`system/hash`, not `system/peer-id` (rev 6, our own A-4).** It is
+        // the `system/peer` **entity hash** of the one peer at which the root is
+        // valid. Revision 4 typed it `system/peer-id`, which made the *"MUST be
+        // a member of `signers`"* check impossible to run where it belongs:
+        // `signers` are hashes, so comparing them against a peer-id needs each
+        // signer's public key, and **a listed signer that has not signed
+        // supplies none**. As a hash it is a byte compare, so it moves into
+        // `MultiGranter::validate` and M6 becomes *"`audience` is the content
+        // hash of the local peer's `system/peer`"*.
+        //
+        // ✅ **The held-group contradiction is CLOSED by rev 8 R-e** — the one
+        // this repo routed as `ARCH-A1` and go routed in its `-08-a` §0. A held
+        // group was *"the existing type with `audience` absent"*, which
+        // contradicted this `required` declaration, so all three seats kept the
+        // declaration and added a separate audience-absent predicate: two types
+        // under one name. A group is now
+        // [`crate::TYPE_CAP_MULTI_GRANTER_GROUP`], `{signers, threshold}`, and
+        // this type stays exactly as it was — a **root's** granter, `audience`
+        // required.
+        .field("audience", t("system/hash"))
+        .build()
+}
+
+/// ⛔ **`system/capability/multi-granter-group` — a group this peer holds (rev
+/// 8 R-e) `[MUST]`.**
+///
+/// ```text
+/// system/capability/multi-granter-group := {
+///   fields: {
+///     signers:   {array_of: {type_ref: "system/hash"}}   ; sorted bytewise ascending, distinct
+///     threshold: {type_ref: "primitive/uint"}
+///   }
+/// }
+/// ```
+///
+/// Bound only at `system/capability/multi-granters/{hex(its content hash)}`, by
+/// the operator. It is the sole referent of *"a group definition the local peer
+/// holds"* (S-11 (1), (3)) — the thing that keeps a withdrawal from being one
+/// durable write per fresh identity — and under rev 9 it is also S-9's
+/// configuration tier: a constituent whose group this peer holds has its key
+/// revocation **bound and permanent**, never left to the evictable cache.
+///
+/// ⚠ **No `audience` field at all.** That is the point of the new type: one
+/// group serves many roots, and the field that varies per root cannot be in the
+/// bytes the group's hash is computed over.
+fn system_capability_multi_granter_group() -> TypeDefinition {
+    TypeDefBuilder::new("system/capability/multi-granter-group")
+        .field("signers", arr(t("system/hash")))
+        .field("threshold", t("primitive/uint"))
         .build()
 }
 
@@ -412,10 +469,32 @@ fn system_capability_revocation() -> TypeDefinition {
     // `system/capability/revocations/{cap_hash_hex}`. `revoked_at` is the
     // handler-set wall-clock millis since Unix epoch; caller-supplied
     // values MUST be ignored (V7 §6.2 cross-cutting timestamp convention).
+    //
+    // ⛔ **Two fields the declaration was missing while the handler wrote
+    // them** (S-7 rev 5: `expires_at`, `revoked_by`).
+    // `build_revocation_entity` has emitted `revoked_by` and `expires_at` since
+    // the rev-5 build, so the served type definition under-described the entity
+    // this peer binds — a `type:get` consumer validating a marker we wrote
+    // against the type we publish would have called our own marker malformed.
+    // The gap was invisible here because nothing validates an entity against a
+    // served definition at this seat.
+    //
+    // ⛔ **`charged_to` is GONE with the quota it served** (rev 9 §15; §5's
+    // removal rule). It carried *whose count a case-(b) marker spent* so the
+    // count could be rebuilt from the subtree after a restart. There is no
+    // count: *"every record lives only as long as what it records"*, and this
+    // marker's `expires_at` is that lifetime.
+    //
+    // **`revoked_by` is REQUIRED** (rev 8 R-h). py's premise — that a peer's own
+    // markers have no caller to name — is answered by naming the peer: *"this
+    // peer is the revoker of what it revokes on its own decision"*
+    // (`EXTENSION-ROLE`'s unassign, `EXTENSION-IDENTITY`'s cascade).
     TypeDefBuilder::new("system/capability/revocation")
         .field("token", t("system/hash"))
         .field("reason", opt("primitive/string"))
         .field("revoked_at", t("primitive/uint"))
+        .field("expires_at", opt("primitive/uint"))
+        .field("revoked_by", t("system/hash"))
         .build()
 }
 
@@ -439,6 +518,27 @@ fn system_capability_withdrawal() -> TypeDefinition {
         .field("signer", t("system/hash"))
         .field("revoked_at", t("primitive/uint"))
         .field("expires_at", opt("primitive/uint"))
+        // `charged_to` is gone with the quota (rev 9 §15): a withdrawal's
+        // lifetime is its root's, which `expires_at` carries.
+        .build()
+}
+
+/// `system/capability/revoke-result` — what `revoke` answers (S-7 rev 7, G-3).
+///
+/// Landed §3.6 typed `revoke`'s input and nothing it returned, and the peer
+/// decides **which record a revoke writes** (case (a) or (b), a marker or a
+/// withdrawal) and **where**. A case-(b) revoker typically holds no read on
+/// `system/capability/`, so without this it cannot learn either.
+///
+/// `cached: true` is the **lifetime-not-known-here** answer (rev 9): the revoke
+/// was accepted `200` and takes effect, and the record is held in the bounded
+/// cache rather than bound, because *"a record of unknown lifetime would be a
+/// record that never expires"*. The revoker's remedy is to present the chain.
+fn system_capability_revoke_result() -> TypeDefinition {
+    TypeDefBuilder::new("system/capability/revoke-result")
+        .field("path", opt("primitive/string"))
+        .field("record", opt("system/hash"))
+        .field("cached", t("primitive/bool"))
         .build()
 }
 
@@ -2704,10 +2804,12 @@ pub fn all_core_types() -> Vec<TypeDefinition> {
         system_capability_delegation_caveats(),
         system_capability_token(),
         system_capability_multi_granter(),
+        system_capability_multi_granter_group(),
         system_capability_request(),
         system_capability_revocation(),
         system_capability_withdrawal(),
         system_capability_revoke_request(),
+        system_capability_revoke_result(),
         system_capability_delegate_request(),
         system_capability_policy_entry(),
         system_capability_grant(),

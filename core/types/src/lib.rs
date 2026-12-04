@@ -62,10 +62,30 @@ pub const TYPE_CAP_REVOCATION: &str = "system/capability/revocation";
 /// differently and a `system/capability/revocation` is never written at a
 /// withdrawal path.
 pub const TYPE_CAP_WITHDRAWAL: &str = "system/capability/withdrawal";
-/// Multi-sig granter helper (PROPOSAL-MULTISIG-CORE-PRIMITIVE §M2).
+/// Multi-sig granter helper (PROPOSAL-MULTISIG-CORE-PRIMITIVE §M2) — a
+/// **root's** granter: `{signers, threshold, audience}`, `audience` required.
 pub const TYPE_CAP_MULTI_GRANTER: &str = "system/capability/multi-granter";
+/// ⛔ **A GROUP THIS PEER HOLDS — its own type (rev 8 R-e) `[MUST]`.**
+///
+/// `{signers, threshold}`, `signers` sorted bytewise ascending, bound only at
+/// `system/capability/multi-granters/{hex(its content hash)}`.
+///
+/// ⚠ **"The existing type" was two types under one name**, and all three seats
+/// worked around it identically: rev 4 made `audience` **required** on
+/// [`TYPE_CAP_MULTI_GRANTER`], so a peer validating the operator's bound group
+/// against its own served type definition called it malformed, and a group
+/// carrying an `audience` hashes differently from the one a root's signers
+/// compute. *"A group is not a granter, and the type string inside the hashed
+/// bytes now says so: no root's granter can be read as a group, and no group as
+/// a granter."* This closes the contradiction this repo routed as `ARCH-A1`.
+pub const TYPE_CAP_MULTI_GRANTER_GROUP: &str = "system/capability/multi-granter-group";
 /// Input to `system/capability:revoke` (V7 §3.6, §6.2).
 pub const TYPE_CAP_REVOKE_REQUEST: &str = "system/capability/revoke-request";
+/// ⛔ **What `revoke` ANSWERS (S-7 rev 7, G-3).** The peer decides which record
+/// a revoke writes — case (a) or (b), a marker or a withdrawal — and whom it
+/// charges, and a case-(b) revoker typically holds no read on
+/// `system/capability/`, so the result is the only way it learns either.
+pub const TYPE_CAP_REVOKE_RESULT: &str = "system/capability/revoke-result";
 /// Input to `system/capability:delegate` (V7 §3.6, §6.2).
 pub const TYPE_CAP_DELEGATE_REQUEST: &str = "system/capability/delegate-request";
 /// Persisted policy entry written by `system/capability:configure`

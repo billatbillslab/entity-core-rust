@@ -32,6 +32,17 @@ pub trait IncludedLookup: Send + Sync {
     /// signature ingest binds anything — see
     /// [`entity_protocol::RevocationView::signature_for`].
     fn find_signature(&self, target: &Hash, signer: &Hash) -> Option<Entity>;
+
+    /// Every entity in this set, for the one consumer that has to **scan**
+    /// rather than look up: S-9's second retention tier asks whether *any* chain
+    /// this envelope carries is rooted here and names the revoked key (rev 9),
+    /// and the revocation does not say which link that would be.
+    ///
+    /// ⚠ **Required, not defaulted.** A default returning nothing would make a
+    /// map that forgot to implement it read exactly like an envelope carrying no
+    /// chain — and the consequence is a revocation silently cached instead of
+    /// bound, which an eviction then undoes.
+    fn entities(&self) -> Vec<Entity>;
 }
 
 impl IncludedLookup for BTreeMap<Hash, Entity> {
@@ -40,6 +51,9 @@ impl IncludedLookup for BTreeMap<Hash, Entity> {
     }
     fn find_signature(&self, target: &Hash, signer: &Hash) -> Option<Entity> {
         entity_entity::find_signature_by_signer(self.values(), target, signer).cloned()
+    }
+    fn entities(&self) -> Vec<Entity> {
+        self.values().cloned().collect()
     }
 }
 
@@ -50,6 +64,9 @@ impl IncludedLookup for HashMap<Hash, Entity> {
     fn find_signature(&self, target: &Hash, signer: &Hash) -> Option<Entity> {
         entity_entity::find_signature_by_signer(self.values(), target, signer).cloned()
     }
+    fn entities(&self) -> Vec<Entity> {
+        self.values().cloned().collect()
+    }
 }
 
 /// S-9 §7.7 — **the bounded cache of revocations for keys this peer does not
@@ -57,28 +74,31 @@ impl IncludedLookup for HashMap<Hash, Entity> {
 ///
 /// ⛔ **Binding every revocation it receives is an unbounded store any free
 /// identity can grow: open a session, revoke itself, repeat.** Identities are
-/// free (§1.12 A3), so S-9 splits retention by *the authority the key holds
-/// here*:
+/// free (§1.12 A3), so S-9 splits retention by **what the revocation cancels
+/// here** (rev 9):
 ///
-/// - **durable authority** (named in a policy or deny entry, holds or granted a
-///   stored link with no `expires_at`, or signed a statement whose S-10 floor
-///   we keep) → bound in the grow-only subtree, permanent;
-/// - **authority that expires** (a stored link with `expires_at`, or the
-///   revocation arrives beside a chain rooted here that names the key) → bound,
-///   removable once `D ≥` that authority's end `+ S_MAX`;
-/// - **only the floor, a session, or a record** → **this cache**.
+/// - **configuration** — a policy entry, a deny entry, **a held group**, or
+///   **any entry an extension keys by a party** (a role assignment) → bound in
+///   the grow-only subtree, **permanent**: the operator's configuration is what
+///   makes the key's authority durable here, so it is what makes the revocation
+///   durable;
+/// - **a chain** rooted here that verifies and names the key → bound, removable
+///   once `D ≥` that chain's latest `expires_at` `+ S_MAX`. **Every
+///   handshake-minted chain expires** (S-7 rev 9), so this tier is bounded by
+///   lifetimes, as markers are;
+/// - **otherwise** — a key this peer holds nothing from → **this cache**.
 ///
-/// ⚠ **"Known" must NOT mean "its `system/peer` is in my store."** Envelope
-/// ingest stores every included identity (ours does, `ingest.rs` phase 1), so
-/// that test lets any caller make its own fresh key known and fill the subtree.
-/// Revision 5 withdrew *"a live session"* and *"a live record"* for the same
-/// reason. What counts is a policy entry, a deny entry, or a stored link.
+/// ⚠ **"Known" must NOT mean "its `system/peer` is in my store."** That test
+/// lets any caller make its own fresh key known and fill the subtree. Revision
+/// 5 withdrew *"a live session"* and *"a live record"* for the same reason —
+/// and rev 9 makes the premise moot for an inbound EXECUTE anyway, since
+/// carriage persists nothing.
 ///
 /// **Dropping an entry loses nothing a fresh identity could not already have
-/// here** — and that sentence is true only of this case, which is why the
-/// split exists at all. A floor-minted capability SHOULD carry `expires_at`
-/// (S-9), so an eviction exposes only what a fresh identity holds, and only
-/// until then.
+/// here** — and that sentence is true only of the third case, which is why the
+/// split exists at all. Every capability the handshake mints carries
+/// `expires_at` (S-7 rev 9), so an eviction exposes only what a fresh identity
+/// holds, and only until then.
 #[derive(Debug)]
 pub struct BoundedRevocationCache {
     /// Declared size (S-9: *"a bounded cache of declared size"*).
@@ -147,10 +167,21 @@ impl BoundedRevocationCache {
 /// frame can be walked.
 pub struct PeerRevocationView<'a> {
     local_peer_id: &'a str,
+    /// This peer's own `system/peer` content hash, when the call site has it.
+    ///
+    /// ⚠ **`None` disables S-9's chain tier, and nothing else.** A
+    /// multi-granter root is rooted here only when its `audience` **is** this
+    /// hash (§5.5 M6), so a view without it cannot answer *"is this chain rooted
+    /// here"* for that shape — and guessing (a zero hash, a re-derivation from
+    /// the peer-id) is the unsound approximation `LocalPeer` exists to refuse.
+    local_identity: Option<Hash>,
     content_store: &'a dyn ContentStore,
     location_index: &'a dyn LocationIndex,
     included: Option<&'a (dyn IncludedLookup + 'a)>,
     cache: Option<&'a BoundedRevocationCache>,
+    /// rev 7 R-2 — markers from floor-rooted case-(b) revokes, which are held
+    /// rather than bound. Read by `marker_exists`, so the revoke takes effect.
+    marker_cache: Option<&'a entity_protocol::BoundedMarkerCache>,
     /// Entities the caller holds that are in neither place yet — a §7a.2a
     /// in-band presented capability, which is in the store under no hash until
     /// it is folded in. Without it `is_revoked` fails closed on an unwalkable
@@ -166,12 +197,20 @@ impl<'a> PeerRevocationView<'a> {
     ) -> Self {
         Self {
             local_peer_id,
+            local_identity: None,
             content_store,
             location_index,
             included: None,
             cache: None,
+            marker_cache: None,
             extra: Vec::new(),
         }
+    }
+
+    /// Carry this peer's own identity hash, which S-9's chain tier needs.
+    pub fn with_identity(mut self, identity: Hash) -> Self {
+        self.local_identity = Some(identity);
+        self
     }
 
     pub fn with_included(mut self, included: &'a (dyn IncludedLookup + 'a)) -> Self {
@@ -181,6 +220,12 @@ impl<'a> PeerRevocationView<'a> {
 
     pub fn with_cache(mut self, cache: &'a BoundedRevocationCache) -> Self {
         self.cache = Some(cache);
+        self
+    }
+
+    /// rev 7 R-2 — the held markers a floor-rooted case-(b) revoke produced.
+    pub fn with_marker_cache(mut self, cache: &'a entity_protocol::BoundedMarkerCache) -> Self {
+        self.marker_cache = Some(cache);
         self
     }
 
@@ -242,6 +287,24 @@ impl RevocationView for PeerRevocationView<'_> {
         // The durable subtrees, via the one implementation of the rule.
         RevocationView::key_revoked_durable(self, peer_entity)
     }
+
+    /// The trait default **widened by the marker cache** (rev 7 R-2), exactly
+    /// as `key_revoked` is widened by S-9's.
+    ///
+    /// ⚠ **Without this override the floor-rooted revoke is a no-op that
+    /// answers `200`.** The ruling's sentence is *"held in a bounded cache …
+    /// **consulted wherever the marker subtree is**"*, and `is_revoked`'s walk
+    /// is the only place that consults it. A seat that builds the cache and not
+    /// this read has an accepted revoke that revokes nothing — the same shape
+    /// as S-7's unbind-without-a-marker, which every role test stayed green on.
+    fn marker_exists(&self, link: &Hash) -> bool {
+        if let Some(cache) = self.marker_cache {
+            if cache.contains(link) {
+                return true;
+            }
+        }
+        RevocationView::marker_exists_durable(self, link)
+    }
 }
 
 /// A view over an `Arc`-held store, for the sites that do not have borrows to
@@ -251,6 +314,10 @@ pub struct OwnedRevocationView {
     pub content_store: Arc<dyn ContentStore>,
     pub location_index: Arc<dyn LocationIndex>,
     pub cache: Arc<BoundedRevocationCache>,
+    /// rev 7 R-2's held markers. **Required, not `Option`** — the two views
+    /// answer the same question and a view that silently skipped the cache
+    /// would report a revoked link as live at whichever site used it.
+    pub marker_cache: Arc<entity_protocol::BoundedMarkerCache>,
 }
 
 impl RevocationView for OwnedRevocationView {
@@ -268,6 +335,10 @@ impl RevocationView for OwnedRevocationView {
 
     fn key_revoked(&self, peer_entity: &Hash) -> bool {
         self.cache.contains(peer_entity) || RevocationView::key_revoked_durable(self, peer_entity)
+    }
+
+    fn marker_exists(&self, link: &Hash) -> bool {
+        self.marker_cache.contains(link) || RevocationView::marker_exists_durable(self, link)
     }
 }
 
@@ -326,11 +397,13 @@ pub const TYPE_PEER_REVOCATION: &str = "system/peer/revocation";
 /// Where a verified carried revocation was put.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RevocationRetention {
-    /// Bound in the grow-only subtree — the key holds **durable authority**
-    /// here (a policy or deny entry, or a stored link).
+    /// Bound in the grow-only subtree — **this peer holds something the
+    /// revocation cancels** (rev 9's first two tiers: this peer's own
+    /// configuration names the key, or a chain rooted here names it).
     Bound,
-    /// Held in the bounded cache — the key has **only** what any fresh
-    /// identity gets.
+    /// Held in the bounded cache — **a key this peer holds nothing from.**
+    /// *"Dropping it loses nothing a fresh identity could not already have
+    /// here, and that sentence is true only of this case."*
     Cached,
     /// Already known; nothing changed.
     AlreadyKnown,
@@ -393,7 +466,7 @@ pub fn accept_carried_peer_revocation(
     let Ok(peer_data) = entity_types::PeerData::from_entity(&identity) else {
         return RevocationRetention::Refused;
     };
-    let Some(sig) = find_self_signature(revocation, &peer, view) else {
+    let Some((sig, sig_entity)) = find_self_signature(revocation, &peer, view) else {
         return RevocationRetention::Refused;
     };
     if !entity_handler::signature_verifies(&peer_data, &sig) {
@@ -405,8 +478,28 @@ pub fn accept_carried_peer_revocation(
     }
 
     // (b) The retention split.
-    if key_holds_durable_authority(&peer, view, location_index) {
+    if key_holds_authority_here(&peer, view, content_store, location_index) {
         let path = entity_hash::peer_revocation_path(view.local_peer_id(), &peer);
+        // ⛔ **A revocation this peer KEEPS must stay verifiable, so keeping it
+        // keeps its signature and its key `[MUST]`** (S-9; rev 9 made this load-
+        // bearing). Until rev 9, §6.5's ingest had already persisted both — the
+        // signature at the signer's §3.5 slot, the identity in the store — so
+        // binding the revocation alone happened to leave a complete record.
+        // **Carriage now persists nothing**, so a bind here that kept only the
+        // revocation would leave a permanent statement whose signature exists
+        // nowhere: unverifiable at the next restart, and indistinguishable from
+        // one nobody signed. This is the operation's own effect, not carriage.
+        let _ = content_store.put(identity.clone());
+        let _ = entity_handler::bind_verified_signature(
+            &sig_entity,
+            content_store,
+            location_index,
+            |h| {
+                content_store
+                    .get(h)
+                    .or_else(|| (h == &peer).then(|| identity.clone()))
+            },
+        );
         if content_store.put(revocation.clone()).is_ok() {
             location_index.set(&path, revocation.content_hash);
             return RevocationRetention::Bound;
@@ -420,19 +513,50 @@ pub fn accept_carried_peer_revocation(
     RevocationRetention::Cached
 }
 
-/// Does this key hold authority here that a revocation needs to cancel
-/// durably? (S-9's first two retention classes.)
+/// ⛔ **S-9 rev 9 — does this peer hold anything the revocation CANCELS?**
 ///
-/// ⚠ **Each of the three tests is a thing an attacker cannot manufacture for
-/// a key it controls**, which is the property the whole split rests on:
-/// a policy entry and a deny entry are the operator's writes, and a stored
-/// capability link was granted by this peer or presented on a chain rooted
-/// here. Adding a fourth test keyed on anything a caller supplies — *"its
-/// identity is in my store"*, *"it has a live session"*, *"it has a record"* —
-/// reopens the unbounded store, and revision 5 withdrew exactly the last two.
-fn key_holds_durable_authority(
+/// > *"What the peer keeps is decided by **what the revocation cancels here**,
+/// > because a revocation exists to cancel authority:*
+/// > - *Configuration — this peer's own configuration names the key: a policy
+/// >   entry, a deny entry, **a held group**, or **any entry an extension keys
+/// >   by a party, such as a role assignment**. … permanent.*
+/// > - *A chain — the revocation arrives beside a chain rooted at this peer that
+/// >   verifies here and names the key. … Every handshake-minted chain expires
+/// >   (S-7), so this tier is bounded by lifetimes, as markers are.*
+/// > - *Otherwise — a key this peer holds nothing from: the bounded cache."*
+///
+/// ⚠ **Two tiers that were missing here, and each is fail-OPEN when it is**
+/// (go's trap T-4, which it hit at its own seat):
+///
+/// - **a held group.** A constituent of a group this peer holds is a signer on
+///   every root of that group; its revocation evicted from the cache makes those
+///   signatures count again;
+/// - **a role assignment** — and more generally *any* party-keyed extension
+///   configuration. A role-holding key whose revocation is cached **gets its
+///   role back on eviction.** Extensions register through
+///   [`register_party_config`], because core cannot import an extension.
+///
+/// ⭐ **And one this seat adds on go's R9-1, which arch has not ruled**: a key
+/// with a **statement bound here** (a signature at its invariant pointer). Rev 9
+/// binds the verified signatures an operation's `included` carries over the
+/// entity it binds, and such a statement *"goes on counting (§7.8 (a))"* until
+/// its key is revoked — so a cached revocation evicted lets the bound statement
+/// count again, which is **not** *"nothing a fresh identity could not already
+/// have here"*. Routed; go binds it too, so the cohort agrees either way.
+///
+/// ⚠ **The stored-link scan is KEPT, and it is a deliberate superset of rev 9's
+/// text.** Rev 9's configuration tier names a policy entry, a deny entry, a held
+/// group and extension party-keys; it does not name
+/// `system/capability/grants/{pattern}`, which rev 8 removed as a *retention*
+/// criterion (*"where a capability is stored is no longer a criterion"*). Both
+/// seats kept it (`KeyHoldsAuthority` at go): binding is the fail-**safe**
+/// direction, an entry there is the operator's own write, and dropping it would
+/// let a flood of the cache revive a delegated key the operator had bound. Named
+/// in the packet as a question rather than quietly diverging.
+fn key_holds_authority_here(
     peer: &Hash,
     view: &PeerRevocationView<'_>,
+    content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
 ) -> bool {
     use entity_protocol::RevocationView;
@@ -453,9 +577,46 @@ fn key_holds_durable_authority(
     {
         return true;
     }
-    // A stored capability link this key holds or granted. Scanning the grants
-    // subtree is the shape available here; a peer that issues many should keep
-    // a reverse index.
+    // A held group naming it as a constituent (rev 9).
+    let groups = format!("/{pid}/{}", entity_hash::MULTI_GRANTERS_PREFIX);
+    if location_index.list(&groups).into_iter().any(|entry| {
+        content_store
+            .get(&entry.hash)
+            .filter(|e| e.entity_type == entity_types::TYPE_CAP_MULTI_GRANTER_GROUP)
+            .and_then(|e| {
+                ciborium::de::from_reader::<ciborium::Value, _>(e.data.as_slice())
+                    .ok()
+                    .and_then(|v| entity_capability::decode_granter(&v).ok())
+            })
+            .is_some_and(|g| match g {
+                entity_capability::Granter::Multi(m) => m.signers.contains(peer),
+                entity_capability::Granter::Single(_) => false,
+            })
+    }) {
+        return true;
+    }
+    // Any entry an extension keys by this party — a role assignment, above all.
+    if party_config_names(location_index, peer) {
+        return true;
+    }
+    // ⛔ **Rev 9's second tier: a chain this envelope carries, rooted here, that
+    // names the key.** *"It is bound, and MAY be removed once `D ≥` that
+    // chain's latest `expires_at` + `S_MAX`. Every handshake-minted chain
+    // expires (S-7), so this tier is bounded by lifetimes, as markers are."*
+    //
+    // ⚠ **This is the owner's remedy for a delegated key** — *"deliver the
+    // revocation with the chain"* — and without it a delegated key's revocation
+    // goes to the evictable cache, so flooding the cache revives the delegation.
+    // Rev 5 added the arm and rev 7 narrowed it to chains rooted at a chosen
+    // grantee; rev 9 withdrew *chosen*, so **any** chain rooted here counts.
+    if chain_carried_here_names_key(peer, view, content_store, location_index) {
+        return true;
+    }
+    // A statement by this key bound here (go's R9-1, unruled).
+    if key_has_bound_statements(peer, view, location_index) {
+        return true;
+    }
+    // A stored capability link this key holds or granted.
     let prefix = format!("/{pid}/system/capability/grants/");
     location_index.list(&prefix).into_iter().any(|entry| {
         view.resolve(&entry.hash)
@@ -468,6 +629,99 @@ fn key_holds_durable_authority(
                     }
             })
     })
+}
+
+/// Does this envelope carry a capability chain that **verifies to this peer**
+/// and names `peer` on one of its links? (S-9 rev 9's chain tier.)
+///
+/// Every capability token in `included` is a candidate leaf, because the
+/// revocation says nothing about which link would be the one: the chain is
+/// walked from each, resolved `included`-then-store, with each link's signature
+/// read from `included` or its §3.5 slot.
+fn chain_carried_here_names_key(
+    peer: &Hash,
+    view: &PeerRevocationView<'_>,
+    content_store: &dyn ContentStore,
+    location_index: &dyn LocationIndex,
+) -> bool {
+    let (Some(included), Some(identity)) = (view.included, view.local_identity) else {
+        return false;
+    };
+    let local = entity_protocol::LocalPeer::new(view.local_peer_id, identity);
+    let resolve = |h: &Hash| -> Option<Entity> {
+        included
+            .get_included(h)
+            .or_else(|| content_store.get(h))
+            .filter(|e| &e.content_hash == h)
+    };
+    let carried = included.entities();
+    carried
+        .iter()
+        .filter(|e| e.entity_type == entity_types::TYPE_CAP_TOKEN)
+        .any(|leaf| {
+            entity_protocol::chain_names_key(&leaf.content_hash, peer, resolve)
+                && entity_protocol::chain_verifies_rooted_here(
+                    &leaf.content_hash,
+                    &local,
+                    resolve,
+                    |path| location_index.get(path),
+                    &carried,
+                )
+        })
+}
+
+/// Is any signature by `peer` bound at its §3.5 invariant pointer here?
+///
+/// The namespace is the signer's own — `/{signer_peer_id}/system/signature/` —
+/// so this is one prefix listing, not a scan of the tree.
+fn key_has_bound_statements(
+    peer: &Hash,
+    view: &PeerRevocationView<'_>,
+    location_index: &dyn LocationIndex,
+) -> bool {
+    use entity_protocol::RevocationView;
+    let Some(identity) = view.resolve(peer) else {
+        return false;
+    };
+    let Ok(peer_data) = entity_types::PeerData::from_entity(&identity) else {
+        return false;
+    };
+    let Some(signer_pid) = peer_data.canonical_peer_id() else {
+        return false;
+    };
+    !location_index
+        .list(&format!("/{signer_pid}/system/signature/"))
+        .is_empty()
+}
+
+/// ⛔ **How an extension that keys configuration by a party tells S-9 about it**
+/// (rev 9: *"any entry an extension keys by a party, such as a role
+/// assignment"*).
+///
+/// The crate DAG forbids `core/peer` → `extensions/role`, so the extension
+/// registers at startup and core consults the registry. ⚠ **An extension that
+/// keys configuration by a party and does NOT register here is fail-open**: the
+/// key's revocation goes to the evictable cache, and an eviction hands its
+/// authority back.
+pub type PartyConfigNames = fn(&dyn LocationIndex, &Hash) -> bool;
+
+static PARTY_CONFIGS: std::sync::Mutex<Vec<(&'static str, PartyConfigNames)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Register (or replace, by name) an extension's party-keyed configuration
+/// predicate. Called from the extension's peer wiring at startup.
+pub fn register_party_config(name: &'static str, names: PartyConfigNames) {
+    let mut guard = PARTY_CONFIGS.lock().unwrap();
+    if let Some(slot) = guard.iter_mut().find(|(n, _)| *n == name) {
+        slot.1 = names;
+    } else {
+        guard.push((name, names));
+    }
+}
+
+fn party_config_names(location_index: &dyn LocationIndex, peer: &Hash) -> bool {
+    let configs: Vec<(&'static str, PartyConfigNames)> = PARTY_CONFIGS.lock().unwrap().clone();
+    configs.into_iter().any(|(_, f)| f(location_index, peer))
 }
 
 /// The `peer` field of a `system/peer/revocation` — the revoked key's
@@ -499,18 +753,35 @@ fn find_self_signature(
     revocation: &Entity,
     peer: &Hash,
     view: &PeerRevocationView<'_>,
-) -> Option<entity_types::SignatureData> {
+) -> Option<(entity_types::SignatureData, Entity)> {
     use entity_protocol::RevocationView;
-    let identity = view.resolve(peer)?;
-    let peer_data = entity_types::PeerData::from_entity(&identity).ok()?;
-    let signer_pid = peer_data.canonical_peer_id()?;
-    let sig_hash = view.locate(&entity_hash::invariant_signature_path(
-        &signer_pid,
-        &revocation.content_hash,
-    ))?;
-    let sig_entity = view.resolve(&sig_hash)?;
+    // ⛔ **Through `signature_for`, which reads `included` FIRST — and under
+    // S-7 rev 7 R-1 that is the only thing that makes this work at all.**
+    //
+    // This used to resolve the self-signature through the §3.5 invariant
+    // pointer alone (`locate(invariant_signature_path(..))`), which depended on
+    // §6.5's ingest having **bound** it a few lines earlier in
+    // `dispatch_request` — and the comment at that call site said so: *"After
+    // ingest, because the self-signature is resolved through the §3.5 invariant
+    // pointer that ingest binds."* R-1 makes an inbound EXECUTE's `included`
+    // request-scoped, so for the carrier S-9 is actually about — *"ANOTHER peer
+    // carries the key's own signed revocation"*, typically a floor caller —
+    // nothing is bound and the pointer is empty.
+    //
+    // ⚠ **Measured: two rows that had been green went red** —
+    // `peer_revocation_carried_by_another_refuses_authenticate` and
+    // `peer_revocation_ends_live_session`. The revocation verified fine; its
+    // signature was simply unfindable, so `accept_carried_peer_revocation`
+    // answered `Refused` and the revoked key kept authenticating. **This is the
+    // third consumer in this build that read through a pointer ingestion used to
+    // fill** (the others: `resolve_peer` in attestation/quorum, and the tree
+    // handler's S-10 guard). `signature_for` is the one implementation that
+    // reads both halves, and reaching past it was the defect.
+    let sig_entity = view.signature_for(&revocation.content_hash, peer)?;
     let sig = entity_types::SignatureData::from_entity(&sig_entity).ok()?;
-    (sig.signer == *peer && sig.target == revocation.content_hash).then_some(sig)
+    // The entity comes back beside the decoded fields because the Bound arm has
+    // to **keep** it: under rev 9 nothing else persists it.
+    (sig.signer == *peer && sig.target == revocation.content_hash).then_some((sig, sig_entity))
 }
 
 /// ⛔ **S-9 §7.7 — end every session with a key whose revocation has just

@@ -29,7 +29,7 @@ pub use data::{
     TYPE_ROLE_EXCLUSION, TYPE_ROLE_INITIAL_GRANT_POLICY,
 };
 pub use handler::RoleHandler;
-pub use helpers::{is_excluded, resolve_grant_templates};
+pub use helpers::{is_excluded, resolve_grant_templates, role_assignment_names_party};
 pub use hook::RoleExclusionSweepHook;
 pub use paths::{
     hash_from_peer_segment, parse_assignment_path, parse_exclusion_path,

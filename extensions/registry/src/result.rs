@@ -19,6 +19,56 @@ pub(crate) fn error(status: u32, code: &str, message: &str) -> HandlerResult {
     HandlerResult::error(status, make_error_entity(code, message))
 }
 
+/// ⛔ **Every `401 stale_request` carries `now` `[MUST]`** (core rev 6 #1).
+///
+/// ⚠ **Named for what it CARRIES, not for the code, and the first attempt was
+/// named `stale_request_error` — which went straight through the hole
+/// `AGENTS.md` names.** `status_code_vocabulary.rs` extracts the code from the
+/// **argument** at a refusal site; a helper that bakes the literal into its own
+/// name emits a wire code the gate cannot see, and the gate reported the
+/// spelling as **GONE** rather than as hidden. *"A code-hygiene grep MUST
+/// follow the `CODE_*` constant hop; a literal-only search reports clean on a
+/// tree that emits the code through one"* — and a function name is a hop with
+/// no constant to follow. So the code stays an argument.
+///
+/// > *"`system/protocol/error` (§3.3) gains two optional fields: `now`
+/// > (`primitive/uint`), the receiver's `F` when it refused, in milliseconds
+/// > since the Unix epoch; and `bound` (`primitive/uint`), the lifetime bound
+/// > that applied, in milliseconds. **Every `401 stale_request` carries `now`;
+/// > one refused for its lifetime also carries `bound`**, so a sender tells the
+/// > two refusals apart by `bound`'s presence."*
+///
+/// ⚠ **`bound` is `None` here, and that is the signal, not an omission.** This
+/// is a **freshness** refusal — the statement's `issued_at` is outside the
+/// window — not a **lifetime** refusal, and the whole point of two fields is
+/// that a sender distinguishes them by `bound`'s presence. Passing `Some` here
+/// would tell the sender to shorten a lifetime it never set.
+pub(crate) fn error_with_clock(
+    status: u32,
+    code: &str,
+    message: &str,
+    now_ms: u64,
+    bound_ms: Option<u64>,
+) -> HandlerResult {
+    let mut fields = vec![
+        (text("code"), text(code)),
+        (text("message"), text(message)),
+        (
+            text("now"),
+            Value::Integer(ciborium::value::Integer::from(now_ms)),
+        ),
+    ];
+    if let Some(bound) = bound_ms {
+        fields.push((
+            text("bound"),
+            Value::Integer(ciborium::value::Integer::from(bound)),
+        ));
+    }
+    let entity =
+        Entity::new(entity_types::TYPE_ERROR, to_ecf(&Value::Map(fields))).expect("error entity");
+    HandlerResult::error(status, entity)
+}
+
 /// Build a `system/protocol/status` result entity from CBOR map fields.
 pub(crate) fn status_result(fields: Vec<(Value, Value)>) -> HandlerResult {
     status_result_with(entity_handler::STATUS_OK, fields)

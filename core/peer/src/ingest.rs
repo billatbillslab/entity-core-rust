@@ -63,12 +63,104 @@ pub enum IngestError {
 /// **authenticate params entity**, never the EXECUTE root, so it is an ordinary
 /// ingestible signature and not this rule's subject. `None` means *no root to
 /// exclude*, never *skip the rule*.
+/// ⛔ **CARRYING A THING PERSISTS NOTHING `[MUST]`** (S-10 rev 9).
+///
+/// > *"What an envelope's `included` carries — signatures, `system/peer`
+/// > entities, capability links — is scoped to processing that envelope:
+/// > verified, and visible at its invariant pointer through the request's view
+/// > (`ctx`) for that dispatch alone, so a handler that looks one up
+/// > (`find_signature_by_signer`) finds it, as landed §6.5 promises. **Being
+/// > carried writes it to neither the content store nor the tree.**"*
+///
+/// Landed §6.5 bound *every* `system/signature` in *any* received envelope's
+/// `included`, *"before any handler is selected"*. On an inbound EXECUTE that is
+/// **a durable write per signature for any authenticated caller**: a fresh
+/// identity signs N targets of its choosing, carries them on a floor
+/// `type:get`, and N bindings are permanent, the published root moved N times
+/// (K-33 broken). Open since `0.8.3.18`.
+///
+/// ⛔ **Rev 9 collapsed the three arms rev 7 and rev 8 built into two.** There
+/// was a solicited arm with a reference bound, an **operator-chosen** arm under
+/// a quota, and a request-scoped arm for everyone else; the quota and the chosen
+/// set are withdrawn (§15), and go showed the reference bound undefined for a
+/// responder-sized result (F-8). *"With carriage persisting nothing there is
+/// nothing to bound."* So an inbound EXECUTE is **always**
+/// [`IngestScope::RequestScoped`], whatever chain it rode in on, and what a
+/// peer keeps from an envelope it **solicited** is its own decision as the
+/// caller — a local act, not ingestion.
+///
+/// A signature is persisted only as part of an **effect**: an operation that
+/// binds an entity binds the verified signatures its `included` carries over
+/// that entity (`core/tree`'s put), and a handler that stores authority persists
+/// the chain material (`check_creator_authority`'s installers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngestScope {
+    /// ⭐ **An envelope this peer SOLICITED** — the response to its own request
+    /// (the connect response, an `EXECUTE_RESPONSE`, notably `request`'s and
+    /// `delegate`'s), a notification on its own subscription.
+    ///
+    /// *"What it keeps is its own decision as the caller, such as a
+    /// target-minted credential and its signature that must later verify
+    /// locally"* — the surface landed `0.8.2.19` generalized ingestion for.
+    /// **That is a local act, not ingestion, and it is bounded by what the
+    /// caller keeps**: this peer asked for the envelope, and nothing here is
+    /// reachable by a party that did not answer one of its requests.
+    Solicited,
+    /// An inbound EXECUTE, from **anyone**. **Verified, and persisted
+    /// nowhere** — neither the content store nor the tree.
+    ///
+    /// ⚠ **"Content store only" is NOT a middle ground**, and keystone's
+    /// proposal to allow it was explicitly not taken: it is still a durable
+    /// write. So this skips the `system/peer` persistence too, and the handler
+    /// -side resolvers consult `ctx.included` for the identities they need —
+    /// see `extensions/{attestation,quorum}/src/helpers.rs::resolve_peer`.
+    RequestScoped,
+}
+
+impl IngestScope {
+    /// May this envelope's contents reach the store and the tree?
+    pub fn persists(self) -> bool {
+        !matches!(self, IngestScope::RequestScoped)
+    }
+}
+
 pub fn ingest_envelope_signatures(
     root_content_hash: Option<Hash>,
     included: &BTreeMap<Hash, Entity>,
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
 ) -> Result<usize, IngestError> {
+    ingest_envelope_signatures_scoped(
+        root_content_hash,
+        included,
+        content_store,
+        location_index,
+        IngestScope::Solicited,
+    )
+}
+
+/// §6.5's ingest under S-7 rev 7's durable-write bound. See [`IngestScope`].
+///
+/// Returns the number of signatures **bound**; a request-scoped envelope
+/// always returns `0`, because *"request-scoped"* means they are visible for
+/// this dispatch through `ctx.included` and bound nowhere. A handler that looks
+/// one up (`find_signature_by_signer`) still finds it, as landed §6.5
+/// promises — the context is *"a contract surface, not a binding shape"*
+/// (`EXTENSION-ATTESTATION` §4.0).
+pub fn ingest_envelope_signatures_scoped(
+    root_content_hash: Option<Hash>,
+    included: &BTreeMap<Hash, Entity>,
+    content_store: &dyn ContentStore,
+    location_index: &dyn LocationIndex,
+    scope: IngestScope,
+) -> Result<usize, IngestError> {
+    if !scope.persists() {
+        // ⛔ **Verify, bind nothing.** The verification is not skipped: a
+        // signature that does not verify must not be *findable* either, and the
+        // consumers that read `ctx.included` verify at the point of use
+        // (`verify_specific_signer`). What is skipped is every write.
+        return Ok(0);
+    }
     // Phase 1: persist any system/peer entities first, so signature
     // ingestion can resolve `signer` → peer_id. Has-before-put avoids
     // re-storing identities the peer already knows about (H-G3 Layer 2).

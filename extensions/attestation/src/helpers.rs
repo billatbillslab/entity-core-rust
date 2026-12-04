@@ -64,7 +64,7 @@ pub fn verify_specific_signer(
         Some(s) => s,
         None => return false,
     };
-    let public_key = match resolve_peer(expected_signer, ctx.content_store) {
+    let public_key = match resolve_peer(expected_signer, ctx.included, ctx.content_store) {
         Some(pk) => pk,
         None => return false,
     };
@@ -115,8 +115,23 @@ fn find_signature_for(target: &Hash, signer: &Hash, ctx: &AttestationCtx) -> Opt
 /// Spec contract `resolve_peer(peer_hash, ctx) → peer_entity` is at the
 /// substrate level (EXTENSION-ATTESTATION §4.0). This is a private helper
 /// that fuses entity lookup + pubkey extraction.
-fn resolve_peer(peer_hash: &Hash, content_store: &Arc<dyn ContentStore>) -> Option<[u8; 32]> {
-    let entity = content_store.get(peer_hash)?;
+fn resolve_peer(
+    peer_hash: &Hash,
+    included: &HashMap<Hash, Entity>,
+    content_store: &Arc<dyn ContentStore>,
+) -> Option<[u8; 32]> {
+    // ⛔ **`included` is consulted, and under S-7 rev 7 R-1 that is no longer
+    // belt-and-braces `[MUST]`.** §6.5's ingest used to persist every
+    // `system/peer` an inbound envelope carried, so a store-only lookup
+    // happened to work. R-1 makes an inbound EXECUTE's `included`
+    // **request-scoped** unless its chain is rooted at an operator-chosen
+    // grantee — *"nothing an inbound EXECUTE carries reaches the store"* — so a
+    // signer's identity now routinely exists only here. A store-only read fails
+    // closed, which presents as *"this signature does not verify"* on a
+    // signature that verifies perfectly.
+    let entity = content_store
+        .get(peer_hash)
+        .or_else(|| included.get(peer_hash).cloned())?;
     if entity.entity_type != entity_crypto::TYPE_PEER {
         return None;
     }

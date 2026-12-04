@@ -44,9 +44,13 @@ pub const TYPE_REVOCATION: &str = "system/capability/revocation";
 /// wrote it or found it). `false` only on a store failure.
 ///
 /// - `revoked_by` is the revoking caller's `system/peer` hash (§3.6, S-7:
-///   *"the marker records who revoked"*). `None` for a peer-internal sweep
-///   with no caller — a role re-derive, say — where there is no identity to
-///   record and inventing one would be worse than omitting it.
+///   *"the marker records who revoked"*), and it is **REQUIRED** (rev 8 R-h).
+///   ⛔ **A peer-internal sweep with no caller names THIS PEER**, which is what
+///   rev 8 ruled: *"a marker this peer writes on its own decision, such as
+///   `EXTENSION-ROLE`'s unassign or `EXTENSION-IDENTITY`'s cascade, names this
+///   peer."* So `local_identity` is a parameter now rather than this function
+///   taking an `Option` it could silently omit — the type is the enforcement
+///   point, as `hello.timestamp` taught.
 /// - `expires_at` is the **earliest** `expires_at` on the target's chain
 ///   (*"because the chain dies when its first link does"*). `None` makes the
 ///   marker permanent, which is the safe direction: a marker that expires too
@@ -60,7 +64,7 @@ pub const TYPE_REVOCATION: &str = "system/capability/revocation";
 pub fn write_revocation_marker(
     local_peer_id: &str,
     token: &Hash,
-    revoked_by: Option<Hash>,
+    revoked_by: Hash,
     expires_at: Option<u64>,
     revoked_at_ms: u64,
     content_store: &dyn ContentStore,
@@ -75,9 +79,10 @@ pub fn write_revocation_marker(
         (text("token"), Value::Bytes(token.to_bytes().to_vec())),
         (text("revoked_at"), uinteger(revoked_at_ms)),
     ];
-    if let Some(by) = revoked_by {
-        fields.push((text("revoked_by"), Value::Bytes(by.to_bytes().to_vec())));
-    }
+    fields.push((
+        text("revoked_by"),
+        Value::Bytes(revoked_by.to_bytes().to_vec()),
+    ));
     if let Some(exp) = expires_at {
         fields.push((text("expires_at"), uinteger(exp)));
     }
@@ -120,6 +125,12 @@ mod tests {
 
     const PEER: &str = "testPeerAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
+    /// Stands in for the local peer's own `system/peer` hash — what a sweep
+    /// with no caller names in `revoked_by` (rev 8 R-h).
+    fn this_peer() -> Hash {
+        Hash::compute("system/peer", b"local")
+    }
+
     #[test]
     fn a_marker_is_written_and_a_second_call_is_a_no_op() {
         let cs = MemoryContentStore::new();
@@ -127,7 +138,13 @@ mod tests {
         let token = Hash::compute("t", b"tok");
 
         assert!(write_revocation_marker(
-            PEER, &token, None, None, 1_000, &cs, &li
+            PEER,
+            &token,
+            this_peer(),
+            None,
+            1_000,
+            &cs,
+            &li
         ));
         let bound = li
             .get(&revocation_marker_path(PEER, &token))
@@ -136,7 +153,13 @@ mod tests {
         // A second sweep — an exclude after an unassign — must not try to
         // overwrite it, because the grow-only reservation would refuse that.
         assert!(write_revocation_marker(
-            PEER, &token, None, None, 2_000, &cs, &li
+            PEER,
+            &token,
+            this_peer(),
+            None,
+            2_000,
+            &cs,
+            &li
         ));
         assert_eq!(
             li.get(&revocation_marker_path(PEER, &token)),
@@ -152,13 +175,20 @@ mod tests {
         let token = Hash::compute("t", b"tok");
         let by = Hash::compute("system/peer", b"operator");
 
-        write_revocation_marker(PEER, &token, Some(by), Some(42), 1_000, &cs, &li);
+        write_revocation_marker(PEER, &token, by, Some(42), 1_000, &cs, &li);
         let hash = li.get(&revocation_marker_path(PEER, &token)).unwrap();
         let entity = cs.get(&hash).unwrap();
         let value: ciborium::Value = ciborium::from_reader(entity.data.as_slice()).unwrap();
         let map = value.as_map().unwrap();
         let field = |k: &str| map.iter().find(|(key, _)| key.as_text() == Some(k));
-        assert!(field("revoked_by").is_some(), "§3.6: `revoked_by`");
+        assert_eq!(
+            field("revoked_by")
+                .and_then(|(_, v)| v.as_bytes())
+                .map(|b| b.as_slice()),
+            Some(by.to_bytes().as_slice()),
+            "rev 8 R-h: `revoked_by` is REQUIRED and names the revoker — for a sweep \
+             with no caller, this peer"
+        );
         assert!(field("expires_at").is_some(), "§3.6: `expires_at`");
         assert!(field("revoked_at").is_some());
     }
@@ -170,7 +200,7 @@ mod tests {
         let cs = MemoryContentStore::new();
         let li = MemoryLocationIndex::new();
         let token = Hash::compute("t", b"tok");
-        write_revocation_marker(PEER, &token, None, None, 1_000, &cs, &li);
+        write_revocation_marker(PEER, &token, this_peer(), None, 1_000, &cs, &li);
         let hash = li.get(&revocation_marker_path(PEER, &token)).unwrap();
         let entity = cs.get(&hash).unwrap();
         let value: ciborium::Value = ciborium::from_reader(entity.data.as_slice()).unwrap();

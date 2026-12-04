@@ -82,6 +82,42 @@ fn resolve_id_scope(scope: &IdScope, context: &str, peer_id: &str) -> IdScope {
     )
 }
 
+/// ⛔ **A ROLE ASSIGNMENT IS CONFIGURATION KEYED BY A PARTY (core rev 9 S-9)
+/// `[MUST]`.**
+///
+/// > *"Configuration — this peer's own configuration names the key: a policy
+/// > entry, a deny entry, a held group, or **any entry an extension keys by a
+/// > party, such as a role assignment**. The revocation is bound in the
+/// > grow-only subtree and is permanent."*
+///
+/// ⚠ **Without this, a role-holding key's revocation goes to S-9's evictable
+/// cache, and an eviction HANDS THE ROLE BACK.** `entity-core-go` hit exactly
+/// this building rev 9 (its trap T-4) and warned every seat: *"S-9's
+/// configuration tier is wider than policy and deny."* Registered into
+/// `core/peer`'s party-config registry at role wiring, because the crate DAG
+/// forbids `core/peer` → `extensions/role`.
+///
+/// One prefix listing per context is not available here — the context is part
+/// of the path — so this lists `system/role/` once and parses each assignment
+/// path it finds. A peer with many contexts should keep a reverse index; the
+/// listing is the shape available at this layer, as S-9's grants scan is.
+pub fn role_assignment_names_party(
+    location_index: &dyn entity_store::LocationIndex,
+    peer: &entity_hash::Hash,
+) -> bool {
+    if peer.is_zero() {
+        return false;
+    }
+    let hex = crate::paths::peer_segment_from_hash(peer);
+    location_index
+        .list(crate::paths::ROLE_PREFIX)
+        .into_iter()
+        .any(|entry| {
+            crate::paths::parse_assignment_path(&entry.path)
+                .is_some_and(|parsed| parsed.peer_id == hex)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

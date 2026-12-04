@@ -830,3 +830,67 @@ Ours now does: `"ab"×49` beside `"ab"×24 + "0" + "ab"×24`, with the Base58-de
 asserted as a premise so the rows cannot pass for the wrong reason. A check set that samples one
 value from a biased corpus has a coin-flip chance of picking the one that happens to be right, and
 the two outcomes are indistinguishable from a single row.
+
+- ⛔ **A code-hygiene scanner cannot see a code baked into a FUNCTION NAME, and
+  it reports the spelling as REMOVED rather than as hidden.** *(2026-10-08.)*
+  `AGENTS.md` already carries *"a code-hygiene grep MUST follow the `CODE_*`
+  constant hop; a literal-only search reports clean on a tree that emits the code
+  through one"* — and **a function name is a hop with no constant to follow.**
+  A refusal helper written as `stale_request_error(status, message, now, bound)`
+  emits `stale_request` on the wire with no literal at any call site, and
+  `status_code_vocabulary.rs` duly reported `stale_request` as **GONE**. The
+  failure is louder than the alternative and still points the wrong way: it reads
+  as *a refusal path was deleted*, which invites editing the list.
+  **Resolution, and it is a naming rule rather than a scanner change:** a refusal
+  helper is named for **what it carries**, never for the code it emits
+  (`error_with_clock`), and the code stays an **argument**. Widening the scanner
+  to match `<code>_error(` was tried and rejected — `_error(` matches 61
+  `set_last_error(`, 60 `is_error(` and a dozen more, so it would add bogus
+  spellings to the frozen set, which is the same gate lying in the other
+  direction. **Enforcement:** `grep -rnE 'fn [a-z_]+_error\(' --include=*.rs` —
+  a helper whose name contains a §3.3 code spelling is the defect.
+
+- ⛔ **A fixture can hide a second, independent defect for exactly as long as the
+  check ORDER hides it.** `chain_per_link_temporal_denied` asserted
+  *not-yet-valid* on an A→B→C chain built with `ms_grants()` — a bare `*`, which
+  under §5.5a per-link framing canonicalizes to each link's **own granter's**
+  namespace, so the leaf's `/{bob}/*` is not a subset of the mid link's
+  `/{alice}/*`: an attenuation violation the row never mentioned. Validity was
+  checked **before** attenuation, so the row was green on the code it asserted
+  **and would have been green with no temporal check at all.** Rev 7 G-1 moved
+  validity after the chain step and the row went red on `AttenuationViolation` —
+  which is the reorder working, not breaking. **Enforcement:** a row asserting
+  one refusal on a multi-hop chain uses the frame-invariant grants
+  (`ms_grants_xpeer()`, `/*/*`), so the defect it names is the only one present.
+  Generally: when a reorder reddens a row, ask whether the row's input had two
+  defects before assuming the reorder is wrong.
+
+## When the behaviour is not drivable, the gate goes on the SHAPE OF THE CODE — and says so
+
+⛔ **A row that cannot discriminate is not weak evidence, it is none.** The §5.5a
+frame defect (`AUTHORIZATION-AND-CAPABILITY.md`, revision 9 section) is the
+worked case: both framing sites defaulted a non-deriving granter's frame to the
+verifier, and **no wire fixture can show it**, because a granter whose peer-id
+does not derive is refused one loop iteration later *for its signature* whatever
+the frame did. A behavioural row prints PASS against the fail-open code and
+PASS against the fix. What held the hole closed was two functions in two crates
+agreeing on a key set — a coincidence, not a construction — and the thing that
+would open it is a **third key type** arriving in one of them and not the other.
+
+So the gate is a **grep over the tree** (`frame_never_defaults_to_the_verifier.rs`),
+and this repo already has the idiom (`signature_bind_sites.rs`,
+`status_code_vocabulary.rs`). Three things make one of these honest, and the
+first two are what separate it from decoration:
+
+- ⚠ **A positive control over the exact line the repo shipped.** A grep that
+  stops matching prints byte-identically to a clean sheet. The control asserts
+  the detector fires on the old shape *and* does not fire on the fixed one.
+- ⚠ **A liveness assertion on the scan itself** — *"the scan found only N files,
+  it has gone blind"*. A path-keyed scanner goes silent the day the code moves.
+- **Over-inclusive matching, deliberately.** A false positive costs one rewrite;
+  a false negative costs the rule.
+
+⭐ **And say in the packet that it is a grep and why**, with an invitation: *if
+either of you can construct a wire row that discriminates, we would rather have
+the row.* A source-shape gate is the weakest instrument that still has teeth,
+and presenting it as equivalent to a driven row is the overclaim.

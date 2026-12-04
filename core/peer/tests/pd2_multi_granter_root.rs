@@ -128,7 +128,10 @@ async fn drive(root: Root) -> Result<(u32, String), ()> {
             threshold: 2,
             // §5.5 M6 rev 4: the root is valid at ONE peer, and these rows
             // are about the TARGET's root shape, so the audience is A.
-            audience: Some(a_kp.peer_id().as_str().to_string()),
+            // rev 6 (#13): the audience is A's `system/peer` HASH, not its
+            // peer-id — and it is in `signers`, which the hash form lets
+            // `MultiGranter::validate` check for itself.
+            audience: Some(a_identity),
         }),
     };
     let cap = CapabilityToken {

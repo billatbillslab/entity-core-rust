@@ -330,6 +330,12 @@ pub struct PeerShared {
     /// key must refuse that key on every connection, not on the one that
     /// delivered it. See [`revocation::BoundedRevocationCache`].
     pub revocation_cache: Arc<revocation::BoundedRevocationCache>,
+    /// ⛔ **S-7 rev 7 R-2 — markers from case-(b) revokes on floor-rooted
+    /// chains, held rather than bound.** Shared across every `shared()`
+    /// snapshot for exactly S-9's reason: the revoke must take effect on every
+    /// connection, not only the one that carried it. Written by the capability
+    /// handler, read by `PeerRevocationView::marker_exists`.
+    pub marker_cache: Arc<entity_protocol::BoundedMarkerCache>,
     /// Observe-only dispatch hooks registered via `PeerBuilder::with_dispatch_hook`.
     /// Fired in registration order at request-entry (before `handler.handle`)
     /// and request-exit (after the handler returns) per GUIDE-INSPECTABILITY
@@ -424,6 +430,8 @@ pub struct Peer {
     /// revocation held for a floor-only key must refuse that key on every
     /// connection, not on the one that delivered it.
     revocation_cache: Arc<revocation::BoundedRevocationCache>,
+    /// S-7 rev 7 R-2's held markers. Shared for the same reason.
+    marker_cache: Arc<entity_protocol::BoundedMarkerCache>,
     /// `local/files` handler instance — held so reverse-write can be
     /// wired in `start_engines` and so external callers can register
     /// root mappings.
@@ -526,6 +534,7 @@ impl Peer {
             preserved_requests: self.preserved_requests.clone(),
             minted_reentry_grants: self.minted_reentry_grants.clone(),
             revocation_cache: self.revocation_cache.clone(),
+            marker_cache: self.marker_cache.clone(),
             dispatch_hooks: self.dispatch_hooks.clone(),
             wire_hooks: self.wire_hooks.clone(),
             last_marker_collect_ms: self.last_marker_collect_ms.clone(),
@@ -1944,6 +1953,13 @@ impl PeerBuilder {
                 .data,
         );
 
+        // S-7 rev 7 R-2's bounded marker cache. Constructed here rather than in
+        // the struct literal below because the capability handler needs the
+        // SAME `Arc` — a handler holding its own would hold a cache the
+        // revocation view never reads, which is an accepted revoke that revokes
+        // nothing (S-7's unbind-without-a-marker shape, again).
+        let marker_cache = Arc::new(entity_protocol::BoundedMarkerCache::default());
+
         // V7 §6.9 bootstrap MUST: system/handler is one of the three required
         // bootstrap handlers (Tree, Handlers, Connect). It implements the
         // register/unregister entry point for dynamic handler installation
@@ -1998,9 +2014,52 @@ impl PeerBuilder {
                 "system/validate/dispatch-outbound",
                 &["dispatch"],
             )?;
+            // ⛔ **The two DECLARED SEAMS (core post-0.8.3.25 rev 6 #8, rev 7
+            // R-3).** *"Until a seat builds them, its K-17, K-21 and K-24 are
+            // **not driven**: unit tests are evidence for the seat, and never
+            // satisfaction for the row."*
+            //
+            // Registered under the same opt-in as the other two, which is what
+            // makes rev 7 R-3's first `[MUST]` hold: with the mode off nothing
+            // under `system/validate/` is registered, so every operation there
+            // answers `404 handler_not_found` — *"the testable form of 'never
+            // in a production build'"*. The second `[MUST]` — a capability the
+            // floor never covers — is enforced at **dispatch**
+            // (`connection.rs::seam_caller_is_operator_chosen`), not by
+            // excluding `system/validate/*` from the floor's grants at mint:
+            // go tried the mint and it *"broke every child delegated from a
+            // floor capability, because a child must inherit every exclude its
+            // parent carries"*.
+            let clock = Arc::new(entity_conformance::ClockSeamHandler::new(&pid));
+            handler_registry.register(clock);
+            bootstrap_handler(
+                &content_store,
+                &notifying_li,
+                &pid,
+                "clock",
+                "system/validate/clock",
+                &["read", "step", "elapse", "discard"],
+            )?;
+            // No dialer is wired yet, so `dial` answers `501` — the honest
+            // *"declared, and this build cannot drive it"*, never a silent
+            // `200`. K-17 is NOT driven here and the report says so.
+            let dial = Arc::new(entity_conformance::DiscoveryDialSeamHandler::new(
+                &pid, None,
+            ));
+            handler_registry.register(dial);
+            bootstrap_handler(
+                &content_store,
+                &notifying_li,
+                &pid,
+                "discovery-dial",
+                "system/validate/discovery-dial",
+                &["dial"],
+            )?;
             tracing::warn!(
                 "GUIDE-CONFORMANCE §7a handlers ENABLED (system/validate/echo + \
-                 dispatch-outbound) — test scaffolding; MUST NOT be enabled in production"
+                 dispatch-outbound + clock + discovery-dial) — test scaffolding; MUST NOT \
+                 be enabled in production: an operation that moves `F` from the wire is a \
+                 remote clock attack (core rev 7 R-3)"
             );
         }
 
@@ -2022,6 +2081,7 @@ impl PeerBuilder {
                 identity_hash,
                 identity_entity,
                 keypair.clone_identity(),
+                marker_cache.clone(),
             ));
             handler_registry.register(capability_handler);
             bootstrap_handler(
@@ -2204,6 +2264,19 @@ impl PeerBuilder {
                 pid.clone(),
             ));
             emit_dispatcher.register_hook(exclusion_sweep_hook);
+
+            // ⛔ **S-9's configuration tier includes a role assignment (core rev
+            // 9) `[MUST]`.** A role-holding key's revocation is bound and
+            // permanent; left to the evictable cache, an eviction hands the role
+            // back (go's trap T-4, measured at its own seat). Registered here
+            // because core cannot import an extension — and ⚠ **an extension
+            // that keys configuration by a party and does not register is
+            // fail-open**, which is why the predicate lives beside the paths it
+            // parses rather than being re-spelled in core.
+            crate::revocation::register_party_config(
+                "role",
+                entity_role::role_assignment_names_party,
+            );
         }
 
         // ⛔ **S-9 §7.7 — *"Binding a revocation, or a deny entry without
@@ -3016,6 +3089,7 @@ impl PeerBuilder {
             preserved_requests: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             minted_reentry_grants: Arc::new(std::sync::Mutex::new(MintedGrantLedger::default())),
             revocation_cache: Arc::new(revocation::BoundedRevocationCache::default()),
+            marker_cache,
             #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
             local_files_handler,
             dispatch_hooks: self.dispatch_hooks,

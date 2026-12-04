@@ -6,6 +6,7 @@
 //! - Dispatch: verify → resolve handler → check permission → dispatch
 
 mod connect;
+mod durable;
 mod response;
 mod verify;
 
@@ -19,18 +20,25 @@ pub use connect::{
     protocols_compatible, AuthenticateData, Connection, ConnectionState, HelloData,
     CONNECT_OPERATIONS, CONNECT_PATH,
 };
+pub use durable::{
+    multi_granter_group_hash, root_grantee_of, seam_chain_allowed, sorted_signers,
+    BoundedMarkerCache, OperatorChoices, SignatureLookup, TreeOperatorChoices,
+    MARKER_CACHE_CAPACITY,
+};
 pub use response::{
     build_error_response, build_error_response_with_marker, build_execute_response,
     build_execute_response_full, build_execute_response_with_included, extract_rejected_marker,
     extract_response_request_id, parse_execute_response, ParsedResponse,
 };
 pub use verify::{
-    capability_path_for_scan, check_creator_authority, collect_authority_chain,
-    collect_chain_bundle, decode_execute_fields, is_operator_class_for, is_revoked,
-    revocation_marker_path, verify_capability_chain, verify_request, verify_request_with_ctx,
-    withdrawal_path, ChainWalkError, CreatorAuthorityResult, ExecuteFields, RevocationView,
-    VerifiedRequest, VerifyContext, MAX_CHAIN_DEPTH, PEER_DENY_PREFIX, PEER_REVOCATIONS_PREFIX,
-    PEER_SUCCESSIONS_PREFIX, REVOCATIONS_PREFIX, WITHDRAWALS_PREFIX,
+    capability_path_for_scan, chain_names_key, chain_validity, chain_verifies_rooted_here,
+    check_creator_authority, collect_authority_chain, collect_chain_bundle, decode_execute_fields,
+    is_operator_class_for, is_revoked, revocation_marker_path, verify_capability_chain,
+    verify_capability_chain_structure, verify_request, verify_request_staged,
+    verify_request_with_ctx, withdrawal_path, ChainWalkError, CreatorAuthorityResult,
+    ExecuteFields, LocalPeer, PendingChecks, RevocationView, VerifiedRequest, VerifyContext,
+    MAX_CHAIN_DEPTH, PEER_DENY_PREFIX, PEER_REVOCATIONS_PREFIX, PEER_SUCCESSIONS_PREFIX,
+    REVOCATIONS_PREFIX, WITHDRAWALS_PREFIX,
 };
 
 #[derive(Debug, Error)]
@@ -595,7 +603,13 @@ mod tests {
 
         let envelope = build_test_execute(&author_kp, &local_kp, "system/tree", "get");
 
-        let result = verify_request(&envelope, local_peer_id.as_str());
+        let result = verify_request(
+            &envelope,
+            &LocalPeer::new(
+                local_peer_id.as_str(),
+                local_kp.peer_entity().unwrap().content_hash,
+            ),
+        );
         assert!(result.is_ok(), "verify_request failed: {:?}", result.err());
         let verified = result.unwrap();
         assert_eq!(verified.request_id, "test-req-1");
@@ -617,13 +631,27 @@ mod tests {
 
         // Warmup
         for _ in 0..50 {
-            let _ = verify_request(&envelope, local_peer_id.as_str()).unwrap();
+            let _ = verify_request(
+                &envelope,
+                &LocalPeer::new(
+                    local_peer_id.as_str(),
+                    local_kp.peer_entity().unwrap().content_hash,
+                ),
+            )
+            .unwrap();
         }
 
         const N: u32 = 1000;
         let start = std::time::Instant::now();
         for _ in 0..N {
-            let _ = verify_request(&envelope, local_peer_id.as_str()).unwrap();
+            let _ = verify_request(
+                &envelope,
+                &LocalPeer::new(
+                    local_peer_id.as_str(),
+                    local_kp.peer_entity().unwrap().content_hash,
+                ),
+            )
+            .unwrap();
         }
         let elapsed = start.elapsed();
         let per_call_us = elapsed.as_micros() as f64 / f64::from(N);
@@ -643,7 +671,14 @@ mod tests {
 
         envelope.root.data = entity_ecf::to_ecf(&entity_ecf::text("tampered"));
 
-        assert!(verify_request(&envelope, local_peer_id.as_str()).is_err());
+        assert!(verify_request(
+            &envelope,
+            &LocalPeer::new(
+                local_peer_id.as_str(),
+                local_kp.peer_entity().unwrap().content_hash,
+            ),
+        )
+        .is_err());
     }
 
     #[test]
@@ -707,7 +742,14 @@ mod tests {
         // v7.71 §3.3: a bad EXECUTE signature is a §5.2 step-2 authentication
         // failure → 401 `authentication_failed`, NOT the 403 authorization
         // family. (Chain-level signature failures keep their 403 mapping.)
-        let err = verify_request(&envelope, local_peer_id.as_str()).unwrap_err();
+        let err = verify_request(
+            &envelope,
+            &LocalPeer::new(
+                local_peer_id.as_str(),
+                local_kp.peer_entity().unwrap().content_hash,
+            ),
+        )
+        .unwrap_err();
         assert!(
             matches!(err, ProtocolError::AuthenticationFailed(_)),
             "got {err:?}"
@@ -2176,8 +2218,15 @@ mod tests {
         let local_kp = Keypair::from_seed([99u8; 32]);
         let local_peer_id = local_kp.peer_id();
         let (cap_hash, included) = build_zero_grantee_chain(&local_kp, Hash::zero());
-        let err =
-            verify_capability_chain(&cap_hash, &included, local_peer_id.as_str()).unwrap_err();
+        let err = verify_capability_chain(
+            &cap_hash,
+            &included,
+            &LocalPeer::new(
+                local_peer_id.as_str(),
+                local_kp.peer_entity().unwrap().content_hash,
+            ),
+        )
+        .unwrap_err();
         assert!(
             matches!(err, ProtocolError::UnresolvableGrantee),
             "expected UnresolvableGrantee, got {err:?}"
@@ -2195,8 +2244,15 @@ mod tests {
         let local_peer_id = local_kp.peer_id();
         let phantom = Hash::compute("test", b"identity-not-in-included");
         let (cap_hash, included) = build_zero_grantee_chain(&local_kp, phantom);
-        let err =
-            verify_capability_chain(&cap_hash, &included, local_peer_id.as_str()).unwrap_err();
+        let err = verify_capability_chain(
+            &cap_hash,
+            &included,
+            &LocalPeer::new(
+                local_peer_id.as_str(),
+                local_kp.peer_entity().unwrap().content_hash,
+            ),
+        )
+        .unwrap_err();
         assert!(matches!(err, ProtocolError::UnresolvableGrantee));
     }
 
@@ -2221,8 +2277,15 @@ mod tests {
         let (cap_hash, mut included) = build_zero_grantee_chain(&local_kp, bogus_hash);
         included.insert(bogus_hash, bogus);
 
-        let err =
-            verify_capability_chain(&cap_hash, &included, local_peer_id.as_str()).unwrap_err();
+        let err = verify_capability_chain(
+            &cap_hash,
+            &included,
+            &LocalPeer::new(
+                local_peer_id.as_str(),
+                local_kp.peer_entity().unwrap().content_hash,
+            ),
+        )
+        .unwrap_err();
         assert!(matches!(err, ProtocolError::UnresolvableGrantee));
     }
 
@@ -2328,8 +2391,15 @@ mod tests {
         let local_peer_id = local_kp.peer_id();
 
         let (cap_hash, included) = build_self_chain_with_resource_exclude(&local_kp, "*/secret");
-        let err =
-            verify_capability_chain(&cap_hash, &included, local_peer_id.as_str()).unwrap_err();
+        let err = verify_capability_chain(
+            &cap_hash,
+            &included,
+            &LocalPeer::new(
+                local_peer_id.as_str(),
+                local_kp.peer_entity().unwrap().content_hash,
+            ),
+        )
+        .unwrap_err();
         assert!(
             matches!(err, ProtocolError::CapabilityInvalid(_)),
             "expected CapabilityInvalid, got {err:?}"
@@ -2344,7 +2414,15 @@ mod tests {
         // CONTROL: the intended spelling verifies.
         let (cap_hash, included) = build_self_chain_with_resource_exclude(&local_kp, "/*/secret");
         assert!(
-            verify_capability_chain(&cap_hash, &included, local_peer_id.as_str()).is_ok(),
+            verify_capability_chain(
+                &cap_hash,
+                &included,
+                &LocalPeer::new(
+                    local_peer_id.as_str(),
+                    local_kp.peer_entity().unwrap().content_hash,
+                ),
+            )
+            .is_ok(),
             "a well-formed exclude verifies — the refusal above is not a \
              verifier that rejects every chain"
         );
@@ -2375,7 +2453,10 @@ mod tests {
         let local_kp = Keypair::from_seed([99u8; 32]);
         let local_peer_id = local_kp.peer_id();
         let envelope = build_test_execute(&author_kp, &local_kp, "system/tree", "get");
-        let ctx = VerifyContext::new(local_peer_id.as_str());
+        let ctx = VerifyContext::new(LocalPeer::new(
+            local_peer_id.as_str(),
+            local_kp.peer_entity().unwrap().content_hash,
+        ));
 
         // Control: no marker ⇒ admitted.
         let clean = EnvelopeView {

@@ -322,11 +322,11 @@ percentage.
 ⛔ **A REQUIRED wire member is a non-`Option` field, and the type is the enforcement
 point.** `hello.timestamp` was `Option<u64>`; all six constructions set it to `None`, the
 key never reached the wire, and **every core-rust peer was refused by every go peer at
-`hello`** until the `0.8.3.22` build. ⚠ **The cohort could not see it**: our responder did not enforce
+`hello`** until `0.8.3.22`. ⚠ **The cohort could not see it**: our responder did not enforce
 the member either, so rust↔rust passed both ways — *cohort-consistent, not independent
 convergence* ([ADR-0012]). An `Option` on a required member makes the omission both
-representable and invisible; a bare field makes the compiler the gate and finds every site.
-When a spec revision adds a required member, change the **type**, not the call sites.
+representable and invisible; a bare field makes the compiler the gate. When a spec
+revision adds a required member, change the **type**, not the call sites.
 
 ⛔ **A value the spec PINS to a constant format must not be reached through a
 configurable default** — same surface, same cohort blindness, found at `0.8.3.24`. Two
@@ -337,11 +337,10 @@ started `--hash-type sha384` authored its hello at `0x01` and **was refused at �
 by every conformant responder, its own included**. Use
 `new_with_format(.., HASH_ALGORITHM_SHA256)`. ⚠ **The receive half was implemented *and*
 tested, and the comment beside it asserted the rule** — true only while the default
-happened to equal the constant. A claim that holds by coincidence of a default reads
-exactly like one that holds by construction. Every lane here runs the SHA-256 home, where
-the two agree, and **go's gate could not measure any seat's SHA-384 handshake until go
-fixed its own copy** of this. Gate: `hello_floor_authoring.rs`, which *sets* the home
-format rather than trusting it.
+happened to equal the constant. **A claim that holds by coincidence of a default reads
+exactly like one that holds by construction**, and every lane here runs the SHA-256 home
+where the two agree. Gate: `hello_floor_authoring.rs`, which *sets* the home format
+rather than trusting it.
 
 - **Byte fidelity:** entity `data` must be preserved as-is — never decode+re-encode.
 - **ECF is deterministic:** sorted keys, minimal integers, definite lengths (RFC 8949 §4.2).
@@ -360,21 +359,19 @@ evaluating peer implements** (§5.2: *"two peers MUST decide one grant's readabi
 identically"*): use `key_type_is_allocated` / `has_declared_form` / `in_declared_form`.
 *"Must I verify this identity"* — a `peer_id` field at `hello` or `authenticate` — is local
 support, `classify_form`, and refusing an allocated code we do not implement is conformant
-**there and nowhere else**. Reading the second predicate for the first made a signed grant
-naming a canonical ML-DSA-65 id (`0x03`, Allocated) **void here and honoured at go and py**.
-⚠ The three predicates differ: allocated-with-no-declared-form (`0xF0`–`0xFD`) and
-declared-form-but-Reserved (`0x04`–`0x0A`) are the controls that tell a real fix from a
-coincidence. `docs/agents/memory/WIRE-AND-ENCODING.md` carries the table of the five call
-sites; gate: `is_canonical_peer_id_reads_the_tables_not_what_this_peer_implements`.
+**there and nowhere else**. Reading the second for the first made a signed grant naming a
+canonical ML-DSA-65 id (`0x03`, Allocated) **void here and honoured at go and py**. ⚠ The
+three predicates differ, and the controls are `0xF0`–`0xFD` (allocated, no declared form)
+and `0x04`–`0x0A` (declared form, Reserved). `WIRE-AND-ENCODING.md` has the five call
+sites; gate `is_canonical_peer_id_reads_the_tables_not_what_this_peer_implements`.
 
 ⛔ **Markers are the SOLE revocation authority, and an unbind is not a revocation**
 (S-7, post-`0.8.3.25`). `is_revoked` checks **every link's** marker and reads no storage
-path at all; `supports_revocation` is gone. So **every operation that revokes owes a
-marker write** — `revoke`, ROLE's unassign/exclude/re-derive, IDENTITY's cascade — and
-before this landed all four of ours revoked *only by unbinding the token's path*, which
-the old root-only `is_revoked` honoured. Landing the walk without markers would have made
-them accept their request and revoke nothing, with **every existing role test still
-green** (they assert the index entry went, which is true of a no-op). Helper:
+path at all. So **every operation that revokes owes a marker write** — `revoke`, ROLE's
+unassign/exclude/re-derive, IDENTITY's cascade; all four of ours revoked only by
+unbinding, which the old root-only `is_revoked` honoured, and the walk without markers
+would have revoked nothing with **every role test still green**. `revoked_by` is
+**required** (rev 8 R-h) and a peer's own sweep names **this peer**. Helper:
 `entity_handler::write_revocation_marker`. Gate:
 `every_role_revocation_path_writes_a_marker_not_only_an_unbind`. **Grep before you touch a
 revocation path: an unbind with no marker write.** The four reserved subtrees
@@ -392,6 +389,25 @@ displacing the verified signature *after* the choke point and its nine tests wer
 Nothing unbinds a signature anywhere: *a signature is not authority (markers are), and an
 orphaned signature is harmless.*
 
+⛔ **A RECORD IS BOUND ONLY WHEN ITS LIFETIME IS KNOWN HERE** — S-7 rev 9, and the
+**quota, `charged_to`, the `429` and the whole "party the operator chose" set are
+withdrawn** with every rule conditioned on them. `revoke` measures the **target's**
+chain for case (a) and (b) alike (`chain_verifies_rooted_here`); otherwise `200
+cached: true`. **Every handshake mint carries `expires_at`** — that one field is the
+bound. **Carrying persists nothing, for every caller**; an operation that binds an
+entity binds the signatures carried over it (`core/tree`'s put). Gates:
+`rev9_lifetime_and_carriage.rs`, `record_lifetime` rows in `extensions/capability`,
+`seam_chain_gate.rs` (what the withdrawn predicate still serves). ⚠ **A mint stamps by
+`F` (`entity_capability::wall_clock_ms`), never the raw wall clock** — invisible until a
+seam moves `F`, then a renewal re-issues an already-expired token. ⚠ **A rule that stops
+PERSISTING something breaks every reader that resolved it from the store, each failing
+closed while naming something else**: R-1 took out 23 `registry_issuer` rows through the
+*tree* handler, and **py's noun for that class is `capability`** — a site that frames a
+presented capability's granter is the same class and the only one that fails *open*
+(gate `frame_never_defaults_to_the_verifier.rs`). Read
+`docs/agents/memory/AUTHORIZATION-AND-CAPABILITY.md` before narrowing what any path
+persists.
+
 ⛔ **If you add a `grant.constraints` read, declare the key in the same edit** (S-13). An
 undeclared `constraints` key makes that grant entry unreadable **for that handler** —
 skipped, next entry tried — so a key enforced and not declared makes every grant carrying
@@ -399,16 +415,17 @@ it unusable, and the symptom is a **403 on a capability that looks correct**. De
 the `Handler` trait's `constraint_keys()` *and* on the stored manifest; the dispatcher
 unions them. ⚠ **A compiled built-in has no stored manifest**, which is how four
 `query.deleg_*` rows went red on grants that were entirely right. Today's keys:
-`max_results`, `type_scope` (`system/query`), `system/compute`.
+`max_results`, `type_scope` (`system/query`), `system/compute`. **Rev 6: fail-closed reaches
+INSIDE a structured value** — a field the handler does not enforce makes the entry
+unreadable too, and only the handler knows the shape, so it is
+`Handler::constraint_value_understood`, never a table in the dispatcher.
 
 - **Every `code` we emit owes a definition in a specification** (§3.3's Default-code force,
-  `0.8.2.7`), and the gate is `core/handler/tests/status_code_vocabulary.rs`, which freezes the
-  179 spellings this tree emits. §3.3's 401/409/429/503 defaults are
-  `authentication_failed` / `conflict` / `rate_limited` / `service_unavailable`; prefer a
-  *defined* more-specific code over the default (`path_exists`, not `conflict`, for a path that
-  is already bound). ⚠ **`502` is in no §3.3 row**, so nothing emitted there can be conformant
-  — routed. A code-hygiene grep MUST follow the `CODE_*` constant hop; a literal-only search
-  reports clean on a tree that emits the code through one.
+  `0.8.2.7`), gated by `core/handler/tests/status_code_vocabulary.rs`, which freezes the 179
+  spellings this tree emits. Prefer a *defined* more-specific code over §3.3's default
+  (`path_exists`, not `conflict`, for a path already bound). ⚠ **`502` is in no §3.3 row**, so
+  nothing emitted there can be conformant — routed. A code-hygiene grep MUST follow the
+  `CODE_*` constant hop; a literal-only search reports clean on a tree that emits through one.
 
 - **`system/hash` is always a 33-byte CBOR bstr** (`algorithm || digest`, 0x00 + 32-byte
   digest) — as a single field, array element, or map key. NOT a flat `{format_code, digest}`
@@ -422,9 +439,8 @@ unions them. ⚠ **A compiled built-in has no stored manifest**, which is how fo
   optional *array*, absent and empty are the same fact, so **absent is the encoding** — emit
   no key rather than `[]`, decode absent to an empty collection, and model it as a plain
   `Vec` (an `Option<Vec>` invents a third state the wire cannot carry). Reference:
-  `advertisement_to_entity` / `advertisement_from_params` (`extensions/signaling/src/data.rs`),
-  gated by `a_node_serving_no_reflection_omits_the_key_entirely` and the Go-pinned vector
-  `go_encoded_advertise_result_decodes_here_byte_for_byte`.
+  `advertisement_to_entity` (`extensions/signaling/src/data.rs`), gated by
+  `a_node_serving_no_reflection_omits_the_key_entirely`.
 - **§4.7's refusal order is a `[MUST]`, not a presentation choice** (0.8.3.5, ordered
   0.8.3.10, total 0.8.3.14): structure · `protocols` · `hash_formats` · key types. Reordering
   the gates in `Connection::process_hello` is a **wire-observable** change, because an input
@@ -442,10 +458,9 @@ unions them. ⚠ **A compiled built-in has no stored manifest**, which is how fo
   is attribution** — they are the same value only on an inbound wire dispatch, the
   principal is never inherited, and reading the propagated one as an authority is the
   defect §6.8 is written to prevent. An access that merely asks *is this caller
-  entitled to ask* is not row 1 however path-shaped its argument: the three in this
-  tree (`registry:pin-bindings`, `content:ingest`, `http_live/scope.rs`) say so at the
-  site. `docs/agents/memory/AUTHORIZATION-AND-CAPABILITY.md` carries the truth table,
-  the mutations, and the fixture rules.
+  entitled to ask* is not row 1 however path-shaped its argument.
+  `docs/agents/memory/AUTHORIZATION-AND-CAPABILITY.md` carries the truth table, the four
+  entitlement sites, the mutations and the fixture rules.
 - **The two 403 codes are split by WHOSE authority failed** (0.8.3.13; §6.6 item 2):
   `permission_denied` is **the handler's own grant** missing or failing §6.8 validation —
   and a handler with no valid grant is **not dispatched**; `capability_denied` is the

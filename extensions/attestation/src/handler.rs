@@ -346,11 +346,39 @@ impl AttestationHandler {
             Ok(v) => v,
             Err(e) => return Ok(error(STATUS_BAD_REQUEST, "invalid_params", &e.to_string())),
         };
+        // ⛔ **The index, THEN this request's `included` `[MUST]`**
+        // (EXTENSION-ATTESTATION §6.2: an attestation *"in-flight via
+        // envelope"*; core S-7 rev 7 R-1 is what made it load-bearing).
+        //
+        // The index alone was the whole lookup, so `verify` answered
+        // `attestation_not_indexed` for an attestation the caller **carried in
+        // the same envelope** — the surface §6.2 names explicitly. It read as
+        // fine because every path that mattered had already *persisted* the
+        // attestation: §6.5's ingest put the envelope's entities in the store
+        // and `persist` indexed what this handler minted.
+        //
+        // ⚠ **R-1 removed the first of those and go's K-34 row found it.** That
+        // row drives *"a handler in the same request still finds a carried
+        // signature at its pointer"* through `attestation:verify`, and the
+        // refusal came back **on an operator-chosen chain too** — so the arm
+        // could not be driven at all, and the reported failure was about the
+        // attestation rather than about the signature the row is testing.
+        // *"Its refusal is about the attestation, not the signature's
+        // visibility"* is go's wording, and it is the more useful half: a check
+        // that cannot reach its subject reports on something else.
         let att = match self.index.get(&attestation_hash) {
             Some(a) => a,
-            None => {
-                return Ok(verify_result(false, Some("attestation_not_indexed")));
-            }
+            None => match ctx
+                .included
+                .get(&attestation_hash)
+                .filter(|e| e.entity_type == entity_types::TYPE_ATTESTATION)
+                .and_then(|e| AttestationData::from_entity(e).ok())
+            {
+                Some(a) => a,
+                None => {
+                    return Ok(verify_result(false, Some("attestation_not_indexed")));
+                }
+            },
         };
         let actx = self.ctx(&ctx.included);
         if !verify_attestation_signature(&attestation_hash, &att, &actx) {

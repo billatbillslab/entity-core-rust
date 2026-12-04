@@ -13,9 +13,31 @@
 /// S-8's single validity predicate — see [`validity`].
 pub mod validity;
 pub use validity::{
-    capability_validity, child_ttl_ms, link_is_future_dated, Clocks, Validity, RECOMMENDED_SKEW_MS,
-    S_MAX_MS, W_DEFAULT_MS,
+    capability_validity, child_ttl_ms, link_is_future_dated, seam, wall_clock_ms, Clocks, Validity,
+    RECOMMENDED_SKEW_MS, S_MAX_MS, W_DEFAULT_MS,
 };
+
+/// ⛔ **The lifetime of every capability the handshake or `connect:renew` mints**
+/// (S-7 rev 9: *"Every capability the handshake or `connect:renew` mints carries
+/// `expires_at` [MUST]. Its value is local policy"*).
+///
+/// ⭐ **This constant is what replaced the quota.** Revisions 4 to 8 bounded the
+/// revocation store by counting records per party; rev 9 bounds it by lifetime —
+/// *"then every record any identity can cause with what the floor or `default`
+/// grants it expires, and the store is bounded by the rate the peer admits times
+/// the lifetimes it issues."*
+///
+/// 24 hours, matching `entity-core-go`'s `DefaultHandshakeTokenTTL`: a session is
+/// replaced by a fresh exchange within 24 h (P-5), and a live holder renews on
+/// its session (S-6). **Local policy, so the value is the operator's** — it is a
+/// constant here because this seat exposes no knob for it yet.
+///
+/// ⚠ **`connect:renew` is unbuilt at this seat**, so re-handshaking is the only
+/// renewal: a holder that reconnects is handed a token with more than half its
+/// lifetime left or a fresh one (below), and a holder that never reconnects
+/// loses its authority at the TTL. Named in the packet rather than papered over
+/// with an infinite TTL.
+pub const HANDSHAKE_TOKEN_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
 use entity_hash::Hash;
 use thiserror::Error;
@@ -436,7 +458,22 @@ pub struct MultiGranter {
     /// refusal, and [`Self::validate`] is where it dies. **Nothing downstream
     /// may read `None` as "valid anywhere"**, which is exactly what landed
     /// §5.5 did.
-    pub audience: Option<String>,
+    ///
+    /// ⛔ **A `system/hash`, not a peer-id (rev 6 #13 — our own A-4).** It is
+    /// the content hash of the audience peer's `system/peer` entity. Rev 4
+    /// typed it `system/peer-id`, and that put the *"MUST be a member of
+    /// `signers`"* check somewhere it could not run: `signers` are hashes, so
+    /// the comparison needed each signer's **public key** to derive a peer-id,
+    /// and **a listed signer that has not signed supplies none**. As a hash it
+    /// is a byte compare — so it moves into [`Self::validate`], and M6 becomes
+    /// *"`audience` equals the content hash of the local peer's `system/peer`"*.
+    ///
+    /// ⚠ **`None` ALSO means "this is a held group definition"** (rev 6 #2):
+    /// the group bound at `system/capability/multi-granters/{hex}` is this type
+    /// as `{signers, threshold}` with no `audience`. The two readings of `None`
+    /// are kept apart by *which predicate runs* — [`Self::validate`] for a root
+    /// (refuses `None`), [`Self::validate_group`] for a group (requires it).
+    pub audience: Option<Hash>,
 }
 
 impl MultiGranter {
@@ -448,23 +485,86 @@ impl MultiGranter {
     /// - No duplicate signers
     /// - `audience` present (S-7 rev 4)
     ///
-    /// ⚠ **Membership of `audience` in `signers` is NOT checked here**, and
-    /// that is deliberate: `signers` holds `system/peer` **content hashes** and
-    /// `audience` is a **peer-id**, so the comparison needs the identity
-    /// entities, which only the chain verifier has. It is checked at §5.5 M6
-    /// (`verify_capability_chain`), where the entities are in hand — and
-    /// `a_multi_granter_root_whose_audience_is_not_a_signer_is_refused` is
-    /// where that is pinned. Stated rather than omitted: an absent check reads
-    /// the same as an overlooked one.
+    /// ⭐ **Membership of `audience` in `signers` IS checked here now (rev 6),
+    /// and that is the whole point of retyping the field.** While `audience`
+    /// was a peer-id the comparison needed each signer's identity **entity** to
+    /// derive a peer-id from, so it could only run at §5.5 M6 — and it could
+    /// not run there either for a listed signer that had not signed, which
+    /// supplies no key. As a `system/hash` it is a byte compare over data this
+    /// struct already holds, so it belongs at the structural predicate and runs
+    /// for every root, signed or not.
+    ///
+    /// M6's *other* half — *"`audience` is the content hash of **the local
+    /// peer's** `system/peer`"* — stays at `verify_capability_chain`: it is the
+    /// only half that depends on who is verifying.
     pub fn validate(&self) -> Result<(), CapabilityError> {
-        if self.audience.is_none() {
+        // M3 first, so a root with a nonsense N/K still reports N/K — the
+        // audience clauses below are about field semantics and are only
+        // meaningful once the set is a set.
+        self.validate_shape()?;
+        let Some(audience) = self.audience.as_ref() else {
             return Err(CapabilityError::Invalid(
                 "multi-granter requires `audience` — the one peer at which the root is \
                  valid (§3.6, §5.5 M6). Landed §5.5 accepted such a root at every \
                  constituent that signed it, which is the exposure this field closes"
                     .into(),
             ));
+        };
+        if !self.signers.contains(audience) {
+            return Err(CapabilityError::Invalid(
+                "multi-granter `audience` is not a member of `signers` (§3.6). A \
+                 coordinator that could name a non-signer as the audience would make \
+                 the root valid at a peer the group never chose"
+                    .into(),
+            ));
         }
+        Ok(())
+    }
+
+    /// ⛔ **The HELD GROUP's predicate (S-7 / S-11 rev 6, and rev 7's
+    /// re-check).** A `system/capability/multi-granter` bound at
+    /// `system/capability/multi-granters/{hex(h)}` is a group only when
+    ///
+    /// - `audience` is **absent** — a group is `{signers, threshold}`; it is
+    ///   roots that name an audience, and one group serves many roots;
+    /// - `signers` are **sorted bytewise ascending and distinct**, so the hash
+    ///   a root computes from its own `signers` is the only hash that finds it;
+    /// - M3 holds (N ≥ 2, K ∈ [2, N]).
+    ///
+    /// The path check — *"its content hash is `h`"* — is the caller's, because
+    /// only the caller holds the path. [`multi_granter_group_hash`] is the
+    /// other side of it.
+    ///
+    /// ⚠ **`audience` absent is REQUIRED rather than merely tolerated.** A
+    /// bound entity carrying one is a root someone stored under a group path,
+    /// and admitting it would let a root vouch for its own group — which is
+    /// precisely the unbounded durable write rev 6 closed.
+    pub fn validate_group(&self) -> Result<(), CapabilityError> {
+        self.validate_shape()?;
+        if self.audience.is_some() {
+            return Err(CapabilityError::Invalid(
+                "a held group definition is `{signers, threshold}` with no `audience` \
+                 (S-7 rev 6) — an entity carrying one is a root, and a root may not \
+                 vouch for its own group"
+                    .into(),
+            ));
+        }
+        for pair in self.signers.windows(2) {
+            if pair[0].to_bytes() >= pair[1].to_bytes() {
+                return Err(CapabilityError::Invalid(
+                    "a held group's `signers` MUST be sorted bytewise ascending and \
+                     distinct (S-7 rev 6) — a root finds its group by hashing its own \
+                     sorted set, so any other order is unreachable and any duplicate \
+                     makes two hashes for one group"
+                        .into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// M3's structural constraints, shared by a root and a held group.
+    fn validate_shape(&self) -> Result<(), CapabilityError> {
         let n = self.signers.len();
         if n < 2 {
             return Err(CapabilityError::Invalid(format!(
@@ -1137,7 +1237,7 @@ pub fn check_permission(
         capability,
         local_peer_id,
         false,
-        NO_DECLARED_CONSTRAINT_KEYS,
+        ConstraintDeclaration::keys_only(NO_DECLARED_CONSTRAINT_KEYS),
     )
 }
 
@@ -1169,7 +1269,7 @@ pub fn check_permission_with_declared_constraint_keys(
         capability,
         local_peer_id,
         false,
-        declared_constraint_keys,
+        ConstraintDeclaration::keys_only(declared_constraint_keys),
     )
 }
 
@@ -1210,7 +1310,7 @@ pub fn check_permission_relax_peers(
         capability,
         local_peer_id,
         true,
-        NO_DECLARED_CONSTRAINT_KEYS,
+        ConstraintDeclaration::keys_only(NO_DECLARED_CONSTRAINT_KEYS),
     )
 }
 
@@ -1223,7 +1323,7 @@ fn check_permission_inner(
     capability: &CapabilityToken,
     local_peer_id: &str,
     relax_peers: bool,
-    declared_constraint_keys: &[String],
+    declared: ConstraintDeclaration<'_>,
 ) -> bool {
     for grant in &capability.grants {
         // §3.6 / §5.2 `grant_readable` (0.8.3.24) — BEFORE any dimension.
@@ -1236,7 +1336,7 @@ fn check_permission_inner(
         // the next entry, as it already does for an entry that fails
         // `grant_readable`"*. Putting it after a dimension would make the
         // outcome depend on which dimension failed first.
-        if !grant_constraints_enforceable(grant, declared_constraint_keys) {
+        if !declared.enforceable(grant) {
             continue;
         }
 
@@ -1315,9 +1415,9 @@ pub fn check_permission_with_grant(
     capability: &CapabilityToken,
     local_peer_id: &str,
     granter_peer_id: &str,
-    // S-13 — the target handler's declared `constraint_keys`
-    // (`NO_DECLARED_CONSTRAINT_KEYS` for a handler that declares none).
-    declared_constraint_keys: &[String],
+    // S-13 — the target handler's declaration: its `constraint_keys` and its
+    // own shape predicate for a structured value (rev 6).
+    declared: ConstraintDeclaration<'_>,
 ) -> Option<GrantEntry> {
     for grant in &capability.grants {
         // §3.6 / §5.2 `grant_readable` (0.8.3.24) — BEFORE any dimension.
@@ -1333,7 +1433,7 @@ pub fn check_permission_with_grant(
         // drift apart."* These two loops ARE two copies (they return different
         // things), so each check has to be stated in both or the dispatcher's
         // path and the ambient path disagree about the same token.
-        if !grant_constraints_enforceable(grant, declared_constraint_keys) {
+        if !declared.enforceable(grant) {
             continue;
         }
 
@@ -2830,8 +2930,12 @@ pub fn encode_granter(granter: &Granter) -> entity_ecf::Value {
                 .collect();
             // ECF key order is alphabetical: audience, signers, threshold.
             let mut entries = Vec::with_capacity(3);
-            if let Some(aud) = m.audience.as_deref() {
-                entries.push((text("audience"), text(aud)));
+            // rev 6 (#13): a `system/hash`, so a 33-byte CBOR bstr
+            // (`algorithm || digest`) exactly as every other `system/hash`
+            // field is — never a text peer-id, and never a `{format, digest}`
+            // record (§4.5's bstr extension).
+            if let Some(aud) = m.audience.as_ref() {
+                entries.push((text("audience"), Value::Bytes(aud.to_bytes().to_vec())));
             }
             entries.push((text("signers"), Value::Array(signers)));
             entries.push((text("threshold"), integer(m.threshold as i64)));
@@ -2860,7 +2964,7 @@ pub fn decode_granter(value: &ciborium::Value) -> Result<Granter, CapabilityErro
     if let Some(map) = value.as_map() {
         let mut signers: Option<Vec<Hash>> = None;
         let mut threshold: Option<u64> = None;
-        let mut audience: Option<String> = None;
+        let mut audience: Option<Hash> = None;
         for (k, v) in map {
             match k.as_text() {
                 Some("audience") => {
@@ -2869,7 +2973,13 @@ pub fn decode_granter(value: &ciborium::Value) -> Result<Granter, CapabilityErro
                     // the field's doc. An `audience` of the wrong CBOR type
                     // decodes to `None` and dies at the same gate; it is not
                     // repaired and not silently dropped.
-                    audience = v.as_text().map(|t| t.to_string());
+                    //
+                    // rev 6 (#13): a 33-byte `system/hash` bstr. A **text**
+                    // `audience` is the rev-4 shape, and it decodes to `None`
+                    // here — so a rev-4 root arriving at a rev-6 peer is
+                    // refused as *audience absent* rather than mis-read, which
+                    // is the fail-closed direction.
+                    audience = v.as_bytes().and_then(|b| Hash::from_bytes(b).ok());
                 }
                 Some("signers") => {
                     let arr = v.as_array().ok_or_else(|| {
@@ -3161,9 +3271,72 @@ pub fn grant_readable(grant: &GrantEntry) -> bool {
 /// that declare that key. That is intended: grant authors write one entry per
 /// handler."*
 pub fn grant_constraints_enforceable(grant: &GrantEntry, declared: &[String]) -> bool {
-    match &grant.constraints {
-        None => true,
-        Some(c) => c.keys().all(|k| declared.iter().any(|d| d == k)),
+    ConstraintDeclaration::keys_only(declared).enforceable(grant)
+}
+
+/// ⛔ **What the TARGET HANDLER declares it enforces (S-13), both halves.**
+///
+/// `keys` is §6.13's `constraint_keys` — the key *names*. `understood` is rev
+/// 6's addition: *"a handler that declares a key whose value is **structured**
+/// declares that it understands **every field** of that value"*, and only the
+/// handler knows the shape, so the predicate is the handler's.
+///
+/// ⚠ **`understood: None` is the keys-only form, and it is fail-OPEN on the
+/// inner fields.** It exists for the ambient call sites that have no handler in
+/// hand (a listing, a §5.6 delegation check), where there is no shape to
+/// consult. The **dispatcher** always has the resolved handler and always
+/// supplies it; a dispatch path that passed `None` would be exactly the
+/// seat-wide fail-open rev 6 closed — *"an unknown field inside either failed
+/// open at every seat that checked only the outer keys."*
+#[derive(Clone, Copy)]
+pub struct ConstraintDeclaration<'a> {
+    keys: &'a [String],
+    understood: Option<&'a ConstraintShapePredicate<'a>>,
+}
+
+/// The handler's own *"do I understand every field of this value"* predicate —
+/// `Handler::constraint_value_understood`, erased so `core/capability` need not
+/// see the handler trait.
+/// ⚠ **The `+ 'a` is load-bearing.** Without it the alias means `dyn Fn +
+/// 'static`, and the dispatcher's predicate borrows the resolved handler — so
+/// it would not compile there, which is where it is needed.
+pub type ConstraintShapePredicate<'a> = dyn Fn(&str, &ciborium::Value) -> bool + 'a;
+
+impl<'a> ConstraintDeclaration<'a> {
+    /// The key names alone. No inner-field check — see the type's warning.
+    pub fn keys_only(keys: &'a [String]) -> Self {
+        Self {
+            keys,
+            understood: None,
+        }
+    }
+
+    /// The full declaration: names plus the handler's own shape predicate
+    /// (`Handler::constraint_value_understood`).
+    pub fn new(keys: &'a [String], understood: &'a ConstraintShapePredicate<'a>) -> Self {
+        Self {
+            keys,
+            understood: Some(understood),
+        }
+    }
+
+    /// Is every `constraints` key on this entry declared, **and** every field
+    /// inside every structured value understood?
+    pub fn enforceable(&self, grant: &GrantEntry) -> bool {
+        let Some(c) = &grant.constraints else {
+            return true;
+        };
+        for (key, value) in c {
+            if !self.keys.iter().any(|d| d == key) {
+                return false;
+            }
+            if let Some(understood) = self.understood {
+                if !understood(key, value) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 }
 
@@ -3771,7 +3944,7 @@ mod tests {
             &with_peers(Some(IdScope::new(vec![FOREIGN_PEER.into()]))),
             LOCAL_PEER,
             LOCAL_PEER,
-            NO_DECLARED_CONSTRAINT_KEYS,
+            ConstraintDeclaration::keys_only(NO_DECLARED_CONSTRAINT_KEYS),
         )
         .is_some());
         assert!(
@@ -3783,7 +3956,7 @@ mod tests {
                 &with_peers(None),
                 LOCAL_PEER,
                 LOCAL_PEER,
-                NO_DECLARED_CONSTRAINT_KEYS,
+                ConstraintDeclaration::keys_only(NO_DECLARED_CONSTRAINT_KEYS),
             )
             .is_none(),
             "the dispatch boundary must deny the absent-peers escalation too"
@@ -4135,7 +4308,7 @@ mod tests {
                 &peers_token(peers),
                 LOCAL_PEER,
                 LOCAL_PEER,
-                NO_DECLARED_CONSTRAINT_KEYS,
+                ConstraintDeclaration::keys_only(NO_DECLARED_CONSTRAINT_KEYS),
             )
         };
         assert!(
@@ -4510,7 +4683,7 @@ mod tests {
                     &token,
                     LOCAL_PEER,
                     REMOTE_GRANTER,
-                    NO_DECLARED_CONSTRAINT_KEYS,
+                    ConstraintDeclaration::keys_only(NO_DECLARED_CONSTRAINT_KEYS),
                 )
                 .is_none(),
                 "peer-relative resource {:?} on a FOREIGN-granted cap authorized \
@@ -4533,7 +4706,7 @@ mod tests {
                 &open,
                 LOCAL_PEER,
                 REMOTE_GRANTER,
-                NO_DECLARED_CONSTRAINT_KEYS,
+                ConstraintDeclaration::keys_only(NO_DECLARED_CONSTRAINT_KEYS),
             )
             .is_some(),
             "explicit cross-peer /*/* form must still authorize — §5.5a mandates \
@@ -4556,7 +4729,7 @@ mod tests {
                 &token,
                 LOCAL_PEER,
                 REMOTE_GRANTER,
-                NO_DECLARED_CONSTRAINT_KEYS,
+                ConstraintDeclaration::keys_only(NO_DECLARED_CONSTRAINT_KEYS),
             )
             .is_some(),
             "a granter-local resource must cover the GRANTER's own namespace",

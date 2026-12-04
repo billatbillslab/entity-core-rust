@@ -131,7 +131,20 @@ fn parse_constraints(grant: &Option<GrantEntry>) -> QueryConstraints {
                                 );
                             }
                         }
-                        _ => {}
+                        // ⚠ **Unreachable under S-13 rev 6, and kept as the
+                        // fail-closed floor rather than removed.** An entry
+                        // carrying an unknown field inside `type_scope` is
+                        // skipped by `constraint_value_understood` above, so
+                        // this reader never sees one. If a future path reaches
+                        // here without that gate, dropping the field silently
+                        // is the fail-open the item closes — so it is logged.
+                        other => {
+                            tracing::warn!(
+                                field = ?other,
+                                "S-13: an unknown field inside `type_scope` reached the \
+                                 reader — the readability gate did not run on this path"
+                            );
+                        }
                     }
                 }
             }
@@ -670,6 +683,33 @@ impl Handler for QueryHandler {
     /// which types a query may reach.
     fn constraint_keys(&self) -> &[&str] {
         &["max_results", "type_scope"]
+    }
+
+    /// ⛔ **S-13 rev 6 — fail-closed INSIDE `type_scope` `[MUST]`.**
+    ///
+    /// `type_scope`'s value is an **id-scope**, so it is a container and the
+    /// rule is keyed on containers: a field inside it this handler does not
+    /// enforce makes the entry unreadable here, exactly as an undeclared key
+    /// does. This handler reads `include` and `exclude`
+    /// (`query_constraints_from_grant`) and nothing else — and it used to
+    /// **silently drop** anything else (`_ => {}`), which is the fail-open
+    /// arch measured *"at every seat that checked only the outer keys."*
+    ///
+    /// `max_results` is a scalar and so has no fields to not-understand; it is
+    /// accepted whatever its type, because a malformed value is a decode
+    /// question and not a readability one (the reader above already ignores a
+    /// non-integer).
+    fn constraint_value_understood(&self, key: &str, value: &ciborium::Value) -> bool {
+        if key != "type_scope" {
+            return true;
+        }
+        let Some(map) = value.as_map() else {
+            // Not an id-scope at all. A value whose SHAPE this handler cannot
+            // read is one whose fields it certainly cannot enforce.
+            return false;
+        };
+        map.iter()
+            .all(|(k, _)| matches!(k.as_text(), Some("include") | Some("exclude")))
     }
 }
 

@@ -487,12 +487,18 @@ impl RoleHandler {
     /// them accept its request and revoke nothing, with the whole suite still
     /// green (`entity-core-go` `-06-g` §2.1; it found the same four paths at
     /// its own seat and nothing noticed until it added a marker test).
+    ///
+    /// `revoked_by` is `None` for a sweep with no caller — an unassign, an
+    /// exclude, a re-derive — and **this peer is then the revoker** (rev 8
+    /// R-h): *"a marker this peer writes on its own decision … names this
+    /// peer."* The parameter stays `Option` at this call site because an
+    /// operation **with** a caller records the caller.
     fn write_revocation_marker_for(&self, token: Hash, revoked_by: Option<Hash>) {
         let expires_at = entity_handler::earliest_chain_expiry(&token, self.content_store.as_ref());
         entity_handler::write_revocation_marker(
             &self.local_peer_id,
             &token,
-            revoked_by,
+            revoked_by.unwrap_or(self.identity_hash),
             expires_at,
             web_time::SystemTime::now()
                 .duration_since(web_time::UNIX_EPOCH)

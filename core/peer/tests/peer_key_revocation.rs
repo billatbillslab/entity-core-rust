@@ -110,20 +110,28 @@ impl Fixture {
             .with_cache(&self.cache)
     }
 
-    /// Deliver a revocation the way the wire does: ingest its signature at the
-    /// §3.5 invariant pointer first (which is what S-10's bind does), then
-    /// offer the revocation.
+    /// Deliver a revocation the way the wire does **under rev 9**: it arrives in
+    /// the envelope's `included`, with its signature, and **nothing is bound or
+    /// stored by arriving**.
+    ///
+    /// ⚠ **This fixture used to bind the signature at the signer's §3.5 pointer
+    /// first, and that is what §6.5's ingest did.** Rev 9's *"carrying a thing
+    /// persists nothing"* removed that step for every caller — and the old
+    /// fixture does not merely over-prepare, it **inverts two rows**: a bound
+    /// signature is itself a statement this peer keeps, so under S-9's
+    /// bound-statement tier (go's R9-1) every carried revocation would make its
+    /// own key *hold authority here* and the third tier would collapse to
+    /// *Bound*. `open a session, revoke yourself, repeat` would grow the
+    /// permanent subtree again, through the retention split rather than past it.
     fn deliver(
         &mut self,
         revocation: &Entity,
         sig: &Entity,
-        signer_pid: &str,
+        _signer_pid: &str,
     ) -> RevocationRetention {
-        self.cs.put(sig.clone()).unwrap();
-        self.li.set(
-            &entity_hash::invariant_signature_path(signer_pid, &revocation.content_hash),
-            sig.content_hash,
-        );
+        self.included.insert(sig.content_hash, sig.clone());
+        self.included
+            .insert(revocation.content_hash, revocation.clone());
         let view = PeerRevocationView::new(LOCAL, &self.cs, &self.li)
             .with_included(&self.included)
             .with_cache(&self.cache);
@@ -398,5 +406,215 @@ fn a_revocation_is_total_and_revoked_at_is_never_read() {
     assert!(
         f.view().key_revoked(&v.hash),
         "total: the key is revoked regardless of when the revocation says it happened"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ⛔ S-9 rev 9 — the configuration tier is WIDER than policy and deny
+// ---------------------------------------------------------------------------
+//
+// > *"Configuration — this peer's own configuration names the key: a policy
+// > entry, a deny entry, **a held group**, or **any entry an extension keys by
+// > a party, such as a role assignment**. The revocation is bound in the
+// > grow-only subtree and is permanent."*
+//
+// ⚠ **Both rows below are fail-OPEN when they are missing, and go hit exactly
+// this at its own seat (its trap T-4):** *"a role-holding key whose revocation
+// was cached would get its role back on eviction."* The same is true of a
+// constituent of a group this peer holds — its signature on every root of that
+// group counts again once the revocation is evicted.
+//
+// ⚠ **An eviction is what makes this observable, and nothing in a one-shot
+// row sees it.** A cached revocation refuses the key *while it is cached*
+// (`key_revoked` reads the cache), so a row that only asserts refusal passes
+// either way. The assertion has to be on the **retention**.
+
+/// A `system/capability/multi-granter-group` naming `peer` as a constituent,
+/// bound at its own hash — the only referent of *"a group this peer holds"*.
+fn bind_group_naming(f: &Fixture, peer: &Hash) {
+    let other = Hash::compute("system/peer", b"co-signer");
+    let mut signers = vec![*peer, other];
+    signers.sort_by_key(|h| h.to_bytes());
+    let group = entity_capability::MultiGranter {
+        signers,
+        threshold: 2,
+        audience: None,
+    };
+    let value = entity_capability::encode_granter(&entity_capability::Granter::Multi(group));
+    let entity = Entity::new(entity_types::TYPE_CAP_MULTI_GRANTER_GROUP, to_ecf(&value)).unwrap();
+    let h = entity.content_hash;
+    f.cs.put(entity).unwrap();
+    f.li.set(&entity_hash::multi_granter_group_path(LOCAL, &h), h);
+}
+
+#[test]
+fn a_held_groups_constituent_has_its_revocation_bound_not_cached() {
+    let mut f = Fixture::new();
+    let v = victim(0xB1);
+    f.cs.put(v.identity.clone()).unwrap();
+    bind_group_naming(&f, &v.hash);
+
+    let rev = revocation_entity(&v.hash);
+    let sig = signature(&v.kp, v.hash, rev.content_hash);
+    assert_eq!(
+        f.deliver(&rev, &sig, &v.pid),
+        RevocationRetention::Bound,
+        "rev 9: a held group is this peer's own configuration, and it is what makes \
+         this key's signature count on every root of that group. Cached, an eviction \
+         makes those signatures count again — which is NOT *nothing a fresh identity \
+         could not already have here*."
+    );
+    assert!(
+        f.li.get(&peer_revocation_path(LOCAL, &v.hash)).is_some(),
+        "...bound in the grow-only subtree, where it is permanent"
+    );
+}
+
+/// ⛔ **Any entry an EXTENSION keys by a party is configuration too**, and the
+/// extension has to say so: core cannot import an extension, so
+/// `register_party_config` is the seam (go added `RegisterPartyConfig` for the
+/// same reason).
+///
+/// ⚠ **An extension that keys configuration by a party and does not register
+/// is fail-open and prints nothing.** This row drives the seam with a stand-in
+/// predicate rather than `extensions/role`, because the seam is the mechanism
+/// under test — the role wiring's own registration is asserted by the
+/// `role_assignment_names_party` unit beside the paths it parses.
+#[test]
+fn an_extensions_party_keyed_configuration_binds_the_revocation() {
+    // The stand-in: a predicate that reads a path only this test writes.
+    fn names(li: &dyn LocationIndex, peer: &Hash) -> bool {
+        li.get(&format!("/{LOCAL}/app/assignment/{}", peer.to_hex()))
+            .is_some()
+    }
+    entity_peer::revocation::register_party_config("test-extension", names);
+
+    let mut f = Fixture::new();
+    let v = victim(0xB2);
+    f.cs.put(v.identity.clone()).unwrap();
+
+    // Control first: with nothing at the extension's path, the key holds
+    // nothing here and its revocation is CACHED. Without this half, a
+    // predicate that answered `true` for everything would pass the row below.
+    let rev = revocation_entity(&v.hash);
+    let sig = signature(&v.kp, v.hash, rev.content_hash);
+    assert_eq!(
+        f.deliver(&rev, &sig, &v.pid),
+        RevocationRetention::Cached,
+        "CONTROL: no extension entry names this key yet"
+    );
+
+    // Now the extension's configuration names it.
+    let other = victim(0xB3);
+    f.cs.put(other.identity.clone()).unwrap();
+    let marker = Entity::new("app/assignment", to_ecf(&Value::Map(vec![]))).unwrap();
+    let mh = marker.content_hash;
+    f.cs.put(marker).unwrap();
+    f.li.set(
+        &format!("/{LOCAL}/app/assignment/{}", other.hash.to_hex()),
+        mh,
+    );
+
+    let rev2 = revocation_entity(&other.hash);
+    let sig2 = signature(&other.kp, other.hash, rev2.content_hash);
+    assert_eq!(
+        f.deliver(&rev2, &sig2, &other.pid),
+        RevocationRetention::Bound,
+        "rev 9: *any entry an extension keys by a party, such as a role assignment*. \
+         go's trap T-4: cached, an eviction hands the role back."
+    );
+}
+
+/// ⛔ **S-9 rev 9's SECOND tier — a chain rooted here, delivered beside the
+/// revocation, binds it** (go's row `peer_revocation_beside_chain_rooted_here_bound`).
+///
+/// > *"A chain — the revocation arrives beside a chain rooted at this peer that
+/// > verifies here and names the key. It is bound, and MAY be removed once `D ≥`
+/// > that chain's latest `expires_at` + `S_MAX`. Every handshake-minted chain
+/// > expires (S-7), so this tier is bounded by lifetimes, as markers are."*
+///
+/// ⚠ **This is the owner's remedy for a delegated key** — *"deliver the
+/// revocation with the chain"* — and it is what keeps a cache flood from
+/// reviving a delegation. Revision 5 added the arm, revision 7 narrowed it to
+/// chains rooted at an **operator-chosen** grantee, and rev 9 withdrew *chosen*:
+/// any chain rooted here counts, because the chain's own expiry bounds the
+/// record.
+///
+/// ⚠ **`VERIFIES`, not *resolves*.** The control below delivers the same chain
+/// with no signature over it: a link anyone can file would otherwise make any
+/// key's revocation permanent, which is the unbounded store from the other
+/// direction.
+#[test]
+fn a_revocation_beside_a_chain_rooted_here_is_bound_and_an_unsigned_chain_is_not() {
+    let local_kp = Keypair::from_seed([0xC1u8; 32]);
+    let local_identity_entity = local_kp.peer_entity().unwrap();
+    let local_identity = local_identity_entity.content_hash;
+    let local_pid = local_kp.peer_id().to_string();
+
+    let delegate = |signed: bool| -> RevocationRetention {
+        let cs = MemoryContentStore::new();
+        let li = MemoryLocationIndex::new();
+        let cache = BoundedRevocationCache::new(8);
+        cs.put(local_identity_entity.clone()).unwrap();
+
+        let v = victim(0xC2);
+        cs.put(v.identity.clone()).unwrap();
+
+        // A root this peer granted to the victim's key, with a lifetime — the
+        // shape the handshake now mints.
+        let root = entity_capability::CapabilityToken {
+            grants: vec![entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
+                resources: entity_capability::PathScope::new(vec!["*".into()]),
+                operations: entity_capability::IdScope::new(vec!["get".into()]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            }],
+            granter: entity_capability::Granter::single(local_identity),
+            grantee: v.hash,
+            parent: None,
+            created_at: 1,
+            expires_at: Some(1_900_000_000_000),
+            not_before: None,
+            delegation_caveats: None,
+        };
+        let root_entity = root.to_entity().unwrap();
+
+        let rev = revocation_entity(&v.hash);
+        let self_sig = signature(&v.kp, v.hash, rev.content_hash);
+
+        let mut included: BTreeMap<Hash, Entity> = BTreeMap::new();
+        included.insert(rev.content_hash, rev.clone());
+        included.insert(self_sig.content_hash, self_sig);
+        included.insert(root_entity.content_hash, root_entity.clone());
+        included.insert(local_identity, local_identity_entity.clone());
+        included.insert(v.hash, v.identity.clone());
+        if signed {
+            let link_sig = signature(&local_kp, local_identity, root_entity.content_hash);
+            included.insert(link_sig.content_hash, link_sig);
+        }
+
+        let view = PeerRevocationView::new(&local_pid, &cs, &li)
+            .with_identity(local_identity)
+            .with_included(&included)
+            .with_cache(&cache);
+        accept_carried_peer_revocation(&rev, &view, &cs, &li, &cache)
+    };
+
+    assert_eq!(
+        delegate(true),
+        RevocationRetention::Bound,
+        "rev 9: the chain is rooted here, verifies here and names the key, so the \
+         revocation is bound — and it is bounded by the chain's own `expires_at`, not \
+         by a quota"
+    );
+    assert_eq!(
+        delegate(false),
+        RevocationRetention::Cached,
+        "CONTROL: *verified, never located*. A link with no signature over it is bytes \
+         any fresh identity can file; admitting it would make every key's revocation \
+         permanent on request, which is the unbounded store from the other side."
     );
 }

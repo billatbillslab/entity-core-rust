@@ -47,6 +47,15 @@ fn make_identity_from_seed(seed: u8) -> Identity {
     }
 }
 
+/// The verifying peer's frame — its peer-id **and** its `system/peer` hash.
+///
+/// rev 6 (#13) retyped a multi-granter `audience` to `system/hash`, so M6 is a
+/// hash compare and the frame has to carry both values. Every row below that
+/// used to pass `&alice.peer_id` now passes `&frame(&alice)`.
+fn frame(id: &Identity) -> entity_protocol::LocalPeer<'_> {
+    entity_protocol::LocalPeer::new(&id.peer_id, id.hash)
+}
+
 /// Build a capability entity from a `CapabilityToken`. Uses the public ECF
 /// encoder, including the polymorphic granter encoding (M8).
 fn make_cap_entity(token: &CapabilityToken) -> Entity {
@@ -135,7 +144,7 @@ fn vec1_single_sig_valid_chain_allow() {
     let cap = make_cap_entity(&token);
     let sig = sign_entity(&alice.keypair, alice.hash, cap.content_hash);
     let included = included_btree(vec![alice.entity.clone(), bob.entity, cap.clone(), sig]);
-    assert!(verify_capability_chain(&cap.content_hash, &included, &alice.peer_id).is_ok());
+    assert!(verify_capability_chain(&cap.content_hash, &included, &frame(&alice)).is_ok());
 }
 
 // ---------------------------------------------------------------------------
@@ -154,7 +163,7 @@ fn vec2_multisig_2of3_two_valid_sigs_allow() {
         signers: vec![alice.hash, cold1.hash, _cold2.hash],
         threshold: 2,
         // §5.5 M6 rev 4: the ONE peer at which this root is valid.
-        audience: Some(alice.peer_id.clone()),
+        audience: Some(alice.hash),
     };
     let token = CapabilityToken {
         grants: ms_grants(),
@@ -178,7 +187,7 @@ fn vec2_multisig_2of3_two_valid_sigs_allow() {
         sig_alice,
         sig_cold1,
     ]);
-    assert!(verify_capability_chain(&cap.content_hash, &included, &alice.peer_id).is_ok());
+    assert!(verify_capability_chain(&cap.content_hash, &included, &frame(&alice)).is_ok());
 }
 
 #[test]
@@ -191,7 +200,7 @@ fn vec3_multisig_2of3_one_valid_sig_deny() {
         signers: vec![alice.hash, cold1.hash, cold2.hash],
         threshold: 2,
         // §5.5 M6 rev 4: the ONE peer at which this root is valid.
-        audience: Some(alice.peer_id.clone()),
+        audience: Some(alice.hash),
     };
     let token = CapabilityToken {
         grants: ms_grants(),
@@ -214,8 +223,18 @@ fn vec3_multisig_2of3_one_valid_sig_deny() {
         cap.clone(),
         sig_alice,
     ]);
-    let err = verify_capability_chain(&cap.content_hash, &included, &alice.peer_id).unwrap_err();
-    assert!(matches!(err, ProtocolError::InvalidSignature));
+    let err = verify_capability_chain(&cap.content_hash, &included, &frame(&alice)).unwrap_err();
+    // ⛔ **`capability_denied`, not `invalid_signature` (rev 7 G-4).** Every
+    // signature this root carries verifies; what fails is M4's **count**. The
+    // old code told the caller a signature was forged, which is the one thing
+    // that is not true here — and it collided with the code for a root killed
+    // by withdrawals, where the remedy is the opposite (nothing will revive it,
+    // versus more signatures may yet arrive).
+    assert!(
+        matches!(err, ProtocolError::CapabilityInvalid(_)),
+        "rev 7 G-4: a root that never reached `threshold` fails M4 → `capability_denied`;          got {err:?}"
+    );
+    assert_eq!(err.wire_status_code(), 403);
 }
 
 #[test]
@@ -228,7 +247,7 @@ fn vec4_multisig_2of3_three_valid_sigs_allow() {
         signers: vec![alice.hash, cold1.hash, cold2.hash],
         threshold: 2,
         // §5.5 M6 rev 4: the ONE peer at which this root is valid.
-        audience: Some(alice.peer_id.clone()),
+        audience: Some(alice.hash),
     };
     let token = CapabilityToken {
         grants: ms_grants(),
@@ -254,7 +273,7 @@ fn vec4_multisig_2of3_three_valid_sigs_allow() {
         s2,
         s3,
     ]);
-    assert!(verify_capability_chain(&cap.content_hash, &included, &alice.peer_id).is_ok());
+    assert!(verify_capability_chain(&cap.content_hash, &included, &frame(&alice)).is_ok());
 }
 
 #[test]
@@ -267,7 +286,7 @@ fn vec14_multisig_3of3_all_signed_allow() {
         signers: vec![alice.hash, bob.hash, carol.hash],
         threshold: 3,
         // §5.5 M6 rev 4: the ONE peer at which this root is valid.
-        audience: Some(alice.peer_id.clone()),
+        audience: Some(alice.hash),
     };
     let token = CapabilityToken {
         grants: ms_grants(),
@@ -293,7 +312,7 @@ fn vec14_multisig_3of3_all_signed_allow() {
         s2,
         s3,
     ]);
-    assert!(verify_capability_chain(&cap.content_hash, &included, &alice.peer_id).is_ok());
+    assert!(verify_capability_chain(&cap.content_hash, &included, &frame(&alice)).is_ok());
 }
 
 // ---------------------------------------------------------------------------
@@ -329,7 +348,7 @@ fn vec5_multisig_with_parent_deny() {
         signers: vec![alice.hash, cold1.hash, cold2.hash],
         threshold: 2,
         // §5.5 M6 rev 4: the ONE peer at which this root is valid.
-        audience: Some(alice.peer_id.clone()),
+        audience: Some(alice.hash),
     };
     let token = CapabilityToken {
         grants: ms_grants(),
@@ -355,7 +374,7 @@ fn vec5_multisig_with_parent_deny() {
         s1,
         s2,
     ]);
-    let err = verify_capability_chain(&cap.content_hash, &included, &alice.peer_id).unwrap_err();
+    let err = verify_capability_chain(&cap.content_hash, &included, &frame(&alice)).unwrap_err();
     // Per follow-up #4: M3 violations MUST surface as
     // CapabilityInvalid → 403 capability_denied at the wire boundary.
     assert!(
@@ -380,7 +399,7 @@ fn vec6_multisig_k_equals_1_deny() {
         threshold: 1,
         // `audience` is required (§3.6); these rows exercise M3,
         // so it is present and never read.
-        audience: Some("audience-peer".to_string()),
+        audience: Some(Hash::compute("t", b"audience-peer")),
     };
     assert!(m.validate().is_err());
 }
@@ -392,7 +411,7 @@ fn vec7_multisig_k_equals_0_deny() {
         threshold: 0,
         // `audience` is required (§3.6); these rows exercise M3,
         // so it is present and never read.
-        audience: Some("audience-peer".to_string()),
+        audience: Some(Hash::compute("t", b"audience-peer")),
     };
     assert!(m.validate().is_err());
 }
@@ -404,7 +423,7 @@ fn vec8_multisig_k_greater_than_n_deny() {
         threshold: 3,
         // `audience` is required (§3.6); these rows exercise M3,
         // so it is present and never read.
-        audience: Some("audience-peer".to_string()),
+        audience: Some(Hash::compute("t", b"audience-peer")),
     };
     assert!(m.validate().is_err());
 }
@@ -417,7 +436,7 @@ fn vec9_multisig_duplicate_signers_deny() {
         threshold: 2,
         // `audience` is required (§3.6); these rows exercise M3,
         // so it is present and never read.
-        audience: Some("audience-peer".to_string()),
+        audience: Some(Hash::compute("t", b"audience-peer")),
     };
     assert!(m.validate().is_err());
 }
@@ -429,7 +448,7 @@ fn vec10_multisig_n_equals_1_deny() {
         threshold: 2,
         // `audience` is required (§3.6); these rows exercise M3,
         // so it is present and never read.
-        audience: Some("audience-peer".to_string()),
+        audience: Some(Hash::compute("t", b"audience-peer")),
     };
     assert!(m.validate().is_err());
 }
@@ -453,7 +472,7 @@ fn vec11_multisig_local_peer_not_in_signers_deny() {
         signers: vec![alice.hash, bob.hash, carol.hash],
         threshold: 2,
         // §5.5 M6 rev 4: the ONE peer at which this root is valid.
-        audience: Some(alice.peer_id.clone()),
+        audience: Some(alice.hash),
     };
     let token = CapabilityToken {
         grants: ms_grants(),
@@ -477,7 +496,7 @@ fn vec11_multisig_local_peer_not_in_signers_deny() {
         s1,
         s2,
     ]);
-    let err = verify_capability_chain(&cap.content_hash, &included, &stranger.peer_id).unwrap_err();
+    let err = verify_capability_chain(&cap.content_hash, &included, &frame(&stranger)).unwrap_err();
     assert!(matches!(err, ProtocolError::NotLocalPeer));
 }
 
@@ -494,7 +513,7 @@ fn vec12_multisig_local_peer_in_signers_but_not_signed_deny() {
         signers: vec![alice.hash, bob.hash, carol.hash],
         threshold: 2,
         // §5.5 M6 rev 4: the ONE peer at which this root is valid.
-        audience: Some(alice.peer_id.clone()),
+        audience: Some(alice.hash),
     };
     let token = CapabilityToken {
         grants: ms_grants(),
@@ -518,7 +537,7 @@ fn vec12_multisig_local_peer_in_signers_but_not_signed_deny() {
         s_bob,
         s_carol,
     ]);
-    let err = verify_capability_chain(&cap.content_hash, &included, &alice.peer_id).unwrap_err();
+    let err = verify_capability_chain(&cap.content_hash, &included, &frame(&alice)).unwrap_err();
     assert!(matches!(err, ProtocolError::NotLocalPeer));
 }
 
@@ -564,7 +583,7 @@ fn vec16_creator_authority_multisig_in_signers_and_signed_found() {
         signers: vec![alice.hash, bob.hash, carol.hash],
         threshold: 2,
         // §5.5 M6 rev 4: the ONE peer at which this root is valid.
-        audience: Some(alice.peer_id.clone()),
+        audience: Some(alice.hash),
     };
     let token = CapabilityToken {
         grants: ms_grants(),
@@ -604,7 +623,7 @@ fn vec17_creator_authority_multisig_in_signers_didnt_sign_not_found() {
         signers: vec![alice.hash, bob.hash, carol.hash],
         threshold: 2,
         // §5.5 M6 rev 4: the ONE peer at which this root is valid.
-        audience: Some(alice.peer_id.clone()),
+        audience: Some(alice.hash),
     };
     let token = CapabilityToken {
         grants: ms_grants(),
@@ -661,7 +680,7 @@ fn vec18b_granter_map_decodes_as_multi() {
         threshold: 2,
         // `audience` is required (§3.6); these rows exercise M3,
         // so it is present and never read.
-        audience: Some("audience-peer".to_string()),
+        audience: Some(Hash::compute("t", b"audience-peer")),
     };
     let encoded = encode_granter(&Granter::Multi(m.clone()));
     let cbor = entity_ecf::to_ecf(&encoded);
@@ -703,7 +722,7 @@ fn vec19_multisig_root_with_single_sig_child_allow() {
         signers: vec![alice.hash, cold1.hash, _cold2.hash],
         threshold: 2,
         // §5.5 M6 rev 4: the ONE peer at which this root is valid.
-        audience: Some(alice.peer_id.clone()),
+        audience: Some(alice.hash),
     };
     // Root grantee = alice (so alice can issue the child).
     let root_token = CapabilityToken {
@@ -744,7 +763,7 @@ fn vec19_multisig_root_with_single_sig_child_allow() {
         sig_cold1,
         sig_child,
     ]);
-    assert!(verify_capability_chain(&child.content_hash, &included, &alice.peer_id).is_ok());
+    assert!(verify_capability_chain(&child.content_hash, &included, &frame(&alice)).is_ok());
 }
 
 #[test]
@@ -767,7 +786,7 @@ fn vec19b_multisig_root_with_three_single_sig_links_allow() {
         signers: vec![alice.hash, cold1.hash, _cold2.hash],
         threshold: 2,
         // §5.5 M6 rev 4: the ONE peer at which this root is valid.
-        audience: Some(alice.peer_id.clone()),
+        audience: Some(alice.hash),
     };
     let root_token = CapabilityToken {
         grants: ms_grants_xpeer(),
@@ -842,7 +861,7 @@ fn vec19b_multisig_root_with_three_single_sig_links_allow() {
         s_l2,
         s_l3,
     ]);
-    assert!(verify_capability_chain(&l3.content_hash, &included, &alice.peer_id).is_ok());
+    assert!(verify_capability_chain(&l3.content_hash, &included, &frame(&alice)).is_ok());
 }
 
 /// V7 §5.5a / §PR-8 (V1' chain-walk surface) — the negative case vec19b's
@@ -925,7 +944,7 @@ fn vec19c_foreign_granter_bare_wildcard_chain_deny() {
     ]);
     // leaf `/{V}/some/path` ⊄ mid `/{A}/*` → AttenuationViolation.
     assert!(matches!(
-        verify_capability_chain(&leaf.content_hash, &included, &v.peer_id),
+        verify_capability_chain(&leaf.content_hash, &included, &frame(&v)),
         Err(ProtocolError::AttenuationViolation)
     ));
 }
@@ -980,7 +999,7 @@ fn run_chain_walk_with_k_threshold(k: u64) -> ProtocolError {
         signers: vec![alice.hash, bob.hash, carol.hash],
         threshold: k,
         // §5.5 M6 rev 4: the ONE peer at which this root is valid.
-        audience: Some(alice.peer_id.clone()),
+        audience: Some(alice.hash),
     };
     let token = CapabilityToken {
         grants: ms_grants(),
@@ -1006,7 +1025,7 @@ fn run_chain_walk_with_k_threshold(k: u64) -> ProtocolError {
         s1,
         s2,
     ]);
-    verify_capability_chain(&cap.content_hash, &included, &alice.peer_id).unwrap_err()
+    verify_capability_chain(&cap.content_hash, &included, &frame(&alice)).unwrap_err()
 }
 
 #[test]
@@ -1058,7 +1077,7 @@ fn vec25a_m3_beats_missing_sigs() {
         signers: vec![alice.hash, bob.hash, carol.hash],
         threshold: 99, // M3 violation: K > N
         // §5.5 M6 rev 4: the ONE peer at which this root is valid.
-        audience: Some(alice.peer_id.clone()),
+        audience: Some(alice.hash),
     };
     let token = CapabilityToken {
         grants: ms_grants(),
@@ -1079,7 +1098,7 @@ fn vec25a_m3_beats_missing_sigs() {
         grantee.entity,
         cap.clone(),
     ]);
-    let err = verify_capability_chain(&cap.content_hash, &included, &alice.peer_id).unwrap_err();
+    let err = verify_capability_chain(&cap.content_hash, &included, &frame(&alice)).unwrap_err();
     assert!(
         matches!(err, ProtocolError::CapabilityInvalid(_)),
         "M3 must fire before missing-sig check, got: {err:?}"
@@ -1099,7 +1118,7 @@ fn vec25b_m3_beats_invalid_sigs() {
         signers: vec![alice.hash, bob.hash, carol.hash],
         threshold: 99, // M3 violation
         // §5.5 M6 rev 4: the ONE peer at which this root is valid.
-        audience: Some(alice.peer_id.clone()),
+        audience: Some(alice.hash),
     };
     let token = CapabilityToken {
         grants: ms_grants(),
@@ -1125,7 +1144,7 @@ fn vec25b_m3_beats_invalid_sigs() {
         bad1,
         bad2,
     ]);
-    let err = verify_capability_chain(&cap.content_hash, &included, &alice.peer_id).unwrap_err();
+    let err = verify_capability_chain(&cap.content_hash, &included, &frame(&alice)).unwrap_err();
     assert!(
         matches!(err, ProtocolError::CapabilityInvalid(_)),
         "M3 must fire before invalid-sig check, got: {err:?}"
@@ -1149,7 +1168,7 @@ fn token_with_multi_granter_roundtrips() {
         threshold: 2,
         // `audience` is required (§3.6); these rows exercise M3,
         // so it is present and never read.
-        audience: Some("audience-peer".to_string()),
+        audience: Some(Hash::compute("t", b"audience-peer")),
     };
     let token = CapabilityToken {
         grants: ms_grants(),
@@ -1253,7 +1272,7 @@ fn chain_no_delegation_denied() {
         s_root,
         s_child,
     ]);
-    let err = verify_capability_chain(&child.content_hash, &included, &alice.peer_id)
+    let err = verify_capability_chain(&child.content_hash, &included, &frame(&alice))
         .expect_err("child of a no_delegation parent MUST be denied");
     assert!(
         matches!(err, ProtocolError::CapabilityInvalid(_)),
@@ -1310,7 +1329,7 @@ fn chain_max_delegation_ttl_denied() {
         s_root,
         s_child,
     ]);
-    let err = verify_capability_chain(&child.content_hash, &included, &alice.peer_id)
+    let err = verify_capability_chain(&child.content_hash, &included, &frame(&alice))
         .expect_err("child lifetime exceeding max_delegation_ttl MUST be denied");
     assert!(
         matches!(err, ProtocolError::CapabilityInvalid(_)),
@@ -1321,6 +1340,17 @@ fn chain_max_delegation_ttl_denied() {
 /// F: a chain with a not-yet-valid intermediate link MUST deny, even when the
 /// leaf itself is currently valid. Pre-fix only the leaf's temporal bounds
 /// were checked.
+///
+/// ⚠ **This fixture used `ms_grants()` and so carried a SECOND, independent
+/// defect**, which rev 7's reordering exposed. Under §5.5a per-link framing a
+/// bare `*` canonicalizes against each link's own granter, so the leaf's
+/// (granter bob) is `/{bob}/*` and is not a subset of the mid link's
+/// `/{alice}/*` — an attenuation violation. Validity used to be checked before
+/// attenuation, so the row went green on the code it asserted and would have
+/// gone green with no temporal check at all. G-1 puts attenuation in step 1 and
+/// validity in step 3, which surfaced it. `ms_grants_xpeer()` is the
+/// frame-invariant form, and with it the temporal defect is the only one left —
+/// which is what the row claims to measure.
 #[test]
 fn chain_per_link_temporal_denied() {
     let alice = make_identity_from_seed(1);
@@ -1329,7 +1359,7 @@ fn chain_per_link_temporal_denied() {
     let now = now_ms_test();
 
     let root_token = CapabilityToken {
-        grants: ms_grants(),
+        grants: ms_grants_xpeer(),
         granter: Granter::Single(alice.hash),
         grantee: alice.hash,
         parent: None,
@@ -1343,7 +1373,7 @@ fn chain_per_link_temporal_denied() {
 
     // Intermediate link is not valid until far in the future.
     let mid_token = CapabilityToken {
-        grants: ms_grants(),
+        grants: ms_grants_xpeer(),
         granter: Granter::Single(alice.hash),
         grantee: bob.hash,
         parent: Some(root.content_hash),
@@ -1357,7 +1387,7 @@ fn chain_per_link_temporal_denied() {
 
     // Leaf is valid right now — only the intermediate is not-yet-valid.
     let leaf_token = CapabilityToken {
-        grants: ms_grants(),
+        grants: ms_grants_xpeer(),
         granter: Granter::Single(bob.hash),
         grantee: carol.hash,
         parent: Some(mid.content_hash),
@@ -1380,7 +1410,7 @@ fn chain_per_link_temporal_denied() {
         s_mid,
         s_leaf,
     ]);
-    let err = verify_capability_chain(&leaf.content_hash, &included, &alice.peer_id)
+    let err = verify_capability_chain(&leaf.content_hash, &included, &frame(&alice))
         .expect_err("not-yet-valid intermediate link MUST be denied");
     assert!(
         matches!(err, ProtocolError::CapabilityNotYetValid),

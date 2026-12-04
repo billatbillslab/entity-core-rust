@@ -82,6 +82,37 @@ pub struct VerifiedRequest {
     pub case_b_revoke: bool,
 }
 
+/// ⛔ **Who "this peer" is, in BOTH spellings §5.5 needs `[MUST]`.**
+///
+/// A single-granter root is rooted here when the granter's `system/peer`
+/// derives this peer's **`peer_id`**; a multi-granter root is valid here when
+/// its `audience` **hash** equals this peer's `system/peer` **content hash**
+/// (M6, rev 6). The two are different values and neither derives the other, so
+/// a verifier that carries only one of them has to approximate the other.
+///
+/// ⚠ **The approximation that was available is unsound across seats.**
+/// Resolving `audience` through `included` and comparing the derived `peer_id`
+/// accepts a `system/peer` whose stored `peer_id` **field** disagrees with its
+/// own key, where a hash compare refuses it: same bytes, two verdicts, which is
+/// the cross-peer divergence [ADR-0012] exists to prevent — and it reads as
+/// correct from inside this tree, because nothing here can see the other seat.
+/// So the identity hash is **carried**, not derived.
+///
+/// Both fields are bare, never `Option`: a required value that can be `None` is
+/// an omission that is both representable and invisible (`hello.timestamp`).
+#[derive(Debug, Clone, Copy)]
+pub struct LocalPeer<'a> {
+    pub peer_id: &'a str,
+    /// The content hash of **this peer's own `system/peer` entity**.
+    pub identity: Hash,
+}
+
+impl<'a> LocalPeer<'a> {
+    pub fn new(peer_id: &'a str, identity: Hash) -> Self {
+        Self { peer_id, identity }
+    }
+}
+
 /// Verify an EXECUTE request's integrity (§5.2).
 ///
 /// Checks: content hash, signature, author identity, capability chain.
@@ -89,7 +120,7 @@ pub struct VerifiedRequest {
 #[tracing::instrument(level = "debug", skip_all, fields(included = envelope.included.len()))]
 pub fn verify_request(
     envelope: &Envelope,
-    local_peer_id: &str,
+    local: &LocalPeer<'_>,
 ) -> Result<VerifiedRequest, ProtocolError> {
     let execute = &envelope.root;
 
@@ -264,7 +295,7 @@ pub fn verify_request(
         &execute_data,
         &capability_hash,
         &author_hash,
-        local_peer_id,
+        local,
     )?;
     if let Some(verified) = case_b.verified {
         return Ok(verified);
@@ -316,59 +347,63 @@ pub fn verify_request(
     let cap_token = CapabilityToken::from_entity(cap_entity)
         .map_err(|e| ProtocolError::Invalid(format!("capability decode: {}", e)))?;
 
-    // Resolve the leaf cap's grantee to a present `system/peer` entity BEFORE
-    // the grantee==author equality check (PR-3 / V7 §3.6 + §5.2 single-401
-    // carve-out). A grantee that does not resolve is the `unresolvable_grantee`
-    // case (401) — it MUST NOT collapse into the 403 GranteeMismatch or the
-    // `verification_failed` catch-all. A grantee that resolves but differs from
-    // the author is the genuine 403 GranteeMismatch. `verify_capability_chain`
-    // re-checks every chain link's grantee (step 2a); this leaf check only
-    // fixes the ordering so resolution precedes equality. The cohort oracle's
-    // `grantee_author_mismatch` deliberately includes the grantee identity so
-    // resolution passes and the mismatch fires as the cause of the 403.
+    // ⛔ **THE LEAF'S GRANTEE IS MATCHED BEFORE IT IS RESOLVED `[MUST]`**
+    // (rev 8 R-i; S-5, §5.2).
+    //
+    // > *"At the chain step, the leaf link's `grantee` is compared with the
+    // > request's `author` **by hash** before any resolution: a well-formed
+    // > `grantee` that is not the author is **403 `capability_denied`**, and no
+    // > resolution is attempted. **401 `unresolvable_grantee`** remains for a
+    // > `grantee` that is absent, zero or not a well-formed hash, and for one
+    // > that is the author's and does not resolve."*
+    //
+    // ⚠ **This tree resolved first, and the order is wire-observable.** Landed
+    // PR-3's reading put resolution ahead of equality so a bearer cap could not
+    // reach the 403; under revision 7's request scoping a request's view holds
+    // only what it carries, so *"resolution-first made the code depend on
+    // whether some other party's identity happened to be carried"* — the same
+    // forged-grantee chain answered `401` when the attacker omitted the
+    // grantee's identity and `403` when it carried it. py measured it
+    // (`SA-PY-81`) and arch ruled the match first.
+    //
+    // A decode that produced no well-formed hash never reaches here
+    // (`CapabilityToken::from_entity` fails first); `is_zero` is the *absent*
+    // spelling the wire can still carry.
+    if cap_token.grantee.is_zero() {
+        return Err(normalize(ProtocolError::UnresolvableGrantee));
+    }
+    if cap_token.grantee != author_hash {
+        return Err(normalize(ProtocolError::GranteeMismatch));
+    }
+    // …and only now the author's own identity has to be present, which is the
+    // one resolution PR-3's 401 is still for. The cohort oracle's
+    // `grantee_author_mismatch` carries the grantee identity, so it fires the
+    // 403 under either order; `AUTHZ-GRANTEE-1` is the row that discriminates.
     match envelope.find_included(&cap_token.grantee) {
         Some(g) if g.entity_type == TYPE_PEER => {}
         _ => return Err(normalize(ProtocolError::UnresolvableGrantee)),
     }
 
-    // Check grantee matches author
-    if cap_token.grantee != author_hash {
-        return Err(normalize(ProtocolError::GranteeMismatch));
-    }
-
-    // ⛔ **S-8's ONE validity predicate `[MUST]`** (§5.5). There were four
-    // expiry rules in the specification and this site had its own spelling of
-    // one of them (`now >= expires_at`, with no skew and no `R`). *"Two
-    // verifiers that apply different inequalities to the same instant disagree
-    // on whether a request is authorized."* `entity_capability::validity` is
-    // the single implementation; see it for why the boundaries are
-    // `start − S ≤ F` (non-strict) and `max(F, R) < end + S` (strict).
-    let clocks = entity_capability::Clocks::now();
-    match entity_capability::capability_validity(
-        cap_token.created_at,
-        cap_token.not_before,
-        cap_token.expires_at,
-        &clocks,
-    ) {
-        entity_capability::Validity::Valid => {}
-        entity_capability::Validity::NotYetValid => {
-            return Err(ProtocolError::CapabilityNotYetValid)
-        }
-        entity_capability::Validity::Expired => return Err(ProtocolError::CapabilityExpired),
-        // CAP-6 rule 2: `ttl_ms: 0` is an empty interval, valid at no instant.
-        // Not an expiry and not a not-yet — a malformed bound, so the
-        // capability is invalid.
-        entity_capability::Validity::EmptyInterval => {
-            return Err(ProtocolError::CapabilityInvalid(
-                "capability interval is empty (`start >= end`) and is valid at no \
-                 instant — CAP-6 rule 2, §5.5's `start < end` term"
-                    .into(),
-            ))
-        }
-    }
-
-    // 6. Verify capability chain
-    verify_capability_chain(&capability_hash, &envelope.included, local_peer_id)
+    // ⛔ **VALIDITY IS NOT CHECKED HERE ANY MORE — it is step 3 of a FOUR-step
+    // order and this is step 1 `[MUST]`** (rev 7 G-1).
+    //
+    // Revision 3 pinned *"chain, scope and expiry"* as **one** step carrying
+    // three codes, so *"an expired capability presented outside its scope got a
+    // different code at different seats."* Rev 7 splits it:
+    //
+    // > **chain → scope → validity → revocation**
+    //
+    // *"Scope precedes validity for the reason landed §6.5 puts permission
+    // before operation-existence: the answer to a request the grant does not
+    // cover is the grant's refusal, whatever else is true of the capability."*
+    //
+    // ⚠ **Scope is not visible from inside this function, and that is the whole
+    // problem.** It needs the resolved handler, which needs this function's
+    // verdict first. So validity and revocation are returned as a **pending
+    // verdict** and discharged by the dispatcher after `check_permission` —
+    // see [`PendingChecks`], and see `verify_request_with_ctx` for the
+    // composition a caller with no scope step wants.
+    verify_capability_chain_structure(&capability_hash, &envelope.included, local)
         .map_err(normalize)?;
 
     Ok(VerifiedRequest {
@@ -380,6 +415,101 @@ pub fn verify_request(
         operation: execute_data.operation,
         case_b_revoke: false,
     })
+}
+
+/// ⛔ **§5.2's steps 3 and 4, held back until scope has answered `[MUST]`**
+/// (rev 7 G-1).
+///
+/// A `PendingChecks` is what `verify_request_with_ctx` hands a dispatcher that
+/// has a **scope** step of its own. The dispatcher runs `check_permission`
+/// first and then [`Self::discharge`]; running them the other way round answers
+/// `capability_expired` to a request the grant never covered, which is the
+/// divergence G-1 exists to close and is **wire-observable**.
+///
+/// ⚠ **Ignoring one is a live fail-open: no validity check and no revocation
+/// check at all.** The gate is
+/// `core/peer/tests/verify_order_scope_before_validity.rs`, which drives both
+/// orders over a socket — an in-process row cannot see the position, only the
+/// presence, which is the lesson this tree already paid for once.
+#[must_use = "a PendingChecks that is never discharged means the request's validity and               revocation were never checked — discharge it AFTER the scope check (rev 7 G-1)"]
+#[derive(Debug, Clone, Copy)]
+pub struct PendingChecks {
+    capability_hash: Hash,
+    validity: entity_capability::Validity,
+}
+
+impl PendingChecks {
+    /// Step 3 (validity, S-8's predicate) then step 4 (revocation of every link
+    /// and key). Call **after** the scope check.
+    pub fn discharge<V: RevocationView + ?Sized>(self, view: &V) -> Result<(), ProtocolError> {
+        validity_error(self.validity)?;
+        if is_revoked(&self.capability_hash, view) {
+            return Err(ProtocolError::CapabilityRevoked);
+        }
+        Ok(())
+    }
+
+    /// The validity verdict alone, for a caller that holds no revocation view.
+    pub fn validity(self) -> Result<(), ProtocolError> {
+        validity_error(self.validity)
+    }
+}
+
+/// ⛔ **One code per validity refusal `[MUST]`** (rev 7 G-2, G-6).
+///
+/// - **not yet valid** → `403 capability_not_yet_valid`;
+/// - **expired** → `403 capability_expired`;
+/// - **an empty interval** (`start ≥ end`, `ttl_ms: 0`) → **`403
+///   capability_expired`** (rev 7 G-6). This tree answered
+///   `CapabilityInvalid` → `capability_denied`, reading the empty interval as a
+///   malformed bound. Rev 7 rules it an expiry: *"it is valid at no instant and
+///   never will be, so the caller's remedy is a new one, as for an expired
+///   one."* `capability_denied` tells the caller to ask for wider authority,
+///   which is the one remedy that cannot work.
+///
+/// A **future-dated link** (`created_at > F + S`) is `capability_not_yet_valid`
+/// (G-2) and reaches it through the predicate itself: with `not_before` absent,
+/// `start = created_at`, so `start − S ≤ F` fails and the predicate answers
+/// `NotYetValid` before the explicit future-dating refusal is consulted. See
+/// the one in [`verify_capability_chain_structure`], which is now reachable
+/// only when `not_before` is **below** `created_at` — and which rev 7 moves to
+/// the same code for the same reason.
+fn validity_error(v: entity_capability::Validity) -> Result<(), ProtocolError> {
+    match v {
+        entity_capability::Validity::Valid => Ok(()),
+        entity_capability::Validity::NotYetValid => Err(ProtocolError::CapabilityNotYetValid),
+        entity_capability::Validity::Expired => Err(ProtocolError::CapabilityExpired),
+        entity_capability::Validity::EmptyInterval => Err(ProtocolError::CapabilityExpired),
+    }
+}
+
+/// S-8's predicate over **every link** of a chain, leaf included (§5.5).
+///
+/// The worst verdict wins, and *"not yet valid"* is reported ahead of
+/// *"expired"* only in the sense that the first failing link decides — the two
+/// cannot both describe one link.
+pub fn chain_validity(
+    capability_hash: &Hash,
+    included: &BTreeMap<Hash, Entity>,
+) -> entity_capability::Validity {
+    let clocks = entity_capability::Clocks::now();
+    let Ok(chain) = collect_authority_chain(capability_hash, |h| included.get(h).cloned()) else {
+        // An unwalkable chain is not a validity question; the structural pass
+        // has already refused it. Reported Valid so the structural code stands.
+        return entity_capability::Validity::Valid;
+    };
+    for (_entity, fields) in chain.iter() {
+        let v = entity_capability::capability_validity(
+            fields.created_at,
+            fields.not_before,
+            fields.expires_at,
+            &clocks,
+        );
+        if !v.is_valid() {
+            return v;
+        }
+    }
+    entity_capability::Validity::Valid
 }
 
 /// The `system/capability` operation a case-(b) revoke must name.
@@ -408,7 +538,7 @@ fn try_case_b_revoke(
     execute_data: &ExecuteFields,
     capability_hash: &Hash,
     author_hash: &Hash,
-    local_peer_id: &str,
+    local: &LocalPeer<'_>,
 ) -> Result<CaseBVerdict, ProtocolError> {
     // ⚠ **Every arm below logs WHY it declined, and that is not decoration.**
     // A case-(b) predicate that returns `None` and a case-(b) predicate that
@@ -488,7 +618,46 @@ fn try_case_b_revoke(
             had_case_b_form: true,
         });
     };
-    if !chain_signature_and_root_ok(&chain, &envelope.included, local_peer_id) {
+    // ⛔ **A WITHDRAWAL DOES NOT WAIT FOR THE ROOT TO REACH `threshold`
+    // `[MUST]`** (S-7, rev 5's sentence, and rev 6/7's conditions).
+    //
+    // > *"A withdrawal does not wait for the root to reach `threshold`: it is
+    // > accepted when `audience` is the local peer, the author is in `signers`,
+    // > **the author's own signature on the root verifies**, and the local peer
+    // > holds the root's group or has itself signed the root."*
+    //
+    // **`threshold` is not one of those four conditions**, and this site
+    // required it — so the whole pre-threshold case, which is the one the
+    // clause exists for, fell through to case (a) and answered `403
+    // capability_denied`. go measured both halves:
+    // `withdrawal_group_held_before_threshold` (*"with the group held, the
+    // pre-threshold withdrawal answered 403"*) and
+    // `withdrawal_charged_to_constituent_without_cosignatures` (*"carrying only
+    // its own signature, answered 403"*).
+    //
+    // ⚠ **The comment at `try_withdrawal` asserted the premise that broke it** —
+    // *"the signature was verified by the case-(b) chain predicate, which
+    // counted `threshold` valid signatures over this very entity"* — true, and
+    // the reason the clause could never fire. *(A constituent who signed during
+    // the approval window and then learns the coordinator is compromised must
+    // be able to withdraw **before the last signature arrives**.)*
+    //
+    // So for a constituent withdrawing from the root it signed, the root link's
+    // requirement is **its own signature**, not the count. The other three
+    // conditions are the withdrawal handler's (`audience`, membership, and the
+    // group-held-or-signed-here bound); this one is the signature.
+    let withdrawing_constituent = CapabilityToken::from_entity(target_entity)
+        .ok()
+        .and_then(|t| match t.granter {
+            Granter::Multi(m) if m.signers.contains(author_hash) => Some(*author_hash),
+            _ => None,
+        });
+    if !chain_signature_and_root_ok(
+        &chain,
+        &envelope.included,
+        local,
+        withdrawing_constituent.as_ref(),
+    ) {
         tracing::debug!(
             links = chain.len(),
             "case-b: the chain failed signature/linkage/root"
@@ -558,10 +727,17 @@ fn try_case_b_revoke(
 }
 
 /// The three checks, and only the three (Q-32).
+///
+/// `withdrawing_constituent` is `Some(author)` when this is a constituent
+/// withdrawing its own signature from a multi-granter root it is listed in. For
+/// **that root link only**, the requirement becomes *the author's own signature
+/// verifies* rather than *`threshold` signatures verify* — see the long note at
+/// the call site. `None` everywhere else, including every ordinary chain walk.
 fn chain_signature_and_root_ok(
     chain: &[(Entity, CapabilityChainFields)],
     included: &std::collections::BTreeMap<Hash, Entity>,
-    local_peer_id: &str,
+    local: &LocalPeer<'_>,
+    withdrawing_constituent: Option<&Hash>,
 ) -> bool {
     for (i, (entity, fields)) in chain.iter().enumerate() {
         // (a) Every link's signature verifies against its `granter`.
@@ -569,9 +745,25 @@ fn chain_signature_and_root_ok(
             Granter::Single(h) => vec![*h],
             Granter::Multi(m) => m.signers.clone(),
         };
-        let threshold = match &fields.granter {
-            Granter::Single(_) => 1,
-            Granter::Multi(m) => m.threshold,
+        // A withdrawing constituent's root link needs ONE signature — the
+        // withdrawer's own. Narrowed to exactly that: a multi-granter granter,
+        // the author among its signers, and the author is who we count.
+        let withdrawal_signer = match (&fields.granter, withdrawing_constituent) {
+            (Granter::Multi(m), Some(author)) if m.signers.contains(author) => Some(*author),
+            _ => None,
+        };
+        let threshold = match (&fields.granter, withdrawal_signer) {
+            (_, Some(_)) => 1,
+            (Granter::Single(_), _) => 1,
+            (Granter::Multi(m), _) => m.threshold,
+        };
+        let signers: Vec<Hash> = match withdrawal_signer {
+            // ⚠ **Counting ONLY the withdrawer**, not "threshold of 1 from
+            // anyone". A threshold of 1 over the whole set would let any single
+            // constituent's signature stand in for the withdrawer's, which is
+            // the veto rev 5's Q-11 refused.
+            Some(author) => vec![author],
+            None => signers,
         };
         let mut valid: u64 = 0;
         for signer in &signers {
@@ -625,13 +817,148 @@ fn chain_signature_and_root_ok(
                 .and_then(|e| PeerData::from_entity(e).ok())
                 .and_then(|p| p.canonical_peer_id())
                 .as_deref()
-                == Some(local_peer_id)
+                == Some(local.peer_id)
         }
         // A multi-granter root is rooted at this peer when this peer is its
         // `audience` (§5.5 M6, rev 4) — the one peer at which the root is
         // valid.
-        Granter::Multi(m) => m.audience.as_deref() == Some(local_peer_id),
+        // ⛔ **M6, rev 6: the root is valid here only when `audience` is the
+        // content hash of THIS peer's `system/peer`** — a byte compare, where
+        // rev 4's peer-id form needed the audience's identity entity and so
+        // could not run at all for a listed signer that had not signed.
+        Granter::Multi(m) => m.audience == Some(local.identity),
     }
+}
+
+/// ⛔ **S-7 rev 9 — IS THIS TARGET'S CHAIN ONE WHOSE LIFETIME IS KNOWN HERE?**
+///
+/// > *"A record is bound in the grow-only subtree only when its lifetime is
+/// > known here: the target's chain verifies to this peer by signature and root
+/// > — case (b) always presents it; case (a) presents it, or the store holds it
+/// > — or the revoke is authored by this peer itself. A revoke whose target this
+/// > peer cannot resolve to a chain rooted here is held in a bounded cache …
+/// > **a record of unknown lifetime would be a record that never expires**, and
+/// > the revoker's remedy is to present the chain."*
+///
+/// ⭐ **This is what replaced the quota and the chosen set** (revisions 4–8,
+/// withdrawn by rev 9 §15). The store is bounded by *lifetime*: a marker lives
+/// as long as its chain's earliest `expires_at`, and every capability the
+/// handshake mints now carries one — so the only unbounded record left is one
+/// whose lifetime nobody can compute, which is exactly what this refuses to
+/// bind.
+///
+/// ⚠ **Fails closed to the CACHE, not to a refusal.** *"A revocation is never
+/// refused for want of a budget: refusing to record a revocation keeps the
+/// revoked authority alive — it is the fail-open direction."* So every
+/// uncertainty here answers `200` with `cached: true` and the revoke still takes
+/// effect while the entry survives; what is bounded is permanence.
+///
+/// The same three checks as an inbound chain (`chain_signature_and_root_ok`
+/// with no withdrawing constituent), over a bundle built the way a cross-peer
+/// chain is: the links, each granter's and grantee's `system/peer`, and each
+/// link's signature read from `included` first and then from the §3.5 invariant
+/// pointer. A link the store holds was bound with its signatures (S-10 rev 9),
+/// so a case-(a) revoke of a token this peer minted need carry nothing.
+pub fn chain_verifies_rooted_here<R, L>(
+    leaf: &Hash,
+    local: &LocalPeer<'_>,
+    resolve: R,
+    locate: L,
+    carried: &[Entity],
+) -> bool
+where
+    R: Fn(&Hash) -> Option<Entity>,
+    L: Fn(&str) -> Option<Hash>,
+{
+    let Ok(chain) = collect_authority_chain(leaf, &resolve) else {
+        return false;
+    };
+    // ⚠ **NOT `collect_chain_bundle`, and the difference is a whole class of
+    // revoke.** That builder is for *transporting* a chain to another peer, so
+    // §4.3 makes it fail unless every **grantee**'s `system/peer` resolves too
+    // (PR-3's per-link resolution at the far side). Here the question is only
+    // *does this chain verify and root here*, which reads granters and
+    // signatures and never a grantee — and under rev 9 an inbound caller's
+    // identities are not persisted, so requiring grantees would send a
+    // perfectly resolvable chain to the cache. One shape short of that and the
+    // marker a holder asked for silently stops being permanent.
+    //
+    // ⛔ **`carried` is the request's own `included`, and it is a parameter
+    // rather than something `resolve` can answer.** A signature is found by
+    // *scanning* for `(target, signer)` — it is keyed in `included` by its own
+    // content hash, which nothing names — so a by-hash resolver cannot produce
+    // it. Case (a)'s commonest shape is a holder revoking the very token it
+    // presents, whose signature is in that envelope and nowhere else yet; with
+    // no way to enumerate, every one of those would answer `cached: true`.
+    let mut bundle: std::collections::BTreeMap<Hash, Entity> = carried
+        .iter()
+        .map(|e| (e.content_hash, e.clone()))
+        .collect();
+    for (entity, fields) in &chain {
+        bundle.insert(entity.content_hash, entity.clone());
+        let signers: Vec<Hash> = match &fields.granter {
+            Granter::Single(h) => vec![*h],
+            Granter::Multi(m) => m.signers.clone(),
+        };
+        for signer in signers {
+            let Some(id_entity) = resolve(&signer) else {
+                continue;
+            };
+            if id_entity.entity_type != TYPE_PEER {
+                continue;
+            }
+            let signer_pid = PeerData::from_entity(&id_entity)
+                .ok()
+                .and_then(|d| d.canonical_peer_id());
+            bundle.insert(id_entity.content_hash, id_entity);
+            // The signature over this link: whatever `resolve` already shows
+            // (this request's `included`), else the §3.5 invariant pointer a
+            // bind left behind. *"A link the store holds was bound with its
+            // signatures (S-10 rev 9), so a case-(a) revoke need carry none."*
+            if entity_entity::find_signature_by_signer(
+                bundle.values(),
+                &entity.content_hash,
+                &signer,
+            )
+            .is_none()
+            {
+                if let Some(pid) = signer_pid {
+                    if let Some(sig) = locate(&invariant_signature_path(&pid, &entity.content_hash))
+                        .and_then(|h| resolve(&h))
+                    {
+                        bundle.insert(sig.content_hash, sig);
+                    }
+                }
+            }
+        }
+    }
+    // Nothing here is trusted for being present: `chain_signature_and_root_ok`
+    // verifies every signature against its granter's key and checks the root is
+    // ours, exactly as the inbound path does.
+    chain_signature_and_root_ok(&chain, &bundle, local, None)
+}
+
+/// Does any link of `leaf`'s chain name `key` as a granter or as the grantee?
+///
+/// S-9 rev 9's second retention tier — *"the revocation arrives beside a chain
+/// rooted at this peer that verifies here **and names the key**"*. A
+/// multi-granter root's constituents are **not** names for this purpose: a
+/// revoked constituent costs the root one signature, not the root (S-7), so its
+/// revocation is not the thing that cancels this chain.
+pub fn chain_names_key<R>(leaf: &Hash, key: &Hash, resolve: R) -> bool
+where
+    R: Fn(&Hash) -> Option<Entity>,
+{
+    let Ok(chain) = collect_authority_chain(leaf, &resolve) else {
+        return false;
+    };
+    chain.iter().any(|(_, fields)| {
+        &fields.grantee == key
+            || match &fields.granter {
+                Granter::Single(h) => h == key,
+                Granter::Multi(_) => false,
+            }
+    })
 }
 
 /// Does `uri` address `system/capability` at this peer?
@@ -690,12 +1017,12 @@ fn revoke_request_token(execute_data: &[u8]) -> Option<Hash> {
 /// `[MUST]` is the same defect one indirection further away.
 #[derive(Debug, Clone, Copy)]
 pub struct VerifyContext<'a> {
-    pub local_peer_id: &'a str,
+    pub local: LocalPeer<'a>,
 }
 
 impl<'a> VerifyContext<'a> {
-    pub fn new(local_peer_id: &'a str) -> Self {
-        Self { local_peer_id }
+    pub fn new(local: LocalPeer<'a>) -> Self {
+        Self { local }
     }
 }
 
@@ -715,14 +1042,39 @@ pub fn verify_request_with_ctx<V: RevocationView + ?Sized>(
     ctx: &VerifyContext<'_>,
     view: &V,
 ) -> Result<VerifiedRequest, ProtocolError> {
-    let verified = verify_request(envelope, ctx.local_peer_id)?;
-    // §5.2's pinned order (S-5, rev 3): chain/scope/expiry (403) **then**
-    // revocation of every link and key (403). `verify_request` is the first;
-    // this is the second, and it is unconditional.
-    if is_revoked(&verified.capability_hash, view) {
-        return Err(ProtocolError::CapabilityRevoked);
-    }
+    let (verified, pending) = verify_request_staged(envelope, ctx)?;
+    pending.discharge(view)?;
     Ok(verified)
+}
+
+/// ⛔ **§5.2's order for a caller that HAS a scope step `[MUST]`** (rev 7 G-1).
+///
+/// Returns the verified request plus the checks that must wait for scope:
+///
+/// ```text
+/// chain  ←  here
+/// scope  ←  the caller's check_permission
+/// validity   ┐
+/// revocation ┘ ←  PendingChecks::discharge
+/// ```
+///
+/// ⚠ **The dispatcher is the only caller that should use this**, and it owes
+/// the discharge. Anything else wants [`verify_request_with_ctx`], which runs
+/// all four in order with no scope step between them.
+pub fn verify_request_staged(
+    envelope: &Envelope,
+    ctx: &VerifyContext<'_>,
+) -> Result<(VerifiedRequest, PendingChecks), ProtocolError> {
+    let verified = verify_request(envelope, &ctx.local)?;
+    let capability_hash = verified.capability_hash;
+    let validity = chain_validity(&capability_hash, &envelope.included);
+    Ok((
+        verified,
+        PendingChecks {
+            capability_hash,
+            validity,
+        },
+    ))
 }
 
 /// Errors from `collect_authority_chain` and downstream consumers.
@@ -1122,6 +1474,26 @@ pub trait RevocationView {
         }
     }
 
+    /// §5.1 `marker_exists` — **is THIS link revoked?**
+    ///
+    /// Separate from [`Self::marker_exists_durable`] for the same reason
+    /// `key_revoked` is separate from `key_revoked_durable`: rev 7 adds a
+    /// **bounded cache** for a floor-rooted case-(b) revoke, which is
+    /// *"consulted wherever the marker subtree is"*, and an implementor widens
+    /// the predicate by overriding **this** and calling the durable half —
+    /// never by restating the subtree read. ⚠ **Do not override the durable
+    /// one.** A second copy of a reservation is a reservation with a hole.
+    fn marker_exists(&self, link: &Hash) -> bool {
+        self.marker_exists_durable(link)
+    }
+
+    /// The **bound** half of [`Self::marker_exists`] — the grow-only subtree,
+    /// and nothing else.
+    fn marker_exists_durable(&self, link: &Hash) -> bool {
+        self.locate(&revocation_marker_path(self.local_peer_id(), link))
+            .is_some()
+    }
+
     /// S-7 rev 5 — has `signer` withdrawn its signature from `token`?
     fn withdrawn(&self, token: &Hash, signer: &Hash) -> bool {
         self.locate(&withdrawal_path(self.local_peer_id(), token, signer))
@@ -1230,7 +1602,6 @@ fn deny_entry_before(entity: &Entity) -> Option<u64> {
 ///   `threshold`, so losing one key costs one signature rather than the whole
 ///   root (S-7, rev 4) — which is what K-of-N exists for.
 pub fn is_revoked<V: RevocationView + ?Sized>(leaf_hash: &Hash, view: &V) -> bool {
-    let local_peer_id = view.local_peer_id();
     let mut visited: std::collections::HashSet<Hash> = std::collections::HashSet::new();
     let mut current = match view.resolve(leaf_hash) {
         Some(e) => e,
@@ -1248,13 +1619,7 @@ pub fn is_revoked<V: RevocationView + ?Sized>(leaf_hash: &Hash, view: &V) -> boo
         }
 
         // `marker_exists(current.content_hash, ctx)` — THIS link, not the root.
-        if view
-            .locate(&revocation_marker_path(
-                local_peer_id,
-                &current.content_hash,
-            ))
-            .is_some()
-        {
+        if view.marker_exists(&current.content_hash) {
             return true;
         }
 
@@ -1546,8 +1911,26 @@ fn verify_included_key_binding(included: &BTreeMap<Hash, Entity>) -> Result<(), 
 pub fn verify_capability_chain(
     capability_hash: &Hash,
     included: &BTreeMap<Hash, Entity>,
-    local_peer_id: &str,
+    local: &LocalPeer<'_>,
 ) -> Result<(), ProtocolError> {
+    verify_capability_chain_structure(capability_hash, included, local)?;
+    // ⚠ **Structure THEN validity, and this composition is for callers with no
+    // scope step of their own** (an outbound credential check, a creator-
+    // authority check). The *dispatch* path must not use it: rev 7 G-1 puts
+    // **scope** between these two, and the dispatcher gets the two halves
+    // separately so it can. See [`PendingChecks`].
+    validity_error(chain_validity(capability_hash, included))
+}
+
+/// The chain's **structure** — step 1 of rev 7 G-1's order: signatures,
+/// linkage, attenuation and caveats. **No temporal validity**: that is step 3,
+/// and the dispatcher runs scope between them.
+pub fn verify_capability_chain_structure(
+    capability_hash: &Hash,
+    included: &BTreeMap<Hash, Entity>,
+    local: &LocalPeer<'_>,
+) -> Result<(), ProtocolError> {
+    let local_peer_id = local.peer_id;
     // 0. ⛔ The map this function is handed must be **content-addressed**, and
     //    that is a precondition of every line below rather than a nicety: the
     //    chain walk resolves `granter`, `grantee` and `parent` by KEY, so an
@@ -1611,28 +1994,12 @@ pub fn verify_capability_chain(
     //     valid at verification time. A chain with a not-yet-valid or
     //     expired intermediate link is denied NOW, even if the leaf itself
     //     is currently valid. Mirrors the leaf check in `verify_request`.
-    // S-8's one predicate again, per link — through the same function as the
-    // leaf check, which is the point of there being a function.
+    // ⚠ **S-8's per-link predicate has MOVED to [`chain_validity`]** (rev 7
+    // G-1): it is step 3, and scope runs before it. What stays here is the
+    // future-dating refusal, which is a **structural** property of the link —
+    // it is about who chose the clock, not about what time it is now.
     let clocks = entity_capability::Clocks::now();
     for (_entity, fields) in chain.iter() {
-        match entity_capability::capability_validity(
-            fields.created_at,
-            fields.not_before,
-            fields.expires_at,
-            &clocks,
-        ) {
-            entity_capability::Validity::Valid => {}
-            entity_capability::Validity::NotYetValid => {
-                return Err(ProtocolError::CapabilityNotYetValid)
-            }
-            entity_capability::Validity::Expired => return Err(ProtocolError::CapabilityExpired),
-            entity_capability::Validity::EmptyInterval => {
-                return Err(ProtocolError::CapabilityInvalid(
-                    "a chain link's interval is empty (`start >= end`) — CAP-6 rule 2".into(),
-                ))
-            }
-        }
-
         // ⛔ **S-8 / §5.7 — a FUTURE-DATED link is refused `[MUST]`.**
         //
         // §5.7 measured a delegated lifetime against a `created_at` the
@@ -1644,12 +2011,28 @@ pub fn verify_capability_chain(
         // Every link, not just the leaf: an intermediate's future-dating is
         // what buys the lifetime its children inherit.
         if entity_capability::link_is_future_dated(fields.created_at, &clocks) {
-            return Err(ProtocolError::CapabilityInvalid(format!(
-                "capability `created_at` is later than F + S ({} > {}) — a delegator \
-                 cannot choose the clock its own bound is measured on (§5.7, S-8)",
-                fields.created_at,
-                clocks.f_ms.saturating_add(clocks.s_ms)
-            )));
+            // ⛔ **`capability_not_yet_valid`, not `capability_denied` (rev 7
+            // G-2).** *"It is the predicate's own not-yet-valid inequality,
+            // applied to `created_at`, and it heals as `F` advances"* — which
+            // is what that code tells a caller and `capability_denied` does
+            // not. Four of keystone's five generated peers answered
+            // `capability_denied` here; the one that read the text right
+            // answered this.
+            //
+            // ⚠ **This arm is reached only when `not_before` is BELOW
+            // `created_at`.** With `not_before` absent, `start = created_at`
+            // and S-8's predicate answers `NotYetValid` first — which is why
+            // this seat already passed go's
+            // `validity_future_dated_link_not_yet_valid` row while the code
+            // here said otherwise. The row measured the predicate, not this
+            // line; a green row is not evidence for the line below it.
+            tracing::debug!(
+                created_at = fields.created_at,
+                ceiling = clocks.f_ms.saturating_add(clocks.s_ms),
+                "future-dated link refused (§5.7, S-8): a delegator cannot choose the \
+                 clock its own bound is measured on"
+            );
+            return Err(ProtocolError::CapabilityNotYetValid);
         }
     }
 
@@ -1801,19 +2184,57 @@ pub fn verify_capability_chain(
                     // child's granter identity is already loaded + sig-verified
                     // above; resolve the parent's from `included`. Multi-sig
                     // granter (root-only per M3) is locally-rooted → local frame.
-                    let child_granter_peer_id = granter_identity
-                        .canonical_peer_id()
-                        .unwrap_or_else(|| local_peer_id.to_string());
+                    // ⛔ **A GRANTER WHOSE PEER-ID WILL NOT DERIVE IS A REFUSAL,
+                    // NEVER THE LOCAL FRAME `[MUST]`.**
+                    //
+                    // ⚠ **Both of these read `unwrap_or_else(|| local_peer_id)`,
+                    // and that fallback is the escalation this very comment
+                    // forbids.** `entity-core-py` found the class at its own seat
+                    // (`-08-b` §1: *"a foreign granter stopped resolving, the
+                    // frame fell back to this peer, and a bare `*` on a
+                    // foreign-granted capability authorized our whole
+                    // namespace"*) and asked both siblings to add **capability**
+                    // to `GO-1`'s noun list: *a site that resolves a presented
+                    // capability's granter to decide a FRAME rather than a
+                    // signature is the same class, and it is the only member
+                    // that fails open.*
+                    //
+                    // ⚠ **It was unreachable here, and only by a coincidence of
+                    // two functions.** `canonical_peer_id` answers `None` for any
+                    // `key_type` label outside {`ed25519`, `ed448`} and for a
+                    // wrong-length key; `verify_peer_data_sig` refuses the same
+                    // set (`experimental-test`/`0xFE` has `supports_signing() ==
+                    // false`), so a link that reached the frame had always
+                    // derived. **The parent's signature is verified at the NEXT
+                    // iteration, not this one**, so the coincidence is the only
+                    // thing holding this closed — and S-14's `ed25519-next` is a
+                    // third key type, specified and unbuilt here, whose arrival
+                    // in `KeyType` and in the verifier but not in
+                    // `PeerData::canonical_peer_id` (a different crate, a
+                    // different function) would open it silently.
+                    let frame_of = |id: &PeerData| -> Result<String, ProtocolError> {
+                        id.canonical_peer_id().ok_or(ProtocolError::Invalid(
+                            "a chain link's granter `system/peer` does not derive a canonical \
+                             peer_id, so its resource patterns have no frame — refusing rather \
+                             than framing a foreign grant at the verifier (§5.5a / §PR-8)"
+                                .into(),
+                        ))
+                    };
+                    let child_granter_peer_id = frame_of(&granter_identity)?;
                     let parent_granter_peer_id = match &parent_fields.granter {
                         Granter::Single(parent_granter_id) => {
                             let pe = included
                                 .get(parent_granter_id)
                                 .ok_or(ProtocolError::MissingEntity("parent granter identity"))?;
-                            PeerData::from_entity(pe)
-                                .map_err(|e| ProtocolError::Invalid(e.to_string()))?
-                                .canonical_peer_id()
-                                .unwrap_or_else(|| local_peer_id.to_string())
+                            frame_of(
+                                &PeerData::from_entity(pe)
+                                    .map_err(|e| ProtocolError::Invalid(e.to_string()))?,
+                            )?
                         }
+                        // A multi-granter is root-only (M3) and valid only at its
+                        // `audience`, which M6 has already compared with this
+                        // peer's own identity hash — so the local frame here is
+                        // the verified fact, not a fallback.
                         Granter::Multi(_) => local_peer_id.to_string(),
                     };
 
@@ -1910,8 +2331,26 @@ pub fn verify_capability_chain(
                         local_peer_signed = true;
                     }
                 }
+                // ⛔ **`403 capability_denied`, not `invalid_signature`
+                // `[MUST]`** (rev 7 G-4).
+                //
+                // > *"A root whose verified constituent signatures never
+                // > reached `threshold` fails §5.5 M4 and is `403
+                // > capability_denied`."*
+                //
+                // ⚠ **The distinction is the caller's remedy, and it is paired
+                // with G-4's other half.** A root **killed by withdrawals or a
+                // revoked key** fails `is_revoked`'s count and is `403
+                // capability_revoked` — nothing will bring it back. A root that
+                // *never reached* `threshold` is a grant still being assembled:
+                // more signatures may yet arrive. `invalid_signature` said
+                // neither, and told the caller a signature was forged when
+                // every signature it carried verified.
                 if valid < multi.threshold {
-                    return Err(ProtocolError::InvalidSignature);
+                    return Err(ProtocolError::CapabilityInvalid(format!(
+                        "a multi-granter root's verified constituent signatures did not                          reach `threshold` ({valid} of {}) — it fails §5.5 M4, which is                          `capability_denied` and not a forged signature (rev 7 G-4)",
+                        multi.threshold
+                    )));
                 }
                 // ⛔ **M6 rev 4: the root is valid only where `local_peer_id =
                 // audience`, AND the local peer has signed `[MUST]`.**
@@ -1929,34 +2368,26 @@ pub fn verify_capability_chain(
                 // passes `local_peer_signed` — so a seat that checks only the
                 // second predicate reads as implementing M6 and admits
                 // precisely the input the item is about.
-                let audience =
-                    multi
-                        .audience
-                        .as_deref()
-                        .ok_or(ProtocolError::CapabilityInvalid(
-                            "multi-granter root has no `audience` — required at §3.6, and a \
+                let audience = multi.audience.ok_or(ProtocolError::CapabilityInvalid(
+                    "multi-granter root has no `audience` — required at §3.6, and a \
                          root without one is valid nowhere, not everywhere"
-                                .into(),
-                        ))?;
-                if audience != local_peer_id {
+                        .into(),
+                ))?;
+                // rev 6 (#13): a **hash** compare against this peer's own
+                // `system/peer`, not a peer-id compare. See `LocalPeer`.
+                if audience != local.identity {
                     return Err(ProtocolError::NotLocalPeer);
                 }
-                // `audience` MUST be a member of `signers` (§3.6). Checked
-                // here, where the identity entities are in hand to map a
-                // `system/peer` hash to a peer-id — `MultiGranter::validate`
-                // cannot, and says so.
-                let audience_is_signer = multi.signers.iter().any(|s| {
-                    included
-                        .get(s)
-                        .and_then(|e| PeerData::from_entity(e).ok())
-                        .and_then(|p| p.canonical_peer_id())
-                        .as_deref()
-                        == Some(audience)
-                });
-                if !audience_is_signer {
-                    return Err(ProtocolError::CapabilityInvalid(
-                        "multi-granter `audience` is not a member of `signers` (§3.6)".into(),
-                    ));
+                // ⭐ **`audience` ∈ `signers` moved to `MultiGranter::validate`
+                // (rev 6).** It used to live here because it compared a peer-id
+                // against hashes and so needed each signer's identity entity —
+                // and that is exactly why it was **unrunnable for a listed
+                // signer that had not signed**, which supplies no key to derive
+                // a peer-id from. As a hash on both sides it is a byte compare
+                // over the granter's own fields, so it runs for every root at
+                // the structural predicate, signed or not.
+                if let Err(e) = multi.validate() {
+                    return Err(ProtocolError::CapabilityInvalid(e.to_string()));
                 }
                 // …and the local peer has signed. Rev 5's K-23 row: *"a root
                 // listing the local peer and not signed by it → `403`"* — a

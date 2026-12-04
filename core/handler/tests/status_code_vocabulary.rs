@@ -238,6 +238,13 @@ const FROZEN: &[&str] = &[
     "scope_exceeds_delegator_authority",
     "scope_must_be_literal",
     "sensitive_path",
+    // ⭐ **§3.3's `503` DEFAULT, and it is new here because nothing in this
+    // tree reached for it until the declared seams did** (core rev 7 R-3's
+    // `system/validate/discovery-dial`). A dial that fails has no defined
+    // more-specific code: `network_error` is RETIRED (its §3.2 owned-codes list
+    // omits it) and `502` is in no §3.3 row at all, so the status's own default
+    // is the only conformant answer.
+    "service_unavailable",
     "sig_encode_failed",
     "signer_set_failed",
     "snapshot_not_found",

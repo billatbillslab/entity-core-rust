@@ -204,10 +204,138 @@ pub fn child_ttl_ms(created_at_ms: u64, expires_at_ms: u64, clocks: &Clocks) -> 
 /// `web_time` rather than `std::time`, because `SystemTime::now()` panics on
 /// `wasm32-unknown-unknown`.
 pub fn wall_clock_ms() -> u64 {
-    web_time::SystemTime::now()
+    let base = web_time::SystemTime::now()
         .duration_since(web_time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_millis() as u64
+        .as_millis() as u64;
+    seam::apply_f_offset(base)
+}
+
+/// ⛔ **THE DECLARED CLOCK SEAM (rev 6 #8, tightened by rev 7 R-3).**
+///
+/// > *"K-21 and K-24 are driven through these four and a restart, and through
+/// > nothing else. Until a seat builds them, its K-17, K-21 and K-24 are **not
+/// > driven**: unit tests are evidence for the seat, and never satisfaction for
+/// > the row."*
+///
+/// Four operations, and each models something a peer genuinely cannot tell
+/// apart from the outside:
+///
+/// - **`step {delta_ms}`** moves `F` by a signed amount and **leaves the
+///   monotonic clock alone** — that models a clock step *and* a suspend alike,
+///   which a peer cannot distinguish;
+/// - **`elapse {ms}`** advances the monotonic clock **and** `F` together, which
+///   is time passing;
+/// - **`read`** returns `{f, r, d}` in milliseconds;
+/// - **`discard`** runs one discard pass now under the current `D`.
+///
+/// ⛔ **Three further `[MUST]`s from rev 7 R-3, *"because 'off by default' is
+/// not a property the wire can show"*:** with conformance mode off every
+/// operation under `system/validate/` answers **`404 handler_not_found`**; with
+/// it on, a seam operation needs a capability covering `system/validate/*`
+/// which **neither the floor nor the `default` entry may cover**; and a peer
+/// loads the seams only over state it is prepared to discard.
+///
+/// ⚠ **The state below is inert in a production build and that is NOT the
+/// enforcement.** These are process-wide atomics that nothing moves unless a
+/// seam handler is registered, and registration is the `--validate` opt-in — so
+/// the testable form of *"never in a production build"* is the `404`, which is
+/// where it is enforced. Deliberately **not** `#[cfg(feature)]`-gated: a
+/// cfg-gated symbol here would make `make features` the only gate that can see
+/// it, and that lane never compiles the tests.
+pub mod seam {
+    use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+
+    /// Added to the wall clock to produce `F`. Signed: a step may go backwards.
+    static F_OFFSET_MS: AtomicI64 = AtomicI64::new(0);
+    /// Added to the monotonic clock. `elapse` moves this with `F`; `step` does
+    /// not, which is the whole difference between the two operations.
+    static MONO_OFFSET_MS: AtomicU64 = AtomicU64::new(0);
+    /// `R` — **never decreasing**, as S-5 requires. Zero means *"the floor"*.
+    static R_OVERRIDE_MS: AtomicU64 = AtomicU64::new(0);
+    /// `D` — the discard guard. Gates discards, decides nothing about validity.
+    static D_MS: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn apply_f_offset(base: u64) -> u64 {
+        let off = F_OFFSET_MS.load(Ordering::Relaxed);
+        if off >= 0 {
+            base.saturating_add(off as u64)
+        } else {
+            base.saturating_sub(off.unsigned_abs())
+        }
+    }
+
+    pub(super) fn r_override_ms() -> u64 {
+        R_OVERRIDE_MS.load(Ordering::Relaxed)
+    }
+
+    /// A clock step **or a suspend** — `F` moves, the monotonic clock does not.
+    pub fn step(delta_ms: i64) {
+        F_OFFSET_MS.fetch_add(delta_ms, Ordering::Relaxed);
+    }
+
+    /// Time passing — the monotonic clock and `F` move together.
+    pub fn elapse(ms: u64) {
+        MONO_OFFSET_MS.fetch_add(ms, Ordering::Relaxed);
+        F_OFFSET_MS.fetch_add(ms as i64, Ordering::Relaxed);
+    }
+
+    /// `{f, r, d}` in milliseconds.
+    pub fn read() -> (u64, u64, u64) {
+        (
+            super::wall_clock_ms(),
+            super::discard_record_floor_ms(),
+            d_ms(),
+        )
+    }
+
+    /// `D`, which advances with the monotonic clock once it has started.
+    ///
+    /// ⚠ **`D` does not move at start and does not count a suspend** (K-21),
+    /// which is exactly why it is the monotonic offset and not `F`: a `step`
+    /// leaves it alone.
+    pub fn d_ms() -> u64 {
+        let started = D_MS.load(Ordering::Relaxed);
+        if started == 0 {
+            return 0;
+        }
+        started.saturating_add(MONO_OFFSET_MS.load(Ordering::Relaxed))
+    }
+
+    /// Run one discard pass under the current `D`, and return
+    /// `{discarded, r}`.
+    ///
+    /// ⚠ **This tree discards NOTHING yet, so `discarded` is always 0 and `R`
+    /// does not move** — and saying so is the point. §5 permits it outright: *"A
+    /// seat that builds records before it builds discards loses nothing —
+    /// keeping everything is safe under every reading."* So the seam is
+    /// **present and honest** rather than absent: a validator driving K-21's
+    /// discard rows gets `discarded: 0` and can see that this peer keeps
+    /// everything, instead of a `404` it has to interpret.
+    pub fn discard() -> (u64, u64) {
+        // Start `D` on the first pass — *"`D` … does not move at start"*.
+        let _ = D_MS.compare_exchange(
+            0,
+            super::wall_clock_ms(),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        (0, super::discard_record_floor_ms())
+    }
+
+    /// Raise `R`. Monotone by construction: a lower value is ignored, because
+    /// *"`R` never decreases"* is what makes revocation clock-independent.
+    pub fn raise_r(to_ms: u64) {
+        let _ = R_OVERRIDE_MS.fetch_max(to_ms, Ordering::Relaxed);
+    }
+
+    /// Reset every seam value. For a test that must not leak into the next.
+    pub fn reset() {
+        F_OFFSET_MS.store(0, Ordering::Relaxed);
+        MONO_OFFSET_MS.store(0, Ordering::Relaxed);
+        R_OVERRIDE_MS.store(0, Ordering::Relaxed);
+        D_MS.store(0, Ordering::Relaxed);
+    }
 }
 
 /// `R`'s initial value — *"the implementation's build time or later, never
@@ -226,7 +354,10 @@ pub fn wall_clock_ms() -> u64 {
 pub fn discard_record_floor_ms() -> u64 {
     // 2026-10-01T00:00:00Z — this tree's post-`0.8.3.25` build epoch. Raised
     // deliberately, in a commit, never silently.
-    1_759_276_800_000
+    const FLOOR: u64 = 1_759_276_800_000;
+    // `max`, never the override alone: *"`R` never decreases"*, and the floor
+    // is the thing that makes a first boot with no real-time clock fail closed.
+    FLOOR.max(seam::r_override_ms())
 }
 
 #[cfg(test)]

@@ -1033,6 +1033,68 @@ impl TreeHandler {
         }
     }
 
+    /// ⛔ **S-10 rev 9 — bind the verified signatures this request carries over
+    /// the entity this put just bound `[MUST]`.**
+    ///
+    /// > *"An operation that binds an entity also binds the verified signatures
+    /// > its `included` carries over that entity: the caller's capability for
+    /// > the operation authorizes both, and the statement goes on counting (§7.8
+    /// > (a)). … Carrying alone persists nothing."*
+    ///
+    /// ⚠ **A signature-slot write is not an entity bind for this purpose.** A
+    /// put *at* `/{signer}/system/signature/{hex}` is the signature itself
+    /// arriving — [`Self::refuse_unverified_signature_write`] governs that — and
+    /// treating it as a bind that pulls in "signatures over the signature" would
+    /// bind a second-order statement nothing reads.
+    ///
+    /// Every bind goes through the one choke point
+    /// (`entity_handler::bind_verified_signature`), so verify-before-bind and
+    /// *"a verified binding is never displaced"* hold here for free; a signature
+    /// already bound is left exactly as it is.
+    fn bind_carried_signatures(&self, path: &str, entity: &Entity, ctx: &HandlerContext) {
+        if ctx.included.is_empty() {
+            return;
+        }
+        if let Some(rest) = path.strip_prefix('/') {
+            if let Some((_, tail)) = rest.split_once('/') {
+                if tail.starts_with("system/signature/") {
+                    return;
+                }
+            }
+        }
+        for candidate in ctx.included.values() {
+            if candidate.entity_type != entity_entity::TYPE_SIGNATURE {
+                continue;
+            }
+            let Ok(sig) = entity_types::SignatureData::from_entity(candidate) else {
+                continue;
+            };
+            if sig.target != entity.content_hash {
+                continue;
+            }
+            let outcome = entity_handler::bind_verified_signature(
+                candidate,
+                self.content_store.as_ref(),
+                self.location_index.as_ref(),
+                // The signer's identity is routinely only in `included` now:
+                // carriage persists nothing, so an inbound caller's own
+                // `system/peer` never reached the store. Store first, as §5.1's
+                // convention has it, then this request's view.
+                |h| {
+                    self.content_store
+                        .get(h)
+                        .or_else(|| ctx.included.get(h).cloned())
+                },
+            );
+            tracing::debug!(
+                target = %sig.target,
+                signer = %sig.signer,
+                bound = outcome.bound_something(),
+                "tree put: carried signature over the bound entity (S-10 rev 9)"
+            );
+        }
+    }
+
     /// S-10 at a §3.5 invariant signature pointer — `Some(refusal)` to refuse.
     ///
     /// Three ways a write here is refused, and the third is the one the rule
@@ -1051,6 +1113,7 @@ impl TreeHandler {
         &self,
         path: &str,
         entity: &Entity,
+        ctx: &HandlerContext,
     ) -> Result<Option<HandlerResult>, HandlerError> {
         // `/{peer_id}/system/signature/{hex}` — the only shape this applies to.
         let Some(rest) = path.strip_prefix('/') else {
@@ -1087,7 +1150,32 @@ impl TreeHandler {
         // signer from the signature's own `signer` field and then deriving its
         // peer-id is what ties the two together — a signature filed under
         // another signer's pointer is go's F-1 class.
-        let Some(identity) = self.content_store.get(&sig.signer) else {
+        //
+        // ⛔ **`ctx.included` BEFORE the store, and S-7 rev 7 R-1 is what made
+        // that mandatory `[MUST]`.** §6.5's ingest used to persist every
+        // `system/peer` an inbound envelope carried, so a store-only lookup
+        // here happened to work: the signer's identity was already in the store
+        // by the time the handler ran. R-1 makes an inbound EXECUTE's
+        // `included` **request-scoped** unless its chain is rooted at an
+        // operator-chosen grantee — *"nothing an inbound EXECUTE carries
+        // reaches the store"* — so a floor caller's own identity is now
+        // routinely only here.
+        //
+        // ⚠ **The failure was measured, not predicted, and it did not look like
+        // this.** go's `registry_issuer` pass went from green to **23 rows red**
+        // the moment R-1 landed, every one reporting *"publish ownership proof:
+        // tree put status 403"* — the validator proves ownership of a
+        // register-request by `tree:put`ting its own signature at its own slot,
+        // this arm could not resolve the signer, and a perfectly valid signature
+        // read as unverifiable. **A whole extension's conformance surface broke
+        // on a core ingestion rule, through a handler neither item mentions.**
+        let resolve_signer = || -> Option<Entity> {
+            ctx.included
+                .get(&sig.signer)
+                .cloned()
+                .or_else(|| self.content_store.get(&sig.signer))
+        };
+        let Some(identity) = resolve_signer() else {
             return refuse(
                 "the signature's signer identity is not resolvable, so the signature                  cannot be verified (S-10)",
             );
@@ -1125,6 +1213,25 @@ impl TreeHandler {
                     );
                 }
             }
+        }
+
+        // ⛔ **A signature bound through a handler also stores its signer's
+        // `system/peer` `[MUST]`** (`entity-core-go`'s R-1 fix, §4.1).
+        //
+        // The binding is about to happen and it is **durable**, so what it
+        // needs to stay verifiable must be durable too. Under R-1 the signer's
+        // identity may exist only in this request's `included`; binding the
+        // slot and letting the identity evaporate leaves a verified signature
+        // nobody can re-verify — the slot reads as occupied and every later
+        // check of it fails closed.
+        //
+        // This is the handler's **own authorized effect** — rev 7: *"Persisting
+        // a signature on behalf of anyone else is a handler's authorized
+        // effect, by a caller holding a capability for it, never ingestion's"*
+        // — so it is inside the bound, not a hole in it. One identity per
+        // signature the caller was already authorized to bind.
+        if !self.content_store.has(&sig.signer) {
+            let _ = self.content_store.put(identity);
         }
         Ok(None)
     }
@@ -1401,7 +1508,7 @@ impl TreeHandler {
             // checkout/revert, merge) is not covered by this arm. Those are
             // named in S-7's *"the reservation binds every write path"* list
             // and are routed with this report.
-            if let Some(verdict) = self.refuse_unverified_signature_write(&path, &entity)? {
+            if let Some(verdict) = self.refuse_unverified_signature_write(&path, &entity, ctx)? {
                 return Ok(verdict);
             }
 
@@ -1462,6 +1569,22 @@ impl TreeHandler {
                 hash = %stored_hash,
                 "tree put: stored"
             );
+
+            // ⛔ **AN OPERATION THAT BINDS AN ENTITY BINDS THE VERIFIED
+            // SIGNATURES ITS `included` CARRIES OVER THAT ENTITY `[MUST]`**
+            // (S-10 rev 9).
+            //
+            // > *"The caller's capability for the operation authorizes both, and
+            // > the statement goes on counting (§7.8 (a))."*
+            //
+            // ⭐ **This is the OTHER half of rev 9's ingestion change, and
+            // without it the first half is a regression.** Carriage now persists
+            // nothing for anyone, so `tree:put`ting a signed entity used to bind
+            // the entity and leave its signature nowhere — and a statement whose
+            // signature cannot be resolved does not count (§7.8 (a)). The
+            // authorization is the put's own: a caller that may bind the entity
+            // may bind the statement about it.
+            self.bind_carried_signatures(&path, &entity, ctx);
 
             let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
                 entity_ecf::text("content_hash"),
