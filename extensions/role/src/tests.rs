@@ -99,6 +99,7 @@ fn assign_params(role: &str) -> Entity {
 
 fn make_caller_cap(grants: Vec<GrantEntry>, identity_hash: Hash) -> CapabilityToken {
     CapabilityToken {
+        minted_under: None,
         grants,
         granter: Granter::Single(identity_hash),
         grantee: identity_hash,
@@ -1821,6 +1822,7 @@ async fn issued_cap_respects_role_ttl_when_shorter_than_caller() {
 fn is_attenuated_accepts_a_nil_child_expiry_under_a_finite_parent() {
     use entity_capability::is_attenuated;
     let parent = CapabilityToken {
+        minted_under: None,
         grants: vec![GrantEntry {
             readable: true,
             handlers: PathScope::all(),

@@ -3182,6 +3182,38 @@ passes to `:poll`. Confirm Go returns the same (namespace, not the full
 
 ## EXTENSION-RELAY v1.0 — §3.1.1 terminal hop: spec mandates raw-frame, Go reference + shared validator implement decode-then-redispatch
 
+> ⛔ **RESOLVED 2026-10-15, AGAINST THIS ENTRY'S INTERIM CHOICE — and we were the
+> outlier, not go.** `EXTENSION-RELAY` §3.1.1 now reads *"Terminal hop — an inbox
+> delivery the relay authors `[MUST, v1.6]`"*: the terminal relay delivers the
+> inner envelope as the **content** of a `system/inbox:receive` request **it**
+> authors, and the destination admits it by `EXTENSION-INBOX` §3.2a carried
+> admission — never on the relay's session.
+>
+> ⭐ **What closed it was not the relay spec but §4.2a.** *"A session carries only
+> frames its authenticated peer authored"* (`0.8.3.26`) makes raw-frame terminal
+> delivery **refusable by any conformant destination**: an EXECUTE whose `author`
+> is the originator, written onto the relay's session, is `401
+> not_session_author`. RELAY §4.2 names this exact case.
+>
+> ⚠ **The sentence in this entry that reads as the fix is the sentence that dated
+> it**: *"the session peer (the relay) is decoupled from the EXECUTE author
+> (already true in Rust — `verify_request` does not bind author to session
+> peer)"*. That decoupling was the interim choice's load-bearing assumption, and
+> §4.2a is precisely the rule that forbids it. We did not discover this by
+> re-reading the relay spec — our own new §4.2a authorship rung refused our own
+> relay's delivery, and two live-TCP relay tests went red naming nothing about
+> relays.
+>
+> **Owed, and NOT built:** `EXTENSION-INBOX` §3.2a carried admission (absent from
+> `extensions/inbox` entirely), then a terminal hop that authors a
+> `system/inbox:receive` carrying `envelope_inner`. Until then this peer **routes**
+> relayed requests and **cannot complete a terminal delivery to a conformant
+> destination, its own included.** The two tests below now pin §4.2a's refusal
+> rather than the superseded delivery, so the gap is measured instead of
+> described. Tracker: `R-RELAY-TERM-1`.
+>
+> The paragraphs below are kept verbatim as the record of what we chose and why.
+
 **Status:** ✅ RESOLVED (same day) — Rust's
 raw-frame reading was correct and is now the cohort-settled interpretation. The
 cohort gap turned out to be a **validator-shape bug, not a Rust dispatcher bug**:
@@ -6951,3 +6983,105 @@ if not, what replaces it in the profile? (d) Is reading 3 — TLS-below-POST sat
 explicitly wrong? A sentence refusing it would be worth more than the other three answers
 combined, because it is the reading an implementer reaches first and it is silently insecure
 against a terminating proxy.
+
+---
+
+## `A-R15-1` — channel proposal §4.3 requires `parameters.channel` on **every** `system/connection` record, and §3.13 lets that entity exist for an attachment that is no session
+
+> **OPEN, filed 2026-10-15** while building the channel proposal's K-1/K-2 at this seat
+> (`PROPOSAL-POST-0.8.3.26-THE-SESSION-IS-A-CORE-CONTRACT-AND-THE-SECURE-CHANNEL-UNDER-IT-IS-A-BINDING`,
+> DRAFT 4 §4.3; the requirement is py's CH-PY-3, taken into DRAFT 3). **Nothing waits on it** —
+> the interim choice below is conformant with everything that *is* ruled.
+
+**The passage.** §4.3: *"`parameters.channel` names the binding (`"ecs"`, `"tls13"`, `"plain"`),
+and `parameters.channel` is **required on every record, `ecs` included**"* — with the reason
+spelled out, and it is a good one: *"`system/transport` is a dialer's profile, where a default is
+safe; `system/connection` is a record of what happened, where a default would make 'ran on `ecs`'
+and 'the peer did not write the field' the same observable."*
+
+**The ambiguity.** Core §3.13's `system/connection` is *"how am I attached right now"*, and this
+seat writes one for an **`http-poll` attachment**, which runs no §4.0 session at all — our own
+`A-R14-2` is the ask for why: `EXTENSION-NETWORK` §6.5.2 does not define how the flights cross
+stateless POSTs, so that binding's handshake is **fenced** here rather than completed. Such a
+record therefore has no channel binding to name. §4.3 says the field is required on every record;
+§3.13 admits a record with no binding behind it. One of the two owes a word.
+
+**Three readings.**
+
+1. **The field is required only of a record for a §4.0 session**, and an attachment that is not
+   one writes none. (What we shipped.)
+2. **A record with no registered binding is not a `system/connection` record at all**, and the
+   `http-poll` attachment should write something else, or nothing.
+3. **The registry gains a name for "no binding"** — which we are not going to invent on a
+   cross-impl surface (`AGENTS.md`: *no protocol design*), and which would also be a fourth
+   reader of *is this binding secure* unless it answered `false`.
+
+**What we shipped (interim).** Reading 1, with the absence made explicit in the type rather than
+defaulted: `write_connection_active` takes `channel: Option<&str>`, the two session-backed dial
+sites pass `Some(the binding that ran)`, and the `http-poll` site passes `None` with the reason at
+the call. ⛔ **We did NOT write `"ecs"` for it** — that would record a binding that never ran,
+which is the exact confusion the field was added to prevent, inverted. Gate:
+`the_record_names_the_binding_and_the_closed_record_keeps_it` (`core/peer/src/connection_state.rs`),
+which asserts both arms, including that the closed record keeps the name through its
+read-modify-write.
+
+**Ask.** Is reading 1 right — the field is required of every record **of a session**? If so, §4.3
+would be worth one clause saying so, because the sentence as written is absolute and a seat
+building to it literally has to invent a name for the case §3.13 permits.
+
+---
+
+## `A-R16-1` — the closed wire wrapper (DRAFT 7 F121) has no staged rollout, and *emit first, enforce second* is unavailable for it
+
+**Spec:** `PROPOSAL-POST-0.8.3.26-A-REQUEST-CARRIED-BY-ANOTHER-IS-VERIFIED-ON-ITS-OWN-AND-THE-CORE-KEEPS-NO-REQUEST-STATE`,
+carried-request DRAFT 7 §3.1 (the proposed core text) and §12d (the F121 ruling);
+`ENTITY-CORE-PROTOCOL` §3a for the name.
+
+**Not a disagreement with the ruling.** We built it, and arch's reasoning is the right reading:
+§2.10's open types govern the fields in `data` *because the content hash covers them*, while the
+wrapper is framing that no hash covers. We drive both halves, including that an envelope held
+inside `data` stays open.
+
+**The passage.** §3.1's proposed text ends:
+
+> *A field the wrapper needs is added by a protocol revision, which adds it to the name too.*
+
+**What is unclear — the consequence, not the rule.** Because a new wrapper field also enters the
+**name** (§3a hashes the root's `content_hash` and the `included` keys, and a wrapper field would
+have to join that preimage to be covered), a wrapper addition is simultaneously:
+
+1. a **hard** incompatibility — a pre-revision peer refuses the frame `400 invalid_request` with
+   no name, since the key is undefined to it; and
+2. a **name divergence** — the two peers compute different names for the same frame, so neither
+   accepts the other's response.
+
+**So the failure mode of a mid-rollout wrapper field is *both sides answer and neither accepts* —
+a `recv_timeout` at each end, not a coded refusal.** ⛔ **And *emit first, enforce second* — the
+transition pattern this same proposal relies on for §3a, K-1 and K-2 — is structurally
+unavailable here:** there is no "emit the field, enforce it later" state, because emitting it is
+what a pre-revision peer refuses, and the name moves the moment it is emitted.
+
+**Our ask (A2, routed):** is a wrapper addition intended to be a **wire-core
+renumbering-class event** — the locked core that [ADR-0002] says is never renumbered — rather
+than an ordinary revision? If it is, saying so at the fold costs one sentence and tells the next
+proposer that the wrapper is closed to them too. If it is not, the fold owes a transition
+mechanism, because the two listed above are the only options the current text leaves.
+
+**Interim choice:** **none needed — the rule as written is fully implemented.** This entry exists
+because the cost is currently inferable only from a parenthesis, and it is paid by whoever
+proposes the next wrapper field rather than by this round.
+
+**Routed:** `docs/outbox/ROUTING-2026-10-16-a-entity-core-go-entity-system-architecture-entity-core-py-drafts-6-and-7-are-built-at-rust-the-name-vector-reproduces-and-f122-caught-a-reason-we-had-copied.md`
+§7, `To:` `entity-system-architecture` (and go, py).
+
+### Filed alongside, needing no ruling: `F122` is right, and so is the rule it corrects
+
+Arch's §12d states the empty-`included` rule's reason as *"no request meets it honestly, since
+every request carries its author's signature in `included`."* **That premise is false** —
+`renew`, `ping` and an unauthenticated read have no author and so nothing to carry, and this peer
+sends all three. **The rule is still right**, on the sounder ground that *absent* and *empty* are
+one fact and so get one encoding (ECF's own principle, already applied in this tree to optional
+arrays). Found at `entity-core-py`; go carries it to arch as Q-4. Recorded here because **we had
+copied the false reason into a decoder comment, a gate row and a packet draft** before py's tree
+caught it: a ruling's *because* clause gets quoted rather than measured, so it travels further
+than a wrong MUST would.

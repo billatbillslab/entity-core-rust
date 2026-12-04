@@ -1005,3 +1005,88 @@ the silent drop from the bare close, which is a distinction §4.11 makes and a h
 ⚠ **Reach for this in any fixture that drives a real handshake over a real transport**, not only
 in refusal rows: the hang arises from the *fixture* being a protocol participant, and a
 participant that falls behind a revision stops completing the exchange rather than failing it.
+
+## ⛔ A FLAKY CONFORMANCE ROW IS A DEFECT REPORT, NOT NOISE
+
+**`session_authenticate_two_proofs_401` failed two runs in three against one unchanged
+binary** (2026-10-15, first encrypted measurement). The instinct a flake invites — re-run
+it, see green, move on — would have scored the round clean and shipped the defect.
+
+The cause was the defect, exactly:
+
+```rust
+envelope.included.values().find(|e| e.entity_type == TYPE_SESSION_PROOF)   // ⛔
+```
+
+`included` is a `HashMap`. B C-5's rule is *"a verifier that picks one has let the **sender**
+choose which proof is checked"* — and `.find` over an unordered map means **iteration order
+chose**, so an `authenticate` carrying its own valid proof plus another key's was accepted
+whenever the walk happened to reach its own first.
+
+⭐ **The non-determinism was not a symptom of the defect, it WAS the defect's signature.**
+When a check's answer depends on which of several equally-valid candidates a lookup reaches
+first, that is the shape of "the sender gets to choose." So:
+
+- **A conformance row that is not reproducible is a finding about the peer until proven
+  otherwise.** Run it 3–5 times before believing either verdict; a one-shot green over a
+  `HashMap` walk is a coin flip reported as a measurement.
+- **The fix is a COUNT, not a better search.** `sole_included_of_type` returns the single
+  member or the count, and every §4.4/§4.6 member located *by type* goes through it on both
+  legs. A "pick the right one" rule would have the same hole with extra steps.
+- **The gate loops.** `two_session_proofs_are_refused_whichever_one_iteration_reaches_first`
+  drives 32 fresh envelopes, because a regression to `find` reddens *in expectation* rather
+  than reliably, and a flaky gate is the shape that let this ship in the first place.
+
+⚠ **The comment three lines above the `.find` already asserted the invariant** — *"§4.4's
+frame carries exactly one of each, and the proof is what names the identity, so nothing here
+may be selected by a hash the sender chose."* A described invariant with no instrument. The
+prose was right and load-bearing and enforced nothing, which is the same class as the
+vacuously-true check in `§4.6 step 3`.
+
+## ⛔ A ROW CAN REDDEN UNDER THE RIGHT MUTATION AND STILL BE MEASURING THE WRONG THING
+
+The sharpest lesson of the 2026-10-15 round, and it survived two layers of review that both
+looked fine.
+
+`session_audience_and_authorship.rs` rows 2 and 3 drive a request addressed to **another
+peer**. They passed. The rung-3 mutation (delete the `audience` comparison) reddened them.
+Every signal said the gate worked.
+
+**But the mutation's measured answer was `403 capability_denied`, not `200`.** Those rows
+carried no `resource` target, so a bare `system/tree:get` was refused at the *scope* step
+whether or not the audience rung existed. They were only ever distinguishing **one refusal
+from another** — and the claim they are named for, *a request addressed to another peer is
+**executed***, was never under test. Adding an in-grant `resource` made the same mutation
+answer `200 Served`, which is the actual defect go measured.
+
+**The check that catches this is not "does the row redden" but "does it redden AS the defect
+the row is named for."** Read the mutation's *value*, never just its colour:
+
+- a row whose both arms are refusals measures a **code**, not a behaviour;
+- if removing the gate still refuses the request, the row cannot speak for *"the gate is what
+  stops this"*;
+- **a control that is red for an unrelated reason is the same bug one row over** — row 1 here
+  first failed `403 capability_denied` and would have read as "the audience gate refuses
+  everything."
+
+## ⛔ MUTATION ANSWERS ARE MEASURED, NOT PREDICTED — THREE OF FOUR PREDICTIONS WERE WRONG
+
+The header table of `session_audience_and_authorship.rs` was written from reasoning, then the
+mutations were run. The corrections, all four:
+
+| predicted | measured |
+|---|---|
+| rung 3 off → rows 2,3 serve `200` | ✅ only **after** the fixture gained a `resource`; first measured `403 capability_denied` |
+| authorship rung off → `400 verification_failed` (go's value) | **`403 capability_denied`** — these frames' author is not the cap's `grantee`, so §5.2's chain step answers first |
+| authorship moved below the signature check → **row 5 only** | **rows 4 and 5**, with two *different* wrong codes (`403 capability_denied`, `401 authentication_failed`) |
+| absent `audience` permitted → row 3 only | ✅ correct |
+
+⚠ **The second row is the transferable one: the code a peer emits for a given frame is
+FIXTURE-DEPENDENT.** go measured `400 verification_failed` for its own two-proof frame and we
+measure `403 capability_denied` for ours, from the same missing rung, because the fixtures
+differ in whether the author is the capability's grantee. **So an in-tree gate cannot be
+written to go's observed value, and a cross-impl number cannot be reproduced from an in-tree
+one.** The cross-impl measurement is the authority; the local file is the floor.
+
+**Write the table after the run.** A predicted mutation table that is 75% wrong reads
+exactly like a measured one.

@@ -4,7 +4,7 @@
 //! ```text
 //! proof = Entity {
 //!   type: "system/protocol/connect/session-proof",
-//!   data: { role, peer_id, binding: h }
+//!   data: { role, peer_id, binding: <the binding value>, channel, declarations }
 //! }
 //! ```
 //!
@@ -14,17 +14,47 @@
 //! other two keep working — which is exactly why [`verify`] takes all three
 //! expectations as parameters and there is no way to call it with fewer.
 //!
-//! ⚠ **The binding is not a secret.** `h` is computable from wire bytes, so a
-//! proof is *"valid only received under its own session's keys"* — the AEAD is
-//! what makes it unforgeable in transit, not the obscurity of `h`. And
-//! **freshness of the exchange is `h`**: there is no timestamp here and none is
-//! wanted, because the ephemerals that produced `h` are single-use (§4.0).
+//! ⚠ **The binding is not a secret.** The binding value is computable from wire
+//! bytes, so a proof is *"valid only on the connection whose binding value it
+//! signs"* — on a secure binding the AEAD is what makes it unforgeable in
+//! transit, not the obscurity of the value. And **freshness of the exchange is
+//! that value**: there is no timestamp here and none is wanted, because each
+//! end contributed fresh randomness to it (§4.0 C-0).
 //!
-//! ⛔ **A proof signs no declaration** (§4.6). Every declaration crosses inside
-//! the session, where altering it fails the AEAD, and the only bytes sent
-//! before the keys — the offer — are already in `h` via the prologue. So this
-//! module signs the proof and nothing else, and a reviewer looking for a
-//! signature over `protocols` or `hash_formats` will not find one by design.
+//! ## K-1 and K-2 — two more fields, built as ONE change
+//!
+//! The channel proposal (DRAFT 4 §3, ruled 2026-10-15) adds both, and they are
+//! one change because they are one entity and the handshake vectors are
+//! regenerated once (§10 step 1).
+//!
+//! ⛔ **`channel` (K-1) — the proof names the binding its value came from.**
+//! Without it the signature *"rests on two different bindings' 32-byte values
+//! never colliding"*, which is an assumption nobody stated. This is the practice
+//! of every channel-binding user: SCRAM-PLUS binds the binding's **type name**
+//! into its proof beside the binding data (RFC 5802 §6).
+//!
+//! ⛔ **`declarations` (K-2) — the proof covers the declaration entity it
+//! travels with**, so §4.6's *"It signs no declaration"* is **deleted**. It is
+//! the content hash of the responder's `hello`, or of the initiator's
+//! `authenticate` params. Before it, `protocols`, `hash_formats`, `key_types`,
+//! `skew_ms` and `once_max_ms` were protected by C-1 **alone** — fine over
+//! `ecs`, nothing at all over a binding that is not secure.
+//!
+//! ⚠ **The declarations hash is RECOMPUTED at the floor from the entity's type
+//! and data, never read off its carried `content_hash`.** A sender chooses what
+//! it puts in a `content_hash` field; comparing against that would compare a
+//! value with itself. Same as go's `proofDeclarationsHold`.
+//!
+//! ⛔ **Emit first, enforce second, and the trigger is the binding** (DRAFT 4
+//! §3, go A-79; the carried-request sibling's §3a follows the same one). A peer
+//! **sends** both fields as soon as it builds them — which this module now does
+//! unconditionally, because [`author`] cannot be called without them. Refusing
+//! their **absence** is on from the first build over a binding that is not
+//! secure, and from the fold over a secure one: *"an absent field cannot be
+//! stripped from a signed proof by a party on the path, so accepting it admits
+//! only a peer built to the landed text."* A proof naming **another** binding,
+//! or whose `declarations` names another hash, is refused from the start — no
+//! conformant peer sends one.
 
 use entity_crypto::{
     peer_entity_from_components_with_key_type, verify_for_key_type, IdentityKeypair, KeyType,
@@ -86,8 +116,28 @@ pub struct SessionProofData {
     pub role: SessionRole,
     /// The signer's own `peer_id` (§3.8).
     pub peer_id: String,
-    /// The session's `h` (§4.0) — the only channel-binding value.
+    /// The session's **binding value** (§4.0 C-0) — the only channel value
+    /// layer A reads. `h` under `ecs`.
     pub binding: Vec<u8>,
+    /// **K-1 — the name of the channel binding the value came from** (§3.8 as
+    /// amended; channel proposal §3).
+    ///
+    /// ⛔ **`Option` HERE IS THE RECEIVE SIDE'S TRANSITION AND NOTHING ELSE.**
+    /// `AGENTS.md`'s rule is that *"a REQUIRED wire member is a non-`Option`
+    /// field, and the type is the enforcement point"* — `hello.timestamp` was
+    /// an `Option<u64>`, every construction set it to `None`, and every go peer
+    /// refused us at `hello`. The enforcement point for **emission** is
+    /// therefore [`author`]'s signature, which takes both new fields as
+    /// required parameters, so no construction of ours can omit either. What
+    /// stays optional is what a **counterpart built to the landed text** sends,
+    /// which is a real third state until the fold ([`verify`]).
+    pub channel: Option<String>,
+    /// **K-2 — the content hash of the declaration entity this proof travels
+    /// with**: the responder's `hello`, or the initiator's `authenticate`
+    /// params (channel proposal §3, DRAFT 3).
+    ///
+    /// Same `Option` note as [`SessionProofData::channel`].
+    pub declarations: Option<Hash>,
 }
 
 /// What a verified proof establishes about the peer that sent it.
@@ -135,11 +185,25 @@ impl SessionProofData {
         let mut role = None;
         let mut peer_id = None;
         let mut binding = None;
+        let mut channel = None;
+        let mut declarations = None;
         for (k, v) in map {
             match k.as_text() {
                 Some("role") => role = v.as_text().map(|s| s.to_string()),
                 Some("peer_id") => peer_id = v.as_text().map(|s| s.to_string()),
                 Some("binding") => binding = v.as_bytes().map(|b| b.to_vec()),
+                // K-1 / K-2. ⚠ **A member PRESENT but of the wrong type stays
+                // `None` here and is then refused as ABSENT, not as a
+                // mismatch** — which is the fail-closed direction over a
+                // binding that is not secure (absence is refused there) and
+                // the lenient one over a secure binding until the fold. The
+                // alternative, treating a malformed member as structure
+                // (`400`), would give a party on the path a way to turn a
+                // conformant peer's proof into a structural refusal.
+                Some("channel") => channel = v.as_text().map(|s| s.to_string()),
+                Some("declarations") => {
+                    declarations = v.as_bytes().and_then(|b| Hash::from_bytes(b).ok())
+                }
                 _ => {}
             }
         }
@@ -163,6 +227,8 @@ impl SessionProofData {
                 "session-proof.binding is required and MUST be a byte string \
                  (§3.8, §4.7 step 4)",
             ))?,
+            channel,
+            declarations,
         })
     }
 
@@ -183,21 +249,54 @@ impl SessionProofData {
     /// home-format proof would also be signed under a hash no counterparty
     /// computes.
     pub fn to_entity(&self) -> Result<Entity, ProtocolError> {
-        let data_value = entity_ecf::Value::Map(vec![
-            (
-                entity_ecf::text("binding"),
-                entity_ecf::Value::Bytes(self.binding.clone()),
-            ),
-            (entity_ecf::text("peer_id"), entity_ecf::text(&self.peer_id)),
-            (
-                entity_ecf::text("role"),
-                entity_ecf::text(self.role.label()),
-            ),
-        ]);
+        let mut entries = vec![(
+            entity_ecf::text("binding"),
+            entity_ecf::Value::Bytes(self.binding.clone()),
+        )];
+        // K-1 / K-2 (§3.8 as amended). **Optional fields SHOULD be absent, not
+        // null** (`AGENTS.md`), so a proof built without them emits no key —
+        // which is the shape a counterpart built to the landed text sends and
+        // the shape [`verify`] tolerates on a secure binding until the fold.
+        // Our own emissions always carry both: [`author`] requires them.
+        if let Some(ref c) = self.channel {
+            entries.push((entity_ecf::text("channel"), entity_ecf::text(c)));
+        }
+        if let Some(ref d) = self.declarations {
+            entries.push((
+                entity_ecf::text("declarations"),
+                entity_ecf::Value::Bytes(d.to_bytes().to_vec()),
+            ));
+        }
+        entries.push((entity_ecf::text("peer_id"), entity_ecf::text(&self.peer_id)));
+        entries.push((
+            entity_ecf::text("role"),
+            entity_ecf::text(self.role.label()),
+        ));
+        let data_value = entity_ecf::Value::Map(entries);
         let data = entity_ecf::to_ecf(&data_value);
         Entity::new_with_format(TYPE_SESSION_PROOF, data, entity_hash::HASH_ALGORITHM_SHA256)
             .map_err(|e| ProtocolError::Invalid(e.to_string()))
     }
+}
+
+/// The **K-2 value** for a declaration entity: its content hash, recomputed at
+/// the floor from its `type` and `data`.
+///
+/// ⛔ **Never `declared.content_hash` `[MUST]`.** The carried field is a value
+/// its sender chose, so comparing a received proof's `declarations` against it
+/// compares the sender's claim with the sender's claim. Recomputing is also what
+/// makes the value agree across seats: §4.5a item 1b puts the whole of the
+/// responder's first frame and `authenticate` at ECFv1-SHA-256, so the hash is
+/// computed there whatever the peers later negotiate (go's
+/// `proofDeclarationsHold` computes exactly this).
+pub fn declarations_hash(declared: &Entity) -> Result<Hash, ProtocolError> {
+    Entity::new_with_format(
+        &declared.entity_type,
+        declared.data.clone(),
+        entity_hash::HASH_ALGORITHM_SHA256,
+    )
+    .map(|e| e.content_hash)
+    .map_err(|e| ProtocolError::Invalid(e.to_string()))
 }
 
 /// Author this peer's proof for a session, and sign it.
@@ -208,10 +307,24 @@ impl SessionProofData {
 ///
 /// ⚠ **`role` is THIS peer's own role**, not the counterpart's. The responder
 /// signs `role: "responder"`; the initiator signs `role: "initiator"`.
+///
+/// ⛔ **`channel` and `declarations` are REQUIRED PARAMETERS, and that is K-1
+/// and K-2's enforcement point at this seat** (*emit first, enforce second*).
+/// The wire members are optional **on receive** only; making them optional here
+/// would be the `hello.timestamp` defect again — six constructions, every one
+/// passing `None`, invisible to a cohort whose own responder does not enforce
+/// the member either.
+///
+/// `declared` is the entity this proof travels with: the `hello` for a
+/// responder, the `authenticate` params for an initiator. **The caller cannot
+/// pass the wrong one by accident in either direction**, because each of the two
+/// builders has exactly one declaration to hand.
 pub fn author(
     keypair: &IdentityKeypair,
     role: SessionRole,
     binding: &[u8],
+    channel: &str,
+    declared: &Entity,
 ) -> Result<(Entity, Entity, Entity), ProtocolError> {
     let peer_entity = keypair
         .peer_entity()
@@ -220,6 +333,8 @@ pub fn author(
         role,
         peer_id: keypair.peer_id().as_str().to_string(),
         binding: binding.to_vec(),
+        channel: Some(channel.to_string()),
+        declarations: Some(declarations_hash(declared)?),
     }
     .to_entity()?;
 
@@ -295,6 +410,25 @@ fn signature_entity_at_floor(sig: &SignatureData) -> Result<Entity, ProtocolErro
 /// `public_key`). That is a property of the *declaration*, not of the proof,
 /// and it carries its own code — `401 identity_mismatch` against step 1/2's
 /// `401 authentication_failed`. The caller owes it.
+///
+/// ⛔ **`our_channel` and `declared` are the K-1 and K-2 expectations, and they
+/// are parameters for the same reason the first three are.** `our_channel` is
+/// **this peer's own** name for the binding the session runs over, never a value
+/// read from the frame; `declared` is the declaration entity the proof arrived
+/// with — the `hello` root at the initiator's leg, the `authenticate` params at
+/// the responder's. A verifier that passed the wrong declaration would refuse
+/// every conformant peer, and one that skipped the check would accept a
+/// handshake whose declarations a party on the path had rewritten.
+// ⛔ **Nine parameters, deliberately, and this is the one place in the tree
+// where that count is the point.** Each is an expectation §4.6 gives a job —
+// `role` defeats reflection, `binding` defeats replay, `peer_id` defeats a
+// claim by another key, `our_channel` is K-1, `declared` is K-2 — and *"a
+// verifier that checks two of three still passes every positive vector and
+// every negative vector for the two it kept."* Collapsing them into an
+// expectations struct would reintroduce exactly what this signature forbids: a
+// construction with a field left at its default, which is the `hello.timestamp`
+// shape (`AGENTS.md`). The lint is right in general and wrong here.
+#[allow(clippy::too_many_arguments)]
 pub fn verify(
     envelope: &Envelope,
     proof_entity: &Entity,
@@ -303,6 +437,8 @@ pub fn verify(
     our_binding: &[u8],
     public_key: &[u8],
     key_type: KeyType,
+    our_channel: &str,
+    declared: &Entity,
 ) -> Result<VerifiedProof, ProtocolError> {
     let proof = SessionProofData::from_entity(proof_entity)?;
 
@@ -332,9 +468,64 @@ pub fn verify(
     // is a value the sender chose.
     if proof.binding != our_binding {
         return Err(ProtocolError::AuthenticationFailed(
-            "session-proof.binding is not this session's h — a proof from another \
-             session (§4.6 step 1)",
+            "session-proof.binding is not this session's binding value — a proof from \
+             another session (§4.6 step 1)",
         ));
+    }
+
+    // ── K-1 — the proof names the binding it ran on ───────────────────────
+    //
+    // ⛔ **A MISMATCH is refused from the first build; ABSENCE follows the
+    // binding** (channel DRAFT 4 §3; one trigger shared with K-2 and the
+    // sibling's §3a). No conformant peer names another binding, so that arm
+    // needs no transition. Absence is a peer built to the landed text, which is
+    // still conformant over a secure binding until the fold — and over a
+    // binding that is not secure there is no such peer, because §4.4 rule 5
+    // makes a `plain` peer carry K-1, K-2 and §3a from its first build.
+    //
+    // ⚠ **Compared against OUR OWN channel name**, for the same reason the
+    // binding value is: a name read from the frame is a name the sender chose.
+    match proof.channel.as_deref() {
+        Some(named) if named != our_channel => {
+            return Err(ProtocolError::AuthenticationFailed(
+                "session-proof.channel names a channel binding other than the one this \
+                 session runs over (K-1, §4.6 step 1)",
+            ));
+        }
+        None if !crate::channel::is_secure(our_channel) => {
+            return Err(ProtocolError::AuthenticationFailed(
+                "session-proof.channel is absent and this session's binding is not \
+                 secure: nothing else protects the proof's provenance there, and no peer \
+                 runs such a binding without K-1 (channel §4.4 rule 5, §4.6 step 1)",
+            ));
+        }
+        _ => {}
+    }
+
+    // ── K-2 — the proof covers the declarations it arrived with ───────────
+    //
+    // ⛔ **This is what deletes §4.6's *"It signs no declaration"*.** Until it,
+    // `protocols`, `hash_formats`, `key_types`, `skew_ms` and `once_max_ms`
+    // were protected by C-1 alone. Same two-step trigger as K-1 above.
+    //
+    // ⚠ **`declarations_hash` recomputes from type and data** — see its note on
+    // why the carried `content_hash` is not the value to compare.
+    match proof.declarations {
+        Some(named) if named != declarations_hash(declared)? => {
+            return Err(ProtocolError::AuthenticationFailed(
+                "session-proof.declarations is not the content hash of the declaration \
+                 this proof arrived with — the declarations were altered after it was \
+                 made (K-2, §4.6 step 1)",
+            ));
+        }
+        None if !crate::channel::is_secure(our_channel) => {
+            return Err(ProtocolError::AuthenticationFailed(
+                "session-proof.declarations is absent and this session's binding is not \
+                 secure: the declarations would then rest on nothing (channel §4.4 rule \
+                 5, §4.6 step 1)",
+            ));
+        }
+        _ => {}
     }
 
     // ── §4.6 step 2: proof of possession ──────────────────────────────────
@@ -392,21 +583,53 @@ mod tests {
         IdentityKeypair::Ed25519(entity_crypto::Keypair::generate())
     }
 
-    /// `h` for a test. Any 32 bytes: this module never computes one.
+    /// The binding value for a test. Any 32 bytes: this module never computes
+    /// one.
     fn binding(seed: u8) -> Vec<u8> {
         vec![seed; 32]
     }
 
-    /// Build the envelope shape §4.6 enumerates: the three `included` members
-    /// keyed by content hash, with an arbitrary root.
-    fn envelope_with(peer: Entity, proof: Entity, sig: Entity) -> (Envelope, Entity) {
-        let root = Entity::new_with_format(
+    /// The channel binding every row here runs over unless it says otherwise.
+    const ECS: &str = crate::channel::CHANNEL_ECS;
+
+    /// A declaration entity for K-2 — a `hello` carrying `protocols`, so a row
+    /// that alters a declaration has something to alter.
+    ///
+    /// ⚠ **Deterministic**, because the proof is authored over this value and
+    /// verified against a freshly built one: a nondeterministic fixture would
+    /// make every K-2 row fail for the wrong reason.
+    fn declared(protocols: &[&str]) -> Entity {
+        Entity::new_with_format(
             entity_types::TYPE_HELLO,
-            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![])),
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
+                entity_ecf::text("protocols"),
+                entity_ecf::Value::Array(protocols.iter().map(|p| entity_ecf::text(*p)).collect()),
+            )])),
             entity_hash::HASH_ALGORITHM_SHA256,
         )
-        .unwrap();
-        let mut env = Envelope::new(root.clone());
+        .unwrap()
+    }
+
+    fn hello() -> Entity {
+        declared(&["entity-core/1.0"])
+    }
+
+    /// A proof-data fixture whose K-1 and K-2 members are set, for the rows
+    /// that build the data rather than calling [`author`].
+    fn proof_data(role: SessionRole, peer_id: &str, binding: Vec<u8>) -> SessionProofData {
+        SessionProofData {
+            role,
+            peer_id: peer_id.to_string(),
+            binding,
+            channel: Some(ECS.to_string()),
+            declarations: Some(declarations_hash(&hello()).unwrap()),
+        }
+    }
+
+    /// Build the envelope shape §4.6 enumerates: the three `included` members
+    /// keyed by content hash, rooted at the declaration the proof covers.
+    fn envelope_with(peer: Entity, proof: Entity, sig: Entity) -> (Envelope, Entity) {
+        let mut env = Envelope::new(hello());
         for e in [peer, proof.clone(), sig] {
             env.included.insert(e.content_hash, e);
         }
@@ -415,11 +638,7 @@ mod tests {
 
     #[test]
     fn a_proof_round_trips_through_its_entity() {
-        let p = SessionProofData {
-            role: SessionRole::Responder,
-            peer_id: "2KZFresponder".to_string(),
-            binding: binding(7),
-        };
+        let p = proof_data(SessionRole::Responder, "2KZFresponder", binding(7));
         let e = p.to_entity().unwrap();
         assert_eq!(e.entity_type, TYPE_SESSION_PROOF);
         assert_eq!(SessionProofData::from_entity(&e).unwrap(), p);
@@ -430,11 +649,7 @@ mod tests {
     /// home-format proof would be signed under a hash no counterparty computes.
     #[test]
     fn the_proof_is_authored_at_the_floor_even_on_a_sha384_home() {
-        let p = SessionProofData {
-            role: SessionRole::Initiator,
-            peer_id: "2KZFinit".to_string(),
-            binding: binding(1),
-        };
+        let p = proof_data(SessionRole::Initiator, "2KZFinit", binding(1));
         let at_default = p.to_entity().unwrap();
 
         entity_hash::set_default_hash_format(entity_hash::HASH_ALGORITHM_SHA384);
@@ -457,7 +672,7 @@ mod tests {
         for role in [SessionRole::Initiator, SessionRole::Responder] {
             let kp = keypair();
             let h = binding(0x5A);
-            let (peer, proof, sig) = author(&kp, role, &h).unwrap();
+            let (peer, proof, sig) = author(&kp, role, &h, ECS, &hello()).unwrap();
             let (env, proof) = envelope_with(peer, proof, sig);
 
             let v = verify(
@@ -468,6 +683,8 @@ mod tests {
                 &h,
                 &kp.public_key_bytes(),
                 kp.key_type(),
+                ECS,
+                &hello(),
             )
             .expect("an authored proof verifies");
             assert_eq!(v.proof.role, role);
@@ -496,7 +713,8 @@ mod tests {
         // 1. REFLECTION — a responder's proof replayed back down the session.
         //    An active party in an `NN` handshake holds one of these.
         {
-            let (peer, proof, sig) = author(&kp, SessionRole::Responder, &h).unwrap();
+            let (peer, proof, sig) =
+                author(&kp, SessionRole::Responder, &h, ECS, &hello()).unwrap();
             let (env, proof) = envelope_with(peer, proof, sig);
             let e = verify(
                 &env,
@@ -507,6 +725,8 @@ mod tests {
                 &h,
                 &kp.public_key_bytes(),
                 kp.key_type(),
+                ECS,
+                &hello(),
             )
             .expect_err("a reflected proof must not verify");
             assert!(
@@ -517,7 +737,8 @@ mod tests {
 
         // 2. REPLAY ONTO ANOTHER SESSION — a genuine proof from a different `h`.
         {
-            let (peer, proof, sig) = author(&kp, SessionRole::Initiator, &other_h).unwrap();
+            let (peer, proof, sig) =
+                author(&kp, SessionRole::Initiator, &other_h, ECS, &hello()).unwrap();
             let (env, proof) = envelope_with(peer, proof, sig);
             let e = verify(
                 &env,
@@ -527,6 +748,8 @@ mod tests {
                 &h, // our own session's h, which is not the one signed
                 &kp.public_key_bytes(),
                 kp.key_type(),
+                ECS,
+                &hello(),
             )
             .expect_err("a proof from another session must not verify");
             assert!(matches!(e, ProtocolError::AuthenticationFailed(_)), "{e:?}");
@@ -535,7 +758,8 @@ mod tests {
         // 3. CLAIMED BY ANOTHER KEY — a correctly signed, correctly bound proof
         //    naming a `peer_id` that is not the one being authenticated.
         {
-            let (peer, proof, sig) = author(&kp, SessionRole::Initiator, &h).unwrap();
+            let (peer, proof, sig) =
+                author(&kp, SessionRole::Initiator, &h, ECS, &hello()).unwrap();
             let (env, proof) = envelope_with(peer, proof, sig);
             let e = verify(
                 &env,
@@ -545,6 +769,8 @@ mod tests {
                 &h,
                 &kp.public_key_bytes(),
                 kp.key_type(),
+                ECS,
+                &hello(),
             )
             .expect_err("a proof for another peer must not verify");
             assert!(matches!(e, ProtocolError::AuthenticationFailed(_)), "{e:?}");
@@ -560,7 +786,8 @@ mod tests {
 
         // Absent: the proof and identity are in `included`, the signature is not.
         {
-            let (peer, proof, _sig) = author(&kp, SessionRole::Responder, &h).unwrap();
+            let (peer, proof, _sig) =
+                author(&kp, SessionRole::Responder, &h, ECS, &hello()).unwrap();
             let root = Entity::new_with_format(
                 entity_types::TYPE_HELLO,
                 entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![])),
@@ -578,6 +805,8 @@ mod tests {
                 &h,
                 &kp.public_key_bytes(),
                 kp.key_type(),
+                ECS,
+                &hello(),
             )
             .expect_err("an absent signature must not verify");
             assert!(matches!(e, ProtocolError::AuthenticationFailed(_)), "{e:?}");
@@ -587,8 +816,10 @@ mod tests {
         // key, so `signer` is also wrong — which is the realistic shape.
         {
             let other = keypair();
-            let (_peer, proof, _sig) = author(&kp, SessionRole::Responder, &h).unwrap();
-            let (other_peer, _p2, _s2) = author(&other, SessionRole::Responder, &h).unwrap();
+            let (_peer, proof, _sig) =
+                author(&kp, SessionRole::Responder, &h, ECS, &hello()).unwrap();
+            let (other_peer, _p2, _s2) =
+                author(&other, SessionRole::Responder, &h, ECS, &hello()).unwrap();
             let bad_sig = signature_entity_at_floor(&SignatureData {
                 target: proof.content_hash,
                 signer: other_peer.content_hash,
@@ -605,6 +836,8 @@ mod tests {
                 &h,
                 &kp.public_key_bytes(),
                 kp.key_type(),
+                ECS,
+                &hello(),
             )
             .expect_err("a signature by another key must not verify");
             assert!(matches!(e, ProtocolError::AuthenticationFailed(_)), "{e:?}");
@@ -624,7 +857,7 @@ mod tests {
         let kp = keypair();
         let other = keypair();
         let h = binding(9);
-        let (peer, proof, _sig) = author(&kp, SessionRole::Initiator, &h).unwrap();
+        let (peer, proof, _sig) = author(&kp, SessionRole::Initiator, &h, ECS, &hello()).unwrap();
 
         // Correctly signed BY kp, but `signer` names `other`'s identity.
         let mis_signed = signature_entity_at_floor(&SignatureData {
@@ -644,6 +877,8 @@ mod tests {
             &h,
             &kp.public_key_bytes(),
             kp.key_type(),
+            ECS,
+            &hello(),
         )
         .expect_err("signer must be the identity built from the presented key");
         assert!(matches!(e, ProtocolError::AuthenticationFailed(_)), "{e:?}");

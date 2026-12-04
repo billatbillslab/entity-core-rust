@@ -720,10 +720,18 @@ async fn handle_execute_post(
                 "hash_mismatch",
                 &e.to_string(),
             ) {
+                // §3a: the root decoded (this is the §1.8 included-key arm),
+                // so the refusal names it by the recomputed hash.
                 Ok(resp) => Response::builder()
                     .status(StatusCode::BAD_REQUEST)
                     .header(hyper::header::CONTENT_TYPE, "application/cbor")
-                    .body(Full::new(Bytes::from(encode_envelope(&resp))))
+                    .body(Full::new(Bytes::from(encode_envelope(
+                        &crate::connection::sign_outbound_response(
+                            shared.as_ref(),
+                            resp,
+                            crate::connection::no_name_for_undecoded_frame(),
+                        ),
+                    ))))
                     .unwrap_or_else(|_| {
                         text_response(StatusCode::INTERNAL_SERVER_ERROR, "response build".into())
                     }),
@@ -746,6 +754,7 @@ async fn handle_execute_post(
         .get_or_create(client_session.as_deref(), local_pid)
         .await;
 
+    let signer = shared.clone();
     let response_envelope = {
         let mut guard = session_entry.lock().await;
         guard.touched = Instant::now();
@@ -753,6 +762,20 @@ async fn handle_execute_post(
         dispatch_session_envelope(&envelope, conn, shared).await
     };
 
+    // ⛔ **§3a on the `http` binding too — a response verifies by its own bytes
+    // WHATEVER carried it**, and here what carries it is a POST that runs no
+    // §4.0 session at all (`A-R14-2`). That makes this direction the one where
+    // §3a matters most: nothing else protects it, and the carried-request
+    // proposal's own §8 says a POSTed request *is* a carried request.
+    //
+    // ⚠ **`request` is the content hash of the EXECUTE answered**, as on a
+    // session. The hashes were validated above, so the carried value is the
+    // recomputed one.
+    let response_envelope = crate::connection::sign_outbound_response(
+        signer.as_ref(),
+        response_envelope,
+        crate::connection::established_name(&envelope),
+    );
     let response_bytes = encode_envelope(&response_envelope);
 
     Response::builder()

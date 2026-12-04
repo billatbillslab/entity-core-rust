@@ -1280,3 +1280,79 @@ the single red row against this tree in that day's check set. Gates
 with its operator-named control, `seam_mint`'s three rows, and `root_mint_sites.rs`.
 Re-measured at both hash formats, **exit 0**, pass 1 `1755 · 1738 P · 17 W · 0 F · 0 S`
 (SHA-256) and `1755 · 1733 P · 22 W · 0 F · 0 S` (SHA-384).
+
+## ⛔ C-10 — S-15 rule 3's link is `minted_under`, and the RENAME ALONE FAILS OPEN
+
+**Symptom: a grant the peer minted for a handler verifies as a presented capability.**
+
+*(B C-10, ruled 2026-10-15. go's review found the fail-open; we reproduced it rather than
+taking it on trust.)*
+
+`parent` carried **two meanings** and they cannot share a field:
+
+- **§5.5's chain link** — kept as `parent`.
+- **S-15 rule 3's link**, from a grant this peer minted *because a caller asked* to the token
+  that authorized it — now **`minted_under`**.
+
+They could never have been one field honestly: a `register`-minted grant's `granter` is the local
+peer and its parent's `grantee` is the caller, so §5.5 linkage across it can never hold.
+
+⛔ **C-10 IS TWO CHANGES, AND THE SECOND IS WHY.** Before it, a stored grant presented as a
+`deliver_token` was chain-walked across `parent` and failed linkage — **the path failed closed by
+accident.** Rename the field and the walker sees no link at all: the same grant, signed by this
+peer, verifies as a **root** token, and the registering token is never consulted. So:
+
+> **A presented capability that carries `minted_under` is `403 capability_denied`** — at **every
+> link** of the presented chain, because *a stored grant reached as an ancestor is still
+> presented.*
+
+**Reproduced here, not quoted:** `c10_minted_under_is_never_presented.rs`'s
+`a_register_minted_grant_presented_back_is_refused_rather_than_read_as_a_root` builds exactly
+what `register` mints — granter the peer, grantee the peer, **no `parent`**, `minted_under`
+naming the caller's token — and **with the refusal disabled it verifies.** Its leaf-only
+counterpart (`an_ancestor_carrying_minted_under_is_refused_too`) is the row a leaf-only
+implementation passes everything else on.
+
+**The rename reaches every field rule 3 stamps** (DRAFT 4's second reading): `register`'s minted
+grant (which now also carries **no `parent`** — go's `s15_register_within_caller_is_that_grant`
+asserts both halves), the policy entry `configure` writes **in both of its readers** (`request`'s
+in `extensions/capability` and the **handshake's** in `core/peer` — the pair the rev-15 ruling-1
+sweep already found), and `load_local_handler_grant`'s validity and revocation reads.
+
+⚠ **`configure` now drops a caller's `parent` as well as its `minted_under`.** That is not in
+the ruling; it follows from it. The name has no meaning on a policy entry at all after C-10, so
+an entry that kept one would carry a ceiling field every reader ignores.
+
+**Two descriptor hashes moved**, and both are confirmed by go's `type_system` rather than merely
+asserted: `system/capability/policy-entry` →
+`0037895a0df581ee2058eb3e5343376e1cb3894c1d397891c4f95a90290e97516c`, and
+`system/capability/token`, which **had no pin at all** — which is how its sibling drifted alone.
+**Pin both halves of a pair.**
+
+## ⛔ The author's deadline is the author's, and its POSITION is the rule
+
+*(Carried-request DRAFT 4 §3, F110, 2026-10-15.)*
+
+`expires_at` is judged **inside verification**, immediately after the signature step and before
+the chain — `VerifyContext::with_author_deadline`, set only by the **wire** boundaries.
+
+- ⛔ **After the signature**, because *"`expires_at` is the author's only once the signature says
+  the author wrote it"*: judging it earlier judges a field anyone could have set. A request both
+  forged and expired is a **forgery first** (`401`).
+- ⛔ **Before the chain**, so an expired request outside its capability is `403 request_expired`
+  and not `403 capability_denied`.
+- ⛔ **`request_expired` is its OWN code** (Q-2): the author's deadline and the capability's
+  lifetime are different facts with different owners, and the remedies differ — re-sign, against
+  ask for a new capability. Reusing `capability_expired` sends a caller to the wrong party.
+- ⛔ **The `once` step is LAST**, after every refusal that could stop the handler: §3.3 makes
+  every `501` reachable only after `check_permission`, and *a record written for a request that
+  is then refused would make a later `409` say "it was admitted" when it was not.*
+
+⚠ **`with_author_deadline` is opt-in rather than a default so the callers that judge no deadline
+say so by not asking** — this file's own scar is S-7 case (b), a branch placed after the check
+that pre-empted it, i.e. a branch that could not run and whose tests passed anyway.
+
+**A row that proves a check RUNS does not prove WHERE it runs.** The gate is therefore three arms
+each failing **exactly two** steps (`row5_the_refusal_order_is_structure_then_signature_then_deadline_then_chain`),
+because a two-defect input is the only one whose answer the ordering decides. All three mutations
+were executed; the measured answers are in the test's own table.

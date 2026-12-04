@@ -62,6 +62,7 @@ fn authenticate_envelope(
         &["entity-core/1.0".to_string()],
         &hash_formats,
         &key_types,
+        entity_protocol::channel::CHANNEL_ECS,
     )
     .expect("authenticate envelope")
 }

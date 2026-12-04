@@ -611,3 +611,43 @@ entries go's harness writes.
 **Provenance.** Revision 10 build, 2026-10-10. Both holes found here and routed to
 `entity-core-go` and `entity-system-architecture`; the `request` hole is the cohort's, not one
 seat's.
+
+## ⛔ A RULING IN ONE EXTENSION CAN VOID A FILED INTERIM CHOICE IN ANOTHER, AND NOTHING ROUTES THAT
+
+2026-10-15. `docs/SPEC-AMBIGUITIES.md` carried a long, careful entry on `EXTENSION-RELAY`
+§3.1.1's terminal hop: we implemented raw-frame delivery **literally**, recorded go's
+decode-then-redispatch as the deviation, and listed migration steps **owed by go**. The entry
+read as settled, and the `relay` category was 15/15.
+
+It was void. `ENTITY-CORE-PROTOCOL` §4.2a (`0.8.3.26`) — *"a session carries only frames its
+authenticated peer authored"* — makes raw-frame terminal delivery **refusable by any
+conformant destination**, and `EXTENSION-RELAY` §4.2 now says so in a sentence, with §3.1.1
+rewritten to *"an inbox delivery the relay authors `[MUST, v1.6]`"*. **We were the outlier,
+not go.**
+
+⭐ **Nothing connected the two documents.** The core-protocol fold was read, built and
+measured; the relay ambiguity file was not re-opened, because nothing in the fold mentioned
+relays and nothing in the ambiguity file mentioned sessions. **What found it was our own new
+authorship rung refusing our own relay's delivery** — two live-TCP relay tests went red
+naming nothing about relays.
+
+⚠ **The sentence in our own entry that read as the fix is the one that dated it:** *"the
+session peer (the relay) is decoupled from the EXECUTE author (already true in Rust —
+`verify_request` does not bind author to session peer)."* That decoupling was the interim
+choice's load-bearing assumption, stated as a feature, and §4.2a is precisely the rule that
+forbids it.
+
+**So, on every fold:**
+
+- **Re-read `docs/SPEC-AMBIGUITIES.md` for entries whose load-bearing assumption the fold
+  touches** — not entries about the folded section, which is the search that finds nothing.
+  Grep the fold's *rule* against the ambiguity file's *reasoning*: here, "author" and
+  "session" against an entry filed under "relay".
+- **An interim choice states a premise; a fold can retract the premise without naming the
+  choice.** The entry most at risk is the one that explains *why* our divergence is safe.
+- **When it resolves against you, keep the original text.** The RELAY entry is retained
+  verbatim under a RESOLVED banner: the record of what we chose, argued, and asked another
+  seat to migrate to is the useful artifact, and deleting it would erase the fact that the
+  cohort disagreement was ours.
+- **The owed build gets an id and a measured row, not an `#[ignore]`.** `R-RELAY-TERM-1`; the
+  two tests now assert §4.2a's refusal, so the gap reddens the day the conformant hop lands.

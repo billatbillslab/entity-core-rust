@@ -73,6 +73,7 @@ fn put(entries: &mut Vec<(Value, Value)>, key: &str, value: Value) {
 fn verdict(grant: &Value) -> (bool, bool) {
     let g = decode_grant_entry(grant).expect("an unreadable grant DECODES — it does not error");
     let token = CapabilityToken {
+        minted_under: None,
         grants: vec![g.clone()],
         granter: Granter::Single(Hash::from_bytes(&[0u8; 33]).unwrap_or_else(|_| Hash::zero())),
         grantee: Hash::zero(),
@@ -411,6 +412,7 @@ fn an_unreadable_parent_grant_does_not_void_a_readable_sibling() {
     };
 
     let token = |grants: Vec<GrantEntry>| CapabilityToken {
+        minted_under: None,
         grants,
         granter: Granter::Single(Hash::zero()),
         grantee: Hash::zero(),
@@ -451,6 +453,7 @@ fn an_unreadable_child_grant_is_covered_by_no_parent() {
         allowances: None,
     };
     let token = |grants: Vec<GrantEntry>| CapabilityToken {
+        minted_under: None,
         grants,
         granter: Granter::Single(Hash::zero()),
         grantee: Hash::zero(),
@@ -500,6 +503,7 @@ fn an_unreadable_grant_is_never_re_encoded() {
     );
 
     let token = CapabilityToken {
+        minted_under: None,
         grants: vec![g],
         granter: Granter::Single(Hash::zero()),
         grantee: Hash::zero(),
@@ -597,6 +601,7 @@ fn the_grants_this_tree_constructs_are_all_readable() {
 #[test]
 fn an_unreadable_grant_is_not_rescued_by_the_peers_relaxation() {
     let token = |grants: Vec<GrantEntry>| CapabilityToken {
+        minted_under: None,
         grants,
         granter: Granter::Single(Hash::zero()),
         grantee: Hash::zero(),

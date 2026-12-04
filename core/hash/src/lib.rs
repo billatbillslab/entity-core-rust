@@ -185,6 +185,25 @@ impl Hash {
         digest_len_for_format(self.algorithm).is_some()
     }
 
+    /// SHA-256 over **raw bytes**, wrapped as a `system/hash` under `0x00`.
+    ///
+    /// ⛔ **NOT a content hash, and the difference is the point.**
+    /// [`Hash::compute`] hashes the ECF encoding of `{type, data}` — an
+    /// entity's identity. This hashes the bytes it is given, with no entity
+    /// wrapper, for the one construction in the protocol that is a digest over
+    /// something that is not an entity: **an envelope's name** (§3a,
+    /// carried-request DRAFT 6), which is SHA-256 over the ECF array of the
+    /// hashes the envelope carries.
+    ///
+    /// ⚠ **Do not reach for this to hash an entity.** An entity hashed this way
+    /// gets an address no other seat computes, and the two are indistinguishable
+    /// by type. `entity_wire::envelope_name` is the only caller that should
+    /// exist; a second one needs a reason in the spec.
+    pub fn sha256_over_bytes(bytes: &[u8]) -> Self {
+        let digest: [u8; SHA256_DIGEST_LEN] = Sha256::digest(bytes).into();
+        Self::new(HASH_ALGORITHM_SHA256, digest)
+    }
+
     /// Compute the content hash under the SHA-256 floor (`0x00`). Infallible.
     /// This is the process default for non-connection-bound authoring
     /// (peer-startup local state); connection-bound authoring selects the

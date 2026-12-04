@@ -188,6 +188,7 @@ pub fn startup_role_assignment(
     let role_expires_at =
         role_metadata_ttl(&role_def.metadata).map(|ttl| now_ms.saturating_add(ttl));
     let token = CapabilityToken {
+        minted_under: None,
         grants: derived_grants,
         granter: Granter::Single(identity_hash),
         grantee: assignee_identity_hash,

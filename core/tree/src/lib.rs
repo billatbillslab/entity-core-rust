@@ -2019,7 +2019,18 @@ impl TreeHandler {
             _ => raw,
         };
 
-        let envelope = match entity_wire::decode_envelope(envelope_bytes) {
+        // ⛔ **`decode_content_envelope`, not `decode_envelope`** — this
+        // envelope is **content**, carried inside a `params` field, and it never
+        // crossed a frame boundary. §3.1's closed wrapper (F121, carried-request
+        // DRAFT 7) governs a *frame's* wrapper only; arch ruled this case by
+        // name: *"an open-type value inside `data`, a `system/envelope`
+        // included, stays open"* (§12d). Routing this through the closed decoder
+        // to pick up one more check would refuse a merge the spec admits — the
+        // over-enforcement direction of the same ruling.
+        //
+        // Everything else the closed decoder does still runs here: the
+        // whole-frame canonical pass and §3.1's key-binds-value refusal below.
+        let envelope = match entity_wire::decode_content_envelope(envelope_bytes) {
             Ok(e) => e,
             Err(entity_wire::WireError::IncludedKeyMismatch { key, actual }) => {
                 // §3.1 / §5.2a — the same disposition `decode_envelope` earns at
@@ -2713,6 +2724,7 @@ mod tests {
     /// A fixture measuring the ceiling half passes a narrower bound.
     fn arm_as_wire_caller(ctx: &mut HandlerContext, cap: entity_capability::CapabilityToken) {
         let own = entity_capability::CapabilityToken {
+            minted_under: None,
             grants: entity_capability::unrestricted_handler_scope(),
             granter: entity_capability::Granter::Single(Hash::zero()),
             grantee: Hash::zero(),
@@ -3773,6 +3785,7 @@ mod tests {
             allowances: None,
         };
         let cap = CapabilityToken {
+            minted_under: None,
             grants: vec![grant],
             granter: Granter::Single(Hash::zero()),
             grantee: Hash::zero(),
@@ -3856,6 +3869,7 @@ mod tests {
         let peer = test_peer_id();
         let attempted_prefix = format!("/{}/secret/", peer);
         let cap = entity_capability::CapabilityToken {
+            minted_under: None,
             grants: vec![entity_capability::GrantEntry {
                 readable: true,
                 handlers: entity_capability::PathScope::new(vec![format!("/{}/system/tree", peer)]),
@@ -3900,6 +3914,7 @@ mod tests {
     /// A capability granting `app/*` with `app/secret` excluded, for `tree:get`.
     fn prefix_cap_excluding_secret(peer: &str) -> entity_capability::CapabilityToken {
         entity_capability::CapabilityToken {
+            minted_under: None,
             grants: vec![entity_capability::GrantEntry {
                 readable: true,
                 handlers: entity_capability::PathScope::new(vec![format!("/{}/system/tree", peer)]),
@@ -4058,6 +4073,7 @@ mod tests {
         // A caller granted everything under this peer — the principal half
         // passes on both paths below.
         let wide = entity_capability::CapabilityToken {
+            minted_under: None,
             grants: vec![entity_capability::GrantEntry {
                 readable: true,
                 handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
@@ -4413,6 +4429,7 @@ mod tests {
         let peer = test_peer_id();
         let grant_without_get =
             |ops: entity_capability::IdScope| entity_capability::CapabilityToken {
+                minted_under: None,
                 grants: vec![entity_capability::GrantEntry {
                     readable: true,
                     handlers: entity_capability::PathScope::new(vec![format!(
@@ -4525,6 +4542,7 @@ mod tests {
         tree.put(&qp("app/public"), make_entity("t", "public"))
             .unwrap();
         let cap = entity_capability::CapabilityToken {
+            minted_under: None,
             grants: vec![
                 entity_capability::GrantEntry {
                     readable: true,

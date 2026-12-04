@@ -117,6 +117,7 @@ pub fn mint_reattenuated(
     }
 
     let token = CapabilityToken {
+        minted_under: None,
         grants,
         // (ii) in-chain leaf granter = the installer (`signer`).
         granter: Granter::single(signer_identity.content_hash),
@@ -168,6 +169,7 @@ mod tests {
         grantee: entity_hash::Hash,
     ) -> Entity {
         let token = CapabilityToken {
+            minted_under: None,
             grants: vec![GrantEntry {
                 readable: true,
                 handlers: PathScope::new(vec!["system/tree".into()]),

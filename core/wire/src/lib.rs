@@ -172,9 +172,7 @@ pub fn decode_entity(data: &[u8]) -> Result<Entity, WireError> {
             }
             "content_hash" => {
                 let (bytes, _) = decode_cbor_bytes(data, value_start)?;
-                content_hash = Some(
-                    Hash::from_bytes(bytes).map_err(|e| WireError::CborDecode(e.to_string()))?,
-                );
+                content_hash = Some(hash_from_wire(bytes)?);
             }
             _ => {} // unknown keys are tolerated
         }
@@ -191,6 +189,53 @@ pub fn decode_entity(data: &[u8]) -> Result<Entity, WireError> {
         entity_type,
         data,
         content_hash,
+    })
+}
+
+/// Parse a `system/hash` off the wire, **keeping the two dispositions apart**
+/// (carried-request DRAFT 7 §6.3 `put` step 1; core §1.2, §7.3).
+///
+/// ⛔ **A format code this peer does not run and a hash that does not decode get
+/// DIFFERENT codes, so they cannot share an error variant.**
+///
+/// | shape | code |
+/// |---|---|
+/// | a code we do not run — reserved, unallocated, earmarked at any width | `400 unsupported_content_hash_format` |
+/// | bytes that do not decode — truncated varint, non-minimal varint, the format byte alone, a digest of the wrong length for a code we DO run | `400 invalid_request` |
+///
+/// ⚠ **A reserved code's width is an earmark, not a fact about the code**
+/// (arch, ruling DRAFT 7 against keystone's caveat). `0x02` carrying a 32-byte
+/// digest is `unsupported_content_hash_format` and **not** a length complaint:
+/// `0x09` and `0x0A`–`0x1F` have no width at all, so a width check on a code we
+/// do not run is a check against a number we are not entitled to assume. This is
+/// §1.2's `peer_id` rule (`0.8.3.25`) on the hash axis — the same shape as
+/// `key_type_is_allocated` vs `classify_form`.
+///
+/// ⭐ **Measured, not reasoned: this flattened to `CborDecode` until DRAFT 7, so
+/// a reserved code was answered `400 invalid_request` at every frame ingress.**
+/// `Hash::from_bytes` already told the two apart; the `map_err(|e| ...to_string())`
+/// one line up threw the distinction away, which is why no test saw it — the
+/// refusal was right about *that the frame is bad* and wrong about *which remedy
+/// the sender has*. §4.11's rule is that a code in the right family is still the
+/// wrong code.
+fn hash_from_wire(bytes: &[u8]) -> Result<Hash, WireError> {
+    Hash::from_bytes(bytes).map_err(|e| match e {
+        // The two members of *"a code we do not run"*. `ReservedFormat` is
+        // `0xFF`'s own arm; `UnsupportedAlgorithm` is every other code with no
+        // digest length in our table, which is exactly *we do not run it*.
+        entity_hash::HashError::UnsupportedAlgorithm(code) => {
+            WireError::UnsupportedContentHashFormat {
+                code: code as u32,
+                detail: e.to_string(),
+            }
+        }
+        entity_hash::HashError::ReservedFormat(code) => WireError::UnsupportedContentHashFormat {
+            code: code as u32,
+            detail: e.to_string(),
+        },
+        // Everything else is *these bytes are not a `system/hash`*, which is the
+        // framing arm's `invalid_request`.
+        other => WireError::CborDecode(other.to_string()),
     })
 }
 
@@ -282,12 +327,122 @@ pub fn encode_envelope(envelope: &Envelope) -> Vec<u8> {
     output
 }
 
-/// Decode an envelope from CBOR bytes.
+/// Decode a **frame's** envelope — the closed wrapper (§3.1, carried-request
+/// DRAFT 7 F121).
 ///
 /// Uses byte-slice extraction throughout — root and each included entity
 /// are passed to `decode_entity` as their on-wire slice, preserving the
 /// sender's `data`-field encoding. See `decode_entity` for the rationale.
+///
+/// ⛔ **THE WIRE WRAPPER IS CLOSED `[MUST]`, AND THAT IS WHAT MAKES ONE NAME ONE
+/// ENVELOPE** (§3.1; ECF §5.3; ruled F121 at carried-request DRAFT 7,
+/// `entity-core-protocol` `96de1da` §12d). The envelope map holds `root` and,
+/// **only when it has entries**, `included`, and nothing else; the root and each
+/// `included` value hold `type`, `data` and `content_hash`, and nothing else.
+/// Anything else is `400 invalid_request` with **no `request`**, and a response
+/// whose wrapper breaks it is discarded by the caller.
+///
+/// ⭐ **Why this is a security check and not hygiene.** `request` (§3a) is
+/// SHA-256 over the hashes the envelope carries, so *"two envelopes with one
+/// name are one envelope"* — which is false for a key no hash covers. A copy of
+/// an honest request with one extra key beside `root` is a different envelope
+/// that earns the honest one's name: a decoder that drops the key runs it and
+/// answers under that name, and **anyone on the path can make one.** Keystone
+/// built five such shapes against go and every one earned the honest name. This
+/// tree decoded all of them `Ok` until DRAFT 7 — measured, in
+/// `closed_wire_wrapper.rs`'s probe, not inferred.
+///
+/// ⚠ **MUST-ignore was the rejected alternative, and the reason is worth
+/// keeping** (§12d): tolerating the key makes *"one name, one judgment"* a claim
+/// about **every seat's decoder**, so one strict decoder anywhere re-opens F120
+/// by sending a refusal under the honest request's name. Closed makes it a check
+/// at the one site that issues the name, run by the party the name protects.
+///
+/// ⛔ **This closes the FRAME ONLY, and the distinction is normative, not a
+/// convenience.** §2.10's open types govern the fields in `data`, *because the
+/// content hash covers them*; the wrapper is framing, which no hash covers. A
+/// `system/envelope` or `core/entity` held **inside** `data` is content and
+/// stays open — that is [`decode_content_envelope`], which has exactly one
+/// caller. **Do not route a content envelope through this function to get one
+/// check**, and do not "simplify" the two into one: refusing an extra key on a
+/// stored envelope is a conformance defect in the other direction, and arch
+/// ruled the open-type question explicitly rather than leaving it to a reader.
+///
+/// ⚠ **Closed is the DEFAULT here on purpose.** A new frame ingress path that
+/// forgets which decoder it wanted gets the closed one and is safe; the open one
+/// has to be asked for by name. The inverse — an opt-in `decode_frame_envelope`
+/// — is go's own HTTP-live trap, where one receive path skipped the whole-frame
+/// check and named envelopes it never established.
 pub fn decode_envelope(data: &[u8]) -> Result<Envelope, WireError> {
+    decode_envelope_inner(data, WrapperPolicy::ClosedFrame)
+}
+
+/// [`decode_envelope`] for an envelope that is **content**, not a frame — the
+/// wrapper stays **open** (§2.10).
+///
+/// ⛔ **One caller, named here so a second one has to argue for itself:**
+/// `core/tree`'s `ingest_source_envelope`, where a `system/envelope` arrives
+/// inside a `params` field and never crossed a frame boundary. Arch ruled this
+/// case by name at DRAFT 7 §12d — *"an open-type value inside `data`, a
+/// `system/envelope` included, stays open"* — so refusing an unknown key here
+/// would be over-enforcement, and it would reject a merge the spec admits.
+///
+/// Everything else [`decode_envelope`] checks still runs: the whole-frame
+/// canonical pass, and §3.1's key-binds-value refusal on each `included` entry.
+/// **Only the closed-wrapper arm differs.**
+pub fn decode_content_envelope(data: &[u8]) -> Result<Envelope, WireError> {
+    decode_envelope_inner(data, WrapperPolicy::OpenContent)
+}
+
+/// Which §3.1 reading applies — see [`decode_envelope`] for why there are two.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WrapperPolicy {
+    /// A frame's own wrapper: closed (§3.1, F121).
+    ClosedFrame,
+    /// An envelope carried inside `data`: open, as content is (§2.10).
+    OpenContent,
+}
+
+/// The keys §3.1 defines for an entity map **directly in a frame's envelope**.
+const ENTITY_WRAPPER_KEYS: [&str; 3] = ["content_hash", "data", "type"];
+
+/// Refuse an entity map, directly in a frame's envelope, that carries a key
+/// §3.1 does not define (F121, shapes ② and ③).
+///
+/// ⚠ **Checked HERE and not in [`decode_entity`], which has eighteen callers
+/// that decode CONTENT** — a published-root manifest, a poll body, a `params`
+/// entity, a stored entity. Closing `decode_entity` would close all of them and
+/// refuse open-typed content, which is the ruling's other half. The closed rule
+/// is about position: *directly in the frame's envelope*, which only this
+/// function knows.
+fn require_closed_entity_map(data: &[u8], what: &str) -> Result<(), WireError> {
+    let (major, count, head_size) = parse_cbor_head(data, 0)?;
+    if major != 5 {
+        return Err(WireError::CborDecode(format!(
+            "expected CBOR map for {what}, got major={major}"
+        )));
+    }
+    let mut cursor = head_size;
+    for _ in 0..count {
+        // ⚠ **Keys are matched as TEXT, which is the match on their encoded
+        // bytes** (go's relay: *"a byte string or an integer spelling `root` is
+        // not `root`"*). `decode_cbor_text` refuses a bstr or integer key
+        // outright, so a second spelling of a defined key cannot slip past as
+        // "unknown" — it is refused one layer down.
+        let (key, value_start) = decode_cbor_text(data, cursor)?;
+        let value_end = cbor_item_end(data, value_start)?;
+        if !ENTITY_WRAPPER_KEYS.contains(&key) {
+            return Err(WireError::ClosedWrapper {
+                location: what.to_string(),
+                key: key.to_string(),
+            });
+        }
+        cursor = value_end;
+    }
+    Ok(())
+}
+
+fn decode_envelope_inner(data: &[u8], policy: WrapperPolicy) -> Result<Envelope, WireError> {
     // ⭐ **The admission boundary** (`ENTITY-CORE-PROTOCOL` §1.11; ECF §9.2
     // item 1; 0.8.2.27, 0.8.3.23). One total pass over the raw frame, before
     // any field is interpreted, refusing every member of the non-canonical
@@ -318,6 +473,9 @@ pub fn decode_envelope(data: &[u8]) -> Result<Envelope, WireError> {
         let value_end = cbor_item_end(data, value_start)?;
         match key {
             "root" => {
+                if policy == WrapperPolicy::ClosedFrame {
+                    require_closed_entity_map(&data[value_start..value_end], "envelope.root")?;
+                }
                 root = Some(decode_entity(&data[value_start..value_end])?);
             }
             "included" => {
@@ -327,13 +485,57 @@ pub fn decode_envelope(data: &[u8]) -> Result<Envelope, WireError> {
                         "envelope.included must be a CBOR map, got major={inc_major}"
                     )));
                 }
+                // ⛔ **`included` is present only WITH ENTRIES** (arch, found
+                // while ruling F121). `{root}` and `{root, included: {}}` are
+                // two envelopes with one name — the name is computed from the
+                // root hash and the `included` KEYS, and an empty map
+                // contributes none — so the empty form is the F121 attack with
+                // no extra key needed at all.
+                //
+                // ⛔ **ARCH'S STATED REASON FOR THIS RULE IS FALSE, AND THE RULE
+                // IS STILL RIGHT — do not repeat the reason** (F122, found at
+                // `entity-core-py`; go carries it to arch as Q-4). §12d says
+                // *"no request meets it honestly, since every request carries
+                // its author's signature in `included`."* **It does not.**
+                // `renew`, `ping` and an unauthenticated read have **no author**
+                // and so nothing to carry, and this peer sends all three — each
+                // as `{root}`, with the key absent.
+                //
+                // ⭐ **The sound reason is one value, one encoding** — ECF's own
+                // principle applied to the wrapper. *Absent* and *empty* are the
+                // same fact, so the wire gets one spelling for it; that is the
+                // same rule this tree already follows for an optional array
+                // (`a_node_serving_no_reflection_omits_the_key_entirely`). It
+                // holds whether or not any honest request has an `included` map
+                // to carry, which is why it survives the false premise intact.
+                //
+                // ⚠ **Recorded because a wrong reason propagates further than a
+                // wrong rule.** It was copied from §12d into this comment, two
+                // gate rows and a packet draft before py's finding caught it;
+                // go's own relay (`-16-d` §1) had already stated it correctly,
+                // and the relay was the better source than the ruling it relayed.
+                if policy == WrapperPolicy::ClosedFrame && inc_count == 0 {
+                    return Err(WireError::ClosedWrapper {
+                        location: "envelope".to_string(),
+                        key: "included (present and empty)".to_string(),
+                    });
+                }
                 let mut inc_cursor = value_start + inc_head;
                 for _ in 0..inc_count {
                     let (hash_bytes, after_hash) = decode_cbor_bytes(data, inc_cursor)?;
-                    let hash = Hash::from_bytes(hash_bytes)
-                        .map_err(|e| WireError::CborDecode(e.to_string()))?;
+                    // The KEY is a `system/hash` too, and *"a `content_hash`
+                    // **or key** under a format you do not run"* is the same
+                    // refusal — so it goes through `hash_from_wire`, not a
+                    // stringly `map_err`.
+                    let hash = hash_from_wire(hash_bytes)?;
                     let entity_start = after_hash;
                     let entity_end = cbor_item_end(data, entity_start)?;
+                    if policy == WrapperPolicy::ClosedFrame {
+                        require_closed_entity_map(
+                            &data[entity_start..entity_end],
+                            "envelope.included entry",
+                        )?;
+                    }
                     let entity = decode_entity(&data[entity_start..entity_end])?;
                     // ⛔ **The key IS the hash of the value — an `included` map
                     // is content-addressed, and every downstream consumer uses
@@ -379,13 +581,151 @@ pub fn decode_envelope(data: &[u8]) -> Result<Envelope, WireError> {
                     inc_cursor = entity_end;
                 }
             }
-            _ => {} // unknown keys tolerated
+            // F121 shape ①: a key in the envelope map beside `root` and
+            // `included`. Open for content (§2.10), refused for a frame.
+            other => {
+                if policy == WrapperPolicy::ClosedFrame {
+                    return Err(WireError::ClosedWrapper {
+                        location: "envelope".to_string(),
+                        key: other.to_string(),
+                    });
+                }
+            }
         }
         cursor = value_end;
     }
 
     let root = root.ok_or_else(|| WireError::CborDecode("missing 'root' field".into()))?;
     Ok(Envelope::with_included(root, included))
+}
+
+// ---------------------------------------------------------------------------
+// The envelope's name (§3a, carried-request DRAFT 6)
+// ---------------------------------------------------------------------------
+
+/// ⛔ **THE NAME OF AN ENVELOPE — what a response's `request` member carries
+/// `[MUST]`** (§3a, carried-request DRAFT 6 §12c, `entity-core-protocol`
+/// `96de1da`).
+///
+/// > *"`request` is SHA-256 over the ECF encoding of one array: the root's
+/// > `content_hash`, then every key of `included` in the envelope's own
+/// > canonical order, as a `system/hash` under format code `0x00`."*
+///
+/// ⭐ **It hashes the HASHES, never the content.** That is the whole reason this
+/// shape was chosen over DRAFT 5's withdrawn `envelope_hash`, which re-hashed
+/// the whole envelope and so re-introduced the second pass over every message
+/// that `0.8.1` removed as redundant. Cost here is one SHA-256 over a few dozen
+/// bytes per entity, whatever the envelope's size.
+///
+/// ⚠ **Always `0x00` (SHA-256), whatever format the root is under.** The name is
+/// not the root's hash and does not inherit its format; a `sha384` root still
+/// gets a `sha256` name, and its 49-byte `content_hash` is simply a longer
+/// element in the array.
+///
+/// ⚠ **The order is ECF §1.3's — encoded length, then bytewise — and it is
+/// spelled out here rather than inherited from `Hash`'s `Ord`.** The two agree
+/// today, because `Hash` orders by format code then digest and our two formats
+/// (`0x00`/33 bytes, `0x01`/49 bytes) happen to sort the same way round. That is
+/// a coincidence of the table, not the rule: a third format with a width that
+/// does not sort with its code would silently produce a name no other seat
+/// computes, and a wrong name is a wait that never ends rather than a test that
+/// fails. So the rule is applied where the rule lives.
+///
+/// [`envelope_name`] is the one function **both the caller and the peer use** —
+/// a second implementation of this is two names.
+pub fn envelope_name_from_parts(root_hash: &Hash, included_keys: &[Hash]) -> Hash {
+    let mut keys: Vec<Vec<u8>> = included_keys.iter().map(|h| h.to_cbor()).collect();
+    // ECF §1.3: shorter encoding first, then bytewise over the encoded bytes.
+    keys.sort_by(|a, b| {
+        a.len()
+            .cmp(&b.len())
+            .then_with(|| a.as_slice().cmp(b.as_slice()))
+    });
+
+    let mut preimage = Vec::new();
+    // ECF array head: major type 4, definite length, minimal argument.
+    entity_ecf::encode_head(&mut preimage, 4 << 5, (keys.len() + 1) as u64);
+    // The root's `content_hash` first, as the CBOR byte string it appears as in
+    // the envelope — not re-derived, not re-formatted.
+    preimage.extend_from_slice(&root_hash.to_cbor());
+    for k in &keys {
+        preimage.extend_from_slice(k);
+    }
+
+    Hash::sha256_over_bytes(&preimage)
+}
+
+/// [`envelope_name_from_parts`] for an envelope in hand.
+pub fn envelope_name(envelope: &Envelope) -> Hash {
+    let keys: Vec<Hash> = envelope.included.keys().copied().collect();
+    envelope_name_from_parts(&envelope.root.content_hash, &keys)
+}
+
+/// ⛔ **THE NAME A RESPONDER MAY ISSUE — `Some` exactly when §3a's test holds,
+/// `None` otherwise, and `None` MEANS THE REFUSAL ENDS NOTHING `[MUST]`**
+/// (§3a, carried-request DRAFT 6).
+///
+/// > *"A responder names an envelope only when it has established that the name
+/// > identifies it: the envelope is canonical ECF and well-formed (§3.1: no key
+/// > beside the ones the wrapper defines), the root is an entity by
+/// > `core/entity`'s test (§6.3 `put` step 1), and the root's `content_hash` and
+/// > every `included` key bind to what they label, under a format the responder
+/// > runs. … Anything short of it gets no `request`."*
+///
+/// ⭐ **Why a refusal with no name is the SAFE answer and not a worse one.**
+/// Every shape that fails this test — a non-canonical envelope (F118), a root
+/// failing its hash, a mis-keyed entry, no `type`, no `content_hash` (F119), an
+/// unrun format, an undefined wrapper key (F121) — **can be made from an honest
+/// request by anyone on the path.** If such a refusal carried the honest
+/// request's name, the on-path party gets to end the caller's wait with a
+/// `401`/`400` the caller then believes: *the caller reads refused for a request
+/// that ran.* That is F120. The cost is named honestly in §12c: a broken sender
+/// waits to its deadline instead of being told why. Only a broken sender, or an
+/// attacker, ever meets it.
+///
+/// ⚠ **This REPLACES F117's rule, which this tree shipped one day earlier.**
+/// DRAFT 4 said *"a root whose hash can be computed is named by that hash,
+/// whatever it is refused for"*; DRAFT 6 withdraws it, because the root's hash
+/// does not cover `included`, and `included` carries what decides the answer —
+/// the author's signature and its capability chain. **Two envelopes with one
+/// root can earn different answers**, so a name that is only the root's names
+/// the wrong thing. The citation here is the draft and the ruling, never the
+/// validator row that was green on the day.
+///
+/// ⚠ **Most of the test is already discharged by [`decode_envelope`]** — the
+/// canonical pass, the closed wrapper, and each `included` key binding to its
+/// entity. What is left, and what this function actually checks, is the root:
+/// `put` step 1's entity test, and the root's own `content_hash` binding, which
+/// nothing upstream verifies because a root has no key to bind it against.
+pub fn established_envelope_name(envelope: &Envelope) -> Option<Hash> {
+    let root = &envelope.root;
+
+    // §6.3 `put` step 1: a non-empty text `type`. (`data` present and a
+    // well-formed `content_hash` under a format we run are already structural
+    // preconditions of holding an `Envelope` at all — `decode_entity` requires
+    // both fields, and `hash_from_wire` has refused any format we do not run.)
+    if root.entity_type.is_empty() {
+        return None;
+    }
+
+    // ⛔ **The root's `content_hash` must BIND — recomputed, never read.** This
+    // is the one hash in the envelope nothing upstream checks: an `included`
+    // entry is bound by its key, and a root has no key. A root that fails its
+    // own hash is `400 hash_mismatch` with no name, and reading the carried
+    // field here would hand that shape the honest name — which is precisely the
+    // case the rule exists for, and the one where carried and recomputed differ.
+    let recomputed = Entity::new_with_format(
+        &root.entity_type,
+        root.data.clone(),
+        root.content_hash.algorithm,
+    )
+    .ok()?
+    .content_hash;
+    if recomputed != root.content_hash {
+        return None;
+    }
+
+    Some(envelope_name(envelope))
 }
 
 /// Decode **only** an envelope's `root` entity, ignoring `included` entirely.
@@ -839,6 +1179,35 @@ pub enum WireError {
     /// silent: fail-closed, and indistinguishable from a lost frame.
     #[error("envelope.included entry is filed under a hash that is not its own: key {key} vs entity {actual}")]
     IncludedKeyMismatch { key: String, actual: String },
+
+    /// A key in a **frame's** envelope wrapper that §3.1 does not define —
+    /// `400 invalid_request`, with **no `request`** (F121, carried-request
+    /// DRAFT 7).
+    ///
+    /// ⛔ **Typed, and separate from [`WireError::CborDecode`], even though both
+    /// answer `invalid_request`.** The code is the same and the *fact* is not:
+    /// these bytes decode as CBOR, are canonical ECF, and are refused by a
+    /// framing rule. A gate test that could only assert the status could not
+    /// tell this refusal from a truncated frame — and this is the refusal that
+    /// holds the name's security property, so it is the one that must be
+    /// assertable by reason rather than by status. Same argument as
+    /// [`WireError::CborTag`] one variant down.
+    ///
+    /// `location` is `envelope`, `envelope.root` or `envelope.included entry`.
+    #[error("frame envelope wrapper is closed (§3.1): {location} carries undefined key `{key}`")]
+    ClosedWrapper { location: String, key: String },
+
+    /// A `system/hash` under a format code this peer does not run — reserved,
+    /// unallocated, or earmarked at any width. **`400
+    /// unsupported_content_hash_format`** (core §1.2; carried-request DRAFT 7).
+    ///
+    /// ⛔ **Typed because the CODE differs, which is the whole point.** This
+    /// flattened into [`WireError::CborDecode`] until DRAFT 7 and was therefore
+    /// answered `400 invalid_request` at every frame ingress — the right family
+    /// and the wrong remedy. See [`hash_from_wire`] for the table and for why a
+    /// reserved code's earmarked width is not checked.
+    #[error("unsupported content hash format code {code}: {detail}")]
+    UnsupportedContentHashFormat { code: u32, detail: String },
 
     /// A CBOR **major-type-6 (tag)** item inside a protocol frame — the
     /// tag-policy refusal, `400 non_canonical_ecf`

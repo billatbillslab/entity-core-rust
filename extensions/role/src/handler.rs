@@ -695,6 +695,7 @@ impl RoleHandler {
         // removing it is the edit that has to be undone.
         let _ = &author;
         let token = CapabilityToken {
+            minted_under: None,
             grants,
             granter: Granter::Single(self.identity_hash),
             grantee,
@@ -1216,6 +1217,7 @@ impl RoleHandler {
         // invariant: handler holds the delegator's keypair, so signing
         // happens here (no out-of-band step).
         let delegation_token = CapabilityToken {
+            minted_under: None,
             grants: scope,
             granter: Granter::Single(delegator),
             grantee: delegate_hash,
@@ -1582,6 +1584,7 @@ fn build_hypothetical_token(
     expires_at: Option<u64>,
 ) -> CapabilityToken {
     CapabilityToken {
+        minted_under: None,
         grants,
         granter: caller_cap.granter.clone(),
         grantee: caller_cap.grantee,

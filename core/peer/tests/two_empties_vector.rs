@@ -218,6 +218,7 @@ async fn drive(row: Row) -> Answer {
         .expect("handshake");
 
     let cap = CapabilityToken {
+        minted_under: None,
         grants: vec![wide_tree_grant(&server_pid)],
         granter: Granter::Single(server_identity),
         grantee: client_identity,
@@ -263,6 +264,7 @@ async fn drive(row: Row) -> Answer {
         &extra,
         &request_id,
         &uri,
+        &server_pid,
         "get",
         &params,
         resource.as_ref(),

@@ -53,6 +53,7 @@ fn fake_id_hash() -> Hash {
 /// of "what the caller presents" in the cap-axis tests below.
 fn token_with_grant(grant: GrantEntry) -> CapabilityToken {
     CapabilityToken {
+        minted_under: None,
         grants: vec![grant],
         granter: Granter::Single(fake_id_hash()),
         grantee: fake_id_hash(),

@@ -112,6 +112,7 @@ async fn sub_dispatch(
         .set(&format!("/{}/{}", pid, SEEDED), seeded_hash);
 
     let token = |grants: Vec<GrantEntry>| CapabilityToken {
+        minted_under: None,
         grants,
         granter: Granter::Single(identity),
         grantee: identity,

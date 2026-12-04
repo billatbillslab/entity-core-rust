@@ -135,6 +135,7 @@ async fn drive(root: Root) -> Result<(u32, String), ()> {
         }),
     };
     let cap = CapabilityToken {
+        minted_under: None,
         grants: covers_echo(),
         granter,
         // Leaf grantee = the local peer, as §1.4 requires. Nothing about this
@@ -173,6 +174,7 @@ async fn drive(root: Root) -> Result<(u32, String), ()> {
     // Dimensions 1-3, `peers` **absent** so it cannot reach A on its own. The
     // credential's Dimension-4 relaxation is the whole question.
     let ceiling_token = CapabilityToken {
+        minted_under: None,
         grants: entity_capability::unrestricted_handler_scope(),
         granter: Granter::Single(b_identity),
         grantee: b_identity,

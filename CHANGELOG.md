@@ -13,6 +13,102 @@ release. Published numbers are oracle-pinned and reproducible.
 
 Development lands on `dev`; `master` carries the last release.
 
+### Changed in ways that can break an existing caller — a response names the ENVELOPE, and a frame's wrapper is closed
+
+**Breaking: yes**, on the wire and in the public API.
+
+**Cross-impl evidence.** `entity-core-go`'s `validate-peer` at its carried-request DRAFT 7 cut,
+run A/B against a live peer of this tree and a live peer built from the immediately preceding
+commit: `session_layer` **43 P / 7 F → 50 total, 50 P / 0 W / 0 F / 0 S**. `type_system`
+unchanged (448, 436 P, 12 W, 0 F — a standing list of hand-written-descriptor warnings).
+⚠ **`security` and `connectivity` are NOT quoted here**: both arms ran against peers with no
+operator policy provisioned, so ~34 chain/delegation/revocation rows are red for want of grants
+in *both* arms. Their failure sets are byte-identical between the two arms, which is evidence of
+**no regression** and is not a pass. The full-surface `validate-complete.sh` number was not taken
+this round.
+
+- **`request` on an EXECUTE_RESPONSE now names the whole ENVELOPE, not the root entity.** Its
+  value is SHA-256 over the ECF array of the root's `content_hash` followed by every `included`
+  key in `ENTITY-CBOR-ENCODING` §1.3 order, carried as a `system/hash` under format code `0x00`
+  whatever format the root uses. **A caller that matched on the root's content hash will reject
+  every response from this peer**, and vice versa. The type and optionality of the member are
+  unchanged.
+- **A responder now issues `request` only when it can establish that the name identifies the
+  envelope** — canonical encoding, a closed wrapper, a root that is an entity, and every carried
+  hash binding to what it labels. **Otherwise the member is absent, and a response with no
+  `request` ends nothing**: a caller discards it and the request stays outstanding until its
+  deadline. Previously a refusal named the root's recomputed hash whatever it was refused for, so
+  a copy of a request with its author's signature altered earned a refusal under the original
+  request's name — a party on the path could end a wait for a request that was still running.
+- **Correlating a response by `request_id` alone is no longer permitted and is removed from this
+  peer, in both directions** (the dialer's and the symmetric reentry direction). A `request_id` is
+  bound to nothing a responder judged.
+- **A frame's envelope wrapper is now closed.** The envelope map carries `root` and, only when it
+  has entries, `included`; the root and each `included` value carry `type`, `data` and
+  `content_hash`. Anything else — including `included` written as an empty map — is refused
+  `400 invalid_request` with no `request`, and a response whose wrapper breaks the rule is
+  discarded. **A sender that writes `included: {}` on every frame will have every frame refused.**
+  This peer has always omitted the key when empty.
+  - ⚠ **This governs the frame only.** A `system/envelope` or `core/entity` value held inside a
+    `data` field is content and stays open to unknown fields, as `ENTITY-CORE-PROTOCOL` §2.10
+    requires: the content hash covers those fields, where no hash covers the wrapper.
+- **A `content_hash` or an `included` key under a format code this peer does not run is now
+  `400 unsupported_content_hash_format`.** It was `400 invalid_request` — the right status
+  reached under the wrong code, which selects the wrong remedy for the sender. The refusal is the
+  same for a reserved code at any length, because a reserved code's width in §1.2's table is an
+  earmark rather than a fact about the code. Bytes that do not decode as a `system/hash` — a
+  truncated or non-minimal format varint, the format byte alone, a wrong-length digest for a code
+  this peer does run — remain `400 invalid_request`.
+- **Public API, breaking:** `entity_wire::WireError` gains `ClosedWrapper` and
+  `UnsupportedContentHashFormat`, and `entity_protocol::ResponseRejection::IdOnly` is renamed
+  `NoName`. Neither enum is `#[non_exhaustive]`, so downstream exhaustive matches must be
+  updated. New: `entity_wire::{envelope_name, envelope_name_from_parts,
+  established_envelope_name, decode_content_envelope}` and `entity_hash::Hash::sha256_over_bytes`.
+- **No published artifact path moved**, so `.release-removals` is unchanged.
+
+### Changed in ways that can break an existing caller — §4.2a: `audience`, authorship, one proof
+
+**Breaking: yes**, on the wire and in the public API, and the wire half is the one that
+matters to a counterpart.
+
+**Cross-impl evidence.** `entity-core-go`'s `session_layer` category, driven at a live peer
+of this tree with `-temporary-plaintext` **dropped** (the session is the only mode this
+tree has): **28 / 28, 0 F, 0 S**, over five consecutive runs. Full surface with every
+surface armed: **1787 checks — 1765 P / 21 W / 1 F / 0 S**; the single failure is
+`relay.v10_put_poll_cursor_advance_live`, bisected to pre-existing against a rebuilt
+pre-change image.
+
+- **An EXECUTE carrying `author` now MUST carry `audience`, and this peer refuses one that
+  does not name it** — `400 invalid_request`, at §6.5's address gate, ahead of authorship
+  and ahead of the signature (§4.2a, `0.8.3.26`). **An absent `audience` is refused
+  identically to a foreign one**: a request naming no receiver is valid at every peer,
+  which is the property the field exists to remove. Previously this peer read the field
+  nowhere and **executed requests addressed to other peers** on `200`.
+- **This peer now emits `audience` on every authored EXECUTE it sends.** A counterpart that
+  refuses an authored request without it — as the spec requires — was previously refusing
+  *every* authored dispatch from this tree. That is the larger interop half of this entry:
+  cross-peer remote execute to a conformant peer did not work.
+- **An EXECUTE whose `author` is not the session's authenticated peer is now
+  `401 not_session_author`**, a newly-emitted code. It was `400 verification_failed` — the
+  right status reached through the signature step, which is the wrong step and the wrong
+  vocabulary for a frame whose signature is valid.
+- **An `authenticate` carrying more than one session-proof is now
+  `401 authentication_failed`**, as is a responder first frame carrying more than one proof
+  or more than one `system/peer` (B C-5). Previously one was selected by `HashMap`
+  iteration order, so a frame carrying its own valid proof plus another key's was accepted
+  non-deterministically.
+- **Public API:** `entity_peer::remote::build_authenticated_execute` takes a new required
+  `audience: &str` parameter, positioned after `uri`. `entity_protocol::ExecuteFields` gains
+  a public `audience: Option<String>` field. Both are source-breaking for existing callers;
+  the parameter is deliberately not an `Option`, so that omitting the member cannot compile.
+- **Relay, terminal hop:** this peer's raw-frame terminal delivery is now refused by any
+  conformant destination, its own included, because the frame it writes is authored by the
+  originator rather than by the relay. `EXTENSION-RELAY` §3.1.1 (v1.6) replaces it with a
+  relay-authored `system/inbox:receive` admitted by `EXTENSION-INBOX` §3.2a, which is **not
+  implemented here** — so relayed requests route and do not complete. Tracked as a known
+  gap rather than silently skipped; see `docs/SPEC-AMBIGUITIES.md`, where this repo's filed
+  interim choice is recorded as resolved against it.
+
 ### Changed in ways that can break an existing caller
 
 **Breaking: yes** — refusals a peer can observe changed their `status`/`code` pair, and

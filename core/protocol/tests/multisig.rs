@@ -132,6 +132,7 @@ fn vec1_single_sig_valid_chain_allow() {
     let alice = make_identity_from_seed(1);
     let bob = make_identity_from_seed(2);
     let token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants(),
         granter: Granter::Single(alice.hash),
         grantee: bob.hash,
@@ -166,6 +167,7 @@ fn vec2_multisig_2of3_two_valid_sigs_allow() {
         audience: Some(alice.hash),
     };
     let token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants(),
         granter: Granter::Multi(multi),
         grantee: grantee.hash,
@@ -203,6 +205,7 @@ fn vec3_multisig_2of3_one_valid_sig_deny() {
         audience: Some(alice.hash),
     };
     let token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants(),
         granter: Granter::Multi(multi),
         grantee: grantee.hash,
@@ -250,6 +253,7 @@ fn vec4_multisig_2of3_three_valid_sigs_allow() {
         audience: Some(alice.hash),
     };
     let token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants(),
         granter: Granter::Multi(multi),
         grantee: grantee.hash,
@@ -289,6 +293,7 @@ fn vec14_multisig_3of3_all_signed_allow() {
         audience: Some(alice.hash),
     };
     let token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants(),
         granter: Granter::Multi(multi),
         grantee: grantee.hash,
@@ -331,6 +336,7 @@ fn vec5_multisig_with_parent_deny() {
 
     // Reachable single-sig parent rooted at alice.
     let parent_token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants(),
         granter: Granter::Single(alice.hash),
         grantee: alice.hash,
@@ -351,6 +357,7 @@ fn vec5_multisig_with_parent_deny() {
         audience: Some(alice.hash),
     };
     let token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants(),
         granter: Granter::Multi(multi),
         grantee: grantee.hash,
@@ -475,6 +482,7 @@ fn vec11_multisig_local_peer_not_in_signers_deny() {
         audience: Some(alice.hash),
     };
     let token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants(),
         granter: Granter::Multi(multi),
         grantee: grantee.hash,
@@ -516,6 +524,7 @@ fn vec12_multisig_local_peer_in_signers_but_not_signed_deny() {
         audience: Some(alice.hash),
     };
     let token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants(),
         granter: Granter::Multi(multi),
         grantee: grantee.hash,
@@ -550,6 +559,7 @@ fn vec15_creator_authority_single_sig_writer_match() {
     let alice = make_identity_from_seed(1);
     let bob = make_identity_from_seed(2);
     let token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants(),
         granter: Granter::Single(alice.hash),
         grantee: bob.hash,
@@ -586,6 +596,7 @@ fn vec16_creator_authority_multisig_in_signers_and_signed_found() {
         audience: Some(alice.hash),
     };
     let token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants(),
         granter: Granter::Multi(multi),
         grantee: grantee.hash,
@@ -626,6 +637,7 @@ fn vec17_creator_authority_multisig_in_signers_didnt_sign_not_found() {
         audience: Some(alice.hash),
     };
     let token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants(),
         granter: Granter::Multi(multi),
         grantee: grantee.hash,
@@ -726,6 +738,7 @@ fn vec19_multisig_root_with_single_sig_child_allow() {
     };
     // Root grantee = alice (so alice can issue the child).
     let root_token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants(),
         granter: Granter::Multi(multi),
         grantee: alice.hash,
@@ -740,6 +753,7 @@ fn vec19_multisig_root_with_single_sig_child_allow() {
     let sig_cold1 = sign_entity(&cold1.keypair, cold1.hash, root.content_hash);
 
     let child_token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants(), // ⊆ root
         granter: Granter::Single(alice.hash),
         grantee: bob.hash,
@@ -789,6 +803,7 @@ fn vec19b_multisig_root_with_three_single_sig_links_allow() {
         audience: Some(alice.hash),
     };
     let root_token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants_xpeer(),
         granter: Granter::Multi(multi),
         grantee: alice.hash,
@@ -804,6 +819,7 @@ fn vec19b_multisig_root_with_three_single_sig_links_allow() {
 
     // alice → b
     let l1_token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants_xpeer(),
         granter: Granter::Single(alice.hash),
         grantee: b.hash,
@@ -818,6 +834,7 @@ fn vec19b_multisig_root_with_three_single_sig_links_allow() {
 
     // b → c
     let l2_token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants_xpeer(),
         granter: Granter::Single(b.hash),
         grantee: c.hash,
@@ -832,6 +849,7 @@ fn vec19b_multisig_root_with_three_single_sig_links_allow() {
 
     // c → d (leaf)
     let l3_token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants_xpeer(),
         granter: Granter::Single(c.hash),
         grantee: d.hash,
@@ -881,6 +899,7 @@ fn vec19c_foreign_granter_bare_wildcard_chain_deny() {
 
     // root: granter = V (local), grantee = A, frame-invariant /*/* (admits).
     let root_token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants_xpeer(),
         granter: Granter::Single(v.hash),
         grantee: a.hash,
@@ -895,6 +914,7 @@ fn vec19c_foreign_granter_bare_wildcard_chain_deny() {
 
     // mid: granter = A (foreign), grantee = B, bare `*` → /{A}/* per §5.5.
     let mid_token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants(), // bare `*` — frame-dependent on granter A
         granter: Granter::Single(a.hash),
         grantee: bb.hash,
@@ -918,6 +938,7 @@ fn vec19c_foreign_granter_bare_wildcard_chain_deny() {
         allowances: None,
     }];
     let leaf_token = CapabilityToken {
+        minted_under: None,
         grants: leaf_grants,
         granter: Granter::Single(bb.hash),
         grantee: g.hash,
@@ -1002,6 +1023,7 @@ fn run_chain_walk_with_k_threshold(k: u64) -> ProtocolError {
         audience: Some(alice.hash),
     };
     let token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants(),
         granter: Granter::Multi(multi),
         grantee: grantee.hash,
@@ -1080,6 +1102,7 @@ fn vec25a_m3_beats_missing_sigs() {
         audience: Some(alice.hash),
     };
     let token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants(),
         granter: Granter::Multi(multi),
         grantee: grantee.hash,
@@ -1121,6 +1144,7 @@ fn vec25b_m3_beats_invalid_sigs() {
         audience: Some(alice.hash),
     };
     let token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants(),
         granter: Granter::Multi(multi),
         grantee: grantee.hash,
@@ -1171,6 +1195,7 @@ fn token_with_multi_granter_roundtrips() {
         audience: Some(Hash::compute("t", b"audience-peer")),
     };
     let token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants(),
         granter: Granter::Multi(m.clone()),
         grantee: Hash::compute("t", b"grantee"),
@@ -1234,6 +1259,7 @@ fn chain_no_delegation_denied() {
     // Single-sig root, granted by the local peer (alice), self-grantee so
     // alice may issue the child. Carries no_delegation: true.
     let root_token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants(),
         granter: Granter::Single(alice.hash),
         grantee: alice.hash,
@@ -1252,6 +1278,7 @@ fn chain_no_delegation_denied() {
     let s_root = sign_entity(&alice.keypair, alice.hash, root.content_hash);
 
     let child_token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants(),
         granter: Granter::Single(alice.hash),
         grantee: bob.hash,
@@ -1290,6 +1317,7 @@ fn chain_max_delegation_ttl_denied() {
     let now = now_ms_test();
 
     let root_token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants(),
         granter: Granter::Single(alice.hash),
         grantee: alice.hash,
@@ -1309,6 +1337,7 @@ fn chain_max_delegation_ttl_denied() {
 
     // child lifetime = 10s > 1s cap, while still valid now.
     let child_token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants(),
         granter: Granter::Single(alice.hash),
         grantee: bob.hash,
@@ -1359,6 +1388,7 @@ fn chain_per_link_temporal_denied() {
     let now = now_ms_test();
 
     let root_token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants_xpeer(),
         granter: Granter::Single(alice.hash),
         grantee: alice.hash,
@@ -1373,6 +1403,7 @@ fn chain_per_link_temporal_denied() {
 
     // Intermediate link is not valid until far in the future.
     let mid_token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants_xpeer(),
         granter: Granter::Single(alice.hash),
         grantee: bob.hash,
@@ -1387,6 +1418,7 @@ fn chain_per_link_temporal_denied() {
 
     // Leaf is valid right now — only the intermediate is not-yet-valid.
     let leaf_token = CapabilityToken {
+        minted_under: None,
         grants: ms_grants_xpeer(),
         granter: Granter::Single(bob.hash),
         grantee: carol.hash,

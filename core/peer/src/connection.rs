@@ -61,15 +61,118 @@ use entity_wire::{
 /// send. Both are swallowed on purpose: this is the best-effort half of §4.11,
 /// and a refusal that panicked while refusing would be worse than the drop it
 /// replaces.
+/// ⛔ **§3a's ONE SIGNER at this seat — every response that crosses a wire goes
+/// through here `[MUST]`** (carried-request proposal DRAFT 3 §3a, ruled
+/// 2026-10-15).
+///
+/// > *"Every EXECUTE_RESPONSE is signed by its responder, with a
+/// > `system/signature` over the response's content hash in `included` … and
+/// > carries `request`, the content hash of the EXECUTE it answers."*
+///
+/// ⭐ **The bypasses are the defect, not the signing.** go built §3a at its
+/// dispatcher and then found **five** reply paths that never reached it — its
+/// `503 session_closing` and four the connection reader builds itself — and
+/// over `plain` a caller discards every one of them, so each was a wait run out
+/// to its deadline rather than an answer. `every_response_this_peer_sends_is_signed`
+/// is the sweep that keeps this function's callers the whole set.
+///
+/// `request` is `Some` wherever the frame being answered could be named, and
+/// `None` in exactly two cases (F112, F114): §4.11's uncorrelated refusal, and
+/// a refusal of a root that did not decode, which carries `request_id` alone.
+///
+/// ⚠ **Best-effort on failure, like the rest of the refusal path.** A signing
+/// failure would mean the keypair could not sign its own bytes; answering
+/// unsigned is strictly better than answering nothing, and the counterpart's
+/// own §3a test is what decides what to do with it.
+pub(crate) fn sign_outbound_response(
+    shared: &PeerShared,
+    resp: Envelope,
+    request: Option<entity_hash::Hash>,
+) -> Envelope {
+    match entity_protocol::sign_response(
+        &shared.keypair,
+        shared.identity_hash,
+        resp.clone(),
+        request,
+    ) {
+        Ok(signed) => signed,
+        Err(e) => {
+            tracing::warn!(error = %e, "§3a: could not sign a response; sending it unsigned");
+            resp
+        }
+    }
+}
+
+/// ⛔ **THE `request` VALUE A RESPONDER MAY ISSUE — the ENVELOPE's name, and
+/// `None` wherever §3a cannot establish it** (carried-request DRAFT 6 §3a,
+/// `entity-core-protocol` `96de1da`).
+///
+/// One line of indirection on purpose: every naming site in this crate goes
+/// through here, so *what the name is* is decided in `entity_wire` and *that
+/// every site asks for it the same way* is visible in one grep.
+///
+/// ⛔ **THIS WITHDRAWS F117, WHICH THIS TREE SHIPPED THE DAY BEFORE
+/// (`b858d60`).** DRAFT 4 named a refused frame by **the root's recomputed
+/// hash**, *"whatever it is refused for"*. DRAFT 6 withdraws that: the root's
+/// hash **does not cover `included`**, and `included` carries what decides the
+/// answer — the author's signature and the signatures on its capability chain.
+/// **Two envelopes with one root can earn different answers** (F120), so the
+/// name must be the envelope's.
+///
+/// ⭐ **The attack F117's rule left open, which is why this is not churn.** Over
+/// `plain`, or through a carrier on any binding, someone writes a copy of the
+/// caller's request R with the author's signature altered. The responder's
+/// signed `401` names the same root, so under F117 it names R — it arrives
+/// first, the caller accepts it, and discards R's real answer as already
+/// answered. **The caller reads *refused* for a request that ran.**
+///
+/// ⚠ **`None` is now the common case among refusals, and `None` means the
+/// refusal ENDS NOTHING.** Every shape that fails §3a's test can be made from an
+/// honest request by anyone on the path, so naming one is handing an on-path
+/// party the power to end a wait it could not answer. A caller treats a no-name
+/// refusal as information; the request stays outstanding to its deadline
+/// (`recv_timeout`). **That is the safety half, and it is deliberately more
+/// expensive for a broken sender** (§12c names the cost).
+///
+/// ⚠ **The `request_id`-only match is GONE with it** — see
+/// [`entity_protocol::ResponseRejection::NoName`]. Nothing is matched by
+/// `request_id` alone, because a `request_id` is bound to nothing the responder
+/// judged.
+pub(crate) fn established_name(envelope: &entity_entity::Envelope) -> Option<entity_hash::Hash> {
+    entity_wire::established_envelope_name(envelope)
+}
+
+/// [`established_name`] for a frame whose envelope did not decode.
+///
+/// ⛔ **Always `None`, and it is a function rather than a literal so the rule
+/// has a home.** A frame that did not decode is one of F118's/F121's shapes — a
+/// non-canonical envelope, an undefined wrapper key, a mis-keyed `included`
+/// entry, a hash that does not bind or a format we do not run — and §3a gives
+/// **every one of them no name**. Before DRAFT 6 this site answered
+/// `no_name_for_undecoded_frame()`, which is exactly the value an on-path party
+/// could reproduce from an honest request.
+///
+/// ⚠ **Kept as a named call at each such site instead of deleting the argument**
+/// so that a reader sees a decision was made, and so the sites stay greppable
+/// against the next revision. A bare `None` at four call sites is indis-
+/// tinguishable from an argument nobody thought about.
+pub(crate) fn no_name_for_undecoded_frame() -> Option<entity_hash::Hash> {
+    None
+}
+
 fn send_preadmission_refusal(
     resp_tx: &tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    shared: &PeerShared,
+    request: Option<entity_hash::Hash>,
     request_id: &str,
     status: u32,
     code: &str,
     message: &str,
 ) {
     if let Ok(resp) = build_error_response(request_id, status, code, message) {
-        let _ = resp_tx.send(encode_envelope(&resp));
+        // §3a: a refusal is a response, and is signed like any other.
+        let signed = sign_outbound_response(shared, resp, request);
+        let _ = resp_tx.send(encode_envelope(&signed));
     }
 }
 
@@ -94,13 +197,20 @@ fn send_preadmission_refusal(
 /// to destroy, so the caller closes afterwards and §4.11 leaves that to it.
 async fn write_preadmission_refusal<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
+    shared: &PeerShared,
+    request: Option<entity_hash::Hash>,
     request_id: &str,
     status: u32,
     code: &str,
     message: &str,
 ) {
     if let Ok(resp) = build_error_response(request_id, status, code, message) {
-        let _ = write_frame(writer, &encode_envelope(&resp)).await;
+        // §3a, on the pre-establishment half too. ⚠ **This is one of the four
+        // reader-level paths go found unsigned**: a counterpart mid-handshake
+        // that discards it learns nothing until its own deadline, which is
+        // exactly the silence §4.11 exists to remove.
+        let signed = sign_outbound_response(shared, resp, request);
+        let _ = write_frame(writer, &encode_envelope(&signed)).await;
     }
 }
 
@@ -154,6 +264,27 @@ fn preadmission_disposition(e: &entity_wire::WireError) -> (u32, &'static str) {
         // §9.2; 0.8.2.27, 0.8.3.23). The tag arm above was the only member this
         // tree refused until 0.8.3.23; these have been required since 0.8.2.27.
         entity_wire::WireError::NonCanonicalEcf { .. } => (STATUS_BAD_REQUEST, "non_canonical_ecf"),
+        // ⛔ **A format code we do not run is its OWN code** (core §1.2;
+        // carried-request DRAFT 7 `put` step 1). Until DRAFT 7 this reached the
+        // `_` arm below as a flattened `CborDecode` and was answered
+        // `invalid_request` — the right family, the wrong remedy, and §4.11's
+        // rule is that this still counts as the wrong code. *Measured* at this
+        // seat, not inherited from go's report: go had the neighbouring
+        // non-minimal-varint shape wrong and this one right, and we were the
+        // other way round.
+        //
+        // ⚠ **No width check on a code we do not run.** A reserved code's width
+        // in the §1.2 table is an earmark that may be withdrawn, and `0x09` /
+        // `0x0A`–`0x1F` have no width at all — so `0x02` with a 32-byte digest
+        // is this code, not a length complaint. See `entity_wire::hash_from_wire`.
+        entity_wire::WireError::UnsupportedContentHashFormat { .. } => {
+            (STATUS_BAD_REQUEST, "unsupported_content_hash_format")
+        }
+        // §3.1's closed wrapper (F121). `invalid_request`, which is also the `_`
+        // arm's answer — named explicitly because the variant exists to make the
+        // REASON assertable, and a reader should not have to confirm that the
+        // fallthrough happens to be right.
+        entity_wire::WireError::ClosedWrapper { .. } => (STATUS_BAD_REQUEST, "invalid_request"),
         // §4.11's framing row, and the code is `invalid_request` **because the
         // bytes did not decode** — not merely because nothing else matched.
         // The neighbouring code `non_canonical_ecf` is the arm directly above:
@@ -230,9 +361,17 @@ pub async fn handle_connection(
     // `authenticate` (§4.6 step 0), *"coded and explicit"* — which is why §4.6
     // step 0 and §4.7 steps 4–7 moved onto `authenticate` rather than staying
     // where a `hello` used to arrive.
-    let first_frame =
-        entity_protocol::build_responder_first_frame(&shared.keypair, &binding, &conn.own_hello())
-            .map_err(|e| PeerError::ConnectionError(format!("build the first frame: {}", e)))?;
+    let first_frame = entity_protocol::build_responder_first_frame(
+        &shared.keypair,
+        &binding,
+        &conn.own_hello(),
+        // K-1: the binding this value came from. `conn.channel` is this peer's
+        // own name for it, set by `Connection::for_session` — read from the
+        // connection rather than written as a literal here, so a second binding
+        // cannot ship a proof naming the first.
+        &conn.channel,
+    )
+    .map_err(|e| PeerError::ConnectionError(format!("build the first frame: {}", e)))?;
     write_frame(&mut writer, &encode_envelope(&first_frame))
         .await
         .map_err(|e| PeerError::ConnectionError(format!("write the first frame: {}", e)))?;
@@ -251,7 +390,18 @@ pub async fn handle_connection(
         Err(e) => {
             if !is_clean_eof(&e) {
                 let (status, code) = preadmission_disposition(&e);
-                write_preadmission_refusal(&mut writer, "", status, code, &e.to_string()).await;
+                // §4.11's uncorrelated refusal: nothing was read, so there is
+                // no request to name (§3a's first excepted case).
+                write_preadmission_refusal(
+                    &mut writer,
+                    &shared,
+                    None,
+                    "",
+                    status,
+                    code,
+                    &e.to_string(),
+                )
+                .await;
                 // §4.2's close, for the same reason as the coded refusals
                 // below: nothing has been admitted on this session, so the
                 // assertion `CLOSE` makes is true by construction. ⚠ Omitted on
@@ -269,7 +419,19 @@ pub async fn handle_connection(
         Ok(e) => e,
         Err(e) => {
             let (status, code) = preadmission_disposition(&e);
-            write_preadmission_refusal(&mut writer, "", status, code, &e.to_string()).await;
+            // The frame arrived whole and did not decode as an envelope, so
+            // the root cannot be named either (§3a, F114's second half: a
+            // refusal names what it can, and here that is nothing).
+            write_preadmission_refusal(
+                &mut writer,
+                &shared,
+                no_name_for_undecoded_frame(),
+                "",
+                status,
+                code,
+                &e.to_string(),
+            )
+            .await;
             let _ = writer.send_close().await;
             return Err(PeerError::ConnectionError(format!(
                 "decode authenticate: {}",
@@ -296,9 +458,17 @@ pub async fn handle_connection(
     // ⚠ `let _ =` on both, deliberately: a counterparty that has already gone
     // away is not this peer's failure to report, and the refusal frame is the
     // obligation — the close is the courtesy that follows it.
+    //
+    // ⛔ **§3a applies to these too** (carried-request DRAFT 3): a refused
+    // `authenticate` is answered with a **signed** response naming the
+    // `authenticate` it refuses. The inbound root has decoded by this point, so
+    // there is always a request to name — unlike the two reader arms above.
     macro_rules! refuse_and_close {
         ($writer:expr, $refusal:expr) => {{
-            let frame = encode_envelope(&$refusal);
+            // F117: the recomputed hash of the `authenticate` being refused.
+            let signed =
+                sign_outbound_response(&shared, $refusal, established_name(&auth_envelope));
+            let frame = encode_envelope(&signed);
             let _ = write_frame($writer, &frame).await;
             let _ = $writer.send_close().await;
         }};
@@ -389,6 +559,19 @@ pub async fn handle_connection(
                 )));
             }
         };
+    // ⛔ **The `authenticate` response is a response too `[MUST]`** (§3a; go's
+    // `session_authenticate_response_signed_names_its_request`): signed by the
+    // responder whose session proof the initiator has just verified, and naming
+    // the `authenticate` it answers.
+    //
+    // ⚠ **It already carries a signature — over the GRANT — and that is not
+    // this one.** §4.4's response puts a `system/signature` over the capability
+    // token in `included`; §3a's targets the response ROOT. A verifier looking
+    // for the second and finding only the first reads the response as unsigned,
+    // which is why `verify_response` matches on `target == root.content_hash`
+    // and not merely on *a signature is present*.
+    let auth_response =
+        sign_outbound_response(&shared, auth_response, established_name(&auth_envelope));
     let auth_frame = encode_envelope(&auth_response);
     write_frame(&mut writer, &auth_frame)
         .await
@@ -678,7 +861,17 @@ pub async fn handle_connection(
                 // never got a whole body to look in. §4.11 provides for exactly
                 // this with its *"otherwise a best-effort coded frame carrying no
                 // correlation"*.
-                send_preadmission_refusal(&resp_tx, "", status, code, &e.to_string());
+                send_preadmission_refusal(
+                    &resp_tx,
+                    &shared,
+                    // No body was read, so there is no root to name either
+                    // (§3a's uncorrelated case, like the correlation).
+                    None,
+                    "",
+                    status,
+                    code,
+                    &e.to_string(),
+                );
                 return Ok(());
             }
         };
@@ -804,6 +997,12 @@ pub async fn handle_connection(
                     // function now and the arms differ only in `(status, code)`.
                     send_preadmission_refusal(
                         &resp_tx,
+                        &shared,
+                        // ⛔ **The root decoded here**, so §3a names it — by the
+                        // hash RECOMPUTED over the bytes received, never the
+                        // carried `content_hash`, which on this very path is
+                        // the value that did not bind (F112).
+                        no_name_for_undecoded_frame(),
                         &request_id,
                         STATUS_BAD_REQUEST,
                         "hash_mismatch",
@@ -862,6 +1061,14 @@ pub async fn handle_connection(
                 );
                 send_preadmission_refusal(
                     &resp_tx,
+                    &shared,
+                    // ⚠ **`request` only where the ROOT itself decoded**, which
+                    // the non-canonical class does and the framing class does
+                    // not. Where it did not, this is F114's id-only refusal:
+                    // signed, carrying `request_id` and no `request`, and the
+                    // caller decides whether one outstanding request owns that
+                    // id.
+                    no_name_for_undecoded_frame(),
                     // Correlated when the frame decoded far enough to carry an
                     // id — the non-canonical class always does — and `""`, the
                     // best-effort uncorrelated frame, when it did not.
@@ -884,8 +1091,55 @@ pub async fn handle_connection(
                     let rid = resp.request_id.clone();
                     let sender = reentry_pending.lock().unwrap().remove(&rid);
                     match sender {
-                        Some(tx) => {
-                            let _ = tx.send(resp);
+                        Some(entry) => {
+                            // ⛔ **§3a's caller test on the ACCEPT side's
+                            // reentry direction** — this peer originated the
+                            // request, so it is the caller here and owes the
+                            // same check. ⚠ A seat that verified only on its
+                            // dialed connections would hear a forged answer to
+                            // every request it originated over a connection it
+                            // accepted, which §4.1's symmetry makes an ordinary
+                            // thing to do.
+                            let responder = authenticated_session
+                                .remote_identity
+                                .clone()
+                                .unwrap_or_else(|| {
+                                    entity_entity::Entity::new("system/peer", vec![0xa0])
+                                        .expect("empty peer entity")
+                                });
+                            let require_signed = !entity_protocol::channel::is_secure(
+                                &authenticated_session.channel,
+                            );
+                            match entity_protocol::verify_response(
+                                &envelope,
+                                &responder,
+                                entry.request,
+                                require_signed,
+                            ) {
+                                Ok(()) => {
+                                    let _ = entry.tx.send(resp);
+                                }
+                                // ⛔ **The id-only arm is deleted here too**
+                                // (carried-request DRAFT 6 §3a). §4.1 makes the
+                                // session symmetric, so the reentry direction
+                                // is a caller like any other and owes the same
+                                // test. ⚠ **A rule removed on one direction and
+                                // left on the other is the asymmetry go's PASS 7
+                                // multi-peer suite is built to find** — this
+                                // direction is the one that carries a relayed
+                                // request. A no-name refusal now falls through:
+                                // discarded, and the request stays outstanding.
+                                Err(why) => {
+                                    tracing::warn!(
+                                        remote_peer = %remote_peer_id,
+                                        request_id = %rid,
+                                        reason = ?why,
+                                        "§3a: response discarded; the request stays \
+                                         outstanding (reentry direction)"
+                                    );
+                                    reentry_pending.lock().unwrap().insert(rid.clone(), entry);
+                                }
+                            }
                         }
                         None => tracing::warn!(
                             remote_peer = %remote_peer_id,
@@ -968,6 +1222,11 @@ pub async fn handle_connection(
             let request_id = extract_request_id(&envelope).unwrap_or_default();
             send_preadmission_refusal(
                 &resp_tx,
+                &shared,
+                // F117: the recomputed hash, which for a root whose hash bound
+                // IS the carried value — but computed, not read, so this site
+                // does not become the one exception.
+                established_name(&envelope),
                 &request_id,
                 STATUS_BAD_REQUEST,
                 "invalid_request",
@@ -1053,6 +1312,40 @@ pub async fn handle_connection(
                 entity_network::accept_source::scope(accept_source_task.clone(), dispatch).await;
             #[cfg(not(feature = "network"))]
             let response_envelope = dispatch.await;
+            // ⛔ **§3a / F117 — A ROOT WHOSE HASH THE RESPONDER CAN COMPUTE IS
+            // NAMED BY THAT HASH, WHATEVER IT WAS REFUSED FOR `[MUST]`**
+            // (carried-request DRAFT 4 §3a, ruled 2026-10-15; it **withdraws**
+            // DRAFT 3's reading, which turned on how far the frame decoded).
+            //
+            // > *"A root whose content hash the responder can compute, under the
+            // > format received, is named by that hash, whatever it is refused
+            // > for: its encoding, its hash, fields that do not type as an
+            // > EXECUTE, a required member missing."*
+            //
+            // ⚠ **Why F117 is the better rule, in arch's words: a response
+            // names its request by the strongest name its responder holds.**
+            // The hash matches exactly the bytes the author sent and needs no
+            // *exactly one outstanding id* test, so it is one rule instead of a
+            // judgement about how far a frame got. The `request_id`-only arm
+            // survives for a root nobody can hash, and **only there**.
+            //
+            // ⚠ **RECOMPUTED, never the carried `content_hash` field.** On the
+            // path where this matters the frame was refused *because* a hash did
+            // not bind, so the carried value is precisely the one not to trust.
+            // Equal for a frame that passed the receive boundary; different for
+            // the one case the rule exists for.
+            //
+            // ⭐ **This line was written three ways in one day and the history is
+            // the point.** It named the carried hash; then go's validator row
+            // (DRAFT 3's reading) made it name nothing for a root that does not
+            // type as an EXECUTE; then F117 withdrew that reading and asked for
+            // the recomputed hash in every case a hash exists. **A row measured
+            // us against a reading arch then withdrew** — which is why the
+            // citation here is the draft and the ruling, not the row that was
+            // green on the day.
+            let request = established_name(&envelope);
+            let response_envelope =
+                sign_outbound_response(&shared_task, response_envelope, request);
             let response_frame = encode_envelope(&response_envelope);
             // §2.1 #5 wire-send hook. Fires before pushing the frame onto
             // the writer channel — the envelope is in scope so request_id
@@ -1829,11 +2122,30 @@ pub(crate) struct AuthenticatedSession {
     pub(crate) remote_identity_hash: entity_hash::Hash,
     /// The remote's public key, as presented. Recorded on the session entity.
     pub(crate) remote_public_key: Option<Vec<u8>>,
+    /// The remote's **verified `system/peer` entity** — §3a's caller-side
+    /// input, kept rather than re-derived (see
+    /// [`entity_protocol::Connection::remote_identity`]).
+    pub(crate) remote_identity: Option<entity_entity::Entity>,
     /// The connection's negotiated active `content_hash_format` (§4.5a).
     pub(crate) active_hash_format: u8,
+    /// **The name of the channel binding this session runs over** (§4.3).
+    ///
+    /// ⛔ **The dispatcher reads it for exactly one thing: whether the binding
+    /// is SECURE** (channel §3's three readers — here it is the sibling's
+    /// §4.2a). A request whose author is this session's peer needs no
+    /// `expires_at` over a secure binding and MUST carry one otherwise.
+    pub(crate) channel: String,
 }
 
 impl AuthenticatedSession {
+    /// The two facts §4.2a's rules read about a session, and no more.
+    pub(crate) fn facts(&self) -> entity_protocol::carried::SessionFacts<'_> {
+        entity_protocol::carried::SessionFacts {
+            remote_identity_hash: self.remote_identity_hash,
+            channel: &self.channel,
+        }
+    }
+
     /// Read it off a connection that has completed `authenticate`.
     ///
     /// `None` before establishment — which is not a degraded mode but the
@@ -1845,7 +2157,9 @@ impl AuthenticatedSession {
             remote_peer_id: conn.remote_peer_id.clone()?,
             remote_identity_hash: conn.remote_identity_hash?,
             remote_public_key: conn.remote_public_key.clone(),
+            remote_identity: conn.remote_identity.clone(),
             active_hash_format: conn.active_hash_format,
+            channel: conn.channel.clone(),
         })
     }
 }
@@ -1922,7 +2236,9 @@ pub(crate) fn build_connection_grant_response(
         remote_peer_id,
         remote_identity_hash,
         remote_public_key,
+        remote_identity: _,
         active_hash_format,
+        channel: _,
     } = session;
     let remote_peer_id = remote_peer_id.clone();
 
@@ -2117,6 +2433,7 @@ pub(crate) fn build_connection_grant_response(
         // where the scoping lives, so that the operator's own remote authority
         // survives its own handshake.
         let mut cap_token = entity_capability::CapabilityToken {
+            minted_under: None,
             grants,
             granter: entity_capability::Granter::Single(local_identity.content_hash),
             grantee: grantee_hash,
@@ -2845,6 +3162,138 @@ pub(crate) async fn dispatch_request_on_session(
             )
             .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
         }
+
+        // Rung 3 — §4.2a's `audience`, the THIRD address row and the last thing
+        // before authorship (§6.5, 0.8.3.26). An authored EXECUTE that does not
+        // name this peer as its audience is `400 invalid_request`, ahead of
+        // authorship and ahead of the signature.
+        //
+        // ⭐ **This is what makes a request valid at ONE peer.** `audience` is
+        // inside the signed entity, so a request lifted off its session and
+        // replayed at another peer no longer verifies there — the signature
+        // covers the receiver's name. Without the row the signature covered
+        // everything *except* who the request was for, which is why go measured
+        // `session_request_audience_other_400` at `200` here: we were executing
+        // requests addressed to other peers, correctly signed, on our own
+        // session.
+        //
+        // ⛔ **ABSENT COUNTS AS WRONG, and that is the whole of the rule's
+        // force.** A request naming no receiver is valid at every peer, which is
+        // the property §4.2a exists to destroy — so the comparison is against
+        // `Some(local)` and an absent `audience` on an authored EXECUTE takes
+        // the same `400 invalid_request`. go's gate is the same shape
+        // (`execData.Audience != string(d.LocalPeerID)` under
+        // `!execData.Author.IsZero()`, core/protocol/execute.go), so a peer that
+        // treated absent as permissible would be refused by every go responder
+        // the moment it dispatched — and would read as interop-clean here.
+        //
+        // Gated on `session.is_some()` and on `author` being present, for the
+        // two reasons §4.2a gives: a connect-path EXECUTE carries neither field
+        // (and has already returned above), and §4.2a is a rule about what a
+        // *session* carries — an http-poll request has no session to be lifted
+        // off.
+        if session.is_some()
+            && fields.author.is_some()
+            && fields.audience.as_deref() != Some(local_pid.as_str())
+        {
+            tracing::warn!(
+                request_id = %fields.request_id,
+                audience = ?fields.audience,
+                "inbound authored EXECUTE does not name this peer as its audience — \
+                 refused as an address, ahead of authorship and the signature"
+            );
+            return build_error_response(
+                &fields.request_id,
+                STATUS_BAD_REQUEST,
+                "invalid_request",
+                &format!(
+                    "audience {:?} is not this peer; a signed request names its \
+                     receiver (§4.2a, 0.8.3.26)",
+                    fields.audience.as_deref().unwrap_or("")
+                ),
+            )
+            .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
+        }
+
+        // ⛔ **§4.2a IS REPLACED, AND `401 not_session_author` IS DELETED
+        // `[MUST]`** (carried-request proposal DRAFT 3 §3, ruled 2026-10-15).
+        //
+        // > *"A session carries frames. An EXECUTE on a session either targets
+        // > `system/protocol/connect` with no `author` (the session's own
+        // > operations), or carries `author`, `capability`, `audience` and a
+        // > signature, and is verified on them (§5.2), **whoever sent it**."*
+        //
+        // ⭐ **What stood here refused a stranger's request outright.** The rule
+        // arrived as hardening at revision 3 and became load-bearing at
+        // revision 13, when the session became the core's only replay defence —
+        // and it cost the relay's last hop, left a peer without INBOX unable to
+        // receive any relayed request, made nothing carried by hand or stored
+        // executable, and needed two sessions for two identities. go measured
+        // **nine** multi-peer failures with §4.2a as their single cause.
+        //
+        // ⛔ **What replaces it is the STRUCTURE step, in the same position:
+        // after the address gate, before the signature.** An *unprotected*
+        // request — one this channel cannot protect — MUST carry the expiry its
+        // author signed, and is `400 invalid_request` without one. It needs no
+        // signature to judge, which is why it is here and not later.
+        //
+        // ⚠ **The authority half of §4.2a did NOT need building, and that is
+        // worth writing down rather than assuming.** *"A carried request runs
+        // under its own `capability` and nothing else — the carrying session's
+        // grant, the floor and the policy entry for the session's peer never
+        // apply to it"* (M-2, the confused deputy `not_session_author`
+        // prevented by accident). At this seat the authority a request runs
+        // under is **only** the `capability` it names, and `verify_request`
+        // checks `grantee == author`, so a carried request presenting the
+        // carrier's grant fails the chain step: there is no session-grant
+        // fallback to remove. The gate for it is
+        // `carried_request_never_lends_the_carriers_authority`, which asserts
+        // the refusal rather than trusting the absence of a code path.
+        //
+        // ⚠ **The unauthored arm is still not here**: an EXECUTE with no
+        // `author` whose target is not the connect path fails §5.2's signature
+        // step, so it is `401 authentication_failed` (B C-14) — unchanged by
+        // this replacement.
+        if let Some(author) = fields.author {
+            if let Some((status, code, message)) = entity_protocol::carried::structure_refusal(
+                author,
+                fields.expires_at,
+                session.map(|s| s.facts()).as_ref(),
+            ) {
+                tracing::warn!(
+                    request_id = %fields.request_id,
+                    "inbound authored EXECUTE is unprotected and carries no `expires_at` \
+                     (§4.2a as replaced)"
+                );
+                return build_error_response(&fields.request_id, status, code, &message)
+                    .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
+            }
+        }
+
+        // ⛔ **§6's structural refusals for `once`, beside §3's** (§4.2b item
+        // 1). A `once` request with no `author` has no record key, and one with
+        // no `expires_at` has no record lifetime: both `400 invalid_request`,
+        // **at a peer that does not offer `once` as much as at one that does**
+        // — the `501` is a different step and comes last (go's
+        // `session_once_without_expires_at_400` reads `400` from every peer).
+        if let Some((status, code, message)) = entity_protocol::carried::once_structural_refusal(
+            fields.once,
+            fields.author,
+            fields.expires_at,
+            // ⚠ **`None` = this peer does not offer `once`**, so item 4's
+            // longest-lifetime arm cannot apply: there is no bound to exceed,
+            // and the answer to a well-formed `once` here is the `501`.
+            None,
+            entity_capability::Clocks::now().f_ms,
+        ) {
+            tracing::warn!(
+                request_id = %fields.request_id,
+                "inbound EXECUTE asks for `once` and is structurally incapable of it \
+                 (§4.2b item 1)"
+            );
+            return build_error_response(&fields.request_id, status, code, &message)
+                .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
+        }
     }
 
     // Verify the request. §5.2's revocation step is **unconditional** under
@@ -2889,7 +3338,18 @@ pub(crate) async fn dispatch_request_on_session(
     let verify_ctx = entity_protocol::VerifyContext::new(
         entity_protocol::LocalPeer::new(&pid_string, shared.identity_hash)
             .with_signature_lookup(&signature_from_pointer),
-    );
+    )
+    // ⛔ **THE AUTHOR'S DEADLINE STEP — this is the wire boundary, so this is
+    // where it is judged** (carried-request DRAFT 3 §3, F110). Inside
+    // verification, after the signature and before the chain; `with_...` rather
+    // than a default so the callers that judge no deadline say so by not
+    // asking, instead of by a condition read far from the step.
+    //
+    // ⚠ **Judged for every authored request that carries one, not only for a
+    // carried one.** The deadline is the author's statement about its own
+    // request; nothing makes it conditional on who sent it. What IS conditional
+    // is whether the field may be *absent* — that is the structure step above.
+    .with_author_deadline(entity_capability::Clocks::now());
     // Q1 phase (2), the half the first pass missed: the REVOCATION resolver
     // needs the supplied triple too, not just the verification envelope.
     //
@@ -2921,6 +3381,12 @@ pub(crate) async fn dispatch_request_on_session(
     let wielded_cap = entity_protocol::decode_execute_fields(&envelope.root.data)
         .ok()
         .and_then(|f| f.capability);
+    // Read once here and carried to the `once` step, which is LAST before the
+    // handler (§4.2b): decoding the root again down there would read the same
+    // bytes twice and invite the two reads to drift.
+    let once_requested = entity_protocol::decode_execute_fields(&envelope.root.data)
+        .ok()
+        .and_then(|f| f.once);
     let mut included_for_resolve = envelope.included.clone();
     if let Some(bundle) = shared
         .minted_reentry_grants
@@ -3615,6 +4081,43 @@ pub(crate) async fn dispatch_request_on_session(
     } else {
         (None, HashMap::new())
     };
+
+    // ⛔ **THE `once` STEP — LAST BEFORE THE HANDLER `[MUST]`** (§4.2b items
+    // 2–3; carried-request DRAFT 3 §3's order, F110).
+    //
+    // > *"The `once` step comes last, after every refusal that could stop the
+    // > handler. §3.3 makes every `501` reachable only after `check_permission`,
+    // > and `once_unsupported` keeps that one-line rule. A record written for a
+    // > request that is then refused would make a later `409` say 'it was
+    // > admitted' when it was not."*
+    //
+    // Everything that could refuse this request has already run: the address
+    // gate, structure, the signature, the author's deadline, the chain, scope,
+    // validity, revocation, and the handler's own grant.
+    //
+    // ⛔ **This peer does NOT offer `once`, so the step is its `501` arm, and
+    // the refusal is the honest answer rather than the cheap one `[MUST]`**
+    // (item 2): *"It MUST NOT execute it as if the field were absent: an
+    // ignored `once` is a guarantee the author was told it had."* That is also
+    // why `once` is a **core** field — an unknown field is MUST-ignore
+    // ([ADR-0002]), so only a core field can oblige a refusal.
+    //
+    // ⚠ **We also declare nothing**, which is the other half: `once_max_ms` is
+    // absent from this peer's `hello` and `authenticate`, and *"an author MUST
+    // NOT send `once` to a peer that has not declared it"* (RP-2). So a
+    // conformant counterpart never reaches this arm, and reaching it means the
+    // author ignored our declaration — which still gets a refusal, never a run.
+    if let Some((status, code, message)) =
+        entity_protocol::carried::once_unsupported_refusal(once_requested, false)
+    {
+        tracing::warn!(
+            request_id = %verified.request_id,
+            "`once` requested and this peer does not offer it — refused at the `once` \
+             step, after every other refusal (§4.2b item 2)"
+        );
+        return build_error_response(&verified.request_id, status, code, &message)
+            .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
+    }
 
     let mut builder = HandlerContext::builder(envelope.root.clone(), params)
         // §6.8 row 1's PRINCIPAL and the attribution field are the same value
@@ -5079,16 +5582,22 @@ fn load_local_handler_grant(
     // later persists exactly what verifying it later needs"*), and reading it
     // from the request's `included` would let a later caller carry a fresh copy
     // of a revoked parent and re-animate the handler.
-    if let Some(parent_hash) = token.parent {
+    // ⛔ **B C-10: rule 3's link is `minted_under`, and this reader is the
+    // reason the rename needed a refusal beside it.** A grant this peer minted
+    // because a caller asked carries no `parent` at all now, so a verifier that
+    // walked it as a chain sees a root token signed by this peer — which is why
+    // a presented capability carrying `minted_under` is refused at every link
+    // (`verify_capability_chain_structure`).
+    if let Some(parent_hash) = token.minted_under {
         let view =
             crate::revocation::PeerRevocationView::new(local_pid, content_store, location_index);
         match content_store.get(&parent_hash) {
             None => {
                 tracing::warn!(
                     grant_path = %grant_path,
-                    parent = %parent_hash,
-                    "handler grant rejected: its `parent` does not resolve from durable \
-                     state — S-15 rule 3, `capability_revoked` (K-38)"
+                    minted_under = %parent_hash,
+                    "handler grant rejected: its `minted_under` does not resolve from \
+                     durable state — S-15 rule 3, `capability_revoked` (K-38)"
                 );
                 return (None, None, GrantRefusal::ParentRevoked);
             }
@@ -5096,9 +5605,9 @@ fn load_local_handler_grant(
                 if entity_protocol::is_revoked(&parent_hash, &view) {
                     tracing::warn!(
                         grant_path = %grant_path,
-                        parent = %parent_hash,
-                        "handler grant rejected: its `parent` is revoked — revoking the \
-                         caller's token revokes what it minted (S-15 rule 3)"
+                        minted_under = %parent_hash,
+                        "handler grant rejected: its `minted_under` is revoked — revoking \
+                         the caller's token revokes what it minted (S-15 rule 3, B C-10)"
                     );
                     return (None, None, GrantRefusal::ParentRevoked);
                 }
@@ -5114,9 +5623,10 @@ fn load_local_handler_grant(
                     if !verdict.is_valid() {
                         tracing::warn!(
                             grant_path = %grant_path,
-                            parent = %parent_hash,
-                            "handler grant rejected: its `parent` is outside its validity \
-                             interval — S-15 rule 3 (`capability_expired` under K-38)"
+                            minted_under = %parent_hash,
+                            "handler grant rejected: its `minted_under` is outside its \
+                             validity interval — S-15 rule 3 (`capability_expired` under \
+                             K-38)"
                         );
                         return (None, None, GrantRefusal::ParentExpired);
                     }
@@ -7198,7 +7708,7 @@ fn decode_policy_grants_at(shared: &Arc<PeerShared>, path: &str) -> Option<Match
     let mut grants = None;
     let mut ttl_ms = None;
     let mut expires_at: Option<u64> = None;
-    let mut parent: Option<entity_hash::Hash> = None;
+    let mut minted_under: Option<entity_hash::Hash> = None;
     // B C-9: set `false` by either liveness test below. **Both must run** — an
     // entry can be expired *and* parent-revoked, and the flag is the same
     // either way, so neither test short-circuits the other.
@@ -7218,8 +7728,9 @@ fn decode_policy_grants_at(shared: &Arc<PeerShared>, path: &str) -> Option<Match
             Some("expires_at") => {
                 expires_at = v.as_integer().and_then(|i| u64::try_from(i).ok());
             }
-            Some("parent") => {
-                parent = v
+            // B C-10: the entry's rule-3 link is `minted_under`.
+            Some("minted_under") => {
+                minted_under = v
                     .as_bytes()
                     .and_then(|b| entity_hash::Hash::from_bytes(b).ok());
             }
@@ -7263,19 +7774,19 @@ fn decode_policy_grants_at(shared: &Arc<PeerShared>, path: &str) -> Option<Match
             live = false;
         }
     }
-    if let Some(p) = parent {
+    if let Some(m) = minted_under {
         let view = crate::revocation::OwnedRevocationView {
             local_peer_id: shared.peer_id.as_str().to_string(),
             content_store: shared.content_store.clone(),
             location_index: shared.location_index.clone(),
         };
-        if shared.content_store.get(&p).is_none() || entity_protocol::is_revoked(&p, &view) {
+        if shared.content_store.get(&m).is_none() || entity_protocol::is_revoked(&m, &view) {
             tracing::debug!(
                 path = %path,
-                parent = %p,
-                "handshake: policy entry's `parent` is revoked or unresolvable — it \
-                 still MATCHES and grants nothing (B C-9 / revision 15 ruling 1; \
-                 S-15 rule 3)"
+                minted_under = %m,
+                "handshake: policy entry's `minted_under` is revoked or unresolvable — \
+                 it still MATCHES and grants nothing (B C-9 / revision 15 ruling 1; \
+                 S-15 rule 3, B C-10)"
             );
             live = false;
         }
@@ -8007,7 +8518,9 @@ mod connect_renew_tests {
             remote_peer_id: remote.peer_id(),
             remote_identity_hash: remote.peer_entity().expect("remote identity").content_hash,
             remote_public_key: Some(remote.public_key_bytes()),
+            remote_identity: remote.peer_entity().ok(),
             active_hash_format: entity_hash::HASH_ALGORITHM_SHA256,
+            channel: entity_protocol::channel::CHANNEL_ECS.to_string(),
         };
         (shared, session)
     }

@@ -90,6 +90,17 @@ fn hello_declares_exactly_3_8s_members() {
             // is why an `Option` is the honest shape here and was not for
             // `timestamp`.
             ("skew_ms", true),
+            // ⛔ **`once_max_ms` — carried-request proposal DRAFT 3 §4.2b item
+            // 7** (F103/RP-1): *"in **both** `hello` and `authenticate`,
+            // because the session is symmetric (§4.1): present means offered,
+            // and its value is item 4's longest lifetime."*
+            //
+            // ⚠ **Optional, and absent on this peer's wire** — we do not offer
+            // `once`, and *present means offered*, so emitting it would declare
+            // a guarantee we refuse. The member is declared so a counterpart
+            // reads our silence as *not offered* rather than as an unknown
+            // shape; it is also what go's descriptor carries.
+            ("once_max_ms", true),
         ],
     );
 }
@@ -118,6 +129,9 @@ fn authenticate_declares_exactly_3_8s_members() {
             ("hash_formats", true),
             ("key_types", true),
             ("grant", true),
+            // §4.2b item 7's other half — the symmetric declaration. See the
+            // `hello`'s note.
+            ("once_max_ms", true),
         ],
     );
 }
@@ -128,11 +142,37 @@ fn authenticate_declares_exactly_3_8s_members() {
 /// (`role`), replayed on another session (`binding`), or claimed by another key
 /// (`peer_id`)."* All three are required — an optional one would make the
 /// attack it defeats representable.
+///
+/// ⛔ **Two more since 2026-10-15 — K-1 and K-2** (channel proposal DRAFT 4
+/// §3): `channel` names the binding the value came from, `declarations` is the
+/// content hash of the declaration the proof travels with.
+///
+/// ⚠ **Optional HERE and REQUIRED of our own emissions**, which is the only
+/// shape that is honest during *emit first, enforce second* (F113): the wire
+/// member is genuinely absent on a proof from a peer built to the landed text,
+/// and a secure binding accepts one until the fold — while
+/// `session_proof::author` takes both as required parameters, so no
+/// construction of ours can omit either. `AGENTS.md`'s rule about `Option` on a
+/// required member is satisfied by the **builder**, not by this listing, and
+/// that split is deliberate.
+///
+/// ⭐ **This gate is why they are here at all.** K-1 and K-2 were built on the
+/// wire — every `session_layer` row green against go — and these two lines were
+/// missed, so go's registry had the members and ours did not. Its
+/// `type_system_protocol_connect_session_proof_match` saw it as a **WARN**
+/// (open-type-tolerable), which is precisely how it sits unnoticed while the
+/// categories read clean.
 #[test]
 fn session_proof_declares_exactly_3_8s_members() {
     expect(
         "system/protocol/connect/session-proof",
-        &[("role", false), ("peer_id", false), ("binding", false)],
+        &[
+            ("role", false),
+            ("peer_id", false),
+            ("binding", false),
+            ("channel", true),
+            ("declarations", true),
+        ],
     );
 }
 

@@ -1246,6 +1246,7 @@ mod tests {
         cap.granter = entity_capability::Granter::Single(granter_hash);
 
         let own = entity_capability::CapabilityToken {
+            minted_under: None,
             grants: entity_capability::unrestricted_handler_scope(),
             granter: entity_capability::Granter::Single(Hash::zero()),
             grantee: Hash::zero(),
@@ -1393,6 +1394,7 @@ mod tests {
 
         // Exact match on all 3 dimensions
         let cap = CapabilityToken {
+            minted_under: None,
             grants: vec![GrantEntry {
                 readable: true,
                 handlers: PathScope::new(vec!["system/inbox".into()]),
@@ -1421,6 +1423,7 @@ mod tests {
 
         // Wildcard grants pass all dimensions
         let wildcard_cap = CapabilityToken {
+            minted_under: None,
             grants: vec![GrantEntry {
                 readable: true,
                 handlers: PathScope::new(vec!["*".into()]),
@@ -1446,6 +1449,7 @@ mod tests {
 
         // Subtree: "system/inbox/*" matches base "system/inbox"
         let subtree_cap = CapabilityToken {
+            minted_under: None,
             grants: vec![GrantEntry {
                 readable: true,
                 handlers: PathScope::new(vec!["system/inbox/*".into()]),

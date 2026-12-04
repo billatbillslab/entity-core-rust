@@ -647,12 +647,40 @@ pub struct Connection {
     /// fixtures below): there is no plaintext mode on the wire (§4.0), so a
     /// live connection always sets it.
     pub binding: [u8; 32],
+    /// **The name of the channel binding this session runs over** (§4.0a, §4.3)
+    /// — `"ecs"`, `"tls13"` or `"plain"`.
+    ///
+    /// ⛔ **K-1's expectation, and it is THIS PEER's own value**, never one read
+    /// from a frame: a name taken off the wire is a name the sender chose, for
+    /// exactly the reason the binding value is compared against our own.
+    ///
+    /// ⛔ **It is also the one input to `channel::is_secure`**, which the core
+    /// reads in three places and no more (channel §3): the sibling's §4.2a
+    /// expiry rule, what a received `CLOSE` proves, and §1.12's P-2/P-3/P-5.
+    ///
+    /// Defaults to `ecs`, the floor and the only binding this seat implements
+    /// (§5; rust declined `tls13`). ⚠ **A default is safe HERE and nowhere a
+    /// record is written**: `system/connection.parameters.channel` is required
+    /// on every record, `ecs` included (py CH-PY-3), because *"a record of what
+    /// happened"* must not make *"ran on `ecs`"* and *"the peer did not write
+    /// the field"* one observable.
+    pub channel: String,
     /// The remote's **authored** identity `content_hash` — the `signer`
     /// field of the verified authenticate signature (§4.6). This is the
     /// canonical grantee reference per V7 §1.8: the responder MUST use this
     /// authored hash and MUST NOT re-derive the remote identity under its
     /// own format. Set in `process_authenticate`.
     pub remote_identity_hash: Option<Hash>,
+    /// The remote's **verified `system/peer` entity**, as it arrived.
+    ///
+    /// ⛔ **Kept rather than re-derived, for §3a's caller test.** A caller
+    /// accepts a response only when a signature over it verifies *"under the
+    /// identity key of the peer the request was sent to"*, so the verifier needs
+    /// the entity — and §4.5a item 4 forbids re-deriving a received identity's
+    /// hash under a different format, which is what rebuilding it from parts
+    /// invites. This is the entity whose content hash the proof's signature
+    /// named (`verified.identity_hash`), so the two cannot drift.
+    pub remote_identity: Option<Entity>,
     /// This peer's advertised `hash_formats` (preference-ordered, §4.5).
     pub local_hash_formats: Vec<String>,
     /// This peer's advertised `key_types` accept-set (§4.5).
@@ -682,7 +710,9 @@ impl Connection {
             local_peer_id,
             remote_peer_id: None,
             remote_public_key: None,
+            remote_identity: None,
             binding: [0u8; 32],
+            channel: crate::channel::CHANNEL_ECS.to_string(),
             remote_identity_hash: None,
             local_hash_formats: default_advertised_hash_formats(entity_hash::HASH_ALGORITHM_SHA256),
             local_key_types: default_advertised_key_types(),
@@ -699,8 +729,31 @@ impl Connection {
     /// starts at [`ConnectionState::AwaitingAuthenticate`] and is **never** in
     /// `AwaitingHello`; the initiator starts there, awaiting that frame.
     pub fn for_session(local_peer_id: PeerId, binding: [u8; 32], responder: bool) -> Self {
+        Self::for_session_on(
+            local_peer_id,
+            binding,
+            responder,
+            crate::channel::CHANNEL_ECS,
+        )
+    }
+
+    /// [`Connection::for_session`] naming the channel binding explicitly
+    /// (§4.3, K-1).
+    ///
+    /// ⚠ **`for_session` keeps `ecs` as its name because `ecs` is the floor and
+    /// the only binding this seat serves** — so the two-argument door stays
+    /// honest rather than defaulting a value it does not know. A second binding
+    /// built here calls this one; a seat that added one and forgot would have
+    /// its own proofs refused by its own verifier, which is the failure we want.
+    pub fn for_session_on(
+        local_peer_id: PeerId,
+        binding: [u8; 32],
+        responder: bool,
+        channel: &str,
+    ) -> Self {
         let mut conn = Self::new(local_peer_id);
         conn.binding = binding;
+        conn.channel = channel.to_string();
         if responder {
             conn.state = ConnectionState::AwaitingAuthenticate;
         }
@@ -862,20 +915,34 @@ impl Connection {
         // type: §4.4's frame carries exactly one of each, and the proof is what
         // names the identity, so nothing here may be selected by a hash the
         // sender chose.
-        let proof_entity = envelope
-            .included
-            .values()
-            .find(|e| e.entity_type == crate::session_proof::TYPE_SESSION_PROOF)
-            .ok_or(ProtocolError::ConnectionError(
-                "the responder's first frame carries no session-proof (§4.4)".into(),
-            ))?;
-        let peer_entity = envelope
-            .included
-            .values()
-            .find(|e| e.entity_type == entity_types::TYPE_PEER)
-            .ok_or(ProtocolError::ConnectionError(
-                "the responder's first frame carries no system/peer (§4.4)".into(),
-            ))?;
+        //
+        // ⛔ **"Exactly one" is now ENFORCED and not merely asserted in this
+        // comment** (B C-5). The sentence above was already here, three lines
+        // from a `.find` that accepted any number ≥ 1 — a described invariant
+        // with no instrument, which is the shape the ratchet exists to catch.
+        let proof_entity =
+            sole_included_of_type(envelope, crate::session_proof::TYPE_SESSION_PROOF).map_err(
+                |n| {
+                    ProtocolError::ConnectionError(if n == 0 {
+                        "the responder's first frame carries no session-proof (§4.4)".into()
+                    } else {
+                        "the responder's first frame carries more than one session-proof; §4.4 \
+                     carries exactly one and picking one lets the sender choose which is \
+                     checked (B C-5)"
+                            .to_string()
+                    })
+                },
+            )?;
+        let peer_entity =
+            sole_included_of_type(envelope, entity_types::TYPE_PEER).map_err(|n| {
+                ProtocolError::ConnectionError(if n == 0 {
+                    "the responder's first frame carries no system/peer (§4.4)".into()
+                } else {
+                    "the responder's first frame carries more than one system/peer; §4.4 \
+                     carries exactly one (B C-5)"
+                        .to_string()
+                })
+            })?;
 
         // 3 — `peer_id_of` the included `system/peer` (§7.4), and 4 — its
         // `key_type` is one this initiator can verify. Both come out of the
@@ -940,6 +1007,11 @@ impl Connection {
             &self.binding,
             &public_key,
             key_type,
+            // K-1 / K-2: this peer's own binding name, and the declaration the
+            // proof arrived with — which on this leg is the frame's ROOT, the
+            // responder's `hello` (channel §3).
+            &self.channel,
+            &envelope.root,
         )?;
         // *"the signature's `signer` is that `system/peer`'s content hash"* —
         // §4.7 names the entity, so the equality is asserted against the one we
@@ -973,6 +1045,9 @@ impl Connection {
         self.remote_peer_id = Some(PeerId::from(proof.peer_id.as_str()));
         self.remote_public_key = Some(public_key);
         self.remote_identity_hash = Some(verified.identity_hash);
+        // §3a: the entity the signature's `signer` named, which §4.7 already
+        // required to BE the included `system/peer` we read the key from.
+        self.remote_identity = Some(peer_entity.clone());
         self.state = ConnectionState::AwaitingAuthenticate;
         Ok(hello)
     }
@@ -1220,14 +1295,29 @@ impl Connection {
         // the initiator's leg reads it from the included `system/peer`, because
         // there no declaration field exists.
         // ------------------------------------------------------------------
-        let proof_entity = envelope
-            .included
-            .values()
-            .find(|e| e.entity_type == crate::session_proof::TYPE_SESSION_PROOF)
-            .ok_or(ProtocolError::AuthenticationFailed(
-                "authenticate carries no session-proof — §4.6 makes an absent proof and an \
-                 invalid one one code",
-            ))?;
+        // ⛔ **EXACTLY ONE PROOF, and a second one is 401 at step 1** (B C-5,
+        // ruled 2026-10-13). An `authenticate` carrying its own valid proof and
+        // another key's — valid for *that* key — proves only that the sender
+        // holds one of them, and `.find` over a `HashMap` answered whichever it
+        // reached first. §4.6's three expectations are all about *this* key, so
+        // the count is part of step 1, not a well-formedness nicety.
+        let proof_entity =
+            sole_included_of_type(envelope, crate::session_proof::TYPE_SESSION_PROOF).map_err(
+                |n| {
+                    if n == 0 {
+                        ProtocolError::AuthenticationFailed(
+                        "authenticate carries no session-proof — §4.6 makes an absent proof and \
+                         an invalid one one code",
+                    )
+                    } else {
+                        ProtocolError::AuthenticationFailed(
+                            "authenticate carries more than one session-proof; §4.6 verifies the \
+                         proof for THIS key and a verifier that picks one has let the sender \
+                         choose which proof is checked (B C-5)",
+                        )
+                    }
+                },
+            )?;
         let verified = crate::session_proof::verify(
             envelope,
             proof_entity,
@@ -1236,6 +1326,11 @@ impl Connection {
             &self.binding,
             pub_key,
             remote_key_type,
+            // K-1 / K-2: this peer's own binding name, and the declaration the
+            // proof arrived with — which on this leg is the `authenticate`
+            // PARAMS entity, not the EXECUTE root (channel §3).
+            &self.channel,
+            &exec.params,
         )?;
 
         // Step 3 — identity binding (§4.6 step 3, §4.7 row 8 → 401
@@ -1279,6 +1374,14 @@ impl Connection {
         let remote_pid = PeerId::from(auth_data.peer_id.as_str());
         self.remote_peer_id = Some(remote_pid.clone());
         self.remote_public_key = Some(pub_key.to_vec());
+        // §3a: the identity built from `authenticate.public_key` through §4.5a
+        // item 4's one derivation function, which step 2 just proved the
+        // signature's `signer` equals. ⚠ **Built from the key the proof was
+        // verified against, not from whatever `system/peer` the envelope
+        // carried** — the two are the same value by step 2 and only one of them
+        // is the one we checked.
+        self.remote_identity =
+            entity_crypto::peer_entity_from_components_with_key_type(pub_key, remote_key_type).ok();
         // V7 §1.8 / §4.6: the canonical reference to the remote's identity
         // is the authored `content_hash` it presented as `signature.signer`
         // (just used to verify the authenticate signature). Capture it so
@@ -1293,6 +1396,43 @@ impl Connection {
 // ---------------------------------------------------------------------------
 // EXECUTE helpers for connect operations
 // ---------------------------------------------------------------------------
+
+/// The **sole** `included` entity of a type — or the count, when it is not one.
+///
+/// ⛔ **A VERIFIER THAT PICKS ONE HAS LET THE SENDER CHOOSE WHICH ONE IS
+/// CHECKED** (B C-5, ruled 2026-10-13). Every §4.4/§4.6 member located by
+/// *type* — the session-proof and the `system/peer` on both legs — is specified
+/// as *exactly one*, and `.values().find(..)` enforced the lower bound only: a
+/// frame carrying its own valid proof **and** another key's, valid for that key,
+/// was accepted whenever the first one iteration reached happened to be the
+/// sender's own.
+///
+/// ⚠ **`included` is a `HashMap`, so `.find` was not even deterministic** —
+/// go's `session_authenticate_two_proofs_401` failed two runs in three against
+/// the same binary, and a one-run measurement would have read as a pass. The
+/// non-determinism is the tell that the sender, not the verifier, was choosing.
+///
+/// Returning the count rather than a `ProtocolError` keeps each caller on its
+/// own §4.7 row: the responder's frame is a `ConnectionError` (the initiator has
+/// no session to answer on), `authenticate` is `AuthenticationFailed` (401, at
+/// step 1).
+fn sole_included_of_type<'a>(
+    envelope: &'a Envelope,
+    entity_type: &str,
+) -> Result<&'a Entity, usize> {
+    let mut found = None;
+    let mut count = 0usize;
+    for e in envelope.included.values() {
+        if e.entity_type == entity_type {
+            count += 1;
+            if count > 1 {
+                return Err(count);
+            }
+            found = Some(e);
+        }
+    }
+    found.ok_or(0)
+}
 
 /// Parsed EXECUTE data for connect operations.
 struct ConnectExecute {
@@ -1441,16 +1581,27 @@ pub fn build_connect_execute_at(
 /// remember to, which is the `0.8.3.24` lesson applied (*a claim that holds by
 /// coincidence of a default reads exactly like one that holds by
 /// construction*).
+/// ⛔ **`channel` is K-1's value and it is a PARAMETER, not a constant here.**
+/// `ecs` is the only binding this seat serves today, and hard-coding it in the
+/// builder is exactly how a second binding would ship a proof naming the first
+/// — the shape `0.8.3.24` taught us (*a claim that holds by coincidence of a
+/// default reads exactly like one that holds by construction*). The caller
+/// holds the live session and knows which binding produced the value.
 pub fn build_responder_first_frame(
     keypair: &IdentityKeypair,
     binding: &[u8; 32],
     hello: &HelloData,
+    channel: &str,
 ) -> Result<Envelope, ProtocolError> {
     let hello_entity = hello.to_entity()?;
     let (peer_entity, proof_entity, sig_entity) = crate::session_proof::author(
         keypair,
         crate::session_proof::SessionRole::Responder,
         binding,
+        channel,
+        // K-2: the responder's declaration is the `hello` this frame is rooted
+        // at, so the proof covers the very bytes it travels with.
+        &hello_entity,
     )?;
     let mut envelope = Envelope::new(hello_entity);
     envelope.include(peer_entity);
@@ -1484,12 +1635,15 @@ pub fn build_responder_first_frame(
 /// handshake's third frame and a format had already been negotiated; under
 /// §4.1 it is the *first* thing the initiator says, so there is nothing to
 /// negotiate from and the floor is the rule.
+/// ⛔ **`channel` is K-1's value** — see
+/// [`build_responder_first_frame`] on why it is a parameter.
 pub fn build_authenticate_envelope(
     keypair: &IdentityKeypair,
     binding: &[u8; 32],
     protocols: &[String],
     hash_formats: &[String],
     key_types: &[String],
+    channel: &str,
 ) -> Result<Envelope, ProtocolError> {
     let peer_id = keypair.peer_id();
     let key_type_label = keypair.key_type().label();
@@ -1547,6 +1701,10 @@ pub fn build_authenticate_envelope(
         keypair,
         crate::session_proof::SessionRole::Initiator,
         binding,
+        channel,
+        // K-2: the initiator's declaration is the `authenticate` PARAMS entity
+        // — the responder checks the proof against `req.Params`, as go does.
+        &auth_entity,
     )?;
 
     let exec_entity = build_connect_execute("connect-authenticate", "authenticate", &auth_entity)?;
@@ -1585,6 +1743,36 @@ pub fn build_authenticate_envelope(
 /// "these two disagree", which is the entire content of step 3 — and one that
 /// signs the proof it authors cannot express a reflected or replayed proof,
 /// which is the entire content of step 1.
+/// **K-2's axis**, as the three states a received proof can be in.
+///
+/// ⚠ **`Absent` is a real state and not a malformed one**: it is what a
+/// peer built to the landed `0.8.3.26` text sends, and such a peer is still
+/// conformant over a secure binding until the fold. Collapsing it into
+/// `Naming(zero)` would make the transition row measure a mismatch instead.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum Declarations {
+    /// The declaration this envelope actually carries — correct.
+    Covering,
+    /// Another declaration's hash: the altered-declaration attack.
+    Naming(Hash),
+    /// No `declarations` member at all: a peer built before K-2.
+    Absent,
+}
+
+#[cfg(test)]
+impl Declarations {
+    fn value(self, covering: &Entity) -> Option<Hash> {
+        match self {
+            Declarations::Covering => {
+                Some(crate::session_proof::declarations_hash(covering).unwrap())
+            }
+            Declarations::Naming(h) => Some(h),
+            Declarations::Absent => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod connect_error_contract_tests {
     use super::*;
@@ -1636,6 +1824,12 @@ mod connect_error_contract_tests {
         /// §4.6 step 1's anti-impersonation axis. `None` means *the same value
         /// the declaration claims*, which is correct.
         proof_peer_id: Option<String>,
+        /// **K-1's axis** — what the proof says its binding value came from.
+        /// `Some("ecs")` is correct; `None` is the pre-K-1 peer, which a secure
+        /// binding still accepts until the fold.
+        proof_channel: Option<String>,
+        /// **K-2's axis** — see [`Declarations`].
+        proof_declarations: Declarations,
         corrupt_sig: bool,
         protocols: Vec<String>,
         hash_formats: Vec<String>,
@@ -1655,6 +1849,8 @@ mod connect_error_contract_tests {
                 proof_role: SessionRole::Initiator,
                 proof_binding: &BINDING,
                 proof_peer_id: None,
+                proof_channel: Some(crate::channel::CHANNEL_ECS.to_string()),
+                proof_declarations: Declarations::Covering,
                 corrupt_sig: false,
                 protocols: vec!["entity-core/1.0".to_string()],
                 hash_formats: vec!["ecfv1-sha256".to_string()],
@@ -1720,6 +1916,11 @@ mod connect_error_contract_tests {
                     .clone()
                     .unwrap_or_else(|| self.peer_id.clone()),
                 binding: self.proof_binding.to_vec(),
+                channel: self.proof_channel.clone(),
+                // K-2: `Covering` recomputes over the declaration this envelope
+                // carries, the way a verifier does — so a row that alters
+                // `protocols` moves the hash without the fixture saying so.
+                declarations: self.proof_declarations.value(&auth_entity),
             }
             .to_entity()
             .unwrap();
@@ -1774,6 +1975,126 @@ mod connect_error_contract_tests {
             err.wire_status_code(),
             err.wire_error_code().unwrap_or("<no registry code>").into(),
         )
+    }
+
+    // ======================================================================
+    // K-1 and K-2 — the channel proposal's two new proof members (DRAFT 4 §3,
+    // ruled 2026-10-15), on the RESPONDER's leg.
+    //
+    // ⛔ **Both are §4.6 step 1, so both are `401 authentication_failed`** —
+    // *"a session proof with no `channel`, or one naming a binding other than
+    // the one the session runs, is a failed proof"*, and K-2's mismatch is the
+    // same. Cross-impl: go's `session_authenticate_other_channel_401` and
+    // `session_authenticate_other_declarations_401`.
+    //
+    // ⚠ **Each row varies ONE member with the other two step-1 axes correct**,
+    // which is this fixture's whole discipline: a verifier that dropped either
+    // check would pass every other row in this module.
+    // ======================================================================
+
+    /// ⛔ **K-1 — a proof naming another binding is refused, from the first
+    /// build.** No conformant peer sends one, so this arm has no transition.
+    #[test]
+    fn a_proof_naming_another_channel_binding_is_401() {
+        let remote = kp(2);
+        let mut a = Authenticate::good(&remote);
+        a.proof_channel = Some(crate::channel::CHANNEL_PLAIN.to_string());
+        assert_eq!(
+            pair_for(&a.envelope()),
+            (401, "authentication_failed".to_string()),
+            "K-1: the session runs over `ecs` and the proof says `plain`. Accepting it \
+             would let the signature rest on two bindings' 32-byte values never colliding \
+             — the assumption K-1 exists to remove"
+        );
+    }
+
+    /// ⛔ **K-2 — a proof covering ANOTHER declaration is refused**, which is
+    /// the altered-declaration attack: `protocols`, `hash_formats`, `key_types`,
+    /// `skew_ms` and `once_max_ms` rested on C-1 alone before this.
+    #[test]
+    fn a_proof_covering_another_declaration_is_401() {
+        let remote = kp(2);
+        let mut a = Authenticate::good(&remote);
+        a.proof_declarations =
+            Declarations::Naming(Hash::compute(TYPE_AUTHENTICATE, b"some other authenticate"));
+        assert_eq!(
+            pair_for(&a.envelope()),
+            (401, "authentication_failed".to_string()),
+            "K-2: the proof must name the content hash of the `authenticate` it arrived \
+             with (§4.6 step 1 as amended)"
+        );
+    }
+
+    /// ⭐ **EMIT FIRST, ENFORCE SECOND — the transition, and the row that says
+    /// what we currently accept** (DRAFT 4 §3, go A-79; the sibling's §3a shares
+    /// this one trigger).
+    ///
+    /// Over a **secure** binding a proof with neither member is accepted **until
+    /// the fold**: it is what a peer built to the landed `0.8.3.26` text sends,
+    /// and *"an absent field cannot be stripped from a signed proof by a party
+    /// on the path, so accepting it admits only a peer built to the landed
+    /// text."*
+    ///
+    /// ⚠ **This row is a dated tolerance, not an invariant.** At the fold it
+    /// flips to a refusal, and it is written as one test so the flip is one
+    /// edit with one name — rather than a silence that nobody finds.
+    #[test]
+    fn over_ecs_a_proof_with_neither_member_is_still_accepted_until_the_fold() {
+        let remote = kp(9);
+        let mut a = Authenticate::good(&remote);
+        a.proof_channel = None;
+        a.proof_declarations = Declarations::Absent;
+        let mut conn = responder();
+        assert_eq!(conn.channel, crate::channel::CHANNEL_ECS);
+        conn.process_authenticate(&a.envelope()).expect(
+            "until the fold, a secure binding accepts a proof built to the landed text. \
+             When the fold lands, this expectation inverts — and K-1/K-2's mismatch rows \
+             above already hold today",
+        );
+    }
+
+    /// ⛔ **OVER A BINDING THAT IS NOT SECURE, ABSENCE IS REFUSED FROM THE
+    /// FIRST BUILD** (channel §4.4 rule 5: a `plain` peer carries K-1, K-2 and
+    /// the sibling's §3a from its first build, because *"`plain` without them is
+    /// a session whose responses and replay bound rest on nothing"*).
+    ///
+    /// ⚠ **This seat does not serve `plain`** (§5: `ecs` is the floor and
+    /// `tls13`/`plain` are a MAY we declined), so this row drives the verifier
+    /// directly by naming the session's binding. **It is still worth having:**
+    /// the trigger is a property of `verify`, and if this seat ever builds
+    /// `plain` the rule must already be right rather than discovered then.
+    #[test]
+    fn over_a_binding_that_is_not_secure_absence_is_refused_now() {
+        let remote = kp(9);
+        let mut conn = responder();
+        conn.channel = crate::channel::CHANNEL_PLAIN.to_string();
+
+        let mut a = Authenticate::good(&remote);
+        a.proof_channel = None;
+        let err = conn
+            .process_authenticate(&a.envelope())
+            .expect_err("K-1's absence is refused over a binding that is not secure");
+        assert_eq!(err.wire_status_code(), 401, "{err:?}");
+
+        let mut conn = responder();
+        conn.channel = crate::channel::CHANNEL_PLAIN.to_string();
+        let mut a = Authenticate::good(&remote);
+        a.proof_channel = Some(crate::channel::CHANNEL_PLAIN.to_string());
+        a.proof_declarations = Declarations::Absent;
+        let err = conn
+            .process_authenticate(&a.envelope())
+            .expect_err("K-2's absence likewise");
+        assert_eq!(err.wire_status_code(), 401, "{err:?}");
+
+        // ⭐ **The control**: over the same non-secure binding, a proof carrying
+        // BOTH members verifies — so the two rows above measure absence and not
+        // the binding name.
+        let mut conn = responder();
+        conn.channel = crate::channel::CHANNEL_PLAIN.to_string();
+        let mut a = Authenticate::good(&remote);
+        a.proof_channel = Some(crate::channel::CHANNEL_PLAIN.to_string());
+        conn.process_authenticate(&a.envelope())
+            .expect("control: with K-1 and K-2 present, a `plain` session authenticates");
     }
 
     /// §4.7's proof-signature row — an `authenticate` whose proof signature does
@@ -1846,6 +2167,68 @@ mod connect_error_contract_tests {
             "an `authenticate` carrying no session-proof proves nothing; §4.6 gives the \
              absent case the same code as the invalid one"
         );
+    }
+
+    /// ⛔ **TWO session-proofs is 401 at step 1 — a verifier that picks one has
+    /// let the SENDER choose which proof is checked** (B C-5, ruled
+    /// 2026-10-13).
+    ///
+    /// The envelope carries the remote's own valid proof **and** a second one
+    /// authored by another key, valid for *that* key: each proof, examined
+    /// alone, verifies. §4.6's three expectations are all about the key in
+    /// `authenticate.public_key`, so the count is part of step 1 and not a
+    /// well-formedness nicety.
+    ///
+    /// ⚠ **`.values().find(..)` answered whichever proof it reached first, and
+    /// `included` is a `HashMap`** — so the old code accepted this envelope
+    /// whenever iteration happened to reach the remote's own proof first.
+    /// `entity-core-go`'s `session_authenticate_two_proofs_401` failed **two
+    /// runs in three** against one unchanged binary, and a single green run
+    /// would have read as a pass. The loop below is the determinism half: a
+    /// regression to `find` reddens it in expectation rather than reliably, and
+    /// a flaky gate is the shape that let this ship.
+    #[test]
+    fn two_session_proofs_are_refused_whichever_one_iteration_reaches_first() {
+        let remote = kp(2);
+        let stranger = kp(7);
+        assert_ne!(
+            remote.peer_id().as_str(),
+            stranger.peer_id().as_str(),
+            "fixture precondition: the second proof must be another key's"
+        );
+
+        for attempt in 0..32 {
+            let good = Authenticate::good(&remote).envelope();
+            // A SECOND proof, authored properly for the stranger's key over the
+            // same `h` — so it is valid in its own right, which is what makes
+            // picking one unsound rather than merely sloppy.
+            let (stranger_identity, stranger_proof, stranger_sig) = crate::session_proof::author(
+                &stranger,
+                SessionRole::Initiator,
+                &BINDING,
+                crate::channel::CHANNEL_ECS,
+                good.included
+                    .values()
+                    .find(|e| e.entity_type == TYPE_AUTHENTICATE)
+                    .expect("the good envelope carries its declaration"),
+            )
+            .expect("the stranger can author a proof for its own key");
+            let mut envelope = Envelope::new(good.root.clone());
+            for (_, e) in good.included.iter() {
+                envelope.include(e.clone());
+            }
+            envelope.include(stranger_identity);
+            envelope.include(stranger_proof);
+            envelope.include(stranger_sig);
+
+            assert_eq!(
+                pair_for(&envelope),
+                (401, "authentication_failed".to_string()),
+                "attempt {attempt}: §4.6 verifies the proof for THIS key, so an \
+                 `authenticate` carrying two valid proofs is refused on the count — \
+                 never on whichever one a `HashMap` walk reached first"
+            );
+        }
     }
 
     /// ⭐ **§4.6 step 1's three axes, each driven ALONE with the other two
@@ -2001,6 +2384,7 @@ mod connect_error_contract_tests {
             &default_advertised_protocols(),
             &default_advertised_hash_formats(FMT),
             &default_advertised_key_types(),
+            crate::channel::CHANNEL_ECS,
         )
         .expect("build");
         let (pid, _) = conn
@@ -2250,6 +2634,8 @@ mod connect_refusal_order_tests {
                 role: SessionRole::Initiator,
                 peer_id: self.peer_id.clone(),
                 binding: BINDING.to_vec(),
+                channel: Some(crate::channel::CHANNEL_ECS.to_string()),
+                declarations: Some(crate::session_proof::declarations_hash(&auth_entity).unwrap()),
             }
             .to_entity()
             .unwrap();
@@ -2600,6 +2986,13 @@ mod connect_refusal_order_tests {
         hello_peer_id: Option<String>,
         protocols: Vec<String>,
         hash_formats: Vec<String>,
+        /// **K-1's axis on the INITIATOR's leg.** `Some("ecs")` is correct;
+        /// `None` is a responder built to the landed text, which a secure
+        /// binding accepts until the fold; `Some("plain")` is a proof naming
+        /// another binding, refused from the first build.
+        proof_channel: Option<String>,
+        /// **K-2's axis on the initiator's leg** — see [`Declarations`].
+        proof_declarations: Declarations,
         omit_proof: bool,
         omit_peer_entity: bool,
         root_is_hello: bool,
@@ -2616,6 +3009,8 @@ mod connect_refusal_order_tests {
                 hello_peer_id: None,
                 protocols: vec!["entity-core/1.0".to_string()],
                 hash_formats: vec!["ecfv1-sha256".to_string()],
+                proof_channel: Some(crate::channel::CHANNEL_ECS.to_string()),
+                proof_declarations: Declarations::Covering,
                 omit_proof: false,
                 omit_peer_entity: false,
                 root_is_hello: true,
@@ -2647,6 +3042,12 @@ mod connect_refusal_order_tests {
                 role: self.role,
                 peer_id: self.proof_peer_id.clone().unwrap_or(own),
                 binding: self.binding.clone(),
+                channel: self.proof_channel.clone(),
+                // K-2: the responder's declaration is its `hello`, whatever
+                // root the frame uses — the pre-`.26` shape wrapped the same
+                // hello in an EXECUTE_RESPONSE, and the proof covers the hello
+                // either way.
+                declarations: self.proof_declarations.value(&hello_entity),
             }
             .to_entity()
             .unwrap();
@@ -2783,6 +3184,23 @@ mod connect_refusal_order_tests {
                 }),
             ),
             (
+                "K-1: the proof names `plain` and this session runs over `ecs`",
+                Box::new(|| {
+                    let mut f = FirstFrame::good(&them);
+                    f.proof_channel = Some(crate::channel::CHANNEL_PLAIN.to_string());
+                    f
+                }),
+            ),
+            (
+                "K-2: the proof covers a declaration other than the hello it arrived with",
+                Box::new(|| {
+                    let mut f = FirstFrame::good(&them);
+                    f.proof_declarations =
+                        Declarations::Naming(Hash::compute(TYPE_HELLO, b"another hello"));
+                    f
+                }),
+            ),
+            (
                 "a REFLECTED proof — role `initiator` on the responder's leg",
                 Box::new(|| {
                     let mut f = FirstFrame::good(&them);
@@ -2849,7 +3267,13 @@ mod connect_refusal_order_tests {
                  authenticated"
             );
         }
-        assert_eq!(cases.len(), 10, "every axis §4.7 enumerates has a row");
+        assert_eq!(
+            cases.len(),
+            12,
+            "every axis §4.7 enumerates has a row — 10 until 2026-10-15, then K-1 and \
+             K-2 (the channel proposal's two new proof members), which §4.7's check of \
+             the responder's proof now carries as well"
+        );
     }
 
     /// ⭐ **`C-8` / `X-4` — the initiator checks the responder `hello`'s
@@ -2960,8 +3384,13 @@ mod connect_refusal_order_tests {
         assert_eq!(HelloData::from_entity(&entity).unwrap().timestamp, n);
 
         // And the whole first frame is at the floor (§4.5a item 1a).
-        let frame =
-            build_responder_first_frame(&kp(2), &BINDING, &conn.own_hello()).expect("build");
+        let frame = build_responder_first_frame(
+            &kp(2),
+            &BINDING,
+            &conn.own_hello(),
+            crate::channel::CHANNEL_ECS,
+        )
+        .expect("build");
         assert_eq!(
             frame.root.entity_type, TYPE_HELLO,
             "§4.1: the root IS the hello"

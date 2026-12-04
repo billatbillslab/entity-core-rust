@@ -1712,6 +1712,7 @@ fn mint_owner_self_cap(
     });
 
     let token = entity_capability::CapabilityToken {
+        minted_under: None,
         grants,
         granter: entity_capability::Granter::Single(identity_hash),
         grantee: identity_hash,
@@ -2985,6 +2986,7 @@ impl PeerContext {
             .as_millis() as u64;
 
         let token = entity_capability::CapabilityToken {
+            minted_under: None,
             grants,
             granter: entity_capability::Granter::Single(identity_hash),
             grantee: identity_hash,

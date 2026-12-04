@@ -440,6 +440,7 @@ impl IdentityHandler {
         let grants = grants.to_vec();
         let _ = &author;
         let cap_token = CapabilityToken {
+            minted_under: None,
             grants,
             granter: Granter::Single(self.identity_hash),
             grantee: *controller_peer,

@@ -1239,6 +1239,7 @@ mod tests {
             allowances: None,
         };
         let cap = entity_capability::CapabilityToken {
+            minted_under: None,
             grants: vec![grant.clone()],
             granter: entity_capability::Granter::Single(entity_hash::Hash::zero()),
             grantee: entity_hash::Hash::zero(),
@@ -1309,6 +1310,7 @@ mod tests {
         let (granter_hash, granter_entity) = granter_in_included();
         let mut ctx = make_find_ctx(expr_data);
         ctx.caller_capability = Some(entity_capability::CapabilityToken {
+            minted_under: None,
             grants,
             granter: entity_capability::Granter::Single(granter_hash),
             grantee: entity_hash::Hash::zero(),
@@ -1326,6 +1328,7 @@ mod tests {
         // the ceiling admits everything and every row below measures the
         // PRINCIPAL half, which is what they are for.
         let own = entity_capability::CapabilityToken {
+            minted_under: None,
             grants: entity_capability::unrestricted_handler_scope(),
             granter: entity_capability::Granter::Single(entity_hash::Hash::zero()),
             grantee: entity_hash::Hash::zero(),

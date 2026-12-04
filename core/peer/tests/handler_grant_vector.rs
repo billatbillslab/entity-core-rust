@@ -169,6 +169,7 @@ fn rebind_grant(
 ) {
     let identity = shared.identity_hash;
     let token = CapabilityToken {
+        minted_under: None,
         grants,
         granter: Granter::Single(granter),
         grantee: identity,
@@ -274,6 +275,7 @@ async fn drive(row: Row) -> Answer {
 
     let covers = !matches!(row, Row::GrantMissingAndCallerUncovered);
     let cap = CapabilityToken {
+        minted_under: None,
         grants: vec![caller_grant(covers)],
         granter: Granter::Single(server_identity),
         grantee: client_identity,
@@ -302,6 +304,7 @@ async fn drive(row: Row) -> Answer {
         &extra,
         &request_id,
         &format!("/{}/{}", server_pid, PATTERN),
+        &server_pid,
         "get",
         &params,
         Some(&ResourceTarget {

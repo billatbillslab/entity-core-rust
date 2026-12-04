@@ -291,6 +291,7 @@ impl CapabilityHandler {
         // see it: `is_empty()` is a different predicate from *this is what we
         // signed*. Mint from the same value the checks ran against.
         let child = CapabilityToken {
+            minted_under: None,
             grants: requested_grants,
             granter: Granter::single(self.identity_hash),
             grantee: author,
@@ -316,6 +317,7 @@ impl CapabilityHandler {
         }
         if let Some((entry, form)) = policy.as_ref() {
             let policy_token = CapabilityToken {
+                minted_under: None,
                 grants: entry.grants.clone(),
                 granter: Granter::single(self.identity_hash),
                 grantee: self.identity_hash,
@@ -470,7 +472,7 @@ impl CapabilityHandler {
         let mut grants: Option<Vec<GrantEntry>> = None;
         let mut ttl_ms: Option<u64> = None;
         let mut expires_at: Option<u64> = None;
-        let mut parent: Option<entity_hash::Hash> = None;
+        let mut minted_under: Option<entity_hash::Hash> = None;
         for (k, v) in map {
             match k.as_text() {
                 Some("grants") => {
@@ -488,8 +490,11 @@ impl CapabilityHandler {
                 Some("expires_at") => {
                     expires_at = v.as_integer().and_then(|i| u64::try_from(i).ok());
                 }
-                Some("parent") => {
-                    parent = v
+                // ⛔ **B C-10: the entry's rule-3 link is `minted_under`.**
+                // `parent` is §5.5's chain link and a policy entry is never
+                // one, so the old spelling made one word mean two things.
+                Some("minted_under") => {
+                    minted_under = v
                         .as_bytes()
                         .and_then(|b| entity_hash::Hash::from_bytes(b).ok());
                 }
@@ -513,10 +518,11 @@ impl CapabilityHandler {
         // wider grant.** Emptying the grants instead makes the §6.2 step-3
         // ceiling zero, so a `request` under a dead entry can mint nothing.
         //
-        // ⚠ **The `parent` half is read from DURABLE state**, like the handler
-        // grant's: an entry's parent is the configurer's token, and resolving it
-        // from a request's view would let a caller carry a fresh copy of a
-        // revoked parent and re-animate a ceiling.
+        // ⚠ **The `minted_under` half is read from DURABLE state** (B C-10's
+        // name for the link), like the handler grant's: an entry's link names
+        // the configurer's token, and resolving it from a request's view would
+        // let a caller carry a fresh copy of a revoked one and re-animate a
+        // ceiling.
         let mut live = true;
         if let Some(exp) = expires_at {
             let verdict = entity_capability::capability_validity(
@@ -534,18 +540,19 @@ impl CapabilityHandler {
                 live = false;
             }
         }
-        if let Some(p) = parent {
+        if let Some(m) = minted_under {
             let view = LocalRevocationView {
                 local_peer_id: &self.local_peer_id,
                 content_store: self.content_store.as_ref(),
                 location_index: self.location_index.as_ref(),
             };
-            if self.content_store.get(&p).is_none() || entity_protocol::is_revoked(&p, &view) {
+            if self.content_store.get(&m).is_none() || entity_protocol::is_revoked(&m, &view) {
                 tracing::debug!(
                     path = %path,
-                    parent = %p,
-                    "policy entry's `parent` is revoked or unresolvable — it still \
-                     MATCHES and grants nothing (revision 15 ruling 1 / F98; S-15)"
+                    minted_under = %m,
+                    "policy entry's `minted_under` is revoked or unresolvable — it still \
+                     MATCHES and grants nothing (revision 15 ruling 1 / F98; S-15 rule 3, \
+                     B C-10)"
                 );
                 live = false;
             }
@@ -697,6 +704,7 @@ impl CapabilityHandler {
         }
 
         let child = CapabilityToken {
+            minted_under: None,
             grants: req.grants.clone(),
             granter: Granter::single(self.identity_hash),
             grantee: author,
@@ -846,7 +854,7 @@ impl CapabilityHandler {
         // ⚠ **The peer DROPS whatever `expires_at` or `parent` a caller puts on
         // the entry**, which is go's wording and is the point of *"the peer sets
         // it, the caller does not"*: an entry is no longer stored verbatim.
-        let (entry_expires_at, entry_parent) = match ctx.principal_capability.as_ref() {
+        let (entry_expires_at, entry_minted_under) = match ctx.principal_capability.as_ref() {
             Some(presented) => {
                 // Rule 1 — scope. The entry's grants ⊆ the presented
                 // capability's. The probe carries the expiry the entry will get,
@@ -855,6 +863,7 @@ impl CapabilityHandler {
                 // of scope.
                 if let Ok(Some(grants)) = decode_policy_grants(&ctx.params) {
                     let probe = CapabilityToken {
+                        minted_under: None,
                         grants,
                         granter: Granter::single(self.identity_hash),
                         grantee: ctx.author.unwrap_or(self.identity_hash),
@@ -896,17 +905,18 @@ impl CapabilityHandler {
             }
         };
 
-        // Re-author the entry with the peer's own `expires_at` and `parent`,
-        // dropping any the caller supplied.
-        let stored_entry = match stamp_policy_entry(&ctx.params, entry_expires_at, entry_parent) {
-            Ok(e) => e,
-            Err(msg) => {
-                return Ok(HandlerResult::error(
-                    STATUS_INTERNAL,
-                    error_entity("internal_error", &msg),
-                ));
-            }
-        };
+        // Re-author the entry with the peer's own `expires_at` and
+        // `minted_under` (B C-10), dropping any the caller supplied.
+        let stored_entry =
+            match stamp_policy_entry(&ctx.params, entry_expires_at, entry_minted_under) {
+                Ok(e) => e,
+                Err(msg) => {
+                    return Ok(HandlerResult::error(
+                        STATUS_INTERNAL,
+                        error_entity("internal_error", &msg),
+                    ));
+                }
+            };
 
         // ⛔ **S-10: `configure` PERSISTS THE PRESENTED CHAIN, for the same
         // reason `register` does `[MUST]`** (revision 14's S-10: *"a handler
@@ -1189,6 +1199,7 @@ impl CapabilityHandler {
         expires_at: Option<u64>,
     ) -> Result<HandlerResult, HandlerError> {
         let token = CapabilityToken {
+            minted_under: None,
             grants,
             granter: Granter::single(self.identity_hash),
             grantee,
@@ -2124,7 +2135,7 @@ mod tests;
 fn stamp_policy_entry(
     params: &Entity,
     expires_at: Option<u64>,
-    parent: Option<Hash>,
+    minted_under: Option<Hash>,
 ) -> Result<Entity, String> {
     let value: ciborium::Value = ciborium::from_reader(params.data.as_slice())
         .map_err(|e| format!("decode policy entry: {e}"))?;
@@ -2134,7 +2145,11 @@ fn stamp_policy_entry(
     let mut fields: Vec<(entity_ecf::Value, entity_ecf::Value)> = Vec::new();
     for (k, v) in existing {
         let Some(key) = k.as_text() else { continue };
-        if key == "expires_at" || key == "parent" {
+        // ⛔ **Both names are dropped, and `parent` is dropped because it has
+        // no meaning on this entity at all** (B C-10): a caller that wrote one
+        // would otherwise leave a field every reader now ignores, which is a
+        // ceiling nobody can see.
+        if key == "expires_at" || key == "parent" || key == "minted_under" {
             continue;
         }
         fields.push((entity_ecf::text(key), from_cbor_value(v)));
@@ -2145,10 +2160,10 @@ fn stamp_policy_entry(
             entity_ecf::Value::Integer(ciborium::value::Integer::from(exp)),
         ));
     }
-    if let Some(p) = parent {
+    if let Some(m) = minted_under {
         fields.push((
-            entity_ecf::text("parent"),
-            entity_ecf::Value::Bytes(p.to_bytes().to_vec()),
+            entity_ecf::text("minted_under"),
+            entity_ecf::Value::Bytes(m.to_bytes().to_vec()),
         ));
     }
     // ECF is deterministic — sorted keys, minimal integers, definite lengths —

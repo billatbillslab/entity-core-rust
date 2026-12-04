@@ -33,6 +33,7 @@ fn make_handler() -> (
 
 fn caller_cap_tree_get_all(local_pid: &str, identity_hash: Hash) -> CapabilityToken {
     CapabilityToken {
+        minted_under: None,
         grants: vec![GrantEntry {
             readable: true,
             handlers: PathScope::new(vec!["system/tree".into()]),
@@ -64,6 +65,7 @@ fn caller_cap_tree_get_all(local_pid: &str, identity_hash: Hash) -> CapabilityTo
 /// bound say so; rows that do not use this.**
 fn wide_caller_cap(identity_hash: Hash) -> CapabilityToken {
     CapabilityToken {
+        minted_under: None,
         grants: entity_capability::unrestricted_handler_scope(),
         granter: Granter::single(identity_hash),
         grantee: caller_author_hash(),
@@ -175,6 +177,7 @@ fn caller_author_hash() -> Hash {
 /// fixtures presented no resource at all and were green.
 fn revoke_authority(local_pid: &str, identity_hash: Hash, grantee: Hash) -> CapabilityToken {
     CapabilityToken {
+        minted_under: None,
         grants: vec![GrantEntry {
             readable: true,
             handlers: PathScope::new(vec!["system/capability".into()]),
@@ -205,6 +208,7 @@ fn revoke_authority(local_pid: &str, identity_hash: Hash, grantee: Hash) -> Capa
 /// which reads exactly like a capability problem.
 fn capability_serve_bound(local_pid: &str) -> entity_capability::ServeBound {
     let grant = CapabilityToken {
+        minted_under: None,
         grants: vec![GrantEntry {
             readable: true,
             handlers: PathScope::all(),
@@ -469,6 +473,7 @@ async fn delegate_rejects_remote_caller_with_501() {
     let (handler, _kp, identity_hash, pid, store) = make_handler();
     let remote_author = caller_author_hash();
     let parent_token = CapabilityToken {
+        minted_under: None,
         grants: vec![GrantEntry {
             readable: true,
             handlers: PathScope::new(vec!["system/tree".into()]),
@@ -518,6 +523,7 @@ async fn delegate_rejects_remote_caller_with_501() {
 
 fn caller_cap_tree_self(local_pid: &str, identity_hash: Hash) -> CapabilityToken {
     CapabilityToken {
+        minted_under: None,
         grants: vec![GrantEntry {
             readable: true,
             handlers: PathScope::new(vec!["system/tree".into()]),
@@ -546,6 +552,7 @@ async fn delegate_rejects_non_holder() {
     let (handler, _kp, identity_hash, pid, store) = make_handler();
     let other_grantee = Hash::compute("system/peer", &[7, 7, 7]);
     let parent_for_other = CapabilityToken {
+        minted_under: None,
         grants: vec![GrantEntry {
             readable: true,
             handlers: PathScope::new(vec!["system/tree".into()]),
@@ -802,6 +809,7 @@ async fn a_revoke_outside_the_callers_resources_is_denied() {
 
     // `revoke` on the handler, but `resources` naming somebody else's subtree.
     let narrow = CapabilityToken {
+        minted_under: None,
         grants: vec![GrantEntry {
             readable: true,
             handlers: PathScope::new(vec!["system/capability".into()]),
@@ -882,6 +890,7 @@ async fn a_revoke_inside_the_callers_resources_is_admitted() {
     // go's exact shape: handlers `system/capability`, resources the marker
     // subtree, operations **`revoke`** — not `put`.
     let authority = CapabilityToken {
+        minted_under: None,
         grants: vec![GrantEntry {
             readable: true,
             handlers: PathScope::new(vec!["system/capability".into()]),
@@ -944,6 +953,7 @@ async fn a_revoke_presenting_the_chain_binds_a_marker_with_no_lifetime() {
     store.put(kp.peer_entity().unwrap()).unwrap();
 
     let token = CapabilityToken {
+        minted_under: None,
         grants: vec![GrantEntry {
             readable: true,
             handlers: PathScope::new(vec!["system/tree".into()]),
@@ -1051,6 +1061,7 @@ async fn a_thousand_recordable_revokes_by_one_caller_are_all_accepted() {
     store.put(kp.peer_entity().unwrap()).unwrap();
 
     let base = CapabilityToken {
+        minted_under: None,
         grants: vec![GrantEntry {
             readable: true,
             handlers: PathScope::new(vec!["system/tree".into()]),
@@ -2476,6 +2487,7 @@ async fn minting_a_capability_with_an_unmatchable_scope_pattern_is_400_invalid_p
 async fn delegating_a_capability_with_an_unmatchable_scope_pattern_is_400_invalid_path() {
     let (handler, _kp, identity_hash, pid, store) = make_handler();
     let parent_token = CapabilityToken {
+        minted_under: None,
         grants: vec![GrantEntry {
             readable: true,
             handlers: PathScope::new(vec!["system/tree".into()]),
@@ -2841,7 +2853,8 @@ async fn s15_configure_beyond_the_callers_capability_is_refused() {
 }
 
 /// ⛔ **S-15 RULES 2 AND 3 AT `configure` — THE PEER SETS `expires_at` AND
-/// `parent`, AND DROPS WHAT THE CALLER SENT** (revision 14's §3.6 edit).
+/// `minted_under`, AND DROPS WHAT THE CALLER SENT** (revision 14's §3.6 edit;
+/// the field is `minted_under` per B C-10, ruled 2026-10-15).
 ///
 /// ⚠ **The dropping arm is the one that matters and it is easy to omit.**
 /// Storing the entry verbatim and *also* stamping it would leave a caller's
@@ -2856,7 +2869,10 @@ async fn s15_configure_stamps_the_entry_and_drops_the_callers_values() {
     presented.expires_at = Some(expiry);
     let presented_hash = presented.to_entity().unwrap().content_hash;
 
-    // The caller sends its OWN `expires_at` and `parent`, both bogus.
+    // The caller sends its OWN `expires_at`, `minted_under` **and** the
+    // retired `parent` spelling — all three bogus. The third arm is C-10's:
+    // `parent` has no meaning on a policy entry at all now, so an entry that
+    // kept one would carry a ceiling field every reader ignores.
     let liar = Hash::compute("system/capability/token", b"not-my-parent");
     let params = raw_grants_params(
         TYPE_CAP_POLICY_ENTRY,
@@ -2869,6 +2885,10 @@ async fn s15_configure_stamps_the_entry_and_drops_the_callers_values() {
             (
                 entity_ecf::text("expires_at"),
                 entity_ecf::Value::Integer(ciborium::value::Integer::from(9_999_999_999_999u64)),
+            ),
+            (
+                entity_ecf::text("minted_under"),
+                entity_ecf::Value::Bytes(liar.to_bytes().to_vec()),
             ),
             (
                 entity_ecf::text("parent"),
@@ -2910,10 +2930,16 @@ async fn s15_configure_stamps_the_entry_and_drops_the_callers_values() {
          caller's 9_999_999_999_999 is dropped — *the peer sets it, the caller does not*"
     );
     assert_eq!(
-        field("parent").and_then(|v| v.as_bytes().cloned()),
+        field("minted_under").and_then(|v| v.as_bytes().cloned()),
         Some(presented_hash.to_bytes().to_vec()),
-        "rule 3: `parent` is the presented capability's content hash, not the one the \
-         caller named"
+        "rule 3: `minted_under` is the presented capability's content hash, not the one \
+         the caller named (B C-10: `parent` keeps §5.5's meaning only)"
+    );
+    assert!(
+        field("parent").is_none(),
+        "B C-10: a policy entry carries NO `parent` — the caller's is dropped with its \
+         other two, and nothing writes one. An entry that kept it would carry a link \
+         every reader of this entity now ignores"
     );
 }
 

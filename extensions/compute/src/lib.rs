@@ -1301,6 +1301,7 @@ mod entity_native_tests {
 
     fn wildcard_grant() -> entity_capability::CapabilityToken {
         entity_capability::CapabilityToken {
+            minted_under: None,
             grants: entity_capability::wildcard_handler_grant(),
             granter: entity_capability::Granter::Single(Hash::compute("test", b"granter")),
             grantee: Hash::compute("test", b"grantee"),
@@ -1803,6 +1804,7 @@ mod entity_native_tests {
         };
         let token =
             |grants: Vec<entity_capability::GrantEntry>| entity_capability::CapabilityToken {
+                minted_under: None,
                 grants,
                 granter: entity_capability::Granter::Single(granter_hash),
                 grantee: Hash::compute("test", b"grantee"),
@@ -1915,6 +1917,7 @@ mod entity_native_tests {
         // Row 1 — a caller capability that is PRESENT and does not cover the
         // expression's impure reads. This is 3.34's own subject.
         let uncovering = entity_capability::CapabilityToken {
+            minted_under: None,
             grants: vec![entity_capability::GrantEntry {
                 readable: true,
                 handlers: entity_capability::PathScope::new(vec!["system/compute".into()]),
@@ -2007,6 +2010,7 @@ mod entity_native_tests {
         // Narrow capability: covers compute/eval on the expression but NOT
         // tree:get on "restricted/path" — eval-time check fails.
         let narrow_cap = entity_capability::CapabilityToken {
+            minted_under: None,
             grants: vec![entity_capability::GrantEntry {
                 readable: true,
                 handlers: entity_capability::PathScope::new(vec!["system/compute".into()]),

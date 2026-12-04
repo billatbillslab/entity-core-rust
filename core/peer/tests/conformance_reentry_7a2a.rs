@@ -116,6 +116,7 @@ fn rebind_dispatch_outbound_grant(
     };
     let identity = shared.identity_hash;
     let token = CapabilityToken {
+        minted_under: None,
         grants,
         granter: Granter::Single(identity),
         grantee: identity,
@@ -387,6 +388,7 @@ async fn dispatch_outbound_roundtrip_op(
         }),
     };
     let cap = CapabilityToken {
+        minted_under: None,
         grants: vec![GrantEntry {
             readable: true,
             handlers: PathScope::new(vec!["system/validate/echo".into()]),

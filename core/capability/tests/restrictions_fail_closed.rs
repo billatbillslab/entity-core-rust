@@ -72,6 +72,7 @@ fn constraint(key: &str) -> BTreeMap<String, ciborium::Value> {
 
 fn token(grants: Vec<GrantEntry>) -> CapabilityToken {
     CapabilityToken {
+        minted_under: None,
         grants,
         granter: Granter::Single(Hash::compute("system/peer", b"g")),
         grantee: Hash::compute("system/peer", b"e"),

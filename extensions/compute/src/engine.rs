@@ -709,6 +709,7 @@ mod tests {
         // no capability, so the §7.2 tree read mints `permission_denied` — both
         // would exercise the minted arm instead of the value-form one.
         let grant = entity_capability::CapabilityToken {
+            minted_under: None,
             grants: entity_capability::wildcard_handler_grant(),
             granter: entity_capability::Granter::Single(Hash::compute("test", b"granter")),
             grantee: Hash::compute("test", b"grantee"),

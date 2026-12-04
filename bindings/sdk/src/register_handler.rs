@@ -490,6 +490,7 @@ fn write_handler_grant(
         .as_millis() as u64;
 
     let cap_token = CapabilityToken {
+        minted_under: None,
         grants: scope,
         granter: entity_capability::Granter::Single(identity_hash),
         grantee: identity_hash, // self-grant

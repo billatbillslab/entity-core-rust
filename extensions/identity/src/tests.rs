@@ -905,6 +905,7 @@ async fn s15_controller_grants_beyond_the_callers_capability_is_refused() {
 
     // …while holding only `identity:configure` on this peer's own config path.
     let narrow = entity_capability::CapabilityToken {
+        minted_under: None,
         grants: vec![entity_capability::GrantEntry {
             readable: true,
             handlers: entity_capability::PathScope::new(vec!["system/identity".into()]),

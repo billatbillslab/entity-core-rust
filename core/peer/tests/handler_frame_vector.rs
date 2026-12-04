@@ -210,6 +210,7 @@ async fn drive(row: Row) -> Result<Vec<String>, u32> {
         )],
     };
     let cap = CapabilityToken {
+        minted_under: None,
         grants,
         granter: Granter::Single(server_identity),
         grantee: client_identity,
@@ -242,6 +243,7 @@ async fn drive(row: Row) -> Result<Vec<String>, u32> {
         &extra,
         &request_id,
         &format!("/{}/system/query", server_pid),
+        &server_pid,
         "find",
         &params,
         None,

@@ -31,6 +31,7 @@ fn test_ctx() -> (HashMap<Hash, Entity>, String) {
 /// testing capability behavior (the §7.2 check requires SOME cap).
 fn wildcard_test_cap() -> entity_capability::CapabilityToken {
     entity_capability::CapabilityToken {
+        minted_under: None,
         grants: entity_capability::wildcard_handler_grant(),
         granter: entity_capability::Granter::Single(Hash::compute("test", b"granter")),
         grantee: Hash::compute("test", b"grantee"),
@@ -2154,6 +2155,7 @@ fn test_resolve_relative_path_helper() {
 /// Build a capability with a single grant: tree GET on the given path scope.
 fn cap_with_tree_read(scope: Vec<&str>) -> entity_capability::CapabilityToken {
     entity_capability::CapabilityToken {
+        minted_under: None,
         grants: vec![entity_capability::GrantEntry {
             readable: true,
             handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
@@ -2420,6 +2422,7 @@ fn test_apply_capability_field_dual_check_denies_outside_handler_grant() {
     // level (the v3.10 fix — pre-fix, resource was passed null and the check
     // would silently pass).
     let handler_grant = entity_capability::CapabilityToken {
+        minted_under: None,
         grants: vec![entity_capability::GrantEntry {
             readable: true,
             handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),

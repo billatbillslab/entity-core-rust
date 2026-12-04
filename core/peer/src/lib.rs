@@ -3363,6 +3363,7 @@ fn create_handler_grant(
         .as_millis() as u64;
 
     let cap_token = entity_capability::CapabilityToken {
+        minted_under: None,
         grants: scope,
         granter: entity_capability::Granter::Single(identity_hash),
         grantee: identity_hash, // self-grant
@@ -4772,6 +4773,7 @@ mod tests {
 
         // The deputy's grant: everything, but only over `app/*`.
         let deputy_grant = CapabilityToken {
+            minted_under: None,
             grants: vec![GrantEntry {
                 readable: true,
                 handlers: PathScope::new(vec!["*".into()]),
@@ -4880,6 +4882,39 @@ mod tests {
     /// precisely the shape that let the defect ship, so the row asserts on the
     /// decoded `code` key and the test carries a short timeout rather than
     /// waiting out the default.
+    ///
+    /// ---
+    ///
+    /// ⛔ **RE-TAKEN AT CARRIED-REQUEST DRAFT 6, AND THE INSTRUMENT IS THE PART
+    /// THAT CHANGED.** DRAFT 6 gives a mis-keyed `included` entry **no
+    /// `request`** — the refusal names nothing and so **ends nothing** — because
+    /// that shape is one an on-path party can make from an honest request
+    /// (F120). The peer's obligation is unchanged and still exactly what this
+    /// row exists for: *answer, coded, connection up.* What changed is that a
+    /// **caller may no longer observe it by awaiting its own request**, since
+    /// §3a now requires the caller to discard it.
+    ///
+    /// ⚠ **So the old instrument began measuring the new rule and reading it as
+    /// the old defect.** `dispatch_raw(..).await` timed out, and the timeout's
+    /// own message said *"a timeout here is the silent-drop defect"* — which was
+    /// true when it was written and is now a false negative: the frame **was**
+    /// sent, coded correctly, and discarded by a conformant caller. A row whose
+    /// failure message asserts the wrong diagnosis is worse than no row, so it is
+    /// re-taken rather than ported or deleted.
+    ///
+    /// ⭐ **The replacement observes §3a's own counter**, which the spec asks a
+    /// caller to keep for precisely this purpose: *"A caller SHOULD count the
+    /// responses it discards. It is the only sign that someone on the path is
+    /// writing them."* A discard counter that moves from 0 to 1 is proof the peer
+    /// **answered** — the frame arrived, parsed as an EXECUTE_RESPONSE, verified
+    /// under the peer's identity key and was rejected only for naming nothing —
+    /// and the still-outstanding request is proof the caller **did not honour
+    /// it**. One instrument, both halves, and no reliance on a code path that
+    /// §3a deletes.
+    ///
+    /// ⚠ The `code` assertion moves to the raw-frame rows in
+    /// `preadmission_refusal_vector.rs`, which read the frame off the socket and
+    /// are the only instrument that can still see a no-name refusal's body.
     #[tokio::test]
     async fn a_miskeyed_included_map_is_answered_with_a_coded_400_not_dropped() {
         use remote::RemoteEndpoint as _;
@@ -4931,6 +4966,7 @@ mod tests {
             &std::collections::HashMap::new(),
             &request_id,
             &format!("/{}/system/tree", server_pid),
+            server_pid.as_str(),
             "get",
             &params,
             None,
@@ -4961,36 +4997,38 @@ mod tests {
         // it is why this test builds the map rather than calling `include`.
         let frame = entity_wire::encode_envelope(&miskeyed);
 
-        let resp = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+        assert_eq!(
+            remote.discarded_responses(),
+            0,
+            "row 1 precondition: nothing has been discarded on this connection yet, \
+             so the delta below is attributable to this frame alone"
+        );
+
+        // ⛔ **Row 1, re-taken: the peer ANSWERS, and the caller DISCARDS.** The
+        // await is expected to time out now — that is §3a working — so the
+        // timeout is the *control flow*, not the failure, and the assertion is on
+        // the discard counter either side of it.
+        let awaited = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
             remote.dispatch_raw(request_id.clone(), frame),
         )
-        .await
-        .expect(
-            "row 1: the peer must ANSWER a mis-keyed envelope — a timeout here is \
-             the silent-drop defect, which is fail-closed and unobservable",
-        )
-        .expect("row 1: the answer must be a response, not a transport error");
-
-        assert_eq!(
-            resp.status, 400,
-            "row 1: §5.2a's decode-boundary corollary answers 400"
+        .await;
+        assert!(
+            awaited.is_err(),
+            "row 1: a mis-keyed envelope's refusal names NOTHING (DRAFT 6 §3a), so it \
+             must NOT end this wait. Ending it is F120: the shape is one an on-path \
+             party can forge from an honest request, and honouring it hands them a \
+             denial for a request that ran"
         );
-        // The decoded `code` KEY, never a substring of the body — a code is
-        // `(status, field, spelling)` and a byte scan measures only the last.
-        let val: ciborium::Value =
-            ciborium::from_reader(resp.result.data.as_slice()).expect("error body decodes");
-        let code = val
-            .as_map()
-            .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("code")))
-            .and_then(|(_, v)| v.as_text())
-            .map(String::from);
         assert_eq!(
-            code.as_deref(),
-            Some("hash_mismatch"),
-            "row 1: §5.2a names this code — `EXTENSION-CONTENT` §6.3 and \
-             `EXTENSION-TREE` Appendix A already define the same code for the \
-             same condition"
+            remote.discarded_responses(),
+            1,
+            "row 1: the peer must ANSWER a mis-keyed envelope. A discard counted here \
+             is the proof — the frame arrived, parsed as an EXECUTE_RESPONSE, verified \
+             under the peer's identity key, and was rejected ONLY for naming nothing. \
+             **Zero here is the silent-drop defect** (the bare `continue`), which is \
+             fail-closed and otherwise unobservable; this counter is what §3a asks a \
+             caller to keep so that it is observable at all"
         );
 
         // CONTROL — the connection is still usable. Without this row, "refuses
@@ -5350,6 +5388,7 @@ mod tests {
         let foreign = Keypair::from_seed([7u8; 32]).peer_id().to_string();
 
         let token = |grants: Vec<GrantEntry>| CapabilityToken {
+            minted_under: None,
             grants,
             granter: Granter::Single(identity),
             grantee: identity,
@@ -5684,6 +5723,7 @@ mod tests {
         let foreign = entity_hash::Hash::compute("test", b"foreign-peer");
         assert_ne!(foreign, local_identity);
         let foreign_token = entity_capability::CapabilityToken {
+            minted_under: None,
             grants: entity_capability::wildcard_handler_grant(),
             granter: entity_capability::Granter::Single(foreign),
             grantee: foreign,
@@ -5916,6 +5956,7 @@ mod tests {
         // signature-verification step passes — we want the temporal check
         // to be the gating failure, not the sig check.
         let expired_token = entity_capability::CapabilityToken {
+            minted_under: None,
             grants: entity_capability::wildcard_handler_grant(),
             granter: entity_capability::Granter::Single(local_identity),
             grantee: local_identity,
@@ -6102,6 +6143,7 @@ mod tests {
         register_compute_handler(&peer, "app/echo", full_internal_scope("app/echo")).await;
 
         let future_token = entity_capability::CapabilityToken {
+            minted_under: None,
             grants: entity_capability::wildcard_handler_grant(),
             granter: entity_capability::Granter::Single(local_identity),
             grantee: local_identity,
@@ -7990,6 +8032,7 @@ mod tests {
             &std::collections::HashMap::new(),
             "mp2-req",
             &format!("/{}/system/tree", c_pid),
+            c_pid.as_str(),
             "put",
             &put_params,
             Some(&resource),
@@ -8070,16 +8113,34 @@ mod tests {
             "expected live terminal delivery, got status={status:?}"
         );
 
-        // The raw-frame inner landed at C's tree, byte-identical to the source.
-        let got = c
-            .tree()
-            .get(&delivery_path)
-            .expect("payload should be present at C's tree after relay delivery");
-        assert_eq!(
-            got.content_hash, payload.content_hash,
-            "payload content_hash must match the source byte-for-byte (raw-frame)"
+        // ⛔ **§4.2a REFUSES THE DELIVERY, and that is now the conformant
+        // outcome.** B wrote A's envelope verbatim onto its own session to C, so
+        // the frame C sees carries `author = A` on a session whose authenticated
+        // peer is B — `401 not_session_author`, and the payload never binds.
+        //
+        // This assertion is the **inverse of what it was**, and the inversion is
+        // the finding: see `docs/SPEC-AMBIGUITIES.md`, RELAY §3.1.1, resolved
+        // 2026-10-15. RELAY v1.6 makes the terminal hop a `system/inbox:receive`
+        // the **relay** authors, admitted by `EXTENSION-INBOX` §3.2a — which is
+        // **unbuilt here**, so this peer cannot complete a terminal delivery to
+        // any conformant destination, its own included (`R-RELAY-TERM-1`).
+        //
+        // ⚠ **It is asserted rather than `#[ignore]`d on purpose.** A skip counts
+        // as a failure in this ecosystem and, worse, reads as "not measured"
+        // when the truth is "measured, and the delivery does not happen." The row
+        // reddens the day the conformant terminal hop lands — which is exactly
+        // when somebody should be reading this comment.
+        assert!(
+            c.tree().get(&delivery_path).is_none(),
+            "§4.2a: a frame authored by A on B's session is `401 not_session_author`, so \
+             the raw-frame terminal hop binds nothing at C. If this now FAILS, the \
+             conformant RELAY v1.6 terminal hop has landed and this row owes its \
+             original byte-identity assertions back — restore them from git history \
+             rather than rewriting them"
         );
-        assert_eq!(got.entity_type, "test/relay-mp2-payload");
+        // The source payload is unchanged and still the thing that was *meant* to
+        // arrive; kept so the fixture's subject survives the inversion.
+        assert_eq!(payload.entity_type, "test/relay-mp2-payload");
 
         c_handle.abort();
         b_handle.abort();
@@ -8232,6 +8293,7 @@ mod tests {
             &std::collections::HashMap::new(),
             "srcr-req",
             &format!("/{}/system/tree", d_pid),
+            d_pid.as_str(),
             "put",
             &put_params,
             Some(&resource),
@@ -8291,18 +8353,28 @@ mod tests {
         // Allow the B→C→D chain to complete (each hop is its own dispatch).
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
 
-        // The raw-frame inner landed at D's tree, byte-identical to the source —
-        // proving opacity held across both the intermediate (B→C) and terminal
-        // (C→D) hops.
-        let got = d
-            .tree()
-            .get(&delivery_path)
-            .expect("payload should be present at D's tree after 3-hop relay delivery");
-        assert_eq!(
-            got.content_hash, payload.content_hash,
-            "payload content_hash must match the source byte-for-byte across 2 relay hops"
+        // ⛔ **The ROUTING still works and the TERMINAL DELIVERY does not**, and
+        // separating those two is the whole value of keeping this row.
+        //
+        // B's `:forward` answered `200` above — the intermediate hop popped the
+        // route head and forwarded to C exactly as §3.1.1 asks, so source
+        // routing, TTL and inner opacity are all still measured by this test.
+        // What no longer happens is the last step: C writes A's envelope onto
+        // its own session to D, and §4.2a refuses it `401 not_session_author`.
+        //
+        // Inverted 2026-10-15 for the same reason as
+        // `test_relay_terminal_raw_frame_delivery`; see
+        // `docs/SPEC-AMBIGUITIES.md` (RELAY §3.1.1, resolved) and
+        // `R-RELAY-TERM-1`. RELAY v1.6's relay-authored `system/inbox:receive`
+        // plus `EXTENSION-INBOX` §3.2a carried admission is the owed build.
+        assert!(
+            d.tree().get(&delivery_path).is_none(),
+            "§4.2a: C's terminal hop writes A's envelope onto C's session to D, which is \
+             `401 not_session_author`. The two ROUTING hops above are what this row still \
+             measures. If this FAILS, the conformant terminal hop has landed and the \
+             byte-identity assertions are owed back from git history"
         );
-        assert_eq!(got.entity_type, "test/relay-srcr-payload");
+        assert_eq!(payload.entity_type, "test/relay-srcr-payload");
 
         d_handle.abort();
         c_handle.abort();
@@ -9831,6 +9903,7 @@ mod tests {
             &HashMap::new(),
             "q1-phase2-req",
             &format!("entity://{}/system/tree", local_pid),
+            local_pid.as_str(),
             "get",
             &params,
             Some(&resource),
@@ -10178,6 +10251,14 @@ mod tests {
                 &std::collections::HashMap::new(),
                 rid,
                 &uri,
+                // ⚠ **Pinned to US, not derived from `uri`** — this test's
+                // whole design is that "the only variable [is] the uri's peer
+                // segment". An audience read off the address would make the
+                // foreign-uri rows carry a foreign audience too, and §6.5 rung
+                // 3 would answer them before rung 2 ever ran: the test would
+                // still be green and would no longer measure the §1.4 gate it
+                // is named for.
+                local_pid.as_str(),
                 "get",
                 &params,
                 Some(&resource),
@@ -10392,6 +10473,7 @@ mod tests {
                     entity_hash::HASH_ALGORITHM_SHA256,
                 ),
                 &entity_protocol::default_advertised_key_types(),
+                entity_protocol::channel::CHANNEL_ECS,
             )
             .expect("a well-formed authenticate over a foreign binding");
             assert_eq!(
@@ -10437,6 +10519,7 @@ mod tests {
                     entity_hash::HASH_ALGORITHM_SHA256,
                 ),
                 &entity_protocol::default_advertised_key_types(),
+                entity_protocol::channel::CHANNEL_ECS,
             )
             .expect("authenticate");
             let mut conn = entity_protocol::Connection::new(shared.keypair.peer_id());
@@ -10572,6 +10655,7 @@ mod tests {
                 &entity_protocol::default_advertised_protocols(),
                 &entity_protocol::default_advertised_hash_formats(fmt),
                 &entity_protocol::default_advertised_key_types(),
+                entity_protocol::channel::CHANNEL_ECS,
             )
             .expect("authenticate")
         };
@@ -11008,6 +11092,7 @@ mod tests {
             &entity_protocol::default_advertised_protocols(),
             &entity_protocol::default_advertised_hash_formats(fmt),
             &entity_protocol::default_advertised_key_types(),
+            entity_protocol::channel::CHANNEL_ECS,
         )
         .expect("a well-formed authenticate");
         let auth_response = round_trip(&mut dialed, authenticate.clone()).await;
@@ -11198,6 +11283,7 @@ mod tests {
                     .collect::<Vec<String>>(),
                 &entity_protocol::default_advertised_hash_formats(fmt),
                 &entity_protocol::default_advertised_key_types(),
+                entity_protocol::channel::CHANNEL_ECS,
             )
             .expect("authenticate")
         };
@@ -12477,6 +12563,7 @@ mod tests {
             &entity_protocol::default_advertised_protocols(),
             &entity_protocol::default_advertised_hash_formats(fmt),
             &entity_protocol::default_advertised_key_types(),
+            entity_protocol::channel::CHANNEL_ECS,
         )
         .expect("authenticate");
         write_frame(&mut client.writer, &entity_wire::encode_envelope(&auth))
@@ -12661,6 +12748,7 @@ mod tests {
             &entity_protocol::default_advertised_protocols(),
             &entity_protocol::default_advertised_hash_formats(fmt),
             &entity_protocol::default_advertised_key_types(),
+            entity_protocol::channel::CHANNEL_ECS,
         )
         .expect("authenticate");
         write_frame(&mut client.writer, &entity_wire::encode_envelope(&auth))

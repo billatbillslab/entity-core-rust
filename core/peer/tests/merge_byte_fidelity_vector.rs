@@ -108,9 +108,18 @@
 //! What the row still proves, and why it is kept rather than deleted: the
 //! cross-peer extract→merge pipeline carries bytes, bindings and statuses
 //! end-to-end across two sockets. And the two retired fixtures are now **refusal
-//! vectors** in this same file — `NON_CANONICAL` and `UNDEFINED` — which is
+//! vectors** — `NON_CANONICAL` and `UNDEFINED`, now with the unassigned simple
+//! value beside them in `preadmission_refusal_vector.rs`'s
+//! `the_three_non_canonical_shapes_are_refused_non_canonical_ecf` — which is
 //! strictly more conformance signal than either ever gave as a fidelity
 //! fixture.
+//!
+//! ⚠ **They moved out of this file at carried-request DRAFT 6.** A non-canonical
+//! envelope is F118's shape, refused with **no `request`**, and a refusal naming
+//! nothing ends nothing — so a conformant caller discards it and its body cannot
+//! be read through any caller API. Driven from here they became timeouts whose
+//! own message claimed a dropped frame. The canonical CONTROL stays here, where
+//! admitted byte fidelity is the subject.
 //!
 //! # What this says about the cohort's coverage
 //!
@@ -142,35 +151,25 @@ use std::sync::Arc;
 /// it no longer has.
 const CANONICAL_FIDELITY_DATA: [u8; 6] = [0xa1, 0x61, 0x76, 0xf9, 0x3c, 0x00];
 
-/// The pre-`0.8.3.23` fixture, kept as the **negative** control: `{"v": 1}`
-/// with the `1` written non-minimally. It is no longer a byte-fidelity
-/// fixture — it is a non-canonical frame, and §1.11 refuses it at admission.
-const NON_CANONICAL: [u8; 5] = [0xa1, 0x61, 0x76, 0x18, 0x01];
+// ⛔ **The three non-canonical fixtures MOVED to
+// `preadmission_refusal_vector.rs` at carried-request DRAFT 6** — `{"v": 1}`
+// non-minimal (`0.8.3.23`), `{"v": undefined}` (`0xF7`) and
+// `{"v": <unassigned simple>}` (`0xE0`), the last two being ECF 1.11's P-6 pair
+// that go measured against our live peer: one admitted `200`, the other
+// answered nothing at all for 20 seconds.
+//
+// They are refusal vectors, not fidelity fixtures, and a refusal that names no
+// `request` (F118) is discarded by a conformant caller — so they cannot be
+// driven through this file's `execute` helper any more. Their rows, both
+// assertions each, are
+// `the_three_non_canonical_shapes_are_refused_non_canonical_ecf`.
+//
+// ⚠ **One note worth keeping about the third.** Its silent drop was DOWNSTREAM
+// of an admission gap, not a hole in the §4.11 path: the walker admitted `0xE0`
+// (its major-7 arm passed every `ai 0..=23`), so the frame reached dispatch and
+// something past admission failed without answering. Closed at the boundary,
+// where the refusal path is the one that already always answers.
 
-/// `{"v": undefined}` — **this vector's own former fixture, now a refusal
-/// vector**, and the second negative control beside [`NON_CANONICAL`].
-///
-/// ECF 1.11 (`0.8.3.24`, P-6) makes `undefined` not-an-ECF-value, so the bytes
-/// that used to be the only thing giving this file teeth are now the input a
-/// conformant peer must refuse `400 non_canonical_ecf`. `entity-core-go`
-/// measured our live peer **admitting it, 200** (`merge_p6_undefined_refused`),
-/// so this is the wire row for that red — asserted here rather than only in
-/// `core/wire`'s unit sweep, because the unit sweep is a floor under a vector
-/// and this file is the standing proof of that distinction.
-const UNDEFINED: [u8; 4] = [0xa1, 0x61, 0x76, 0xf7];
-
-/// `{"v": <unassigned simple E0>}` — go's other P-6 input, and the one that got
-/// **no response at all**: a 20-second timeout while our peer kept serving
-/// (`merge_p6_unassigned_simple_refused`). §4.11 owes a coded frame.
-///
-/// ⚠ **The silent drop was DOWNSTREAM of an admission gap, not a hole in the
-/// §4.11 path.** The walker admitted `0xE0` (its major-7 arm passed every
-/// `ai 0..=23`), so the frame reached dispatch and something past admission
-/// failed without answering. It is closed at the boundary now, where the
-/// refusal path is the one that already always answers — and `execute`'s own
-/// `expect` (*"the peer must ANSWER — a timeout here is a dropped frame, not a
-/// refusal"*) is what fails if that ever stops being true.
-const UNASSIGNED_SIMPLE: [u8; 4] = [0xa1, 0x61, 0x76, 0xe0];
 const SEED_TYPE: &str = "test/noncanon";
 
 fn sign(kp: &Keypair, signer: entity_hash::Hash, target: entity_hash::Hash) -> Entity {
@@ -253,6 +252,7 @@ async fn execute(
     let request_id = request_id.to_string();
     let client_identity = client.peer_entity().expect("client identity").content_hash;
     let cap = CapabilityToken {
+        minted_under: None,
         grants: vec![wide_grant()],
         granter: Granter::Single(server.identity),
         grantee: client_identity,
@@ -274,6 +274,7 @@ async fn execute(
         &extra,
         &request_id,
         uri,
+        server.kp.peer_id().as_str(),
         operation,
         params,
         resource,
@@ -282,6 +283,12 @@ async fn execute(
     )
     .expect("build execute");
 
+    // ⚠ **This helper serves ADMITTED requests only, and that is now a real
+    // boundary.** A frame §3a cannot name — a non-canonical envelope is F118's
+    // shape — is answered by the peer but **discarded by a conformant caller**,
+    // so its refusal is unreachable from here and its code cannot be read
+    // through a `RemoteConnection` at all. Those rows live in
+    // `preadmission_refusal_vector.rs`, which reads the frame off the socket.
     let resp = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         endpoint.dispatch_raw(request_id.clone(), entity_wire::encode_envelope(&envelope)),
@@ -545,62 +552,24 @@ async fn a_non_canonical_params_frame_is_refused_non_canonical_ecf() {
     // ⛔ And the non-canonical twins: refused, with the code that names the
     // caller's remedy.
     //
-    // Three inputs, three spec revisions, one class. `NON_CANONICAL` is
-    // `0.8.3.23`'s; `UNDEFINED` and `UNASSIGNED_SIMPLE` are ECF 1.11's (P-6)
-    // and are the two go measured against our live peer — one admitted `200`,
-    // the other answered **nothing at all** for 20 seconds. Driven through the
-    // same `execute` helper, whose own `expect` fails on a timeout, so a
-    // regression to the silent drop reddens here rather than hanging.
-    for (label, data, why) in [
-        (
-            "non-minimal integer",
-            NON_CANONICAL.to_vec(),
-            "a member of §9.2's class since 0.8.3.23 — NOT `invalid_request`, which \
-             would tell an honest caller its frame is broken when its encoder is",
-        ),
-        (
-            "undefined",
-            UNDEFINED.to_vec(),
-            "ECF 1.11: `undefined` is not an ECF value; go measured this peer ADMITTING \
-             it with 200 (`merge_p6_undefined_refused`)",
-        ),
-        (
-            "unassigned simple value",
-            UNASSIGNED_SIMPLE.to_vec(),
-            "ECF 1.11: every simple value but false/true/null is non-ECF. go got NO \
-             RESPONSE for this one (`merge_p6_unassigned_simple_refused`) — a \
-             pre-admission refusal owes a coded frame (§4.11)",
-        ),
-    ] {
-        let bad_params = Entity::new(SEED_TYPE, data).expect("params entity");
-        let (status, result) = execute(
-            &ep,
-            &client,
-            &server,
-            &format!("noncanon-probe-{label}"),
-            &format!("/{}/system/tree", server.pid),
-            "get",
-            &bad_params,
-            Some(&ResourceTarget {
-                targets: vec![format!("/{}/nothing/here", server.pid)],
-                exclude: vec![],
-            }),
-            &auth,
-        )
-        .await;
-
-        assert_eq!(
-            status,
-            400,
-            "{label}: refused at admission — {why}. Got {status} {}",
-            error_code(&result)
-        );
-        assert_eq!(
-            error_code(&result),
-            "non_canonical_ecf",
-            "{label}: the code names the caller's remedy (§4.7) — {why}"
-        );
-    }
+    // ⛔ **THE THREE REFUSAL SHAPES MOVED TO `preadmission_refusal_vector.rs`
+    // AT CARRIED-REQUEST DRAFT 6** — see
+    // `the_three_non_canonical_shapes_are_refused_non_canonical_ecf` there.
+    //
+    // Not dropped, and not weakened: all three shapes, both assertions (the
+    // `400` and the `non_canonical_ecf` spelling), and the control above are
+    // intact. **What changed is that they are no longer reachable from here.** A
+    // non-canonical envelope is F118's shape, refused with **no `request`**, and
+    // *"a refusal with no `request` ends nothing"* — so a conformant caller
+    // discards it and the `execute` helper above can never see its body. Read
+    // off a `RemoteConnection`, the three rows became timeouts whose own message
+    // claimed a dropped frame.
+    //
+    // ⚠ **The CONTROL stays here**, because it is an admitted request and this
+    // is the file whose subject is admitted byte fidelity. The pairing is the
+    // point: this file proves `{"v": 1}` minimally encoded is served, and the
+    // refusal file proves its three non-canonical twins are refused with the
+    // code that names the remedy.
 
     server.task.abort();
 }

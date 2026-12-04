@@ -173,6 +173,17 @@ pub fn verify_request(
     envelope: &Envelope,
     local: &LocalPeer<'_>,
 ) -> Result<VerifiedRequest, ProtocolError> {
+    verify_request_judging(envelope, local, None)
+}
+
+/// [`verify_request`] with the author's-deadline step at §5.2's position
+/// (F110). `deadline` is `None` for every caller that does not judge one — see
+/// [`VerifyContext::author_deadline`].
+pub fn verify_request_judging(
+    envelope: &Envelope,
+    local: &LocalPeer<'_>,
+    deadline: Option<&entity_capability::Clocks>,
+) -> Result<VerifiedRequest, ProtocolError> {
     let execute = &envelope.root;
 
     // 1. V7 §1.2 v7.66 format-code dispatch precedes hash validation.
@@ -318,6 +329,26 @@ pub fn verify_request(
         }
         other => other,
     })?;
+
+    // ── §5.2, THE AUTHOR'S DEADLINE — after the signature, before the chain ──
+    //
+    // ⛔ **The position is the rule `[MUST]`** (carried-request DRAFT 3 §3,
+    // F110; go and keystone's spike placed two steps differently before it was
+    // ruled). Judged by §5.5's one validity predicate, whatever carried the
+    // request.
+    //
+    // ⚠ **A row that proves the check RUNS does not prove where it runs**, so
+    // the gate for this is a pair of two-dimension inputs: expired + forged is
+    // `401`, and expired + outside its capability is `403 request_expired`.
+    // Those are go's `session_order_*` rows.
+    if let Some(clocks) = deadline {
+        let fields = decode_execute_fields(&execute.data)?;
+        if let Some((_status, _code, message)) =
+            crate::carried::deadline_refusal(fields.expires_at, clocks)
+        {
+            return Err(ProtocolError::RequestExpired(message));
+        }
+    }
 
     // ⛔ **S-7 CASE (b) IS DELETED — revision 12 withdrew it, with its
     // carriage** (`entity-core-protocol` `d46f852`). Revision 14 §0.4 gives the
@@ -548,11 +579,37 @@ pub fn chain_validity(
 #[derive(Debug, Clone, Copy)]
 pub struct VerifyContext<'a> {
     pub local: LocalPeer<'a>,
+    /// ⛔ **THE AUTHOR'S DEADLINE STEP, and it lives inside verification
+    /// because its POSITION is the rule** (carried-request DRAFT 3 §3, F110).
+    ///
+    /// `Some(clocks)` runs it immediately after the signature step and before
+    /// the chain: *"`expires_at` is the author's only once the signature says
+    /// the author wrote it"*, so a request both forged and expired is a forgery
+    /// first (`401`), and an expired request outside its capability is
+    /// `403 request_expired` rather than `403 capability_denied`.
+    ///
+    /// ⚠ **`None` means *this caller judges no deadline*, and the only callers
+    /// that set it are the WIRE boundaries.** An in-process dispatch builds its
+    /// own requests; a step placed where it cannot be reached is the defect
+    /// this file already records once (S-7 case (b)), so the field says which
+    /// callers run it rather than leaving it to a `connState != nil` read far
+    /// from here.
+    pub author_deadline: Option<entity_capability::Clocks>,
 }
 
 impl<'a> VerifyContext<'a> {
     pub fn new(local: LocalPeer<'a>) -> Self {
-        Self { local }
+        Self {
+            local,
+            author_deadline: None,
+        }
+    }
+
+    /// Judge `expires_at` at §5.2's position, against `clocks` (§5.5's one
+    /// validity predicate, with the peer's own `F` and `S`).
+    pub fn with_author_deadline(mut self, clocks: entity_capability::Clocks) -> Self {
+        self.author_deadline = Some(clocks);
+        self
     }
 }
 
@@ -595,7 +652,7 @@ pub fn verify_request_staged(
     envelope: &Envelope,
     ctx: &VerifyContext<'_>,
 ) -> Result<(VerifiedRequest, PendingChecks), ProtocolError> {
-    let verified = verify_request(envelope, &ctx.local)?;
+    let verified = verify_request_judging(envelope, &ctx.local, ctx.author_deadline.as_ref())?;
     let capability_hash = verified.capability_hash;
     let validity = chain_validity(&capability_hash, &envelope.included);
     Ok((
@@ -1331,6 +1388,45 @@ pub fn verify_capability_chain_structure(
         }
     }
 
+    // ⛔ **2-C10. A PRESENTED CAPABILITY THAT CARRIES `minted_under` IS
+    //    REFUSED `403 capability_denied` `[MUST]`** (B C-10, ruled 2026-10-15;
+    //    §5.2 step 3, one new row in §5.2a).
+    //
+    //    `minted_under` marks a grant this peer minted **because a caller
+    //    asked** — the handler's own dispatch authority, whose grantee is the
+    //    peer itself. Such a grant is never a bearer credential, so (b)'s rule
+    //    (*a stored grant is never presented*) becomes a property any verifier
+    //    can read off the field and check.
+    //
+    // ⚠ **The rename alone fails OPEN, and this is the half that closes it.**
+    //    Before C-10, a stored grant presented as a `deliver_token` was
+    //    chain-walked across `parent` and failed linkage — the path failed
+    //    closed by accident. Rename the field and the walker sees no link at
+    //    all, so the same grant, signed by this peer, verifies as a **root**
+    //    token and the registering token is never consulted.
+    //
+    // ⚠ **EVERY LINK, not the leaf alone** (C-10 DRAFT 4, go's first reading,
+    //    confirmed by arch): *"a stored grant reached as an ancestor is still
+    //    presented, and (b) says it never is."* `chain` is the whole presented
+    //    chain, leaf-to-root, which is why the check is a loop and not a test on
+    //    `capability_hash`.
+    for (entity, fields) in chain.iter() {
+        if let Some(m) = fields.minted_under {
+            tracing::warn!(
+                link = %entity.content_hash,
+                minted_under = %m,
+                "presented capability carries `minted_under` — a grant minted at a \
+                 caller's request is never presented (B C-10)"
+            );
+            return Err(ProtocolError::CapabilityInvalid(format!(
+                "capability {} carries `minted_under`: a grant minted at a caller's \
+                 request is the handler's own dispatch authority, its grantee this peer, \
+                 and is never presented (B C-10; §5.2 step 3)",
+                entity.content_hash
+            )));
+        }
+    }
+
     // 2a. Per-link grantee resolution (PROPOSAL-ROLE-V2.0-PRODUCTION-READINESS
     //     PR-3 / V7 v7.39 §3.6 + §5.5). Every cap in the chain MUST have a
     //     `grantee` that resolves to a present `system/peer` entity in
@@ -1815,6 +1911,30 @@ pub struct ExecuteFields {
     pub operation: String,
     pub author: Option<Hash>,
     pub capability: Option<Hash>,
+    /// §4.2a's `audience` — the peer this request is for, as a `system/peer-id`
+    /// **string** and not a hash (0.8.3.26).
+    ///
+    /// `Option` because the field is optional *on the type* — a connect-path
+    /// EXECUTE carries neither `author` nor `audience`. It is **required with
+    /// `author`**, and the enforcement point for that is §6.5's address gate
+    /// (`entity_peer::connection`), which refuses an authored EXECUTE whose
+    /// `audience` is not this peer — **absent included**, since a request that
+    /// names no receiver names someone other than us just as much as one that
+    /// names a stranger. Both are `400 invalid_request`.
+    pub audience: Option<String>,
+    /// **The author's deadline** (carried-request DRAFT 3 §3), ms since the
+    /// epoch, signed with the request.
+    ///
+    /// ⚠ **`Option` is the WIRE's third state here, not a transition.** The
+    /// field is genuinely absent on a request a secure channel protects, and
+    /// *which* requests may omit it is a fact about the receiver's own binding —
+    /// so the enforcement point is the structure step at the dispatcher
+    /// ([`crate::carried::structure_refusal`]) and cannot be the type.
+    pub expires_at: Option<u64>,
+    /// **`once` — the author asking for at-most-once at its audience**
+    /// (§4.2b). `None` and `Some(false)` are the same fact: the author did not
+    /// ask.
+    pub once: Option<bool>,
 }
 
 pub fn decode_execute_fields(data: &[u8]) -> Result<ExecuteFields, ProtocolError> {
@@ -1829,12 +1949,16 @@ pub fn decode_execute_fields(data: &[u8]) -> Result<ExecuteFields, ProtocolError
     let mut operation = None;
     let mut author = None;
     let mut capability = None;
+    let mut audience = None;
+    let mut expires_at = None;
+    let mut once = None;
 
     for (k, v) in map {
         match k.as_text() {
             Some("request_id") => request_id = v.as_text().map(|s| s.to_string()),
             Some("uri") => uri = v.as_text().map(|s| s.to_string()),
             Some("operation") => operation = v.as_text().map(|s| s.to_string()),
+            Some("audience") => audience = v.as_text().map(|s| s.to_string()),
             Some("author") => {
                 if let Some(b) = v.as_bytes() {
                     author = Hash::from_bytes(b).ok();
@@ -1845,16 +1969,29 @@ pub fn decode_execute_fields(data: &[u8]) -> Result<ExecuteFields, ProtocolError
                     capability = Hash::from_bytes(b).ok();
                 }
             }
+            // ⚠ **A present-but-wrongly-typed `expires_at` reads as ABSENT
+            // here, and that is the fail-CLOSED direction**: an unprotected
+            // request with no readable deadline is refused `400` at the
+            // structure step, exactly as one with no field at all. Reading it
+            // as *no deadline* on a protected request costs nothing, because
+            // such a request is allowed to carry none.
+            Some("expires_at") => {
+                expires_at = v.as_integer().and_then(|i| u64::try_from(i).ok());
+            }
+            Some("once") => once = v.as_bool(),
             _ => {}
         }
     }
 
     Ok(ExecuteFields {
+        expires_at,
+        once,
         request_id: request_id.ok_or(ProtocolError::MissingField("request_id"))?,
         uri: uri.ok_or(ProtocolError::MissingField("uri"))?,
         operation: operation.ok_or(ProtocolError::MissingField("operation"))?,
         author,
         capability,
+        audience,
     })
 }
 
@@ -1882,6 +2019,12 @@ pub struct CapabilityChainFields {
     pub created_at: u64,
     pub not_before: Option<u64>,
     pub expires_at: Option<u64>,
+    /// ⛔ **S-15 rule 3's link (B C-10) — decoded HERE and not with the full
+    /// token, because the refusal it drives must reach a link the token decoder
+    /// would skip.** The 2d/2e passes below skip a link that does not decode as
+    /// a `CapabilityToken`; this walk's fields decode for every link the chain
+    /// has, and C-10's refusal is about *presentation*, not about grants.
+    pub minted_under: Option<Hash>,
 }
 
 pub(crate) fn decode_capability_chain_fields(
@@ -1896,6 +2039,7 @@ pub(crate) fn decode_capability_chain_fields(
     let mut granter = None;
     let mut grantee = None;
     let mut parent = None;
+    let mut minted_under = None;
     let mut created_at: u64 = 0;
     let mut not_before = None;
     let mut expires_at = None;
@@ -1916,6 +2060,11 @@ pub(crate) fn decode_capability_chain_fields(
             Some("parent") => {
                 if let Some(b) = v.as_bytes() {
                     parent = Hash::from_bytes(b).ok();
+                }
+            }
+            Some("minted_under") => {
+                if let Some(b) = v.as_bytes() {
+                    minted_under = Hash::from_bytes(b).ok();
                 }
             }
             Some("created_at") => {
@@ -1946,5 +2095,6 @@ pub(crate) fn decode_capability_chain_fields(
         parent,
         not_before,
         expires_at,
+        minted_under,
     })
 }

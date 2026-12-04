@@ -5,6 +5,8 @@
 //! - Auth: every non-connect EXECUTE requires author + capability + signature
 //! - Dispatch: verify → resolve handler → check permission → dispatch
 
+pub mod carried;
+pub mod channel;
 mod connect;
 mod response;
 /// §4.6's session proofs — the entity that replaced the issued nonce
@@ -30,9 +32,21 @@ pub use connect::{
 // `root_grantee_of`. Revision 12 withdrew withdrawals and the held group, so
 // every one of them lost its last reader in the same revision.
 pub use response::{
-    build_error_response, build_error_response_with_marker, build_execute_response,
-    build_execute_response_full, build_execute_response_with_included, extract_rejected_marker,
-    extract_response_request_id, parse_execute_response, ParsedResponse,
+    build_error_response,
+    build_error_response_with_marker,
+    build_execute_response,
+    build_execute_response_full,
+    build_execute_response_with_included,
+    extract_rejected_marker,
+    extract_response_request,
+    extract_response_request_id,
+    parse_execute_response,
+    // §3a (carried-request DRAFT 3): the one signer, the caller's test, and
+    // what a discarded response was discarded for.
+    sign_response,
+    verify_response,
+    ParsedResponse,
+    ResponseRejection,
 };
 pub use session_proof::{
     author as author_session_proof, verify as verify_session_proof, SessionProofData, SessionRole,
@@ -127,6 +141,22 @@ pub enum ProtocolError {
     /// boundary classifies it as auth-failure.
     #[error("capability invalid: {0}")]
     CapabilityInvalid(String),
+
+    /// ⛔ **The AUTHOR's signed deadline has passed — `403 request_expired`**
+    /// (carried-request DRAFT 3 §3, ruled 2026-10-15).
+    ///
+    /// ⚠ **Its own code, not `capability_expired`** (Q-2, recommended and
+    /// ruled): *"the author's deadline and the capability's lifetime are
+    /// different facts with different owners."* The remedy differs too — the
+    /// author re-signs under a new deadline, where `capability_expired` tells a
+    /// caller to get a new capability. A seat that reused the capability's code
+    /// would send a caller to the wrong party.
+    ///
+    /// ⚠ **Raised INSIDE verification, at §5.2's position** — after the
+    /// signature step and before the chain (F110), which is why it is a
+    /// `ProtocolError` variant rather than a refusal the dispatcher builds.
+    #[error("{0}")]
+    RequestExpired(String),
 
     /// PROPOSAL-ROLE-V2.0-PRODUCTION-READINESS PR-3 / V7 v7.39 §3.6 + §5.5:
     /// a capability in the chain has a `grantee` that does not resolve to a
@@ -376,6 +406,8 @@ impl ProtocolError {
             | Self::GranteeMismatch
             | Self::NotLocalPeer
             | Self::CapabilityInvalid(_) => Some("capability_denied"),
+            // The author's deadline, which is not the capability's (Q-2).
+            Self::RequestExpired(_) => Some("request_expired"),
             // ⚠ **The OTHER 403 code, and the split is by whose authority
             // failed** (0.8.3.13; §6.6 item 2): `permission_denied` is the
             // **handler's own** grant missing or failing §6.8 validation, never
@@ -457,6 +489,7 @@ impl ProtocolError {
             | Self::AttenuationViolation
             | Self::PermissionDenied(_)
             | Self::CapabilityInvalid(_)
+            | Self::RequestExpired(_)
             | Self::CapabilityFormatCodeMismatch(_, _) => STATUS_FORBIDDEN,
             _ => STATUS_BAD_REQUEST,
         }
@@ -803,6 +836,7 @@ mod tests {
             &connect::default_advertised_protocols(),
             &connect::default_advertised_hash_formats(entity_hash::HASH_ALGORITHM_SHA256),
             &connect::default_advertised_key_types(),
+            channel::CHANNEL_ECS,
         )
         .unwrap()
     }
@@ -935,6 +969,7 @@ mod tests {
             &default_advertised_protocols(),
             &connect::default_advertised_hash_formats(entity_hash::HASH_ALGORITHM_SHA256),
             &connect::default_advertised_key_types(),
+            channel::CHANNEL_ECS,
         )
         .unwrap();
 

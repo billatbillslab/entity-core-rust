@@ -564,3 +564,389 @@ surface rather than translating the fixtures. The §4.5 negotiation vectors in
 `core/peer/tests/peer_canon_v7_69.rs` are the worked example — nine rows, the same inputs, a
 different frame — and `an_authenticate_peer_id_form_this_peer_does_not_implement_is_unsupported_key_type`
 is the row that went red on the first run.
+
+## ⛔ §4.2a — `audience`, authorship, and the proof count: three rungs in one fixed order
+
+Landed 2026-10-15 from the first encrypted measurement; all three were **absent** before it.
+`ENTITY-CORE-PROTOCOL` §5.2's ordering sentence is why the order is normative rather than an
+implementation detail — *"so one bad request gets one code everywhere"*:
+
+```
+address gate (400, §6.5) → STRUCTURE (400) → signature (401) → THE AUTHOR'S DEADLINE
+  (403 request_expired) → chain/attenuation (403) → scope (403) → validity → revocation
+  → … → THE `once` STEP (501/409/503) → the handler
+```
+
+⛔ **UPDATED 2026-10-15, LATER THE SAME DAY: `401 not_session_author` is DELETED and the
+authorship rung is GONE** (carried-request DRAFT 4 §3). A session carries **any** authored
+request and verifies it on its own signature, `audience` and chain, *whoever sent it*. What
+stands where authorship stood is the **structure** step — an *unprotected* request with no
+`expires_at` is `400 invalid_request` — and the order above is F110's, placed whole. The
+`audience` rung below is unchanged and is still the valuable half of this entry.
+
+**`audience` is the address gate's THIRD rung** (`entity_peer::connection`, after the
+`validate_absolute_path` and foreign-namespace rungs):
+
+- It is a `system/peer-id` **string**, not a hash, and it is **inside the signed entity** —
+  which is the whole mechanism: a request lifted off its session verifies at no other peer
+  because the signature covers *who the request was for*.
+- ⛔ **ABSENT COUNTS AS WRONG.** A request naming no receiver is valid at *every* peer, which
+  is the property §4.2a exists to destroy. The comparison is against `Some(local_pid)`, so an
+  authored EXECUTE with no `audience` takes the same `400 invalid_request`. go's gate is the
+  same shape (`execData.Audience != string(d.LocalPeerID)` under `!execData.Author.IsZero()`).
+- ⛔ **NEVER DERIVE IT FROM THE `uri`.** The receiver compares it against *itself*, so a value
+  read off the address we are sending to is self-confirming. `send_execute` passes
+  `conn.remote_peer_id()`. (Inbound, deriving from the uri is *inert* rather than wrong — rung
+  2 has already pinned uri-peer == local-peer — so no inbound fixture can catch the mistake.
+  The hazard is entirely on the emit side.)
+- **The enforcement point is the TYPE**: `build_authenticated_execute` takes `audience: &str`,
+  not `Option<&str>`. It is the tree's only production builder of an author-carrying EXECUTE,
+  so a bare `&str` makes the omission unrepresentable and the compiler the gate at every call
+  site. Same rule as `hello.timestamp` — *change the type, not the call sites*.
+
+**Where authorship was, two predicates now stand, and they are deliberately different
+questions** (F111 — one reading of them refused an author's own session grant over `plain`):
+
+- **carried** — `author != session.remote_identity_hash`. It governs **authority**: such a
+  request runs under its own `capability` and nothing else, never the carrying session's grant,
+  the floor, or the policy entry for the session's peer. *The confused deputy
+  `not_session_author` prevented by accident.*
+- **unprotected** — carried **or** on a binding that is not secure. It governs **`expires_at`**
+  and nothing else. *"The receiver knows its own binding, so this needs no field."*
+
+⚠ **The authority half needed NO CODE here, and that is worth knowing before someone adds
+some**: the authority a request runs under at this seat is only the `capability` it names, and
+`verify_request` checks `grantee == author`, so a carried request presenting the carrier's grant
+fails the chain step. There is no session-grant fallback to remove. The gate asserts the refusal
+anyway — *"we have no code path for that"* is a claim about today's code.
+
+⚠ **The refusal is scoped to a SESSION, matching go**, while `is_unprotected` answers `true`
+off one. The two are not in conflict: the predicate states the fact, the refusal is a wire
+contract two seats must agree on, and a seat refusing where go admits is red on every row driven
+over a connection that is not a session. Recorded rather than resolved locally — the proposal's
+§8 reads as *refuse* and go reads it as *wait for the fold*.
+
+The unauthored arm is **not** here — an EXECUTE with no `author` whose target is not the connect
+path fails §5.2's signature step and is `401 authentication_failed` (B C-14).
+
+**The proof count is §4.6 step 1**: exactly one session-proof and exactly one `system/peer`,
+on **both** legs, via `sole_included_of_type`. See `TESTING-AND-EVIDENCE.md` — the `.find`
+over a `HashMap` let the sender choose which proof was checked, and it presented as a flake.
+
+Gates: `core/peer/tests/session_audience_and_authorship.rs` — **rows 4 and 5 were RE-TAKEN, not
+ported**, when `not_session_author` was deleted. Row 4 is now M-2's (a carried request is
+carried, and the carrier's grant names the wrong grantee), in a **pair** whose two codes show
+structure runs before the chain; row 5 is the whole of F110's order in **three arms, each
+failing exactly two steps**, because a two-defect input is the only one whose answer the
+ordering decides. All three of its mutations were executed and the measured answers are in its
+table. Also `two_session_proofs_are_refused_whichever_one_iteration_reaches_first`.
+
+## ⛔ A MISSING REQUIRED FIELD ON THE **EMIT** SIDE READS AS THE COUNTERPART'S DELIVERY BUG
+
+The most expensive single fact of the 2026-10-15 round, and it cost a whole category's worth
+of misattribution.
+
+We emitted `audience` **nowhere**. go refuses an authored EXECUTE that does not name it as the
+audience. So **every rust→go authored dispatch was refused** — and what that looked like was:
+
+```
+FAIL convergence.rexec_delivered
+  no delivery at result inbox after 6s (cont_inbox=0 entries). The dispatch spans BOTH
+  peers — A hosts the continuation, B serves the tree:get — so this names neither.
+```
+
+A delivery timeout on a two-peer path, with a message explicitly declining to attribute it.
+Adding the field took `convergence` **9 P / 1 F → 30 P / 0 F** and `origination`
+**2 P / 3 S → 5 P / 0 S** in one edit.
+
+- **An inbound gate you have not built makes your own OUTBOUND omission invisible.** We did
+  not refuse the field either, so rust↔rust passed both ways — *cohort-consistent, not
+  independent convergence* ([ADR-0012]), the same shape as `hello.timestamp`.
+- **A refusal at the far end of a multi-peer path surfaces as "nothing arrived."** Before
+  theorising about the counterpart, diff **what we put on the wire** against the field table
+  (A1: trace a value). The emit side is the cheaper half to check and the likelier half to be
+  wrong, because nothing local fails when a field is simply never written.
+- ⚠ **A skipped downstream check hides the size of it**: three `origination` rows were
+  skipped *because* `rexec` failed (`"skipped -- rexec must pass first"`), so one missing
+  field accounted for 1 F + 3 S + 21 unexercised convergence checks while presenting as a
+  single unattributable timeout.
+
+## ⛔ A ROW CAN MEASURE YOU AGAINST A READING THAT IS WITHDRAWN WHILE YOU BUILD
+
+**Symptom: you satisfy a cross-impl row, it goes green, and the reading behind it was retired
+hours earlier — or the reverse, a row is red and the ruling says it should be.**
+
+*(2026-10-15, F114 → F117, one afternoon. Ratified as a routing rule, not a wire rule.)*
+
+The sequence, because the shape is the lesson:
+
+1. We named `request` on every response whose **envelope** decoded.
+2. go's `session_undecoded_root_refused_with_request_id` reddened, with better words than the
+   draft had: *"a root nobody could decode has no hash the caller can match."* We built that
+   reading — `request` only when the root decoded **as an EXECUTE** — and the row went green.
+3. **Arch withdrew that reading the same day, as F117**: *"A root whose content hash the
+   responder can compute, under the format received, is named by that hash, whatever it is
+   refused for."* The row we had just satisfied is the one arch told go to rewrite.
+
+**What to do, in order:**
+
+- ⛔ **Cite the draft and the ruling in the code, never the row that was green on the day.** A
+  comment saying *"go's row wants X"* ages into a lie; one saying *"DRAFT 4 §3a, F117"* does not.
+- ⛔ **Do not revert a ruled build to make a stale row pass.** We are the **inverse plant** arch
+  asked for (*"a peer still on reading 1 must turn the rewritten row red"*), and a green number
+  bought by implementing a withdrawn reading is a false conformance claim.
+- ⚠ **Fetch arch's outbox before writing a tracker or a packet, not after.** Arch addresses go;
+  we are `cc:` at best. A ruling landing **after** go's relay reaches us only by reading arch
+  directly — and go relays faithfully, so there is nobody to blame and nothing to fix but the
+  habit.
+- **Record the reading in the commit.** `b858d60` says this line was written three ways in one
+  day, which is the only reason the next reader can tell a correction from a flip-flop.
+
+**F117's reason is also worth keeping, because it is not derivable from either earlier
+position:** *a response names its request by the strongest name its responder holds.* The hash
+matches exactly the bytes the author sent, so it needs **no *exactly one outstanding id* test**
+— one rule, instead of a judgement about how far a frame decoded.
+
+⚠ **The name must be RECOMPUTED, at every naming site** (`recomputed_entity_hash`). On the path
+the rule exists for, the frame was refused *because* a hash did not bind, so the carried
+`content_hash` is precisely the value not to trust. The two agree everywhere else, which is why
+reading the field passes every test but the one that matters.
+
+**The `request_id`-only arm is UNDRIVEN here and we believe it unreachable over a session**: the
+`request_id` lives inside the root's `data`, so recovering it means holding `type` + `data` —
+the hash's own input. Arch asked go the same question; our answer is recorded in
+`ROUTING-2026-10-15-b`. **Do not delete the arm** — it is cheaper to keep an unreachable branch
+than to discover it was reachable after removing it.
+
+## ⛔ §3a — EVERY RESPONSE IS SIGNED, AND THE BYPASSES ARE THE DEFECT
+
+**Symptom: a caller waits out its full deadline on a request the peer answered.**
+
+*(Carried-request DRAFT 4 §3a, built 2026-10-15.)* A response is *"the only statement on the
+wire that claims an origin and verifies by nothing of its own"* — so before §3a a party on the
+path could alter one, and since `0.8.3.26` only the channel prevented it.
+
+⛔ **ONE CHOKE POINT (`entity_protocol::sign_response`), REACHED FROM SIX PATHS**, and the count
+is the point: go built §3a at its dispatcher and then found **five** reply paths that never went
+through it — its `503 session_closing` and four the connection reader builds itself. Over a
+binding that is not secure a caller **discards** an unsigned response, so every one of those was
+a wait run to its deadline rather than an answer. Ours: dispatch, the pre-admission refusals at
+**both** read loops, the handshake refusals, the `authenticate` response, the **dialer-side
+reentry direction** (§4.1's symmetry makes a dialer a responder for requests it serves), and the
+`http` POST.
+
+**Gate: `core/peer/tests/every_response_this_peer_sends_is_signed.rs` — BEHAVIOURAL, over a live
+session, deliberately not a source grep.** A source scan would be keyed on the shapes somebody
+thought of, and this tree has been bitten twice by exactly that (`status_code_vocabulary.rs`'s
+fourth and fifth carriers). Its mutation: disabling the signer on **one** reader path reddens it.
+
+**The caller's half has a property that is easy to get backwards:** a response that fails either
+test is **discarded and the request STAYS OUTSTANDING**, failing later as `recv_timeout`. *A
+forged response must not be able to end a wait it could not answer* — a caller that treated a
+failed check as a failed request would hand an on-path party exactly the denial it was reaching
+for. Count the discards (§3a asks): *"the only sign that someone on the path is writing them."*
+
+⚠ **§3a puts a SECOND `system/signature` in every response's `included`, and any consumer that
+picks "the signature" BY TYPE now picks wrong.** Our production readers key on `target`
+(`find_signature_for`, the §6.5 ingest — which additionally skips a root-targeted signature,
+0.8.3.18, so §3a does not bind one tree entry per response forever). One **test** did not, and
+was passing by hash-map order. Grep when touching anything near a response:
+`entity_type == TYPE_SIGNATURE` without a `target` test.
+
+## ⛔ F108 — A PER-CONNECTION REQUEST-ID COUNTER MAKES A RESEND BYTE-IDENTICAL
+
+**Symptom: none. No row sees it. A kept answer verifies against a later request.**
+
+*(Found 2026-10-15 by building F108's text, not by a failing check. Keystone's finding;
+ours to have had.)*
+
+Our `request_id` was `req-1`, `req-2`, … from a sequence **reset by every new
+`RemoteConnection`**. So the ordinary resend — the same call again after a lost connection —
+minted `req-1` a second time and produced an EXECUTE **byte-identical to the first**. F108:
+
+> *A response names the bytes it answers, not which arrival of them. Two presentations of one
+> request share every answer, so a party that kept an answer to the first (a `503
+> session_closing`, a refusal, a result) can write it onto the second, and its signature and
+> `request` both verify.*
+
+⚠ **The trap is in the wording of the requirement.** go's relay reads *"go's caller already
+mints a `request_id` per call, so the caller does not change"* — **true of 16 random bytes and
+false of a counter that restarts.** A per-call counter satisfies the letter; the case the rule
+exists for is a *new call on a new connection*, which is exactly where the counter repeats.
+
+**Now `fresh_request_id()`: 16 random bytes, hex, on BOTH directions** (§4.1's symmetry gives the
+reentry direction the same obligation). §4.2b item 8's requirement is *unique among its own
+requests within their lifetimes, and unpredictable* — a sequence fails both halves.
+
+**If another seat's ids are a sequence, F108 is live there too**, and nothing refuses a duplicate
+id: the answer simply comes from the wrong presentation. Filed to py as `R-PY-REQID-1`.
+
+---
+
+## The envelope's name, and the wrapper the hashes do not cover (DRAFT 6/7, 2026-10-16)
+
+**Symptom you arrive with:** a caller's wait never ends and the peer says it answered; or a
+refusal carries the *right status under the wrong code*; or a gate row insists the peer dropped a
+frame that it demonstrably sent.
+
+### What `request` is now
+
+**SHA-256 over the ECF array of the root's `content_hash`, then every `included` key in ECF §1.3
+order, as a `system/hash` under `0x00`.** `entity_wire::envelope_name` is the single function;
+`established_envelope_name` is the §3a gate that decides whether a responder may issue it at all.
+
+**Issued only when** the envelope is canonical, its wrapper is closed, the root is an entity by
+`put` step 1, and the root's `content_hash` **and** every `included` key bind. **Otherwise
+absent — and an absent name ENDS NOTHING.**
+
+⛔ **The reason the name could not stay the root's.** `included` carries the author's signature
+and the signatures on its capability chain — *the things that decide the answer*. So two
+envelopes with one root can earn different answers (F120): an on-path party copies request R with
+the author's signature altered, the responder's honest `401` names R's root, it arrives first, and
+the caller accepts it and discards R's real answer. **The caller reads *refused* for a request
+that ran.** Reachable through a carrier on **any** binding, not only `plain`.
+
+⚠ **This field was ruled three different ways in two days** — DRAFT 3 (name the root, nothing for
+an undecoded one), DRAFT 4/F117 (the root's *recomputed* hash, whatever the refusal), DRAFT 6
+(the envelope). We shipped F117 and a go validator row went red against it the same day, because
+arch had already withdrawn the reading the row encoded. **Cite the draft and the ruling in code,
+never the row that was green on the day**, and never revert a ruled build to make a stale row
+pass.
+
+### The closed wrapper has TWO halves, and one of them is easy to over-enforce
+
+| position | rule | function |
+|---|---|---|
+| a **frame's** envelope | **closed** — `{root, included?}`, entities `{type, data, content_hash}`, `included` only with entries | `decode_envelope` |
+| a `system/envelope` inside **`data`** | **open**, as content is (§2.10) | `decode_content_envelope` |
+
+⛔ **§2.10's reason is that the content hash covers those fields.** The wrapper is framing, which
+no hash covers, so a key there travels bound to nothing. That asymmetry is the whole ruling —
+arch answered the open-type objection explicitly at §12d rather than leaving it to a reader, and
+searched `specs/` in both corpora plus the extension `guides/` for any spec-defined wrapper key
+before closing it.
+
+⚠ **So closing both is a conformance defect in the other direction**: `core/tree`'s
+`ingest_source_envelope` pulls an envelope out of a `params` field, and refusing an unknown key
+there rejects a `tree:merge` the spec admits. **No cross-impl row of go's would catch it**,
+because go measures what we refuse on the wire and this is content.
+
+⭐ **Closed is the DEFAULT, and the open one must be asked for by name.** A new frame ingress that
+does not think about which decoder it wants gets the safe one. The inverse — an opt-in
+`decode_frame_envelope` — is go's own HTTP-live trap, where one receive path skipped the
+whole-frame check and named envelopes it never established. Ours reach one choke point: TCP,
+http-live, http-connection, session-link.
+
+### F121's four shapes, and why the plant is the row
+
+① a key in the envelope map · ② a key in the root's entity map · ③ a key in an `included`
+entity's map · ④ `{root, included: {}}`.
+
+**Each is canonical ECF, and each leaves every hash the name is computed from untouched** — so a
+tolerant decoder computes the *honest* envelope's name for an envelope nobody wrote. Gate
+`closed_wire_wrapper.rs::the_four_f121_shapes_are_refused` asserts that collision **first**, then
+the refusal; without the first assertion the row is indistinguishable from ordinary input
+validation. This tree decoded all four `Ok` until DRAFT 7.
+
+⚠ **Fixture trap, measured:** an extra key must be **longer** than every defined key in the map
+it joins, because ECF §1.3 orders by encoded length *first*. `"zz"` (3 encoded bytes) sorts before
+`"root"` (5), so appending it produced a non-canonical map that was refused by the pass one layer
+up — and every assertion below it would have been vacuous. `EXTRA_KEY` is 14 characters.
+
+### ⛔ `included: {}` — the rule is right and arch's stated REASON is false (F122)
+
+§12d: *"no request meets it honestly, since every request carries its author's signature in
+`included`."* **It does not.** `renew`, `ping` and an unauthenticated read have **no author** and
+so nothing to carry; this peer sends all three, each as `{root}`.
+
+⭐ **The sound reason is one value, one encoding** — ECF's own principle applied to the wrapper.
+*Absent* and *empty* are the same fact, so the wire gets one spelling for it. That holds whether
+or not any honest request has an `included` map, which is why the rule survives its own false
+premise intact. (Same rule as the optional-array one:
+`a_node_serving_no_reflection_omits_the_key_entirely`.)
+
+⚠ **How it propagated, which is the part worth keeping.** go's *relay* stated it correctly
+(`-16-d` §1 names `renew`/`ping`/unauthored reads); arch's *ruling* stated it falsely. We read
+go's sentence and then wrote arch's into a decoder comment, a gate row and a packet draft. py
+found it, from their own tree, uncommitted. **A wrong reason propagates further than a wrong
+rule** — a MUST gets built and a gate fires on it; a *because* gets pasted. **Check a ruling's
+warrant with the same care as its MUST, and do not treat a relay as strictly lossy w.r.t. the
+ruling it relays.**
+
+### The hash-format table — we had the reserved-code arm wrong
+
+| shape | code |
+|---|---|
+| a format code we do not run — reserved, unallocated, earmarked, **at any width** | `400 unsupported_content_hash_format` |
+| a truncated or non-minimal varint, the format byte alone, a wrong-length digest for a code we **do** run | `400 invalid_request` |
+
+⛔ **Measured, not inferred: this answered `invalid_request` at every frame ingress until
+DRAFT 7.** `Hash::from_bytes` already distinguished the two; `decode_entity`'s
+`map_err(|e| e.to_string())` one line later flattened them, so the per-cause code table could not
+tell them apart. **No row saw it because every row asserted the `status`, and the status was
+right.** `hash_from_wire` is the typed split; `WireError::UnsupportedContentHashFormat` is the
+variant (a refusal whose *code* differs earns a variant — folding dispositions into one stringly
+error is a defect, not tidiness).
+
+⚠ **A reserved code's width in the §1.2 table is an earmark, not a fact about the code** — `0x09`
+and `0x0A`–`0x1F` have no width at all — so `0x02` with a 32-byte digest is the unsupported code
+and **not** a length complaint. §1.2's `peer_id` rule (`0.8.3.25`) on the hash axis; the same
+shape as `key_type_is_allocated` vs `classify_form`.
+
+⭐ **go had the complement wrong and this one right** (it read `0x80 0x00` as a one-byte code
+until its DRAFT 7 cut); we had the varint right and the reserved code wrong. **Neither seat's fix list
+predicted the other's defect** — drive the whole table at your own seat rather than porting a
+sibling's list.
+
+### The name's vector, and the ordering rule it is NOT allowed to inherit
+
+go's known-answer vector reproduces here from our own construction, first run:
+
+```
+preimage  83 5821 00b573…caf9  5821 00223f…972e  5821 0084f9…5e38
+name      0012fb05aeb4893c06681dea29017f57ee73399fea71c36342e419e1b20132fc2d
+```
+
+⚠ **go's packet labels the two `included` entities backwards** (`test/a` with `data = a1616e02`
+hashes to `84f9…`, not `223f…`). The preimage and name are unaffected, because the array is
+sorted by key.
+
+⛔ **The keys are ordered by ECF §1.3 at the name site, NOT by `Hash`'s `Ord`.** The two agree
+today only because our two format codes happen to sort the same way round as their widths — a
+coincidence of the table, not the rule. A third format whose width does not sort with its code
+would silently produce a name no other seat computes, and **a wrong name is a wait that never
+ends, not a test that fails.** The mutation swapping the rules reddens **nothing** today;
+`the_name_orders_keys_by_the_ecf_rule_not_by_hash_ord` exists as a tripwire for that future
+format, and says so rather than implying coverage.
+
+### ⛔ A rule that makes a response unobservable to a CALLER breaks every row that watched it through one
+
+**This is the generalisable finding of the round.** DRAFT 6 requires a caller to **discard** a
+refusal that names nothing. Four gate rows of ours observed exactly such refusals by awaiting
+their own request — so they began timing out, and reported:
+
+> *"the peer must ANSWER — a timeout here is a dropped frame, not a refusal"*
+
+**which was true when written and is now a false negative whose own message asserts a real defect
+this tree has shipped.** A reader would have gone hunting for a regression in the emission site.
+
+⭐ **The instrument moves below the rule; the rows are not weakened or deleted.** Three options,
+in order of preference:
+
+1. **Read the socket.** `preadmission_refusal_vector.rs`'s `established_refusal` now writes raw
+   frames at a `DialedSession` and reads the answer with `read_frame`. This measures what the peer
+   *emits*, which is what §4.11 obliges, with no dependence on caller behaviour at all — strictly
+   the better instrument. Its arm-(f) control still needs a genuinely **admitted** request, so
+   the grant is recovered from the handshake response (`established_session_with_grant`).
+2. **Use §3a's discard counter.** `RemoteConnection::discarded_responses()` moving 0 → 1 proves
+   the frame arrived, parsed, verified under the peer's identity key, and was rejected *only* for
+   naming nothing. Zero is the silent-drop defect. The spec asks a caller to keep this count for
+   precisely this purpose, so it is an instrument the rule itself provides.
+3. **Relocate the row** to the file that has the right instrument. The three non-canonical shapes
+   left `merge_byte_fidelity_vector.rs` for `preadmission_refusal_vector.rs`, with both
+   assertions each, because their *code* is unreachable from any caller API — only the status
+   would have survived, and the code is what the row was for.
+
+⚠ **A row whose failure MESSAGE encodes the old diagnosis is worse than no row.** When you
+withdraw or move a rule, grep the failure strings of the rows that touched it, not just the
+assertions.

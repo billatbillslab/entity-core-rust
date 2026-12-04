@@ -165,6 +165,7 @@ impl IdentityHandler {
         // guess.
         if let Some(presented) = ctx.principal_capability.as_ref() {
             let probe = entity_capability::CapabilityToken {
+                minted_under: None,
                 grants: controller_grants.clone(),
                 granter: entity_capability::Granter::Single(self.identity_hash),
                 grantee: ctx.author.unwrap_or(self.identity_hash),

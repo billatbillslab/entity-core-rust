@@ -97,6 +97,7 @@ fn root(
     not_before: Option<u64>,
 ) -> CapabilityToken {
     CapabilityToken {
+        minted_under: None,
         grants: grants(),
         granter: Granter::Single(local.hash),
         grantee: holder.hash,
@@ -297,6 +298,7 @@ fn a_multi_granter_audience_is_a_hash_compared_against_the_local_identity() {
     let signers = vec![alice.hash, bob.hash, carol.hash];
     let build = |audience: Option<Hash>| -> (Hash, BTreeMap<Hash, Entity>) {
         let token = CapabilityToken {
+            minted_under: None,
             grants: grants(),
             granter: Granter::Multi(entity_capability::MultiGranter {
                 signers: signers.clone(),

@@ -2231,6 +2231,7 @@ async fn amendment5_cap_token_scope_is_drift_free_vs_check_permission() {
         allowances: None,
     };
     let cap = CapabilityToken {
+        minted_under: None,
         grants: vec![grant],
         granter: Granter::Single(Hash::compute("test/granter", b"x")),
         grantee: Hash::compute("test/grantee", b"y"),
@@ -2340,6 +2341,7 @@ async fn cap_token_content_face_honors_patterned_and_unmatchable_handler_exclude
     let leaf_path = format!("/{}/system/content/public/leaf", peer_id);
 
     let cap_with_handlers = |handlers: PathScope| CapabilityToken {
+        minted_under: None,
         grants: vec![GrantEntry {
             readable: true,
             handlers,
@@ -2469,6 +2471,7 @@ async fn every_scope_predicate_surfaces_a_bare_foreign_peer_id() {
         allowances: None,
     };
     let cap = CapabilityToken {
+        minted_under: None,
         grants: vec![grant],
         granter: Granter::Single(Hash::compute("test/granter", b"x")),
         grantee: Hash::compute("test/grantee", b"y"),

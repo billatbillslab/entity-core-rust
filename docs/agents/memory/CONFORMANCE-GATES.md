@@ -581,3 +581,229 @@ The round it was written, py had built the session with no packet and `git log` 
 instrument. The round after, py had routed, the watermark found it, and reading it first is what
 paid. **The candidate is promoted to the standing practice: scan a counterpart's outbox AND their
 tip before a measurement on a shared surface.**
+
+## ⛔ ARMING THE SURFACES IS THE DIFFERENCE BETWEEN `PARTIAL` AND A NUMBER YOU MAY QUOTE
+
+2026-10-15, the first encrypted measurement. Same peer, same check set, two runs:
+
+| run | result |
+|---|---|
+| `validate-peer -addr … -reference-peer …` | 1706 — 1648 P / 28 W / 0 F / **30 S** → `Summary: **PARTIAL** … 7 surface(s) were UNEXERCISED … do not cite this total` |
+| the same, with every surface armed | **1787 — 1765 P / 21 W / 1 F / 0 S** |
+
+⭐ **All 30 skips were harness-arming, not peer gaps**, and arming them raised the exercised
+total by **81 checks** — one of which was a real red (`relay.v10`) that no unarmed run can
+reach. **A skip counts as a failure, so an unarmed run is not a weaker measurement of the
+same thing; it is a measurement of a smaller thing that prints the same shape.**
+
+The flags, as one block (each closes the surface named):
+
+```
+-files "<name>:/dir:local/files/<name>/"   # local_files round-trip + the frame-budget check
+-signaling-node                            # the whole §4/§5 rendezvous surface (8 checks)
+-validate                                  # §7a concurrent-reentry attestation
+-publish-root -http-poll-addr <a>          # + validator: -poll-url http://<a>
+-keepalive 2000,1000,2                     # + validator: -keepalive-envelope-ms 6000
+-relay-store-retention-ms 3600000          # relay_store_bounds — and relay.v10 lives here
+-peer-issued-registry "<pid>@http://<a>"   # + validator: -peer-issued-bundle/-peer-issued-addr
+```
+
+⚠ **`--serve-namespace` and `--serve-closure-root` are MUTUALLY EXCLUSIVE in our CLI**, so
+`serving_mode` and the closure-root half of `published_root` cannot be armed in one pass.
+That is why the harness script has *passes*; a single `validate-peer` invocation has to pick
+one. Both were covered from the `--serve-namespace` side in this round (0 skips), but do not
+assume that holds — read the skip list, never the count.
+
+⚠ **Build the peer-issued bundle with `-wire`, never the cohort bundle.** The validator
+refuses the cohort form rather than reporting six green checks that measured nothing (the
+cohort bundle puts all six vectors on one name, so each resolves the previous one's
+leftovers).
+
+## ⛔ `validate-complete.sh rust` IS CURRENTLY THE WRONG INSTRUMENT FOR US, AND IT FAILS QUIETLY
+
+`scripts/validate-complete.sh` hard-codes the plaintext flag for every non-go target:
+
+```sh
+if [ "$TYPE" != "go" ]; then PT_PEER=(--temporary-plaintext); PT_VALIDATE=(-temporary-plaintext); fi
+```
+
+Since `0.8.3.26` this tree has **no plaintext mode** — `session_link` is the only socket — so
+that branch either fails to connect or, worse, measures a peer that is not the one we ship and
+reports `session_layer_measured` as *not measured*. ⛔ **The script's own `-temporary-plaintext`
+help text, and `peer-manager start`'s note printed on every rust start (*"this peer type has no
+encrypted session yet and runs plaintext"*), both assert the same stale fact.** Three places,
+one claim, all now false.
+
+**Until go changes that branch, the measurement is the per-category + hand-armed
+`validate-peer` form above**, and `AGENTS.md`'s *"reach for `validate-peer -addr -category`
+FIRST"* is not merely the faster path, it is the only correct one. Routed as `C-PLAINTEXT-1`.
+
+⚠ **A harness that silently substitutes a different mode for your peer is worse than one that
+errors** — the run completes, exits 0 on the passes it took, and the category that would have
+said so is the one it skipped.
+
+## ⛔ A GREEN CROSS-IMPL CATEGORY IS NOT COVERAGE OF THE SURFACE IT IS NAMED FOR
+
+go's `relay` category reported **15/15** across every run in the 2026-10-15 round — while our
+relay's **terminal hop was non-conformant and could not deliver to any conformant destination,
+our own included** (`R-RELAY-TERM-1`). The category cannot reach it: its inner envelope is an
+unsigned `ExecuteData`, so the raw-frame terminal path is never driven. Our own
+`SPEC-AMBIGUITIES.md` entry had said so for weeks — *"the validator **cannot** test it (its
+inner is the wrong shape)"* — and the 15/15 still read as relay coverage.
+
+Two rules out of it:
+
+- **When a category is green and you know one of its vectors is undrivable, the green is
+  scoped to the drivable remainder.** Write that scope down next to the number, or the next
+  reader inherits the wrong one.
+- **What found it was an unrelated rule landing** — §4.2a's authorship rung refused our own
+  relay's delivery, and two live-TCP tests went red naming nothing about relays. **The
+  instrument that catches an undrivable-vector gap is usually not in the conformance suite at
+  all.**
+
+## ⛔ A GATE KEYED ON THE SHAPE OF A CALL SITE IS ONLY AS WIDE AS THE SHAPES IN IT
+
+**Symptom: the gate prints `NEW: []` while a new code is live on the wire.**
+
+*(RATIFIED 2026-10-15 — second occurrence, different shape. First: `error_message:`, the
+fourth carrier, which hid `cascade_depth_exceeded` and `cross_peer_cascade_depth_exceeded`,
+one of them defined in no specification at all.)*
+
+`status_code_vocabulary.rs` freezes every `code` spelling this tree emits by scanning for the
+**shapes** a refusal is spelled in. The carried-request build added a **fifth**: a typed refusal
+**tuple** — `entity_protocol::carried::StepRefusal`, i.e. `Some((403, "request_expired", why))`
+— and two live wire codes (`request_expired`, `once_unsupported`) reached the wire while the scan
+reported **`NEW: []`**.
+
+⚠ **The file's own margin had already written the rule at the fourth carrier:** *"a gate keyed
+on the SHAPE of a call site is only as wide as the shapes enumerated in it, and a new carrier is
+invisible rather than noisy. The floor assertion on `sites` cannot see this either — adding a
+carrier raises the count, it never lowers it."* Twice is the promotion ladder, so it is now
+written **at the loop** rather than only in prose:
+
+> **Adding a refusal carrier — or any new emission shape — means adding its shape to the
+> scanner in the same edit.** The symptom otherwise is this gate *passing*.
+
+**Two sub-findings worth as much as the rule:**
+
+1. ⚠ **A matcher must survive `rustfmt`.** The first version of the tuple matcher keyed on the
+   one-line spelling; `rustfmt` breaks a three-element refusal tuple across lines, so it matched
+   **nothing and printed clean** — the same blindness one layer down. `trim_start()` on both
+   halves is what makes it see the real shape.
+2. ⚠ **Key on `Some((` and not on the digits alone.** A bare `(401, "authentication_failed")` is
+   how half this tree's tests spell an *assertion*; matching those would file codes the tree only
+   ever checks **for**, which is a different claim and a weaker list.
+
+**A code retired for the right reason gets a `RETIRED` row, not a deletion.** `not_session_author`
+left `FROZEN` this round because the **rule** it reported is gone (the carried-request proposal
+replaces §4.2a), which is the same shape as `signature_path_conflict` — *the spelling was fine,
+the rule it reported is gone.* The row is what stops the spelling quietly returning.
+
+## ⛔ A WIRE MEMBER ADDED HERE OWES ITS TYPE-DESCRIPTOR LINE IN THE SAME EDIT
+
+**Symptom: every category reads green and go's `type_system_*_match` carries a WARN saying
+`optional locally, missing remotely` — *local* is go, *remote* is us.**
+
+*(RATIFIED 2026-10-15 — second occurrence. First: `hello` declared `compression` and
+`encryption`, fields §3.8 never listed, invisible because nothing in this tree read them.)*
+
+K-1 and K-2 were built on the wire — every `session_layer` row green against go — and the two
+members were **not** written into the published descriptors. Nor was `once_max_ms`, on either
+`hello` or `authenticate`.
+
+⛔ **The cause is a shape, not a bug: go's descriptors come from REFLECTION over its wire
+structs, so they move with the wire by construction. Ours are hand-written, so they do not.**
+
+- **A served type is public surface** (`AGENTS.md`): a counterpart fetches ours to decide what to
+  send us, so a lagging descriptor tells a conformant peer to populate nothing, or leaves it
+  guessing at a member we require.
+- **The only instrument is `type_system_*_match`, and it reports a WARN**, because the drift is
+  open-type-tolerable — which is exactly why it accumulates while the gate exits 0.
+- **Gate: `core/types/tests/connect_types_match_3_8.rs`, a CLOSED member set.** `assert!(has("x"))`
+  over a list is what let three deleted members live for a revision; an exact set of
+  `(name, optional)` pairs fails on an **addition** too, so whoever adds a member must name its
+  normative line. It did its job this round — it went red the moment the members were added.
+
+⚠ **A member may be declared and deliberately not emitted, and that is not a lag.**
+`once_max_ms` is in both descriptors and on neither of our wires: *present means offered* (§4.2b
+item 7) and we refuse `once`, so emitting it would declare a guarantee we do not keep. Declaring
+it lets a counterpart read our silence as *not offered* rather than as an unknown shape.
+
+**The residue, measured:** 12 `type_system` warns remain, all extension types (CONTINUATION
+`round_id` / `completion_deadline_ms`, RELAY `expires_at` / `max_retention_ms` /
+`carried_horizon_ms`, REGISTRY `issued_at`). Same class, pre-existing, ours to close; routed as
+`R-DESCRIPTOR-LAG-1` so no seat assumes otherwise.
+
+## ⚠ The validator's fixed ports must be BELOW the ephemeral range
+
+`validate-complete.sh` binds `POLL_PORT`/`PI_PORT` host-wide. **Inside 32768–60999 a fixed
+listener collides with an outbound source port grabbed mid-run, and the peer dies with
+`EADDRINUSE` a pass later — a false regression story.** The script now aborts and says so. Use
+`POLL_PORT=9451 PI_PORT=9401`.
+
+⭐ **And reach for `validate-peer -category <c>` first, always.** It is ~7 ms against ~70 s, and
+this round it found the one wrong row **twice** — before either long run — while the reading
+behind the row was itself moving.
+
+---
+
+## Measuring against go without the full harness — the A/B recipe (2026-10-16)
+
+**Symptom you arrive with:** you changed a wire shape, `validate-complete.sh` wants fixed
+host-wide ports (or the box has no network for the image build), and you need a number you can
+defend in a packet.
+
+### The recipe
+
+```bash
+cd ../entity-core-go && go build -o /tmp/validate-peer ./cmd/validate-peer   # builds OFFLINE
+
+# your build, and your commit's PARENT, on two ports
+ENTITY_HOME=/tmp/ab-new  ./target/debug/entity peer init new  && \
+  ./target/debug/entity peer start new  -l 127.0.0.1:19777 &
+git stash -u && cargo build -q -p entity-cli                 # the parent's binary
+ENTITY_HOME=/tmp/ab-base ./target/debug/entity peer init base && \
+  ./target/debug/entity peer start base -l 127.0.0.1:19778 &
+git stash pop
+
+for c in session_layer security connectivity type_system; do
+  /tmp/validate-peer -addr 127.0.0.1:19777 -category $c -channel ecs   # then 19778
+done
+```
+
+⭐ **A running peer already holds its binary in memory, so rebuilding on disk does not change
+it.** That is what lets one checkout serve both arms: start the new peer, stash, rebuild, start
+the baseline, pop.
+
+⚠ **`go build ./cmd/validate-peer` succeeds with no network** (module cache), where the
+`validate-complete.sh` image build does not. Offline is not a reason to ship a wire change
+unmeasured.
+
+### ⛔ Why A/B and not a single reading
+
+**A bare `entity peer init` peer has no operator policy**, so roughly **34** `security` rows —
+every chain, delegation and revocation row — are red *for want of grants*, and 2 `connectivity`
+rows with them. Read once, that is a wall of FAILs over a change that touched none of it. **A/B
+makes every number a difference**: diff the FAIL/WARN name sets, and *byte-identical to the
+parent* is a defensible claim where *"those are pre-existing"* is an assertion. It also lets you
+say **which rows your change turned green**, which is the only number a reviewer can act on.
+
+⚠ **Never quote the un-provisioned categories as passes either.** Say the sets are identical and
+point at the last properly-provisioned measurement (go runs one through `peer-manager`, which
+provisions policy). The standing honesty rule applies: a category red for environmental reasons is
+neither a pass nor a regression — it is **unmeasured**, and it is reported as that.
+
+### What it is still not
+
+- **Not a full-surface number.** The per-category runs print `PARTIAL — … 1 surface(s) were
+  UNEXERCISED … do not cite this total as one` for a reason. Name the categories that ran.
+- **Not a green cohort.** It is go's check set; a member no vector covers is invisible to it.
+- **`type_system` WARNs are ours and standing** — 12 hand-written descriptor rows go's reflected
+  descriptors disagree with. A known list, not this round's news.
+
+### ⚠ Stopping a process is denied on this box (fleet policy)
+
+A hook blocks it outright, by pattern **and** by PID — and it also blocks any *command string*
+containing those words, which is why this section spells none of them. **A peer you start for a
+measurement outlives your turn.** So: pick unusual ports, use a throwaway `ENTITY_HOME`, and
+**tell the operator what you left running** at the end of the turn. Do not route around the hook.

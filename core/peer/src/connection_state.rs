@@ -156,6 +156,28 @@ pub(crate) fn transport_label(addr: &str) -> &str {
 /// field), or `None` when skipped. Same guards + soft-fail contract as
 /// `liveness::write_peer_status`: no self-entry; a miss is
 /// observability-only and never fails the connection.
+/// ⛔ **`channel` is `parameters.channel` and it is REQUIRED on every record,
+/// `ecs` included** (channel proposal §4.3, DRAFT 3, py CH-PY-3).
+///
+/// > *"`system/transport` is a dialer's profile, where a default is safe;
+/// > `system/connection` is a record of what happened, where a default would
+/// > make 'ran on `ecs`' and 'the peer did not write the field' the same
+/// > observable."*
+///
+/// ⚠ **`None` is NOT "assume the floor" — it is "no registered binding ran",**
+/// and the only caller that passes it is the `http-poll` attachment, which has
+/// no §4.0 session at all (our own `dispatch_session_envelope` refuses the
+/// handshake there: `A-R14-2`). Writing `"ecs"` for it would record a binding
+/// that never ran. **The residue is filed, not papered over** —
+/// `docs/SPEC-AMBIGUITIES.md` `A-R15-1`: §4.3 requires the field on every
+/// record and §3.13 lets this entity exist for an attachment that is not a
+/// session, so one of the two needs a word from arch.
+// Eight arguments: the §3.13 record's own fields (`transport`, `address`,
+// `channel`) plus the three keys the write needs (`local_peer_id`,
+// `remote_peer_id`, `remote_identity_hash`) and the two stores. Each is a
+// distinct fact at the call site and none has a safe default — `channel`
+// least of all, which is the whole of CH-PY-3.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_connection_active(
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
@@ -164,6 +186,7 @@ pub(crate) fn write_connection_active(
     remote_identity_hash: &Hash,
     transport: &str,
     address: &str,
+    channel: Option<&str>,
 ) -> Option<String> {
     if remote_peer_id == local_peer_id {
         return None;
@@ -174,7 +197,12 @@ pub(crate) fn write_connection_active(
         address: address.to_string(),
         status: CONNECTION_STATUS_ACTIVE.to_string(),
         established_at: crate::liveness::now_ms(),
-        parameters: None,
+        parameters: channel.map(|c| {
+            ciborium::Value::Map(vec![(
+                ciborium::Value::Text("channel".into()),
+                ciborium::Value::Text(c.to_string()),
+            )])
+        }),
     };
     let path = format!(
         "/{}/{}",
@@ -301,6 +329,7 @@ mod tests {
             &remote_hash,
             "tcp",
             "tcp://10.0.0.7:4040",
+            Some(entity_protocol::channel::CHANNEL_ECS),
         )
         .expect("active write");
         assert_eq!(
@@ -326,6 +355,81 @@ mod tests {
         // Idempotent under concurrent demotion: re-closing rebinds nothing.
         mark_connection_closed(&cs, &li, "localPeer", &remote_hash);
         assert_eq!(li.get(&path).unwrap(), h1);
+    }
+
+    /// ⛔ **CH-PY-3 — `parameters.channel` is on every record, and the closed
+    /// record keeps it.**
+    ///
+    /// ⚠ **The second half is the one worth a row**: `mark_connection_closed`
+    /// is a read-modify-write, and *"a record of how I WAS attached"* that
+    /// dropped the binding would answer the question §4.3 added the field for
+    /// with silence.
+    #[test]
+    fn the_record_names_the_binding_and_the_closed_record_keeps_it() {
+        let cs = entity_store::MemoryContentStore::new();
+        let li = entity_store::MemoryLocationIndex::new();
+        let remote_hash = entity_hash::Hash::compute("test", b"remote-chan");
+        let path = write_connection_active(
+            &cs,
+            &li,
+            "localPeer",
+            "remotePeer",
+            &remote_hash,
+            "tcp",
+            "tcp://10.0.0.7:4040",
+            Some(entity_protocol::channel::CHANNEL_ECS),
+        )
+        .expect("active write");
+
+        let channel_of = |p: &str| -> Option<String> {
+            let d = li
+                .get(p)
+                .and_then(|h| cs.get(&h))
+                .and_then(|e| ConnectionData::from_entity(&e).ok())?;
+            match d.parameters? {
+                ciborium::Value::Map(m) => m.iter().find_map(|(k, v)| match (k, v) {
+                    (ciborium::Value::Text(k), ciborium::Value::Text(v)) if k == "channel" => {
+                        Some(v.clone())
+                    }
+                    _ => None,
+                }),
+                _ => None,
+            }
+        };
+        assert_eq!(
+            channel_of(&path).as_deref(),
+            Some("ecs"),
+            "CH-PY-3: the field is written for `ecs` too — a default would make *ran on \
+             ecs* and *the peer did not write the field* one observable"
+        );
+
+        mark_connection_closed(&cs, &li, "localPeer", &remote_hash);
+        assert_eq!(
+            channel_of(&path).as_deref(),
+            Some("ecs"),
+            "the closed record still answers which binding it ran over"
+        );
+
+        // And the one caller with no registered binding records no name rather
+        // than inventing the floor (`A-R15-1`).
+        let other = entity_hash::Hash::compute("test", b"remote-nochan");
+        let p2 = write_connection_active(
+            &cs,
+            &li,
+            "localPeer",
+            "remotePeer2",
+            &other,
+            "http",
+            "http://h:1",
+            None,
+        )
+        .expect("active write");
+        assert_eq!(
+            channel_of(&p2),
+            None,
+            "`http-poll` runs no §4.0 session, so there is no binding to name and \
+             writing `ecs` would record something that did not happen"
+        );
     }
 
     #[test]
@@ -355,6 +459,7 @@ mod tests {
             &remote_hash,
             "tcp",
             "tcp://127.0.0.1:1",
+            Some(entity_protocol::channel::CHANNEL_ECS),
         );
         assert!(written.is_none(), "self-entry must not be written");
     }

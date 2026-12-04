@@ -106,6 +106,7 @@ fn wide() -> PathScope {
 
 fn token(grant: GrantEntry) -> CapabilityToken {
     CapabilityToken {
+        minted_under: None,
         grants: vec![grant],
         granter: Granter::Single(Hash::from_bytes(&[0u8; 33]).unwrap()),
         grantee: Hash::from_bytes(&[0u8; 33]).unwrap(),

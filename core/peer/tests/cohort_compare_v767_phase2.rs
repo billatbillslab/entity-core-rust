@@ -115,6 +115,7 @@ fn derive_peer_pin(public_key: &[u8], key_type: KeyType) -> PeerPin {
 /// and return (cap-token data CBOR hex, active-format content_hash bytes).
 fn build_root_cap(granter_home: &Hash, grantee_home: &Hash, active_format: u8) -> (String, Hash) {
     let token = CapabilityToken {
+        minted_under: None,
         grants: vec![GrantEntry {
             readable: true,
             handlers: PathScope::new(vec![]),

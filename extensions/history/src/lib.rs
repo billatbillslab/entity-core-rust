@@ -726,6 +726,7 @@ mod tests {
         let granter = local_peer_entity();
         let granter_hash = granter.content_hash;
         let own = entity_capability::CapabilityToken {
+            minted_under: None,
             grants: entity_capability::unrestricted_handler_scope(),
             granter: entity_capability::Granter::Single(granter_hash),
             grantee: Hash::zero(),

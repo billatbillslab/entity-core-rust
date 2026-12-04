@@ -247,6 +247,28 @@ fn system_protocol_connect_session_proof() -> TypeDefinition {
         .field("role", t("primitive/string"))
         .field("peer_id", t("system/peer-id"))
         .field("binding", t("primitive/bytes"))
+        // ⛔ **K-1 and K-2 — the channel proposal's two new members** (DRAFT 4
+        // §3, ruled 2026-10-15). `channel` is the binding the value came from;
+        // `declarations` is the content hash of the declaration entity the
+        // proof travels with.
+        //
+        // ⛔ **A DESCRIPTOR THAT LAGS ITS OWN WIRE IS A DIVERGENCE WITH NO
+        // CODE PATH TO FIND IT, and this file has now been bitten by that
+        // class TWICE.** The note on the `hello` below records the first (it
+        // declared `compression`/`encryption`, deleted fields, and nothing in
+        // this tree read them). The second is this very edit: K-1 and K-2 were
+        // built on the wire — every `session_layer` row green — and these two
+        // lines were not written, so go's registry had them and ours did not.
+        //
+        // ⚠ **go's descriptors come from REFLECTION over its wire structs, so
+        // they move with the wire by construction; ours are hand-written and
+        // do not.** That asymmetry is the standing hazard: a wire member added
+        // here owes a line here in the same edit, and the only instrument that
+        // sees it is go's `type_system_*_match` — a **WARN**, because the
+        // difference is open-type-tolerable, which is exactly why it can sit
+        // unnoticed while the categories read green.
+        .field("channel", opt("primitive/string"))
+        .field("declarations", opt("system/hash"))
         .build()
 }
 
@@ -275,6 +297,20 @@ fn system_protocol_connect_hello() -> TypeDefinition {
         .field("key_types", opt_arr(t("primitive/string")))
         // S-8's declared `S` (§5.5). Optional in §3.8's listing.
         .field("skew_ms", opt("primitive/uint"))
+        // ⛔ **`once_max_ms` — PRESENT MEANS THIS PEER OFFERS `once`, and its
+        // value is the longest `expires_at` it accepts for one**
+        // (carried-request proposal DRAFT 3 §4.2b item 7, F103/RP-1). Declared
+        // in **both** `hello` and `authenticate`, because the session is
+        // symmetric (§4.1).
+        //
+        // ⚠ **The field is in the TYPE and absent on this peer's wire**, and
+        // that is the honest shape rather than an omission: we do not offer
+        // `once` — a `once` request is refused `501 once_unsupported` at the
+        // `once` step — and *present means offered*, so emitting it would
+        // declare a guarantee we do not keep. Declaring the member lets a
+        // counterpart read our silence as *not offered* rather than as an
+        // unknown shape, and matches go's descriptor.
+        .field("once_max_ms", opt("primitive/uint"))
         .build()
 }
 
@@ -302,6 +338,10 @@ fn system_protocol_connect_authenticate() -> TypeDefinition {
         .field("hash_formats", opt_arr(t("primitive/string")))
         .field("key_types", opt_arr(t("primitive/string")))
         .field("grant", opt("system/capability/grant"))
+        // `once_max_ms`, as on the `hello` — *"in BOTH, because the session is
+        // symmetric (§4.1): present means offered"* (§4.2b item 7, F103). See
+        // the note there on why the member is declared and not emitted.
+        .field("once_max_ms", opt("primitive/uint"))
         .build()
 }
 
@@ -322,6 +362,37 @@ fn system_protocol_execute() -> TypeDefinition {
         .field("author", opt("system/hash"))
         .field("capability", opt("system/hash"))
         .field("deliver_token", opt("system/hash"))
+        // §4.2a (0.8.3.26): the peer this request is for. `optional` on the
+        // type because a connect-path EXECUTE carries neither it nor `author`;
+        // **required with `author`**, enforced at §6.5's address gate rather
+        // than by the type system, which has no way to say "required with".
+        //
+        // ⚠ `system/peer-id` is the spec's spelling (§4.2a's field table), and
+        // `entity-core-go`'s registry records the field as `primitive/string?`.
+        // `system/peer-id` *extends* `primitive/string`, so the wire is a string
+        // either way and the divergence is a type-definition hash difference
+        // (`type_system` reports it open-type-tolerable, not a failure). Routed
+        // rather than matched: the spec pins the named type.
+        .field("audience", opt("system/peer-id"))
+        // ⛔ **`expires_at` — the AUTHOR's deadline, signed with the request**
+        // (carried-request proposal DRAFT 3 §3, ruled 2026-10-15).
+        //
+        // `optional` on the type and **required by rule**: a request on its
+        // author's own session over a *secure* binding needs none, because the
+        // channel refuses its replay; **every other authored request is
+        // *unprotected* and MUST carry one** — a carried request, and any
+        // authored request on a binding that is not secure. The rule needs the
+        // receiver's own binding and nothing on the wire, which is why the type
+        // cannot express it (§4.2a: *"a request the channel cannot protect
+        // protects itself"*).
+        .field("expires_at", opt("primitive/uint"))
+        // ⛔ **`once` — at-most-once AT THE AUTHOR'S REQUEST** (§4.2b).
+        //
+        // ⚠ **It is a CORE field and that is the whole mechanism**: an unknown
+        // field is MUST-ignore ([ADR-0002]), so only a core field can oblige a
+        // peer that does not offer the guarantee to **refuse** rather than run
+        // the request as if the author had never asked (§6 item 2).
+        .field("once", opt("primitive/bool"))
         .build()
 }
 
@@ -334,6 +405,19 @@ fn system_protocol_execute_response() -> TypeDefinition {
         // for requests that carry no durability marker, so durability-unaware
         // consumers are unaffected.
         .field("durability", opt("system/durability-result"))
+        // ⛔ **`request` — THE CONTENT HASH OF THE EXECUTE THIS ANSWERS**
+        // (carried-request DRAFT 3 §3a, ruled 2026-10-15).
+        //
+        // ⚠ **This is a RETURN, not a new field.** It was removed at S-5, and
+        // go gated its absence (`TestExecuteResponseFieldsAreTheSpecs`). It
+        // comes back under the same name and type, and DRAFT 2 requires it on
+        // **every** response.
+        //
+        // `optional` on the type and **required by rule outside exactly two
+        // cases** (F112): §4.11's uncorrelated refusal, which answers a frame
+        // nothing could be read from, and a pre-admission refusal of a root
+        // that did not decode, which carries `request_id` alone (F114).
+        .field("request", opt("system/hash"))
         .build()
 }
 
@@ -420,6 +504,11 @@ fn system_capability_token() -> TypeDefinition {
         )
         .field("grantee", t("system/hash"))
         .field("parent", opt("system/hash"))
+        // ⛔ **S-15 rule 3's link, split off `parent` by B C-10** (ruled
+        // 2026-10-15). `parent` keeps §5.5's meaning only; a grant minted
+        // because a caller asked names the authorizing token here. A presented
+        // capability carrying it is `403 capability_denied` (§5.2 step 3).
+        .field("minted_under", opt("system/hash"))
         .field("created_at", t("primitive/uint"))
         .field("expires_at", opt("primitive/uint"))
         .field("not_before", opt("primitive/uint"))
@@ -638,6 +727,12 @@ fn system_capability_policy_entry() -> TypeDefinition {
         // (`system/hash`, optional), **set by `configure`** as above and absent
         // on an entry the peer writes itself."*
         //
+        // ⛔ **The field is `minted_under`, not `parent`** (B C-10, ruled
+        // 2026-10-15): *"the rename reaches every field S-15 rule 3 stamps, the
+        // policy entry's (`configure`) included: one meaning, one name."* The
+        // entry is never a §5.5 chain link, so the old spelling made one word
+        // mean two things in two type definitions.
+        //
         // ⚠ **This changes the type hash, so it is cross-impl surface.** go
         // reports `00fd7e1f50136b82b22b6e56365ccd23564d5109ce27b77ff6dcf1282db1300482`
         // and keystone renders `fd7e1f50136b82b22b6e56365ccd23564d5109ce27b77ff6dcf1282db1300482`
@@ -646,7 +741,7 @@ fn system_capability_policy_entry() -> TypeDefinition {
         // `policy_entry_type_hash_matches_the_cohort`**; neither seat should pin
         // before the three agree.
         .field("expires_at", opt("primitive/uint"))
-        .field("parent", opt("system/hash"))
+        .field("minted_under", opt("system/hash"))
         .build()
 }
 
@@ -4121,11 +4216,53 @@ mod tests {
         let entity = def.to_entity().expect("descriptor entity");
         assert_eq!(
             entity.content_hash.to_hex(),
-            "00fd7e1f50136b82b22b6e56365ccd23564d5109ce27b77ff6dcf1282db1300482",
+            "0037895a0df581ee2058eb3e5343376e1cb3894c1d397891c4f95a90290e97516c",
             "the `system/capability/policy-entry` descriptor hash must equal go's \
              (`-10-12-a` §2.2) and keystone's five (`-10-12-b` §2). A mismatch is a field \
              added or dropped, or an encoding drift — the second is a wire break. Do not \
              paste the new value in; find the cause."
+        );
+        // ⚠ **THE PIN MOVED ON 2026-10-15, AND THE CAUSE IS B C-10**, not
+        // drift: rule 3's link is `minted_under` on this entity as it is on the
+        // token, so the field list changed by one name. The previous value was
+        // `00fd7e1f50136b82b22b6e56365ccd23564d5109ce27b77ff6dcf1282db1300482`.
+        //
+        // ⚠ **go's field ORDER was read before pinning**, because this
+        // descriptor's hash is order-sensitive and go's comes from reflection
+        // over its struct: `CapabilityPolicyEntryData` is `peer_pattern`,
+        // `grants`, `ttl_ms`, `notes`, `expires_at`, `minted_under`
+        // (`core/types/system.go`), which is this builder's order. Same for
+        // `system/capability/token`, where `minted_under` sits between `parent`
+        // and `created_at` at both seats.
+        //
+        // ⛔ **This value is OURS and no second seat has published its own
+        // yet.** go and keystone have built C-10, but neither reported a
+        // descriptor hash for it, so *"the three agree"* is not a fact today —
+        // it is an ask on go's and keystone's trackers. A matching field list
+        // and order is evidence, not the measurement.
+    }
+
+    /// ⛔ **The companion pin: `system/capability/token`'s descriptor, which
+    /// B C-10 also moved** (it gains `minted_under`).
+    ///
+    /// ⚠ **The token's descriptor had no pin at all until C-10 moved it**, which
+    /// is why the policy entry's drifted alone and nobody saw the sibling. Both
+    /// types take rule 3's field, so both are cross-impl surface and both are
+    /// frozen here.
+    #[test]
+    fn capability_token_type_hash_is_pinned_after_c10() {
+        let def = all_core_types()
+            .into_iter()
+            .find(|d| d.name == "system/capability/token")
+            .expect("the capability token type is published");
+        let entity = def.to_entity().expect("descriptor entity");
+        assert_eq!(
+            entity.content_hash.to_hex(),
+            "00f0f4b7e7d42f80d065d7a1ee568c347717fda592f30864a641605cef24495326",
+            "the `system/capability/token` descriptor hash is frozen at B C-10's field \
+             list — `grants, granter, grantee, parent, minted_under, created_at, \
+             expires_at, not_before, delegation_caveats`, which is go's struct order. A \
+             mismatch is a field added, dropped or reordered; find the cause."
         );
     }
 

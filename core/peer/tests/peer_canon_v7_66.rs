@@ -481,6 +481,7 @@ fn cap_freeze_1_cross_format_chain_refused() {
 
     // Build parent cap normally; entity.content_hash.algorithm = 0x00.
     let parent_token = CapabilityToken {
+        minted_under: None,
         grants: single_grant.clone(),
         granter: Granter::Single(granter_entity.content_hash),
         grantee: grantee_entity.content_hash,
@@ -509,6 +510,7 @@ fn cap_freeze_1_cross_format_chain_refused() {
     // Build child cap pointing at the patched parent. Child's own
     // content_hash is computed normally → algorithm = 0x00.
     let child_token = CapabilityToken {
+        minted_under: None,
         grants: single_grant,
         granter: Granter::Single(granter_entity.content_hash),
         grantee: grantee_entity.content_hash,

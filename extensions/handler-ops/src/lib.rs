@@ -331,19 +331,31 @@ impl HandlersHandler {
             grants: grant_scope,
             granter: entity_capability::Granter::Single(self.identity_hash),
             grantee: self.identity_hash,
-            // ⛔ **Rule 3 — `parent` is the PRESENTED CAPABILITY'S hash, not
-            // this handler's own grant.** It was `ctx.handler_grant_hash`, which
-            // rooted the chain at the peer's own bootstrap grant and therefore
-            // survived the caller's token being revoked — *"revoking the token
-            // leaves the handler running"*, which is the half of the confused
-            // deputy that outlives the request.
+            // ⛔ **Rule 3 — `minted_under` is the PRESENTED CAPABILITY'S hash,
+            // not this handler's own grant.** It was `ctx.handler_grant_hash`,
+            // which rooted the chain at the peer's own bootstrap grant and
+            // therefore survived the caller's token being revoked — *"revoking
+            // the token leaves the handler running"*, which is the half of the
+            // confused deputy that outlives the request.
             //
-            // ⚠ **`parent` here is NOT a §5.5 link** (keystone §3.3.1): this
-            // grant's granter is the local peer and its parent's grantee is the
-            // caller, so linkage across it would always fail. Dispatch reads it
-            // for validity and revocation only — `load_local_handler_grant` in
-            // `core/peer`, where the K-38/F99 code question is recorded.
-            parent: if presented.is_some() {
+            // ⛔ **The field is `minted_under`, and `parent` stays `None`
+            // `[MUST]`** (B C-10, ruled 2026-10-15). It never was a §5.5 link
+            // (keystone §3.3.1): this grant's granter is the local peer and its
+            // parent's grantee is the caller, so linkage across it could never
+            // hold — one word meant two things, and a stored grant presented as
+            // a `deliver_token` was read as a chain link and failed. Dispatch
+            // reads this field for validity and revocation only —
+            // `load_local_handler_grant` in `core/peer`, where the K-38/F99 code
+            // question is recorded.
+            //
+            // ⚠ **The rename alone would fail OPEN**, which is why C-10 is two
+            // changes: with no chain link the walker sees a root token this peer
+            // signed, so the same grant presented back verifies and the
+            // registering token is never consulted. The refusal that closes it
+            // is at every link of a presented chain
+            // (`verify_capability_chain_structure`).
+            parent: None,
+            minted_under: if presented.is_some() {
                 ctx.capability_hash
             } else {
                 None
@@ -992,6 +1004,7 @@ mod tests {
         // for — pattern derivation, codes, idempotency — and not S-15's bound.
         // The bound has its own rows.
         let presented = entity_capability::CapabilityToken {
+            minted_under: None,
             grants: entity_capability::unrestricted_handler_scope(),
             granter: entity_capability::Granter::Single(Hash::compute("test", b"granter")),
             grantee: Hash::compute("test", b"author"),
@@ -1012,6 +1025,7 @@ mod tests {
             serve_bound: Some(entity_capability::ServeBound::for_handler(
                 Some(entity_capability::unrestricted_handler_scope()),
                 &entity_capability::CapabilityToken {
+                    minted_under: None,
                     grants: Vec::new(),
                     granter: entity_capability::Granter::Single(Hash::zero()),
                     grantee: Hash::zero(),
@@ -1401,10 +1415,22 @@ mod tests {
         let grant_ent = handler.content_store.get(&grant_h).unwrap();
         let token = entity_capability::CapabilityToken::from_entity(&grant_ent).unwrap();
         assert_eq!(
-            token.parent,
+            token.minted_under,
             Some(presented_hash),
             "S-15 rule 3: the minted grant records the PRESENTED capability's content \
-             hash as `parent`, so revoking the caller's token revokes what it minted"
+             hash as `minted_under`, so revoking the caller's token revokes what it \
+             minted (B C-10 renamed the field; `parent` is §5.5's link only)"
+        );
+        // ⛔ **And NO `parent`** — go's `s15_register_within_caller_is_that_grant`
+        // asserts both halves, and the second is the one that matters: a grant
+        // carrying rule 3's link in §5.5's field is a grant a verifier walks as
+        // a chain, which is the two meanings C-10 split.
+        assert!(
+            token.parent.is_none(),
+            "B C-10: the minted grant carries no `parent`. Linkage across it could never \
+             hold anyway — this grant's granter is the local peer and its parent's \
+             grantee is the caller — so one field holding both meanings is what made a \
+             stored grant presentable"
         );
     }
 
@@ -1416,6 +1442,7 @@ mod tests {
         // The caller holds `app/foo` and nothing else — the confused-deputy
         // premise, verbatim from S-15's threat line.
         let narrow = entity_capability::CapabilityToken {
+            minted_under: None,
             grants: vec![GrantEntry {
                 readable: true,
                 handlers: PathScope::new(vec!["system/handler".into()]),
@@ -1469,6 +1496,7 @@ mod tests {
         let handler = test_handler();
         let expiry = 1_900_000_000_000u64;
         let mut presented = entity_capability::CapabilityToken {
+            minted_under: None,
             grants: entity_capability::unrestricted_handler_scope(),
             granter: entity_capability::Granter::Single(Hash::compute("test", b"granter")),
             grantee: Hash::compute("test", b"author"),

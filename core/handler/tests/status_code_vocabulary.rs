@@ -78,6 +78,15 @@ const RETIRED: &[(&str, &str)] = &[
     ("signature_path_conflict", "S-10 resolves a slot collision by verification; §6.5's conflict refusal is deleted"),
     ("cross_peer_cascade_depth_exceeded", "a second spelling for the one depth-32 bound; C-1 allocates `cascade_depth_exceeded` for both"),
     ("decode_entity", "defined nowhere; §3.3's 502 row (Y-1) defines `bad_gateway`"),
+    // ⭐ Retired for the same reason as `signature_path_conflict`: the spelling
+    // was right and the RULE it reported is gone. The carried-request proposal
+    // (DRAFT 3 §3, ruled 2026-10-15) replaces §4.2a — *"a session carries
+    // frames … verified on them, **whoever sent it**"* — so there is no
+    // not-the-session's-author condition left to report. What stands in its
+    // place is the structure step's `400 invalid_request` for an unprotected
+    // request with no `expires_at`, which is a different fact about a different
+    // field.
+    ("not_session_author", "the carried-request proposal replaces §4.2a: a session carries any authored request, verified on its own signature, audience and capability (DRAFT 3 §3)"),
     ("rehash", "defined nowhere; §3.3's 502 row (Y-1) defines `bad_gateway`"),
     ("invalid_peer_pattern", "§4.7 forbids minting it — a synonym of `invalid_request` (P-8)"),
     ("unknown_operation", "§3.3's 501 row: a synonym of `unsupported_operation` and MUST NOT be emitted (0.8.2.6)"),
@@ -226,6 +235,17 @@ const FROZEN: &[&str] = &[
     "not_registered",
     "not_subscription_owner",
     "not_suspended",
+    // ⛔ **§4.2b item 2 (carried-request proposal DRAFT 3; `501`, settled at
+    // DRAFT 2 with go, RP-7).** A peer that does not offer `once` refuses the
+    // request rather than running it as if the field were absent — *"an
+    // ignored `once` is a guarantee the author was told it had"*. This peer
+    // does not offer it, so this spelling is the whole of its `once` support.
+    //
+    // ⚠ **Its home is a RULED PROPOSAL, not the landed §3.3**, and that is
+    // stated rather than glossed: the fold lands it in §3.3's 501 row. go and
+    // keystone emit it today, and a seat that waited for the fold to emit it
+    // would run a `once` request as if nobody had asked.
+    "once_unsupported",
     "parent_decode_failed",
     "parent_not_found",
     "path_exists",
@@ -246,6 +266,16 @@ const FROZEN: &[&str] = &[
     "reentry_dispatch_failed",
     "remote_fetch_failed",
     "replay_detected",
+    // ⛔ **The AUTHOR's deadline — carried-request proposal DRAFT 3 §3, `403`**
+    // (Q-2, ruled: a new code rather than reusing `capability_expired`,
+    // because *"the author's deadline and the capability's lifetime are
+    // different facts with different owners"*). Judged after the signature
+    // step and before the chain, so an expired request outside its capability
+    // reads this and not `capability_denied`.
+    //
+    // ⚠ **A ruled proposal's code, as `once_unsupported` is.** The fold adds
+    // it to §3.3's 403 row; go and keystone emit it now.
+    "request_expired",
     "resolved_not_found",
     "resource_target_mismatch",
     "result_encode_failed",
@@ -390,6 +420,50 @@ fn scan() -> (BTreeSet<String>, usize) {
                     codes.insert(code);
                     sites += 1;
                 }
+            }
+        }
+        // ⛔ **THE FIFTH CARRIER — a typed refusal TUPLE, and the gate was
+        // blind to it the day it was written** (found building the
+        // carried-request proposal's §5.2 order, 2026-10-15).
+        //
+        // `entity_protocol::carried::StepRefusal` is `(u32, &'static str,
+        // String)`: a step returns `Some((403, "request_expired", why))` and
+        // the dispatcher hands the three to `build_error_response`. Two live
+        // wire codes — `request_expired` and `once_unsupported` — reached the
+        // wire through it and this scan reported **NEW: []**.
+        //
+        // ⭐ **This is the same class as the fourth carrier, in a new shape,
+        // and that is what makes it worth a rule rather than a fix.** The
+        // margin above already says it: *"a gate keyed on the SHAPE of a call
+        // site is only as wide as the shapes enumerated in it, and a new
+        // carrier is invisible rather than noisy."* It bit once at
+        // `error_message:` and once here. **Adding a refusal carrier means
+        // adding its shape HERE, in the same edit** — and the symptom if you
+        // do not is this gate passing.
+        //
+        // ⚠ **Keyed on `Some((` and not on the digits alone**, deliberately: a
+        // bare `(401, "authentication_failed")` is how half this tree's tests
+        // spell an *assertion*, and matching those would file codes the tree
+        // only ever checks for as codes it emits — which is a different claim
+        // and a weaker list.
+        for (idx, _) in s.match_indices("Some((") {
+            // ⚠ **`trim_start` on both halves, and the first version of this
+            // loop lacked it — so it matched nothing and printed clean.**
+            // `rustfmt` breaks a three-element refusal tuple across lines, so
+            // the real shape in this tree is `Some((\n    403,\n "code",`.
+            // A carrier matcher that only handles the one-line spelling is the
+            // blindness this carrier was added to fix, one layer down.
+            let after = s[idx + "Some((".len()..].trim_start();
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.is_empty() {
+                continue;
+            }
+            let Some(tail) = after[digits.len()..].trim_start().strip_prefix(',') else {
+                continue;
+            };
+            if let Some(code) = first_arg_code(tail, &consts) {
+                codes.insert(code);
+                sites += 1;
             }
         }
         // `STATUS_X,` followed by the code — the `build_error_response` and

@@ -241,6 +241,24 @@ async fn answer_within(
     dialed: &mut entity_peer::session_link::DialedSession,
     secs: u64,
 ) -> Option<Coded> {
+    let env = answer_envelope_within(dialed, secs).await?;
+    let resp = entity_protocol::parse_execute_response(&env)
+        .expect("the refusal is an EXECUTE_RESPONSE (§4.11's emission shape)");
+    Some(coded_from_response(&resp))
+}
+
+/// [`answer_within`] before the response is parsed — the whole envelope, for a
+/// row that needs what rides in `included` (the handshake's grant) rather than
+/// just the `(status, code)` pair.
+///
+/// ⚠ **`decode_envelope` here is the CLOSED decoder, which is deliberate**: a
+/// response whose wrapper is not §3.1's shape is one a caller discards (F121),
+/// so a peer of ours emitting one should redden a row rather than be tolerated
+/// by the harness that reads it.
+async fn answer_envelope_within(
+    dialed: &mut entity_peer::session_link::DialedSession,
+    secs: u64,
+) -> Option<entity_entity::Envelope> {
     let answered = tokio::time::timeout(
         std::time::Duration::from_secs(secs),
         read_frame(&mut dialed.reader, DEFAULT_MAX_FRAME_SIZE),
@@ -250,10 +268,7 @@ async fn answer_within(
         Err(_) | Ok(Err(_)) => return None,
         Ok(Ok(f)) => f,
     };
-    let env = decode_envelope(&frame).expect("the refusal is a decodable envelope");
-    let resp = entity_protocol::parse_execute_response(&env)
-        .expect("the refusal is an EXECUTE_RESPONSE (§4.11's emission shape)");
-    Some(coded_from_response(&resp))
+    Some(decode_envelope(&frame).expect("the refusal is a decodable envelope"))
 }
 
 /// Write `bytes` verbatim as the first thing the SESSION ever carries, then read
@@ -513,6 +528,7 @@ async fn established_session() -> (
         &entity_protocol::default_advertised_protocols(),
         &entity_protocol::default_advertised_hash_formats(entity_hash::HASH_ALGORITHM_SHA256),
         &entity_protocol::default_advertised_key_types(),
+        entity_protocol::channel::CHANNEL_ECS,
     )
     .expect("authenticate");
     let frame = entity_wire::encode_envelope(&auth);
@@ -614,42 +630,44 @@ async fn a_truncated_frame_on_an_established_connection_is_answered_400() {
 
 /// Arms (a), (b) and (f) on a real handshake.
 ///
-/// `dispatch_raw` is the injection point: it registers a demux entry under the
-/// `request_id` it is handed and writes the bytes it is handed **verbatim** as
-/// one frame. Both refusals here are uncorrelated (`request_id: ""`, which is
-/// §4.11's *"best-effort coded frame carrying no correlation"*), so the rows
-/// register under `""` and read the answer that comes back on it.
+/// ⛔ **READ OFF THE SOCKET, NOT THROUGH A CALLER — AND THAT CHANGED AT
+/// CARRIED-REQUEST DRAFT 6.** This helper used `dispatch_raw` and awaited the
+/// answer as an ordinary caller would. Every refusal it drives is one §3a now
+/// gives **no `request`** — a frame that is not an envelope, a tag in a `data`
+/// field, a non-canonical encoding (F118) — and *"a refusal with no `request`
+/// ends nothing"*, so **a conformant caller is required to discard exactly the
+/// answers these rows exist to read.** The await timed out and the rows reported
+/// *"nothing came back"* while the peer was answering correctly.
+///
+/// ⚠ **That is a false negative with a confident message, which is the worst
+/// shape a row can have** — the failure text asserted a silent drop, which is a
+/// real defect this file was written for, so a reader would have gone looking
+/// for a regression in the emission site. The rule changed; the obligation did
+/// not. **So the instrument moves below §3a rather than the rows being deleted
+/// or weakened.**
+///
+/// ⭐ **And it is strictly the better instrument**: it measures what the peer
+/// *emits*, which is what §4.11 obliges, with no dependence on what a caller
+/// does with it. The §3a caller half has its own rows
+/// (`core/protocol`'s `signed_responses_3a`, and the discard-counter row in
+/// `core/peer`'s `a_miskeyed_included_map_…`).
 async fn established_refusal(payload: Vec<u8>) -> (Option<Coded>, bool) {
-    use remote::RemoteEndpoint as _;
-    use transport::{Connector as _, MemoryConnector, MemoryListener, MemoryTransportRegistry};
+    use tokio::io::AsyncWriteExt as _;
 
-    let registry = MemoryTransportRegistry::new();
-    let (shared, pid) = server();
-    let listener = MemoryListener::bind(pid.clone(), registry.clone()).unwrap();
-    let shared_run = shared.clone();
-    let task = tokio::spawn(async move {
-        let _ = entity_peer::server::run(listener, shared_run).await;
-    });
-    tokio::task::yield_now().await;
+    let (mut dialed, grant, client, server_pid, handshake) = established_session_with_grant().await;
 
-    let client =
-        entity_crypto::IdentityKeypair::Ed25519(entity_crypto::Keypair::from_seed([0xA2u8; 32]));
-    let conn = MemoryConnector::new(registry.clone())
-        .connect(&format!("memory://{}", pid))
-        .await
-        .expect("connect");
-    let endpoint = remote::perform_connect(conn, &client, entity_hash::HASH_ALGORITHM_SHA256)
-        .await
-        .expect("handshake");
+    async fn write_frame_raw(dialed: &mut entity_peer::session_link::DialedSession, frame: &[u8]) {
+        dialed
+            .writer
+            .write_all(&(frame.len() as u32).to_be_bytes())
+            .await
+            .expect("length prefix");
+        dialed.writer.write_all(frame).await.expect("frame");
+        dialed.writer.flush().await.expect("flush");
+    }
 
-    let refusal = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        endpoint.dispatch_raw(String::new(), payload),
-    )
-    .await
-    .ok()
-    .and_then(|r| r.ok())
-    .map(|resp| coded_from_response(&resp));
+    write_frame_raw(&mut dialed, &payload).await;
+    let refusal = answer_within(&mut dialed, 5).await;
 
     // ⭐ **Arm (f), the arm nothing else implies.** The refusal must not take the
     // connection with it: on a multiplexed connection a bare close destroys
@@ -657,31 +675,127 @@ async fn established_refusal(payload: Vec<u8>) -> (Option<Coded>, bool) {
     // independently. Without this half, "refuses the frame" and "kills the
     // stream" produce the same observation for the refused frame itself, and
     // only one of the two is conformant.
+    //
+    // ⚠ **Kept as a genuinely ADMITTED request**, not as a second refusal. A
+    // second refusal would prove only that the read loop is alive; what §4.9(c)
+    // protects is an admitted request in flight, so the control stays an
+    // authenticated EXECUTE served on the same session. The grant it needs is
+    // recovered from the handshake's own response.
     let params = entity_entity::Entity::new(
         "system/params",
         entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![])),
     )
     .unwrap();
-    let survived = remote::send_execute(
-        &endpoint,
+    let control = remote::build_authenticated_execute(
         &client,
-        &format!("/{}/system/tree", pid),
+        &grant.capability,
+        &grant.included,
+        &std::collections::HashMap::new(),
+        "arm-f-control",
+        &format!("/{}/system/tree", server_pid),
+        server_pid.as_str(),
         "get",
         &params,
         Some(&entity_capability::ResourceTarget {
-            targets: vec![format!("/{}/system/type/", pid)],
+            targets: vec![format!("/{}/system/type/", server_pid)],
             exclude: vec![],
         }),
         None,
         None,
-        &std::collections::HashMap::new(),
-        None,
     )
-    .await
-    .is_ok();
+    .expect("build the arm-(f) control EXECUTE");
+    write_frame_raw(&mut dialed, &entity_wire::encode_envelope(&control)).await;
+    let survived = answer_within(&mut dialed, 5)
+        .await
+        .map(|c| c.status < 400)
+        .unwrap_or(false);
 
-    task.abort();
+    handshake.abort();
     (refusal, survived)
+}
+
+/// What the handshake hands back that a later authenticated EXECUTE needs.
+struct Grant {
+    capability: entity_entity::Entity,
+    included: std::collections::HashMap<entity_hash::Hash, entity_entity::Entity>,
+}
+
+/// [`established_session`] plus the grant recovered from the `authenticate`
+/// response, so a row can build an authenticated EXECUTE over the raw halves.
+///
+/// The capability is found **by type, with a second-hit guard** — the
+/// `authenticate` response includes exactly one `system/capability/token`, and a
+/// scan that took the first would silently pick the wrong entity if that ever
+/// stopped being true.
+async fn established_session_with_grant() -> (
+    entity_peer::session_link::DialedSession,
+    Grant,
+    entity_crypto::IdentityKeypair,
+    String,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::AsyncWriteExt as _;
+    let (shared, pid) = server();
+    let (mut dialed, handshake) = dialed_session(shared).await;
+
+    let client =
+        entity_crypto::IdentityKeypair::Ed25519(entity_crypto::Keypair::from_seed([0xA2u8; 32]));
+    let auth = entity_protocol::build_authenticate_envelope(
+        &client,
+        &dialed.binding,
+        &entity_protocol::default_advertised_protocols(),
+        &entity_protocol::default_advertised_hash_formats(entity_hash::HASH_ALGORITHM_SHA256),
+        &entity_protocol::default_advertised_key_types(),
+        entity_protocol::channel::CHANNEL_ECS,
+    )
+    .expect("authenticate");
+    let frame = entity_wire::encode_envelope(&auth);
+    dialed
+        .writer
+        .write_all(&(frame.len() as u32).to_be_bytes())
+        .await
+        .expect("len");
+    dialed.writer.write_all(&frame).await.expect("authenticate");
+    dialed.writer.flush().await.expect("flush");
+
+    let env = answer_envelope_within(&mut dialed, 10)
+        .await
+        .expect("the handshake completes honestly — every row below is post-establishment");
+    let resp = entity_protocol::parse_execute_response(&env).expect("the grant is a response");
+    assert_eq!(
+        resp.status, 200,
+        "a genuine handshake, end to end: these rows measure the MESSAGE LOOP's \
+         emission site and a failed authenticate would put them back on the \
+         handshake site, which Group A already covers"
+    );
+
+    let mut capability = None;
+    for e in env.included.values() {
+        if e.entity_type != entity_types::TYPE_CAP_TOKEN {
+            continue;
+        }
+        assert!(
+            capability.is_none(),
+            "the authenticate response includes exactly one capability token; two means \
+             this scan is picking an entity by type where it should resolve one by hash"
+        );
+        capability = Some(e.clone());
+    }
+    let capability = capability.expect("the authenticate response grants a capability token");
+
+    let included: std::collections::HashMap<_, _> =
+        env.included.iter().map(|(h, e)| (*h, e.clone())).collect();
+
+    (
+        dialed,
+        Grant {
+            capability,
+            included,
+        },
+        client,
+        pid,
+        handshake,
+    )
 }
 
 /// Arm (a) — a whole frame whose payload is not an envelope is answered
@@ -841,21 +955,39 @@ async fn a_refusal_does_not_cancel_an_admitted_request_in_flight() {
     tokio::pin!(admitted);
 
     // The refusal lands on the same connection while the above is pending.
+    //
+    // ⛔ **Its future is EXPECTED never to resolve, and that is DRAFT 6, not a
+    // hang.** These bytes are not an envelope, so §3a gives the refusal **no
+    // `request`** — and *"a refusal with no `request` ends nothing"*, so this
+    // caller is required to discard it and leave the request outstanding. The
+    // row previously awaited this future as proof the refusal was emitted; that
+    // proof has moved to the discard counter, which §3a asks a caller to keep
+    // for exactly this purpose.
+    //
+    // ⚠ **Only the refusal's half changed. Arm (f) — the property this row
+    // exists for — is untouched**: the admitted request must still be served,
+    // and it is still awaited to completion below.
     let refusal = endpoint.dispatch_raw(String::new(), b"\xde\xad\xbe\xef garbage".to_vec());
+    tokio::pin!(refusal);
 
-    let (refused, served) = tokio::time::timeout(
+    let served = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        futures_util::future::join(refusal, admitted),
+        futures_util::future::select(refusal, admitted),
     )
     .await
-    .expect("neither half may hang");
+    .expect("arm (f)'s half may not hang: the admitted request MUST be answered");
 
-    task.abort();
+    let served = match served {
+        // The admitted request finished — the ordering this row asserts.
+        futures_util::future::Either::Right((served, _)) => served,
+        // The discarded refusal resolved first, which would mean a caller ended
+        // a wait on a response naming nothing.
+        futures_util::future::Either::Left(_) => panic!(
+            "§3a: a refusal naming no `request` must NOT end the wait it was written \
+             against. This resolving at all is the deleted id-only match coming back"
+        ),
+    };
 
-    assert!(
-        refused.is_ok(),
-        "the refusal itself is still answered (§4.11's `[MUST]`)"
-    );
     assert!(
         served.is_ok(),
         "arm (f): an admitted request in flight on a multiplexed connection \
@@ -863,6 +995,15 @@ async fn a_refusal_does_not_cancel_an_admitted_request_in_flight() {
          pre-admission refusal fails every one of them at once, which §4.9(c) \
          forbids for each of them independently"
     );
+    assert_eq!(
+        endpoint.discarded_responses(),
+        1,
+        "and the refusal WAS emitted — §4.11's `[MUST]` still binds, it is only no \
+         longer addressed to a waiting caller. Zero here is the silent-drop defect \
+         this file was written for, now observable only through this counter"
+    );
+
+    task.abort();
 }
 
 // ---------------------------------------------------------------------------
@@ -1006,4 +1147,257 @@ async fn a_tag_nested_deep_inside_data_is_refused_at_every_depth() {
         "§6.3 detection is at every nesting depth, not at the top of `data`"
     );
     assert!(survived);
+}
+
+// ---------------------------------------------------------------------------
+// The non-canonical class (§1.11, ECF §9.2) — relocated here at DRAFT 6
+// ---------------------------------------------------------------------------
+
+/// ⛔ **The three non-canonical shapes are refused `400 non_canonical_ecf`, each
+/// with the code that names the caller's remedy.**
+///
+/// ⚠ **RELOCATED from `merge_byte_fidelity_vector.rs` at carried-request
+/// DRAFT 6, with every assertion intact.** There, all three were driven as the
+/// `params` of an authenticated EXECUTE and read through a `RemoteConnection`.
+/// A non-canonical envelope is F118's shape — refused with **no `request`** —
+/// and *"a refusal with no `request` ends nothing"*, so a conformant caller
+/// discards it and its body is unreachable from any caller API. The rows became
+/// timeouts reporting *"a dropped frame, not a refusal"*, which was the opposite
+/// of what the peer was doing.
+///
+/// ⭐ **Three inputs, three spec revisions, one class, and two of them were
+/// go's reds.** `NON_CANONICAL` is `0.8.3.23`'s; `undefined` and the unassigned
+/// simple value are ECF 1.11's (P-6), and go measured this peer **admitting the
+/// first with `200`** and **answering nothing at all** for the second. That is
+/// why the code, not just the status, is asserted — and why it is asserted off
+/// the socket.
+#[tokio::test]
+async fn the_three_non_canonical_shapes_are_refused_non_canonical_ecf() {
+    // `{"v": 1}` with `1` written as a two-byte head — decodes perfectly, and
+    // its ENCODING is what is wrong, so `invalid_request` would tell an honest
+    // caller its frame is broken when its encoder is.
+    const NON_CANONICAL: [u8; 5] = [0xa1, 0x61, 0x76, 0x18, 0x01];
+    // `{"v": undefined}` — not an ECF value (ECF 1.11, P-6).
+    const UNDEFINED: [u8; 4] = [0xa1, 0x61, 0x76, 0xf7];
+    // `{"v": simple(0)}` — every simple value but false/true/null is non-ECF.
+    const UNASSIGNED_SIMPLE: [u8; 4] = [0xa1, 0x61, 0x76, 0xe0];
+
+    for (label, data, why) in [
+        (
+            "non-minimal integer",
+            NON_CANONICAL.to_vec(),
+            "a member of §9.2's class since 0.8.3.23 — NOT `invalid_request`, which \
+             would tell an honest caller its frame is broken when its encoder is",
+        ),
+        (
+            "undefined",
+            UNDEFINED.to_vec(),
+            "ECF 1.11: `undefined` is not an ECF value; go measured this peer ADMITTING \
+             it with 200 (`merge_p6_undefined_refused`)",
+        ),
+        (
+            "unassigned simple value",
+            UNASSIGNED_SIMPLE.to_vec(),
+            "ECF 1.11: every simple value but false/true/null is non-ECF. go got NO \
+             RESPONSE for this one (`merge_p6_unassigned_simple_refused`) — a \
+             pre-admission refusal owes a coded frame (§4.11)",
+        ),
+    ] {
+        // Spliced raw into a root `data` field — the same carrier the tag rows
+        // above use, and for the same reason: the whole-frame canonical pass is
+        // position-independent, so this measures the class and not one field.
+        let (refusal, survived) = established_refusal(envelope_with_raw_inner(&data)).await;
+
+        assert_eq!(
+            refusal,
+            Some(Coded {
+                status: 400,
+                code: "non_canonical_ecf".to_string()
+            }),
+            "{label}: refused at admission with the code that names the remedy (§4.7) — \
+             {why}. `None` here is a silent drop or a bare close, which §4.11 makes two \
+             distinct non-conformances and both of which leave a caller nothing to act on"
+        );
+        assert!(
+            survived,
+            "{label}: arm (f) — the refusal must not take the connection with it"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// F121 — the closed wrapper, ON THE WIRE (carried-request DRAFT 7)
+// ---------------------------------------------------------------------------
+
+/// ⛔ **A frame whose wrapper carries a key §3.1 does not define is refused
+/// `400 invalid_request`, OVER A SOCKET, and the connection survives.**
+///
+/// ⚠ **`core/wire`'s `closed_wire_wrapper.rs` is the floor under this row, not a
+/// substitute for it** — this repo's standing distinction, and it has been
+/// load-bearing twice (`merge_byte_fidelity_vector`'s header records four layers
+/// between the socket and the handler that each re-encoded a payload with the
+/// unit rows green). What this row adds is that the refusal **reaches the wire
+/// as a coded frame**: §4.11's obligation is about emission, and a decoder that
+/// returns the right error into a path that drops it is the silent disposition
+/// this whole file exists for.
+///
+/// ⭐ **The attack, restated at the level this row measures it.** These bytes are
+/// an honest request plus one key no hash covers, so they carry the honest
+/// request's name (§3a). A peer that tolerated the key would answer **under that
+/// name** — and the answer is signed, so a caller accepts it and discards the
+/// real one. Anyone on the path can write it. The refusal must therefore name
+/// **nothing**, which is what `answer_within` reading `request: None` below
+/// pins.
+#[tokio::test]
+async fn a_frame_whose_wrapper_carries_an_undefined_key_is_refused_invalid_request() {
+    // An honest `system/hello`-rooted envelope — the same carrier the tag rows
+    // use — with a 14-character key appended to the ENVELOPE map. ECF §1.3
+    // orders keys by encoded length first, so a key this long sorts after both
+    // `root` and `included` and the frame stays canonical. A shorter key would
+    // be refused `non_canonical_ecf` by the pass one layer up, and the row would
+    // then be measuring the wrong check.
+    let honest = envelope_with_raw_inner(&[0xa1, 0x61, b'v', 0x01]);
+    let with_extra = {
+        let count = (honest[0] - 0xa0) as u64;
+        let mut out = Vec::new();
+        entity_ecf::encode_head(&mut out, 5 << 5, count + 1);
+        out.extend_from_slice(&honest[1..]);
+        entity_ecf::encode_cbor_text(&mut out, "zzzzzzzzzzzzzz");
+        out.push(0x01);
+        out
+    };
+
+    // CONTROL: the same frame WITHOUT the extra key is refused for its root type
+    // (`system/hello` is not an EXECUTE), not for its wrapper. Without this, the
+    // row below passes for a peer that refuses every frame — and both refusals
+    // are `400 invalid_request`, so the control is what separates them.
+    let (control, control_survived) = established_refusal(honest).await;
+    assert!(
+        control_survived,
+        "CONTROL: arm (f) — the connection survives the root-type refusal"
+    );
+    assert_eq!(
+        control.map(|c| c.status),
+        Some(400),
+        "CONTROL: the honest-wrapper frame is answered. If this is `None` the row below \
+         cannot tell `refused the key` from `refused everything`"
+    );
+
+    let (refusal, survived) = established_refusal(with_extra).await;
+    assert_eq!(
+        refusal,
+        Some(Coded {
+            status: 400,
+            code: "invalid_request".to_string()
+        }),
+        "F121: §3.1's wrapper is closed, and a frame that breaks it is `400 \
+         invalid_request`. `None` here is the silent drop — and tolerating the key \
+         instead would be worse than either, because the peer would then ANSWER, under \
+         the honest request's name"
+    );
+    assert!(
+        survived,
+        "arm (f): the refusal must not take the connection with it"
+    );
+}
+
+/// ⛔ **`{root, included: {}}` is refused on the wire too** — F121's shape ④,
+/// which needs no extra key at all.
+///
+/// `{root}` and `{root, included: {}}` have **one name**, because the name is
+/// computed from the root's hash and the `included` keys and an empty map
+/// contributes none.
+///
+/// ⛔ **The rule is right; arch's stated reason for it is FALSE** (F122, found at
+/// `entity-core-py`). §12d says *"no request meets it honestly, since every
+/// request carries its author's signature in `included`"* — but `renew`, `ping`
+/// and an unauthenticated read have **no author**, and this peer sends all
+/// three. **The sound reason is one value, one encoding**: absent and empty are
+/// the same fact, so the wire gets one spelling for it, which holds whether or
+/// not any honest request has an `included` map at all.
+///
+/// Our own encoder has always written `{root}` — pinned in `core/wire`'s
+/// `our_encoder_omits_an_empty_included_rather_than_writing_it`, which is why
+/// py's break against go is py's encoder and not ours. ⚠ **It is now OUR break
+/// with py too**, and that is wider than go's `-16-d` said: from this commit a
+/// rust peer refuses every py frame written the old way, exactly as go does.
+#[tokio::test]
+async fn a_frame_writing_an_empty_included_map_is_refused_invalid_request() {
+    let honest = envelope_with_raw_inner(&[0xa1, 0x61, b'v', 0x01]);
+    assert_eq!(
+        honest[0], 0xA1,
+        "fixture: the carrier writes a one-key envelope map, so `included` is absent"
+    );
+    let empty_included = {
+        let mut out = vec![0xA2];
+        out.extend_from_slice(&honest[1..]);
+        entity_ecf::encode_cbor_text(&mut out, "included");
+        out.push(0xA0);
+        out
+    };
+
+    let (refusal, survived) = established_refusal(empty_included).await;
+    assert_eq!(
+        refusal,
+        Some(Coded {
+            status: 400,
+            code: "invalid_request".to_string()
+        }),
+        "F121 shape ④: `included` is present only when it has entries"
+    );
+    assert!(survived, "arm (f)");
+}
+
+/// ⛔ **A reserved `content_hash` format code is `400
+/// unsupported_content_hash_format`, not `invalid_request` — and THIS SEAT HAD
+/// IT WRONG.**
+///
+/// ⭐ **The defect, measured here before it was fixed.** `decode_entity` parsed
+/// the hash with `Hash::from_bytes(..).map_err(|e| CborDecode(e.to_string()))`.
+/// `from_bytes` **already** distinguished an unsupported format from malformed
+/// bytes; the `to_string()` threw the distinction away one line later, so every
+/// frame ingress answered a reserved code `400 invalid_request`. The right
+/// family and the wrong remedy — §4.11's own rule is that this still counts as
+/// the wrong code, because the code selects what the sender does next.
+///
+/// ⚠ **No row saw it because every row asserted the status**, and the status was
+/// right. This file's header already says the code belongs to the cause and not
+/// to the class; that principle had a hole in it at the hash axis.
+///
+/// ⚠ **And a reserved code's width is an earmark, not a fact** — `0x02` with a
+/// 32-byte digest is still this code, because `0x09` and `0x0A`–`0x1F` have no
+/// width at all. §1.2's `peer_id` rule (`0.8.3.25`) on the hash axis.
+#[tokio::test]
+async fn a_reserved_content_hash_format_is_its_own_code_not_invalid_request() {
+    // A root whose `content_hash` is `0x02 || 32 bytes`: a reserved format code,
+    // at a width the §1.2 table does not earmark for it.
+    let frame = {
+        let mut e = vec![0xA3];
+        entity_ecf::encode_cbor_text(&mut e, "data");
+        e.extend_from_slice(&[0xa1, 0x61, b'v', 0x01]);
+        entity_ecf::encode_cbor_text(&mut e, "type");
+        entity_ecf::encode_cbor_text(&mut e, entity_types::TYPE_EXECUTE);
+        entity_ecf::encode_cbor_text(&mut e, "content_hash");
+        let mut h = vec![0x02u8];
+        h.extend_from_slice(&[0u8; 32]);
+        entity_ecf::encode_cbor_bstr(&mut e, &h);
+        let mut out = vec![0xA1];
+        entity_ecf::encode_cbor_text(&mut out, "root");
+        out.extend_from_slice(&e);
+        out
+    };
+
+    let (refusal, survived) = established_refusal(frame).await;
+    assert_eq!(
+        refusal,
+        Some(Coded {
+            status: 400,
+            code: "unsupported_content_hash_format".to_string()
+        }),
+        "§1.2 / DRAFT 7 `put` step 1: a format code this peer does not run gets its own \
+         code, whatever the digest's length. `invalid_request` here is the defect this \
+         row was written for — it tells a sender its bytes are broken when its FORMAT \
+         is the thing this peer cannot read"
+    );
+    assert!(survived, "arm (f)");
 }

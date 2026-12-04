@@ -142,11 +142,28 @@ async fn a_capability_minted_in_an_execute_response_lands_with_its_signature_bou
         .find(|e| e.entity_type == "system/capability/token")
         .expect("the response carries the issued token")
         .clone();
+    // ⛔ **FOUND BY TARGET, NOT BY TYPE — and §3a is why this had to change.**
+    // Every response now carries a **second** `system/signature`, the
+    // responder's over the response ROOT (carried-request DRAFT 3 §3a), so
+    // *"the signature in `included`"* is no longer a single thing. A `find` by
+    // type alone picked whichever one the map's iteration order reached,
+    // which made this row pass or fail by hash order.
+    //
+    // ⚠ **The class is wider than this test**: any consumer that identifies a
+    // signature by type rather than by what it points AT now has a second
+    // candidate. The production readers do it right — `find_signature_for`
+    // and the §6.5 ingest both key on `target` — and the ingest additionally
+    // skips a root-targeted signature outright (§6.5, 0.8.3.18), which is what
+    // keeps §3a from binding one tree entry per response forever.
     let sig = res
         .included
         .values()
-        .find(|e| e.entity_type == entity_entity::TYPE_SIGNATURE)
-        .expect("and its detached signature")
+        .filter(|e| e.entity_type == entity_entity::TYPE_SIGNATURE)
+        .find(|e| {
+            entity_types::SignatureData::from_entity(e)
+                .is_ok_and(|sd| sd.target == token.content_hash)
+        })
+        .expect("and its detached signature, the one over the TOKEN")
         .clone();
 
     // **The claim.** The signature is bound in B's OWN index at the §3.5

@@ -255,7 +255,23 @@ pub const READER_ENDED_ERROR: &str = "connection is over: the transport reader e
 /// Public so the accept-side message loop can share one table with an
 /// [`InboundReentryEndpoint`] (§6.11(b)): the loop routes inbound
 /// EXECUTE_RESPONSE frames in, the endpoint registers awaiters.
-pub type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<entity_protocol::ParsedResponse>>>>;
+pub type Pending = Arc<Mutex<HashMap<String, PendingEntry>>>;
+
+/// One outstanding request: who is waiting, and **which request they sent**.
+///
+/// ⛔ **The hash is §3a's whole caller-side test** (carried-request DRAFT 3):
+/// *"A caller accepts a response only when … its `request` is the content hash
+/// of a request the caller sent and has not had answered."* Correlating by
+/// `request_id` alone cannot do it — two authors on one session may choose the
+/// same id, and `request` is what tells them apart (§6.11 (b)) — so the hash is
+/// remembered beside the awaiter rather than re-derived later, by which time the
+/// frame is gone.
+pub struct PendingEntry {
+    /// The content hash of the EXECUTE this awaiter sent.
+    pub request: entity_hash::Hash,
+    /// The awaiter.
+    pub tx: oneshot::Sender<entity_protocol::ParsedResponse>,
+}
 
 /// Construct an empty [`Pending`] demux table.
 pub fn new_pending() -> Pending {
@@ -292,9 +308,6 @@ pub struct RemoteConnection {
     pub remote_peer_id: String,
     /// Remote peer's identity entity hash (content hash of their system/peer entity).
     pub remote_identity_hash: Hash,
-    /// Monotonic request counter — atomic so concurrent `send_execute`
-    /// calls on the same connection get distinct IDs.
-    request_seq: AtomicU64,
     /// Reader-task handle. On native, a `tokio::task::JoinHandle<()>`
     /// aborted on `Drop`. On WASM, `()` — there's no abort primitive for
     /// `wasm_bindgen_futures::spawn_local`; the reader loop terminates
@@ -334,6 +347,25 @@ pub struct RemoteConnection {
     /// which is exactly the ambiguity that left the V3 direction-B cell reported
     /// as unscorable instead of as a result.
     reciprocal_grant_sent: bool,
+    /// **How many responses §3a discarded on this connection** (carried-request
+    /// DRAFT 3 §3a: *"A caller SHOULD count the responses it discards. It is
+    /// the only sign that someone on the path is writing them."*).
+    ///
+    /// ⚠ **A counter, not a log line, because the signal is the RATE.** One
+    /// discard is a race or a peer mid-upgrade; a stream of them is somebody on
+    /// the path writing answers, and nothing else in the protocol surfaces that
+    /// at all — the request simply times out.
+    discarded_responses: Arc<AtomicU64>,
+    /// **The name of the channel binding this connection's session ran over**
+    /// (§4.0a, §4.3) — recorded into
+    /// `system/connection.parameters.channel` (CH-PY-3).
+    ///
+    /// ⚠ **Carried rather than re-derived at the write site**: the write happens
+    /// after the handshake returns, where the live session state is already
+    /// gone, and a value re-derived there would be *this peer's default* rather
+    /// than *what ran* — which is the exact distinction CH-PY-3 makes the field
+    /// required to preserve.
+    channel: String,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -357,6 +389,16 @@ impl RemoteConnection {
     pub fn reader_ended(&self) -> bool {
         self.reader_ended.load(Ordering::Acquire)
     }
+
+    /// The channel binding this connection's session ran over (§4.3).
+    pub fn channel(&self) -> &str {
+        &self.channel
+    }
+
+    /// Responses §3a discarded on this connection (see the field).
+    pub fn discarded_responses(&self) -> u64 {
+        self.discarded_responses.load(Ordering::Relaxed)
+    }
 }
 
 impl RemoteEndpoint for RemoteConnection {
@@ -373,11 +415,9 @@ impl RemoteEndpoint for RemoteConnection {
         &self.auth_included
     }
     fn next_request_id(&self) -> String {
-        let seq = self
-            .request_seq
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_add(1);
-        format!("req-{}", seq)
+        // F108: fresh and unpredictable per call — see `fresh_request_id` for
+        // why the counter this replaced was a defect and not a style choice.
+        fresh_request_id()
     }
     fn transport_type(&self) -> &'static str {
         "stream"
@@ -386,8 +426,26 @@ impl RemoteEndpoint for RemoteConnection {
         Box::pin(async move {
             let (tx, rx) = oneshot::channel();
             {
+                // ⛔ **§3a: remember the NAME OF THE ENVELOPE this awaiter sent**
+                // (carried-request DRAFT 6). *"The sender computes it over the
+                // envelope it wrote."*
+                //
+                // ⚠ **The root's hash is no longer the name**, and this is the
+                // caller half of F120: a copy of our frame with the author's
+                // signature altered has **our root** and **a different
+                // envelope**, so a refusal of the copy must not match what we
+                // are waiting on. Keying this on `root.content_hash` is the
+                // planted defect go's `session_broken_copy_refusal_names_the_copy`
+                // row turns red.
+                //
+                // A frame whose envelope does not decode is not one we built, so
+                // the zero hash here can match no response's `request` — the
+                // fail-closed direction, unchanged.
+                let request = entity_wire::decode_envelope(&frame)
+                    .map(|e| entity_wire::envelope_name(&e))
+                    .unwrap_or_else(|_| entity_hash::Hash::zero());
                 let mut p = self.pending.lock().unwrap();
-                p.insert(request_id.clone(), tx);
+                p.insert(request_id.clone(), PendingEntry { request, tx });
             }
 
             // The reader owns the read half; once it has ended, nothing will
@@ -512,10 +570,6 @@ pub struct InboundReentryEndpoint {
     /// *"between two peers nothing is lost."* A core-only client that never
     /// pings is never probed, which is the intended outcome.
     initiator_serves_inbound: std::sync::atomic::AtomicBool,
-    /// Monotonic counter in a distinct `reentry-N` namespace so these IDs
-    /// never collide with the inbound EXECUTE `request_id`s the remote chose
-    /// (which we never place in `pending`).
-    request_seq: AtomicU64,
     /// Wall-clock ms of the last successful exchange on this connection, in
     /// **either** direction — a reentry dispatch that got its response, and
     /// (through [`Self::note_activity`]) any inbound frame the accept loop
@@ -550,7 +604,6 @@ impl InboundReentryEndpoint {
             auth_included: HashMap::new(),
             held_grant: Mutex::new(None),
             initiator_serves_inbound: std::sync::atomic::AtomicBool::new(false),
-            request_seq: AtomicU64::new(0),
             last_activity_ms: AtomicU64::new(0),
         }
     }
@@ -645,11 +698,10 @@ impl RemoteEndpoint for InboundReentryEndpoint {
         &self.auth_included
     }
     fn next_request_id(&self) -> String {
-        let seq = self
-            .request_seq
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_add(1);
-        format!("reentry-{}", seq)
+        // F108, on the reentry direction too: §4.1 makes the session symmetric,
+        // so a dialer serving and originating on one connection has the same
+        // obligation about its own ids.
+        fresh_request_id()
     }
     fn transport_type(&self) -> &'static str {
         "inbound-reentry"
@@ -661,8 +713,26 @@ impl RemoteEndpoint for InboundReentryEndpoint {
         Box::pin(async move {
             let (tx, rx) = oneshot::channel();
             {
+                // ⛔ **§3a: remember the NAME OF THE ENVELOPE this awaiter sent**
+                // (carried-request DRAFT 6). *"The sender computes it over the
+                // envelope it wrote."*
+                //
+                // ⚠ **The root's hash is no longer the name**, and this is the
+                // caller half of F120: a copy of our frame with the author's
+                // signature altered has **our root** and **a different
+                // envelope**, so a refusal of the copy must not match what we
+                // are waiting on. Keying this on `root.content_hash` is the
+                // planted defect go's `session_broken_copy_refusal_names_the_copy`
+                // row turns red.
+                //
+                // A frame whose envelope does not decode is not one we built, so
+                // the zero hash here can match no response's `request` — the
+                // fail-closed direction, unchanged.
+                let request = entity_wire::decode_envelope(&frame)
+                    .map(|e| entity_wire::envelope_name(&e))
+                    .unwrap_or_else(|_| entity_hash::Hash::zero());
                 let mut p = self.pending.lock().unwrap();
-                p.insert(request_id.clone(), tx);
+                p.insert(request_id.clone(), PendingEntry { request, tx });
             }
 
             // The accept loop that would route our response is finished. Same
@@ -1127,6 +1197,9 @@ pub async fn connect_and_pool(
         &remote.remote_identity_hash,
         crate::connection_state::transport_label(addr),
         addr,
+        // CH-PY-3: the binding this session ran over, recorded and never
+        // defaulted.
+        Some(remote.channel()),
     );
     crate::liveness::write_connected_status(
         shared.content_store.as_ref(),
@@ -1285,6 +1358,11 @@ pub async fn get_or_connect(
                 &http.remote_identity_hash(),
                 crate::connection_state::transport_label(&addr),
                 &addr,
+                // ⚠ **No registered binding ran here**: `http-poll` has no §4.0
+                // session (`A-R14-2`), so there is no name to record and
+                // inventing `"ecs"` would be a record of something that did not
+                // happen. Filed as `A-R15-1`.
+                None,
             );
             crate::liveness::write_connected_status(
                 content_store,
@@ -1456,6 +1534,7 @@ async fn adopt_transport_connection(
         &conn.remote_identity_hash,
         crate::connection_state::transport_label(addr),
         addr,
+        Some(conn.channel()),
     );
     crate::liveness::write_connected_status(
         content_store,
@@ -2261,6 +2340,8 @@ pub async fn perform_connect_with_dispatch(
         &session.local_protocols,
         &session.local_hash_formats,
         &session.local_key_types,
+        // K-1, as at the responder: the session's own binding name.
+        &session.channel,
     )
     .map_err(|e| PeerError::ConnectionError(format!("build authenticate: {}", e)))?;
     let auth_frame = encode_envelope(&auth_envelope);
@@ -2454,6 +2535,7 @@ pub async fn perform_connect_with_dispatch(
     // `ReaderTaskHandle` is a `JoinHandle` natively but `()` on wasm32 (no
     // abort — the reader ends at stream EOF), so this binding is a unit value
     // there; it is still stored as the `reader_task` field on both targets.
+    let discarded_responses = Arc::new(AtomicU64::new(0));
     #[allow(clippy::let_unit_value)]
     let reader_task = spawn_reader_loop(
         reader,
@@ -2471,8 +2553,27 @@ pub async fn perform_connect_with_dispatch(
             // it. Absent here means "not recorded from this direction", which
             // `PeerSession::with_minted` preserves rather than overwrites.
             remote_public_key: None,
+            // §3a: the responder's verified identity, from the handshake that
+            // just proved it. The dialer does not retain the raw key (above),
+            // but it does keep the entity it verified.
+            remote_identity: session.remote_identity.clone(),
             active_hash_format: entity_hash::default_hash_format(),
+            channel: session.channel.clone(),
         }),
+        // ⛔ **§3a: the identity of the peer we asked.** It is the `system/peer`
+        // the handshake verified, taken from `auth_included` by the hash we
+        // read off the verified signature — never re-derived (§4.5a item 4). A
+        // handshake that did not carry it leaves a zero-hash entity here, which
+        // verifies no signature at all: the fail-closed direction.
+        auth_included
+            .get(&remote_identity_hash)
+            .cloned()
+            .unwrap_or_else(|| Entity::new("system/peer", vec![0xa0]).expect("empty peer entity")),
+        // ⚠ **F113's transition, read from the binding this session ran over**:
+        // over a secure binding an unsigned response is still heard until the
+        // fold; over one that is not, it is discarded from the first build.
+        !entity_protocol::channel::is_secure(&session.channel),
+        discarded_responses.clone(),
     );
 
     Ok(RemoteConnection {
@@ -2482,11 +2583,13 @@ pub async fn perform_connect_with_dispatch(
         auth_included,
         remote_peer_id,
         remote_identity_hash,
-        request_seq: AtomicU64::new(0),
         reader_task,
         reader_ended,
         last_activity_ms: AtomicU64::new(0),
         reciprocal_grant_sent,
+        discarded_responses,
+        // CH-PY-3: what ran, taken from the session that ran it.
+        channel: session.channel.clone(),
     })
 }
 
@@ -2526,6 +2629,7 @@ pub(crate) fn build_reentry_grant_envelope(
         .peer_entity()
         .map_err(|e| PeerError::ConnectionError(format!("build identity: {}", e)))?;
     let cap_token = entity_capability::CapabilityToken {
+        minted_under: None,
         grants,
         granter: entity_capability::Granter::Single(local_identity.content_hash),
         grantee: grantee_hash,
@@ -2630,6 +2734,13 @@ pub(crate) fn reciprocal_cap_hash(grant: &Envelope) -> Option<Hash> {
 /// `escalate_unbound_suspect` (which escalates only from `suspect`) then
 /// finds nothing owed. The status entity would sit on `connected` for good.
 #[allow(clippy::type_complexity)]
+// Ten arguments: the read half, the demux table, the ended flag, the peer's id
+// for every log line, the write half (a pong needs one and no handler stack),
+// the reentry dispatch context, the authenticated session, and §3a's three.
+// Each is a distinct fact the reader cannot derive, and the §3a three least of
+// all: *which peer we asked*, *whether this binding leaves a response
+// unprotected*, and the counter the proposal asks a caller to keep.
+#[allow(clippy::too_many_arguments)]
 fn spawn_reader_loop(
     mut reader: Box<dyn AsyncRead + Unpin + Send>,
     pending: Pending,
@@ -2658,6 +2769,23 @@ fn spawn_reader_loop(
     // here would make that request answer `internal_error` on a dialed
     // connection and `200` on an accepted one, for the same protocol.
     session: Option<crate::connection::AuthenticatedSession>,
+    // ⛔ **§3a's two caller-side inputs** (carried-request DRAFT 3).
+    //
+    // `responder_identity` is the `system/peer` of **the peer this caller
+    // asked** — the one whose session proof it verified at the handshake, read
+    // off the wire and never re-derived (§4.5a item 4). A response signed by
+    // anybody else is not an answer from the peer we asked.
+    //
+    // ⚠ **`require_signed` is the ONE transitional case** (F113, *emit first,
+    // enforce second*): a response carrying **neither** a signature nor
+    // `request` is discarded over a binding that is not secure, and heard over
+    // a secure one until the fold. A response carrying **either** is held to
+    // both on every binding, always — see `verify_response`.
+    responder_identity: Entity,
+    require_signed_responses: bool,
+    // §3a: *"A caller SHOULD count the responses it discards. It is the only
+    // sign that someone on the path is writing them."*
+    discarded: Arc<AtomicU64>,
 ) -> ReaderTaskHandle {
     spawn_reader_task(async move {
         loop {
@@ -2770,7 +2898,24 @@ fn spawn_reader_loop(
                             crate::connection::build_pong_response(&envelope, &fields.request_id);
                         let writer = writer.clone();
                         let peer = remote_peer_id.clone();
+                        let pong_shared = reentry.clone();
+                        let pong_request = crate::connection::established_name(&envelope);
                         crate::runtime::spawn(async move {
+                            // §3a: a pong is an EXECUTE_RESPONSE like any
+                            // other. ⚠ Only signable where this dialer has a
+                            // reentry context to sign with; a context-free
+                            // dialer still answers, unsigned, which a
+                            // counterpart hears over a secure binding until the
+                            // fold (F113's transition) — recorded here rather
+                            // than left as a silent asymmetry.
+                            let pong = match pong_shared.as_ref() {
+                                Some(sh) => crate::connection::sign_outbound_response(
+                                    sh,
+                                    pong,
+                                    pong_request,
+                                ),
+                                None => pong,
+                            };
                             let frame = encode_envelope(&pong);
                             let mut w = writer.lock().await;
                             if let Err(e) = write_frame(&mut *w, &frame).await {
@@ -2787,6 +2932,7 @@ fn spawn_reader_loop(
                 match &reentry {
                     Some(shared) => {
                         let shared = shared.clone();
+                        let shared_for_sign = shared.clone();
                         let writer = writer.clone();
                         let peer = remote_peer_id.clone();
                         let session_task = session.clone();
@@ -2802,6 +2948,19 @@ fn spawn_reader_loop(
                                 session_task.as_ref(),
                             )
                             .await;
+                            // ⛔ **§3a on the DIALER's direction too.** §4.1
+                            // makes the session symmetric, so a dialer serving
+                            // an inbound EXECUTE is a responder for that
+                            // request and owes the same signed answer naming
+                            // the same request. ⚠ A seat that signed only the
+                            // accept path would pass every single-direction
+                            // row and fail go's PASS 7 multi-peer suite, where
+                            // this direction is what carries a relayed request.
+                            let response = crate::connection::sign_outbound_response(
+                                &shared_for_sign,
+                                response,
+                                crate::connection::established_name(&envelope),
+                            );
                             let resp_frame = encode_envelope(&response);
                             let mut w = writer.lock().await;
                             if let Err(e) = write_frame(&mut *w, &resp_frame).await {
@@ -2854,10 +3013,70 @@ fn spawn_reader_loop(
             // never held across await.
             let sender = pending.lock().unwrap().remove(&request_id);
             match sender {
-                Some(tx) => {
-                    // The receiver may have been dropped (e.g., timeout
-                    // raced ahead of the response). Best-effort send.
-                    let _ = tx.send(resp);
+                Some(entry) => {
+                    // ⛔ **§3a'S CALLER TEST, and a failed one does NOT end the
+                    // wait `[MUST]`** (carried-request DRAFT 3 §3a). *"A
+                    // response that fails either test is discarded, and the
+                    // request it claims to answer stays outstanding; at the
+                    // request's deadline it fails as §6.12's `recv_timeout`."*
+                    //
+                    // ⭐ **That last clause is the property**: *a forged response
+                    // must not be able to end a wait it could not answer.* A
+                    // caller that treated a failed check as a failed request
+                    // would hand an on-path party exactly the denial it was
+                    // reaching for — so the entry is put BACK and the reader
+                    // keeps reading.
+                    match entity_protocol::verify_response(
+                        &envelope,
+                        &responder_identity,
+                        entry.request,
+                        require_signed_responses,
+                    ) {
+                        Ok(()) => {
+                            // The receiver may have been dropped (e.g., timeout
+                            // raced ahead of the response). Best-effort send.
+                            let _ = entry.tx.send(resp);
+                        }
+                        // ⛔ **THE id-ONLY MATCH IS DELETED, AND ITS ABSENCE IS
+                        // THE RULE** (carried-request DRAFT 6 §3a: *"no response
+                        // is matched by `request_id` alone, because a
+                        // `request_id` is bound to nothing the responder
+                        // judged"*).
+                        //
+                        // What stood here accepted a validly-signed refusal that
+                        // named no request, on the reasoning that the pending
+                        // map is keyed per connection so *"exactly one
+                        // outstanding request carries that id"*. **That is true
+                        // and it was not enough:** the signature proves only
+                        // that the session's peer refused *something*, and every
+                        // no-name refusal is a shape an on-path party can
+                        // manufacture from our own honest request. Accepting one
+                        // hands them a denial for a request that is still
+                        // running — F120, which is why DRAFT 5 withdrew the
+                        // id-only arm and DRAFT 6 removed the field it rested
+                        // on.
+                        //
+                        // A no-name refusal now falls through to the arm below:
+                        // counted, logged, and **the request stays outstanding**
+                        // to its deadline. ⚠ The cost is real and was weighed
+                        // (§12c): an honest refusal of a frame we broke
+                        // ourselves now costs us a `recv_timeout` instead of a
+                        // prompt answer. Only a broken sender meets it.
+                        Err(why) => {
+                            discarded.fetch_add(1, Ordering::Relaxed);
+                            tracing::warn!(
+                                remote_peer = %remote_peer_id,
+                                request_id = %request_id,
+                                reason = ?why,
+                                "§3a: response discarded; the request stays outstanding and \
+                                 will fail as `recv_timeout` if nothing valid arrives"
+                            );
+                            // ⚠ **A caller SHOULD count the responses it
+                            // discards** (§3a): *"It is the only sign that
+                            // someone on the path is writing them."*
+                            pending.lock().unwrap().insert(request_id.clone(), entry);
+                        }
+                    }
                 }
                 None => {
                     tracing::warn!(
@@ -2884,6 +3103,36 @@ fn spawn_reader_loop(
     })
 }
 
+/// ⛔ **A FRESH, UNPREDICTABLE `request_id` PER CALL `[MUST]`** (carried-request
+/// proposal DRAFT 3 §4.2a's *a resend is a new request*, F108; §4.2b item 8,
+/// RP-3: *"an author chooses it unique among its own requests within their
+/// lifetimes, and unpredictable"*).
+///
+/// ⛔ **THIS REPLACED A PER-CONNECTION COUNTER, AND THE COUNTER WAS AN F108
+/// DEFECT AT THIS SEAT.** The ids were `req-1`, `req-2`, … from a sequence
+/// reset by every new `RemoteConnection` — so the ordinary resend, *the same
+/// call again after a lost connection*, minted `req-1` a second time and
+/// produced an EXECUTE **byte-identical to the first**. F108 is exactly that:
+///
+/// > *"A response names the bytes it answers, not which arrival of them. Two
+/// > presentations of one request share every answer, so a party that kept an
+/// > answer to the first (a `503 session_closing`, a refusal, a result) can
+/// > write it onto the second, and its signature and `request` both verify. A
+/// > new `request_id` gives the resend a hash no kept answer names."*
+///
+/// ⚠ **Found by building F108, not by a failing row.** go's note reads *"go's
+/// caller already mints a `request_id` per call, so the caller does not
+/// change"* — true of go's 16 random bytes and **not** of a counter that
+/// restarts. A per-call counter inside one connection satisfies the letter and
+/// the resend case is the one that matters, because it is the case the kept
+/// answer exists for.
+fn fresh_request_id() -> String {
+    let mut b = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut b);
+    // Hex, like go's, so an id is comparable across seats in a log.
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
 /// Build an authenticated EXECUTE envelope for sending to a remote peer.
 ///
 /// Per spec §5.2: author + capability + signature in the envelope.
@@ -2902,6 +3151,25 @@ fn spawn_reader_loop(
 /// explicitly). Empty `extra_included` + connection `capability` is
 /// byte-identical to the pre-G2 behavior — every existing caller is
 /// unaffected.
+/// `audience` is the peer this request is **for** (§4.2a, 0.8.3.26) — the
+/// `peer_id` of the peer we are sending to, inside the signed entity.
+///
+/// ⛔ **IT IS A REQUIRED PARAMETER, NOT AN `Option`, BECAUSE IT IS REQUIRED
+/// WITH `author` AND THIS FUNCTION ALWAYS WRITES `author`.** §4.2a makes
+/// `audience` *"required on every EXECUTE that carries `author`"*, and this is
+/// the only production builder of an author-carrying EXECUTE in the tree — so a
+/// bare `&str` here makes the omission unrepresentable and the compiler the
+/// gate at every call site. An `Option<&str>` would have let the one production
+/// caller keep passing nothing and every test keep compiling, which is how the
+/// field was missing in the first place: `AGENTS.md`'s `hello.timestamp` rule is
+/// *change the type, not the call sites*, and this is the same rule one
+/// parameter down.
+///
+/// ⚠ **Pass the DESTINATION's peer-id, never the local one and never a value
+/// derived from `uri`.** A request taken off its session is valid at no other
+/// peer precisely because the receiver compares this against *itself*; deriving
+/// it from the `uri` would make the check compare the address with itself and
+/// pass by construction. `send_execute` passes `conn.remote_peer_id()`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_authenticated_execute(
     keypair: &IdentityKeypair,
@@ -2910,11 +3178,70 @@ pub fn build_authenticated_execute(
     extra_included: &HashMap<Hash, Entity>,
     request_id: &str,
     uri: &str,
+    audience: &str,
     operation: &str,
     params: &Entity,
     resource: Option<&entity_capability::ResourceTarget>,
     deliver_to_params: Option<&DeliverToParams>,
     bounds: Option<&entity_handler::Bounds>,
+) -> Result<Envelope, PeerError> {
+    build_authenticated_execute_with(
+        keypair,
+        capability,
+        auth_included,
+        extra_included,
+        request_id,
+        uri,
+        audience,
+        operation,
+        params,
+        resource,
+        deliver_to_params,
+        bounds,
+        AuthoredTerms::default(),
+    )
+}
+
+/// **What the AUTHOR signs about its own request's lifetime** (carried-request
+/// proposal DRAFT 3 §3, §4.2b).
+///
+/// ⛔ **Both fields belong to the author and to nobody else**, which is why they
+/// are set here rather than filled in by a sender further down: `expires_at` is
+/// the deadline the signature covers, and `once` is the guarantee the author
+/// asks for. A carrier *cannot* add either — it cannot re-sign.
+///
+/// ⚠ **Absent is right for this seat's own live dispatches today.** A request on
+/// its author's own session over a **secure** binding needs no `expires_at`
+/// (§4.2a), and `ecs` is the only binding we serve; and we never send `once`,
+/// because *"an author MUST NOT send `once` to a peer that has not declared
+/// it"* (RP-2) and we do not declare it either. **The door exists because the
+/// day either changes — `plain`, or a request we carry for someone — the field
+/// has to be the author's to set and not a sender's to invent.**
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AuthoredTerms {
+    /// `expires_at` — ms since the epoch, signed with the request.
+    pub expires_at: Option<u64>,
+    /// `once` — at-most-once at the audience before `expires_at`.
+    pub once: Option<bool>,
+}
+
+/// [`build_authenticated_execute`] with the author's own lifetime terms
+/// ([`AuthoredTerms`]).
+#[allow(clippy::too_many_arguments)]
+pub fn build_authenticated_execute_with(
+    keypair: &IdentityKeypair,
+    capability: &Entity,
+    auth_included: &HashMap<Hash, Entity>,
+    extra_included: &HashMap<Hash, Entity>,
+    request_id: &str,
+    uri: &str,
+    audience: &str,
+    operation: &str,
+    params: &Entity,
+    resource: Option<&entity_capability::ResourceTarget>,
+    deliver_to_params: Option<&DeliverToParams>,
+    bounds: Option<&entity_handler::Bounds>,
+    terms: AuthoredTerms,
 ) -> Result<Envelope, PeerError> {
     let identity = keypair
         .peer_entity()
@@ -2922,6 +3249,7 @@ pub fn build_authenticated_execute(
 
     // Build EXECUTE data
     let mut fields = vec![
+        (entity_ecf::text("audience"), entity_ecf::text(audience)),
         (
             entity_ecf::text("author"),
             entity_ecf::Value::Bytes(identity.content_hash.to_bytes().to_vec()),
@@ -2934,6 +3262,20 @@ pub fn build_authenticated_execute(
         (entity_ecf::text("request_id"), entity_ecf::text(request_id)),
         (entity_ecf::text("uri"), entity_ecf::text(uri)),
     ];
+
+    // The author's own terms. ⚠ **Pushed unsorted on purpose** — `to_ecf`
+    // orders the map and `cbor_map_set_raw` re-sorts after the params splice,
+    // so position here is not load-bearing (the comment at the splice records
+    // why that was made true).
+    if let Some(exp) = terms.expires_at {
+        fields.push((
+            entity_ecf::text("expires_at"),
+            entity_ecf::Value::Integer(ciborium::value::Integer::from(exp)),
+        ));
+    }
+    if let Some(once) = terms.once {
+        fields.push((entity_ecf::text("once"), entity_ecf::bool_val(once)));
+    }
 
     if let Some(rt) = resource {
         let targets_arr: Vec<entity_ecf::Value> = rt.targets.iter().map(entity_ecf::text).collect();
@@ -3186,6 +3528,11 @@ pub async fn send_execute(
     // survived until core-go flipped its sender. Settled cross-impl by
     // entity-system-architecture `cbe9dff` ("EXECUTE-root, not §7a.2a triple":
     // no new fields, no triple, no included-set chain).
+    // §4.2a's `audience` is the peer we are dialing, read off the endpoint and
+    // not off `uri`: the receiver's address gate compares it with its own
+    // peer-id, so a value derived from the address we are sending to would be
+    // self-confirming. `remote_peer_id()` is the authenticated counterpart.
+    let audience = conn.remote_peer_id();
     let envelope = build_authenticated_execute(
         keypair,
         effective_cap,
@@ -3193,6 +3540,7 @@ pub async fn send_execute(
         chain_bundle,
         &request_id,
         uri,
+        audience,
         operation,
         params,
         resource,
@@ -3262,6 +3610,7 @@ pub fn generate_deliver_token(
         .as_millis() as u64;
 
     let token = entity_capability::CapabilityToken {
+        minted_under: None,
         grants: vec![entity_capability::GrantEntry {
             readable: true,
             handlers: entity_capability::PathScope::new(vec![
@@ -4188,6 +4537,7 @@ mod tests {
             &empty,
             "req-b",
             "entity://peerB/system/continuation",
+            "peerB",
             "advance",
             &params,
             None,
@@ -4216,6 +4566,7 @@ mod tests {
             &empty,
             "req-n",
             "entity://peerB/system/tree",
+            "peerB",
             "get",
             &params,
             None,
@@ -4265,6 +4616,7 @@ mod tests {
             &bundle,
             "req-1",
             "entity://peerB/system/inbox",
+            "peerB",
             "receive",
             &params,
             None,
@@ -4294,6 +4646,7 @@ mod tests {
             &empty,
             "req-2",
             "entity://peerB/system/tree",
+            "peerB",
             "get",
             &params,
             None,
@@ -4343,6 +4696,7 @@ mod tests {
             &parent_included,
             "req-included-fwd",
             "entity://peerB/system/tree",
+            "peerB",
             "put",
             &params,
             None,
@@ -4461,6 +4815,12 @@ mod tests {
             // An in-memory fixture with no handshake behind it: there is no
             // authenticated session, and `renew` is not answerable on one.
             None,
+            // §3a: no handshake, so no counterpart identity — and
+            // `require_signed` false, which is the secure-binding transition.
+            // The fixture's responses are built by the test, not by a peer.
+            Entity::new("system/peer", vec![0xa0]).unwrap(),
+            false,
+            Arc::new(AtomicU64::new(0)),
         );
         RemoteConnection {
             writer,
@@ -4469,7 +4829,8 @@ mod tests {
             auth_included: HashMap::new(),
             remote_peer_id: "memory:test".to_string(),
             remote_identity_hash: Hash::zero(),
-            request_seq: AtomicU64::new(0),
+            discarded_responses: Arc::new(AtomicU64::new(0)),
+            channel: entity_protocol::channel::CHANNEL_ECS.to_string(),
             reader_task,
             reader_ended,
             last_activity_ms: AtomicU64::new(0),

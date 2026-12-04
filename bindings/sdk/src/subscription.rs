@@ -1544,6 +1544,7 @@ fn mint_delivery_grant(
         .as_millis() as u64;
 
     let token = CapabilityToken {
+        minted_under: None,
         grants: vec![GrantEntry {
             readable: true,
             handlers: PathScope::new(vec!["system/inbox".into()]),

@@ -96,3 +96,29 @@ container, against a fresh `CARGO_TARGET_DIR` — rather than asserting the crat
   instead return `impl Future + Send + 'static` (drop `Send` on wasm32): capture Arcs/owned
   state up front, run in `async move`. `PeerContext` is not `Clone`. Retrofitting is a large
   refactor — reach for this shape from the start.
+
+## The wasm lane's exact invocation, and the SELinux re-run
+
+Moved out of `AGENTS.md` on 2026-10-15 when that file hit its 30 KiB cap — both are
+*"only when you hit it"*, which is this file's criterion.
+
+**`make wasm` runs this**; the list is here so a hand-run matches the lane:
+
+```bash
+cargo build --target wasm32-unknown-unknown -p entity-peer --no-default-features \
+  --features "inbox,continuation,subscription,clock,revision,query,history,compute,handlers,identity,role,registry,discovery,type-system,content,signaling,network"
+```
+
+- `websocket` is **excluded**: tokio-tungstenite does not compile for wasm32.
+- Add `-p entity-wasm-worker-host -p entity-wasm-worker-proxy -p entity-wasm-worker-protocol`
+  when touching the worker crates.
+- `attestation` / `quorum` are **transitive via `identity`** — list them only when testing
+  without identity.
+- `local-files` MAY be enabled on wasm32 and is conventionally left out for clarity.
+- A wasm check is owed for changes to **async/await, time, networking or spawn**, and is noise
+  otherwise.
+
+**The podman permission error that is not an error.** `could not parse/generate dep info …
+Permission denied (os error 13)` is an **SELinux MCS relabel race** against the shared
+`~/.cache/cargo-target-entity-core-rust` volume (`:Z` on a concurrently-used mount). **Re-run.**
+⚠ It is not a signal about the diff, and reading it as one costs a bisect.

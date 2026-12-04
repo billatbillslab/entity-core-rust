@@ -694,7 +694,28 @@ pub struct CapabilityToken {
     /// Multi-sig requires `parent: None` (M3).
     pub granter: Granter,
     pub grantee: Hash,
+    /// **§5.5's chain link, and nothing else** (B C-10, ruled 2026-10-15).
     pub parent: Option<Hash>,
+    /// ⛔ **S-15 rule 3's link — the token that AUTHORIZED this mint, which is
+    /// not a §5.5 chain link** (B C-10).
+    ///
+    /// `parent` carried both meanings until C-10 split them, and the two cannot
+    /// share a field: a grant minted at a caller's `register` has the local peer
+    /// as its `granter` and the caller as its parent's `grantee`, so §5.5
+    /// linkage across it can never hold. Dispatch reads this field for validity
+    /// and revocation only (`core/peer`'s `load_local_handler_grant`), and the
+    /// policy entry `configure` writes carries the same field for the same
+    /// reason.
+    ///
+    /// ⚠ **A token carrying it is never PRESENTED, and that is enforced at
+    /// every link of a presented chain** (`verify_capability_chain_structure`,
+    /// `403 capability_denied`). Without that refusal the rename fails *open*:
+    /// before it, a stored grant presented as a `deliver_token` was chain-walked
+    /// across `parent` and failed linkage, so the path failed closed; rename the
+    /// field alone and the walker sees no link, the same grant verifies as a
+    /// **root** token signed by this peer, and the registering token is never
+    /// consulted.
+    pub minted_under: Option<Hash>,
     pub created_at: u64,
     pub expires_at: Option<u64>,
     pub not_before: Option<u64>,
@@ -2751,6 +2772,13 @@ impl CapabilityToken {
             .collect::<Result<_, _>>()?;
         entries.push((text("grants"), Value::Array(grants)));
 
+        // minted_under — S-15 rule 3's link (B C-10). Optional, and absent
+        // means *nobody's request minted this*, which is the case for every
+        // token a peer writes for itself and for every link of a chain.
+        if let Some(ref m) = self.minted_under {
+            entries.push((text("minted_under"), Value::Bytes(m.to_bytes().to_vec())));
+        }
+
         // not_before
         if let Some(nb) = self.not_before {
             entries.push((text("not_before"), uinteger(nb)));
@@ -2806,6 +2834,7 @@ impl CapabilityToken {
         let mut granter = None;
         let mut grantee = None;
         let mut parent = None;
+        let mut minted_under = None;
         let mut created_at = None;
         let mut expires_at = None;
         let mut not_before = None;
@@ -2842,6 +2871,14 @@ impl CapabilityToken {
                         );
                     }
                 }
+                Some("minted_under") => {
+                    if let Some(b) = v.as_bytes() {
+                        minted_under = Some(
+                            Hash::from_bytes(b)
+                                .map_err(|e| CapabilityError::Invalid(e.to_string()))?,
+                        );
+                    }
+                }
                 Some("created_at") => {
                     created_at = decode_temporal_field(v, "created_at")?;
                 }
@@ -2863,6 +2900,7 @@ impl CapabilityToken {
             granter: granter.ok_or_else(|| CapabilityError::Invalid("missing granter".into()))?,
             grantee: grantee.ok_or_else(|| CapabilityError::Invalid("missing grantee".into()))?,
             parent,
+            minted_under,
             created_at: created_at
                 .ok_or_else(|| CapabilityError::Invalid("missing created_at".into()))?,
             expires_at,
@@ -4753,6 +4791,7 @@ mod tests {
 
     fn make_token(grants: Vec<GrantEntry>) -> CapabilityToken {
         CapabilityToken {
+            minted_under: None,
             grants,
             granter: Granter::Single(Hash::zero()),
             grantee: Hash::zero(),
@@ -6366,6 +6405,7 @@ mod tests {
         let parent = Hash::compute("system/capability/token", &[7, 8, 9]);
 
         let token = CapabilityToken {
+            minted_under: None,
             grants: vec![
                 GrantEntry {
                     readable: true,
@@ -6516,6 +6556,7 @@ mod temporal_field_wire_tests {
 
     fn token_with_expiry(expires_at: Option<u64>) -> CapabilityToken {
         CapabilityToken {
+            minted_under: None,
             grants: Vec::new(),
             granter: Granter::single(Hash::compute("system/peer", &[9])),
             grantee: Hash::compute("system/peer", &[8]),
