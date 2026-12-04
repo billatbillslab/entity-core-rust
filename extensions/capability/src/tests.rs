@@ -27,7 +27,6 @@ fn make_handler() -> (
         identity_hash,
         identity_entity,
         entity_crypto::IdentityKeypair::Ed25519(kp.clone_inner()),
-        Arc::new(entity_protocol::BoundedMarkerCache::default()),
     );
     (handler, kp, identity_hash, pid, store)
 }
@@ -555,12 +554,19 @@ async fn revoke_writes_marker_for_peer_issued_token() {
 /// fresh identity wrote a permanent marker, on its own token **or on any hash it
 /// named**."*
 ///
-/// Rev 9: *"a record of unknown lifetime would be a record that never expires,
-/// and the revoker's remedy is to present the chain."* So the revoke still
-/// succeeds `200`, still takes effect (the bounded marker cache is read wherever
-/// the subtree is), and binds nothing.
+/// ⛔ **Rev 10: it is REFUSED, and nothing is recorded.** *"Any other revoke
+/// whose target does not resolve here to a chain rooted at this peer is refused
+/// `404 target_unresolved`: the revoker learns at once that nothing was
+/// recorded, and its remedy is to present the chain."*
+///
+/// ⚠ **This row INVERTED twice in two revisions, and that is the finding.** Rev
+/// 7 bound such a revoke permanently (case (a) was `revoke`'s own authorized
+/// effect); rev 9 held it in a bounded cache and answered `200 cached: true`;
+/// rev 10 refuses it. Each inversion was an improvement on a real defect, and
+/// each left the previous assertion reading as a specification quote. **The
+/// quote in the doc comment is the half that goes stale**, so it is dated here.
 #[tokio::test]
-async fn a_revoke_of_a_hash_that_resolves_to_no_chain_here_is_cached_not_bound() {
+async fn a_revoke_of_a_hash_that_resolves_to_no_chain_here_is_refused_404() {
     let (handler, _kp, _identity_hash, pid, _store) = make_handler();
     let token_hash = Hash::compute("system/capability/token", &[9, 9, 9]);
 
@@ -572,25 +578,22 @@ async fn a_revoke_of_a_hash_that_resolves_to_no_chain_here_is_cached_not_bound()
         None,
     );
     let res = handler.handle(&rev_ctx).await.unwrap();
-    assert_eq!(res.status, STATUS_OK, "a revocation is never refused");
     assert_eq!(
-        res.result.entity_type, "system/capability/revoke-result",
-        "rev 7 G-3: the caller learns where its revoke went from the result"
+        res.status, 404,
+        "S-7 rev 10: a revoke whose target does not resolve here is refused, not cached"
     );
     let value: ciborium::Value = ciborium::from_reader(res.result.data.as_slice()).unwrap();
-    let cached = value
+    let code = value
         .as_map()
         .unwrap()
         .iter()
-        .find(|(k, _)| k.as_text() == Some("cached"))
-        .and_then(|(_, v)| match v {
-            ciborium::Value::Bool(b) => Some(*b),
-            _ => None,
-        });
+        .find(|(k, _)| k.as_text() == Some("code"))
+        .and_then(|(_, v)| v.as_text().map(|s| s.to_string()));
     assert_eq!(
-        cached,
-        Some(true),
-        "`cached: true` is the ONLY way the caller learns its record was not bound"
+        code.as_deref(),
+        Some("target_unresolved"),
+        "§6.2 defines `target_unresolved` for exactly this case, and a `code` with no \
+         definition is non-conformant whatever status carries it"
     );
 
     let rev_path = format!(
@@ -602,11 +605,119 @@ async fn a_revoke_of_a_hash_that_resolves_to_no_chain_here_is_cached_not_bound()
         handler.location_index.get(&rev_path).is_none(),
         "nothing is bound in the grow-only subtree for a lifetime nobody can compute"
     );
-    // …and the revoke TOOK EFFECT: the cache is consulted wherever the marker
-    // subtree is, so the link is refused while the entry survives.
-    assert!(
-        handler.marker_cache.contains(&token_hash),
-        "the revoke is held in the bounded marker cache, not dropped"
+}
+
+/// ⛔ **…AND THE SAME REVOKE, PRESENTING THE CHAIN, BINDS** (S-7 rev 10; go's
+/// row `revocation_unresolvable_404_then_presented_bound`).
+///
+/// *"The revoker learns at once that nothing was recorded, and its remedy is to
+/// present the chain."* The `404` above is only honest if the remedy works, and
+/// the pair is the row: same handler, same target hash, the one difference
+/// being that the chain and its signature ride in `included`.
+///
+/// ⚠ **Without this arm the 404 row passes for a handler that refuses every
+/// case-(a) revoke**, which is the fail-closed mistake in the other direction —
+/// a revoker with the chain in hand unable to revoke anything at all.
+#[tokio::test]
+async fn the_same_revoke_presenting_the_chain_is_bound() {
+    let (handler, kp, identity_hash, pid, store) = make_handler();
+    // The granter's identity has to resolve: the rootedness check derives the
+    // signer's peer-id from its `system/peer`.
+    store.put(kp.peer_entity().unwrap()).unwrap();
+
+    let token = CapabilityToken {
+        grants: vec![GrantEntry {
+            readable: true,
+            handlers: PathScope::new(vec!["system/tree".into()]),
+            resources: PathScope::new(vec![canonicalize("data/*", &pid)]),
+            operations: IdScope::new(vec!["get".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        }],
+        granter: Granter::single(identity_hash),
+        grantee: caller_author_hash(),
+        parent: None,
+        created_at: 1,
+        expires_at: Some(1_900_000_000_000),
+        not_before: None,
+        delegation_caveats: None,
+    };
+    let token_entity = token.to_entity().unwrap();
+    let token_hash = token_entity.content_hash;
+    // ⚠ **Carried, NOT stored.** Rev 9 makes carriage persist nothing, so the
+    // chain is in `included` and nowhere else — which is exactly the shape a
+    // revoker with only the bytes in hand presents.
+    let sig = entity_types::SignatureData {
+        target: token_hash,
+        signer: identity_hash,
+        algorithm: kp.key_type().label().to_string(),
+        signature: kp.sign(&token_hash.to_bytes()).to_vec(),
+    }
+    .to_entity()
+    .unwrap();
+
+    let mut included = std::collections::HashMap::new();
+    included.insert(token_hash, token_entity);
+    included.insert(sig.content_hash, sig);
+    included.insert(
+        kp.peer_entity().unwrap().content_hash,
+        kp.peer_entity().unwrap(),
+    );
+
+    let exec_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
+        entity_ecf::text("operation"),
+        entity_ecf::text("revoke"),
+    )]));
+    let execute = Entity::new("system/protocol/execute", exec_data).unwrap();
+    let ctx = HandlerContext::builder(execute, revocation_params(token_hash))
+        .pattern("system/capability".to_string())
+        .operation("revoke".to_string())
+        .author(caller_author_hash())
+        .included(included)
+        .build();
+
+    let res = handler.handle(&ctx).await.unwrap();
+    assert_eq!(
+        res.status, STATUS_OK,
+        "presenting the chain is the documented remedy for the 404: {:?}",
+        res.result
+    );
+    let rev_path = format!(
+        "/{}/system/capability/revocations/{}",
+        pid,
+        hex_of(&token_hash)
+    );
+    let bound = handler
+        .location_index
+        .get(&rev_path)
+        .expect("a 200 always means a record is bound (rev 10)");
+    let marker = store.get(&bound).unwrap();
+    let value: ciborium::Value = ciborium::from_reader(marker.data.as_slice()).unwrap();
+    let fields = value.as_map().unwrap();
+    assert_eq!(
+        fields
+            .iter()
+            .find(|(k, _)| k.as_text() == Some("expires_at"))
+            .and_then(|(_, v)| v.as_integer())
+            .map(|i| u64::try_from(i).unwrap()),
+        Some(1_900_000_000_000),
+        "S-7: the marker's lifetime is the chain's earliest `expires_at` — which is \
+         what made the record bindable at all"
+    );
+    // And the result shape: `path` and `record` are required now, `cached` gone.
+    let result: ciborium::Value = ciborium::from_reader(res.result.data.as_slice()).unwrap();
+    let keys: Vec<String> = result
+        .as_map()
+        .unwrap()
+        .iter()
+        .filter_map(|(k, _)| k.as_text().map(String::from))
+        .collect();
+    assert_eq!(
+        keys,
+        vec!["path".to_string(), "record".to_string()],
+        "rev 10's `revoke-result` is exactly `{{path, record}}` — `cached` went with \
+         the cache, and with it the only `200` that had no record to name"
     );
 }
 
@@ -737,14 +848,67 @@ async fn a_markers_expiry_is_the_earliest_on_the_targets_chain_not_the_leafs() {
 /// ⚠ **This row is cheap and it is the one that catches a seat that kept the
 /// quota**, which is otherwise invisible: a peer with a generous limit passes
 /// every other revocation row.
+///
+/// ⛔ **REV 10 FORCED THE FIXTURE TO CHANGE, AND THE OLD ONE WOULD NOW PASS FOR
+/// THE WRONG REASON.** It revoked 1,100 **bare hashes**, which rev 10 refuses
+/// `404 target_unresolved` — so a seat that reinstated a quota would be
+/// indistinguishable from a conformant one, both refusing. Under rev 10 the
+/// row must drive revokes the peer *can* record (A-36: *"no
+/// revocation-specific limit sits below the peer's declared write bounds"*), so
+/// each target is a real link this peer granted and signed.
 #[tokio::test]
-async fn a_thousand_revokes_by_one_caller_are_all_accepted() {
-    let (handler, _kp, _identity_hash, _pid, _store) = make_handler();
-    for i in 0..1_100u32 {
-        let token = Hash::compute("system/capability/token", &i.to_be_bytes());
+async fn a_thousand_recordable_revokes_by_one_caller_are_all_accepted() {
+    let (handler, kp, identity_hash, pid, store) = make_handler();
+    store.put(kp.peer_entity().unwrap()).unwrap();
+
+    let base = CapabilityToken {
+        grants: vec![GrantEntry {
+            readable: true,
+            handlers: PathScope::new(vec!["system/tree".into()]),
+            resources: PathScope::new(vec![canonicalize("data/*", &pid)]),
+            operations: IdScope::new(vec!["get".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        }],
+        granter: Granter::single(identity_hash),
+        grantee: caller_author_hash(),
+        parent: None,
+        created_at: 1,
+        expires_at: Some(1_700_000_000_000),
+        not_before: None,
+        delegation_caveats: None,
+    };
+
+    for i in 0..1_100u64 {
+        // One root per revoke, distinguished by `created_at`: 1,100 distinct
+        // links one holder holds, each resolvable and signed here.
+        let token = CapabilityToken {
+            created_at: 2 + i,
+            ..base.clone()
+        };
+        let entity = token.to_entity().unwrap();
+        let token_hash = entity.content_hash;
+        store.put(entity).unwrap();
+        let sig = entity_types::SignatureData {
+            target: token_hash,
+            signer: identity_hash,
+            algorithm: kp.key_type().label().to_string(),
+            signature: kp.sign(&token_hash.to_bytes()).to_vec(),
+        }
+        .to_entity()
+        .unwrap();
+        assert!(entity_handler::bind_verified_signature(
+            &sig,
+            store.as_ref(),
+            handler.location_index.as_ref(),
+            |h| store.get(h),
+        )
+        .counts());
+
         let ctx = make_ctx(
             "revoke",
-            revocation_params(token),
+            revocation_params(token_hash),
             None,
             caller_author_hash(),
             None,

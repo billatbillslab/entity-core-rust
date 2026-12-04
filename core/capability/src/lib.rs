@@ -3405,6 +3405,89 @@ impl DelegationCaveats {
     }
 }
 
+/// Decode a `ttl_ms` (`request`, `delegate`, the `policy-entry` ceiling, and
+/// — rev 10 — the **handshake** mint, which reads the matched entry's).
+///
+/// A negative value, a non-integer, **or a value that does not fit `u64`** all
+/// yield `None` — "this source declares no bound," which is what
+/// [`clamp_mint_expiry`] does with an overflowing term anyway.
+///
+/// This replaces three hand-rolled copies of the same `if n >= 0 { n as u64 }`.
+/// The cast was **not** a live truncation, which is worth writing down because
+/// it reads like one: `ciborium::value::Integer` is bounded to CBOR's own
+/// integer range (`-2^64 ..= 2^64-1`), so a non-negative one always fits `u64`,
+/// and anything larger arrives as a bignum tag that never matched the
+/// `Value::Integer` arm in the first place. What the shared decoder buys is
+/// that the out-of-range form is now *deliberately* undefined at one site
+/// instead of incidentally undefined at three.
+pub fn decode_ttl_ms(v: &ciborium::Value) -> Option<u64> {
+    let i = v.as_integer()?;
+    u64::try_from(i).ok()
+}
+
+/// The conformance surface §7's seam rule is written about
+/// (`GUIDE-CONFORMANCE` §7a; core post-`0.8.3.25` §7, rev 7 R-3, restated
+/// rev 10).
+pub const SEAMS_PREFIX: &str = "system/validate/";
+
+/// ⛔ **Does this root grant the seams BY NAME?** (§7 rev 10; go's reading (c),
+/// `capability.RootNamesSeams`, routed to arch as `A-R10-1`.)
+///
+/// §7: a seam is authorized *"by a capability covering `system/validate/*`,
+/// which neither the floor (§4.4) nor the `default` entry may cover … The
+/// capability rule is the whole rule."* The gate runs open-access peers, so the
+/// floor is `*` — and `*` covers every handler, the seams included. Of the
+/// three ways to keep the floor off them, this is the one that **reads the
+/// token alone**: no policy lookup at dispatch, and nothing a delegator must
+/// copy down a chain.
+///
+/// ⚠ **A wildcard does not count, and the check is at the ROOT.** A child is a
+/// subset of its parent, so a holder of a `*` floor token can delegate itself a
+/// child naming `system/validate/clock`; only the root says what this peer
+/// issued. [`without_seam_names`] is the other half — it keeps a root this peer
+/// mints from naming a seam unless the operator named the key.
+pub fn root_names_seams(root: &CapabilityToken) -> bool {
+    root.grants.iter().any(|g| {
+        grant_readable(g)
+            && g.handlers
+                .include
+                .iter()
+                .any(|p| p.starts_with(SEAMS_PREFIX))
+    })
+}
+
+/// Grants with every handler include under [`SEAMS_PREFIX`] removed, and an
+/// entry left with no include dropped — the floor's and the `default` entry's
+/// grants as a mint issues them (§7 rev 10).
+///
+/// It **narrows include lists and adds no exclude**, which is the whole reason
+/// this shape and not an `exclude`: go measured the exclude form and withdrew
+/// it, because §5.6 requires a child to inherit every parent exclude, so the
+/// cost lands on every delegator at every client forever (it broke go's own
+/// continuation dispatch chains and 19 check rows). A grant set that names no
+/// seam is returned unchanged.
+pub fn without_seam_names(grants: Vec<GrantEntry>) -> Vec<GrantEntry> {
+    if !grants.iter().any(|g| {
+        g.handlers
+            .include
+            .iter()
+            .any(|p| p.starts_with(SEAMS_PREFIX))
+    }) {
+        return grants;
+    }
+    grants
+        .into_iter()
+        .filter_map(|mut g| {
+            g.handlers.include.retain(|p| !p.starts_with(SEAMS_PREFIX));
+            if g.handlers.include.is_empty() {
+                None
+            } else {
+                Some(g)
+            }
+        })
+        .collect()
+}
+
 #[derive(Debug, Error)]
 pub enum CapabilityError {
     #[error("capability denied: {0}")]

@@ -8,10 +8,10 @@ entity-core-rust specifics. `METHODOLOGY.md` sits beside them, carried but **not
 loaded: open it by trigger (below). `CLAUDE.md` is a shim to this file and nothing
 else.
 
-⚠ **Our copy of the standard is behind the 2026-09 doc/memory/routing standard** — the
-outbox, watermark and memory rules below are written here so they bind in the meantime,
-and they come out when the re-synced overlay carries them. **Do not re-sync the overlay
-file unilaterally**: it is byte-identical fleet-wide and owned at the release boundary.
+⚠ **The overlay now carries the routing and watermark rules**, so the local copies of those
+came out on 2026-10-10 — only the rust-specific halves remain below. **Do not
+re-sync the overlay file unilaterally**: it is byte-identical fleet-wide and owned at the
+release boundary.
 A repo **MAY** edit it locally when it judges a change justified — the next publish
 reconciles, adopting the edit for everyone or dropping it with a reason — but that is a
 deliberate act, not tidying.
@@ -64,74 +64,27 @@ unfinished.
 
 ## Our addressable name, and where packets go
 
-**This repo's addressable name is `entity-core-rust`** — its directory name. That is
-what other seats write in a `To:`/`cc:` line and what we answer to; it is stated here
-because two seats have inferred a third repo's name differently.
+**This repo's addressable name is `entity-core-rust`** — its directory name. That is what
+other seats write in a `To:`/`cc:` line and what we answer to; stated because two seats
+have inferred a third repo's name differently.
 
-Packets we send live in **`docs/outbox/`**, one directory, nothing else in it;
-acknowledged ones move to `docs/archive/outbox/`. **Neither is ever declared in
-`CANONICAL-DOCS.toml`** — routing is internal, and publishing the corpus is the
-expensive mistake.
+**`AGENTS-STANDARD.md` now carries the rest of the routing rules** — `docs/outbox/` and its
+archive, the addressee block and its required fields, `To:` naming repositories, the
+per-counterpart tracker, the watermark and its three honesty rules (fetch first, go by the
+filename's date, **record the letter**, write down *could not look*), and the row owed for
+packets we decline. **Read them there; they are not repeated here.** What is ours:
 
-Every packet opens with an addressee block, each field on its own line, **before**
-the prose title does any addressing:
-
-```
-**To:** `entity-system-architecture`
-**From:** `entity-core-rust`
-**cc:** `entity-core-go`, `entity-core-py`
-**Re:** <full stem of what this answers — never an abbreviated form>
-**Tip:** `dev` @ <sha>
-```
-
-`To:`, `From:` and `Tip:` are required — **a packet whose claim cannot be re-derived
-is an opinion.** `To:` names **repositories**, never people; a brace list
-(`entity-core-{go,py}`) is fine. Title the packet with the **finding**, not a label.
-
-**Delivery in this polyrepo is: you commit a document to your own tree and the other
-seat reads it.** There is no queue and no notification, so a packet nobody can
-*enumerate* is a packet nobody receives. Naming recipients in the title line — which
-is what this repo did through `ROUTING-2026-09-15-d` — parses as **`unaddressed`**,
-and arch's `spec inbound` then files it as **UNKNOWN rather than "not ours"**: our
-four `.26` asks reached the architecture seat only because `entity-core-go` relayed
-them.
-
-### Receiving — the watermark
-
-One line in each `docs/status/TRACKER-<counterpart>.md`:
-
-```markdown
-_Last read `<counterpart>`'s outbox through `<date>` letter `<-x>`, at `dev` @ `<short-sha>`._
-```
-
-**Fetch their repo first**, list their `docs/outbox/` for a filename dated after the
-watermark, read the header, act or ignore, then move the line and record the tip you
-scanned at. Three things keep it honest and skipping any turns it into a control
-that lies:
-
-- ⚠ **Record the LETTER, not just the date — a date is not a position.** Packet ids are
-  `<date>-<letter>`, and a counterpart can send `-a` through `-i` on one day. A watermark
-  reading *"through 2026-10-01"* lists nothing new on a re-scan **that same day** and
-  prints byte-identically to a clean scan, while `-e` … `-i` sit past the line. On
-  2026-10-01 that hid five `entity-core-go` packets — one of them addressed `To:` us —
-  and two from `entity-system-architecture` carrying revisions that bind us. **On a
-  same-date re-scan, compare letters.**
-- **Go by the date in the filename, never file mtime.** A checkout you have not
-  pulled lists nothing new and looks exactly like a clean scan — and then the
-  watermark advances **past** packets nobody saw. That miss is permanent, not late.
-- **If you cannot reach a counterpart's tree, write that in the tracker.** *Could not
-  look* is not *nothing to see*, and an omitted row reads as clean.
-- ⛔ **When you CHANGE a scanning rule, re-take every reading made under the old one,
-  in the same session.** Fixing the rule does not fix the lines already written; a
-  date-only watermark left standing on three trackers the day after the letter rule
-  landed hid a py packet addressed `To:` us for a day. The dangerous residue is not a
-  missing check, it is a **confident negative claim in prose** — *"a real empty scan
-  rather than a checkout that was not refreshed"* — which is exactly what stops the
-  next session looking. `grep -l 'Last read' docs/status/TRACKER-*.md` is a closed
-  list; a line with no letter has not been re-scanned.
-
-Every packet addressed to us gets a row **including the ones we decline** — from the
-sender's side a refusal and a silence are indistinguishable.
+- ⛔ **Naming recipients in the TITLE LINE parses as `unaddressed`**, and arch's
+  `spec inbound` then files the packet as **UNKNOWN rather than "not ours"** — our four
+  `.26` asks reached the architecture seat only because `entity-core-go` relayed them. The
+  addressee block goes **before** the prose title does any addressing.
+- ⛔ **When you CHANGE a scanning rule, re-take every reading made under the old one, in
+  the same session.** Fixing the rule does not fix the lines already written: a date-only
+  watermark left standing on three trackers the day after the letter rule landed hid a py
+  packet addressed `To:` us for a day. The dangerous residue is a **confident negative
+  claim in prose** — *"a real empty scan rather than a checkout that was not refreshed"* —
+  which is what stops the next session looking.
+  `grep -l 'Last read' docs/status/TRACKER-*.md` is a closed list.
 
 ## How we work here — tier **CORE**
 
@@ -240,13 +193,11 @@ when touching the worker crates. `attestation`/`quorum` are transitive via `iden
 conventionally left out for clarity. Check WASM only for changes to async/await, time,
 networking, or spawn.
 
-`signaling` and `network` joined the lane at S1. Both extension crates are socket-free,
-so what the wasm build carries is the **carrier half** (rendezvous-key derivation, the
-§6.1 coordination messages, candidate selection). The TCP wiring in `core/peer` —
-`punch_establisher`, `srflx`, `reuseport` — stays `not(target_arch = "wasm32")`; a
-browser gets its traversal from a WebRTC `LiveEstablish` impl at the §10.3 seam, which
-is already `#[async_trait(?Send)]` on wasm32 for exactly that reason. Don't "fix" those
-gates by making the TCP path compile on wasm32.
+⚠ **`signaling` and `network` are IN the wasm lane and their TCP wiring is not** —
+`punch_establisher`, `srflx` and `reuseport` stay `not(target_arch = "wasm32")`, and a
+browser's traversal comes from a WebRTC `LiveEstablish` at the §10.3 seam. **Don't "fix"
+those gates by making the TCP path compile on wasm32**; §13 of
+`docs/ARCHITECTURE-WASM-AND-TRANSPORT.md` says what each half carries.
 
 ## Code style
 
@@ -304,19 +255,17 @@ Cross-impl wire fidelity. Same-side round-trip tests pass with the **wrong** sha
 ⭐ **The outside measurement exists, it runs against US, and it is the gate for a
 wire-shape change: `../entity-core-go/scripts/validate-complete.sh rust`.** It builds this
 repo's image (`make build` first) and drives go's full check set at a live rust peer —
-~1727 checks over nine passes, and **every pass must exit 0**. ⚠ **Reach for
-`validate-peer -addr <a> -category <c>` plus `peer-manager logs <name>` FIRST** — 12 ms
-and a per-arm diagnostic, against 70 s and a held port for the full script. Our four `make` verbs
-cannot see any of this: they are all same-side. Run it whenever you touch a frame shape, a
-refusal code, a handshake member or an admission rule, and quote the pass line, not a
-percentage.
+~1754 checks over nine passes, **every pass exiting 0**, of which 5 and 6 are go-only (so
+quote *seven of nine*). ⚠ **Reach for `validate-peer -addr <a> -category <c>` plus
+`peer-manager logs <name>` FIRST** — 12 ms and a per-arm diagnostic, against 70 s and a
+held port. Our four `make` verbs are all same-side and cannot see any of it. Run it for any
+frame shape, refusal code, handshake member or admission rule, and quote the pass line.
 
 - ⚠ **The harness binds FIXED ports host-wide, so two seats cannot run it at once, and the
-  collision presents as a peer defect rather than as contention.** We held `9451` for three
-  runs on 2026-10-02 and blocked `entity-core-py`'s own measurement all afternoon without
-  knowing. Say so on the relevant tracker id before a long run.
+  collision presents as a peer defect rather than as contention** — we blocked py for an
+  afternoon without knowing. **Say so on the relevant tracker id before a long run.**
 - ⚠ **A green run is not a green cohort.** It is go's check set; a member no vector covers
-  is invisible to it — which is exactly how `hello.timestamp` went missing. See
+  is invisible to it — which is how `hello.timestamp` went missing.
   `docs/agents/memory/CONFORMANCE-GATES.md`.
 
 ⛔ **A REQUIRED wire member is a non-`Option` field, and the type is the enforcement
@@ -329,18 +278,15 @@ representable and invisible; a bare field makes the compiler the gate. When a sp
 revision adds a required member, change the **type**, not the call sites.
 
 ⛔ **A value the spec PINS to a constant format must not be reached through a
-configurable default** — same surface, same cohort blindness, found at `0.8.3.24`. Two
-values are pinned: the `system/peer` identity entity (§4.5a item 1a) and **both legs of
-`hello`** (§4.7, 0.8.3.14), each *"whatever the home format"*. `HelloData::to_entity`
-used `Entity::new`, which reads the process home (`set_default_hash_format`), so a peer
-started `--hash-type sha384` authored its hello at `0x01` and **was refused at §4.7 step 4
-by every conformant responder, its own included**. Use
-`new_with_format(.., HASH_ALGORITHM_SHA256)`. ⚠ **The receive half was implemented *and*
-tested, and the comment beside it asserted the rule** — true only while the default
-happened to equal the constant. **A claim that holds by coincidence of a default reads
-exactly like one that holds by construction**, and every lane here runs the SHA-256 home
-where the two agree. Gate: `hello_floor_authoring.rs`, which *sets* the home format
-rather than trusting it.
+configurable default** — `0.8.3.24`. Two are pinned: the `system/peer` identity entity
+(§4.5a item 1a) and **both legs of `hello`** (§4.7, 0.8.3.14). `Entity::new` reads the
+process home, so a peer started `--hash-type sha384` was **refused at §4.7 step 4 by
+every conformant responder, its own included**; use
+`new_with_format(.., HASH_ALGORITHM_SHA256)`. ⚠ **A claim that holds by coincidence of a
+default reads exactly like one that holds by construction** — the receive half was
+implemented, tested, and commented with the rule. Gate: `hello_floor_authoring.rs`, which
+*sets* the home format rather than trusting it; the cohort-blindness story is in
+`docs/agents/memory/TESTING-AND-EVIDENCE.md`.
 
 - **Byte fidelity:** entity `data` must be preserved as-is — never decode+re-encode.
 - **ECF is deterministic:** sorted keys, minimal integers, definite lengths (RFC 8949 §4.2).
@@ -357,22 +303,21 @@ peer-id"* — grant readability, a `peers` value, a policy `peer_pattern`, a pat
 segment — is a function of §1.5's **tables and the value, never of the algorithms the
 evaluating peer implements** (§5.2: *"two peers MUST decide one grant's readability
 identically"*): use `key_type_is_allocated` / `has_declared_form` / `in_declared_form`.
-*"Must I verify this identity"* — a `peer_id` field at `hello` or `authenticate` — is local
+*"Must I verify this identity"* — a `peer_id` at `hello` or `authenticate` — is local
 support, `classify_form`, and refusing an allocated code we do not implement is conformant
 **there and nowhere else**. Reading the second for the first made a signed grant naming a
-canonical ML-DSA-65 id (`0x03`, Allocated) **void here and honoured at go and py**. ⚠ The
-three predicates differ, and the controls are `0xF0`–`0xFD` (allocated, no declared form)
-and `0x04`–`0x0A` (declared form, Reserved). `WIRE-AND-ENCODING.md` has the five call
-sites; gate `is_canonical_peer_id_reads_the_tables_not_what_this_peer_implements`.
+canonical ML-DSA-65 id (`0x03`, Allocated) **void here and honoured at go and py**. The
+five call sites, the three predicates and the `0xF0`–`0xFD` / `0x04`–`0x0A` controls:
+`WIRE-AND-ENCODING.md`; gate
+`is_canonical_peer_id_reads_the_tables_not_what_this_peer_implements`.
 
 ⛔ **Markers are the SOLE revocation authority, and an unbind is not a revocation**
 (S-7, post-`0.8.3.25`). `is_revoked` checks **every link's** marker and reads no storage
-path at all. So **every operation that revokes owes a marker write** — `revoke`, ROLE's
-unassign/exclude/re-derive, IDENTITY's cascade; all four of ours revoked only by
-unbinding, which the old root-only `is_revoked` honoured, and the walk without markers
-would have revoked nothing with **every role test still green**. `revoked_by` is
-**required** (rev 8 R-h) and a peer's own sweep names **this peer**. Helper:
-`entity_handler::write_revocation_marker`. Gate:
+path at all, so **every operation that revokes owes a marker write** — `revoke`, ROLE's
+unassign/exclude/re-derive, IDENTITY's cascade; all four of ours revoked by unbinding
+alone, and the walk without markers would have revoked nothing with **every role test
+still green**. `revoked_by` is **required** (rev 8 R-h) and a peer's own sweep names
+**this peer**. Helper: `entity_handler::write_revocation_marker`; gate
 `every_role_revocation_path_writes_a_marker_not_only_an_unbind`. **Grep before you touch a
 revocation path: an unbind with no marker write.** The four reserved subtrees
 (`capability/revocations`, `capability/withdrawals`, `peer/revocations`,
@@ -389,15 +334,22 @@ displacing the verified signature *after* the choke point and its nine tests wer
 Nothing unbinds a signature anywhere: *a signature is not authority (markers are), and an
 orphaned signature is harmless.*
 
-⛔ **A RECORD IS BOUND ONLY WHEN ITS LIFETIME IS KNOWN HERE** — S-7 rev 9, and the
-**quota, `charged_to`, the `429` and the whole "party the operator chose" set are
-withdrawn** with every rule conditioned on them. `revoke` measures the **target's**
-chain for case (a) and (b) alike (`chain_verifies_rooted_here`); otherwise `200
-cached: true`. **Every handshake mint carries `expires_at`** — that one field is the
-bound. **Carrying persists nothing, for every caller**; an operation that binds an
-entity binds the signatures carried over it (`core/tree`'s put). Gates:
-`rev9_lifetime_and_carriage.rs`, `record_lifetime` rows in `extensions/capability`,
-`seam_chain_gate.rs` (what the withdrawn predicate still serves). ⚠ **A mint stamps by
+⛔ **A RECORD IS BOUND ONLY WHEN ITS LIFETIME IS KNOWN HERE, AND OTHERWISE THE REVOKE IS
+REFUSED** — S-7 rev 10; the quota, `charged_to`, the `429` and *chosen* are withdrawn.
+`revoke` measures the **target's** chain for case (a) and (b) alike
+(`chain_verifies_rooted_here`); otherwise **`404 target_unresolved`**, nothing recorded,
+and `revoke-result` is `{path, record}` with both required. ⚠ **The rev-9 marker cache is
+gone: a bounded store of records that may still matter is fail-open, and promoting one on
+next use narrows the window without closing it** — so the durable marker subtree is again
+the whole of `is_revoked`'s authority. **Authority a STRANGER can obtain expires; a key a
+policy entry NAMES takes that entry's `ttl_ms`, and none if it sets none** — rev 9's
+blanket MUST expired the operator's own remote authority, and with it every durable remote
+installation (CONTINUATION §4.2, COMPUTE §7.2, ROLE §5.1/§5.3), each failing later, closed,
+naming something else. The §6.5 (b) reciprocal mint **is** a handshake mint, and a reused
+token must carry the lifetime policy gives *now*. **Carrying persists nothing, for every
+caller**; an operation that binds an entity binds the signatures carried over it
+(`core/tree`'s put). Gates: `rev10_scoped_expiry_and_seam_root.rs`,
+`rev9_lifetime_and_carriage.rs`, `record_lifetime` rows in `extensions/capability`. ⚠ **A mint stamps by
 `F` (`entity_capability::wall_clock_ms`), never the raw wall clock** — invisible until a
 seam moves `F`, then a renewal re-issues an already-expired token. ⚠ **A rule that stops
 PERSISTING something breaks every reader that resolved it from the store, each failing
@@ -408,17 +360,45 @@ presented capability's granter is the same class and the only one that fails *op
 `docs/agents/memory/AUTHORIZATION-AND-CAPABILITY.md` before narrowing what any path
 persists.
 
+⛔ **A `system/validate/` SEAM IS REACHED ONLY ON AN AUTHORITY WHOSE ROOT NAMES IT** (§7 rev
+10; *chosen* is withdrawn, so the gate makes no tree read). A **wildcard does not count** —
+the gate runs open-access peers, whose floor is `*` — and neither does a child's name, since
+§5.6 lets a holder of a `*` token name itself into anything its parent covers. ⚠ **It is
+THREE surfaces, because the rule is about roots and this peer MINTS them**: dispatch at wire
+entry (the caller's chain); **every root we mint** — `grants_for_minted_root`, which keeps a
+seam name only when an exact-match policy entry names **both** parties (`request`, role
+derive, the identity controller cap, whose grants are a params field); and **a handler's
+sub-dispatch**, whose authority is the executing grant's root, where a default-scope
+handler's `*` reached a seam with `200` on a caller-chosen URI. Gates: `seam_chain_gate.rs`,
+`rev10_scoped_expiry_and_seam_root.rs`, `rev10_seam_sub_dispatch.rs`, and
+`root_mint_sites.rs`, which **fails the build on a new `CapabilityToken` construction until
+somebody classifies it**. `A-R10-1` is unruled; expect it to move.
+
+⛔ **A NARROWED VALUE THAT GUARDS THE CHECK WHILE THE UNNARROWED ONE REACHES THE WRITE is
+the defect, in any clause.** `request` fed the seam strip to its attenuation probe and
+minted `req.grants`: seam-**only** refused (every entry dropped, so the `is_empty()` arm
+fired) and **mixed** was signed with the seam intact. An all-or-nothing row cannot see it —
+`is_empty()` is a different predicate from *this is what we signed*. **Assert on the bytes
+the peer signed, not on the status**; go's row read the minted root's includes and ours did
+not.
+
+⛔ **An "unconstrained" axis has a SPELLING, and `*` and absent are not it.** In
+`advertised_served_scope`, `resources: ["*"]` canonicalizes to `/{this peer}/*` and
+`peers: None` means *no cross-peer authority* — so the §3 filter **silently dropped** every
+operator entry naming a foreign-namespace resource or expressing dimension 4, go's four
+rev-10 seam entries among them, which under the rule above is a token naming no seam and a
+whole category red for a reason nobody would look for. Use `/*/*` and an explicit `*`.
+Gate: `the_advertisements_unconstrained_axes_keep_a_foreign_namespace_seam_entry`.
+
 ⛔ **If you add a `grant.constraints` read, declare the key in the same edit** (S-13). An
-undeclared `constraints` key makes that grant entry unreadable **for that handler** —
-skipped, next entry tried — so a key enforced and not declared makes every grant carrying
-it unusable, and the symptom is a **403 on a capability that looks correct**. Declare on
-the `Handler` trait's `constraint_keys()` *and* on the stored manifest; the dispatcher
-unions them. ⚠ **A compiled built-in has no stored manifest**, which is how four
-`query.deleg_*` rows went red on grants that were entirely right. Today's keys:
-`max_results`, `type_scope` (`system/query`), `system/compute`. **Rev 6: fail-closed reaches
-INSIDE a structured value** — a field the handler does not enforce makes the entry
-unreadable too, and only the handler knows the shape, so it is
-`Handler::constraint_value_understood`, never a table in the dispatcher.
+undeclared key makes that grant entry unreadable **for that handler** — skipped, next
+entry tried — so the symptom is a **403 on a capability that looks correct**. Declare on
+the `Handler` trait's `constraint_keys()` *and* on the stored manifest (⚠ **a compiled
+built-in has none**, which reddened four `query.deleg_*` rows on grants that were
+entirely right); the dispatcher unions them. **Rev 6: fail-closed reaches INSIDE a
+structured value**, and only the handler knows the shape, so it is
+`Handler::constraint_value_understood`, never a dispatcher table. Today's keys and the
+worked cases: `docs/agents/memory/AUTHORIZATION-AND-CAPABILITY.md`.
 
 - **Every `code` we emit owes a definition in a specification** (§3.3's Default-code force,
   `0.8.2.7`), gated by `core/handler/tests/status_code_vocabulary.rs`, which freezes the 179
@@ -450,17 +430,15 @@ unreadable too, and only the handler knows the shape, so it is
   mechanism.
 - **A handler-level path check is §6.8 ROW 1 or ROW 2, and the CALL SITE decides
   which — never a shared helper, never the dispatcher.** Row 1 (the access serves a
-  principal) is `check_caller_path`: the principal's capability **and** the handler's
-  serve bound, *both* must pass — `ctx.check_caller_path(..)`. Row 2 (the handler's
-  own behalf) is one `check_path_permission` on `ctx.handler_grant` —
-  `ctx.check_own_behalf_path(..)`. A peer-root dispatch (`ctx.peer_root`) takes **no**
-  check. ⚠ **`ctx.principal_capability` is row 1's authority and `ctx.caller_capability`
-  is attribution** — they are the same value only on an inbound wire dispatch, the
-  principal is never inherited, and reading the propagated one as an authority is the
-  defect §6.8 is written to prevent. An access that merely asks *is this caller
-  entitled to ask* is not row 1 however path-shaped its argument.
-  `docs/agents/memory/AUTHORIZATION-AND-CAPABILITY.md` carries the truth table, the four
-  entitlement sites, the mutations and the fixture rules.
+  principal) is `ctx.check_caller_path(..)`: the principal's capability **and** the
+  handler's serve bound, both. Row 2 (the handler's own behalf) is
+  `ctx.check_own_behalf_path(..)`. A peer-root dispatch takes **no** check. ⚠
+  **`ctx.principal_capability` is row 1's authority and `ctx.caller_capability` is
+  attribution** — equal only on an inbound wire dispatch, never inherited, and reading
+  the propagated one as an authority is the defect §6.8 prevents. An access that merely
+  asks *is this caller entitled to ask* is not row 1 however path-shaped its argument.
+  Truth table, the four entitlement sites, the mutations and the fixture rules:
+  `docs/agents/memory/AUTHORIZATION-AND-CAPABILITY.md`.
 - **The two 403 codes are split by WHOSE authority failed** (0.8.3.13; §6.6 item 2):
   `permission_denied` is **the handler's own grant** missing or failing §6.8 validation —
   and a handler with no valid grant is **not dispatched**; `capability_denied` is the

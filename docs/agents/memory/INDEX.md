@@ -47,12 +47,18 @@ which holds the decision open. **Do not add to them.** Check with
 | "the suite is green and the wire is not" | `TESTING-AND-EVIDENCE.md`, then `CONFORMANCE-GATES.md` |
 | "a sibling's check scores us FAIL" | `CONFORMANCE-GATES.md` → a failing check is a hypothesis, not a verdict |
 | "a sibling's check scores us PASS and I want to cite it" | `CONFORMANCE-GATES.md` → a green category is not evidence about a surface it does not check |
-| "a routing/ruling landed and I am scoping the work" | `SPEC-RULINGS-AND-ROUTING.md` → the boundary is the normative sentence, not the routed pointer |
+| "a routing/ruling landed and I am scoping the work" | `SPEC-RULINGS-AND-ROUTING.md` → the boundary is the normative sentence, not the routed pointer; a rule about a token's contents owes a sweep of every path that MINTS one, and every reader between |
 | "the packet says nothing I shipped moves" | `SPEC-RULINGS-AND-ROUTING.md` → a delta is against the *sibling's* tree; a withdrawal redirects the input somewhere |
 | a 403 on a request that should be authorized | `AUTHORIZATION-AND-CAPABILITY.md` → probes that differ from the write; the propagated caller capability is attribution |
 | a 200/disclosure on a request that should be refused | `AUTHORIZATION-AND-CAPABILITY.md` → the authorizer's subject vs the handler's derived set; two authorities that agree on every row |
 | an enumerating handler (`location_index.list`) with no per-entry filter | `AUTHORIZATION-AND-CAPABILITY.md` |
-| a revoke answering `200 cached: true` on a chain you think resolves | `AUTHORIZATION-AND-CAPABILITY.md` → rev 9's lifetime predicate: the wrong bundler requires grantees; a by-hash resolver cannot find a carried signature |
+| a revoke answering `404 target_unresolved` on a chain you think resolves | `AUTHORIZATION-AND-CAPABILITY.md` → rev 10's lifetime predicate: the wrong bundler requires grantees; a by-hash resolver cannot find a carried signature. (`200 cached: true` was rev 9's answer and is withdrawn) |
+| a handshake token that does not expire, or one that does when the operator said otherwise | `AUTHORIZATION-AND-CAPABILITY.md` → rev 10 scopes expiry to keys no policy entry names; `default` names nobody; the reciprocal mint is a handshake mint |
+| a durable remote installation that died — a continuation chain, a compute subgraph, a remotely derived role | `AUTHORIZATION-AND-CAPABILITY.md` → the installer's handshake grant is its root, so a lifetime rule reaches it; *stops lasting* is the R-1 class in the temporal direction |
+| a `system/validate/` seam refused for a caller the operator did configure | `AUTHORIZATION-AND-CAPABILITY.md` → the ROOT must NAME the seam (a wildcard does not), and an advertised axis spelled `*`/absent drops the entry that names it |
+| a `system/validate/` seam REACHED by a caller or a handler holding only `*` | `AUTHORIZATION-AND-CAPABILITY.md` → the clause has four doors here: a mixed `request`, the in-process sub-dispatch seam, `role:assign`, and `identity`'s controller cap. Gate `root_mint_sites.rs` makes a new mint answer for itself |
+| a narrowing rule that works on the all-or-nothing input and not on the mixed one | `AUTHORIZATION-AND-CAPABILITY.md` → the narrowed value guarded the check and the unnarrowed one reached the write; assert on the bytes the peer signed, never on the status |
+| a `make` verb that reports success while a sub-verb failed | `TESTING-AND-EVIDENCE.md` → `make check \| tail` returns the PIPE's exit status; read the exit from the command |
 | a stored entity whose statement has quietly stopped counting | `AUTHORIZATION-AND-CAPABILITY.md` → carriage persists nothing, so the operation that binds the entity owes the signature bind |
 | a token that is valid at the peer and expired on `F`, or a renewal that re-issues an expired one | `AUTHORIZATION-AND-CAPABILITY.md` → a mint stamps by the clock validity is judged on |
 | a revoked key whose authority comes back, a role that returns | `AUTHORIZATION-AND-CAPABILITY.md` → S-9's configuration tier is wider than policy and deny; an unregistered party-keyed extension prints nothing |

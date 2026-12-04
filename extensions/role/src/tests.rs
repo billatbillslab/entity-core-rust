@@ -182,6 +182,77 @@ fn count_caps(li: &Arc<dyn LocationIndex>, cs: &Arc<dyn ContentStore>, prefix: &
         .count()
 }
 
+/// A role grant naming a `system/validate/` seam, paired with an ordinary one
+/// — the mixed shape, so *dropped the name* is distinguishable from *dropped
+/// the entry*.
+fn seam_naming_grants() -> Vec<GrantEntry> {
+    vec![
+        shared_template_grant(),
+        GrantEntry {
+            readable: true,
+            handlers: PathScope::new(vec!["system/validate/clock".into()]),
+            // ⚠ **Bare `*`, matching `wildcard_cap`'s own spelling.** `/*/*`
+            // here fails RL2 against this fixture's caller and the row would
+            // then measure the resource canonicalization (bare `*` →
+            // `/{local}/*`) instead of the seam clause — a 403 for the right
+            // reason is still the wrong row.
+            resources: PathScope::new(vec!["*".into()]),
+            operations: IdScope::all(),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        },
+    ]
+}
+
+/// Bind an exact-match `system/capability/policy/{hex}` entry — the operator
+/// naming one key. Only its presence and type matter to the seam rule, so the
+/// body carries nothing but its own `peer_pattern`.
+fn bind_policy_entry(
+    cs: &Arc<dyn ContentStore>,
+    li: &Arc<dyn LocationIndex>,
+    pid: &str,
+    key: &Hash,
+) {
+    let entity = Entity::new(
+        entity_types::TYPE_CAP_POLICY_ENTRY,
+        to_ecf(&Value::Map(vec![(
+            text("peer_pattern"),
+            text(key.to_hex()),
+        )])),
+    )
+    .unwrap();
+    let h = cs.put(entity).unwrap();
+    li.set(
+        &format!("/{}/system/capability/policy/{}", pid, key.to_hex()),
+        h,
+    );
+}
+
+/// The handler includes across every grant on a role-derived token at
+/// `prefix`.
+fn derived_handler_includes(
+    li: &Arc<dyn LocationIndex>,
+    cs: &Arc<dyn ContentStore>,
+    prefix: &str,
+) -> Vec<String> {
+    let entry = li
+        .list(prefix)
+        .into_iter()
+        .find(|e| {
+            cs.get(&e.hash)
+                .map(|ent| ent.entity_type == "system/capability/token")
+                .unwrap_or(false)
+        })
+        .expect("role-derived cap entry");
+    CapabilityToken::from_entity(&cs.get(&entry.hash).unwrap())
+        .unwrap()
+        .grants
+        .iter()
+        .flat_map(|g| g.handlers.include.iter().cloned())
+        .collect()
+}
+
 fn shared_template_grant() -> GrantEntry {
     GrantEntry {
         readable: true,
@@ -2019,6 +2090,135 @@ async fn pr1_assign_role_derived_cap_is_root_cap() {
         ),
         _ => panic!("expected single-sig granter"),
     }
+}
+
+/// ⛔ **A ROLE-DERIVED ROOT NAMES A SEAM ONLY FOR KEYS THE OPERATOR NAMED**
+/// (§7 rev 10; `entity-core-go`'s door 4, `ROUTING-2026-10-10-a` §2.2).
+///
+/// PR-1 makes a role-derived cap a **root** (`parent: null` — the row above
+/// pins exactly that), and §7 rev 10 admits a seam on a chain whose root names
+/// one. The only authority check on the derivation is RL2: the derived grants
+/// must attenuate the caller's capability — **which a floor `*` does for any
+/// seam**. So on an open-access peer, where `system/role` is a default feature
+/// and `define`/`assign` are advertised, a fresh identity could define a role
+/// naming `system/validate/clock`, assign it to itself, and hold a
+/// peer-signed root naming the seam. `elapse` then `discard` raises `R` past
+/// every deadline, after which the peer mints and signs nothing.
+///
+/// ⚠ **RL2 passing is not the rule passing, and it reads as though it is.**
+/// Every existing row here drives an ordinary grant, where attenuation is the
+/// whole question; the seam clause asks a different one — *who did the
+/// operator name* — and nothing in `assign` asked it.
+///
+/// Mutation: pass the raw `derived_grants` to `derive_and_persist_token`
+/// instead of the choke point's narrowed set. This row goes green-to-red on
+/// the seam name while the control below stays green, which is the pair.
+#[tokio::test]
+async fn a_role_derived_root_names_no_seam_for_keys_no_policy_entry_names() {
+    let (handler, cs, li, pid, identity_hash) = fixture();
+    put_role_definition(
+        &cs,
+        &li,
+        &pid,
+        "group/team-alpha",
+        "member",
+        seam_naming_grants(),
+    );
+    let (alice, alice_seg) = make_assignee(&cs, 0xA7);
+    let assignment_path = format!(
+        "/{}/{}",
+        pid,
+        path_role_assignment("group/team-alpha", &alice_seg, "member")
+    );
+    // The author is the assignee, not this peer: the open-access shape, where
+    // a fresh identity defines a role and assigns it to itself under the
+    // floor's `*`.
+    let result = handler
+        .handle(&build_ctx(
+            "assign",
+            &assignment_path,
+            assign_params("member"),
+            Some(wildcard_cap(alice)),
+            &pid,
+            alice,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.status,
+        STATUS_OK,
+        "RL2 passes under a floor `*`: {}",
+        String::from_utf8_lossy(&result.result.data)
+    );
+
+    let prefix = format!(
+        "/{}/{}",
+        pid,
+        prefix_role_derived_peer("group/team-alpha", &alice_seg)
+    );
+    let includes = derived_handler_includes(&li, &cs, &prefix);
+    assert!(
+        !includes
+            .iter()
+            .any(|h| h.starts_with(entity_capability::SEAMS_PREFIX)),
+        "§7 rev 10: neither the floor nor a `default` entry may carry a seam into \
+         a root this peer mints, and a role-derived cap IS a root (PR-1). The \
+         derived token's handler includes were {includes:?}"
+    );
+    assert!(
+        includes.iter().any(|h| h == "system/tree"),
+        "…and the strip is per-NAME: the ordinary grant of the same definition \
+         still derives. Got {includes:?}"
+    );
+
+    // Not this peer's identity — stated so the row cannot pass by the author
+    // having been the peer itself, which is an exempt party.
+    assert_ne!(alice, identity_hash);
+}
+
+/// ⛔ **…and it DOES name one when the operator named both parties** — the
+/// control, without which the row above is satisfied by a derivation that
+/// strips every seam unconditionally, which is a different (and unruled) rule.
+///
+/// Both parties, because the conjunction is the rule: the key whose authority
+/// wrote the grants and the key that will hold them. See
+/// `entity_handler::seam_mint`.
+#[tokio::test]
+async fn a_role_derived_root_keeps_the_seam_for_keys_the_operator_named() {
+    let (handler, cs, li, pid, _identity_hash) = fixture();
+    put_role_definition(&cs, &li, &pid, "group/ops", "oncall", seam_naming_grants());
+    let (bob, bob_seg) = make_assignee(&cs, 0xB7);
+    bind_policy_entry(&cs, &li, &pid, &bob);
+
+    let assignment_path = format!(
+        "/{}/{}",
+        pid,
+        path_role_assignment("group/ops", &bob_seg, "oncall")
+    );
+    let result = handler
+        .handle(&build_ctx(
+            "assign",
+            &assignment_path,
+            assign_params("oncall"),
+            Some(wildcard_cap(bob)),
+            &pid,
+            bob,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.status, STATUS_OK);
+
+    let prefix = format!(
+        "/{}/{}",
+        pid,
+        prefix_role_derived_peer("group/ops", &bob_seg)
+    );
+    let includes = derived_handler_includes(&li, &cs, &prefix);
+    assert!(
+        includes.iter().any(|h| h == "system/validate/clock"),
+        "an exact-match policy entry is the operator's decision about this key, \
+         and the operator may put a seam in a role. Got {includes:?}"
+    );
 }
 
 /// TV-RD-DELEGATE-CHAIN-DEPTH: with PR-1, delegation chains collapse to

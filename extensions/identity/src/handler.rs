@@ -408,17 +408,39 @@ impl IdentityHandler {
 // ===========================================================================
 
 impl IdentityHandler {
+    /// ⛔ **A ROOT, so §7 rev 10's seam clause reaches it** — and this one is
+    /// not on go's list of five doors, because go's identity cascade does not
+    /// take its grants from the caller. Ours does: `configure`'s
+    /// `controller_grants` is a params field, and `process_attestation` reads
+    /// back what `configure` stored. A root this peer signs, granting
+    /// caller-written grants to a third party, is the shape the clause is
+    /// about however well-attested the grantee is.
+    ///
+    /// `author` is the party whose authority wrote these grants. Absent — a
+    /// cascade with nobody to attribute — fails closed.
     pub(crate) fn issue_peer_to_controller_cap(
         &self,
         controller_peer: &Hash,
         grants: &[GrantEntry],
+        author: Option<Hash>,
     ) -> Result<Hash, String> {
         let now_ms = web_time::SystemTime::now()
             .duration_since(web_time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
+        let grants = match author {
+            Some(a) => entity_handler::grants_for_minted_root(
+                &self.local_peer_id,
+                &self.identity_hash,
+                &[a, *controller_peer],
+                grants.to_vec(),
+                self.location_index.as_ref(),
+                self.content_store.as_ref(),
+            ),
+            None => entity_capability::without_seam_names(grants.to_vec()),
+        };
         let cap_token = CapabilityToken {
-            grants: grants.to_vec(),
+            grants,
             granter: Granter::Single(self.identity_hash),
             grantee: *controller_peer,
             parent: None,

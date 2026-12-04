@@ -258,6 +258,13 @@ const FROZEN: &[&str] = &[
     "tag_exists",
     "tag_not_found",
     "target_not_found",
+    // §6.2's edit in post-`0.8.3.25` revision 10: *"`revoke` defines `404
+    // target_unresolved` — the target does not resolve here, from the store or
+    // the request's `included`, to a chain rooted at this peer, and the revoke
+    // is not authored by this peer (S-7)."* It replaces rev 9's `200 cached:
+    // true`, so this is a widening that comes with a narrowing nobody can see
+    // from the list: a `200` that recorded nothing is gone.
+    "target_unresolved",
     "token_derivation_failed",
     "ttl_exhausted",
     "type_not_authorized",

@@ -13,6 +13,10 @@ pub use signature_bind::{bind_verified_signature, signature_verifies, BindOutcom
 /// S-7's *"every operation that revokes writes a marker"* — see [`revoke_marker`].
 pub mod revoke_marker;
 pub use revoke_marker::{earliest_chain_expiry, write_revocation_marker};
+/// §7 rev 10's *"a root this peer mints names a seam only for a key the
+/// operator named"* — see [`seam_mint`].
+pub mod seam_mint;
+pub use seam_mint::{grants_for_minted_root, operator_named_key};
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;

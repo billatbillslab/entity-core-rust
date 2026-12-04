@@ -1561,11 +1561,28 @@ fn verify_grant_signature(
 ///
 /// A second copy of this logic is how the two directions drifted apart in the
 /// first place, so the extraction is the fix as much as the call site is.
+/// The §4.4 assembly's answer: the grants, **and the lifetime the matched
+/// policy gives them**.
+///
+/// ⛔ **One value, because the two are one decision (S-7 rev 10).** *"Authority
+/// a stranger can obtain expires"* — and which it is depends on the very policy
+/// lookup the grants come from, so returning the grants alone sent the mint
+/// looking the entry up a second time, or guessing. The lifetime is
+/// `Option<u64>` and **`None` is a real answer**: a key the operator named in
+/// an entry that sets no `ttl_ms` holds authority here with no `expires_at` at
+/// all.
+pub(crate) struct InboundGrant {
+    pub(crate) grants: Vec<entity_capability::GrantEntry>,
+    /// The `expires_at` to stamp, or `None` for *no `expires_at` on the wire*.
+    pub(crate) expires_at: Option<u64>,
+}
+
 pub(crate) fn assemble_inbound_grants(
     shared: &Arc<PeerShared>,
     grantee_hash: &entity_hash::Hash,
     remote_peer_id: &entity_crypto::PeerId,
-) -> Vec<entity_capability::GrantEntry> {
+    now_ms: u64,
+) -> InboundGrant {
     // Resolver-first, static fallback. Matches the recognize-on-attestation
     // handoff §7 / Go's reference.
     let static_fallback = || {
@@ -1590,21 +1607,41 @@ pub(crate) fn assemble_inbound_grants(
     } else {
         static_fallback()
     };
+    // ⛔ **§7 rev 10 — THE FLOOR MAY NOT COVER A SEAM, SO A ROOT THIS PEER
+    // MINTS UNDER IT MAY NOT NAME ONE.** A seam name written into the floor (or
+    // into the `default` entry below) is dropped here, so the only entry that
+    // can name one is an entry that names the key. This narrows include lists
+    // and adds no exclude — see `without_seam_names` for why that distinction
+    // is the whole design.
+    grants = entity_capability::without_seam_names(grants);
     // V7.62 §4.4 policy-table consultation: union the SHOULD floor with
     // any matched `system/capability/policy/{peer_pattern}` entry for
     // the connecting peer. Conditional on the capability handler being
     // registered (no-op when absent — backward-compat for peers without
     // the §6.2 handler).
+    //
+    // ⛔ **And the matched entry decides the LIFETIME (S-7 rev 10).** A key no
+    // entry names gets this peer's own value and MUST get one; a key an entry
+    // names gets that entry's `ttl_ms`, and none if it sets none; a key matched
+    // only by `default` gets the lesser of `default`'s and this peer's own.
+    let mut expires_at = Some(now_ms + entity_capability::HANDSHAKE_TOKEN_TTL_MS);
     if shared
         .handler_registry
         .get(&format!("/{}/system/capability", shared.peer_id))
         .is_some()
     {
-        if let Some(extras) =
-            lookup_capability_policy_grants(shared, grantee_hash, remote_peer_id.as_str())
+        if let Some(matched) =
+            lookup_capability_policy(shared, grantee_hash, remote_peer_id.as_str())
         {
+            expires_at = handshake_mint_expiry(now_ms, &matched);
+            let extras = if matched.exact {
+                matched.grants
+            } else {
+                entity_capability::without_seam_names(matched.grants)
+            };
             tracing::debug!(
                 added = extras.len(),
+                exact = matched.exact,
                 "§4.4 union: policy entry added grants to initial scope"
             );
             grants.extend(extras);
@@ -1620,7 +1657,7 @@ pub(crate) fn assemble_inbound_grants(
     // already says "never use in production" does not get a second, subtler
     // production-only guarantee layered under it.
     if shared.config.debug_open_grants {
-        return grants;
+        return InboundGrant { grants, expires_at };
     }
     let advertised = advertised_served_scope(shared);
     let before = grants.len();
@@ -1634,7 +1671,70 @@ pub(crate) fn assemble_inbound_grants(
             "§3 advertisement filter dropped uncovered grant entries"
         );
     }
-    grants
+    InboundGrant { grants, expires_at }
+}
+
+/// ⛔ **THE HANDSHAKE MINT'S LIFETIME, from the entry that matched `[MUST]`**
+/// (S-7 rev 10, scoping rev 9's blanket MUST).
+///
+/// > *"Every capability the handshake or `connect:renew` mints for a key **that
+/// > no policy entry names** — from the floor and the `default` entry alone —
+/// > carries `expires_at`. … **A policy entry that names a key sets the
+/// > lifetime of what the handshake and renewal mint for that key, by its
+/// > existing `ttl_ms`**; absent, the token has no `expires_at`. A key matched
+/// > only by `default` always gets one: the lesser of `default`'s `ttl_ms` and
+/// > the peer's own value."*
+///
+/// ⚠ **Rev 9's blanket MUST expired the operator's own remote authority**, and
+/// through it every durable remote installation — a continuation's cross-peer
+/// dispatch chain, a compute subgraph's installation grant, a role derived by a
+/// remote administrator. Landed §6.9a.2 makes the handshake's policy grant
+/// *"the path by which a remote peer receives authority over the local peer's
+/// namespace"*, so when that grant died, so did everything rooted in it. **The
+/// threat the MUST answered was a free identity's, and a key the operator named
+/// is not free.**
+///
+/// ⚠ **No new field.** `ttl_ms` is landed §3.6's existing ceiling on tokens
+/// minted under the entry; rev 10 extends its reach from the `request` path to
+/// the handshake. A seat whose mint ignores `ttl_ms` today now reads it.
+/// ⛔ **May R3a reuse a cached handshake token, given the lifetime policy gives
+/// NOW?**
+///
+/// Three arms, and each one is a defect if it is missing:
+///
+/// - **no lifetime due, none on the token** → reuse. The operator named this
+///   key in an entry with no `ttl_ms`; the token is durable and stays.
+/// - **a lifetime due and the token has none, or the other way round** → mint
+///   fresh. The operator moved the key between the named and the free tier, and
+///   the token is from the old regime.
+/// - **both present** → reuse only while **more than half remains** and **no
+///   more than all of it**. The lower bound makes a reconnect extend authority
+///   rather than hand back a token about to die; ⚠ **the upper bound is what
+///   makes a SHORTENED `ttl_ms` take effect at the next handshake** instead of
+///   whenever the old token happens to age out.
+fn lifetime_agrees(cached: Option<u64>, due: Option<u64>, now_ms: u64) -> bool {
+    match (cached, due) {
+        (None, None) => true,
+        (Some(cached_expiry), Some(due_expiry)) => {
+            let full = due_expiry.saturating_sub(now_ms);
+            let remaining = cached_expiry.saturating_sub(now_ms);
+            remaining * 2 > full && remaining <= full
+        }
+        _ => false,
+    }
+}
+
+fn handshake_mint_expiry(now_ms: u64, matched: &MatchedPolicy) -> Option<u64> {
+    let own = now_ms + entity_capability::HANDSHAKE_TOKEN_TTL_MS;
+    match (matched.exact, matched.ttl_ms) {
+        // An entry that names the key: its lifetime, or none.
+        (true, Some(ttl)) => Some(now_ms.saturating_add(ttl)),
+        (true, None) => None,
+        // `default` names nobody, so the token always expires — at the lesser
+        // of what the entry allows and what this peer issues.
+        (false, Some(ttl)) => Some(own.min(now_ms.saturating_add(ttl))),
+        (false, None) => Some(own),
+    }
 }
 
 /// The **advertised served-scope** this peer filters its §4.4 assembly
@@ -1647,6 +1747,24 @@ pub(crate) fn assemble_inbound_grants(
 /// §4.4 floor filter itself away — its first entry carries
 /// `resources: [system/type/*, system/handler/*]` — so *unconstrained* is the
 /// only reading under which the ruling has a fixed point.
+///
+/// ⛔ **AND `*` IS NOT THE UNCONSTRAINED SPELLING ON THE RESOURCE AXIS —
+/// `/*/*` IS.** `canonicalize` turns a bare `*` into `/{local_peer_id}/*`, so
+/// an advertised `resources: ["*"]` says *any path in MY namespace*, and the
+/// subset test then **drops every grant entry that names a foreign-namespace
+/// resource** — `/*/*`, or `entity://{peer}/…`. That is a narrowing of an axis
+/// this function's own contract calls unconstrained, and it drops the grant
+/// silently: the counterpart is handed a token missing the entry and nothing
+/// says so.
+///
+/// ⚠ **It was invisible until rev 10, and the thing that exposed it is in
+/// another file.** Through rev 9 the seam gate asked the tree who the operator
+/// had named, so a dropped `system/validate/*` entry changed no verdict. Rev
+/// 10's gate reads the **token**, and `entity-core-go`'s harness writes its
+/// four seam entries with `resources: ["*", "/*/*"]` — so on the old spelling
+/// every one of them was dropped here and the harness's token named no seam.
+/// A whole category would have gone red for a reason neither seat would have
+/// looked for. Measured at this seat (`advertisement_covers` probe); routed.
 ///
 /// **`operations` is `*` deliberately, and it is the one place we did not
 /// build to our own reading.** Our interface entities *do* express an
@@ -1680,9 +1798,20 @@ fn advertised_served_scope(shared: &Arc<PeerShared>) -> Vec<entity_capability::G
             entity_capability::GrantEntry {
                 readable: true,
                 handlers: entity_capability::PathScope::new(vec![bare]),
-                resources: entity_capability::PathScope::new(vec!["*".into()]),
+                // `/*/*`, not `*` — see this function's doc. `*` canonicalizes
+                // to this peer's own namespace and would drop every grant entry
+                // naming a foreign-namespace resource.
+                resources: entity_capability::PathScope::new(vec!["/*/*".into()]),
                 operations: entity_capability::IdScope::new(vec!["*".into()]),
-                peers: None,
+                // ⛔ **And `None` is not the unconstrained spelling on the
+                // PEERS axis either.** In a real grant, absent `peers` means
+                // *no cross-peer authority*, so the subset test correctly
+                // refuses a child claiming `peers: ["*"]` under it. In an
+                // **advertisement** that reading is the empty-axis mistake this
+                // doc warns about one paragraph up: it dropped every grant
+                // entry that expressed dimension 4 at all. Both halves of the
+                // same bug, and the resource half alone does not fix it.
+                peers: Some(entity_capability::IdScope::all()),
                 constraints: None,
                 allowances: None,
             }
@@ -1757,8 +1886,7 @@ pub(crate) fn build_authenticate_response_envelope(
             shared.content_store.as_ref(),
             shared.location_index.as_ref(),
         )
-        .with_cache(&shared.revocation_cache)
-        .with_marker_cache(&shared.marker_cache);
+        .with_cache(&shared.revocation_cache);
         use entity_protocol::RevocationView;
         if view.key_revoked(&grantee_hash) {
             tracing::warn!(
@@ -1773,9 +1901,6 @@ pub(crate) fn build_authenticate_response_envelope(
         }
     }
 
-    // Connection grants — the §4.4 assembly, shared with the §6.5 (b)
-    // reciprocal mint (see `assemble_inbound_grants`).
-    let grants = assemble_inbound_grants(shared, &grantee_hash, &remote_peer_id);
     // ⛔ **A MINT STAMPS BY THE CLOCK ITS VALIDITY IS JUDGED ON `[MUST]`**
     // (S-8; go's trap T-1, which it hit building rev 9).
     //
@@ -1787,6 +1912,15 @@ pub(crate) fn build_authenticate_response_envelope(
     // expired** the moment it is used, and the renewal that would fix it
     // re-issues the same already-expired token. go measured exactly that.
     let now_ms = entity_capability::wall_clock_ms();
+
+    // Connection grants — the §4.4 assembly, shared with the §6.5 (b)
+    // reciprocal mint (see `assemble_inbound_grants`), which also answers what
+    // lifetime the matched policy gives them (S-7 rev 10). **Assembled after
+    // `now_ms`**, because the lifetime is a function of it.
+    let InboundGrant {
+        grants,
+        expires_at: policy_expiry,
+    } = assemble_inbound_grants(shared, &grantee_hash, &remote_peer_id, now_ms);
 
     // R6 (PROPOSAL §9 rulings) — session+capability as tree entity.
     //
@@ -1830,38 +1964,43 @@ pub(crate) fn build_authenticate_response_envelope(
         if !cap_is_live(&cap_entity, now_ms) {
             return None;
         }
-        // ⛔ **R3a's REUSE MEETS rev 9's EXPIRY, and three things have to be
-        // true now `[MUST]`** (go's trap T-2, which it hit and routed):
+        // ⛔ **R3a's REUSE MEETS THE EXPIRY RULE, and three things have to be
+        // true `[MUST]`** (rev 9 A-25, taken as a property by rev 10: *"a
+        // handshake never returns a capability that is revoked, or not valid now
+        // on this peer's clock"*; go's trap T-2, which it hit and routed):
         //
         // 1. **a token a marker names is never handed back.** A holder that
         //    revokes its own handshake token by case (a) and reconnects used to
         //    get the same one back — the revocation was real, bound, and
         //    bypassed;
-        // 2. **and neither is one the bounded marker cache names**, which is
-        //    where a revoke of unknown lifetime lands (S-7 rev 9);
-        // 3. **reuse only while more than HALF the lifetime remains**, so a
-        //    reconnect *extends* a holder's authority rather than handing back a
-        //    token about to die. One minted before rev 9 — no `expires_at` — is
-        //    replaced for the same reason.
+        // 2. **never one minted under a clock since set back**, which is not
+        //    valid now;
+        // 3. **and the lifetime must still be the one policy gives NOW** — see
+        //    `lifetime_agrees` below.
         let cached = entity_capability::CapabilityToken::from_entity(&cap_entity).ok()?;
-        let cached_expiry = cached.expires_at?;
-        // …and never one minted under a clock since set **back**: its
-        // `created_at` is ahead of now, so it is not yet valid and `cap_is_live`
-        // above cannot see it (that reads `not_before`, which a mint does not
-        // set). go's R9-3, third guard.
+        // …a `created_at` ahead of now means the clock was set back since: the
+        // token is not yet valid and `cap_is_live` above cannot see it (that
+        // reads `not_before`, which a mint does not set). go's R9-3, third
+        // guard.
         if cached.created_at > now_ms {
             tracing::debug!(
                 path = %session_path,
-                "rev 9: the minted token is stamped ahead of this peer's F — the clock \
+                "the minted token is stamped ahead of this peer's F — the clock \
                  was set back since; minting fresh"
             );
             return None;
         }
-        if now_ms + entity_capability::HANDSHAKE_TOKEN_TTL_MS / 2 >= cached_expiry {
+        // ⛔ **A TOKEN REUSED ACROSS HANDSHAKES MUST MATCH THE CURRENT LIFETIME**
+        // (go's note from building rev 10, and the reason it is a rule rather
+        // than a nicety): without the upper clause, **shortening an entry's
+        // `ttl_ms` would not take effect until the old token aged out** — the
+        // operator narrows the entry and the peer keeps handing back the long
+        // token. Without the lower clause a reconnect hands back a token about
+        // to die rather than extending the holder's authority.
+        if !lifetime_agrees(cached.expires_at, policy_expiry, now_ms) {
             tracing::debug!(
                 path = %session_path,
-                "rev 9: less than half the minted token's lifetime remains; minting fresh \
-                 so the reconnect extends the holder's authority"
+                "the minted token's lifetime is not the one policy gives now; minting fresh"
             );
             return None;
         }
@@ -1872,11 +2011,10 @@ pub(crate) fn build_authenticate_response_envelope(
                 &cap_entity.content_hash,
             ))
             .is_some()
-            || shared.marker_cache.contains(&cap_entity.content_hash)
         {
             tracing::debug!(
                 token = %cap_entity.content_hash,
-                "rev 9: the minted token this session would reuse is revoked; minting fresh"
+                "the minted token this session would reuse is revoked; minting fresh"
             );
             return None;
         }
@@ -1913,19 +2051,21 @@ pub(crate) fn build_authenticate_response_envelope(
     let cap_entity = if let Some(entity) = reused_cap_entity {
         entity
     } else {
-        // ⛔ **EVERY CAPABILITY THE HANDSHAKE MINTS CARRIES `expires_at`
-        // `[MUST]`** (S-7 rev 9). *"Then every record any identity can cause
-        // with what the floor or `default` grants it expires, and the store is
-        // bounded by the rate the peer admits times the lifetimes it issues."*
-        // This one field is what replaced the quota, `charged_to`, the `429`
-        // and the whole chosen set.
+        // ⛔ **AUTHORITY A STRANGER CAN OBTAIN EXPIRES, AND A NAMED KEY'S
+        // LIFETIME IS ITS POLICY ENTRY'S `[MUST]`** (S-7 rev 9, scoped rev 10).
+        // *"Then every record a free identity can cause expires, and the store
+        // is bounded by the rate the peer admits times the lifetimes it
+        // issues."* This one field is what replaced the quota, `charged_to`,
+        // the `429` and the whole chosen set — and `handshake_mint_expiry` is
+        // where the scoping lives, so that the operator's own remote authority
+        // survives its own handshake.
         let mut cap_token = entity_capability::CapabilityToken {
             grants,
             granter: entity_capability::Granter::Single(local_identity.content_hash),
             grantee: grantee_hash,
             parent: None,
             created_at: now_ms,
-            expires_at: Some(now_ms + entity_capability::HANDSHAKE_TOKEN_TTL_MS),
+            expires_at: policy_expiry,
             not_before: None,
             delegation_caveats: None,
         };
@@ -1938,6 +2078,10 @@ pub(crate) fn build_authenticate_response_envelope(
         // is the only one that moves — so step it until the hash is one no
         // marker names. Eight attempts is a bound, not a retry loop: a ninth
         // collision means something other than the clock is wrong.
+        //
+        // ⚠ **`expires_at` moves with `created_at` only when there IS one** —
+        // rev 10 made a named key's token non-expiring, so the step must handle
+        // `None` rather than assuming the field is there (go hit this).
         for _ in 0..8 {
             let revoked = shared
                 .location_index
@@ -1945,8 +2089,7 @@ pub(crate) fn build_authenticate_response_envelope(
                     shared.peer_id.as_str(),
                     &cap_entity.content_hash,
                 ))
-                .is_some()
-                || shared.marker_cache.contains(&cap_entity.content_hash);
+                .is_some();
             if !revoked {
                 break;
             }
@@ -2213,28 +2356,17 @@ pub(crate) async fn dispatch_session_envelope(
         status = tracing::field::Empty,
     ),
 )]
-/// `(target, signer)` over an envelope's `included`, then the §3.5 pointer —
-/// the lookup `TreeOperatorChoices::signature_for` wants. See its field doc for
-/// why the pointer alone deadlocks the multi-granter arm.
-fn envelope_signature_lookup<'a>(
-    shared: &'a PeerShared,
-    envelope: &'a Envelope,
-) -> impl Fn(&entity_hash::Hash, &entity_hash::Hash) -> Option<entity_entity::Entity> + 'a {
-    move |target, signer| {
-        if let Some(e) =
-            entity_entity::find_signature_by_signer(envelope.included.values(), target, signer)
-        {
-            return Some(e.clone());
-        }
-        let identity = shared.content_store.get(signer)?;
-        let peer = entity_types::PeerData::from_entity(&identity).ok()?;
-        let pid = peer.canonical_peer_id()?;
-        let h = shared
-            .location_index
-            .get(&entity_hash::invariant_signature_path(&pid, target))?;
-        shared.content_store.get(&h)
-    }
-}
+// ⛔ **`envelope_signature_lookup` IS GONE WITH THE SEAM GATE'S TREE READS**
+// (§7, rev 10 ruling A-33). It built the `(target, signer)` lookup
+// `TreeOperatorChoices::signature_for` wants, for this layer's one caller — the
+// seam gate's multi-granter arm. Rev 10's gate reads the root's grants and
+// makes no tree read at all, so the peer layer no longer asks the question.
+//
+// ⚠ **The lookup itself still matters, and it lives at the other caller**:
+// `revoke`'s withdrawal condition needs *"holds the root's group or has itself
+// signed the root"*, and reading only the §3.5 pointer deadlocks it on a root's
+// first use (see `TreeOperatorChoices::signature_for`'s field doc).
+// `extensions/capability` builds it there, over the request in hand.
 
 // ⛔ **`signature_ingest_scope` is DELETED with the bound it applied** (S-10
 // rev 9; §5's removal rule). It asked *"is this inbound EXECUTE's chain rooted
@@ -2631,8 +2763,7 @@ pub(crate) async fn dispatch_request(
     let revocation_view =
         crate::revocation::PeerRevocationView::new(&pid_string, store.as_ref(), li.as_ref())
             .with_included(&included_for_resolve)
-            .with_cache(&shared.revocation_cache)
-            .with_marker_cache(&shared.marker_cache);
+            .with_cache(&shared.revocation_cache);
     // Q1 phase (2) — the references-only wielding path.
     //
     // The ruled shape lets an acceptor wield our §6.5 (b) reciprocal grant by
@@ -2783,8 +2914,7 @@ pub(crate) async fn dispatch_request(
         )
         .with_identity(shared.identity_hash)
         .with_included(&envelope.included)
-        .with_cache(&shared.revocation_cache)
-        .with_marker_cache(&shared.marker_cache);
+        .with_cache(&shared.revocation_cache);
         let retention = crate::revocation::accept_carried_peer_revocation(
             candidate,
             &view,
@@ -2827,8 +2957,7 @@ pub(crate) async fn dispatch_request(
             shared.location_index.as_ref(),
         )
         .with_included(&envelope.included)
-        .with_cache(&shared.revocation_cache)
-        .with_marker_cache(&shared.marker_cache);
+        .with_cache(&shared.revocation_cache);
         use entity_protocol::RevocationView;
         if view.key_revoked(&verified.author_hash) {
             tracing::warn!(
@@ -3273,20 +3402,25 @@ pub(crate) async fn dispatch_request(
     // outbound dial aimed by its caller, the class of `dispatch-outbound`.
     // Neither may be reachable by a caller the operator did not choose.
     //
-    // ⚠ **Rev 9 withdrew the WORDS this gate is phrased in and kept the gate.**
-    // The chosen set is gone (§15) and §7's bullet still says *"a caller the
-    // operator did not choose"*, so what is left in the text is the ordinary
-    // scope check plus a configuration rule (the floor and `default` may not
-    // cover `system/validate/*`) — and rev 8's §14 records a dispatch check as
-    // *"permitted, and it agrees"*. This is that check, kept: it is a local
-    // hardening, and `entity-core-go`'s `seamChainAllowed` kept the same
-    // predicate for the same reason. Routed to arch.
+    // ⛔ **REV 10 DELETED THE CLAUSE THIS GATE USED TO BE PHRASED IN, AND THE
+    // GATE STAYS** (ruling A-33, on this seat's `ARCH-R9-1`). §7 no longer says
+    // *"a caller the operator did not choose"* — the private copy of *chosen*
+    // this call site carried is gone, and what admits a seam now is **the
+    // chain's root naming a `system/validate/` handler**. A wildcard does not
+    // count, which is the whole problem: the gate runs open-access peers, whose
+    // floor is `*`.
     //
-    // ⚠ **AT DISPATCH, NOT AT THE MINT, and go paid for the other order.** Its
-    // first fix excluded `system/validate/*` from the floor's grants when the
-    // floor was minted, and that *"broke every child delegated from a floor
-    // capability, because a child must inherit every exclude its parent
-    // carries"* — ordinary delegation, nothing to do with the seams.
+    // ⚠ **AT DISPATCH, NOT AS AN EXCLUDE, and go paid for the other order.**
+    // Its first fix minted the floor's `*` entry with
+    // `exclude: system/validate/*`, and §5.6 requires a child to inherit every
+    // parent exclude — so the cost landed on every delegator at every client
+    // and every SDK. It broke go's own continuation dispatch chains and 19
+    // check rows. Withdrawn there, never built here.
+    //
+    // ⚠ **This is go's reading (c), and NONE of the three readings is in the
+    // text** — arch owes `A-R10-1`. The configuration half is at the mint
+    // (`without_seam_names`), where this peer decides what a root of its own
+    // may say; this half reads the token alone.
     //
     // ⚠ **Measured at this seat by go, with the mode ON**: `clock` and
     // `discovery-dial` answered `404` (unbuilt), and a **floor** caller reached
@@ -3294,35 +3428,23 @@ pub(crate) async fn dispatch_request(
     // operation. `501` after authorization is the tell that the gate was absent,
     // not that the operation was.
     if entity_entity::EntityUri::strip_peer_prefix(&resolved.pattern)
-        .starts_with("system/validate/")
+        .starts_with(entity_capability::SEAMS_PREFIX)
         && !verified.case_b_revoke
     {
-        let seam_lookup = envelope_signature_lookup(&shared, envelope);
-        let seam_choices = entity_protocol::TreeOperatorChoices {
-            local_peer_id: local_pid.as_str(),
-            local_identity: shared.identity_hash,
-            content_store: shared.content_store.as_ref(),
-            location_index: shared.location_index.as_ref(),
-            signature_for: Some(&seam_lookup),
-        };
-        let seam_local = entity_protocol::LocalPeer::new(local_pid.as_str(), shared.identity_hash);
-        let conferred = entity_protocol::seam_chain_allowed(
-            &verified.capability_hash,
-            &seam_local,
-            |h| {
-                envelope
-                    .included
-                    .get(h)
-                    .cloned()
-                    .or_else(|| shared.content_store.get(h))
-            },
-            &seam_choices,
-        );
+        let conferred = entity_protocol::seam_chain_allowed(&verified.capability_hash, |h| {
+            envelope
+                .included
+                .get(h)
+                .cloned()
+                .or_else(|| shared.content_store.get(h))
+        });
         if !conferred {
             tracing::warn!(
                 request_id = %verified.request_id,
                 handler = %resolved.pattern,
-                "a declared seam was reached on a chain the operator did not choose —                  refusing (core rev 7 R-3). `elapse` then `discard` raises R past every                  deadline, after which this peer mints and signs nothing"
+                "a declared seam was reached on a chain whose root names no \
+                 `system/validate/` handler — refusing (§7 rev 10). `elapse` then `discard` \
+                 raises R past every deadline, after which this peer mints and signs nothing"
             );
             return build_capability_denied_response(
                 &shared,
@@ -3330,7 +3452,8 @@ pub(crate) async fn dispatch_request(
                 &verified.request_id,
                 &verified.author_hash,
                 handler_path,
-                "a `system/validate/*` seam needs a capability from the operator; neither                  the floor nor the `default` policy entry may cover it (core rev 7 R-3)",
+                "a `system/validate/*` seam needs a capability whose root names it; neither \
+                 the floor nor the `default` policy entry may cover it (§7 rev 10)",
             );
         }
     }
@@ -5792,6 +5915,75 @@ pub fn make_execute_fn(
                         ));
                     }
                 }
+                // ⛔ **AND THE SEAM GATE, HERE TOO — §5.2's dimensions are not
+                // it, because `*` passes every one of them** (§7 rev 10;
+                // `entity-core-go`'s door 2, `ROUTING-2026-10-10-a` §2.2).
+                //
+                // The wire-entry gate above reads the **caller's** chain root.
+                // Nothing read anything on this path, and a handler that
+                // declares no `internal_scope` holds
+                // `default_handler_self_grant()` — `handlers: *`, which covers
+                // `system/validate/clock`. So a handler dispatching a URI its
+                // *caller* chose (`continuation`'s installer-supplied `target`,
+                // `compute`'s graph nodes) reached a seam with **200**, with no
+                // token naming a seam anywhere in the request. Measured at this
+                // seat before this block existed:
+                // `rev10_seam_sub_dispatch.rs`.
+                //
+                // The authority a sub-dispatch runs under is the **executing
+                // grant** — §6.8 row 2's *"the executing handler's own grant,
+                // and only that"* — so that is whose root is read.
+                // ⚠ **Not `parent_caller_capability`**: the propagated field is
+                // attribution, and reading it as an authority is the defect
+                // §6.8 exists to prevent. A caller who steered a deputy here
+                // does not get to lend the deputy its own chain.
+                //
+                // ⚠ **`PeerRoot` is exempt and that is deliberate** — it is
+                // `Peer::execute`, the process that holds the keypair, which
+                // §5.2's check above already answers `true` for. The seam rule
+                // bounds *"a caller the operator did not choose"*; the
+                // operator's own process is not one. Pinned by
+                // `the_peer_dispatching_as_itself_still_reaches_its_own_seam`.
+                //
+                // ⚠ **§7a.1's narrow grant is why the rule is *the root names
+                // it* and not *no sub-dispatch reaches a seam***:
+                // `dispatch-outbound`'s `internal_scope` names
+                // `system/validate/echo`, `create_handler_grant` mints that as
+                // a root, and so it keeps the one seam it was built to reach
+                // while every `*` grant reaches none.
+                if entity_entity::EntityUri::strip_peer_prefix(&resolved.pattern)
+                    .starts_with(entity_capability::SEAMS_PREFIX)
+                {
+                    let conferred = match ceiling {
+                        DispatchCeiling::PeerRoot => true,
+                        DispatchCeiling::Handler(Some(ref grant)) => {
+                            entity_protocol::seam_root_allowed_for_token(grant, |h| {
+                                included
+                                    .get(h)
+                                    .cloned()
+                                    .or_else(|| shared.content_store.get(h))
+                            })
+                        }
+                        DispatchCeiling::Handler(None) => false,
+                    };
+                    if !conferred {
+                        tracing::warn!(
+                            handler_path = %qualified,
+                            operation = %operation,
+                            "sub-dispatch denied: a declared seam was reached on an \
+                             executing grant whose root names no `system/validate/` \
+                             handler (§7 rev 10). A wildcard does not count"
+                        );
+                        return Ok(entity_handler::HandlerResult::error(
+                            STATUS_FORBIDDEN,
+                            make_error_response_entity(
+                                "capability_denied",
+                                "a `system/validate/*` seam needs an authority whose root \
+                                 names it; a handler's wildcard self-grant does not (§7 rev 10)",
+                            ),
+                        ));
+                    }
+                }
                 // Ruling 9 / F1: `{step_index}` is the originating request ID,
                 // and a CONSTANT SENTINEL IS NOT CONFORMANT. This default was
                 // the literal `"internal"`, so every handler-to-handler
@@ -6727,11 +6919,30 @@ pub fn extract_deliver_token(execute: &entity_entity::Entity) -> Option<entity_h
 ///
 /// Closeout F8: fallback segment was `*` in v7.62; renamed to the literal
 /// `default` to remove the glyph collision with `*`-as-glob.
-fn lookup_capability_policy_grants(
+/// The policy entry the §4.4 assembly matched, and **which form matched it**.
+///
+/// ⛔ **The form is load-bearing twice over, and rev 10 is why.** An entry that
+/// **names** the key (the hex or the §3.6 v7.65 Base58 form) is the operator's
+/// decision about *this* party: it sets the handshake token's lifetime, which
+/// may be none, and it is the only entry that may name a `system/validate/`
+/// seam. The `default` entry names nobody — it is the fallback for every caller
+/// without a more specific one — so it gets neither privilege.
+pub(crate) struct MatchedPolicy {
+    pub(crate) grants: Vec<entity_capability::GrantEntry>,
+    /// Landed §3.6's ceiling on tokens minted under the entry, which rev 10
+    /// extends from the `request` path to the handshake. `None` is *"this entry
+    /// sets no lifetime"*, which for a named key means the token has no
+    /// `expires_at` at all.
+    pub(crate) ttl_ms: Option<u64>,
+    /// `true` for the hex or Base58 form — an entry that names this key.
+    pub(crate) exact: bool,
+}
+
+fn lookup_capability_policy(
     shared: &Arc<PeerShared>,
     remote_identity_hash: &entity_hash::Hash,
     remote_peer_id_base58: &str,
-) -> Option<Vec<entity_capability::GrantEntry>> {
+) -> Option<MatchedPolicy> {
     let remote_hex = remote_identity_hash.to_hex();
     let by_hex = format!(
         "/{}/system/capability/policy/{}",
@@ -6765,13 +6976,13 @@ fn lookup_capability_policy_grants(
         shared.peer_id,
         entity_capability::POLICY_FALLBACK_SEGMENT
     );
-    decode_policy_grants_at(shared, &by_default)
+    decode_policy_grants_at(shared, &by_default).map(|p| MatchedPolicy { exact: false, ..p })
 }
 
-fn decode_policy_grants_at(
-    shared: &Arc<PeerShared>,
-    path: &str,
-) -> Option<Vec<entity_capability::GrantEntry>> {
+/// Decode the entry at `path`. Returned with `exact: true`; the one `default`
+/// call site overrides it, so a new lookup form cannot silently inherit the
+/// named-key privileges by forgetting to set the flag.
+fn decode_policy_grants_at(shared: &Arc<PeerShared>, path: &str) -> Option<MatchedPolicy> {
     let h = shared.location_index.get(path)?;
     let entity = shared.content_store.get(&h)?;
     if entity.entity_type != entity_types::TYPE_CAP_POLICY_ENTRY {
@@ -6779,18 +6990,28 @@ fn decode_policy_grants_at(
     }
     let val: ciborium::Value = ciborium::de::from_reader(entity.data.as_slice()).ok()?;
     let map = val.as_map()?;
+    let mut grants = None;
+    let mut ttl_ms = None;
     for (k, v) in map {
-        if k.as_text() == Some("grants") {
-            let arr = v.as_array()?;
-            let mut out = Vec::with_capacity(arr.len());
-            for entry in arr {
-                let g = entity_capability::decode_grant_entry(entry).ok()?;
-                out.push(g);
+        match k.as_text() {
+            Some("grants") => {
+                let arr = v.as_array()?;
+                let mut out = Vec::with_capacity(arr.len());
+                for entry in arr {
+                    let g = entity_capability::decode_grant_entry(entry).ok()?;
+                    out.push(g);
+                }
+                grants = Some(out);
             }
-            return Some(out);
+            Some("ttl_ms") => ttl_ms = entity_capability::decode_ttl_ms(v),
+            _ => {}
         }
     }
-    None
+    Some(MatchedPolicy {
+        grants: grants?,
+        ttl_ms,
+        exact: true,
+    })
 }
 
 /// Build an EXECUTE_RESPONSE error envelope for a handshake-phase
@@ -6879,7 +7100,12 @@ mod reentry_grant_tests {
             dialer,
             grantee,
             FMT,
-            entity_capability::default_connection_grants(),
+            crate::connection::InboundGrant {
+                grants: entity_capability::default_connection_grants(),
+                expires_at: Some(
+                    entity_capability::wall_clock_ms() + entity_capability::HANDSHAKE_TOKEN_TTL_MS,
+                ),
+            },
         )
         .unwrap()
     }

@@ -575,3 +575,39 @@ included), `p2_rung_one_reads_the_grants_list_on_the_raw_params`,
 `core/capability/tests/grant_readable.rs`'s `an_unreadable_grant_is_never_re_encoded`.
 
 **Provenance.** 0.8.3.24 / P-2 + G-5, 2026-10-05.
+
+## A rule stated about a property of a token owes a sweep of every path that MINTS one
+
+**The instance.** Post-`0.8.3.25` revision 10 §7 admits a `system/validate/` seam only on a
+chain **whose root names the seam** (go's reading (c), the one of three that reads the token
+alone; `A-R10-1` is unruled). go built the dispatch half and the **handshake** mint half
+(`WithoutSeamNames`, `core/protocol/connect.go`), and that is two of the three places a root
+comes from. The third is **`system/capability:request`**, which mints `parent: None` with the
+caller's requested grants bounded by the caller's capability — so on the open-access posture
+the seams run in, any authenticated stranger satisfies *the root names the seam* **by asking
+the peer to mint it one**, in two calls.
+
+⛔ **The ruling named a dispatch-time property, so both seats swept dispatch-time
+call sites.** Nobody swept *producers*. §4's boundary discipline already says a routed
+pointer is a starting point; this is the producer-side instance of it, and the question that
+would have found it is mechanical: **when a rule reads a property of an artifact, enumerate
+every path that creates one** — here `authenticate`'s mint, the §6.5 (b) reciprocal mint,
+`request`, and `delegate` (a child, so the root check still looks past it).
+
+**The same sweep in the other direction: every READER of the thing the rule now reads.**
+Reading (c) made the handshake token's **contents** load-bearing for the first time. The §3
+advertisement filter sits between the assembly and the token, and it had been dropping grant
+entries for three revisions without consequence, because the old seam gate asked the *tree*
+who the operator had named and never looked at the token. **A filter whose output nothing
+reads is a filter nobody has tested** — and what it dropped was precisely the four seam
+entries go's harness writes.
+
+**Enforcement.** `a_request_minted_root_may_not_name_a_seam_for_a_key_no_entry_names`
+(`core/peer/tests/rev10_scoped_expiry_and_seam_root.rs`) and
+`the_advertisements_unconstrained_axes_keep_a_foreign_namespace_seam_entry`
+(`core/peer/src/lib.rs`). Mechanism and the axis spellings:
+`AUTHORIZATION-AND-CAPABILITY.md`'s revision-10 entry.
+
+**Provenance.** Revision 10 build, 2026-10-10. Both holes found here and routed to
+`entity-core-go` and `entity-system-architecture`; the `request` hole is the cohort's, not one
+seat's.

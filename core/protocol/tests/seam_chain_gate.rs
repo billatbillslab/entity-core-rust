@@ -1,31 +1,33 @@
-//! ⛔ **The gate for §7's SEAM RULE — what rev 9 kept of the durable-write
-//! bound's predicate.**
+//! ⛔ **The gate for §7's SEAM RULE — rev 10's reading, which is the ROOT's
+//! grants and nothing a tree holds.**
 //!
 //! > *"With the mode on, a seam operation is authorized like any other, by a
 //! > capability covering `system/validate/*`, which **neither the floor (§4.4)
 //! > nor the `default` entry may cover**; the harness holds one from the
-//! > operator. Without it: `403 capability_denied`."* (§7 rev 7 R-3, kept by
-//! > rev 9.)
+//! > operator. Without it: `403 capability_denied`. … The capability rule is
+//! > the whole rule."* (§7, rev 10.)
 //!
-//! ⛔ **This file was `durable_write_bound.rs`, and the rule it gated is
-//! WITHDRAWN** (rev 9 §15: the quota, `charged_to`, the `429` and *"a party the
-//! operator chose"*, with every rule conditioned on them). The record bound is
-//! now **lifetime** — `record_lifetime_bound.rs` is its gate. What survives
-//! here is the predicate's *other* consumer: the dispatch-time arm of the seam
-//! rule, which rev 8's §14 records as *"permitted, and it agrees"*, and which
-//! `entity-core-go` also kept (`seamChainAllowed`).
+//! ⛔ **EVERY ROW IN THIS FILE WAS REWRITTEN, AND THAT IS THE EVENT.** Rev 7's
+//! arm was phrased in *"a caller the operator did not choose"*; rev 9 withdrew
+//! the definition of *chosen* and kept the sentence; rev 10 deleted the
+//! sentence (ruling A-33, on this seat's `ARCH-R9-1`). The old rows drove an
+//! exact-match policy entry, the `default` entry and the `grants: []`
+//! withdrawal form — **tree reads, none of which the predicate makes any
+//! more.** They are not weakened rows kept for continuity; they tested a
+//! different rule.
 //!
-//! ⚠ **The rows are unchanged in substance and that is the point of keeping
-//! them.** The three controls below distinguish a real implementation from a
-//! coincidence, and on this path a false `true` is reachable `elapse` +
-//! `discard` — which raises `R` past every deadline, after which the peer mints
-//! and signs nothing:
+//! ⚠ **The coincidence this file exists to rule out has changed with it.** On
+//! this path a false `true` is reachable `elapse` + `discard`, which raises `R`
+//! past every deadline, after which the peer mints and signs nothing. The
+//! discriminating inputs are now:
 //!
 //! | input | must be | the coincidence it rules out |
 //! |---|---|---|
-//! | an exact-match policy entry with non-empty `grants` | **allowed** | a predicate that answers `false` for everything |
-//! | the `default` entry | **refused** | reading the fallback as a conferral, which lets every stranger at the seams |
-//! | an exact-match entry with `grants: []` | **refused** | `is_some` instead of `> 0` — the policy *withdrawal* form read as a grant |
+//! | a root naming `system/validate/clock` | **allowed** | a predicate that answers `false` for everything |
+//! | a root of `*` — **the open-access floor** | **refused** | reading *covers* as *names*, which is the whole reason this gate exists at all |
+//! | a root of `/*/*` | **refused** | a prefix test that only knows the bare `*` spelling |
+//! | a **child** naming a seam under a `*` root | **refused** | checking the leaf instead of the root, which any holder of a floor token can satisfy for itself |
+//! | an exact policy entry naming the holder, root of `*` | **refused** | the rev-7 predicate left in place beside the new one |
 
 use std::sync::Arc;
 
@@ -33,7 +35,6 @@ use entity_capability::{CapabilityToken, GrantEntry, Granter, IdScope, PathScope
 use entity_crypto::Keypair;
 use entity_entity::Entity;
 use entity_hash::Hash;
-use entity_protocol::{LocalPeer, TreeOperatorChoices};
 use entity_store::{ContentStore, LocationIndex, MemoryContentStore, MemoryLocationIndex};
 use entity_types::PeerData;
 
@@ -46,21 +47,21 @@ struct Fixture {
     leaf: Hash,
 }
 
-fn grants() -> Vec<GrantEntry> {
-    vec![GrantEntry {
+fn entry(handlers: Vec<&str>) -> GrantEntry {
+    GrantEntry {
         readable: true,
-        handlers: PathScope::new(vec!["/*/*".into()]),
+        handlers: PathScope::new(handlers.into_iter().map(String::from).collect()),
         resources: PathScope::new(vec!["/*/*".into()]),
         operations: IdScope::all(),
         peers: Some(IdScope::all()),
         constraints: None,
         allowances: None,
-    }]
+    }
 }
 
-/// A peer with a root cap it granted to `holder`, resolvable from the store.
-/// No policy entry of any kind — each row writes the one it is about.
-fn fixture() -> Fixture {
+/// A peer with a root cap it granted to `holder`, resolvable from the store,
+/// whose handler scope is whatever the row is about.
+fn fixture_with(handlers: Vec<&str>) -> Fixture {
     let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
     let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
 
@@ -81,7 +82,7 @@ fn fixture() -> Fixture {
     store.put(holder_entity).unwrap();
 
     let token = CapabilityToken {
-        grants: grants(),
+        grants: vec![entry(handlers)],
         granter: Granter::Single(local_identity),
         grantee: holder,
         parent: None,
@@ -105,32 +106,36 @@ fn fixture() -> Fixture {
 }
 
 impl Fixture {
-    fn choices(&self) -> TreeOperatorChoices<'_> {
-        TreeOperatorChoices {
-            local_peer_id: &self.local_pid,
-            local_identity: self.local_identity,
-            content_store: self.store.as_ref(),
-            location_index: self.index.as_ref(),
-            // These rows drive the SINGLE-granter arm, which never consults it.
-            signature_for: None,
-        }
-    }
-
     fn verdict(&self) -> bool {
-        let local = LocalPeer::new(&self.local_pid, self.local_identity);
-        entity_protocol::seam_chain_allowed(
-            &self.leaf,
-            &local,
-            |h| self.store.get(h),
-            &self.choices(),
-        )
+        entity_protocol::seam_chain_allowed(&self.leaf, |h| self.store.get(h))
     }
 
-    /// Bind a `system/capability/policy-entry` at `segment` with `n` grants.
-    fn write_policy(&self, segment: &str, n: usize) {
-        let entries: Vec<entity_ecf::Value> = (0..n)
-            .map(|_| {
-                entity_ecf::Value::Map(vec![
+    /// Delegate a child of `leaf` naming `handlers`, and aim the gate at it.
+    fn verdict_for_child(&self, handlers: Vec<&str>) -> bool {
+        let child = CapabilityToken {
+            grants: vec![entry(handlers)],
+            granter: Granter::Single(self.local_identity),
+            grantee: self.holder,
+            parent: Some(self.leaf),
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+        };
+        let child_entity = child.to_entity().unwrap();
+        let child_hash = child_entity.content_hash;
+        self.store.put(child_entity).unwrap();
+        entity_protocol::seam_chain_allowed(&child_hash, |h| self.store.get(h))
+    }
+
+    /// Bind a `system/capability/policy-entry` at `segment` with one grant —
+    /// the rev-7 conferral form, kept in this file only to prove it no longer
+    /// confers.
+    fn write_policy(&self, segment: &str) {
+        let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+            (
+                entity_ecf::text("grants"),
+                entity_ecf::Value::Array(vec![entity_ecf::Value::Map(vec![
                     (entity_ecf::text("readable"), entity_ecf::bool_val(true)),
                     (
                         entity_ecf::text("handlers"),
@@ -153,13 +158,7 @@ impl Fixture {
                             entity_ecf::Value::Array(vec![entity_ecf::text("*")]),
                         )]),
                     ),
-                ])
-            })
-            .collect();
-        let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-            (
-                entity_ecf::text("grants"),
-                entity_ecf::Value::Array(entries),
+                ])]),
             ),
             (entity_ecf::text("peer_pattern"), entity_ecf::text(segment)),
         ]));
@@ -173,58 +172,93 @@ impl Fixture {
     }
 }
 
-/// ⭐ **An exact-match entry with non-empty `grants` makes its holder a party
-/// the operator chose**, and the write is charged to it.
+/// ⭐ **A root that NAMES a seam handler reaches it.** The positive control:
+/// without it a predicate that answers `false` for everything passes every
+/// other row in this file.
 #[test]
-fn an_exact_match_policy_entry_with_grants_reaches_a_seam() {
-    let f = fixture();
-    f.write_policy(&f.holder.to_hex(), 1);
+fn a_root_naming_a_seam_handler_reaches_the_seam() {
+    let f = fixture_with(vec!["system/validate/clock"]);
     assert!(
         f.verdict(),
-        "an exact-match entry naming this root's grantee, with non-empty grants, is the \
-         operator's own statement — the conferral form §7 names"
+        "§7 rev 10: naming the seams is the operator's act, and the capability rule is \
+         the whole rule"
     );
 }
 
-/// ⛔ **THE `default` ENTRY NAMES NO ONE** (rev 7 R-2).
+/// ⛔ **THE WILDCARD ROOT IS REFUSED, AND THIS IS THE ROW THE WHOLE RULE IS
+/// FOR.**
 ///
-/// ⚠ **This is the row that matters most, because the natural implementation
-/// is wrong.** The policy lookup every other call site uses
-/// (`lookup_policy_entry`) falls through hex → Base58 → `default` by design,
-/// and reusing it here would make **every authenticated stranger**
-/// operator-chosen: the bound would answer `true` for everyone and bound
-/// nothing, while reading as fully implemented.
+/// The conformance gate runs **open-access** peers, so the floor is `*` — and
+/// `*` covers every handler, the seams included. A seam gate that reads
+/// *covers* rather than *names* admits every authenticated stranger to `elapse`
+/// and `discard` while reading as fully implemented.
 #[test]
-fn the_default_policy_entry_reaches_no_seam() {
-    let f = fixture();
-    f.write_policy("default", 1);
+fn a_wildcard_root_reaches_no_seam() {
+    let f = fixture_with(vec!["*"]);
     assert!(
         !f.verdict(),
-        "rev 7 R-2: *\"The floor and the `default` entry name no one\"* — a capability \
-         whose authority comes from them alone reaches no seam, however it is stored"
+        "`*` covers the seams and names none of them; naming is the operator's act"
     );
 }
 
-/// ⛔ **An exact-match entry with `grants: []` is the policy WITHDRAWAL form**,
-/// not a choice of a party.
-///
-/// The discriminating input for `is_some` vs `> 0`. An operator writes this
-/// entry *in order to grant nothing*; reading its presence as a choice would
-/// make the withdrawal form confer the one thing it exists to remove.
+/// The `/*/*` spelling of the same thing — a prefix test that only knows the
+/// bare `*` would pass the row above and fail here.
 #[test]
-fn an_exact_match_entry_granting_nothing_reaches_no_seam() {
-    let f = fixture();
-    f.write_policy(&f.holder.to_hex(), 0);
+fn a_qualified_wildcard_root_reaches_no_seam() {
+    let f = fixture_with(vec!["/*/*"]);
+    assert!(!f.verdict());
+}
+
+/// ⛔ **A CHILD'S NAME DOES NOT COUNT, AND THAT IS WHY THE CHECK IS AT THE
+/// ROOT.**
+///
+/// §5.6 makes a child a subset of its parent, so a holder of a `*` floor token
+/// can delegate **itself** a child naming `system/validate/clock` and satisfy
+/// any leaf-side reading in one call. Only the root says what this peer issued.
+#[test]
+fn a_child_naming_a_seam_under_a_wildcard_root_reaches_no_seam() {
+    let f = fixture_with(vec!["*"]);
+    assert!(
+        !f.verdict_for_child(vec!["system/validate/clock"]),
+        "a holder of a wildcard floor token must not be able to name itself into the seams"
+    );
+}
+
+/// The other half: a child under a root that *does* name the seams still
+/// reaches them — the gate reads the root, so an ordinary attenuation below a
+/// conferring root is unaffected.
+#[test]
+fn a_child_under_a_root_that_names_the_seams_still_reaches_them() {
+    let f = fixture_with(vec!["system/validate/clock"]);
+    assert!(f.verdict_for_child(vec!["system/validate/clock"]));
+}
+
+/// ⛔ **THE REV-7 CONFERRAL FORMS NO LONGER CONFER** (A-33).
+///
+/// An exact-match policy entry naming this root's grantee was *the* conferral
+/// form through rev 9. Rev 10 deleted the clause, and this row is what makes
+/// leaving the old predicate in place beside the new one visible: the entry is
+/// written, the root is a wildcard, and the verdict must be `false`.
+#[test]
+fn an_exact_match_policy_entry_no_longer_reaches_a_seam() {
+    let f = fixture_with(vec!["*"]);
+    f.write_policy(&f.holder.to_hex());
     assert!(
         !f.verdict(),
-        "`grants: []` is the withdrawal form; an entry that grants nothing names no one"
+        "rev 10: *chosen* is withdrawn — a policy entry naming the grantee is not a seam \
+         conferral, and the gate makes no tree read at all"
     );
 }
 
-/// No policy at all — the floor. Refused.
+/// …and so does a root bound under this peer's own `grants/` directory, which
+/// was the second rev-7 form.
 #[test]
-fn a_chain_with_no_policy_entry_behind_it_reaches_no_seam() {
-    let f = fixture();
+fn a_root_bound_under_this_peers_grants_directory_no_longer_reaches_a_seam() {
+    let f = fixture_with(vec!["*"]);
+    f.index.set(
+        &format!("/{}/system/capability/grants/some/pattern", f.local_pid),
+        f.leaf,
+    );
     assert!(!f.verdict());
 }
 
@@ -234,53 +268,20 @@ fn a_chain_with_no_policy_entry_behind_it_reaches_no_seam() {
 /// direction is permanent state a stranger wrote."*
 #[test]
 fn an_unresolvable_chain_fails_closed() {
-    let f = fixture();
-    f.write_policy(&f.holder.to_hex(), 1);
-    let local = LocalPeer::new(&f.local_pid, f.local_identity);
-    let verdict = entity_protocol::seam_chain_allowed(
+    let f = fixture_with(vec!["system/validate/clock"]);
+    assert!(!entity_protocol::seam_chain_allowed(
         &Hash::compute("t", b"no-such-cap"),
-        &local,
-        |h| f.store.get(h),
-        &f.choices(),
-    );
-    assert!(!verdict);
+        |h| f.store.get(h)
+    ));
 }
 
-/// ⛔ **A MINTED root is not a BOUND root** (rev 7's *"however the capability
-/// is stored"*).
-///
-/// `capability:request` puts the token it mints in the content store — that is
-/// how the caller's chain resolves later — and binds no `grants/` path. If a
-/// future change starts binding minted tokens, `operator_bound_root_for` stops
-/// telling a floor-minted root from an operator-chosen one and the bound
-/// collapses **silently**. This row is what makes that change visible: the cap
-/// below is in the store, under the floor, with no policy entry, and must stay
-/// refused.
+/// A root whose bytes are not a capability token fails closed too — the gate
+/// decodes the root itself, because the chain walk carries no grants.
 #[test]
-fn a_root_merely_present_in_the_content_store_is_not_an_operator_act() {
-    let f = fixture();
-    // The leaf is already in the store (see `fixture`) and granted by this
-    // peer's identity — exactly the shape a floor mint leaves behind.
-    assert!(f.store.get(&f.leaf).is_some());
-    assert!(
-        !f.verdict(),
-        "presence in the content store is not an operator act: `authenticate` and \
-         `capability:request` mint under the floor and store the token so the caller's \
-         chain resolves. Only a BOUND root counts."
-    );
-}
-
-/// The other half of the row above: a root **bound** under this peer's own
-/// grants directory, granted by this peer, is an operator act.
-#[test]
-fn a_root_bound_under_this_peers_grants_directory_is_an_operator_act() {
-    let f = fixture();
-    f.index.set(
-        &format!("/{}/system/capability/grants/some/pattern", f.local_pid),
-        f.leaf,
-    );
-    assert!(
-        f.verdict(),
-        "*\"the grantee of a root link this peer bound by an act of its operator\"*"
-    );
+fn a_root_that_does_not_decode_fails_closed() {
+    let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+    let junk = Entity::new("system/capability/token", vec![0xff, 0xff]).unwrap();
+    let h = junk.content_hash;
+    store.put(junk).unwrap();
+    assert!(!entity_protocol::seam_chain_allowed(&h, |x| store.get(x)));
 }

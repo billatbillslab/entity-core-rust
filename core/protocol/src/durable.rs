@@ -1,11 +1,12 @@
-//! ⛔ **§7 rev 7 R-3 — THE SEAM GATE, and nothing else now `[MUST]`.**
+//! ⛔ **§7 — THE SEAM GATE, and nothing else now `[MUST]`.**
 //!
 //! > *"With the mode on, a seam operation is authorized like any other, by a
 //! > capability covering `system/validate/*`, which **neither the floor (§4.4)
 //! > nor the `default` entry may cover**; the harness holds one from the
 //! > operator. Without it: **`403 capability_denied`**. … `elapse` then
 //! > `discard` raises `R`, which never falls, past every deadline, after which
-//! > the peer mints and signs nothing (`F < R`)."*
+//! > the peer mints and signs nothing (`F < R`); that is why the capability
+//! > above is the operator's alone. The capability rule is the whole rule."*
 //!
 //! ⛔ **THE DURABLE-WRITE BOUND AND THE CHOSEN SET ARE WITHDRAWN** (rev 9 §15).
 //! Revisions 4 to 8 bounded the revocation store with a per-revoker quota and
@@ -16,56 +17,36 @@
 //! predicate that replaced this one, and a record is bound only when its
 //! lifetime is computable here.
 //!
-//! What survives is the *seam* rule, which rev 9 keeps as rev 7 wrote it, and
-//! the dispatch-time arm of it that rev 8's §14 records as *"permitted, and it
-//! agrees"*. The three reads below are that arm's: a root granted to this peer
-//! itself, to a key an exact-match policy entry names with grants, a
-//! single-granter root the operator bound, or a multi-granter root of a group
-//! this peer holds or has signed.
+//! ⛔ **AND REV 10 DELETED THE SEAM CLAUSE THAT STILL NAMED THE WITHDRAWN
+//! CONCEPT** (ruling A-33, on this seat's `ARCH-R9-1`). §7 no longer says *"a
+//! caller the operator did not choose"*, so the private copy of *chosen* this
+//! gate carried for that one consumer — an exact-match policy entry, an
+//! operator-bound root — **is gone with it.**
 //!
-//! ⚠ **Rev 9 withdrew the *concept* this arm is phrased in and kept the arm.**
-//! §7's bullet still reads *"neither may be reachable by a caller the operator
-//! did not choose"*, and there is no longer a definition of *chosen* anywhere in
-//! the text. So this is a **local hardening on top of the ordinary scope check**
-//! (the floor does not cover `system/validate/*`, so a floor-only caller is
-//! refused with or without it) — routed to arch, and `entity-core-go` kept the
-//! same withdrawn definition for the same reason (`seamChainAllowed`).
-//! [`BoundedMarkerCache`] stays: rev 9 keeps the cache, for a revoke whose
-//! lifetime is not known here.
+//! What replaced it is the token itself: [`seam_chain_allowed`] admits a chain
+//! whose **root names a `system/validate/` handler**, and
+//! `entity_capability::without_seam_names` keeps a root this peer mints from
+//! naming one unless the operator named the key. That is go's reading (c), the
+//! one of three that reads the token alone — **and none of the three is in the
+//! text**, so arch owes a ruling (`A-R10-1`). ⚠ **Reading (c) alone is not
+//! enough at a peer with a `request` handler**, and that is this seat's finding
+//! on top: see `extensions/capability`'s mint, which strips seam names from
+//! every root it issues under the floor or `default`.
+//!
+//! [`OperatorChoices`] survives for its **other** caller — `revoke`'s
+//! withdrawal condition needs *"this peer holds the root's group or has itself
+//! signed the root"* (S-7 rev 7 G-5) — and that question is not *chosen*.
 
 use entity_capability::{CapabilityToken, Granter};
 use entity_entity::Entity;
 use entity_hash::Hash;
 
-use crate::verify::{collect_authority_chain, LocalPeer};
+use crate::verify::collect_authority_chain;
 
 /// What this peer's own configuration says about a chain's root — the reads the
 /// seam gate makes. Supplied by the layer that holds the tree, because the
 /// predicate is a tree read and this crate has no store.
 pub trait OperatorChoices {
-    /// Is `identity` named by an **exact-match** `system/capability/policy/{peer}`
-    /// entry whose `grants` are **non-empty**?
-    ///
-    /// ⛔ **The `default` entry MUST NOT satisfy this, and neither may the
-    /// floor** (rev 7 R-2: *"The floor names no one"*). An implementation that
-    /// lets the fallback entry answer `true` here has re-opened the whole item:
-    /// every authenticated stranger becomes operator-chosen, and the bound
-    /// bounds nothing. The empty-`grants` form is the **policy withdrawal**
-    /// form — an entry that exists in order to grant nothing — so it is not a
-    /// choice of a party either.
-    fn exact_policy_entry_grants(&self, identity: &Hash) -> bool;
-
-    /// Did this peer's operator **bind** a root link to `identity` in this
-    /// peer's own tree? (The second half of *"an operator-chosen grantee"*.)
-    ///
-    /// ⚠ **A root this peer MINTED is not a root this peer BOUND.** `request`
-    /// and `authenticate` mint under the floor and hand the token to the
-    /// caller; neither binds it at a tree path. If an implementation ever
-    /// starts binding minted tokens, this predicate stops distinguishing a
-    /// floor-minted root from an operator-chosen one and the bound collapses —
-    /// which is why *"however the capability is stored"* is in the ruling.
-    fn operator_bound_root_for(&self, identity: &Hash) -> bool;
-
     /// Does this peer **hold the group** of a multi-granter root with these
     /// signers and threshold, **or has it signed that root**?
     ///
@@ -75,43 +56,72 @@ pub trait OperatorChoices {
     fn group_held_or_root_signed(&self, root_hash: &Hash, granter: &Granter) -> bool;
 }
 
-/// ⛔ **The seam gate: is `system/validate/*` reachable on this chain?** (§7
-/// rev 7 R-3, kept by rev 9.)
+/// ⛔ **The seam gate: is `system/validate/*` reachable on this chain?** (§7,
+/// rev 10's reading (c), replacing rev 7 R-3's withdrawn *chosen* arm.)
+///
+/// **The chain's ROOT must name a `system/validate/` handler.** A wildcard does
+/// not count — the open-access posture the gate runs in grants `*`, which
+/// covers every handler, the seams included — and a child's name does not
+/// count, because a child is a subset of its parent and so may name what a
+/// wildcard parent covers. Only the root says what this peer issued.
 ///
 /// `resolve` is the chain resolver — for an inbound EXECUTE it reads the
 /// envelope's `included` first, exactly as verification did.
 ///
 /// ⚠ **Fails closed on every uncertainty**, and the list matters: an
-/// unresolvable chain, a chain too deep, a root that does not decode and a root
-/// whose grantee is nobody's all answer `false`. On the other side of this gate
-/// are `elapse`/`discard`, which raise `R` past every deadline, and
-/// `discovery-dial`, which dials where its caller aims it.
-pub fn seam_chain_allowed<R, C>(leaf: &Hash, local: &LocalPeer<'_>, resolve: R, choices: &C) -> bool
+/// unresolvable chain, a chain too deep and a root that does not decode all
+/// answer `false`. On the other side of this gate are `elapse`/`discard`, which
+/// raise `R` past every deadline, and `discovery-dial`, which dials where its
+/// caller aims it.
+///
+/// ⚠ **It reads the token alone, and that is the point of (c) over (b).** No
+/// tree read, no policy lookup, nothing asked of a delegator. The configuration
+/// half lives at the mint (`entity_capability::without_seam_names`), where this
+/// peer decides what a root of its own may say.
+pub fn seam_chain_allowed<R>(leaf: &Hash, resolve: R) -> bool
 where
     R: Fn(&Hash) -> Option<Entity>,
-    C: OperatorChoices + ?Sized,
 {
     let Ok(chain) = collect_authority_chain(leaf, &resolve) else {
         return false;
     };
-    let Some((root_entity, root_fields)) = chain.last() else {
+    let Some((root_entity, _)) = chain.last() else {
         return false;
     };
+    // The chain walk decodes only the fields *it* needs (`CapabilityChainFields`
+    // carries no grants), so read the root's own bytes. A root that does not
+    // decode answers `false` — fail closed, as every other uncertainty here
+    // does.
+    let Ok(root) = CapabilityToken::from_entity(root_entity) else {
+        return false;
+    };
+    entity_capability::root_names_seams(&root)
+}
 
-    // A multi-granter root: the group is this peer's own configuration, or this
-    // peer's verified signature on the root stands for it (S-11 (1)).
-    if let Granter::Multi(_) = &root_fields.granter {
-        return choices.group_held_or_root_signed(&root_entity.content_hash, &root_fields.granter);
+/// ⛔ **The same gate, asked of an authority already DECODED rather than of a
+/// leaf hash** — the in-process sub-dispatch seam, where what the dispatcher
+/// holds is the executing handler's grant token and not a pointer to it.
+///
+/// `leaf` is the authority the dispatch runs under. If it is itself the root
+/// (`parent: None` — which every `create_handler_grant` self-grant is), its own
+/// grants answer the question; otherwise the walk continues from its parent, so
+/// a delegated executing grant is judged on what this peer *issued* and not on
+/// what a delegator wrote into a child.
+///
+/// ⚠ **This is not a convenience wrapper with a different argument type.**
+/// [`seam_chain_allowed`] resolves a leaf **by hash**, and a handler grant's
+/// hash is not in hand at that seam (`DispatchCeiling` carries the token). A
+/// site that reached for the hash-taking form would have had to re-derive the
+/// hash by re-encoding the token, which is a second encoding of bytes we
+/// already hold and the kind of coincidence-agreement this repo pays for twice.
+pub fn seam_root_allowed_for_token<R>(leaf: &CapabilityToken, resolve: R) -> bool
+where
+    R: Fn(&Hash) -> Option<Entity>,
+{
+    match leaf.parent {
+        None => entity_capability::root_names_seams(leaf),
+        Some(parent) => seam_chain_allowed(&parent, resolve),
     }
-
-    // A single-granter root granted to this peer itself is the operator's own
-    // tooling — the first of §7's conferral forms, and the one the harness
-    // reaches a local seam through.
-    let grantee = root_fields.grantee;
-    if grantee == local.identity {
-        return true;
-    }
-    choices.exact_policy_entry_grants(&grantee) || choices.operator_bound_root_for(&grantee)
 }
 
 /// ⭐ **THE implementation of [`OperatorChoices`], over this peer's tree.**
@@ -156,52 +166,6 @@ pub struct TreeOperatorChoices<'a> {
 pub type SignatureLookup<'a> = dyn Fn(&Hash, &Hash) -> Option<Entity> + 'a;
 
 impl OperatorChoices for TreeOperatorChoices<'_> {
-    fn exact_policy_entry_grants(&self, identity: &Hash) -> bool {
-        // ⛔ **EXACT match only.** The `default` entry is deliberately not
-        // consulted: *"The floor and the `default` entry name no one."* A
-        // fallback that answered here would make every authenticated stranger
-        // operator-chosen and the bound would bound nothing.
-        let hex = identity.to_hex();
-        let by_hex = format!("/{}/system/capability/policy/{}", self.local_peer_id, hex);
-        if let Some(n) = self.policy_entry_grant_count(&by_hex) {
-            return n > 0;
-        }
-        // The §3.6 v7.65 pre-contact Base58 form is the same entry the operator
-        // wrote, before canonicalization had a public key to work from.
-        if let Some(b58) = self
-            .content_store
-            .get(identity)
-            .filter(|e| e.entity_type == entity_crypto::TYPE_PEER)
-            .and_then(|e| entity_types::PeerData::from_entity(&e).ok())
-            .and_then(|p| p.canonical_peer_id())
-        {
-            let by_b58 = format!("/{}/system/capability/policy/{}", self.local_peer_id, b58);
-            if let Some(n) = self.policy_entry_grant_count(&by_b58) {
-                return n > 0;
-            }
-        }
-        false
-    }
-
-    fn operator_bound_root_for(&self, identity: &Hash) -> bool {
-        let prefix = format!("/{}/system/capability/grants/", self.local_peer_id);
-        for entry in self.location_index.list(&prefix) {
-            let Some(entity) = self.content_store.get(&entry.hash) else {
-                continue;
-            };
-            let Some(token) = self.token_at(&entity) else {
-                continue;
-            };
-            if token.parent.is_some() || &token.grantee != identity {
-                continue;
-            }
-            if token.granter.as_single() == Some(&self.local_identity) {
-                return true;
-            }
-        }
-        false
-    }
-
     fn group_held_or_root_signed(&self, root_hash: &Hash, granter: &Granter) -> bool {
         let Some(multi) = granter.as_multi() else {
             return false;
@@ -254,46 +218,6 @@ impl OperatorChoices for TreeOperatorChoices<'_> {
 }
 
 impl TreeOperatorChoices<'_> {
-    /// `Some(n)` when a `system/capability/policy-entry` is bound there, `n`
-    /// being its `grants` length. `Some(0)` is the **policy withdrawal** form —
-    /// an entry written in order to grant nothing — which is not a choice of a
-    /// party, so the caller tests `> 0` rather than `is_some`.
-    fn policy_entry_grant_count(&self, path: &str) -> Option<usize> {
-        let h = self.location_index.get(path)?;
-        let entity = self.content_store.get(&h)?;
-        if entity.entity_type != entity_types::TYPE_CAP_POLICY_ENTRY {
-            return None;
-        }
-        let val: ciborium::Value = ciborium::de::from_reader(entity.data.as_slice()).ok()?;
-        for (k, v) in val.as_map()? {
-            if k.as_text() == Some("grants") {
-                return Some(v.as_array()?.len());
-            }
-        }
-        None
-    }
-
-    /// A `system/capability/token`, directly or through the
-    /// `system/capability/grant` pointer that `grants/{pattern}` usually holds.
-    fn token_at(&self, entity: &Entity) -> Option<CapabilityToken> {
-        match entity.entity_type.as_str() {
-            entity_types::TYPE_CAP_TOKEN => CapabilityToken::from_entity(entity).ok(),
-            entity_types::TYPE_CAP_GRANT => {
-                let val: ciborium::Value =
-                    ciborium::de::from_reader(entity.data.as_slice()).ok()?;
-                let mut token_hash = None;
-                for (k, v) in val.as_map()? {
-                    if k.as_text() == Some("token") {
-                        token_hash = Hash::from_bytes(v.as_bytes()?).ok();
-                    }
-                }
-                let e = self.content_store.get(&token_hash?)?;
-                CapabilityToken::from_entity(&e).ok()
-            }
-            _ => None,
-        }
-    }
-
     /// ⛔ **Does this peer HOLD the root's group? One hash, never a scan**
     /// (S-7 / S-11 rev 6 #2, with rev 7's re-check).
     ///
@@ -390,92 +314,26 @@ pub fn root_grantee_of(chain: &[(Entity, CapabilityToken)]) -> Option<Hash> {
     chain.last().map(|(_, t)| t.grantee)
 }
 
-/// ⛔ **The bounded cache a revoke of UNKNOWN LIFETIME lands in `[MUST]`**
-/// (rev 9 S-7; rev 7 R-2 put floor-rooted chains here).
-///
-/// > *"A revoke whose target this peer cannot resolve to a chain rooted here is
-/// > held in a bounded cache of declared size, consulted wherever the marker
-/// > subtree is, and answered `200` with `cached: true`: **a record of unknown
-/// > lifetime would be a record that never expires**, and the revoker's remedy
-/// > is to present the chain."*
-///
-/// ⭐ **The revocation still takes effect.** This is not a quiet no-op dressed
-/// up as a success: the cache is read by `RevocationView::marker_exists`, so
-/// the revoked link is refused for as long as the entry survives. What is
-/// bounded is *permanence*, not effect.
-///
-/// ⚠ **Rev 9 changed WHICH revokes land here, in both directions.** A
-/// floor-rooted chain presented in full now resolves and its marker is **bound**
-/// (the chain expires, so the marker does); a case-**(a)** revoke of a bare
-/// hash this peer cannot resolve now lands **here**, where rev 7 bound it
-/// permanently because case (a) was `revoke`'s own authorized effect.
-///
-/// ⚠ **`cached: true` in the `revoke-result` is the ONLY way a caller learns
-/// this**, which is why rev 7 had to give `revoke` a return type at all: a
-/// case-(b) revoker typically holds no read on `system/capability/` and so
-/// cannot look.
-///
-/// Distinct from S-9's `BoundedRevocationCache`, which holds **peer**
-/// revocations keyed by `system/peer` hash. This one holds **capability**
-/// markers keyed by the revoked link's hash; conflating them would make a
-/// revoked key and a revoked link evict each other.
-#[derive(Debug)]
-pub struct BoundedMarkerCache {
-    capacity: usize,
-    inner: std::sync::Mutex<MarkerCacheInner>,
-}
-
-#[derive(Debug, Default)]
-struct MarkerCacheInner {
-    /// the revoked link's hash → the marker entity's hash
-    entries: std::collections::HashMap<Hash, Hash>,
-    order: std::collections::VecDeque<Hash>,
-}
-
-/// The declared capacity. Stated as a constant because S-9's sentence — *"a
-/// bounded cache of **declared** size"* — makes the declaration part of the
-/// requirement, not an implementation note.
-pub const MARKER_CACHE_CAPACITY: usize = 1024;
-
-impl Default for BoundedMarkerCache {
-    fn default() -> Self {
-        Self::new(MARKER_CACHE_CAPACITY)
-    }
-}
-
-impl BoundedMarkerCache {
-    pub fn new(capacity: usize) -> Self {
-        Self {
-            capacity: capacity.max(1),
-            inner: std::sync::Mutex::new(MarkerCacheInner::default()),
-        }
-    }
-
-    pub fn insert(&self, link: Hash, marker: Hash) {
-        let mut g = self.inner.lock().unwrap();
-        if g.entries.insert(link, marker).is_none() {
-            g.order.push_back(link);
-            while g.order.len() > self.capacity {
-                if let Some(evicted) = g.order.pop_front() {
-                    g.entries.remove(&evicted);
-                }
-            }
-        }
-    }
-
-    pub fn get(&self, link: &Hash) -> Option<Hash> {
-        self.inner.lock().unwrap().entries.get(link).copied()
-    }
-
-    pub fn contains(&self, link: &Hash) -> bool {
-        self.inner.lock().unwrap().entries.contains_key(link)
-    }
-
-    pub fn len(&self) -> usize {
-        self.inner.lock().unwrap().entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
+// ⛔ **THE BOUNDED MARKER CACHE IS WITHDRAWN (S-7 rev 10, ruling A-32).**
+//
+// Rev 9 held a revoke whose target it could not resolve to a chain rooted
+// here in a bounded cache and answered `200 cached: true`. **A bounded store
+// of records that may still matter is fail-open by construction**: revocations
+// are never refused for budget, so anyone who could reach case (a) could evict
+// a genuine held record with junk revokes, and the revoked authority was
+// honoured again. py's remedy — bind the record when its chain is next
+// resolved — closes the window only *after* the first use; *revoke, flood,
+// use* still loses it.
+//
+// Such a revoke is now **`404 target_unresolved`** and nothing is recorded.
+// With the cache go its three readers: `RevocationView::marker_exists`'s
+// widening, the handshake mint's reuse guard and the outbound path's check,
+// each of which now reads the durable marker subtree alone — which is the
+// whole of `is_revoked`'s authority again.
+//
+// ⚠ **S-9's `BoundedRevocationCache` is a DIFFERENT cache and it stays.** That
+// one holds **peer** revocations keyed by `system/peer` hash, is a MAY in the
+// text, and K-27 still drives *"a revocation of a floor-only key refuses that
+// key's `authenticate` while held"* for a peer that declares one. Conflating
+// the two was never possible — one is keyed by link, the other by key — and
+// deleting the wrong one would silently revive a revoked key.

@@ -387,6 +387,7 @@ impl RoleHandler {
             derived_grants,
             None,
             cap_expires_at,
+            ctx.author,
         ) {
             Ok(h) => h,
             Err(e) => return Ok(error(STATUS_BAD_REQUEST, "token_derivation_failed", &e)),
@@ -659,6 +660,16 @@ impl RoleHandler {
     /// caller; assign / re-derive callers pass `None`. Use-time chain
     /// validation terminates at the role-derived cap regardless of how
     /// narrow the handler grant is — required for non-dev peers.
+    ///
+    /// ⛔ **AND IT IS THE SEAM CLAUSE'S CHOKE POINT** (§7 rev 10;
+    /// `entity-core-go`'s door 4). A role-derived cap is a **root**, and §7
+    /// admits a seam on a chain whose root names one — while the only
+    /// authority check on the derivation is RL2, *"the derived grants
+    /// attenuate the assigner's capability"*, **which a floor `*` satisfies
+    /// for any seam**. So the strip belongs here, at the single function both
+    /// `assign` and the re-derive cascade reach, and not at either caller: a
+    /// second derivation path added later inherits the rule instead of
+    /// needing to remember it.
     #[allow(clippy::too_many_arguments)] // SI-2 derivation inputs are all load-bearing
     fn derive_and_persist_token(
         &self,
@@ -669,11 +680,27 @@ impl RoleHandler {
         grants: Vec<GrantEntry>,
         parent: Option<Hash>,
         expires_at: Option<u64>,
+        author: Option<Hash>,
     ) -> Result<Hash, String> {
         let now_ms = web_time::SystemTime::now()
             .duration_since(web_time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
+        // §7 rev 10: both parties, because the two questions differ — the key
+        // whose authority wrote these grants, and the key that will hold them.
+        // An author we cannot name is not a party the operator named, so it
+        // fails closed rather than skipping the clause.
+        let grants = match author {
+            Some(a) => entity_handler::grants_for_minted_root(
+                &self.local_peer_id,
+                &self.identity_hash,
+                &[a, grantee],
+                grants,
+                self.location_index.as_ref(),
+                self.content_store.as_ref(),
+            ),
+            None => entity_capability::without_seam_names(grants),
+        };
         let token = CapabilityToken {
             grants,
             granter: Granter::Single(self.identity_hash),
@@ -907,8 +934,12 @@ impl RoleHandler {
         // Re-derive cascade per §5.5 / IA9 (issue-first ordering). The
         // caller's cap is passed for the per-assignee RL2 re-check
         // (SI-15 skip-and-continue).
-        let re_derived =
-            self.re_derive_role_assignees(&context, &role_name, ctx.caller_capability.as_ref())?;
+        let re_derived = self.re_derive_role_assignees(
+            &context,
+            &role_name,
+            ctx.caller_capability.as_ref(),
+            ctx.author,
+        )?;
 
         Ok(define_result(&role_def_path, re_derived))
     }
@@ -976,8 +1007,12 @@ impl RoleHandler {
             ));
         }
 
-        let summary =
-            self.re_derive_role_assignees(&context, &role_name, ctx.caller_capability.as_ref())?;
+        let summary = self.re_derive_role_assignees(
+            &context,
+            &role_name,
+            ctx.caller_capability.as_ref(),
+            ctx.author,
+        )?;
         Ok(re_derive_result(summary))
     }
 
@@ -1300,6 +1335,13 @@ impl RoleHandler {
         context: &str,
         role_name: &str,
         caller_cap: Option<&CapabilityToken>,
+        // §7 rev 10's seam clause reads both parties of the root it mints, and
+        // the cascade's author is whoever called `define` / `re-derive` — a
+        // re-derivation is a fresh mint, so the rule reaches it exactly as it
+        // reaches `assign`. ⚠ A re-derive can issue a token **wider** than the
+        // one it replaces, which is the direction that makes skipping the
+        // clause here a live escalation rather than an inconsistency.
+        author: Option<Hash>,
     ) -> Result<ReDeriveSummary, HandlerError> {
         // Read current role definition for grant templates.
         let role_def_path = self.qualify(&path_role_definition(context, role_name));
@@ -1426,6 +1468,7 @@ impl RoleHandler {
                 derived_grants,
                 None,
                 cap_expires_at,
+                author,
             ) {
                 Ok(h) => h,
                 Err(_) => {

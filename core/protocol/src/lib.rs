@@ -21,9 +21,8 @@ pub use connect::{
     CONNECT_OPERATIONS, CONNECT_PATH,
 };
 pub use durable::{
-    multi_granter_group_hash, root_grantee_of, seam_chain_allowed, sorted_signers,
-    BoundedMarkerCache, OperatorChoices, SignatureLookup, TreeOperatorChoices,
-    MARKER_CACHE_CAPACITY,
+    multi_granter_group_hash, root_grantee_of, seam_chain_allowed, seam_root_allowed_for_token,
+    sorted_signers, OperatorChoices, SignatureLookup, TreeOperatorChoices,
 };
 pub use response::{
     build_error_response, build_error_response_with_marker, build_execute_response,

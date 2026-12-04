@@ -330,12 +330,6 @@ pub struct PeerShared {
     /// key must refuse that key on every connection, not on the one that
     /// delivered it. See [`revocation::BoundedRevocationCache`].
     pub revocation_cache: Arc<revocation::BoundedRevocationCache>,
-    /// ⛔ **S-7 rev 7 R-2 — markers from case-(b) revokes on floor-rooted
-    /// chains, held rather than bound.** Shared across every `shared()`
-    /// snapshot for exactly S-9's reason: the revoke must take effect on every
-    /// connection, not only the one that carried it. Written by the capability
-    /// handler, read by `PeerRevocationView::marker_exists`.
-    pub marker_cache: Arc<entity_protocol::BoundedMarkerCache>,
     /// Observe-only dispatch hooks registered via `PeerBuilder::with_dispatch_hook`.
     /// Fired in registration order at request-entry (before `handler.handle`)
     /// and request-exit (after the handler returns) per GUIDE-INSPECTABILITY
@@ -430,8 +424,6 @@ pub struct Peer {
     /// revocation held for a floor-only key must refuse that key on every
     /// connection, not on the one that delivered it.
     revocation_cache: Arc<revocation::BoundedRevocationCache>,
-    /// S-7 rev 7 R-2's held markers. Shared for the same reason.
-    marker_cache: Arc<entity_protocol::BoundedMarkerCache>,
     /// `local/files` handler instance — held so reverse-write can be
     /// wired in `start_engines` and so external callers can register
     /// root mappings.
@@ -534,7 +526,6 @@ impl Peer {
             preserved_requests: self.preserved_requests.clone(),
             minted_reentry_grants: self.minted_reentry_grants.clone(),
             revocation_cache: self.revocation_cache.clone(),
-            marker_cache: self.marker_cache.clone(),
             dispatch_hooks: self.dispatch_hooks.clone(),
             wire_hooks: self.wire_hooks.clone(),
             last_marker_collect_ms: self.last_marker_collect_ms.clone(),
@@ -1953,13 +1944,6 @@ impl PeerBuilder {
                 .data,
         );
 
-        // S-7 rev 7 R-2's bounded marker cache. Constructed here rather than in
-        // the struct literal below because the capability handler needs the
-        // SAME `Arc` — a handler holding its own would hold a cache the
-        // revocation view never reads, which is an accepted revoke that revokes
-        // nothing (S-7's unbind-without-a-marker shape, again).
-        let marker_cache = Arc::new(entity_protocol::BoundedMarkerCache::default());
-
         // V7 §6.9 bootstrap MUST: system/handler is one of the three required
         // bootstrap handlers (Tree, Handlers, Connect). It implements the
         // register/unregister entry point for dynamic handler installation
@@ -2081,7 +2065,6 @@ impl PeerBuilder {
                 identity_hash,
                 identity_entity,
                 keypair.clone_identity(),
-                marker_cache.clone(),
             ));
             handler_registry.register(capability_handler);
             bootstrap_handler(
@@ -3089,7 +3072,6 @@ impl PeerBuilder {
             preserved_requests: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             minted_reentry_grants: Arc::new(std::sync::Mutex::new(MintedGrantLedger::default())),
             revocation_cache: Arc::new(revocation::BoundedRevocationCache::default()),
-            marker_cache,
             #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
             local_files_handler,
             dispatch_hooks: self.dispatch_hooks,
@@ -9818,7 +9800,12 @@ mod tests {
             &shared.keypair,
             acceptor_identity.content_hash,
             fmt,
-            entity_capability::default_connection_grants(),
+            connection::InboundGrant {
+                grants: entity_capability::default_connection_grants(),
+                expires_at: Some(
+                    entity_capability::wall_clock_ms() + entity_capability::HANDSHAKE_TOKEN_TTL_MS,
+                ),
+            },
         )
         .expect("the reciprocal grant mints");
         let bundle: Vec<entity_entity::Entity> = grant_env.included.values().cloned().collect();
@@ -9889,7 +9876,12 @@ mod tests {
                 .expect("third-party identity")
                 .content_hash,
             fmt,
-            entity_capability::default_connection_grants(),
+            connection::InboundGrant {
+                grants: entity_capability::default_connection_grants(),
+                expires_at: Some(
+                    entity_capability::wall_clock_ms() + entity_capability::HANDSHAKE_TOKEN_TTL_MS,
+                ),
+            },
         )
         .expect("the third-party grant mints");
         shared.minted_reentry_grants.lock().unwrap().record(
@@ -10128,7 +10120,12 @@ mod tests {
             &shared.keypair,
             caller_identity.content_hash,
             fmt,
-            open,
+            connection::InboundGrant {
+                grants: open,
+                expires_at: Some(
+                    entity_capability::wall_clock_ms() + entity_capability::HANDSHAKE_TOKEN_TTL_MS,
+                ),
+            },
         )
         .expect("the open cap mints");
         let bundle: std::collections::HashMap<entity_hash::Hash, entity_entity::Entity> = grant_env
@@ -11743,7 +11740,9 @@ mod tests {
             &shared,
             &entity_hash::Hash::zero(),
             &entity_crypto::PeerId::from("2Ksome-counterpart"),
-        );
+            entity_capability::wall_clock_ms(),
+        )
+        .grants;
 
         assert!(
             !assembled.contains(&unserved),
@@ -11765,6 +11764,82 @@ mod tests {
                 floor_entry
             );
         }
+    }
+
+    /// ⛔ **THE ADVERTISEMENT'S UNCONSTRAINED AXES MUST ACTUALLY BE
+    /// UNCONSTRAINED — the entry `entity-core-go`'s rev-10 harness writes.**
+    ///
+    /// `advertised_served_scope` documents the unexpressed axes as
+    /// *unconstrained*, and for two of them the obvious spelling is not:
+    /// `resources: ["*"]` canonicalizes to `/{this peer}/*` and `peers: None`
+    /// means *no cross-peer authority*. Under either, the §3 filter **silently
+    /// dropped** every operator-authored entry that named a foreign-namespace
+    /// resource or expressed dimension 4 at all.
+    ///
+    /// ⚠ **The fixture is not hypothetical and the consequence was a whole
+    /// category.** `ensureOperatorChosen` writes one entry per seam handler
+    /// with `resources: ["*", "/*/*"]` and `peers: ["*"]`, and §7 rev 10 admits
+    /// a seam only when the chain's **root names one** — so a dropped entry
+    /// means a token naming no seam and every seam row red, for a reason
+    /// neither seat would look for. Invisible before rev 10, because the seam
+    /// gate asked the *tree* who the operator had named and never the token.
+    ///
+    /// ⭐ **This row is the measurement, not the live run**: the live run only
+    /// shows the entries surviving today. Here the old spellings are built
+    /// explicitly and shown to drop the very same entry.
+    #[test]
+    fn the_advertisements_unconstrained_axes_keep_a_foreign_namespace_seam_entry() {
+        // go's `ensureOperatorChosen`, verbatim in shape.
+        let harness_seam_entry = entity_capability::GrantEntry {
+            readable: true,
+            handlers: entity_capability::PathScope::new(vec!["system/validate/clock".into()]),
+            resources: entity_capability::PathScope::new(vec!["*".into(), "/*/*".into()]),
+            operations: entity_capability::IdScope::new(vec!["*".into()]),
+            peers: Some(entity_capability::IdScope::all()),
+            constraints: None,
+            allowances: None,
+        };
+        let advertised = |resources: Vec<&str>, peers| {
+            vec![entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(vec!["system/validate/clock".into()]),
+                resources: entity_capability::PathScope::new(
+                    resources.into_iter().map(String::from).collect(),
+                ),
+                operations: entity_capability::IdScope::new(vec!["*".into()]),
+                peers,
+                constraints: None,
+                allowances: None,
+            }]
+        };
+
+        assert!(
+            entity_capability::advertisement_covers(
+                &advertised(vec!["/*/*"], Some(entity_capability::IdScope::all())),
+                &harness_seam_entry,
+                "p1"
+            ),
+            "the unconstrained spellings keep the entry — `/*/*` on resources and an \
+             explicit `*` on peers"
+        );
+        assert!(
+            !entity_capability::advertisement_covers(
+                &advertised(vec!["*"], Some(entity_capability::IdScope::all())),
+                &harness_seam_entry,
+                "p1"
+            ),
+            "and the resource half alone is the bug: `*` canonicalizes to this peer's \
+             own namespace, so `/*/*` is not a subset of it"
+        );
+        assert!(
+            !entity_capability::advertisement_covers(
+                &advertised(vec!["/*/*"], None),
+                &harness_seam_entry,
+                "p1"
+            ),
+            "…as is the peers half: absent `peers` in a PARENT means no cross-peer \
+             authority, which no entry expressing dimension 4 can be a subset of"
+        );
     }
 
     /// The §8.2 asymmetric non-regression vector (arch ruling, 2026-08-05): a

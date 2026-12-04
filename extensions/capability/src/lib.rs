@@ -42,8 +42,12 @@ const STATUS_INTERNAL: u32 = 500;
 /// handler crate they already depend on.
 pub use entity_capability::POLICY_FALLBACK_SEGMENT;
 
-/// Which of the three §6.2 policy-lookup forms produced a match. Diagnostics
-/// only — the grants are identical whichever path found them.
+/// Which of the three §6.2 policy-lookup forms produced a match.
+///
+/// ⚠ **Not diagnostics any more (rev 10).** `Fallback` is the `default` entry,
+/// which **names nobody** — so it may not set a durable lifetime and may not
+/// name a `system/validate/` seam, and the two named forms may. The handshake
+/// side carries the same distinction as `MatchedPolicy::exact`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PolicyMatchForm {
     /// `system/capability/policy/{hex(identity_hash)}` — the canonical form.
@@ -93,11 +97,6 @@ pub struct CapabilityHandler {
     /// Local peer keypair — signs every minted token. Polymorphic over
     /// key_type (v7.67 Phase 2) so an Ed448 peer signs with Ed448.
     keypair: IdentityKeypair,
-    /// ⛔ **rev 7 R-2 — where a floor-rooted case-(b) marker goes instead of
-    /// the tree.** Shared with the peer's `RevocationView`, because the cache
-    /// is only a revocation if the thing that answers *"is this revoked"* reads
-    /// it; a cache nobody consults is an accepted revoke that revokes nothing.
-    marker_cache: Arc<entity_protocol::BoundedMarkerCache>,
 }
 
 impl CapabilityHandler {
@@ -108,7 +107,6 @@ impl CapabilityHandler {
         identity_hash: Hash,
         identity_entity: Entity,
         keypair: IdentityKeypair,
-        marker_cache: Arc<entity_protocol::BoundedMarkerCache>,
     ) -> Self {
         let qualified_pattern = format!("/{}/system/capability", local_peer_id);
         Self {
@@ -119,7 +117,6 @@ impl CapabilityHandler {
             identity_hash,
             identity_entity,
             keypair,
-            marker_cache,
         }
     }
 
@@ -228,8 +225,77 @@ impl CapabilityHandler {
             req.ttl_ms,
         );
 
+        // ⛔ **`request` MINTS A ROOT, SO IT IS THE OTHER WAY THE SEAMS ARE
+        // REACHED, AND STRIPPING AT THE HANDSHAKE ALONE DOES NOT CLOSE IT.**
+        //
+        // §7 rev 10's seam gate reads *the chain's root*: a wildcard parent
+        // does not confer a seam, but **a root that names one does**. A root is
+        // exactly what this handler mints (`parent: None`), with the caller's
+        // own requested grants, bounded by the caller's capability — and on an
+        // open-access peer that bound is `*`, which covers
+        // `system/validate/clock`. So *"the root must name the seams"* is
+        // satisfiable by any authenticated stranger in two calls: `request` a
+        // token naming a seam, then use it. The handshake-side strip
+        // (`assemble_inbound_grants`) never sees this path.
+        //
+        // ⚠ **The hole is live precisely in the posture the seams run in** —
+        // conformance mode, floor `*` — which is the configuration that has the
+        // seam handlers registered at all. Measured here, and
+        // `entity-core-go`'s `WithoutSeamNames` is applied at `connect.go`
+        // only, so it is the cohort's and not this seat's. Routed as the
+        // finding on `A-R10-1`.
+        //
+        // The rule, and it is the smallest one that closes it: **a root this
+        // peer mints names a seam only for a key the operator named.** An
+        // exact-match entry is the operator's decision about this party; the
+        // `default` entry names nobody, and neither does the floor.
+        let requested_grants = if policy
+            .as_ref()
+            .is_some_and(|(_, form)| *form != PolicyMatchForm::Fallback)
+        {
+            req.grants.clone()
+        } else {
+            entity_capability::without_seam_names(req.grants.clone())
+        };
+        if requested_grants.is_empty() {
+            // Every entry asked for a seam and nothing else: there is no
+            // narrowed token to hand back, so say so rather than minting a
+            // capability that grants nothing.
+            return Ok(HandlerResult::error(
+                STATUS_FORBIDDEN,
+                error_entity(
+                    "scope_exceeds_authority",
+                    "a `system/validate/*` seam may be named only by a capability the operator \
+                     issued to this key; neither the floor nor the `default` policy entry may \
+                     cover it (§7 rev 10)",
+                ),
+            ));
+        }
+        if requested_grants.len() != req.grants.len() {
+            tracing::debug!(
+                author = %hex_of(&author),
+                "§7 rev 10: dropped a `system/validate/` handler name from a root this peer \
+                 would mint for a key no policy entry names"
+            );
+        }
+
+        // ⛔ **`child` IS THE TOKEN, not a probe of it — the mint below reads
+        // `child.grants` and never `req.grants` again.**
+        //
+        // ⚠ This is the arm `entity-core-go`'s validator caught here
+        // (`security.seams_request_minted_root_names_no_seam_for_an_unnamed_key`,
+        // go `82170d5`): the strip reached the attenuation probe and the
+        // *empty* refusal, while `mint_and_return` was still handed
+        // `req.grants`. A **seam-only** request therefore refused correctly —
+        // every entry had been dropped, so the `is_empty()` arm fired — and a
+        // **mixed** one (`[[system/query], [system/validate/clock]]`) was
+        // minted with the seam name intact. The narrowed set guarding the
+        // check while the unnarrowed set reaches the write is the defect
+        // class, and the row that only drives the all-or-nothing arm cannot
+        // see it: `is_empty()` is a different predicate from *this is what we
+        // signed*. Mint from the same value the checks ran against.
         let child = CapabilityToken {
-            grants: req.grants.clone(),
+            grants: requested_grants,
             granter: Granter::single(self.identity_hash),
             grantee: author,
             parent: None,
@@ -290,7 +356,7 @@ impl CapabilityHandler {
             }
         }
 
-        self.mint_and_return(req.grants, author, None, created_at, expires_at)
+        self.mint_and_return(child.grants, author, None, created_at, expires_at)
     }
 
     /// V7 §6.2 v7.64 dual-form policy resolution. Walks the lookup
@@ -419,7 +485,7 @@ impl CapabilityHandler {
                     grants = Some(out);
                 }
                 Some("ttl_ms") => {
-                    ttl_ms = decode_ttl_ms(v);
+                    ttl_ms = entity_capability::decode_ttl_ms(v);
                 }
                 _ => {}
             }
@@ -821,31 +887,39 @@ impl CapabilityHandler {
         // ⚠ **And it moved in the other direction too**: a floor-rooted chain
         // presented in full is now **bound**, because every handshake-minted
         // capability expires (below), so its marker expires with it.
+        // ⛔ **AND AN UNRESOLVABLE REVOKE IS REFUSED, NOT CACHED `[MUST]`**
+        // (S-7 rev 10, ruling A-32 on py's `SA-PY-82`).
+        //
+        // > *"Any other revoke whose target does not resolve here to a chain
+        // > rooted at this peer is refused `404 target_unresolved`: the revoker
+        // > learns at once that nothing was recorded, and its remedy is to
+        // > present the chain. A token whose chain is not rooted here confers
+        // > nothing here until it is presented, and it cannot be presented
+        // > without its chain."*
+        //
+        // ⚠ **The cache it replaces was fail-open by construction, and
+        // promotion could not fix it.** Revocations are never refused for
+        // budget, so anyone who could reach case (a) could evict a genuine
+        // held record with junk revokes — and binding on next use closes only
+        // the window *after* the first use, never *revoke, flood, use*. A
+        // `200` that may later be forgotten tells the revoker less than a
+        // refusal does.
         if !self.revocation_lifetime_known(ctx, &rv.token) {
-            // Build the marker, hold it, and say so. The revoke TAKES EFFECT —
-            // `marker_exists` reads this cache — it just does not outlive the
-            // cache's bound. *"A revocation is never refused for want of a
-            // budget: refusing to record one keeps the revoked authority
-            // alive."*
-            let rev_entity = match build_revocation_entity(&rv, revoked_at, revoked_by, expires_at)
-            {
-                Ok(e) => e,
-                Err(msg) => {
-                    return Ok(HandlerResult::error(
-                        STATUS_INTERNAL,
-                        error_entity("internal_error", &msg),
-                    ));
-                }
-            };
-            let marker_hash = rev_entity.content_hash;
-            self.marker_cache.insert(rv.token, marker_hash);
             tracing::debug!(
                 token = %rv.token,
-                "revoke whose target resolves to no chain rooted here: held in the bounded \
-                 marker cache, nothing bound — a record of unknown lifetime would never \
-                 expire (S-7 rev 9)"
+                "revoke whose target resolves to no chain rooted here and which this peer \
+                 did not author: 404 target_unresolved, nothing recorded — the revoker's \
+                 remedy is to present the chain (S-7 rev 10)"
             );
-            return Ok(revoke_result_cached(rev_entity));
+            return Ok(HandlerResult::error(
+                STATUS_NOT_FOUND,
+                error_entity(
+                    "target_unresolved",
+                    "the revoke target does not resolve here, from the store or the request's \
+                     `included`, to a chain rooted at this peer, and this peer did not author \
+                     the revoke: present the chain (§6.2, S-7 rev 10)",
+                ),
+            ));
         }
 
         let rev_entity = match build_revocation_entity(&rv, revoked_at, revoked_by, expires_at) {
@@ -1449,7 +1523,7 @@ fn decode_delegate_request(params: &Entity) -> Result<DelegateRequest, String> {
                 }
             }
             Some("ttl_ms") => {
-                ttl_ms = decode_ttl_ms(v);
+                ttl_ms = entity_capability::decode_ttl_ms(v);
             }
             _ => {}
         }
@@ -1663,7 +1737,7 @@ fn decode_capability_request(params: &Entity) -> Result<CapabilityRequest, Strin
                 }
             }
             Some("ttl_ms") => {
-                ttl_ms = decode_ttl_ms(v);
+                ttl_ms = entity_capability::decode_ttl_ms(v);
             }
             _ => {}
         }
@@ -1998,15 +2072,20 @@ fn build_withdrawal_entity(
     Entity::new(TYPE_CAP_WITHDRAWAL, data).map_err(|e| e.to_string())
 }
 
-/// ⛔ **`revoke`'s answer when a record IS bound (rev 7 G-3).**
+/// ⛔ **`revoke`'s answer, and a `200` ALWAYS means a record is bound** (rev 7
+/// G-3; rev 10 removed `cached` with the cache).
 ///
-/// `{path, record, cached: false}`, with the record itself in `included` so the
-/// caller can read it without a follow-up `tree:get` — which it usually cannot
-/// make, since a case-(b) revoker typically holds no read on
+/// `{path, record}`, **both required**, with the record itself in `included` so
+/// the caller can read it without a follow-up `tree:get` — which it usually
+/// cannot make, since a case-(b) revoker typically holds no read on
 /// `system/capability/`. That is the whole reason `revoke` gained a result.
+///
+/// ⚠ **The two optional fields and the `cached` flag went together**, and that
+/// is the shape change on the wire: there is no longer a `200` that recorded
+/// nothing, so there is no longer an answer with no `path`. The
+/// lifetime-not-known case is `404 target_unresolved`.
 fn revoke_result_bound(path: &str, record: &Hash, entity: Entity) -> HandlerResult {
     let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-        (entity_ecf::text("cached"), entity_ecf::bool_val(false)),
         (entity_ecf::text("path"), entity_ecf::text(path)),
         (
             entity_ecf::text("record"),
@@ -2024,50 +2103,6 @@ fn revoke_result_bound(path: &str, record: &Hash, entity: Entity) -> HandlerResu
             error_entity("internal_error", &format!("revoke-result: {e}")),
         ),
     }
-}
-
-/// `revoke`'s answer for a floor-rooted chain: `200`, `cached: true`, **no
-/// `path` and no `record`** — *"absent when not bound"*.
-///
-/// The marker entity still rides in `included`: the caller gets what was
-/// decided even though nothing was bound, and a peer that later becomes
-/// operator-chosen can present it.
-fn revoke_result_cached(entity: Entity) -> HandlerResult {
-    let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
-        entity_ecf::text("cached"),
-        entity_ecf::bool_val(true),
-    )]));
-    match Entity::new(entity_types::TYPE_CAP_REVOKE_RESULT, data) {
-        Ok(result) => {
-            let mut included = std::collections::HashMap::new();
-            included.insert(entity.content_hash, entity);
-            HandlerResult::ok_with_included(result, included)
-        }
-        Err(e) => HandlerResult::error(
-            STATUS_INTERNAL,
-            error_entity("internal_error", &format!("revoke-result: {e}")),
-        ),
-    }
-}
-
-/// Decode a caller-supplied `ttl_ms` (`request`, `delegate`, and the
-/// `policy-entry` ceiling).
-///
-/// A negative value, a non-integer, **or a value that does not fit `u64`** all
-/// yield `None` — "this source declares no bound," which is what
-/// [`clamp_mint_expiry`] does with an overflowing term anyway.
-///
-/// This replaces three hand-rolled copies of the same `if n >= 0 { n as u64 }`.
-/// The cast was **not** a live truncation, which is worth writing down because
-/// it reads like one: `ciborium::value::Integer` is bounded to CBOR's own
-/// integer range (`-2^64 ..= 2^64-1`), so a non-negative one always fits `u64`,
-/// and anything larger arrives as a bignum tag that never matched the
-/// `Value::Integer` arm in the first place. What the shared decoder buys is
-/// that the out-of-range form is now *deliberately* undefined at one site
-/// instead of incidentally undefined at three.
-fn decode_ttl_ms(v: &ciborium::Value) -> Option<u64> {
-    let i = v.as_integer()?;
-    u64::try_from(i).ok()
 }
 
 /// V7 §6.2 `request` step 4 — the minted token's `expires_at` is the MIN of

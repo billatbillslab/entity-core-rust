@@ -157,7 +157,8 @@ impl IdentityHandler {
             if !seen_controllers.insert(cert.attested) {
                 continue;
             }
-            match self.issue_peer_to_controller_cap(&cert.attested, &controller_grants) {
+            match self.issue_peer_to_controller_cap(&cert.attested, &controller_grants, ctx.author)
+            {
                 Ok(h) => issued.push(h),
                 Err(e) => {
                     return Ok(error(STATUS_BAD_REQUEST, "cap_issuance_failed", &e));

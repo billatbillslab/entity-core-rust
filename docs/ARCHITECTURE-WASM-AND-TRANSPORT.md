@@ -904,3 +904,18 @@ The transport abstraction is a focused refactoring, not an architectural overhau
 The WASM peer story is viable because `tokio::sync` works in the browser. The extension engines (subscription, clock, revision) run unchanged — their event loops are driven by broadcast channels and `spawn_local` instead of `tokio::spawn`.
 
 The critical cross-implementation decisions (WebSocket framing, transport registry, network extension review) should go to the architecture team before Phase 2. Phase 1 (transport abstraction) and Phase 3 (WASM peer core) are Rust-internal changes that don't affect the protocol spec.
+
+## 13. The signaling/network split in the wasm lane (S1)
+
+`signaling` and `network` joined the wasm CI lane at S1. Both extension crates are
+socket-free, so what the wasm build carries is the **carrier half**: rendezvous-key
+derivation, the §6.1 coordination messages, and candidate selection.
+
+The TCP wiring lives in `core/peer` — `punch_establisher`, `srflx`, `reuseport` — and
+stays `not(target_arch = "wasm32")`. A browser gets its traversal from a WebRTC
+`LiveEstablish` implementation at the §10.3 seam, which is already
+`#[async_trait(?Send)]` on wasm32 for exactly that reason.
+
+⚠ **Do not "fix" those cfg gates by making the TCP path compile on wasm32.** The gate is
+the design: the seam exists so the browser supplies its own establisher, and a TCP path
+that compiles there is a path that cannot run.

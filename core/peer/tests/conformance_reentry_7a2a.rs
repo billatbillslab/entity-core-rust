@@ -175,8 +175,8 @@ fn wildcard() -> Vec<(String, Vec<GrantEntry>)> {
     )]
 }
 
-/// ⛔ **An EXACT-MATCH entry, which is what makes its holder OPERATOR-CHOSEN**
-/// (core rev 7 R-3, R-2).
+/// ⛔ **An EXACT-MATCH entry NAMING EACH SEAM HANDLER, which is what reaches
+/// the conformance surface** (§7, rev 10's reading (c)).
 ///
 /// *"The floor and the `default` entry name no one"*, so a `system/validate/*`
 /// seam — and these rows all drive one — is unreachable on a chain rooted under
@@ -184,23 +184,49 @@ fn wildcard() -> Vec<(String, Vec<GrantEntry>)> {
 /// exact-match policy entry for its own identity … then re-handshakes"*
 /// (`entity-core-go` `-08-b` §4.3). These fixtures write one for the dialer.
 ///
+/// ⛔ **AND A WILDCARD ENTRY IS NO LONGER ENOUGH, which is the rev-10 edit to
+/// this fixture.** Through rev 9 the seam gate asked *who the operator named*,
+/// so an exact entry granting `*` conferred the seams by being exact. Rev 10
+/// deleted that question (A-33): the gate reads **what the root names**, and
+/// `*` names nothing. So the entry below names each seam handler, exactly as
+/// `entity-core-go`'s harness now does (`ensureOperatorChosen`) — ⚠ **and a
+/// single `system/validate/*` entry would NOT do**, because the §3
+/// advertisement filter keeps only entries the advertised served-scope covers
+/// and that scope lists each registered handler by its own pattern. go hit
+/// precisely that: *"its harness wrote a single `system/validate/*` entry into
+/// its policy entry, and that entry was never in its token."*
+///
 /// ⚠ **`wildcard()` plus this, not instead of it.** `default` still has to be
 /// there: it is what the §4.4 floor hands an unnamed caller, and several rows
 /// below are about what a floor-only caller may do.
 fn chosen(identity: entity_hash::Hash) -> Vec<(String, Vec<GrantEntry>)> {
     let mut entries = wildcard();
-    entries.push((
-        identity.to_hex(),
-        vec![GrantEntry {
+    let mut grants = vec![GrantEntry {
+        readable: true,
+        handlers: PathScope::new(vec!["*".into()]),
+        resources: PathScope::new(vec!["*".into()]),
+        operations: IdScope::new(vec!["*".into()]),
+        peers: Some(IdScope::all()),
+        constraints: None,
+        allowances: None,
+    }];
+    for seam in [
+        "system/validate/echo",
+        "system/validate/dispatch-outbound",
+        "system/validate/clock",
+        "system/validate/discovery-dial",
+    ] {
+        grants.push(GrantEntry {
             readable: true,
-            handlers: PathScope::new(vec!["*".into()]),
-            resources: PathScope::new(vec!["*".into()]),
+            handlers: PathScope::new(vec![seam.into()]),
+            resources: PathScope::new(vec!["*".into(), "/*/*".into()]),
             operations: IdScope::new(vec!["*".into()]),
             peers: Some(IdScope::all()),
             constraints: None,
             allowances: None,
-        }],
-    ));
+        });
+    }
+    entries.push((identity.to_hex(), grants));
     entries
 }
 

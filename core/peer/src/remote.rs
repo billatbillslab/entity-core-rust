@@ -2379,12 +2379,19 @@ pub async fn perform_connect_with_dispatch(
         // Q2 (arch ruling 2026-08-05): the reciprocal grant is the grant WE
         // would issue this peer as an inbound dialer — the §4.4 assembly, not
         // the flat floor. One assembly, two callers.
-        let grants = crate::connection::assemble_inbound_grants(
+        // ⛔ **THE RECIPROCAL MINT IS A HANDSHAKE MINT, so it reads the same
+        // lifetime function `[MUST]`** (S-7 rev 10; go's dialer side used one
+        // fixed lifetime for everyone until it hit this). One assembly, two
+        // callers — and the lifetime travels with the grants rather than being
+        // re-derived here, where the policy entry is not in hand.
+        let assembled = crate::connection::assemble_inbound_grants(
             shared,
             &remote_identity_hash,
             &entity_crypto::PeerId::from(remote_peer_id.as_str()),
+            entity_capability::wall_clock_ms(),
         );
-        match build_reentry_grant_envelope(keypair, remote_identity_hash, active_format, grants) {
+        match build_reentry_grant_envelope(keypair, remote_identity_hash, active_format, assembled)
+        {
             Ok(grant) => {
                 let frame = encode_envelope(&grant);
                 match write_frame(&mut writer, &frame).await {
@@ -2504,8 +2511,9 @@ pub(crate) fn build_reentry_grant_envelope(
     keypair: &IdentityKeypair,
     grantee_hash: Hash,
     active_format: u8,
-    grants: Vec<entity_capability::GrantEntry>,
+    assembled: crate::connection::InboundGrant,
 ) -> Result<Envelope, PeerError> {
+    let crate::connection::InboundGrant { grants, expires_at } = assembled;
     // `F`, through the declared seam, because that is the clock this token's
     // validity is judged on (S-8; go's trap T-1).
     let now_ms = entity_capability::wall_clock_ms();
@@ -2522,12 +2530,15 @@ pub(crate) fn build_reentry_grant_envelope(
         parent: None,
         created_at: now_ms,
         // ⛔ **The §6.5 (b) reciprocal mint is a capability THE HANDSHAKE MINTS,
-        // so it expires too `[MUST]`** (S-7 rev 9). It is the same grant
-        // `assemble_inbound_grants` would issue this counterpart on an inbound
-        // dial — *"posture, not direction"* (K-18) — so a lifetime rule that
-        // reached only the responder's mint would leave the dialer's half of the
-        // very same authority non-expiring.
-        expires_at: Some(now_ms + entity_capability::HANDSHAKE_TOKEN_TTL_MS),
+        // so the same lifetime rule reaches it `[MUST]`** (S-7 rev 9, scoped
+        // rev 10). It is the same grant `assemble_inbound_grants` would issue
+        // this counterpart on an inbound dial — *"posture, not direction"*
+        // (K-18) — so a lifetime rule that reached only the responder's mint
+        // would leave the dialer's half of the very same authority on a
+        // different clock. ⚠ **This was a fixed 24 h for everyone**, which made
+        // a named key's reciprocal token expire while its inbound token did
+        // not: the same key, two lifetimes, depending on who dialled.
+        expires_at,
         not_before: None,
         delegation_caveats: None,
     };

@@ -77,15 +77,20 @@ impl IncludedLookup for HashMap<Hash, Entity> {
 /// free (§1.12 A3), so S-9 splits retention by **what the revocation cancels
 /// here** (rev 9):
 ///
-/// - **configuration** — a policy entry, a deny entry, **a held group**, or
-///   **any entry an extension keys by a party** (a role assignment) → bound in
-///   the grow-only subtree, **permanent**: the operator's configuration is what
-///   makes the key's authority durable here, so it is what makes the revocation
-///   durable;
+/// - **configuration** — a policy entry, a deny entry, **a held group**, **any
+///   entry an extension keys by a party** (a role assignment), or **a statement
+///   the key signed, bound here** (rev 10 A-23) → bound in the grow-only
+///   subtree, **permanent**: the operator's configuration, *or an operation the
+///   operator authorized*, is what makes the key's effect durable here, so it is
+///   what makes the revocation durable. ⚠ **This tier is bounded by what the
+///   operator granted, not by a lifetime, and that is intended** (rev 10 A-35,
+///   on this seat's `ARCH-R9-4`): it is the same kind of bound as a policy
+///   entry, and no accounting is specified for it;
 /// - **a chain** rooted here that verifies and names the key → bound, removable
-///   once `D ≥` that chain's latest `expires_at` `+ S_MAX`. **Every
-///   handshake-minted chain expires** (S-7 rev 9), so this tier is bounded by
-///   lifetimes, as markers are;
+///   once `D ≥` that chain's latest `expires_at` `+ S_MAX`. **Every chain a
+///   STRANGER can hold expires** (S-7 rev 9, scoped rev 10), so *for strangers*
+///   this tier is bounded by lifetimes, as markers are — a key the operator
+///   named holds a chain that need not expire at all;
 /// - **otherwise** — a key this peer holds nothing from → **this cache**.
 ///
 /// ⚠ **"Known" must NOT mean "its `system/peer` is in my store."** That test
@@ -96,9 +101,21 @@ impl IncludedLookup for HashMap<Hash, Entity> {
 ///
 /// **Dropping an entry loses nothing a fresh identity could not already have
 /// here** — and that sentence is true only of the third case, which is why the
-/// split exists at all. Every capability the handshake mints carries
-/// `expires_at` (S-7 rev 9), so an eviction exposes only what a fresh identity
-/// holds, and only until then.
+/// split exists at all. Every capability the handshake mints **for a key no
+/// policy entry names** carries `expires_at` (S-7 rev 9, scoped rev 10), so an
+/// eviction exposes only what a fresh identity holds, and only until then.
+///
+/// ⚠ **THIS CACHE IS A MAY, AND REV 10 MADE ITS PROMOTION A SHOULD** — so this
+/// seat no longer owes the rev-5 *"bind one if the key gains authority while it
+/// is held"* clause as a MUST (*"anyone can deliver revocations of fresh keys
+/// and evict the cache first, so no party can rely on it"*). ⚠ **Not to be
+/// confused with S-7's marker cache, which rev 10 WITHDREW outright** (A-32):
+/// that one held capability markers and is gone, replaced by `404
+/// target_unresolved`. `entity-core-go` has asked arch to delete S-9's cache
+/// note too (its `R10-2`), on the ground that the core does not tell a peer how
+/// to cache; this seat agrees and has routed the sharper version of the
+/// argument — **while the note stands, whether a peer holds this cache is
+/// observable at `authenticate`**, so it is not a means.
 #[derive(Debug)]
 pub struct BoundedRevocationCache {
     /// Declared size (S-9: *"a bounded cache of declared size"*).
@@ -179,9 +196,6 @@ pub struct PeerRevocationView<'a> {
     location_index: &'a dyn LocationIndex,
     included: Option<&'a (dyn IncludedLookup + 'a)>,
     cache: Option<&'a BoundedRevocationCache>,
-    /// rev 7 R-2 — markers from floor-rooted case-(b) revokes, which are held
-    /// rather than bound. Read by `marker_exists`, so the revoke takes effect.
-    marker_cache: Option<&'a entity_protocol::BoundedMarkerCache>,
     /// Entities the caller holds that are in neither place yet — a §7a.2a
     /// in-band presented capability, which is in the store under no hash until
     /// it is folded in. Without it `is_revoked` fails closed on an unwalkable
@@ -202,7 +216,6 @@ impl<'a> PeerRevocationView<'a> {
             location_index,
             included: None,
             cache: None,
-            marker_cache: None,
             extra: Vec::new(),
         }
     }
@@ -220,12 +233,6 @@ impl<'a> PeerRevocationView<'a> {
 
     pub fn with_cache(mut self, cache: &'a BoundedRevocationCache) -> Self {
         self.cache = Some(cache);
-        self
-    }
-
-    /// rev 7 R-2 — the held markers a floor-rooted case-(b) revoke produced.
-    pub fn with_marker_cache(mut self, cache: &'a entity_protocol::BoundedMarkerCache) -> Self {
-        self.marker_cache = Some(cache);
         self
     }
 
@@ -288,23 +295,14 @@ impl RevocationView for PeerRevocationView<'_> {
         RevocationView::key_revoked_durable(self, peer_entity)
     }
 
-    /// The trait default **widened by the marker cache** (rev 7 R-2), exactly
-    /// as `key_revoked` is widened by S-9's.
-    ///
-    /// ⚠ **Without this override the floor-rooted revoke is a no-op that
-    /// answers `200`.** The ruling's sentence is *"held in a bounded cache …
-    /// **consulted wherever the marker subtree is**"*, and `is_revoked`'s walk
-    /// is the only place that consults it. A seat that builds the cache and not
-    /// this read has an accepted revoke that revokes nothing — the same shape
-    /// as S-7's unbind-without-a-marker, which every role test stayed green on.
-    fn marker_exists(&self, link: &Hash) -> bool {
-        if let Some(cache) = self.marker_cache {
-            if cache.contains(link) {
-                return true;
-            }
-        }
-        RevocationView::marker_exists_durable(self, link)
-    }
+    // ⛔ **NO `marker_exists` OVERRIDE, and its absence is the rev-10 change.**
+    // Rev 7 R-2 widened the trait default with a bounded cache of markers that
+    // were held rather than bound, *"consulted wherever the marker subtree
+    // is"*. Rev 10 withdrew the cache (A-32), so the **durable marker subtree
+    // is the whole of the answer again** — which is what `AGENTS.md` records as
+    // markers being the sole revocation authority. A revoke that cannot be
+    // recorded is now refused `404` instead of taking effect for as long as an
+    // attacker lets it.
 }
 
 /// A view over an `Arc`-held store, for the sites that do not have borrows to
@@ -314,10 +312,6 @@ pub struct OwnedRevocationView {
     pub content_store: Arc<dyn ContentStore>,
     pub location_index: Arc<dyn LocationIndex>,
     pub cache: Arc<BoundedRevocationCache>,
-    /// rev 7 R-2's held markers. **Required, not `Option`** — the two views
-    /// answer the same question and a view that silently skipped the cache
-    /// would report a revoked link as live at whichever site used it.
-    pub marker_cache: Arc<entity_protocol::BoundedMarkerCache>,
 }
 
 impl RevocationView for OwnedRevocationView {
@@ -335,10 +329,6 @@ impl RevocationView for OwnedRevocationView {
 
     fn key_revoked(&self, peer_entity: &Hash) -> bool {
         self.cache.contains(peer_entity) || RevocationView::key_revoked_durable(self, peer_entity)
-    }
-
-    fn marker_exists(&self, link: &Hash) -> bool {
-        self.marker_cache.contains(link) || RevocationView::marker_exists_durable(self, link)
     }
 }
 
@@ -536,13 +526,16 @@ pub fn accept_carried_peer_revocation(
 ///   role back on eviction.** Extensions register through
 ///   [`register_party_config`], because core cannot import an extension.
 ///
-/// ⭐ **And one this seat adds on go's R9-1, which arch has not ruled**: a key
-/// with a **statement bound here** (a signature at its invariant pointer). Rev 9
-/// binds the verified signatures an operation's `included` carries over the
-/// entity it binds, and such a statement *"goes on counting (§7.8 (a))"* until
-/// its key is revoked — so a cached revocation evicted lets the bound statement
-/// count again, which is **not** *"nothing a fresh identity could not already
-/// have here"*. Routed; go binds it too, so the cohort agrees either way.
+/// ⭐ **And one this seat built ahead of the ruling, now RULED IN** (go's R9-1
+/// → rev 10 A-23, *"taken"*): a key with a **statement bound here** (a
+/// signature at its invariant pointer). Rev 9 binds the verified signatures an
+/// operation's `included` carries over the entity it binds, and such a
+/// statement *"goes on counting (§7.8 (a)) until its key's revocation stops
+/// it"* — so a cached revocation evicted lets the bound statement count again,
+/// which is **not** *"nothing a fresh identity could not already have here"*.
+/// S-9's configuration tier now names it, and it is **permanent**: *"the
+/// operator's configuration, **or an operation the operator authorized**, is
+/// what makes the key's effect durable here."*
 ///
 /// ⚠ **The stored-link scan is KEPT, and it is a deliberate superset of rev 9's
 /// text.** Rev 9's configuration tier names a policy entry, a deny entry, a held
@@ -612,7 +605,7 @@ fn key_holds_authority_here(
     if chain_carried_here_names_key(peer, view, content_store, location_index) {
         return true;
     }
-    // A statement by this key bound here (go's R9-1, unruled).
+    // A statement by this key bound here (go's R9-1; rev 10 A-23, ruled in).
     if key_has_bound_statements(peer, view, location_index) {
         return true;
     }

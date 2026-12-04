@@ -530,15 +530,20 @@ fn system_capability_withdrawal() -> TypeDefinition {
 /// withdrawal) and **where**. A case-(b) revoker typically holds no read on
 /// `system/capability/`, so without this it cannot learn either.
 ///
-/// `cached: true` is the **lifetime-not-known-here** answer (rev 9): the revoke
-/// was accepted `200` and takes effect, and the record is held in the bounded
-/// cache rather than bound, because *"a record of unknown lifetime would be a
-/// record that never expires"*. The revoker's remedy is to present the chain.
+/// ⛔ **Both fields are REQUIRED, because a `200` always means a record is
+/// bound** (rev 10). Rev 9's `cached` flag, and with it the optionality of
+/// `path` and `record`, existed for the one answer that recorded nothing — a
+/// revoke whose target's lifetime was not known here. That answer is now
+/// `404 target_unresolved`, so no `200` has a record to omit.
+///
+/// ⚠ **A seat that still declares rev 9's shape warns against a rev-10 check
+/// set** (`type_system_capability_revoke_result_match`): the declaration is the
+/// wire contract a counterparty reads, so it moves in the same edit as the
+/// handler.
 fn system_capability_revoke_result() -> TypeDefinition {
     TypeDefBuilder::new("system/capability/revoke-result")
-        .field("path", opt("primitive/string"))
-        .field("record", opt("system/hash"))
-        .field("cached", t("primitive/bool"))
+        .field("path", t("primitive/string"))
+        .field("record", t("system/hash"))
         .build()
 }
 

@@ -1086,3 +1086,197 @@ building only half the change.
   (`seamChainAllowed`), and both seats routed the mismatch. ⚠ **A seat reading
   only revision 9 would build neither**, which is why this is a routed ask
   (`ARCH-R9-1`) and not a note.
+
+## Revision 10 — the mechanism that was deleted, the scoping that saved it, and two holes the new seam rule opened
+
+Post-`0.8.3.25` revision 10 (proposal `111a05e`, §16) is the end of an arc: revisions 4–8
+bounded the revocation store with a **quota**, revision 9 replaced it with **lifetime** and
+kept a **cache** for the one case whose lifetime was unknowable, and revision 10 deletes the
+cache too. The entry above describes the mechanism rev 10 removed; read this one next or the
+two will contradict each other.
+
+### The cache is gone, and *promotion on next use* was not a fix
+
+A revoke whose target does not resolve here to a chain rooted at this peer, and which this
+peer did not author, is **`404 target_unresolved`** — nothing recorded. `revoke-result` is
+`{path, record}`, both required: **a `200` always means a record is bound.**
+
+⛔ **The argument generalises past this field, and it is the reason to write it down.**
+*A bounded store of records that may still matter is fail-open by construction.* Revocations
+are never refused for budget, so anyone who could reach the operation could evict a genuine
+held record with junk — and py's remedy (bind the record when its chain is next resolved)
+closes only the window **after** the first use. py's own end-to-end row drove *revoke, use,
+flood* and never *revoke, flood, use*, which is why the defect survived a row written for it.
+**When a bound is a capacity and the thing bounded is a denial, the bound is the
+vulnerability.**
+
+⚠ **This row has now inverted twice in three revisions** — rev 7 bound it permanently, rev 9
+cached it, rev 10 refuses it — and each time the *old* assertion read as a specification
+quote. The doc comment on
+`a_revoke_of_a_hash_that_resolves_to_no_chain_here_is_refused_404` is dated for that reason.
+
+⚠ **S-9's `BoundedRevocationCache` is a DIFFERENT cache and it stays** (keyed by
+`system/peer`, not by link). Its promotion clause is a **SHOULD** as of rev 10, so this seat
+no longer owes the rev-5 *"bind one if the key gains authority while held"* item. go has
+asked arch to delete S-9's cache note as well (`R10-2`); **this seat's sharper argument is
+that while the note stands the cache is not a "means" at all** — whether a peer holds it
+decides whether an `authenticate` is refused, which is wire-observable, so two conformant
+peers disagree about admission on the same bytes.
+
+### The scoping: a stranger's authority expires, a named key's is its entry's
+
+Rev 9's *"every handshake mint carries `expires_at`"* was correct about free identities and
+wrong about everyone else. **Landed §6.9a.2 makes the handshake's policy grant the only path
+by which a remote peer receives authority over this peer's namespace** — so expiring it
+expired the operator's own remote authority, and with it every durable installation made
+over the wire: `EXTENSION-CONTINUATION` §4.2's cross-peer dispatch chains,
+`EXTENSION-COMPUTE` §7.2's installation grants, `EXTENSION-ROLE` §5.1/§5.3's remotely
+derived tokens.
+
+⛔ **This is the R-1 class again, in the temporal direction**: a rule that narrows what
+*persists* breaks every reader that resolved it, each failing **later** and **closed**, naming
+something else. The first class was *stops persisting*; this one is *stops lasting*. Ask it of
+any lifetime change: **what did somebody root in this, and does that thing outlive it?**
+
+The shape, in `connection.rs::handshake_mint_expiry`:
+
+| matched | `ttl_ms` | `expires_at` |
+|---|---|---|
+| an entry **naming** the key | set | `created_at + ttl_ms` |
+| an entry **naming** the key | absent | **none** — durable, deliberately |
+| `default` only | set | min(entry's, this peer's) |
+| `default` only | absent | this peer's |
+| nothing | — | this peer's |
+
+- **`default` names nobody**, so it can never confer the durable tier however it is written.
+  A mint that treats the fallback as a named entry hands every stranger a non-expiring token.
+- **The §6.5 (b) reciprocal mint is a handshake mint.** Ours used one fixed lifetime for
+  everyone, so the same key got two different lifetimes depending on who dialled.
+- ⚠ **R3a reuse must check the lifetime policy gives NOW, both directions.** Without the
+  upper bound (*no more than all of it*), **shortening an entry's `ttl_ms` does not take
+  effect until the old token ages out** — which for our 24 h default is up to ~12 h, and for
+  a long entry can be months. `lifetime_agrees`; gate
+  `shortening_a_named_entrys_ttl_is_honoured_on_the_next_handshake`.
+- ⚠ **The step-back loop on a same-millisecond collision must handle `expires_at: None`.**
+  A named key's token has no expiry to step.
+- **`ttl_ms` is reachable only through `capability:configure` today.** Neither
+  `PeerBuilder::with_seed_policy` nor the cross-peer `seed-policy.schema.json` carries the
+  field, and rev 10 gives it a second job. Routed to keystone/arch.
+
+### The seam rule, and two holes reading (c) opens
+
+§7's seam clause was phrased in the *chosen* concept rev 9 withdrew; rev 10 deletes the clause
+(A-33). What admits a `system/validate/` seam is **the chain's root naming one** — go's
+reading (c) of three, the only one that reads the token alone, and **none of the three is in
+the text** (`A-R10-1`, unruled). `seam_chain_allowed` now makes no tree read at all;
+`OperatorChoices` survives only for `revoke`'s withdrawal condition.
+
+- ⛔ **`request` MINTS A ROOT, so the dispatch half is not the whole rule.** §6.2's `request`
+  mints `parent: None` with the caller's requested grants bounded by the caller's capability
+  — on an open-access peer that bound is `*`, which covers `system/validate/clock`. So any
+  authenticated stranger reaches the seams in **two calls**: `request` a token naming one,
+  then use it. Closed here by `without_seam_names` at every root this peer mints for a key no
+  entry names (403 if that empties the request). go applies `WithoutSeamNames` at the
+  handshake only (`core/protocol/connect.go`), so **the hole is the cohort's**. Gate:
+  `a_request_minted_root_may_not_name_a_seam_for_a_key_no_entry_names`.
+  **The general question: when a rule reads a property of a token, enumerate every path that
+  MINTS one.** Here there were two and the ruling discussed one.
+- ⛔ **An "unconstrained" axis has a spelling, and `*` and absent are not it.**
+  `advertised_served_scope` advertised `resources: ["*"]`, which `canonicalize` turns into
+  `/{this peer}/*`, and `peers: None`, which in a **parent** position means *no cross-peer
+  authority*. The §3 filter therefore **silently dropped** every operator entry naming a
+  foreign-namespace resource or expressing dimension 4 — including all four seam entries go's
+  `ensureOperatorChosen` writes (`resources: ["*", "/*/*"]`, `peers: ["*"]`). Under reading
+  (c) that is a token naming no seam and a whole conformance category red, for a reason
+  neither seat would look for. Fixed to `/*/*` and an explicit `*`. Gate:
+  `the_advertisements_unconstrained_axes_keep_a_foreign_namespace_seam_entry` — it builds the
+  **old** spellings and shows them dropping the same entry, because the live run can only
+  show today's surviving.
+  ⚠ **Invisible for three revisions**: while the seam gate asked the *tree* who the operator
+  had named, a dropped seam entry changed no verdict. **A filter whose output nothing reads
+  is a filter nobody has tested.**
+
+**Provenance.** Revision 10 built at rust 2026-10-10, `f243948`; measured by
+`../entity-core-go/scripts/validate-complete.sh rust` at go's check set `5bd856f`, both hash
+formats, seven of nine passes exit 0, pass 1 `1754 · 1737 P · 17 W · 0 F · 0 S` (SHA-256) and
+`1754 · 1732 P · 22 W · 0 F · 0 S` (SHA-384).
+
+### …and the clause has FOUR doors here, three of which we shipped open
+
+Same day, later: go's next check set reddened one row against us, and running the
+enumeration behind it found three more. **The pointer was `request`; the boundary was every
+root this peer mints.** This is the worked instance of *a routed pointer is a starting point*
+on an authority clause rather than on a spec sentence.
+
+⛔ **1. The mixed arm of `request` — the strip guarded the CHECK and the mint got the
+original.** `without_seam_names` fed `child`, which is the attenuation probe and the
+`requested_grants.is_empty()` refusal; `mint_and_return` was handed `req.grants`. The two arms
+then split:
+
+| the request | what happened | why |
+|---|---|---|
+| seam-**only** | `403 scope_exceeds_authority` ✓ | every entry dropped → `is_empty()` fired |
+| **mixed** (`[[system/query], [system/validate/clock]]`) | **minted, seam intact** | one entry survived, so `is_empty()` never fired, and the mint never saw the narrowed set |
+
+⭐ **The transferable rule: a narrowed value that guards the check while the unnarrowed one
+reaches the write is the defect, in any clause — and an all-or-nothing row cannot see it.**
+`is_empty()` is a different predicate from *this is what we signed*. Our row drove the
+seam-only arm and a control and was **green through the whole defect**; go's row read the
+minted root's `handlers.include` and printed `["system/query", "system/validate/clock"]`. py's
+three-arm row had the narrowing arm from the start. **Assert on the bytes the peer signed.**
+Fix: `self.mint_and_return(child.grants, ..)`. Row: the mixed arm of
+`a_request_minted_root_may_not_name_a_seam_for_a_key_no_entry_names`, which now decodes the
+token out of the §6.2 envelope's `included`.
+
+⛔ **2. The in-process sub-dispatch seam — the gate ran at wire entry only.** A handler that
+declares no `internal_scope` holds `default_handler_self_grant()`, whose `handlers` is `*`, and
+several handlers dispatch a URI their **caller** chose (`continuation`'s `target`, `compute`'s
+graph nodes). §5.2's four dimensions all pass, nothing read a root, and the sub-dispatch
+reached `system/validate/clock` with **200** — measured. The authority is the **executing
+grant** (§6.8 row 2), never `parent_caller_capability`, which is attribution. ⭐ **Why the rule
+is *the root names it* and not *no sub-dispatch reaches a seam*:** `dispatch-outbound`'s
+`internal_scope` names `system/validate/echo` (§7a.1 ⛔ requires that narrow grant) and
+`create_handler_grant` mints it as a root, so it keeps the one seam it was built for and the
+§7a.2a reentry rows stay green. `PeerRoot` is exempt, pinned by its own row. Gate:
+`rev10_seam_sub_dispatch.rs`; helper `seam_root_allowed_for_token` (the decoded-token entry
+point — `DispatchCeiling` carries no hash).
+
+⛔ **3. `role:assign` and the re-derive cascade.** PR-1 makes a role-derived cap a **root**, and
+the only authority check is RL2 — *the derived grants attenuate the assigner's* — **which a
+floor `*` satisfies for any seam**. `system/role` is a default feature with `define`/`assign`
+advertised, so a fresh identity could define a role naming the clock seam and assign it to
+itself. Measured: `["system/tree", "system/validate/clock"]`. Fixed at
+`derive_and_persist_token`, the one function both callers reach.
+
+⛔ **4. `identity:configure`'s controller cap — ours alone, not on go's list.** A root whose
+grants are a **params field** (`controller_grants`), re-read later by `process_attestation`.
+**go's identity cascade does not take its grants from the caller, so no routed list would have
+named this one** — it came out of the enumeration and nothing else would have found it.
+
+**What the rule is, in one line:** `entity_handler::grants_for_minted_root` keeps seam names
+only when **every party** — the key whose authority wrote the grants *and* the key that will
+hold them — is this peer or named by an **exact-match** policy entry. Checking only the holder
+lets a stranger's role definition smuggle a seam into a named key's token; checking only the
+author lets a named administrator hand one to anybody. `default` is excluded by construction,
+not by a flag.
+
+⭐ **And the enumeration is now the gate:** `core/handler/tests/root_mint_sites.rs` pins all 21
+`CapabilityToken` constructions in non-test source (13 files) with the reason each cannot name
+a seam for an unnamed party, two-sided, mutation-checked. A new construction fails the build
+until somebody answers the question. ⚠ It is only as wide as the shape it matches —
+`CapabilityToken {` — so a builder or struct-update mint is invisible and the count never drops
+to say so; same class as the vocabulary gate's missing fourth carrier.
+
+**Also learned, and not about capabilities at all:** `make check | tail` reports the **pipe's**
+exit status, so a red `make lint` reads as 0. `cargo fmt --check` had been red on `dev`
+already — three hunks nobody authored this session. The validator note already says *read
+the exit from the script, never through a pipe*; it applies to our own `make` verbs too.
+
+**Provenance.** 2026-10-10, the same day revision 10 landed: found by
+`entity-core-go`'s `security.seams_request_minted_root_names_no_seam_for_an_unnamed_key`,
+the single red row against this tree in that day's check set. Gates
+`a_request_minted_root_may_not_name_a_seam_for_a_key_no_entry_names` (mixed arm),
+`rev10_seam_sub_dispatch.rs`, `a_role_derived_root_names_no_seam_for_keys_no_policy_entry_names`
+with its operator-named control, `seam_mint`'s three rows, and `root_mint_sites.rs`.
+Re-measured at both hash formats, **exit 0**, pass 1 `1755 · 1738 P · 17 W · 0 F · 0 S`
+(SHA-256) and `1755 · 1733 P · 22 W · 0 F · 0 S` (SHA-384).

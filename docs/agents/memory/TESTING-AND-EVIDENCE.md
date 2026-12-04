@@ -894,3 +894,54 @@ first two are what separate it from decoration:
 either of you can construct a wire row that discriminates, we would rather have
 the row.* A source-shape gate is the weakest instrument that still has teeth,
 and presenting it as equivalent to a driven row is the overclaim.
+
+## A row that asserts the STATUS passes through a defect in what the peer signed
+
+A refusal row says *the request was refused*. For a rule that **narrows** rather than
+refuses, that is the wrong question, and the arm that exposes it is the **mixed** input.
+
+§7 rev 10's mint-side seam clause strips `system/validate/` names from a root this peer
+mints for an unnamed key. Our row drove a **seam-only** request (`403`) plus an ordinary
+control (`200`) and was green through a live hole: the strip reached the attenuation probe
+and the *every-entry-dropped* refusal, while the mint was handed the caller's original
+grants. So a request pairing a seam with one ordinary entry was **signed with the seam
+intact**, and the row could not see it — `requested_grants.is_empty()` had fired for the
+seam-only arm and was simply never reached for the mixed one.
+
+⭐ **Two rules come out of it, and the second is the one that generalizes:**
+
+1. **Drive the mixed arm.** An all-or-nothing input tests the *refusal*; only a mixed input
+   tests the *narrowing*. py's row had three arms (strip · narrow · the named-key control)
+   from the start and was never exposed.
+2. ⛔ **Assert on the artifact, not the verdict.** go's row decoded the minted token and
+   printed its `handlers.include` — `["system/query", "system/validate/clock"]` — which is
+   the defect stated in one line. Ours asserted `status == 403`. **When a rule is about what
+   a peer puts in a token, a file, or a frame, read it back and assert on it**: the status is
+   a summary written by the same code the rule is about. The minted token comes back in the
+   §6.2 envelope's `included`, so this cost nothing but asking.
+
+⚠ **The control is not enough either.** Our row *had* the "an ordinary request still mints"
+control, which is the usual answer to *does this gate refuse everything* — and it was
+satisfied, correctly, while the gate leaked. A control proves the gate is not stuck shut; it
+says nothing about a gate that is ajar.
+
+**Enforcement.** The mixed arm and an `include`-level assertion in
+`a_request_minted_root_may_not_name_a_seam_for_a_key_no_entry_names`
+(`core/peer/tests/rev10_scoped_expiry_and_seam_root.rs`). **Provenance:** 2026-10-10, found
+by `entity-core-go`'s `security.seams_request_minted_root_names_no_seam_for_an_unnamed_key`
+— the single red row against this tree in that day's check set.
+
+## `make check | tail` reports the PIPE's exit status, and a red lint reads as green
+
+Running a gate through a pipe to read its tail reports the **last** command's status. A
+failing `make lint` inside `make check` came back as *exit code 0* with the failure text
+sitting in the output nobody scored. `cargo fmt --check` had in fact been red on `dev` —
+three hunks from earlier commits — and the four-verb gate was being quoted as green.
+
+**The rule is already written down for the cross-impl validator** (*"exit read from the
+script, never through a pipe"*, `CONFORMANCE-GATES.md`). It applies identically to our own
+`make` verbs, which is the half that was missing: `make check > /tmp/log 2>&1; echo $?`, then
+grep the log. **Any instrument you read through a pipe is reporting on the pipe.**
+
+**Provenance:** 2026-10-10, mid-session, while gating the seam-mint fix — the three
+unformatted hunks were already on `dev` and `make lint` had been exiting 1 for them.

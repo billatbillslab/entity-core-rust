@@ -91,7 +91,9 @@ impl IdentityHandler {
                 if read_function(&att) == Some("controller") {
                     let handler_id = "maybe_issue_local_controller_cap";
                     if let Some(grants) = self.read_peer_config_controller_grants() {
-                        if let Err(e) = self.issue_peer_to_controller_cap(&att.attested, &grants) {
+                        if let Err(e) =
+                            self.issue_peer_to_controller_cap(&att.attested, &grants, ctx.author)
+                        {
                             self.emit_controller_event(
                                 "failure_observation",
                                 handler_id,
