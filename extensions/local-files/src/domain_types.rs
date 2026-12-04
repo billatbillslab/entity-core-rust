@@ -30,6 +30,16 @@ fn file() -> TypeDefinition {
         .build()
 }
 
+/// APP-CONVENTION-FILES F-2: the record this handler binds (§11a L-1).
+fn app_file() -> TypeDefinition {
+    TypeDefBuilder::new("app/files/file")
+        .field("content", t("system/hash"))
+        .field("size", t("primitive/uint"))
+        .field("media_type", opt("primitive/string"))
+        .field("modified_at", opt("primitive/uint"))
+        .build()
+}
+
 fn directory() -> TypeDefinition {
     TypeDefBuilder::new("local/files/directory")
         .field("path", t("primitive/string"))
@@ -92,11 +102,13 @@ fn watch_request() -> TypeDefinition {
         .build()
 }
 
-/// All 8 domain type definitions (§11 — registered at handler install).
+/// The 8 domain type definitions (§11) and F-2's `app/files/file`, which the
+/// handler binds — all registered at handler install.
 pub fn all_domain_types() -> Vec<TypeDefinition> {
     vec![
         directory_entry(),
         file(),
+        app_file(),
         directory(),
         deleted(),
         root_config(),

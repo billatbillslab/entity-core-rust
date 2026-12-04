@@ -1505,6 +1505,43 @@ pub async fn get_or_connect(
         connector,
         home_format,
         reentry,
+        None,
+    ))
+    .await;
+    dialed.and_then(|endpoint| kept.map(|()| endpoint).map_err(PeerError::from))
+}
+
+/// ⛔ **As [`get_or_connect`] with no reentry, but a dial it makes still sends
+/// this peer's `authenticate.grant`** (core §4.4: *"a serving peer that dials
+/// sends `grant`"*; go `-25-s`: the capability system has no exempt
+/// connections). For the relay forwarder: its next-hop links stay
+/// response-only — never a way back into this peer — so `reentry` is `None`,
+/// and `grant_from` is read by the dial's grant mint and by nothing else.
+#[cfg(feature = "relay")]
+#[cfg(feature = "relay")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn get_or_connect_granting(
+    pool: &RemoteState,
+    peer_id: &str,
+    keypair: &IdentityKeypair,
+    content_store: &dyn ContentStore,
+    pipeline: &dyn entity_store::WritePipeline,
+    local_peer_id: &str,
+    connector: &dyn Connector,
+    home_format: u8,
+    grant_from: Option<Arc<crate::PeerShared>>,
+) -> Result<Arc<dyn RemoteEndpoint>, PeerError> {
+    let (dialed, kept) = entity_store::scope::run(get_or_connect_unscoped(
+        pool,
+        peer_id,
+        keypair,
+        content_store,
+        pipeline,
+        local_peer_id,
+        connector,
+        home_format,
+        None,
+        grant_from,
     ))
     .await;
     dialed.and_then(|endpoint| kept.map(|()| endpoint).map_err(PeerError::from))
@@ -1522,6 +1559,7 @@ async fn get_or_connect_unscoped(
     connector: &dyn Connector,
     home_format: u8,
     reentry: Option<Arc<crate::PeerShared>>,
+    grant_from: Option<Arc<crate::PeerShared>>,
 ) -> Result<Arc<dyn RemoteEndpoint>, PeerError> {
     let location_index: &dyn LocationIndex = pipeline;
     // Check pool first
@@ -1599,6 +1637,7 @@ async fn get_or_connect_unscoped(
                     local_peer_id,
                     home_format,
                     reentry,
+                    grant_from,
                     path.connection,
                     &punched_addr,
                     // §7.4.1: the establisher reports the role; this path never
@@ -1719,6 +1758,7 @@ async fn get_or_connect_unscoped(
         local_peer_id,
         home_format,
         reentry,
+        grant_from,
         transport_conn,
         &addr,
         // An ordinary dial settles §7.4.1 for free: exactly one side dialed, so
@@ -1757,6 +1797,7 @@ async fn adopt_transport_connection(
     local_peer_id: &str,
     home_format: u8,
     reentry: Option<Arc<crate::PeerShared>>,
+    grant_from: Option<Arc<crate::PeerShared>>,
     transport_conn: crate::transport::Connection,
     addr: &str,
     role: crate::live_establish::HandshakeRole,
@@ -1776,11 +1817,12 @@ async fn adopt_transport_connection(
     // scheme, so it is `ecs` — the floor, and the only binding a browser leg
     // can complete (channel §5).
     let (channel, _) = crate::session_link::split_dial_address(addr);
-    let conn = perform_connect_with_dispatch(
+    let conn = perform_connect_granting(
         transport_conn,
         keypair,
         home_format,
         reentry,
+        grant_from,
         // §4.4: the establisher's own classification, carried on `LivePath`.
         // True for both establishers in this crate — the §7 punch meets at the
         // §3.2 `pair` key and the §6.5 browser leg at its rendezvous key — but
@@ -2946,6 +2988,32 @@ pub async fn perform_connect_with_dispatch(
     established_via_rendezvous_key: bool,
     channel: &str,
 ) -> Result<RemoteConnection, PeerError> {
+    perform_connect_granting(
+        conn,
+        keypair,
+        home_format,
+        reentry,
+        None,
+        established_via_rendezvous_key,
+        channel,
+    )
+    .await
+}
+
+/// [`perform_connect_with_dispatch`], plus a `grant_from` that is read by the
+/// `authenticate.grant` mint alone (core §4.4) — the context a response-only
+/// dialer (the relay forwarder) mints from without becoming a reentry target.
+/// Either context makes this peer a serving dialer; `reentry` wins when both
+/// are given, and nothing else here reads `grant_from`.
+async fn perform_connect_granting(
+    conn: crate::transport::Connection,
+    keypair: &IdentityKeypair,
+    home_format: u8,
+    reentry: Option<Arc<crate::PeerShared>>,
+    grant_from: Option<Arc<crate::PeerShared>>,
+    established_via_rendezvous_key: bool,
+    channel: &str,
+) -> Result<RemoteConnection, PeerError> {
     // ── §4.0: the key exchange, before anything is a frame ─────────────────
     //
     // ⛔ **Nothing crosses in the clear `[MUST]` (§4.0, 0.8.3.26)** — no flag,
@@ -3032,7 +3100,32 @@ pub async fn perform_connect_with_dispatch(
     //
     // Authored at the floor, and carrying the declarations §3.8 moved here —
     // see `build_authenticate_envelope`.
-    let auth_envelope = entity_protocol::build_authenticate_envelope(
+    //
+    // ⛔ **A serving peer that dials sends `grant` with at least its floor**
+    // (core §4.4, *Both ends grant by one rule*; arch A-25i-3). This peer
+    // delivered its grant only after the handshake, as SIGNALING §6.5 (b)'s
+    // reciprocal frame, and only on a rendezvous; §4.4 says `authenticate`,
+    // and the responder's first frame has already given us the identity it
+    // names. `reentry` — or, for a response-only dialer, `grant_from` — is
+    // what makes this peer a serving one here.
+    let dial_grant = match (
+        reentry.as_ref().or(grant_from.as_ref()),
+        session.remote_identity_hash,
+    ) {
+        (Some(shared), Some(identity)) if identity != Hash::zero() => {
+            authenticate_grant_for(
+                shared,
+                keypair,
+                identity,
+                &remote_peer_id,
+                session.remote_identity.as_ref(),
+                active_format,
+            )
+            .await
+        }
+        _ => None,
+    };
+    let auth_envelope = entity_protocol::build_authenticate_envelope_with_grant(
         keypair,
         &binding,
         &session.local_protocols,
@@ -3040,6 +3133,7 @@ pub async fn perform_connect_with_dispatch(
         &session.local_key_types,
         // K-1, as at the responder: the session's own binding name.
         &session.channel,
+        dial_grant.as_ref(),
     )
     .map_err(|e| PeerError::ConnectionError(format!("build authenticate: {}", e)))?;
     let auth_frame = encode_envelope(&auth_envelope);
@@ -3348,20 +3442,78 @@ pub async fn perform_connect_with_dispatch(
 /// its signature, the `connect` EXECUTE naming it, and our identity. The dial
 /// path mints through `connection::mint_or_reuse_handshake_token` (-P: one slot
 /// at both ends); the rows' fresh-mint builder wraps here too.
-pub(crate) fn reentry_grant_envelope_for(
+/// The `grant` a serving dialer carries in `authenticate` (core §4.4): floor ∪
+/// its policy entry for the dialed identity, minted (or reused, -P) through the
+/// one handshake-mint path and recorded before it leaves (-K).
+///
+/// `None` when this peer grants the identity nothing (an empty floor and no
+/// entry), and when the mint cannot be made — logged, and the dial goes ahead
+/// without it, as before this was built.
+async fn authenticate_grant_for(
+    shared: &Arc<crate::PeerShared>,
     keypair: &IdentityKeypair,
-    cap_entity: Entity,
+    remote_identity_hash: Hash,
+    remote_peer_id: &str,
+    remote_identity: Option<&Entity>,
     active_format: u8,
-) -> Result<Envelope, PeerError> {
+) -> Option<entity_protocol::AuthenticateGrant> {
+    let minted = async {
+        let assembled = crate::connection::assemble_inbound_grants(
+            shared,
+            &remote_identity_hash,
+            &entity_crypto::PeerId::from(remote_peer_id),
+            entity_capability::wall_clock_ms(),
+        )
+        .await
+        .map_err(PeerError::Storage)?;
+        if assembled.grants.is_empty() {
+            return Ok(None);
+        }
+        let token = crate::connection::mint_or_reuse_handshake_token(
+            shared,
+            remote_identity_hash,
+            remote_peer_id,
+            remote_identity.and_then(extract_pubkey_from_peer_entity),
+            active_format,
+            assembled,
+            entity_capability::wall_clock_ms(),
+        )
+        .await?;
+        let signature = cap_signature_entity(keypair, &token, active_format)?;
+        // -K: the record is durable before the token leaves this peer.
+        entity_store::scope::commit_now().await?;
+        Ok::<_, PeerError>(Some(entity_protocol::AuthenticateGrant {
+            token,
+            carried: vec![signature],
+        }))
+    }
+    .await;
+    match minted {
+        Ok(grant) => grant,
+        Err(e) => {
+            tracing::warn!(
+                remote_peer = %remote_peer_id, error = %e,
+                "core §4.4: could not mint the dialer's `authenticate.grant`; dialing without it"
+            );
+            None
+        }
+    }
+}
+
+/// The granter's signature over a capability this peer minted. A single-sig
+/// root cap is rejected `missing_signature` unless a signature entity (signer =
+/// granter) targeting the cap's content hash travels with it
+/// (`verify_capability_chain`). Signed exactly as the acceptor signs the
+/// connection cap it mints in `build_authenticate_response_envelope`.
+fn cap_signature_entity(
+    keypair: &IdentityKeypair,
+    cap_entity: &Entity,
+    active_format: u8,
+) -> Result<Entity, PeerError> {
     // §4.5a item 1a: the identity at the floor.
     let local_identity = keypair
         .peer_entity()
         .map_err(|e| PeerError::ConnectionError(format!("build identity: {}", e)))?;
-
-    // A single-sig root cap is rejected `missing_signature` unless a signature
-    // entity (signer = granter) targeting the cap's content hash travels with it
-    // (`verify_capability_chain`). Sign it exactly as the acceptor signs the
-    // connection cap it mints in `build_authenticate_response_envelope`.
     let cap_sig_bytes = keypair.sign(&cap_entity.content_hash.to_bytes());
     let cap_sig_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
         (
@@ -3377,9 +3529,20 @@ pub(crate) fn reentry_grant_envelope_for(
             entity_ecf::Value::Bytes(cap_entity.content_hash.to_bytes().to_vec()),
         ),
     ]));
-    let cap_sig_entity =
-        Entity::new_with_format(entity_entity::TYPE_SIGNATURE, cap_sig_data, active_format)
-            .map_err(|e| PeerError::ConnectionError(format!("build reciprocal cap sig: {}", e)))?;
+    Entity::new_with_format(entity_entity::TYPE_SIGNATURE, cap_sig_data, active_format)
+        .map_err(|e| PeerError::ConnectionError(format!("build reciprocal cap sig: {}", e)))
+}
+
+pub(crate) fn reentry_grant_envelope_for(
+    keypair: &IdentityKeypair,
+    cap_entity: Entity,
+    active_format: u8,
+) -> Result<Envelope, PeerError> {
+    // §4.5a item 1a: the identity at the floor.
+    let local_identity = keypair
+        .peer_entity()
+        .map_err(|e| PeerError::ConnectionError(format!("build identity: {}", e)))?;
+    let cap_sig_entity = cap_signature_entity(keypair, &cap_entity, active_format)?;
 
     let exec = entity_protocol::build_connect_execute(
         "connect-reentry-grant",

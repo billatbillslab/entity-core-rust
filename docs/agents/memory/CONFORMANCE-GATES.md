@@ -762,27 +762,30 @@ defend in a packet.
 ### The recipe
 
 ```bash
-cd ../entity-core-go && go build -o /tmp/validate-peer ./cmd/validate-peer   # builds OFFLINE
+cd ../entity-core-go && go build -o ~/.cache/scratch/ab/validate-peer ./cmd/validate-peer   # builds OFFLINE
 
 # your build, and your commit's PARENT, on two ports
-ENTITY_HOME=/tmp/ab-new  ./target/debug/entity peer init new  && \
+ENTITY_HOME=~/.cache/scratch/ab/new  ./target/debug/entity peer init new  && \
   ./target/debug/entity peer start new  -l 127.0.0.1:19777 &
 git stash -u && cargo build -q -p entity-cli                 # the parent's binary
-ENTITY_HOME=/tmp/ab-base ./target/debug/entity peer init base && \
+ENTITY_HOME=~/.cache/scratch/ab/base ./target/debug/entity peer init base && \
   ./target/debug/entity peer start base -l 127.0.0.1:19778 &
 git stash pop
 
 for c in session_layer security connectivity type_system; do
-  /tmp/validate-peer -addr 127.0.0.1:19777 -category $c -channel ecs   # then 19778
+  ~/.cache/scratch/ab/validate-peer -addr 127.0.0.1:19777 -category $c -channel ecs   # then 19778
 done
 ```
 
-⛔ **An arm started with `&` cannot be stopped by an agent on this box** (fleet policy blocks
-`kill` by pattern and by PID; `entity peer` has no `stop`). Two sessions in a row left peers
-listening (2026-11-21: :19781–:19785; 2026-11-22 (b): :19795–:19798). `peer-manager` can stop
-what it starts, but it runs the image at HEAD, so it cannot serve the parent arm. **Use high,
-distinct ports, write each one in the handoff's Operator section, and ask the operator to stop
-them.**
+⛔ **Start each arm as a harness BACKGROUND task, not with `&`, and `TaskStop` it when done**
+(2026-11-25 (c): both arms of the LOCAL-FILES A/B stopped that way, ports confirmed free with
+`ss -ltnp`). An arm started with `&` cannot be stopped by an agent here (no `kill`; `entity peer`
+has no `stop`), and sessions left peers listening three times (2026-11-21, -22 (b), -25 (b)).
+`peer-manager` can stop what it starts, but it runs the image at HEAD, so it cannot serve the
+parent arm. **Whatever is still up at the end, hand the operator `kill <pid>` per process with
+what it is** (`AGENTS.md`). ⚠ **Build under `~/.cache/scratch/<name>`, never `/tmp`** — `/tmp` is
+RAM on this box, and two release binaries are half a gigabyte. The parent arm builds cleanly from
+`git worktree add --detach <scratch>/parent-src <parent>`, with no stash of a dirty tree.
 
 ⭐ **A running peer already holds its binary in memory, so rebuilding on disk does not change
 it.** That is what lets one checkout serve both arms: start the new peer, stash, rebuild, start
@@ -829,16 +832,16 @@ measurement outlives your turn.** So: pick unusual ports, use a throwaway `ENTIT
 a git checkout. To measure at go's tip without running anything in go's checkout:
 
 ```bash
-cd ../entity-core-go && git fetch -q origin && git archive origin/dev | tar -x -C /tmp/go-X
-cd /tmp/go-X && git init -q && git add -A && git -c user.name=s -c user.email=s@l commit -qm export
-ln -s <church>/entity-core-protocol <church>/entity-system-architecture /tmp/   # else passes 0/0b NOT RUN
+cd ../entity-core-go && git fetch -q origin && git archive origin/dev | tar -x -C ~/.cache/scratch/go-X
+cd ~/.cache/scratch/go-X && git init -q && git add -A && git -c user.name=s -c user.email=s@l commit -qm export
+ln -s <church>/entity-core-protocol <church>/entity-system-architecture ~/.cache/scratch/   # else passes 0/0b NOT RUN
 ENTITY_RUST_DIR=<this repo> POLL_PORT=14451 PI_PORT=14401 ./scripts/validate-complete.sh rust
 ```
 
 ⚠ **Do not edit this tree while it runs.** `peer-manager` rebuilds our image before each pass, and a
 dirty tree is built as **`<sha>-dirty`**: on 2026-11-04 pass 1 ran clean and passes 2–8 ran
 `-dirty` because the report was being written in `docs/`. Docs-only dirt leaves the code under test
-unchanged, but the number then needs a provenance paragraph. Draft in `/tmp` until the run ends.
+unchanged, but the number then needs a provenance paragraph. Draft in `~/.cache/scratch/` until the run ends.
 
 ### Pass 7's shape by hand: our peer as A, go as B and C, and what `-only` does (2026-11-10)
 
@@ -847,10 +850,10 @@ When go's rows are multi-peer (`-peers a,b,c`), measure them in the shape the ha
 only because two rust peers agree with each other cannot pass.
 
 ```bash
-cd ../entity-core-go && go build -o /tmp/X/validate-peer ./cmd/validate-peer && go build -o /tmp/X/go-peer ./cmd/entity-peer
-ENTITY_HOME=/tmp/X/home-a ./entity peer init a && ./entity peer start a -l 127.0.0.1:<pA> --debug-grants &
-/tmp/X/go-peer -addr 127.0.0.1:<pB> -debug -open-access &        # and <pC>
-/tmp/X/validate-peer -peers 127.0.0.1:<pA>,…<pB>,…<pC> -identity framework-admin -only "convergence.<row>,…"
+cd ../entity-core-go && go build -o ~/.cache/scratch/X/validate-peer ./cmd/validate-peer && go build -o ~/.cache/scratch/X/go-peer ./cmd/entity-peer
+ENTITY_HOME=~/.cache/scratch/X/home-a ./entity peer init a && ./entity peer start a -l 127.0.0.1:<pA> --debug-grants &
+~/.cache/scratch/X/go-peer -addr 127.0.0.1:<pB> -debug -open-access &        # and <pC>
+~/.cache/scratch/X/validate-peer -peers 127.0.0.1:<pA>,…<pB>,…<pC> -identity framework-admin -only "convergence.<row>,…"
 # pass 7b (ROLE gating): ours `--seed-policy ~/.entity/seed-policies/entity-seed-policy-framework-admin.json`,
 # go `-seed-policy-file <same>`, no -open-access, two peers
 ```
@@ -891,10 +894,10 @@ not reach the root. **Both are green at go's posture at the same commit.**
 and diff the failure *names*:
 
 ```
-git worktree add /tmp/ecr-parent <parent-sha> && (cd /tmp/ecr-parent && cargo build --release --bin entity)
+git worktree add ~/.cache/scratch/ecr-parent <parent-sha> && (cd ~/.cache/scratch/ecr-parent && cargo build --release --bin entity)
 ENTITY_HOME=<fresh> ./target/release/entity peer init <name>          # per peer
 ENTITY_HOME=<fresh> ./target/release/entity peer start <name> --listen 127.0.0.1:284NN
-/tmp/validate-peer -addr 127.0.0.1:284NN -failures-only | grep '^  FAIL' | sed 's/ \+ENTITY-CORE.*//' | sort > fails-NN
+~/.cache/scratch/validate-peer -addr 127.0.0.1:284NN -failures-only | grep '^  FAIL' | sed 's/ \+ENTITY-CORE.*//' | sort > fails-NN
 comm -23 fails-parent fails-head   # fixed
 comm -13 fails-parent fails-head   # REGRESSIONS — the column that matters
 ```
@@ -924,10 +927,10 @@ build — and it is what to reach for before the full harness, which binds fixed
 blocks other seats.
 
 ```
-go build -o /tmp/validate-peer ./cmd/validate-peer          # in entity-core-go
+go build -o ~/.cache/scratch/validate-peer ./cmd/validate-peer          # in entity-core-go
 entity peer start <name> --listen 127.0.0.1:<port> --accept-plain --debug-grants
-/tmp/validate-peer -channel plain -addr 127.0.0.1:<port> -category session_layer
-/tmp/validate-peer -plain-refused -addr <a peer started WITHOUT --accept-plain>
+~/.cache/scratch/validate-peer -channel plain -addr 127.0.0.1:<port> -category session_layer
+~/.cache/scratch/validate-peer -plain-refused -addr <a peer started WITHOUT --accept-plain>
 ```
 
 ⭐ **The claim worth making is not the total; it is that the FAILING SET is identical across

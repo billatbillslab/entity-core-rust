@@ -903,6 +903,15 @@ nothing goes red when the reason for the retirement stops being true. Treat *"re
 with a citation — the section that deleted the emission — and re-read that section whenever the
 area moves, because the entry itself will never tell you.
 
+⚠ **Same shape, 2026-11-25: a row asserting a DEFECT as the rule.** R6's
+`test_r6_bidirectional_held_and_minted_after_single_dial` asserted *"the dialer MUST NOT have
+`minted_capability`"* for the whole stretch since core §4.4 (`0.8.3.26`) said a serving dialer
+grants. It went red only once A-25i-3 was built, which is the row starting to work. And
+`test_s65_dial_by_address_grants_no_reciprocal_authority` (an 08-05 ruling) stays green **only
+because our responder ignores a received `authenticate.grant`**, so a gap now holds it, not the
+ruling. **When a ruling makes one end do something new, grep the other end's rows for the
+absence it used to guarantee.**
+
 **Symptom.** A `pub fn` is more permissive than the current spec, there is a green test asserting
 the old behaviour, and two other tests in the same file assert the new one. The suite passes.
 
@@ -1555,6 +1564,18 @@ boot.** No row restarts a peer over a record that `subscribe` did not write, so 
 **Enforcement owed:** a row that plants the record by `put`, restarts, and asserts that nothing is
 delivered (with the mutation red). It is built with the fix, which is first in our `-21-a` §3 order.
 
+**The sixth shape, 2026-11-25 (go `-25-m`/`-25-s`, G-25r-4) — ONE ARGUMENT, TWO JOBS, and `None` for one
+switched off the other.** `5410f7e` minted the dialer's `authenticate.grant` from `reentry:
+Option<Arc<PeerShared>>`, the argument that also makes a dialed link a reentry target. The relay forwarder
+passes `None` **on purpose** (its next-hop links stay response-only), so the relay hop dialed with no grant
+while every other road sent one. go's dialing-end row dials through the relay forward, the one road it can
+trigger from outside. **Do:** when a new step hangs off an existing `Option` context, grep every caller
+that passes `None` and ask whether it declined the *old* job or the *new* one. **Fix:** a grant-only
+context (`remote::get_or_connect_granting`, `grant_from`) read by the mint alone; the forwarder holds the
+peer weakly, bound in `start_engines`. **Enforcement:**
+`relay_forwarder::tests::g25r4_a_relay_hop_s_dial_carries_the_relay_s_grant` drives the real `forward`
+(red with `grant_from` forced to `None`), plus its unbound control.
+
 ## A pass that judges each statement ONCE, in bind order, lets one statement's side effect go stale under another's verdict
 
 - ⛔ **Judging once in order makes the verdict a function of the order whenever accepting one
@@ -1859,3 +1880,15 @@ saying an item is built, list the sites the counterpart's packet names for it an
 instrument going green says only that the rows it has now pass; that is the ratified *a gate is only as wide as
 the shapes in it*, applied to a status claim instead of a gate. **Enforcement:** none mechanical. The check is the
 per-site list in the packet. A tracker row that says "built" cites one commit per counterpart site.
+
+## ⚠ A "did it rebind?" row is vacuous when the rebind would write a byte-identical record (2026-11-25, L-2)
+
+**Symptom:** a row asserting *the binding did not move* stays green with the check it guards
+deleted. **Mechanism:** the record is a pure function of its inputs, so a rebind that produces the
+same bytes is the same hash and is invisible. Two `write`s a millisecond apart stamp the same
+`modified_at`, so the deleted L-2 check rebound to an identical `app/files/file` and
+`a_save_of_unchanged_bytes_rebinds_nothing` passed. **Fix:** make the first record differ from what
+a rebind would write. There, it is bound by a read under a disk time years old. go's row sleeps
+1.1 s for the same reason. **Enforcement:** the mutation (make `bound::unchanged` answer `None`)
+turns the row red. Run it with `--no-fail-fast`: cargo stops at the first red binary and hides
+the rest.

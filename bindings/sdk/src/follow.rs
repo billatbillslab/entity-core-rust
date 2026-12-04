@@ -61,9 +61,9 @@ use entity_hash::Hash;
 use entity_peer::PeerShared;
 
 use crate::sdk::{build_put_params, build_remove_params, PeerContext, SdkError};
-use crate::subscription::{
-    L1SubscriptionEvent, L1SubscriptionHandle, RawSubscriptionHandle, SubscribeOptions,
-};
+#[cfg(feature = "continuation")]
+use crate::subscription::RawSubscriptionHandle;
+use crate::subscription::{L1SubscriptionEvent, L1SubscriptionHandle, SubscribeOptions};
 
 /// How a [`follow`](PeerContext::follow) materializes the remote subtree.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -128,7 +128,9 @@ enum FollowInner {
     /// Client-side payload mirror: the live subscription (drop unsubscribes).
     Payload { _sub: L1SubscriptionHandle },
     /// Server-side continuation mirror: the trigger subscription plus the
-    /// installed continuation paths to `abandon` on drop.
+    /// installed continuation paths to `abandon` on drop. Only
+    /// `follow_continuation` builds it, so it exists only with that feature.
+    #[cfg(feature = "continuation")]
     Continuation {
         _sub: RawSubscriptionHandle,
         shared: Arc<PeerShared>,
@@ -141,6 +143,7 @@ impl std::fmt::Debug for FollowHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.inner {
             FollowInner::Payload { .. } => f.write_str("FollowHandle(Payload)"),
+            #[cfg(feature = "continuation")]
             FollowInner::Continuation {
                 continuation_paths, ..
             } => f
@@ -157,6 +160,7 @@ impl Drop for FollowHandle {
         // more to do. Continuation: the RawSubscriptionHandle's Drop cancels
         // the trigger; here we additionally abandon each installed
         // continuation so the chain leaves no orphaned standing rules.
+        #[cfg(feature = "continuation")]
         if let FollowInner::Continuation {
             shared,
             local_identity,

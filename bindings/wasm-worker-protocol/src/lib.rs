@@ -43,6 +43,15 @@ pub mod conversions;
 
 /// Wire-protocol version. Bumped on any wire-shape change.
 ///
+/// **v18:** `WireExecuteOptions.capability: Option<WireEntity>`. Until v17 an
+/// `ExecuteOptions.capability` was dropped at the proxy, so on the Worker arm a
+/// dispatch presenting a capability ran with none: `entity-browser-rust`'s share
+/// withdrawal presents the owner capability to `system/capability:revoke`
+/// (§6.8 row 1, a local dispatch's principal is `opts.capability` alone), got
+/// `403` on every revoke, and a withdrawn grantee kept reading on the token it
+/// held (`B-164`, measured in two browsers 2026-11-25). The v1 note that no
+/// consumer sets it had stopped being true.
+///
 /// **v17:** `Request::RemoveCas { peer_id, path, expected }` (+
 /// `Response::RemoveCas`): the SDK's
 /// `PeerContext::remove_cas`, a removal bound to the hash the caller read
@@ -251,7 +260,7 @@ pub mod conversions;
 /// `{ "Ok": null }`, the decoder rejects it. `Option<WireError>` round-trips
 /// cleanly (None = success, Some = failure). Documented in the Phase 3
 /// pilot status notes (§#1) with full hex evidence.
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 
 /// `Request` variants that mirror an L1 SDK method. Ordering must match
 /// `entity_sdk::L1_WORKER_MIRRORED_SURFACE` — the [coverage check](crate)
@@ -393,6 +402,10 @@ pub struct WireEntity {
 pub struct WireExecuteOptions {
     pub resource_targets: Vec<String>,
     pub resource_exclude: Vec<String>,
+    /// The capability entity the dispatch presents (`ExecuteOptions.capability`),
+    /// v18. Absent = the worker's default principal, as before.
+    #[serde(default)]
+    pub capability: Option<WireEntity>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1915,5 +1928,50 @@ mod v14_handler_binding {
              equality, so without the bump a cached worker and a new page both report 13 and the \
              mismatch escapes the check to fail at decode instead (the v10 ruling)"
         );
+    }
+}
+
+/// v18: `WireExecuteOptions.capability` — additive over v17, and carried.
+/// Like `v11_wire_shape`, these run only under a wasm runner (not `make test`);
+/// the behaviour they guard is gated end to end by `entity-browser-rust`'s
+/// `make e2e-webrtc-share-withdrawal MODE=worker` (red at v17, `B-164`).
+#[cfg(all(test, target_arch = "wasm32"))]
+mod v18_wire_shape {
+    use super::*;
+    use ciborium::Value;
+    use wasm_bindgen_test::*;
+
+    fn cbor<T: Serialize>(v: &T) -> Vec<u8> {
+        let mut buf = Vec::new();
+        ciborium::into_writer(v, &mut buf).expect("encode");
+        buf
+    }
+
+    #[wasm_bindgen_test]
+    fn a_v17_execute_options_decodes_with_no_capability() {
+        let v17 = Value::Map(vec![
+            (Value::Text("resource_targets".into()), Value::Array(vec![])),
+            (Value::Text("resource_exclude".into()), Value::Array(vec![])),
+        ]);
+        let got: WireExecuteOptions = ciborium::from_reader(cbor(&v17).as_slice()).expect("decode");
+        assert!(got.capability.is_none());
+    }
+
+    #[wasm_bindgen_test]
+    fn a_capability_survives_the_wire() {
+        let cap = WireEntity {
+            entity_type: "system/capability/token".into(),
+            data: vec![0xa0],
+            content_hash: WireHash(vec![0u8; 33]),
+        };
+        let sent = WireExecuteOptions {
+            capability: Some(cap),
+            ..Default::default()
+        };
+        let got: WireExecuteOptions =
+            ciborium::from_reader(cbor(&sent).as_slice()).expect("decode");
+        let got = got.capability.expect("the capability crossed");
+        assert_eq!(got.entity_type, "system/capability/token");
+        assert_eq!(got.data, vec![0xa0]);
     }
 }

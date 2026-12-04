@@ -1394,6 +1394,117 @@ fn chain_max_delegation_ttl_denied() {
     );
 }
 
+/// `-A` (post-`0.8.3.37`): a target-minted chain `alice → bob` whose child
+/// link carries `created_at` and lifetime `ttl`, under a root capped at
+/// `max_delegation_ttl = 1_000`. Returns `(child hash, bundle)`.
+fn a_target_minted_chain(
+    alice: &Identity,
+    bob: &Identity,
+    created_at: u64,
+    ttl: u64,
+) -> (Hash, BTreeMap<Hash, Entity>) {
+    let root_token = CapabilityToken {
+        minted_under: None,
+        grants: ms_grants(),
+        granter: Granter::Single(alice.hash),
+        grantee: alice.hash,
+        parent: None,
+        created_at: 0,
+        expires_at: None,
+        not_before: None,
+        delegation_caveats: Some(DelegationCaveats {
+            no_delegation: None,
+            max_delegation_depth: None,
+            max_delegation_ttl: Some(1_000),
+            unknown_keys: Vec::new(),
+        }),
+        nonce: None,
+    };
+    let root = make_cap_entity(&root_token);
+    let s_root = sign_entity(&alice.keypair, alice.hash, root.content_hash);
+    let child_token = CapabilityToken {
+        minted_under: None,
+        grants: ms_grants(),
+        granter: Granter::Single(alice.hash),
+        grantee: bob.hash,
+        parent: Some(root.content_hash),
+        created_at,
+        expires_at: Some(created_at + ttl),
+        not_before: None,
+        delegation_caveats: None,
+        nonce: None,
+    };
+    let child = make_cap_entity(&child_token);
+    let s_child = sign_entity(&alice.keypair, alice.hash, child.content_hash);
+    let hash = child.content_hash;
+    let bundle = included_btree(vec![
+        alice.entity.clone(),
+        bob.entity.clone(),
+        root,
+        child,
+        s_root,
+        s_child,
+    ]);
+    (hash, bundle)
+}
+
+/// ⛔ **`-A` A-b: at the SENDER, a forward-dated link is sent, not refused**
+/// (post-`0.8.3.37` A2). The link is dated an hour past `now + S` and its own
+/// `expires_at − created_at` is under the cap, so the bytes are fine and only
+/// the clock objects — which is the target's to judge, on arrival.
+///
+/// Both of the sender's clock reads are on this one row: the future-dating
+/// refusal fires first, and with it gone the `now + S` clamp on `child_ttl`
+/// measures an hour and refuses next. The verifier (alice, the target) still
+/// refuses it — the second half of the row.
+#[test]
+fn a_sender_measures_a_forward_dated_link_from_its_own_bytes() {
+    let alice = make_identity_from_seed(1);
+    let bob = make_identity_from_seed(2);
+    let hour = 3_600_000;
+
+    let (child, bundle) = a_target_minted_chain(&alice, &bob, now_ms_test() + hour, 500);
+    assert!(
+        entity_protocol::minted_for(&child, &bundle, &alice.peer_id, &bob.hash),
+        "-A A-b: the sender reads no clock — a forward-dated link the target minted \
+         is sent, and the target refuses it"
+    );
+    let err = verify_capability_chain(&child, &bundle, &frame(&alice))
+        .expect_err("-A A-b: the target still refuses a forward-dated link on arrival");
+    assert!(
+        matches!(err, ProtocolError::CapabilityNotYetValid),
+        "got {err:?}"
+    );
+
+    // A-b's control: the same link dated now passes at both ends.
+    let (child, bundle) = a_target_minted_chain(&alice, &bob, now_ms_test(), 500);
+    assert!(entity_protocol::minted_for(
+        &child,
+        &bundle,
+        &alice.peer_id,
+        &bob.hash
+    ));
+    let _record = verify_capability_chain(&child, &bundle, &frame(&alice))
+        .expect("-A A-b control: the same link dated now is accepted at the target");
+}
+
+/// `-A` A-d (control): a link whose OWN bytes exceed `max_delegation_ttl` is
+/// refused at the sender — the bound the bytes fix is kept (A1), forward-dated
+/// or not.
+#[test]
+fn a_sender_still_refuses_a_link_whose_own_lifetime_exceeds_the_cap() {
+    let alice = make_identity_from_seed(1);
+    let bob = make_identity_from_seed(2);
+    for created_at in [now_ms_test(), now_ms_test() + 3_600_000] {
+        let (child, bundle) = a_target_minted_chain(&alice, &bob, created_at, 10_000);
+        assert!(
+            !entity_protocol::minted_for(&child, &bundle, &alice.peer_id, &bob.hash),
+            "-A A-d: `expires_at − created_at` = 10s over a 1s cap is the bytes, \
+             and the sender keeps it (created_at {created_at})"
+        );
+    }
+}
+
 /// F: a chain with a not-yet-valid intermediate link MUST deny, even when the
 /// leaf itself is currently valid. Pre-fix only the leaf's temporal bounds
 /// were checked.

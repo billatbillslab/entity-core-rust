@@ -13,21 +13,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use entity_content::{
-    blob_chunk_size, create_blob_fastcdc, reassemble_async, reassemble_stream_async,
+    blob_chunk_size, blob_chunking, blob_hash_of, reassemble_async, reassemble_stream_async,
 };
 use entity_entity::EntityUri;
 use entity_hash::Hash;
-use entity_store::{ChangeType, ContentStore, TreeChangeEvent};
+use entity_store::{ChangeType, TreeChangeEvent};
 use tokio::sync::broadcast;
 
 use crate::handler::LocalFilesHandler;
-use crate::types::{FileData, TYPE_FILE};
+use crate::types::file_record_content;
 
-/// v3.6 §3.5 — 1 MiB default per A2 cutover (was 4 MiB in v3.5).
-/// Only used as the fallback in current_disk_blob_hash when the
-/// incoming blob's chunk_size is unreadable; the §5.5 MUST primary
-/// path uses the incoming blob's chunk_size.
-const DEFAULT_CHUNK_SIZE: usize = 1024 * 1024;
 const RECENT_WRITE_WINDOW: Duration = Duration::from_secs(5);
 /// L4 streaming cutoff per DOMAIN-LOCAL-FILES v1.3 §5.3 (RECOMMENDED 64 MiB).
 const STREAMING_THRESHOLD: u64 = 64 * 1024 * 1024;
@@ -169,13 +164,12 @@ async fn reverse_write_file(
         Ok(None) => return Ok(()),
         Err(e) => return Err(format!("the file entity could not be read: {e}")),
     };
-    if entity.entity_type != TYPE_FILE {
+    // The bound record is F-2's `app/files/file` (L-1); a v1.5 peer's
+    // `local/files/file` is read too, so its bytes still reach the disk. Any
+    // other type is not a file record (F-8), and nothing is written.
+    let Some((content, size)) = file_record_content(&entity) else {
         return Ok(());
-    }
-    let file_data = decode_file_data(&entity)?;
-    if file_data.content.is_zero() {
-        return Ok(());
-    }
+    };
     let Some(writer) = writer else {
         tracing::debug!(path = %bare_path, "reverse write: no writer, nothing admitted (§16.1)");
         return Ok(());
@@ -183,7 +177,7 @@ async fn reverse_write_file(
     if let Err(refused) = crate::operations::admit_content_blob(
         handler,
         crate::operations::Admitted::Writer(writer),
-        file_data.content,
+        content,
     )
     .await
     {
@@ -202,22 +196,12 @@ async fn reverse_write_file(
     }
 
     // v1.3 Amendment 3 §5.3 + §5.5 MUST — fetch the incoming blob entity
-    // EARLY and read its chunk_size for the circuit-breaker recompute.
-    // Without this, a peer running a different DEFAULT_CHUNK_SIZE (e.g.,
-    // pre-A2 4 MiB vs. post-A2 1 MiB) re-chunks the on-disk file at the
-    // wrong size, hashes diverge, and the circuit-breaker spuriously
-    // rewrites identical content. Spec §5.5 normative MUST.
-    let incoming_blob = match handler.content_store.load(&file_data.content).await {
+    // EARLY: the circuit-breaker recompute chunks at ITS parameters, never
+    // this peer's default, or mixed-default peers rewrite identical content.
+    let incoming_blob = match handler.content_store.load(&content).await {
         Ok(Some(b)) => b,
         Ok(None) => return Ok(()), // Blob not yet arrived; await next sync delivery.
         Err(e) => return Err(format!("the incoming blob could not be read: {e}")),
-    };
-    let incoming_chunk_size = match blob_chunk_size(&incoming_blob) {
-        Ok(size) => size as usize,
-        Err(e) => {
-            tracing::warn!(error = %e, "incoming blob missing chunk_size; falling back to default");
-            DEFAULT_CHUNK_SIZE
-        }
     };
 
     // §5.5 circuit breaker — if the on-disk content already matches the
@@ -231,26 +215,43 @@ async fn reverse_write_file(
     // churn. The recently-written tracker is still in place as a
     // belt-and-suspenders short-circuit ahead of even the cache probe.
     if let Ok(md) = std::fs::symlink_metadata(fs_path) {
-        match handler.stat_cache.probe(fs_path, &md) {
-            crate::stat_cache::ProbeResult::Hit(cached) if cached == file_data.content => {
+        let probed = handler.stat_cache.probe(fs_path, &md);
+        // ⛔ **A cached hash that differs settles *differs* only when it was
+        // chunked the way the incoming blob was** (C4). The cache holds a blob
+        // of the disk's bytes under whatever chunking made it — the local
+        // default after a `write`, the bound blob's after an unchanged read —
+        // and the same bytes under fixed chunking are another hash. Taking
+        // that for a change rewrote the file (go's CS-6, red here).
+        let settled_differs = match probed {
+            crate::stat_cache::ProbeResult::Hit(cached) if cached != content => {
+                let declared = blob_chunking(&incoming_blob)
+                    .and_then(|c| blob_chunk_size(&incoming_blob).map(|s| (c, s)));
+                declared.ok()
+                    == Some(
+                        crate::bound::chunking_of(handler.content_store.as_ref(), &cached).await,
+                    )
+            }
+            _ => false,
+        };
+        match probed {
+            crate::stat_cache::ProbeResult::Hit(cached) if cached == content => {
                 // Cached blob matches incoming — no work to do, skip
                 // the rechunk + reassemble path entirely.
                 return Ok(());
             }
-            crate::stat_cache::ProbeResult::Hit(_) => {
-                // Cached blob differs from incoming — definitely a
-                // write. Fall through to reassemble + write; the new
-                // hash will be cached after the write.
+            crate::stat_cache::ProbeResult::Hit(_) if settled_differs => {
+                // The same chunking, another blob: definitely a write.
+                // Fall through to reassemble + write; the new hash will
+                // be cached after the write.
             }
-            crate::stat_cache::ProbeResult::Miss | crate::stat_cache::ProbeResult::RacyMiss => {
-                // Fall back to the legacy rechunk circuit breaker —
-                // MUST use the incoming blob's chunk_size, not local
-                // default. Otherwise mixed-size peer exchanges
-                // spuriously fire the circuit breaker.
-                if let Ok(current_hash) =
-                    current_disk_blob_hash(&handler.content_store, fs_path, incoming_chunk_size)
-                {
-                    if current_hash == file_data.content {
+            crate::stat_cache::ProbeResult::Hit(_)
+            | crate::stat_cache::ProbeResult::Miss
+            | crate::stat_cache::ProbeResult::RacyMiss => {
+                // Fall back to the rechunk circuit breaker, at the incoming
+                // blob's own parameters. ⛔ Any failure is *differs* and the
+                // write goes ahead (C3).
+                if let Ok(current_hash) = current_disk_blob_hash(fs_path, &incoming_blob) {
+                    if current_hash == content {
                         // Cache the result for next time so we hit fast.
                         handler.stat_cache.record(fs_path, &md, current_hash);
                         return Ok(());
@@ -269,18 +270,18 @@ async fn reverse_write_file(
     if let Some(parent) = fs_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
     }
-    let total_size = file_data.size;
+    let total_size = size;
     if total_size >= STREAMING_THRESHOLD {
         let (mut file, tmp_path) =
             crate::atomic::open_stream_tmp(fs_path).map_err(|e| format!("write (stream): {e}"))?;
-        let filled = reassemble_stream_async(&handler.content_store, &file_data.content, &mut file)
+        let filled = reassemble_stream_async(&handler.content_store, &content, &mut file)
             .await
             .map(|_| ())
             .map_err(|e| std::io::Error::other(e.to_string()));
         crate::atomic::finish_stream_tmp(fs_path, file, &tmp_path, filled)
             .map_err(|e| format!("write (stream): {e}"))?;
     } else {
-        let bytes = reassemble_async(&handler.content_store, &file_data.content)
+        let bytes = reassemble_async(&handler.content_store, &content)
             .await
             .map_err(|e| format!("reassemble: {e}"))?;
         crate::atomic::atomic_write(fs_path, &bytes).map_err(|e| format!("write: {e}"))?;
@@ -290,62 +291,29 @@ async fn reverse_write_file(
     // event for this path hits the cache fast-path. Stat after the
     // rename so dev/ino/mtime match what subsequent probes will see.
     if let Ok(md) = std::fs::symlink_metadata(fs_path) {
-        handler.stat_cache.record(fs_path, &md, file_data.content);
+        handler.stat_cache.record(fs_path, &md, content);
     }
     Ok(())
 }
 
-/// Recompute the on-disk file's blob hash for the §5.5 circuit
-/// breaker, using the **incoming blob's** `chunk_size`. v1.3 Amendment 3
-/// pinned this as a normative MUST: chunking with the consumer's local
-/// default breaks cross-peer dedup whenever producer and consumer run
-/// different chunk-size defaults (e.g., during the v3.5 → v3.6 4 MiB →
-/// 1 MiB cutover, or any deployment with a non-default chunk size on
-/// either side).
+/// Recompute the on-disk file's blob hash for the §5.5 circuit breaker, at
+/// the **incoming blob's** `chunking` and `chunk_size` (v1.3 Amendment 3; the
+/// chunk-size proposal's C4 — this used FastCDC whatever `chunking` said).
+///
+/// ⛔ **An `Err` is *differs*, and the caller writes** (C3): the parameters
+/// are the blob author's claim, and a value this peer cannot chunk at — a
+/// size outside the chunker's domain (C1), an unknown `chunking`, a missing
+/// field — must never drop the person's write. Nothing is stored: the
+/// recompute hashes, so a remote blob naming a one-byte size cannot make this
+/// peer persist a chunk per byte of the local file.
 fn current_disk_blob_hash(
-    store: &Arc<dyn ContentStore>,
     fs_path: &std::path::Path,
-    chunk_size: usize,
+    incoming_blob: &entity_entity::Entity,
 ) -> Result<Hash, String> {
+    let chunking = blob_chunking(incoming_blob).map_err(|e| format!("chunking: {e}"))?;
+    let chunk_size = blob_chunk_size(incoming_blob).map_err(|e| format!("chunk_size: {e}"))?;
     let raw = std::fs::read(fs_path).map_err(|e| format!("read: {e}"))?;
-    create_blob_fastcdc(store, &raw, chunk_size).map_err(|e| format!("blob: {e}"))
-}
-
-fn decode_file_data(entity: &entity_entity::Entity) -> Result<FileData, String> {
-    use entity_ecf::ValueExt;
-    let v: ciborium::Value =
-        ciborium::from_reader(entity.data.as_slice()).map_err(|e| format!("cbor: {e}"))?;
-    let path = v
-        .get("path")
-        .and_then(|x| x.as_text().map(String::from))
-        .unwrap_or_default();
-    let size = v
-        .get("size")
-        .and_then(|x| match x {
-            ciborium::Value::Integer(i) => (*i).try_into().ok(),
-            _ => None,
-        })
-        .unwrap_or(0u64);
-    let modified_at = v.get("modified_at").and_then(|x| match x {
-        ciborium::Value::Integer(i) => (*i).try_into().ok(),
-        _ => None,
-    });
-    let content = match v.get("content") {
-        Some(c) => crate::types::decode_hash_record(c)?,
-        None => Hash::zero(),
-    };
-    let media_type = v
-        .get("media_type")
-        .and_then(|x| x.as_text().map(String::from));
-    let written = v.get("written").and_then(|x| x.as_bool()).unwrap_or(false);
-    Ok(FileData {
-        path,
-        size,
-        modified_at,
-        content,
-        media_type,
-        written,
-    })
+    blob_hash_of(&raw, chunking, chunk_size).map_err(|e| format!("blob: {e}"))
 }
 
 #[derive(Default)]

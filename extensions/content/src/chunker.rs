@@ -45,6 +45,11 @@ pub fn create_blob_fixed(
     raw: &[u8],
     chunk_size: usize,
 ) -> Result<Hash, ChunkerError> {
+    chunk_fixed(raw, chunk_size, &mut |e| Ok(store.put(e)?))
+}
+
+/// ⛔ C1: the domain is `chunk_size ≥ 1`, and outside it this refuses.
+fn chunk_fixed(raw: &[u8], chunk_size: usize, sink: &mut Sink<'_>) -> Result<Hash, ChunkerError> {
     if chunk_size == 0 {
         return Err(ChunkerError::Invalid("chunk_size must be > 0"));
     }
@@ -52,17 +57,40 @@ pub fn create_blob_fixed(
     let mut offset = 0;
     while offset < raw.len() {
         let end = (offset + chunk_size).min(raw.len());
-        let chunk_hash = put_chunk(store, &raw[offset..end])?;
-        chunks.push(chunk_hash);
+        chunks.push(sink(chunk_entity(&raw[offset..end])?)?);
         offset = end;
     }
-    put_blob(
-        store,
+    sink(blob_entity(
         raw.len() as u64,
         chunk_size as u64,
         CONTENT_CHUNKING_FIXED,
         &chunks,
-    )
+    )?)
+}
+
+/// Where a chunker's entities go: the store, or nowhere ([`blob_hash_of`]).
+type Sink<'a> = dyn FnMut(Entity) -> Result<Hash, ChunkerError> + 'a;
+
+/// ⭐ **The blob hash `raw` would have at `chunking` / `chunk_size`, with
+/// nothing stored** — for a reader that chunks bytes again to compare them
+/// with a blob (CONTENT §3.3; LOCAL-FILES §5.5's circuit breaker).
+///
+/// Both parameters are the blob author's claim (the chunk-size proposal's
+/// C2), so this is where they are judged: an unknown `chunking`, or a size
+/// outside the chunker's domain (C1), is an error. ⛔ **A caller comparing
+/// MUST read that error as *differs*** (C3), never as *equal* and never as a
+/// reason to drop what it guards. Storing nothing is the other half: a remote
+/// blob naming a one-byte size must not make this peer persist a chunk per
+/// byte of a local file.
+pub fn blob_hash_of(raw: &[u8], chunking: u64, chunk_size: u64) -> Result<Hash, ChunkerError> {
+    let size = usize::try_from(chunk_size)
+        .map_err(|_| ChunkerError::Invalid("chunk_size does not fit this host"))?;
+    let mut discard = |e: Entity| Ok(e.content_hash);
+    match chunking {
+        CONTENT_CHUNKING_FIXED => chunk_fixed(raw, size, &mut discard),
+        CONTENT_CHUNKING_FASTCDC => chunk_fastcdc(raw, size, &mut discard),
+        _ => Err(ChunkerError::Invalid("unknown chunking")),
+    }
 }
 
 /// FastCDC/NC2 chunker (§3.6). Derives params from `target_size` via
@@ -75,6 +103,14 @@ pub fn create_blob_fastcdc(
     raw: &[u8],
     target_size: usize,
 ) -> Result<Hash, ChunkerError> {
+    chunk_fastcdc(raw, target_size, &mut |e| Ok(store.put(e)?))
+}
+
+fn chunk_fastcdc(
+    raw: &[u8],
+    target_size: usize,
+    sink: &mut Sink<'_>,
+) -> Result<Hash, ChunkerError> {
     let params = CdcParams::from_target(target_size).map_err(ChunkerError::Invalid)?;
     let mut chunks: Vec<Hash> = Vec::new();
     let mut offset = 0;
@@ -86,18 +122,19 @@ pub fn create_blob_fastcdc(
         } else {
             find_boundary(raw, offset, &params)
         };
-        let chunk_hash = put_chunk(store, &raw[offset..end])?;
-        chunks.push(chunk_hash);
+        chunks.push(sink(chunk_entity(&raw[offset..end])?)?);
         offset = end;
     }
-    put_blob(
-        store,
+    sink(blob_entity(
         raw.len() as u64,
         target_size as u64,
         CONTENT_CHUNKING_FASTCDC,
         &chunks,
-    )
+    )?)
 }
+
+/// The streaming chunker's read size, at most.
+const STREAM_READ_BYTES: usize = 4 * 1024 * 1024;
 
 /// Streaming FastCDC/NC2 chunker (§3.6 + DOMAIN-LOCAL-FILES v1.3 §4.3 L4 SHOULD).
 ///
@@ -118,7 +155,10 @@ pub fn create_blob_fastcdc_stream<R: std::io::Read>(
     target_size: usize,
 ) -> Result<Hash, ChunkerError> {
     let mut chunker = FastCdcChunker::new(target_size)?;
-    let mut window = vec![0u8; chunker.window_bytes()];
+    // The read buffer is bounded separately from the window (C1: never
+    // allocate without bound): an in-domain target can name a window far
+    // larger than any file, and a boundary does not depend on read sizes.
+    let mut window = vec![0u8; chunker.window_bytes().min(STREAM_READ_BYTES)];
     let mut eof = false;
     loop {
         while !eof && chunker.wants_more() {
@@ -254,11 +294,6 @@ impl FastCdcChunker {
     }
 }
 
-/// Build + store a single `system/content/chunk` entity.
-fn put_chunk(store: &Arc<dyn ContentStore>, payload: &[u8]) -> Result<Hash, ChunkerError> {
-    Ok(store.put(chunk_entity(payload)?)?)
-}
-
 /// A `system/content/chunk` entity over `payload`: the ECF of
 /// `{payload: <bstr>}`, written straight from the slice. (Building the `Value`
 /// first held the payload twice: its own copy and the encoding.)
@@ -268,19 +303,6 @@ fn chunk_entity(payload: &[u8]) -> Result<Entity, ChunkerError> {
     entity_ecf::encode_cbor_text(&mut data, "payload");
     entity_ecf::encode_cbor_bstr(&mut data, payload);
     Entity::new(TYPE_CONTENT_CHUNK, data).map_err(|e| ChunkerError::Entity(e.to_string()))
-}
-
-/// Build + store the `system/content/blob` manifest. `chunks` is the
-/// ordered list of chunk hashes (each rendered as a flat `system/hash`
-/// record per ENTITY-NATIVE-TYPE-SYSTEM §2.8).
-fn put_blob(
-    store: &Arc<dyn ContentStore>,
-    total_size: u64,
-    chunk_size: u64,
-    chunking: u64,
-    chunks: &[Hash],
-) -> Result<Hash, ChunkerError> {
-    Ok(store.put(blob_entity(total_size, chunk_size, chunking, chunks)?)?)
 }
 
 /// The `system/content/blob` manifest entity.
@@ -588,5 +610,38 @@ mod tests {
                 bytes[1..].to_vec()
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod domain_tests {
+    use super::*;
+
+    /// CS-1/CS-2 at the store-free hash a comparison uses: each refusal is an
+    /// error, and an unknown `chunking` is one too.
+    #[test]
+    fn blob_hash_of_refuses_what_no_chunker_can_compute() {
+        let raw = vec![7u8; 1000];
+        assert!(
+            blob_hash_of(&raw, CONTENT_CHUNKING_FIXED, 0).is_err(),
+            "CS-2"
+        );
+        for t in [0u64, 1, 2, 3, 1 << 62, u64::MAX] {
+            assert!(
+                blob_hash_of(&raw, CONTENT_CHUNKING_FASTCDC, t).is_err(),
+                "CS-1 {t}"
+            );
+        }
+        assert!(blob_hash_of(&raw, 2, 4096).is_err(), "unknown chunking");
+        // And it agrees with the storing chunkers where they can run.
+        let s: Arc<dyn ContentStore> = Arc::new(entity_store::MemoryContentStore::new());
+        assert_eq!(
+            blob_hash_of(&raw, CONTENT_CHUNKING_FIXED, 100).unwrap(),
+            create_blob_fixed(&s, &raw, 100).unwrap()
+        );
+        assert_eq!(
+            blob_hash_of(&raw, CONTENT_CHUNKING_FASTCDC, 64).unwrap(),
+            create_blob_fastcdc(&s, &raw, 64).unwrap()
+        );
     }
 }

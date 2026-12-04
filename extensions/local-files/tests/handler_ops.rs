@@ -23,7 +23,7 @@ use entity_content::create_blob_fastcdc;
 use entity_ecf::ValueExt;
 use entity_entity::Entity;
 use entity_handler::{Handler, HandlerContext};
-use entity_local_files::{LocalFilesHandler, RootConfigData, TYPE_FILE};
+use entity_local_files::{LocalFilesHandler, RootConfigData, TYPE_APP_FILE, TYPE_FILE};
 use entity_store::{ContentStore, LocationIndex, MemoryContentStore, MemoryLocationIndex};
 use entity_types::CONTENT_MIN_CHUNK_SIZE;
 use tempfile::TempDir;
@@ -151,11 +151,11 @@ async fn read_round_trip_persists_file_entity() {
     assert_eq!(res.status, 200);
     assert_eq!(res.result.entity_type, TYPE_FILE);
 
-    // File entity bound at the qualified tree path.
+    // The RESULT is v1.5's shape; the path binds F-2's record (§11a L-1).
     let qualified = format!("/{}/local/files/shared/readme.md", TEST_PEER);
     let bound = li.get(&qualified).expect("file entity bound");
     let stored = cs.load(&bound).await.unwrap().expect("entity in store");
-    assert_eq!(stored.entity_type, TYPE_FILE);
+    assert_eq!(stored.entity_type, TYPE_APP_FILE);
 
     // Blob always in included, size 8 ≤ 64KiB → chunks too.
     assert!(res.included.len() >= 2);

@@ -1189,6 +1189,41 @@ impl<T: Transport> WorkerProxy<T> {
         }
     }
 
+    /// Register a peer the worker reaches at `listen_addresses` (a Tauri
+    /// backend peer). Metadata only: the worker creates no `PeerContext`.
+    /// Returns an error if `peer_id` is already registered; use
+    /// [`set_metadata`](Self::set_metadata) to update a known peer. Wraps
+    /// `EntitySDK::register_backend_peer`.
+    pub async fn register_backend_peer(
+        &self,
+        peer_id: String,
+        label: Option<String>,
+        listen_addresses: Vec<String>,
+    ) -> Result<(), ProxyError> {
+        if self.terminated.get() {
+            return Err(ProxyError::Terminated);
+        }
+        let request_id = self.alloc_id();
+        let request = Request::RegisterBackendPeer {
+            request_id,
+            peer_id,
+            label,
+            listen_addresses,
+        };
+        let rx = self.transport.send_request(request);
+        match rx.await {
+            Ok(Response::RegisterBackendPeer {
+                request_id: _,
+                result,
+            }) => match result {
+                None => Ok(()),
+                Some(e) => Err(ProxyError::from(e)),
+            },
+            Ok(other) => Err(ProxyError::UnexpectedResponse(format!("{:?}", other))),
+            Err(_) => Err(ProxyError::Cancelled),
+        }
+    }
+
     /// Open an outgoing connection from a local peer to a remote peer at
     /// `address` (`ws://...` or `wss://...` in browser worker mode) and
     /// run the entity-protocol handshake. Returns the remote peer's id

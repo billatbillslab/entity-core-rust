@@ -115,27 +115,30 @@ impl TryFrom<WireEntity> for Entity {
 // ---------------------------------------------------------------------------
 // ExecuteOptions
 //
-// Lossy in v1: only `resource.{targets,exclude}` cross the wire. Capability
-// override, deliver_to, request_id, and bounds are not yet modeled because
-// today's egui call sites don't use them (or their values are derived
-// worker-side). Phase 2/3 may extend `WireExecuteOptions` if a consumer
-// needs them.
+// Lossy: `resource.{targets,exclude}` and (v18) `capability` cross the wire.
+// deliver_to, request_id, bounds and the rest are not modeled; no consumer sets
+// them across the proxy. ⚠ A field dropped here is not an error anywhere — the
+// dispatch just runs without it (v17 dropped `capability`, and every revoke on
+// the Worker arm was 403). Extend this when a consumer sets one.
 // ---------------------------------------------------------------------------
 
 impl From<&ExecuteOptions> for WireExecuteOptions {
     fn from(opts: &ExecuteOptions) -> Self {
-        match &opts.resource {
-            Some(rt) => WireExecuteOptions {
-                resource_targets: rt.targets.clone(),
-                resource_exclude: rt.exclude.clone(),
-            },
-            None => WireExecuteOptions::default(),
+        let (resource_targets, resource_exclude) = match &opts.resource {
+            Some(rt) => (rt.targets.clone(), rt.exclude.clone()),
+            None => (Vec::new(), Vec::new()),
+        };
+        WireExecuteOptions {
+            resource_targets,
+            resource_exclude,
+            capability: opts.capability.as_ref().map(WireEntity::from),
         }
     }
 }
 
-impl From<WireExecuteOptions> for ExecuteOptions {
-    fn from(w: WireExecuteOptions) -> Self {
+impl TryFrom<WireExecuteOptions> for ExecuteOptions {
+    type Error = ConversionError;
+    fn try_from(w: WireExecuteOptions) -> Result<Self, Self::Error> {
         let resource = if w.resource_targets.is_empty() && w.resource_exclude.is_empty() {
             None
         } else {
@@ -144,10 +147,14 @@ impl From<WireExecuteOptions> for ExecuteOptions {
                 exclude: w.resource_exclude,
             })
         };
-        ExecuteOptions {
+        // A capability that does not decode is refused, never dropped: dropping
+        // it is the v17 defect (the dispatch runs as someone else).
+        let capability = w.capability.map(Entity::try_from).transpose()?;
+        Ok(ExecuteOptions {
             resource,
+            capability,
             ..Default::default()
-        }
+        })
     }
 }
 

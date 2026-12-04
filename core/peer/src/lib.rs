@@ -540,6 +540,10 @@ pub struct Peer {
     /// the subscription delivery function).
     #[cfg(feature = "network")]
     network_handler: Arc<entity_network::NetworkHandler>,
+    /// The relay's Mode-F forwarder — held so `start_engines` can bind the
+    /// peer its next-hop dials send `authenticate.grant` as (core §4.4).
+    #[cfg(feature = "relay")]
+    relay_forwarder: Arc<relay_forwarder::PeerRelayForwarder>,
     // Clock, history, and revision engines are synchronous emit hooks.
     // Their Arc references are held by the NotifyingLocationIndex sync_hooks list.
     /// Identity-attestation lookup (mirror of PeerShared.attestation_store
@@ -950,6 +954,12 @@ impl Peer {
             let link = Arc::new(network_link::PeerNetworkLink::new(shared.clone()));
             self.network_handler.bind(link);
         }
+
+        // ⛔ Core §4.4: the relay hop is a dial, and a serving peer that dials
+        // sends `grant` (go `-25-s`: no exempt connections). Weakly, as the
+        // sweep below holds it: the registry holds the forwarder.
+        #[cfg(feature = "relay")]
+        self.relay_forwarder.bind_shared(shared);
 
         // -K DRAFT 2 §3.2: drop the issuance records of roots expired past
         // `expires_at + S` — at start, then every ten minutes while the peer
@@ -2885,7 +2895,7 @@ impl PeerBuilder {
         // reports unreachable and Mode F takes the §6.2.1 Mode-S fallback
         // (store at the destination's peer-id namespace).
         #[cfg(feature = "relay")]
-        {
+        let relay_forwarder = {
             let forwarder = Arc::new(relay_forwarder::PeerRelayForwarder::new(
                 keypair.clone_identity(),
                 content_store.clone(),
@@ -2898,6 +2908,9 @@ impl PeerBuilder {
                 // everything* failure the field's own note records.
                 identity_hash,
             ));
+            // Held so `start_engines` can bind the peer its next-hop dials
+            // grant as (core §4.4).
+            let forwarder_handle = forwarder.clone();
             // §3.5 inbox-relay resolver (the MX lookup) for the §6.2.1 fallback.
             // Tree-backed + signature-verifying: reads the destination's signed
             // `system/peer/inbox-relay` declaration from the peer's tree and
@@ -2952,7 +2965,8 @@ impl PeerBuilder {
                 &["forward", "put", "poll", "advertise"],
             )
             .await?;
-        }
+            forwarder_handle
+        };
 
         // EXTENSION-NETWORK §3–§4 (Amendment 12 rung 3) — `system/network`:
         // the maintain-peer reconnect lifecycle over the §A3 liveness floor.
@@ -3550,6 +3564,8 @@ impl PeerBuilder {
             sub_engine: Some(sub_engine),
             #[cfg(feature = "network")]
             network_handler,
+            #[cfg(feature = "relay")]
+            relay_forwarder,
             minted_reentry_grants: Arc::new(std::sync::Mutex::new(MintedGrantLedger::default())),
             #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
             local_files_handler,
@@ -10370,6 +10386,9 @@ mod tests {
             .minted_capability
             .as_ref()
             .expect("granter side MUST have minted_capability");
+        // ⚠ An ABSENCE that records a gap, not a rule: the responder does not
+        // yet keep the `authenticate.grant` the dialer now sends (core §4.4).
+        // When it does, this row is re-taken, not deleted.
         assert!(
             server_decoded.held_capability.is_none(),
             "granter side MUST NOT have held_capability after a single inbound dial"
@@ -10394,9 +10413,19 @@ mod tests {
             .held_capability
             .as_ref()
             .expect("dialer side MUST have held_capability");
-        assert!(
-            client_decoded.minted_capability.is_none(),
-            "dialer side MUST NOT have minted_capability after a single outbound dial"
+        // ⛔ **Re-taken for core §4.4, *Both ends grant by one rule*
+        // (`0.8.3.26`; arch A-25i-3).** This asserted the dialer minted
+        // NOTHING, which was this peer's defect, not R6's rule: *"a serving
+        // peer that dials sends `grant` with at least its floor"*, so the
+        // dialer's slot names the token it carried in `authenticate`, and it
+        // is a different token from the one it holds.
+        let client_minted = client_decoded
+            .minted_capability
+            .as_ref()
+            .expect("core §4.4: a serving dialer mints the peer it dials a grant");
+        assert_ne!(
+            client_minted.hash, client_held.hash,
+            "the dialer's grant to the server is its own token, not the one it holds"
         );
 
         // §9.1 R6-a: A's minted_capability for B IS the same cap as
@@ -13700,6 +13729,13 @@ mod tests {
     /// Paired with its positive twin above, this is what makes the discriminator
     /// observable at all: the two tests differ *only* in how the connection was
     /// established, and the authority outcome must follow that difference.
+    ///
+    /// ⚠ **Under question since core §4.4 was ruled to bind the dialer** (arch
+    /// A-25i-3, 2026-11-25): a serving dialer now sends `authenticate.grant` —
+    /// floor ∪ its policy entry — on EVERY dial, this one included. This row
+    /// stays green only because our responder does not yet keep a received
+    /// `grant`, so it is held by a gap, not by the 08-05 ruling. Routed to arch
+    /// (our `-25-a`): is the §8.2 vector withdrawn?
     #[tokio::test]
     async fn test_s65_dial_by_address_grants_no_reciprocal_authority() {
         use transport::{MemoryConnector, MemoryListener, MemoryTransportRegistry};

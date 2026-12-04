@@ -1116,3 +1116,18 @@ refuses a cached token of another format. **Deliver tokens (`generate_result_del
 CAPABILITY extension's mint and COMPUTE's grants author under the home (`to_entity()`)**, so on a
 negotiated-down connection they would carry a home-format chain. Unbuilt; go has not audited its side either.
 
+
+## ⛔ A cached blob hash is a blob of the bytes under SOME chunking, so a different hash is not a change (2026-11-25, CS-6)
+
+**Symptom:** go's `local_files.remote_write_of_equal_bytes_under_fixed_chunking_is_skipped` is red
+while our cold-cache CS-6 row is green. The file is rewritten with its own bytes. **Mechanism:**
+the stat cache records whatever blob the last road computed. After a `write` that is the local
+default (FastCDC, 1 MiB). After an unchanged read it is the bound blob, under its own chunking.
+A remote blob of the same bytes under fixed chunking is another hash, and the reverse write took
+*cached ≠ incoming* for *definitely a write*. **Rule:** a differing cached hash settles *differs*
+only when the cached blob was chunked the way the incoming one declares. Otherwise recompute at the
+incoming blob's parameters (C4). The same holds for L-2: compare under the **bound** blob's
+chunking (`bound::unchanged`), never the local default. go found the same and keyed its cache on
+chunking. **Enforcement:**
+`cs_6_a_warm_stat_cache_under_another_chunking_does_not_settle_differs`,
+`unchanged_is_judged_under_the_bound_blobs_chunking_not_the_local_default`.

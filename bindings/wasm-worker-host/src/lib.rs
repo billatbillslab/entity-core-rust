@@ -36,10 +36,11 @@
 //! `EntitySDK::builder().build()`. The factory list is only needed when
 //! a consumer wants to expose a *custom* handler beyond the bootstrap set.
 //!
-//! For Phase 3.0 (Settings + Event Log pilots) and Phase 3.1, no custom
-//! handlers are needed. Pass an empty Vec and an empty `init.handlers`;
-//! validation passes trivially. See the internal design notes for the full
-//! rationale and the planned Phase 1.x extension to the factory shape.
+//! A custom handler is a [`HandlerFactory::with_install`]: its closure
+//! registers the handler on the Init primary through
+//! `PeerContext::register_handler`, and it runs only when the main thread
+//! names its pattern in `init.handlers`. A consumer with no custom handler
+//! passes an empty Vec and an empty `init.handlers`.
 //!
 //! # Phase 1 implementation status
 //!
@@ -86,16 +87,58 @@ use web_sys::{DedicatedWorkerGlobalScope, MessageEvent, MessagePort};
 // Public API surface
 // ---------------------------------------------------------------------------
 
-/// Handler factory the consumer supplies at worker init. Phase 1 ships
-/// only the pattern name — actual handler-trait-object wiring is left to
-/// each consumer because the handler types live in their crate. The
-/// `Init` flow matches `init.handlers` names against the factory list;
-/// missing factories fail Init with an actionable error.
+/// Handler factory the consumer supplies at worker init. The `Init` flow
+/// matches `init.handlers` names against the factory list; a missing factory
+/// fails Init with an actionable error.
 ///
-/// Phase 1.x extends this with `build: Box<dyn Fn(&HandlerSpec) -> Box<dyn Handler>>`
-/// once we've validated the design against a real consumer.
+/// **A factory with an [`install`](Self::install) registers an app-defined
+/// handler** on the Init primary, after the SDK is built and before `Ready`:
+/// the closure is handed the primary's `PeerContext` and its peer id, and
+/// calls `PeerContext::register_handler` itself — the handler's types live in
+/// the consumer's crate, so the host never names them. The returned
+/// [`RegisteredHandler`](entity_sdk::register_handler::RegisteredHandler) is
+/// held for the Worker's lifetime (dropping it unregisters). A factory with no
+/// `install` is validated by name only, as before.
+///
+/// ⚠ **Primary only.** Additional and dynamically-created peers are not
+/// offered the factory list.
 pub struct HandlerFactory {
     pub pattern: String,
+    pub install: Option<HandlerInstall>,
+}
+
+/// What a [`HandlerFactory`] runs to register its handler: given the Init
+/// primary's context and peer id, register and return the handle. `Err` is
+/// logged and Init continues — the peer is up without that handler.
+pub type HandlerInstall = Box<
+    dyn Fn(
+        Arc<entity_sdk::PeerContext>,
+        String,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                Output = Result<entity_sdk::register_handler::RegisteredHandler, String>,
+            >,
+        >,
+    >,
+>;
+
+impl HandlerFactory {
+    /// A factory validated by name only — registers nothing.
+    pub fn named(pattern: impl Into<String>) -> Self {
+        Self {
+            pattern: pattern.into(),
+            install: None,
+        }
+    }
+
+    /// A factory that registers its handler on the Init primary.
+    pub fn with_install(pattern: impl Into<String>, install: HandlerInstall) -> Self {
+        Self {
+            pattern: pattern.into(),
+            install: Some(install),
+        }
+    }
 }
 
 /// Library entry point. Consumer's wasm binary calls this from its
@@ -113,6 +156,7 @@ pub fn run_worker(factories: Vec<HandlerFactory>) {
     let state = Rc::new(RefCell::new(WorkerState {
         sdk: None,
         factories: factory_map,
+        installed_handlers: Vec::new(),
         subscriptions: HashMap::new(),
         pending_control_port: None,
         control_client: None,
@@ -134,11 +178,12 @@ pub fn run_worker(factories: Vec<HandlerFactory>) {
 struct WorkerState {
     /// `None` until `Request::Init` completes; `Some` thereafter.
     sdk: Option<EntitySDK>,
-    /// Consumer-supplied factory map. Currently only the pattern names are
-    /// used (matched against `InitParams::handlers` for validation);
-    /// actual handler-trait wiring is Phase 1.x.
-    #[allow(dead_code)]
+    /// Consumer-supplied factory map: matched against `InitParams::handlers`,
+    /// and a requested factory's `install` runs on the Init primary.
     factories: HashMap<String, HandlerFactory>,
+    /// The app-defined handlers `Init` registered, held for the Worker's
+    /// lifetime — dropping a `RegisteredHandler` unregisters it.
+    installed_handlers: Vec<entity_sdk::register_handler::RegisteredHandler>,
     /// Live L1 subscriptions keyed by our protocol's `SubId`. Dropping the
     /// `L1SubscriptionHandle` cancels the SDK-side subscription; we drop
     /// it when `Request::Unsubscribe` arrives.
@@ -1124,37 +1169,55 @@ async fn handle_init(
         st.webrtc = params.webrtc.clone();
     }
 
-    // Handler registration — Phase 1.x.
-    //
-    // The protocol carries `params.handlers: Vec<HandlerSpec>` listing
-    // patterns the consumer wants registered. The factory map (passed to
-    // run_worker) has the actual handler-trait implementations. Phase 1
-    // ships the validation that requested patterns exist in factories,
-    // but does NOT actually register handlers — that needs a
-    // factory-to-Handler trait-object wiring we haven't designed yet
-    // (the consumer's handler types live in their crate; we'd need either
-    // a generic over the handler types, or a trait object the factory
-    // returns). Phase 1.x: extend HandlerFactory with
-    // `build: Box<dyn Fn(&HandlerSpec) -> Box<dyn Handler>>` and wire
-    // here.
-    let st_borrow = state.borrow();
-    for requested in &params.handlers {
-        if !st_borrow.factories.contains_key(&requested.pattern) {
-            drop(st_borrow);
-            return Response::Init {
-                request_id,
-                result: Some(WireError {
-                    kind: WireErrorKind::InvalidParams,
-                    message: format!(
-                        "requested handler '{}' has no factory in this worker binary",
-                        requested.pattern
-                    ),
-                    detail: None,
-                }),
-            };
+    // Handler registration. `params.handlers` selects which compiled-in
+    // factories this instance registers (R7): every requested pattern must
+    // have a factory, and a factory with an `install` registers its handler
+    // on the primary now, before `Ready`, so no request reaches a peer that
+    // advertises less than it was asked to serve.
+    {
+        let st_borrow = state.borrow();
+        for requested in &params.handlers {
+            if !st_borrow.factories.contains_key(&requested.pattern) {
+                return Response::Init {
+                    request_id,
+                    result: Some(WireError {
+                        kind: WireErrorKind::InvalidParams,
+                        message: format!(
+                            "requested handler '{}' has no factory in this worker binary",
+                            requested.pattern
+                        ),
+                        detail: None,
+                    }),
+                };
+            }
         }
     }
-    drop(st_borrow);
+    if let Some(primary_ctx) = sdk.peer_arc(&primary_pid) {
+        for requested in &params.handlers {
+            // The owning future is built under the borrow and awaited after it.
+            let fut = {
+                let st = state.borrow();
+                st.factories
+                    .get(&requested.pattern)
+                    .and_then(|f| f.install.as_ref())
+                    .map(|install| install(primary_ctx.clone(), primary_pid.clone()))
+            };
+            let Some(fut) = fut else { continue };
+            match fut.await {
+                Ok(handle) => {
+                    web_sys::console::info_1(&JsValue::from_str(&format!(
+                        "wasm-worker-host: app handler '{}' registered on {primary_pid}",
+                        requested.pattern
+                    )));
+                    state.borrow_mut().installed_handlers.push(handle);
+                }
+                Err(e) => web_sys::console::warn_1(&JsValue::from_str(&format!(
+                    "wasm-worker-host: app handler '{}' did not register on {primary_pid} — the peer is up without it: {e}",
+                    requested.pattern
+                ))),
+            }
+        }
+    }
 
     // Commit the SDK to state.
     state.borrow_mut().sdk = Some(sdk);
@@ -1763,11 +1826,8 @@ async fn handle_execute(
     params: WireEntity,
     opts: WireExecuteOptions,
 ) -> Response {
-    // The egui audit confirmed all
-    // consumer call sites use only resource_targets/resource_exclude — the
-    // other ExecuteOptions fields (capability, deliver_to, request_id,
-    // bounds) are never touched. So the lossy v1 WireExecuteOptions → SDK
-    // ExecuteOptions conversion is sufficient; no PROTOCOL_VERSION bump.
+    // `resource_*` and (v18) `capability` cross; the other ExecuteOptions
+    // fields are not modeled (`conversions.rs`, `WireExecuteOptions`).
     let sdk_params = match entity_entity::Entity::try_from(params) {
         Ok(e) => e,
         Err(e) => {
@@ -1777,7 +1837,15 @@ async fn handle_execute(
             };
         }
     };
-    let sdk_opts = entity_handler::ExecuteOptions::from(opts);
+    let sdk_opts = match entity_handler::ExecuteOptions::try_from(opts) {
+        Ok(o) => o,
+        Err(e) => {
+            return Response::Execute {
+                request_id,
+                result: Err(conversion_error("execute.opts", &e)),
+            };
+        }
+    };
 
     let fut = {
         let st = state.borrow();

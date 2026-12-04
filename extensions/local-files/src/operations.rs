@@ -15,15 +15,16 @@ use entity_handler::{HandlerContext, HandlerResult};
 use entity_hash::Hash;
 use entity_types::CONTENT_MIN_CHUNK_SIZE;
 
+use crate::bound::LOCAL_DEFAULT;
 use crate::config::{matches_exclude, matches_include, resolve_fs_path};
 use crate::handler::{bad_request, forbidden, not_found, resource_bare_path, LocalFilesHandler};
 use crate::types::{
-    DeletedData, DirectoryData, DirectoryEntryData, FileData, WatchRequestData, WatcherConfigData,
-    WriteRequestData,
+    AppFileData, DeletedData, DirectoryData, DirectoryEntryData, FileData, WatchRequestData,
+    WatcherConfigData, WriteRequestData,
 };
 
 /// v3.6 §3.5 — 1 MiB default per A2 cutover (was 4 MiB in v3.5).
-const DEFAULT_CHUNK_SIZE: usize = 1024 * 1024;
+pub(crate) const DEFAULT_CHUNK_SIZE: usize = 1024 * 1024;
 /// L4 streaming-vs-buffered cutoff per DOMAIN-LOCAL-FILES v1.3 §4.3 /
 /// §5.3 (RECOMMENDED 64 MiB). Files above this size use the streaming
 /// chunker / reassembler to keep memory bounded; below, the buffered
@@ -123,6 +124,7 @@ pub(crate) async fn handle_read(h: &LocalFilesHandler, ctx: &HandlerContext) -> 
 
     let modified_at = file_mtime_ms(&metadata);
     let media_type = guess_media_type(&relative);
+    // The RESULT keeps v1.5's `local/files/file`; the path binds F-2's record.
     let file_data = FileData {
         path: relative,
         size: raw_len,
@@ -135,9 +137,18 @@ pub(crate) async fn handle_read(h: &LocalFilesHandler, ctx: &HandlerContext) -> 
         Ok(e) => e,
         Err(e) => return bad_request("internal_error", &format!("create file entity: {e}")),
     };
-    if let Err(refused) = persist_file_entity(h, &tree_path, &file_entity).await {
-        return refused;
-    }
+    // L-1: nobody declared a media type for bytes read off a disk, and the
+    // disk's time is taken only when the bytes are new (L-2).
+    let record = AppFileData {
+        content: blob_hash,
+        size: raw_len,
+        media_type: None,
+        modified_at,
+    };
+    let named = match bind_unless_unchanged(h, &tree_path, &fs_path, &record, LOCAL_DEFAULT).await {
+        Ok(named) => named,
+        Err(refused) => return refused,
+    };
     // Descriptor publication — gated per-root (§2.5) and only when the
     // media-type is known (§4.1). Publishes a `system/content/descriptor`
     // at the canonical dual-level path per CONTENT v3.5 §5.3. Auxiliary to
@@ -152,7 +163,7 @@ pub(crate) async fn handle_read(h: &LocalFilesHandler, ctx: &HandlerContext) -> 
     }
     // Cache the post-read state — subsequent reverse-write / watcher
     // events for this path hit the L7 fast-path.
-    h.stat_cache.record(&fs_path, &metadata, blob_hash);
+    h.stat_cache.record(&fs_path, &metadata, named);
 
     let included = match build_included(h, blob_hash, raw_len).await {
         Ok(map) => map,
@@ -373,30 +384,42 @@ pub(crate) async fn handle_write(h: &LocalFilesHandler, ctx: &HandlerContext) ->
         Some(m) => (m.len(), file_mtime_ms(m)),
         None => (raw_bytes_len, None),
     };
-    let media_type = params
-        .media_type
-        .clone()
-        .or_else(|| guess_media_type(&relative));
+    // An empty `media_type` declares nothing.
+    let declared = params.media_type.clone().filter(|m| !m.is_empty());
     let file_data = FileData {
-        path: relative,
+        path: relative.clone(),
         size,
         modified_at,
         content: blob_hash,
-        media_type,
+        media_type: declared.clone().or_else(|| guess_media_type(&relative)),
         written: true,
     };
     let file_entity = match file_data.to_entity() {
         Ok(e) => e,
         Err(e) => return bad_request("internal_error", &format!("create file entity: {e}")),
     };
-    if let Err(refused) = persist_file_entity(h, &tree_path, &file_entity).await {
-        return refused;
-    }
+    // L-1: the path binds F-2's record, with the media type only as declared;
+    // L-2: a save of the bytes already bound binds nothing. A content-mode
+    // blob was chunked as its author chose, so it is compared as such.
+    let built_under = match content_hash {
+        Some(bh) => crate::bound::chunking_of(h.content_store.as_ref(), &bh).await,
+        None => LOCAL_DEFAULT,
+    };
+    let record = AppFileData {
+        content: blob_hash,
+        size,
+        media_type: declared,
+        modified_at,
+    };
+    let named = match bind_unless_unchanged(h, &tree_path, &fs_path, &record, built_under).await {
+        Ok(named) => named,
+        Err(refused) => return refused,
+    };
     // L7 cache update: record the post-write state so the watcher
     // event we're about to fire for our own write hits the cache
     // fast-path instead of triggering a redundant rechunk.
     if let Some(md) = &post_metadata {
-        h.stat_cache.record(&fs_path, md, blob_hash);
+        h.stat_cache.record(&fs_path, md, named);
     }
 
     let included = match build_included(h, blob_hash, size).await {
@@ -839,16 +862,37 @@ pub(crate) async fn admit_content_blob(
     Ok(())
 }
 
-/// Store `entity` and bind it at the qualified `bare_tree_path`. `Err` is the
-/// answer: a store failure as before (`storage_error`), a binding that did
-/// not land as its refusal's own pair.
-async fn persist_file_entity(
+/// Bind `record` at the qualified `bare_tree_path` (L-1) unless the file at
+/// `fs_path` is the bytes the record already bound there names (L-2,
+/// [`crate::bound::unchanged`]). `Ok` is the blob the path names now, which
+/// is what the stat cache records. `Err` is the answer: a store failure as
+/// before (`storage_error`), a binding that did not land as its refusal's own
+/// pair.
+async fn bind_unless_unchanged(
     h: &LocalFilesHandler,
     bare_tree_path: &str,
-    entity: &Entity,
-) -> Result<(), HandlerResult> {
+    fs_path: &Path,
+    record: &AppFileData,
+    built_under: crate::bound::Chunking,
+) -> Result<Hash, HandlerResult> {
     let qualified = h.qualified(bare_tree_path);
-    persist_at(h, &qualified, entity).await
+    if let Some(bound) = crate::bound::unchanged(
+        h.location_index.as_ref(),
+        h.content_store.as_ref(),
+        &qualified,
+        fs_path,
+        record.content,
+        built_under,
+    )
+    .await
+    {
+        return Ok(bound);
+    }
+    let entity = record
+        .to_entity()
+        .map_err(|e| bad_request("internal_error", &format!("create file record: {e}")))?;
+    persist_at(h, &qualified, &entity).await?;
+    Ok(record.content)
 }
 
 /// Publish a `system/content/descriptor` over `blob_hash` per CONTENT
@@ -889,7 +933,7 @@ async fn publish_descriptor(
         .map_err(|_| format!("the descriptor binding at {path} did not land"))
 }
 
-/// Store `entity` and bind it at `qualified_path` (see [`persist_file_entity`]).
+/// Store `entity` and bind it at `qualified_path` (see [`bind_unless_unchanged`]).
 async fn persist_at(
     h: &LocalFilesHandler,
     qualified_path: &str,

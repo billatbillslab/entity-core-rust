@@ -366,13 +366,9 @@ pub struct AuthenticateData {
     /// §3.8 optional — *"the initiator's capability for the responder"* (§4.4's
     /// *Both ends grant by one rule*).
     ///
-    /// ⚠ **Carried and parsed here; this peer does not yet MINT one.** §4.4
-    /// says *"a serving peer that dials sends `grant` with at least its
-    /// floor"*, and building the dialer-side mint is tracked separately rather
-    /// than half-done behind an `Option` that is always `None` — an optional
-    /// member we never emit is indistinguishable on the wire from one we
-    /// decided not to, which is the shape `AGENTS.md` names for routing
-    /// (*deliberately-not-sent reads identically to forgotten*).
+    /// A serving dialer sends one (*"with at least its floor"*,
+    /// [`build_authenticate_envelope_with_grant`]); a dialer that serves
+    /// nothing has an empty floor and sends none.
     ///
     /// The member is a **bare CBOR map** `{token: system/hash}` — §3.8 types it
     /// as a specific struct, not as `core/entity`, so it carries no
@@ -1793,12 +1789,49 @@ pub fn build_authenticate_envelope(
     key_types: &[String],
     channel: &str,
 ) -> Result<Envelope, ProtocolError> {
+    build_authenticate_envelope_with_grant(
+        keypair,
+        binding,
+        protocols,
+        hash_formats,
+        key_types,
+        channel,
+        None,
+    )
+}
+
+/// The initiator's capability for the responder, carried in `authenticate`
+/// (§3.8 `grant`; core §4.4, *Both ends grant by one rule*).
+///
+/// `token` is the minted `system/capability/token`; `carried` is what the
+/// responder needs to verify it — its signature, at least. The `grant` member
+/// itself is the bare record `{token: system/hash}`; the entities ride in
+/// `included`.
+pub struct AuthenticateGrant {
+    pub token: Entity,
+    pub carried: Vec<Entity>,
+}
+
+/// [`build_authenticate_envelope`], carrying `grant` when there is one.
+///
+/// ⛔ **A serving peer that dials sends `grant` with at least its floor**
+/// (core §4.4, `0.8.3.26`; arch A-25i-3 ruled it binds every kernel, and that
+/// SIGNALING §6.5 (b)'s post-handshake delivery does not release one). The
+/// member is inside the params entity, so K-2's proof covers it.
+pub fn build_authenticate_envelope_with_grant(
+    keypair: &IdentityKeypair,
+    binding: &[u8; 32],
+    protocols: &[String],
+    hash_formats: &[String],
+    key_types: &[String],
+    channel: &str,
+    grant: Option<&AuthenticateGrant>,
+) -> Result<Envelope, ProtocolError> {
     let peer_id = keypair.peer_id();
     let key_type_label = keypair.key_type().label();
 
-    // §3.8's `authenticate`: five required members and two optional ones we
-    // advertise. `grant` is the third optional and is not emitted — see
-    // `AuthenticateData::grant`.
+    // §3.8's `authenticate`: five required members and the three optional ones
+    // — the two arrays we advertise, and `grant` when this peer serves.
     let mut entries = vec![
         (
             entity_ecf::text("key_type"),
@@ -1837,6 +1870,16 @@ pub fn build_authenticate_envelope(
             entity_ecf::Value::Array(key_types.iter().map(entity_ecf::text).collect()),
         ));
     }
+    if let Some(g) = grant {
+        // A bare record, never an entity wrapper (§3.8 types it as a struct).
+        entries.push((
+            entity_ecf::text("grant"),
+            entity_ecf::Value::Map(vec![(
+                entity_ecf::text("token"),
+                entity_ecf::Value::Bytes(g.token.content_hash.to_bytes().to_vec()),
+            )]),
+        ));
+    }
 
     let auth_entity = Entity::new_with_format(
         TYPE_AUTHENTICATE,
@@ -1870,6 +1913,12 @@ pub fn build_authenticate_envelope(
     envelope.include(peer_entity);
     envelope.include(proof_entity);
     envelope.include(sig_entity);
+    if let Some(g) = grant {
+        envelope.include(g.token.clone());
+        for e in &g.carried {
+            envelope.include(e.clone());
+        }
+    }
     Ok(envelope)
 }
 

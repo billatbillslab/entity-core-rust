@@ -20,11 +20,12 @@ use thiserror::Error;
 
 // Re-export public API
 pub use connect::{
-    build_authenticate_envelope, build_connect_execute, build_connect_execute_at,
-    build_responder_first_frame, check_response_hello_peer_id, connect_execute_member_refusal,
-    default_advertised_hash_formats, default_advertised_key_types, default_advertised_protocols,
-    hello_timestamp_now, negotiate_active_format, protocols_compatible, AuthenticateData,
-    Connection, ConnectionState, HelloData, CONNECT_OPERATIONS, CONNECT_PATH,
+    build_authenticate_envelope, build_authenticate_envelope_with_grant, build_connect_execute,
+    build_connect_execute_at, build_responder_first_frame, check_response_hello_peer_id,
+    connect_execute_member_refusal, default_advertised_hash_formats, default_advertised_key_types,
+    default_advertised_protocols, hello_timestamp_now, negotiate_active_format,
+    protocols_compatible, AuthenticateData, AuthenticateGrant, Connection, ConnectionState,
+    HelloData, CONNECT_OPERATIONS, CONNECT_PATH,
 };
 // ⛔ **The `durable` module is DELETED.** It held the seam gate (revision 11
 // withdrew the rule), `OperatorChoices` / `TreeOperatorChoices` (the

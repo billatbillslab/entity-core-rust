@@ -98,7 +98,6 @@ const CODE_CAPABILITY_DENIED: &str = "capability_denied";
 #[derive(Debug, Clone)]
 struct ChainErr {
     chain_id: String,
-    #[allow(dead_code)]
     request_id: String,
     step_index: String,
     author: Option<Hash>,
@@ -1486,6 +1485,9 @@ impl ContinuationHandler {
             }
         }
 
+        // The forward failure's `on_error` delivery runs on the same
+        // `dispatch_capability` (CONTINUATION §3.4's error-path mechanics).
+        let on_error_cap = dispatch_cap.clone();
         let opts = ExecuteOptions {
             resource: dispatch_resource,
             capability: dispatch_cap,
@@ -1531,6 +1533,24 @@ impl ContinuationHandler {
                 // Cap-rejection mirror (v1.20 §3.10.4): if the response
                 // carries `ErrorData.rejected_marker`, body field
                 // `rejected_marker_hash` mirrors the receiver-side marker.
+                // ⛔ **v1.33: a forward step's own non-2xx reaches its
+                // `on_error` `[MUST]`**, best-effort; a marker binds only when
+                // nothing handles it (the forward-failure proposal, DRAFT 1).
+                // This had `on_error` mean *handled* and told no one: neither a
+                // delivery nor a marker.
+                if result.status >= 400 {
+                    if let Some(on_error) = &cont.on_error {
+                        self.deliver_forward_failure(
+                            execute_fn,
+                            on_error,
+                            on_error_cap.clone(),
+                            chain_err,
+                            result.status,
+                            &result.result,
+                        )
+                        .await;
+                    }
+                }
                 if result.status >= 400 && cont.on_error.is_none() {
                     let reason = read_result_code(&result.result.data)
                         .unwrap_or_else(|| CODE_PROTOCOL_ERROR.to_string());
@@ -1595,23 +1615,119 @@ impl ContinuationHandler {
                     HandlerError::NotSupported(_) => "not_supported",
                     HandlerError::Internal(s) => classify_transport_failure(s),
                 };
-                if cont.on_error.is_none() {
-                    let ts = capture_failure_timestamp_ms();
-                    self.write_lost_error_marker(
-                        chain_err,
-                        &dispatch_target,
-                        400,
-                        reason,
-                        ts,
-                        None,
-                    )
-                    .await;
+                match &cont.on_error {
+                    // v1.33, on the typed-error surface of the same fact.
+                    Some(on_error) => {
+                        self.deliver_forward_failure(
+                            execute_fn,
+                            on_error,
+                            on_error_cap,
+                            chain_err,
+                            400,
+                            &entity_handler::error_entity(reason, &e.to_string()),
+                        )
+                        .await;
+                    }
+                    None => {
+                        let ts = capture_failure_timestamp_ms();
+                        self.write_lost_error_marker(
+                            chain_err,
+                            &dispatch_target,
+                            400,
+                            reason,
+                            ts,
+                            None,
+                        )
+                        .await;
+                    }
                 }
                 if let Some(refusal) = self.handle_remaining_executions(path).await? {
                     return Ok(refusal);
                 }
                 Ok(advancement_result(true))
             }
+        }
+    }
+
+    /// v1.33: deliver a forward step's own failure to its `on_error`, as a
+    /// `system/inbox/delivery` `{original_request_id, status, result}` with
+    /// the sink as the resource, on the continuation's `dispatch_capability`.
+    /// Best-effort; a delivery that fails binds A.1's marker — so a forward
+    /// failure is observed once, never by both and never by neither.
+    async fn deliver_forward_failure(
+        &self,
+        execute_fn: &ExecuteFn,
+        on_error: &DeliverySpec,
+        capability: Option<Entity>,
+        chain_err: &ChainErr,
+        status: u32,
+        result: &Entity,
+    ) {
+        let result_data: ciborium::Value =
+            ciborium::from_reader(result.data.as_slice()).unwrap_or(ciborium::Value::Null);
+        // `result` is typed `core/entity`, so it carries the wrapper.
+        let delivery = Entity::new(
+            entity_types::TYPE_INBOX_DELIVERY,
+            entity_ecf::to_ecf(&ciborium::Value::Map(vec![
+                (
+                    entity_ecf::text("original_request_id"),
+                    entity_ecf::text(&chain_err.request_id),
+                ),
+                (
+                    entity_ecf::text("result"),
+                    ciborium::Value::Map(vec![
+                        (
+                            entity_ecf::text("content_hash"),
+                            ciborium::Value::Bytes(result.content_hash.to_bytes().to_vec()),
+                        ),
+                        (entity_ecf::text("data"), result_data),
+                        (
+                            entity_ecf::text("type"),
+                            entity_ecf::text(&result.entity_type),
+                        ),
+                    ]),
+                ),
+                (
+                    entity_ecf::text("status"),
+                    entity_ecf::integer(status as i64),
+                ),
+            ])),
+        );
+        let delivered = match delivery {
+            Ok(params) => {
+                let opts = ExecuteOptions {
+                    resource: Some(entity_capability::ResourceTarget {
+                        targets: vec![on_error.uri.clone()],
+                        exclude: Vec::new(),
+                    }),
+                    capability,
+                    ..Default::default()
+                };
+                match execute_fn(
+                    on_error.uri.clone(),
+                    on_error.operation.clone(),
+                    params,
+                    opts,
+                )
+                .await
+                {
+                    Ok(r) => r.status < 400,
+                    Err(_) => false,
+                }
+            }
+            Err(_) => false,
+        };
+        if !delivered {
+            let ts = capture_failure_timestamp_ms();
+            self.write_lost_error_marker(
+                chain_err,
+                &on_error.uri,
+                status,
+                CODE_ON_ERROR_DISPATCH_FAILED,
+                ts,
+                None,
+            )
+            .await;
         }
     }
 
@@ -6158,6 +6274,160 @@ mod tests {
         assert!(
             get("suspended").and_then(|x| x.as_bool()) != Some(true),
             "delivered non-2xx MUST NOT be promoted to suspended (v1.10 §3.4)"
+        );
+    }
+
+    /// The forward-failure proposal's rig: a forward continuation, `on_error`
+    /// optional, whose target answers `403 capability_denied`. `on_error_ok`
+    /// is what the sink answers. Returns `(handler, advance status, every
+    /// dispatch as (uri, params))`.
+    async fn forward_403_with(
+        on_error: bool,
+        on_error_ok: bool,
+    ) -> (ContinuationHandler, u32, Vec<(String, Entity)>) {
+        let h = make_handler();
+        let author = Hash::compute("test", b"v133-author");
+        let cap = make_cap_entity_for_install(author, author, None);
+        let cap_hash = cap.content_hash;
+        let included: HashMap<Hash, Entity> = [(cap_hash, cap)].into();
+        let path = format!("/{}/system/continuation/suspended/v133", test_peer_id());
+        let mut fields = vec![
+            (
+                entity_ecf::text("dispatch_capability"),
+                entity_ecf::Value::Bytes(cap_hash.to_bytes().to_vec()),
+            ),
+            (entity_ecf::text("operation"), entity_ecf::text("process")),
+            (entity_ecf::text("target"), entity_ecf::text("app/target")),
+        ];
+        if on_error {
+            fields.push((
+                entity_ecf::text("on_error"),
+                entity_ecf::Value::Map(vec![
+                    (entity_ecf::text("operation"), entity_ecf::text("receive")),
+                    (
+                        entity_ecf::text("uri"),
+                        entity_ecf::text("system/inbox/sink"),
+                    ),
+                ]),
+            ));
+        }
+        let install = Entity::new(
+            entity_types::TYPE_CONTINUATION,
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(fields)),
+        )
+        .unwrap();
+        let install_ctx = make_install_ctx(author, &path, install, included);
+        assert_eq!(h.handle(&install_ctx).await.unwrap().status, STATUS_OK);
+
+        let seen: Arc<std::sync::Mutex<Vec<(String, Entity)>>> = Default::default();
+        let seen_in_mock = seen.clone();
+        let mock: ExecuteFn = Arc::new(move |uri, _op, params, _opts| {
+            seen_in_mock.lock().unwrap().push((uri.clone(), params));
+            Box::pin(async move {
+                let status = if uri == "system/inbox/sink" {
+                    if on_error_ok {
+                        200
+                    } else {
+                        403
+                    }
+                } else {
+                    403
+                };
+                Ok(HandlerResult {
+                    status,
+                    result: entity_handler::error_entity("capability_denied", "refused"),
+                    included: HashMap::new(),
+                })
+            })
+        });
+        let adv_params = make_params(entity_ecf::Value::Map(vec![(
+            entity_ecf::text("result"),
+            entity_ecf::Value::Map(vec![(entity_ecf::text("k"), entity_ecf::text("v"))]),
+        )]));
+        let mut adv_ctx = make_install_ctx(author, &path, adv_params, HashMap::new());
+        adv_ctx.operation = "advance".to_string();
+        adv_ctx.request_id = "req-v133".to_string();
+        adv_ctx.execute_fn = Some(mock);
+        let status = h.handle(&adv_ctx).await.unwrap().status;
+        let seen = seen.lock().unwrap().clone();
+        (h, status, seen)
+    }
+
+    /// ⛔ **v1.33 row 1: a forward step's own `403` reaches its `on_error`**,
+    /// as one `system/inbox/delivery` carrying the status and the target's
+    /// result, and no marker binds. **Mutation:** delete the
+    /// `deliver_forward_failure` call in the `Ok` arm — no second dispatch,
+    /// and this goes red (what the text said before v1.33).
+    #[tokio::test]
+    async fn v1_33_a_forward_non2xx_reaches_its_on_error_and_binds_no_marker() {
+        let (h, status, seen) = forward_403_with(true, true).await;
+        assert_eq!(status, STATUS_OK, "v1.10: decremented and advanced");
+        assert_eq!(
+            seen.len(),
+            2,
+            "the forward dispatch, then on_error: {seen:?}"
+        );
+        let (uri, delivery) = &seen[1];
+        assert_eq!(uri, "system/inbox/sink");
+        assert_eq!(delivery.entity_type, entity_types::TYPE_INBOX_DELIVERY);
+        let v: ciborium::Value = ciborium::from_reader(delivery.data.as_slice()).unwrap();
+        let get = |k: &str| {
+            v.as_map()
+                .unwrap()
+                .iter()
+                .find(|(kk, _)| kk.as_text() == Some(k))
+                .map(|(_, vv)| vv.clone())
+        };
+        assert_eq!(get("status"), Some(ciborium::Value::Integer(403u32.into())));
+        assert_eq!(
+            get("original_request_id").and_then(|x| x.as_text().map(String::from)),
+            Some("req-v133".to_string())
+        );
+        let result = get("result").expect("the target's result rides the delivery");
+        let code = result
+            .as_map()
+            .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("data")))
+            .and_then(|(_, d)| d.as_map())
+            .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("code")))
+            .and_then(|(_, c)| c.as_text().map(String::from));
+        assert_eq!(code.as_deref(), Some("capability_denied"));
+        let prefix = format!("/{}/system/runtime/chain-errors/lost/", test_peer_id());
+        assert!(
+            h.location_index.list(&prefix).is_empty(),
+            "observed once: the delivery, and no marker"
+        );
+    }
+
+    /// v1.33 row 2: the `on_error` delivery itself fails — one A.1 marker,
+    /// and no `capability_denied` marker for the forward failure.
+    #[tokio::test]
+    async fn v1_33_a_failed_on_error_delivery_binds_the_a1_marker_only() {
+        let (h, status, seen) = forward_403_with(true, false).await;
+        assert_eq!(status, STATUS_OK);
+        assert_eq!(seen.len(), 2);
+        assert_eq!(
+            lost_markers_with_reason(&h, CODE_ON_ERROR_DISPATCH_FAILED)
+                .await
+                .len(),
+            1
+        );
+        assert!(lost_markers_with_reason(&h, CODE_CAPABILITY_DENIED)
+            .await
+            .is_empty());
+    }
+
+    /// v1.33 row 4 (control): with no `on_error`, the v1.13 marker binds
+    /// under `result.data.code`, and nothing else is dispatched.
+    #[tokio::test]
+    async fn v1_33_control_no_on_error_binds_the_v1_13_marker() {
+        let (h, status, seen) = forward_403_with(false, true).await;
+        assert_eq!(status, STATUS_OK);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            lost_markers_with_reason(&h, CODE_CAPABILITY_DENIED)
+                .await
+                .len(),
+            1
         );
     }
 

@@ -61,8 +61,7 @@ write in a `To:`/`cc:` line and what we answer to.
 archive, the addressee block, `To:` naming repositories, the per-counterpart tracker, the
 watermark and its honesty rules (fetch first, go by the filename's date, **record the letter**,
 write down *could not look*), and the row owed for packets we decline. **Read them there.**
-⭐ **The watermark is a control that fires:** reading **arch** directly caught a ruling
-withdrawing a reading we had shipped (F117), then a warrant a relay had summarised away. ⚠ **Arch addresses go; we are `cc:` at best** — **but the relay is a second
+⭐ **The watermark is a control that fires** (F117). ⚠ **Arch addresses go; we are `cc:` at best** — **but the relay is a second
 reading, not a lossy copy, and has been the better source** (F122). **Read both**, and ⛔ **re-scan
 before the BUILD and again before the REPORT**: once per session is structurally one behind a
 counterpart cutting several packets a day. What is ours:
@@ -205,12 +204,13 @@ POSTURE** — `--debug-grants`, plus `-identity framework-admin` for any row tha
 `system/peer/transport/*` — or it measures a bare peer and the row SKIPs. Recipe and reporting
 rules: `CONFORMANCE-GATES.md`.
 
-- ⚠ **The full harness binds FIXED ports host-wide; a second seat's run presents as a peer
-  defect, not contention** (we blocked py for an afternoon). **Say so on the tracker id before a
-  long run**; keep `POLL_PORT`/`PI_PORT` **below 32768** (inside the ephemeral range: a later
-  `EADDRINUSE` that reads as a regression).
-- ⚠ **Process killing is denied (fleet policy), but `peer-manager stop <name>` works.** Stop
-  every peer you start; anything left running, tell the operator.
+- ⚠ **The full harness binds FIXED ports host-wide; another seat's run reads as a peer
+  defect.** Say so on the tracker id before a long run; `POLL_PORT`/`PI_PORT` below 32768
+  (`CONFORMANCE-GATES.md`).
+- ⚠ **Never run `kill`; stop what you start** — `peer-manager stop <name>`, or start the peer
+  as a background task and `TaskStop` it. ⛔ **What you cannot stop, hand the operator `kill
+  <pid>` per process**, the PID found yourself (`ss -ltnp`) and one line on what it is — never a
+  port (operator, 2026-11-25). Scratch builds go under `~/.cache/scratch/`: `/tmp` is RAM here.
 - ⚠ **A green run is not a green cohort.** It is go's check set; a member no vector covers is
   invisible to it — how `hello.timestamp` went missing. `CONFORMANCE-GATES.md`.
 

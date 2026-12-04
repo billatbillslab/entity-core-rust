@@ -3014,6 +3014,28 @@ pub fn check_delegation_caveats(
     child: &CapabilityToken,
     depth: u64,
 ) -> bool {
+    caveats_hold(parent, child, depth, Some(&validity::Clocks::now()))
+}
+
+/// [`check_delegation_caveats`] at a **sender** presenting a credential the
+/// target minted (`-A`, post-`0.8.3.37`): `max_delegation_ttl` is measured as
+/// the link's `expires_at` less its own `created_at`, **unclamped**. The
+/// `now + S` bound reads this peer's clock, and is the target's, on arrival.
+pub fn check_delegation_caveats_as_sender(
+    parent: &CapabilityToken,
+    child: &CapabilityToken,
+    depth: u64,
+) -> bool {
+    caveats_hold(parent, child, depth, None)
+}
+
+/// `clocks` is the verifier's `F`/`S`, or `None` at a sender (no clock read).
+fn caveats_hold(
+    parent: &CapabilityToken,
+    child: &CapabilityToken,
+    depth: u64,
+    clocks: Option<&validity::Clocks>,
+) -> bool {
     let caveats = match &parent.delegation_caveats {
         None => return true,
         Some(c) => c,
@@ -3058,8 +3080,11 @@ pub fn check_delegation_caveats(
                 // expires_at − max_delegation_ttl` and take any lifetime it
                 // liked: *"a bound is a bound only if the party it constrains
                 // cannot choose the clock it is measured on."*
-                let clocks = validity::Clocks::now();
-                if validity::child_ttl_ms(child.created_at, exp, &clocks) > max_ttl {
+                let child_ttl = match clocks {
+                    Some(clocks) => validity::child_ttl_ms(child.created_at, exp, clocks),
+                    None => exp.saturating_sub(child.created_at),
+                };
+                if child_ttl > max_ttl {
                     return false;
                 }
             }

@@ -50,22 +50,25 @@ pub struct CdcParams {
 impl CdcParams {
     /// Derive FastCDC/NC2 parameters from `target_size` per §3.6.2.
     ///
-    /// `target_size` MUST be a positive power-of-two-ish value (the spec
-    /// uses `floor(log2(target_size))` for `bits`). A `target_size` of
-    /// zero is rejected.
+    /// ⛔ **The domain is `4 ≤ target_size < 2^62`, and outside it this
+    /// refuses `[MUST]`** (the chunk-size proposal's C1). Below 4, `bits − NC`
+    /// is negative and `mask_l` has no value; from `2^62`, `mask_s = (1 <<
+    /// (bits + NC)) − 1` no longer fits 64 bits — a shift past the width,
+    /// which wrapped silently in a release build and panicked in a debug one.
+    /// A `target_size` is a remote blob's claim (C2), so neither may reach the
+    /// arithmetic.
     pub fn from_target(target_size: usize) -> Result<Self, &'static str> {
-        if target_size == 0 {
-            return Err("target_size must be > 0");
+        if !in_domain(target_size as u64) {
+            return Err("FastCDC target_size outside its domain 4 ≤ target_size < 2^62");
         }
         let min_size = target_size / 4;
         let max_size = target_size.saturating_mul(2);
         // bits = floor(log2(target_size))
         let bits = (usize::BITS as usize) - 1 - target_size.leading_zeros() as usize;
         // §3.6.2: mask_s = (1 << (bits + 2)) - 1; mask_l = (1 << (bits - 2)) - 1.
-        // bits >= 2 is guaranteed for target_size >= 4; v3.6 default is 1 MiB
-        // so we don't bother defending sub-4-byte inputs (they're nonsense).
+        // The domain above gives 2 ≤ bits ≤ 61, so both shifts are in range.
         let mask_s = (1u64 << (bits + 2)) - 1;
-        let mask_l = (1u64 << (bits.saturating_sub(2))) - 1;
+        let mask_l = (1u64 << (bits - 2)) - 1;
         Ok(Self {
             target_size,
             min_size,
@@ -74,6 +77,13 @@ impl CdcParams {
             mask_l,
         })
     }
+}
+
+/// FastCDC's domain (C1): where every §3.6.2 parameter is defined and fits in
+/// 64 bits. Taken as `u64` so a 32-bit host reads a wire value without
+/// truncating it first.
+pub fn in_domain(target_size: u64) -> bool {
+    (4..1u64 << 62).contains(&target_size)
 }
 
 /// Find the next chunk boundary in `data[offset..]` per §3.6.3.
@@ -155,5 +165,30 @@ mod tests {
                                                  // bits = 20 → mask_s = (1 << 22) - 1, mask_l = (1 << 18) - 1
         assert_eq!(p.mask_s, 0x003F_FFFF);
         assert_eq!(p.mask_l, 0x0003_FFFF);
+    }
+}
+
+#[cfg(test)]
+mod domain_tests {
+    use super::*;
+
+    /// ⛔ **CS-1 (C1): FastCDC refuses outside `4 ≤ target_size < 2^62`**, and
+    /// computes every parameter inside it without a shift past 64 bits.
+    #[test]
+    fn cs_1_fastcdc_refuses_outside_its_domain() {
+        for t in [0usize, 1, 2, 3] {
+            assert!(CdcParams::from_target(t).is_err(), "target {t}");
+        }
+        #[cfg(target_pointer_width = "64")]
+        for t in [1usize << 62, usize::MAX] {
+            assert!(CdcParams::from_target(t).is_err(), "target {t}");
+        }
+        let low = CdcParams::from_target(4).expect("4 is the domain's floor");
+        assert_eq!((low.mask_l, low.min_size), (0, 1));
+        #[cfg(target_pointer_width = "64")]
+        {
+            let top = CdcParams::from_target((1usize << 62) - 1).expect("below 2^62");
+            assert_eq!(top.mask_s, (1u64 << 63) - 1);
+        }
     }
 }

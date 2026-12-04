@@ -37,7 +37,7 @@ use entity_relay::forwarder::{ForwardCtx, ForwardOutcome, RelayForwarder};
 use entity_store::ContentStore;
 use entity_wire::decode_envelope;
 
-use crate::remote::{get_or_connect, send_execute, RemoteState};
+use crate::remote::{get_or_connect_granting, send_execute, RemoteState};
 use crate::transport::Connector;
 
 /// Live Mode-F delivery over the peer's connection pool. Holds its own
@@ -67,6 +67,13 @@ pub struct PeerRelayForwarder {
     /// harness could not see it either. Named here because this field is the
     /// same hazard at this seat.
     identity_hash: entity_hash::Hash,
+    /// ⛔ **The peer this forwarder dials AS, held weakly and bound at engine
+    /// start** ([`Self::bind_shared`]) — read by the next-hop dial's
+    /// `authenticate.grant` mint and by nothing else (core §4.4; go `-25-s`:
+    /// the relay hop is a dial, and no connection is exempt). Weak because
+    /// the peer's registry holds this forwarder, so a strong reference is a
+    /// cycle; unbound or dropped, the dial goes without a grant, as before.
+    grant_from: std::sync::RwLock<std::sync::Weak<crate::PeerShared>>,
 }
 
 impl PeerRelayForwarder {
@@ -89,7 +96,14 @@ impl PeerRelayForwarder {
             local_peer_id,
             home_format,
             identity_hash,
+            grant_from: std::sync::RwLock::new(std::sync::Weak::new()),
         }
+    }
+
+    /// Bind the peer this forwarder's dials mint their `authenticate.grant`
+    /// from. Called once, at engine start (`Peer::start_engines`).
+    pub(crate) fn bind_shared(&self, shared: &Arc<crate::PeerShared>) {
+        *self.grant_from.write().unwrap() = Arc::downgrade(shared);
     }
 }
 
@@ -302,7 +316,8 @@ impl RelayForwarder for PeerRelayForwarder {
         // destination, so this is a connection to the destination itself.
         // Intermediate hop: next_hop is the next RELAY peer. A connect/dial
         // failure is exactly the §6.2.1 "unreachable" trigger.
-        let conn = match get_or_connect(
+        let grant_from = self.grant_from.read().unwrap().upgrade();
+        let conn = match get_or_connect_granting(
             &self.pool,
             ctx.next_hop,
             &self.keypair,
@@ -311,11 +326,11 @@ impl RelayForwarder for PeerRelayForwarder {
             &self.local_peer_id,
             self.connector.as_ref(),
             self.home_format,
-            // The relay forwarder holds no local dispatch stack (it carries
-            // RemoteState pieces, not a PeerShared) and never acts as a
-            // reentry delivery target — next-hop connections are pure
-            // request/response forwards. Response-only reader is correct.
-            None,
+            // ⛔ Never a reentry delivery target — next-hop connections are
+            // pure request/response forwards, and the reader stays
+            // response-only. The peer is passed for the dial's
+            // `authenticate.grant` alone (core §4.4).
+            grant_from,
         )
         .await
         {
@@ -981,5 +996,161 @@ mod tests {
              *for a hop nobody was able to ask*, and the §6.2.1 store that was owed never \
              happens"
         );
+    }
+
+    /// The `authenticate` a relay's next-hop dial sends, read off the wire by
+    /// a bare responder bound where the hop's profile points. `bound`: whether
+    /// the forwarder was given the peer it dials as ([`PeerRelayForwarder::
+    /// bind_shared`]). Returns the frame, the relay's peer id and the
+    /// responder's identity.
+    async fn the_authenticate_a_relay_hop_sends(
+        bound: bool,
+    ) -> (entity_entity::Envelope, String, Entity) {
+        use crate::transport::{
+            Listener, MemoryConnector, MemoryListener, MemoryTransportRegistry,
+        };
+        use entity_protocol::{
+            build_responder_first_frame, default_advertised_hash_formats,
+            default_advertised_key_types, default_advertised_protocols, hello_timestamp_now,
+            HelloData,
+        };
+        use entity_wire::{encode_envelope, read_frame, write_frame};
+
+        let registry = MemoryTransportRegistry::new();
+        let next_kp = IdentityKeypair::Ed25519(entity_crypto::Keypair::from_seed([0xd4; 32]));
+        let next_pid = next_kp.peer_id().to_string();
+        let next_identity = next_kp.peer_entity().unwrap();
+        let listener = MemoryListener::bind(next_pid.clone(), registry.clone()).unwrap();
+        let responder = tokio::spawn(async move {
+            let conn = listener.accept().await.expect("the relay dials the hop");
+            let link = crate::session_link::respond_any(
+                conn.reader,
+                conn.writer,
+                crate::session_link::Accepting {
+                    plain: false,
+                    tls13: false,
+                },
+            )
+            .await
+            .expect("the responder establishes");
+            let hello = HelloData {
+                peer_id: next_kp.peer_id().to_string(),
+                protocols: default_advertised_protocols(),
+                hash_formats: default_advertised_hash_formats(entity_hash::HASH_ALGORITHM_SHA256),
+                key_types: default_advertised_key_types(),
+                timestamp: hello_timestamp_now(),
+                skew_ms: None,
+            };
+            let first =
+                build_responder_first_frame(&next_kp, &link.binding, &hello, link.channel).unwrap();
+            let (mut reader, mut writer) = (link.reader, link.writer);
+            write_frame(&mut writer, &encode_envelope(&first))
+                .await
+                .unwrap();
+            let bytes = read_frame(&mut reader, 1 << 24)
+                .await
+                .expect("the relay sends authenticate");
+            decode_envelope(&bytes).expect("authenticate decodes")
+        });
+
+        // The relay: a real peer (its floor is what the grant carries), and a
+        // forwarder over its stores with the hop's profile published.
+        let relay_seed = [0xd5; 32];
+        let relay = crate::PeerBuilder::new()
+            .keypair(entity_crypto::Keypair::from_seed(relay_seed))
+            .build()
+            .unwrap();
+        let shared = relay.shared();
+        let local_pid = shared.peer_id.to_string();
+        let profile = crate::transport_profile::TcpProfileData::for_local_listener(
+            &next_pid,
+            format!("memory://{next_pid}"),
+            1_000,
+        );
+        let hash = shared.content_store.put(profile.to_entity()).unwrap();
+        shared.pipeline.set(
+            &format!(
+                "/{local_pid}/system/peer/transport/{}/primary",
+                next_identity.content_hash.to_hex()
+            ),
+            hash,
+        );
+        let forwarder = PeerRelayForwarder::new(
+            IdentityKeypair::Ed25519(entity_crypto::Keypair::from_seed(relay_seed)),
+            shared.content_store.clone(),
+            shared.pipeline.clone(),
+            Arc::new(MemoryConnector::new(registry.clone())),
+            local_pid.clone(),
+            entity_hash::HASH_ALGORITHM_SHA256,
+            shared.identity_hash,
+        );
+        if bound {
+            forwarder.bind_shared(&shared);
+        }
+
+        let inner = Entity::new(entity_types::TYPE_ENVELOPE, vec![0x80]).unwrap();
+        let forward = tokio::spawn(async move {
+            // The responder never answers authenticate; the outcome is not
+            // the subject, the bytes the dial sent are.
+            let _ = forwarder
+                .forward(ForwardCtx {
+                    destination: &next_pid,
+                    next_hop: &next_pid,
+                    is_terminal: false,
+                    ttl_hops: 3,
+                    onward_route: &[],
+                    expires_at: None,
+                    inner: &inner,
+                    handler_grant: None,
+                    carried_inbox: None,
+                })
+                .await;
+        });
+        let auth = tokio::time::timeout(std::time::Duration::from_secs(20), responder)
+            .await
+            .expect("the responder reads authenticate in time")
+            .expect("join");
+        forward.abort();
+        (auth, local_pid, next_identity)
+    }
+
+    fn grant_of(auth: &entity_entity::Envelope) -> Option<entity_hash::Hash> {
+        let params = auth
+            .included
+            .values()
+            .find(|e| e.entity_type == entity_types::TYPE_AUTHENTICATE)
+            .expect("authenticate params ride in included");
+        entity_protocol::AuthenticateData::from_entity(params)
+            .expect("the declaration decodes")
+            .grant
+    }
+
+    /// ⛔ **G-25r-4: the relay hop is a dial, and it sends `authenticate.grant`**
+    /// (core §4.4, *"a serving peer that dials sends `grant`"*; go `-25-s`:
+    /// the capability system has no exempt connections). Driven through the
+    /// real `forward`, so the row witnesses the forwarder's call site, not the
+    /// mint. The grant verifies as the relay's, for the hop, from
+    /// `authenticate`'s bytes alone (`minted_for`). **Mutation:** pass `None`
+    /// for `grant_from` in `forward` — no grant, and this goes red.
+    #[tokio::test]
+    async fn g25r4_a_relay_hop_s_dial_carries_the_relay_s_grant() {
+        let (auth, relay_pid, hop_identity) = the_authenticate_a_relay_hop_sends(true).await;
+        let token = grant_of(&auth).expect(
+            "core §4.4: the relay's next-hop dial is a dial, and sends `grant` — none carried",
+        );
+        let mut bundle = auth.included.clone();
+        bundle.insert(hop_identity.content_hash, hop_identity.clone());
+        assert!(
+            entity_protocol::minted_for(&token, &bundle, &relay_pid, &hop_identity.content_hash),
+            "the carried grant verifies as the relay's, for the hop"
+        );
+    }
+
+    /// Control: a forwarder never bound to its peer has nothing to mint from,
+    /// and its dial sends no `grant` — so the row above is the binding's.
+    #[tokio::test]
+    async fn an_unbound_forwarder_s_dial_sends_no_grant() {
+        let (auth, _, _) = the_authenticate_a_relay_hop_sends(false).await;
+        assert_eq!(grant_of(&auth), None);
     }
 }

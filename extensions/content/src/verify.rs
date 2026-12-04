@@ -187,6 +187,19 @@ pub fn blob_chunk_size(blob_entity: &Entity) -> Result<u64, VerifyError> {
         .ok_or_else(|| VerifyError::BadBlob("missing chunk_size".into()))
 }
 
+/// A blob's `chunking` (§2.1: `0` fixed-size, `1` FastCDC) — its author's
+/// claim about how it was made, as `chunk_size` is ([`blob_chunk_size`]).
+pub fn blob_chunking(blob_entity: &Entity) -> Result<u64, VerifyError> {
+    if blob_entity.entity_type != TYPE_CONTENT_BLOB {
+        return Err(VerifyError::NotABlob);
+    }
+    let v: Value = ciborium::from_reader(blob_entity.data.as_slice())
+        .map_err(|e| VerifyError::BadBlob(format!("cbor: {}", e)))?;
+    v.get("chunking")
+        .and_then(value_to_u64)
+        .ok_or_else(|| VerifyError::BadBlob("missing chunking".into()))
+}
+
 /// Decode a blob entity to `(total_size, chunk_hashes_in_order)`, reading the
 /// blob entity with `load`.
 async fn decode_blob_async(

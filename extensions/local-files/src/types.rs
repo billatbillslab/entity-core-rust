@@ -18,7 +18,13 @@ use entity_hash::Hash;
 /// from here rather than as a literal. The handler itself is native-only.
 pub const HANDLER_PATTERN: &str = "local/files";
 
+/// v1.5's file record. Since DOMAIN-LOCAL-FILES v1.6 DRAFT 4 §11a L-1 it is
+/// the shape of a `read` and `write` **result** only, and this handler never
+/// binds it. A replica still reads it, from a peer that has not built L-1.
 pub const TYPE_FILE: &str = "local/files/file";
+/// The record bound at every path under a mapped prefix (§11a L-1,
+/// APP-CONVENTION-FILES F-2). See [`AppFileData`].
+pub const TYPE_APP_FILE: &str = "app/files/file";
 pub const TYPE_DIRECTORY: &str = "local/files/directory";
 pub const TYPE_DIRECTORY_ENTRY: &str = "local/files/directory/entry";
 pub const TYPE_DELETED: &str = "local/files/deleted";
@@ -72,6 +78,62 @@ impl FileData {
             written: optional_bool(&v, "written")?.unwrap_or(false),
         })
     }
+}
+
+/// APP-CONVENTION-FILES F-2 — the file record bound at a path: its bytes, and
+/// nothing a disk observed. The name is the last segment of the path, so there
+/// is no `path`. `media_type` is present only where a writer declared one,
+/// never an extension guess. `modified_at` is the writer's time, which an
+/// indexing bridge takes from the disk once, when it indexes new bytes (F-3
+/// holds it after that). The disk's own observations stay in the stat cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppFileData {
+    pub content: Hash,
+    pub size: u64,
+    pub media_type: Option<String>,
+    pub modified_at: Option<u64>,
+}
+
+impl AppFileData {
+    pub fn to_entity(&self) -> Result<Entity, String> {
+        let mut entries: Vec<(Value, Value)> = Vec::with_capacity(4);
+        entries.push((text("content"), hash_to_record(&self.content)));
+        entries.push((text("size"), Value::Integer(self.size.into())));
+        if let Some(ref mt) = self.media_type {
+            entries.push((text("media_type"), text(mt.clone())));
+        }
+        if let Some(m) = self.modified_at {
+            entries.push((text("modified_at"), Value::Integer(m.into())));
+        }
+        let data = to_ecf(&Value::Map(entries));
+        Entity::new(TYPE_APP_FILE, data).map_err(|e| e.to_string())
+    }
+
+    /// Decode an `app/files/file`. The type is checked first (F-8), and a
+    /// missing or mistyped `content` or `size` is an error, never a default.
+    pub fn from_entity(e: &Entity) -> Result<Self, String> {
+        let v = decode_record(e, TYPE_APP_FILE)?;
+        Ok(AppFileData {
+            content: decode_hash_record(required(&v, "content")?)?,
+            size: required_u64(&v, "size")?,
+            media_type: optional_text(&v, "media_type")?,
+            modified_at: optional_u64(&v, "modified_at")?,
+        })
+    }
+}
+
+/// The blob a bound file record names, and its `size`: an `app/files/file`,
+/// or v1.5's `local/files/file` from a peer that has not built L-1. `None`
+/// for any other type (F-8), a record that does not decode, or a zero hash.
+pub fn file_record_content(e: &Entity) -> Option<(Hash, u64)> {
+    let (content, size) = match e.entity_type.as_str() {
+        TYPE_APP_FILE => AppFileData::from_entity(e)
+            .map(|d| (d.content, d.size))
+            .ok()?,
+        TYPE_FILE => FileData::from_entity(e).map(|d| (d.content, d.size)).ok()?,
+        _ => return None,
+    };
+    (!content.is_zero()).then_some((content, size))
 }
 
 /// §2.2 — directory listing.

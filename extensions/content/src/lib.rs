@@ -25,7 +25,7 @@ pub mod miss_hook;
 pub mod verify;
 
 pub use chunker::{
-    create_blob_fastcdc, create_blob_fastcdc_stream, create_blob_fixed, ChunkerError,
+    blob_hash_of, create_blob_fastcdc, create_blob_fastcdc_stream, create_blob_fixed, ChunkerError,
     FastCdcChunker,
 };
 pub use closure::{at_peer, ensure_closure, EnsureClosureError, GET_BATCH_SIZE};
@@ -35,6 +35,6 @@ pub use handler::{
 };
 pub use miss_hook::{MissOutcome, MissResolver};
 pub use verify::{
-    blob_chunk_hashes_async, blob_chunk_size, blob_entity_chunk_hashes, reassemble_async,
-    reassemble_stream_async, verify_content_async, VerifyError,
+    blob_chunk_hashes_async, blob_chunk_size, blob_chunking, blob_entity_chunk_hashes,
+    reassemble_async, reassemble_stream_async, verify_content_async, VerifyError,
 };

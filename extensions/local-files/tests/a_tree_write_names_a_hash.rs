@@ -36,7 +36,9 @@ use entity_ecf::{cbor_map, text};
 use entity_entity::Entity;
 use entity_handler::{Handler, HandlerContext};
 use entity_hash::Hash;
-use entity_local_files::{start_reverse_write, FileData, LocalFilesHandler, RootConfigData};
+use entity_local_files::{
+    start_reverse_write, AppFileData, FileData, LocalFilesHandler, RootConfigData,
+};
 use entity_store::{
     ContentStore, ExecutionContext, LocationIndex, MemoryContentStore, MemoryLocationIndex,
     NotifyingLocationIndex, TreeChangeEvent, WritePipeline,
@@ -96,6 +98,7 @@ const BEFORE: &[u8] = b"what the disk held before the write";
 
 struct Rig {
     peer: String,
+    files: Arc<LocalFilesHandler>,
     granter: Entity,
     cs: Arc<dyn ContentStore>,
     pipeline: Arc<NotifyingLocationIndex>,
@@ -135,11 +138,12 @@ impl Rig {
             )
             .await
             .expect("add_root");
-        start_reverse_write(files, rx);
+        start_reverse_write(files.clone(), rx);
         let tree = TreeHandler::new(cs.clone(), pipeline.clone(), peer.clone());
         let content = SystemContentHandler::new(&peer, cs.clone()).with_pipeline(pipeline.clone());
         Rig {
             peer,
+            files,
             granter,
             cs,
             pipeline,
@@ -248,7 +252,18 @@ impl Rig {
         size: usize,
         supplied: &[(Hash, Entity)],
     ) {
-        let doc = file_entity(file, blob, size);
+        self.put_record(caller, file, file_entity(file, blob, size), supplied)
+            .await
+    }
+
+    /// [`Rig::put`] of the file record `doc`, whichever shape it is.
+    async fn put_record(
+        &self,
+        caller: &CapabilityToken,
+        file: &str,
+        doc: Entity,
+        supplied: &[(Hash, Entity)],
+    ) {
         let doc_data: Value = ciborium::from_reader(doc.data.as_slice()).unwrap();
         let params = Entity::new(
             "system/tree/put-params",
@@ -541,4 +556,250 @@ async fn a_blob_the_writer_supplied_or_may_read_is_written() {
     rig.put(&rig.caller(&[]), "bound.bin", blob, raw.len(), &[])
         .await;
     rig.lands("bound.bin", &raw).await;
+}
+
+/// **The record a peer binds since L-1 reaches the disk too** (§11a L-1, F-2).
+/// Every row above puts v1.5's `local/files/file`, which a peer that has not
+/// built L-1 still binds; this one puts F-2's `app/files/file`.
+///
+/// **Mutation:** make `file_record_content` answer `None` for
+/// `TYPE_APP_FILE` — the bytes never land and this goes red.
+#[tokio::test]
+async fn an_app_files_file_record_is_written_to_disk() {
+    let rig = Rig::new().await;
+    let raw = payload(0x5EED_00A1);
+    let (blob, all) = blob_of(&raw).await;
+    let supplied: Vec<(Hash, Entity)> = all.iter().map(|e| (e.content_hash, e.clone())).collect();
+    let doc = AppFileData {
+        content: blob,
+        size: raw.len() as u64,
+        media_type: None,
+        modified_at: Some(1_700_000_000_000),
+    }
+    .to_entity()
+    .unwrap();
+    rig.plant("app.bin");
+    rig.put_record(&rig.caller(&[]), "app.bin", doc, &supplied)
+        .await;
+    rig.lands("app.bin", &raw).await;
+}
+
+// ---------------------------------------------------------------------------
+// The chunk-size proposal (`entity-system-architecture`
+// `PROPOSAL-A-CHUNK-SIZE-IS-THE-SENDER-S-CLAIM-A-CHUNKER-REFUSES-WHAT-IT-CANNOT-COMPUTE-AND-A-RECOMPUTE-THAT-CANNOT-RUN-ANSWERS-DIFFERS`,
+// DRAFT 1) at the reverse write's §5.5 circuit breaker: a blob's `chunking`
+// and `chunk_size` are its author's claim, and the recompute that reads them
+// answers *differs* whenever it cannot chunk at them (C3), at the blob's own
+// `chunking` (C4), storing nothing.
+// ---------------------------------------------------------------------------
+
+/// A blob over the chunks of `all` (from [`blob_of`]) that CLAIMS `chunking`
+/// and `chunk_size`. Reassembly reads only the chunk list (CONTENT §3.3), so
+/// it reassembles to the same bytes whatever it claims.
+fn claiming(all: &[Entity], total: usize, chunking: u64, chunk_size: u64) -> Entity {
+    let (_, chunks) = entity_content::blob_entity_chunk_hashes(&all[0]).unwrap();
+    Entity::new(
+        entity_types::TYPE_CONTENT_BLOB,
+        entity_ecf::to_ecf(&cbor_map! {
+            "total_size" => Value::Integer((total as u64).into()),
+            "chunk_size" => Value::Integer(chunk_size.into()),
+            "chunking" => Value::Integer(chunking.into()),
+            "chunks" => Value::Array(chunks.iter().map(|h| Value::Bytes(h.to_bytes())).collect()),
+        }),
+    )
+    .unwrap()
+}
+
+fn supplied_with(blob: &Entity, all: &[Entity]) -> Vec<(Hash, Entity)> {
+    std::iter::once(blob.clone())
+        .chain(all[1..].iter().cloned())
+        .map(|e| (e.content_hash, e))
+        .collect()
+}
+
+/// ⛔ **CS-3: a blob of different bytes claiming a size no chunker can run at
+/// is WRITTEN.** The file holds B; the remote binds B′ claiming FastCDC at 0,
+/// 1, 2 and 3 (below C1's domain) and at `2^62` (above it). The recompute
+/// cannot run, so it answers *differs*, and the person's file gets B′. This is
+/// the row that fails quietly: py dropped the write here (CS-3), with the peer
+/// up and the file stale.
+#[tokio::test]
+async fn cs_3_a_size_the_recompute_cannot_chunk_at_answers_differs_and_the_write_lands() {
+    let rig = Rig::new().await;
+    for (i, size) in [0u64, 1, 2, 3, 1 << 62].into_iter().enumerate() {
+        let file = format!("cs3-{i}.bin");
+        rig.plant(&file);
+        let raw = payload(0xC5_3000 + i as u64);
+        let (_, all) = blob_of(&raw).await;
+        let blob = claiming(
+            &all,
+            raw.len(),
+            entity_types::CONTENT_CHUNKING_FASTCDC,
+            size,
+        );
+        rig.put(
+            &rig.caller(&[]),
+            &file,
+            blob.content_hash,
+            raw.len(),
+            &supplied_with(&blob, &all),
+        )
+        .await;
+        rig.lands(&file, &raw).await;
+    }
+}
+
+/// CS-4 (control): the blob is of the file's OWN bytes, claiming size 0. The
+/// file holds B afterwards whether the handler writes or skips — *differs* can
+/// cost a write, never an edit.
+#[tokio::test]
+async fn cs_4_a_blob_of_the_file_s_own_bytes_claiming_size_zero_leaves_the_bytes() {
+    let rig = Rig::new().await;
+    let raw = payload(0xC5_4000);
+    std::fs::write(rig.tmp.path().join("cs4.bin"), &raw).unwrap();
+    let (_, all) = blob_of(&raw).await;
+    let blob = claiming(&all, raw.len(), entity_types::CONTENT_CHUNKING_FASTCDC, 0);
+    rig.put(
+        &rig.caller(&[]),
+        "cs4.bin",
+        blob.content_hash,
+        raw.len(),
+        &supplied_with(&blob, &all),
+    )
+    .await;
+    rig.barrier().await;
+    assert_eq!(rig.on_disk("cs4.bin").as_deref(), Some(raw.as_slice()));
+}
+
+/// ⛔ **CS-6 (C4): a FIXED-SIZE blob of the file's own bytes is SKIPPED.**
+///
+/// The recompute chunked with FastCDC whatever `chunking` said, so a fixed
+/// blob never matched and identical bytes were rewritten. The skip is seen as
+/// the file's inode: the reverse write replaces a file by rename, so a write
+/// gives it a new one.
+///
+/// **Mutation:** recompute with `CONTENT_CHUNKING_FASTCDC` in place of the
+/// blob's `chunking` in `current_disk_blob_hash` — the file is rewritten and
+/// this goes red.
+#[cfg(unix)]
+#[tokio::test]
+async fn cs_6_a_fixed_size_blob_of_the_file_s_own_bytes_is_skipped() {
+    use std::os::unix::fs::MetadataExt;
+    let rig = Rig::new().await;
+    let raw = payload(0xC5_6000);
+    let path = rig.tmp.path().join("cs6.bin");
+    std::fs::write(&path, &raw).unwrap();
+    let before = std::fs::metadata(&path).unwrap().ino();
+
+    let scratch: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+    let h =
+        entity_content::create_blob_fixed(&scratch, &raw, CONTENT_MIN_CHUNK_SIZE as usize).unwrap();
+    let blob = scratch.load(&h).await.unwrap().unwrap();
+    let (_, chunks) = entity_content::blob_entity_chunk_hashes(&blob).unwrap();
+    let mut supplied = vec![(h, blob)];
+    for c in chunks {
+        supplied.push((c, scratch.load(&c).await.unwrap().unwrap()));
+    }
+    rig.put(&rig.caller(&[]), "cs6.bin", h, raw.len(), &supplied)
+        .await;
+    rig.barrier().await;
+    assert_eq!(rig.on_disk("cs6.bin").as_deref(), Some(raw.as_slice()));
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().ino(),
+        before,
+        "C4: a fixed-size blob of the file's own bytes matches when the recompute \
+         chunks at the blob's `chunking` — the file was rewritten instead"
+    );
+}
+
+/// ⛔ **CS-6 with the stat cache WARM** — go's row, which was red here while
+/// the cold row above was green. The file is saved through the handler's own
+/// `write`, so the cache holds its blob under the LOCAL default; the remote
+/// blob is the same bytes under fixed chunking. A cached hash that differs is
+/// *differs* only under the incoming blob's own chunking, so this is skipped.
+///
+/// **Mutation:** make `settled_differs` true for every differing hit in
+/// `reverse_write_file` — the file is rewritten and this goes red.
+#[cfg(unix)]
+#[tokio::test]
+async fn cs_6_a_warm_stat_cache_under_another_chunking_does_not_settle_differs() {
+    use std::os::unix::fs::MetadataExt;
+    let rig = Rig::new().await;
+    let raw = payload(0xC5_6001);
+    let params = Entity::new(
+        "local/files/write-request",
+        entity_ecf::to_ecf(&cbor_map! { "bytes" => Value::Bytes(raw.clone()) }),
+    )
+    .unwrap();
+    let ctx = HandlerContext::builder(params.clone(), params)
+        .pattern(format!("/{}/local/files", rig.peer))
+        .operation("write")
+        .resource_target(ResourceTarget {
+            targets: vec!["local/files/shared/cs6w.bin".to_string()],
+            exclude: vec![],
+        })
+        .build();
+    assert_eq!(
+        rig.files.handle(&ctx).await.unwrap().status,
+        200,
+        "fixture: the save"
+    );
+    let path = rig.tmp.path().join("cs6w.bin");
+    // The save's own tree write reaches the reverse write first; let it pass.
+    rig.barrier().await;
+    let before = std::fs::metadata(&path).unwrap().ino();
+
+    let scratch: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+    let h =
+        entity_content::create_blob_fixed(&scratch, &raw, CONTENT_MIN_CHUNK_SIZE as usize).unwrap();
+    let blob = scratch.load(&h).await.unwrap().unwrap();
+    let (_, chunks) = entity_content::blob_entity_chunk_hashes(&blob).unwrap();
+    let mut supplied = vec![(h, blob)];
+    for c in chunks {
+        supplied.push((c, scratch.load(&c).await.unwrap().unwrap()));
+    }
+    rig.put(&rig.caller(&[]), "cs6w.bin", h, raw.len(), &supplied)
+        .await;
+    rig.barrier().await;
+    assert_eq!(rig.on_disk("cs6w.bin").as_deref(), Some(raw.as_slice()));
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().ino(),
+        before,
+        "C4: a cached blob of the same bytes under the local default was read as a change, \
+         and the file was rewritten"
+    );
+}
+
+/// ⛔ **The recompute STORES NOTHING.** A remote blob claiming FastCDC at 4 —
+/// inside C1's domain — made this peer chunk the local file at 4 and persist
+/// every chunk, a few bytes each: one remote entity, a store grown by the
+/// file's size in tiny entities. The first chunk that recompute would cut must
+/// not be in the store afterwards.
+#[tokio::test]
+async fn the_circuit_breaker_recompute_hashes_and_stores_no_chunk() {
+    let rig = Rig::new().await;
+    let on_disk = payload(0xC5_7000);
+    std::fs::write(rig.tmp.path().join("tiny.bin"), &on_disk).unwrap();
+    let scratch: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+    let at_4 = create_blob_fastcdc(&scratch, &on_disk, 4).unwrap();
+    let (_, tiny_chunks) =
+        entity_content::blob_entity_chunk_hashes(&scratch.load(&at_4).await.unwrap().unwrap())
+            .unwrap();
+
+    let raw = payload(0xC5_7001);
+    let (_, all) = blob_of(&raw).await;
+    let blob = claiming(&all, raw.len(), entity_types::CONTENT_CHUNKING_FASTCDC, 4);
+    rig.put(
+        &rig.caller(&[]),
+        "tiny.bin",
+        blob.content_hash,
+        raw.len(),
+        &supplied_with(&blob, &all),
+    )
+    .await;
+    rig.lands("tiny.bin", &raw).await;
+    assert!(
+        rig.cs.load(&tiny_chunks[0]).await.unwrap().is_none(),
+        "the circuit breaker's recompute persisted a chunk of the local file"
+    );
 }

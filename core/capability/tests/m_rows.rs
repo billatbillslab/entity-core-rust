@@ -26,6 +26,7 @@ const P: &str = "2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe";
 /// `PeerId::from_public_key(&[0x22; 32])` — a peer other than P.
 const Q: &str = "2K65KvwBGvMDsRmByBz5Y8RGaTGptacSR5ourZKjqrcAyf";
 
+#[derive(Clone)]
 struct Row {
     id: &'static str,
     include: String,
@@ -177,6 +178,21 @@ fn m_rust_1_a_universal_target_overlaps_a_peer_wildcard_exclude() {
         r.admit,
         "{}: include `/*` exclude `/*/secret/*`, target `/*`",
         r.id
+    );
+    // ⛔ **The admitted half** (`CORE-OVERLAP-ROOT-WILDCARD`, -M Amendment 1,
+    // `0.8.3.36`): the same target with the caller excluding `/*/secret/*` is
+    // admitted. A refusal row alone passes under a check that refuses `/*`
+    // outright, which is the over-enforcement direction of the same ruling.
+    let admitted_half = Row {
+        caller_exclude: Some("/*/secret/*".into()),
+        admit: true,
+        ..r.clone()
+    };
+    assert_eq!(
+        admitted(&admitted_half),
+        admitted_half.admit,
+        "CORE-OVERLAP-ROOT-WILDCARD: include `/*` exclude `/*/secret/*`, target `/*` \
+         with caller exclude `/*/secret/*` is admitted"
     );
     // Control: a target the exclude does not reach is still admitted.
     let control = Row {

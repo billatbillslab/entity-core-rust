@@ -205,7 +205,9 @@ pub use role::{
 // Each `push` is `#[cfg(feature = ...)]`-gated, so the lint's `vec![..]`
 // literal cannot express this — the set is decided at compile time per
 // feature subset.
-#[allow(clippy::vec_init_then_push)]
+// …and a build with none of those features pushes nothing, so the `mut` is
+// unused there (the wasm worker proxy's build).
+#[allow(clippy::vec_init_then_push, unused_mut)]
 pub fn installed_extensions() -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
     #[cfg(feature = "attestation")]

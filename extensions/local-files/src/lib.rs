@@ -32,6 +32,8 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod atomic;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod bound;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod config;
 pub mod domain_types;
 #[cfg(not(target_arch = "wasm32"))]
@@ -59,8 +61,9 @@ pub use handler::LocalFilesHandler;
 #[cfg(not(target_arch = "wasm32"))]
 pub use reverse::start_reverse_write;
 pub use types::{
-    decode_hash_record, value_to_u64, DeletedData, DirectoryData, DirectoryEntryData, FileData,
-    RootConfigData, WatchRequestData, WatcherConfigData, WriteRequestData, HANDLER_PATTERN,
-    TYPE_DELETED, TYPE_DIRECTORY, TYPE_DIRECTORY_ENTRY, TYPE_FILE, TYPE_ROOT_CONFIG,
-    TYPE_WATCHER_CONFIG, TYPE_WATCH_REQUEST, TYPE_WRITE_REQUEST,
+    decode_hash_record, file_record_content, value_to_u64, AppFileData, DeletedData, DirectoryData,
+    DirectoryEntryData, FileData, RootConfigData, WatchRequestData, WatcherConfigData,
+    WriteRequestData, HANDLER_PATTERN, TYPE_APP_FILE, TYPE_DELETED, TYPE_DIRECTORY,
+    TYPE_DIRECTORY_ENTRY, TYPE_FILE, TYPE_ROOT_CONFIG, TYPE_WATCHER_CONFIG, TYPE_WATCH_REQUEST,
+    TYPE_WRITE_REQUEST,
 };

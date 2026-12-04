@@ -199,6 +199,16 @@ from here.** Memory is where a finding waits while it is still only prose.
 the scan is *"is there a successor"*, not *"is there anything new"* — and a successor can be
 addressed to somebody else, which is why `cc:` traffic is read too.
 
+- **A successor can be cut WHILE YOU BUILD — three in one afternoon** (2026-11-25). go's `-25-t`
+  asked G-25t-1 (refuse a `dispatch_capability` granted to the installer, CONTINUATION §4.2 (iii)), and
+  we built it with its row. go's `-25-v` then held it (`-H` DRAFT 7 H9 admits the installer's own
+  token), arch `-25-k` ruled for H9, go `-25-w` withdrew G-25t-1, and arch `-25-m` stopped `-H` and every
+  new ask outright. The re-scan before the measurement found the hold. go's row text said *"HELD"*
+  before we had read the packet. **Nothing reached `dev`**: the build stayed uncommitted and was dropped,
+  and the relay-hop work from the same round was parked on `hold/relay-hop-g-25r-4`. ⚠ **Candidate,
+  bit once:** a seat can send a packet in the middle of your build. Do not commit a build that answers
+  a same-day ask until a re-scan shows no successor.
+
 ## A routed item is a delta against the sibling's tree
 
 - **A routing's work item is a delta against the *sibling's* tree — recompute it against yours

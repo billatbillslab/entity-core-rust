@@ -1472,6 +1472,31 @@ pub fn verify_capability_chain_structure(
     included: &BTreeMap<Hash, Entity>,
     local: &LocalPeer<'_>,
 ) -> Result<IssuanceStep, ProtocolError> {
+    chain_structure(capability_hash, included, local, ClockReads::Verifier)
+}
+
+/// Whose clock the chain's structure step may read (`-A`, post-`0.8.3.37`).
+///
+/// ⛔ **At a SENDER, no structure check reads the clock** (`-A` A2): the
+/// future-dated `created_at` refusal and §5.7's `now + S` bound on `child_ttl`
+/// are the target's, on arrival, against the clock that counts. A sender whose
+/// clock runs behind the target's refused a link the target accepts — `-I`'s
+/// defect class. What the bytes fix is kept (A1), `max_delegation_ttl`
+/// included, measured unclamped from the link's own `created_at`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClockReads {
+    /// This peer verifies a credential presented to it: every check runs.
+    Verifier,
+    /// This peer presents a credential the target minted ([`minted_for`]).
+    Sender,
+}
+
+fn chain_structure(
+    capability_hash: &Hash,
+    included: &BTreeMap<Hash, Entity>,
+    local: &LocalPeer<'_>,
+    clock_reads: ClockReads,
+) -> Result<IssuanceStep, ProtocolError> {
     let local_peer_id = local.peer_id;
     // -K DRAFT 3: the root's record step, owed once root trust has named a
     // root this peer signed. Nothing is owed until it does.
@@ -1582,8 +1607,9 @@ pub fn verify_capability_chain_structure(
     // G-1): it is step 3, and scope runs before it. What stays here is the
     // future-dating refusal, which is a **structural** property of the link —
     // it is about who chose the clock, not about what time it is now.
+    // ⚠ **Not at a sender** (`-A` A2): the target refuses it on arrival.
     let clocks = entity_capability::Clocks::now();
-    for (_entity, fields) in chain.iter() {
+    for (_entity, fields) in chain.iter().filter(|_| clock_reads == ClockReads::Verifier) {
         // ⛔ **S-8 / §5.7 — a FUTURE-DATED link is refused `[MUST]`.**
         //
         // §5.7 measured a delegated lifetime against a `created_at` the
@@ -1880,11 +1906,23 @@ pub fn verify_capability_chain_structure(
                     // / max_delegation_ttl against this direct child. `depth`
                     // is the child's leaf-distance index `i`, matching the
                     // spec's `check_delegation_caveats(parent, current, i)`.
-                    if !entity_capability::check_delegation_caveats(
-                        &parent_token,
-                        &child_token,
-                        i as u64,
-                    ) {
+                    // ⚠ At a sender, `max_delegation_ttl` is measured from the
+                    // link's own `created_at`, unclamped (`-A` A1/A2).
+                    let caveats_hold = match clock_reads {
+                        ClockReads::Verifier => entity_capability::check_delegation_caveats(
+                            &parent_token,
+                            &child_token,
+                            i as u64,
+                        ),
+                        ClockReads::Sender => {
+                            entity_capability::check_delegation_caveats_as_sender(
+                                &parent_token,
+                                &child_token,
+                                i as u64,
+                            )
+                        }
+                    };
+                    if !caveats_hold {
                         return Err(ProtocolError::CapabilityInvalid(
                             "delegation caveat violated".into(),
                         ));
@@ -2103,7 +2141,9 @@ pub fn verify_capability_chain_structure(
 ///
 /// ⚠ **No clock, no markers, no record.** Validity, revocation and the -K
 /// issuance record are the target's, judged on arrival (`-I` §7); a caller
-/// that reads them here judges an input it may not hold.
+/// that reads them here judges an input it may not hold. **The structure step
+/// reads no clock either** (`-A`): no future-dating refusal, and
+/// `max_delegation_ttl` measured unclamped ([`ClockReads::Sender`]).
 ///
 /// ⚠ **Every `system/peer` in `bundle` deriving to `target_peer` is a
 /// candidate** (F160: a selection above the verify is the denial a sender
@@ -2139,10 +2179,11 @@ pub fn minted_for(
         candidates.push(Hash::zero());
     }
     if !candidates.iter().any(|identity| {
-        verify_capability_chain_structure(
+        chain_structure(
             capability_hash,
             bundle,
             &LocalPeer::new(target_peer, *identity, Issuance::TheFramePeers),
+            ClockReads::Sender,
         )
         .is_ok()
     }) {

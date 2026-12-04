@@ -24,10 +24,9 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 
 use crate::config::{file_skipped, matches_exclude, RootMapping};
-use crate::types::FileData;
+use crate::types::AppFileData;
 
-/// v3.6 §3.5 — 1 MiB default per A2 cutover (was 4 MiB in v3.5).
-const DEFAULT_CHUNK_SIZE: usize = 1024 * 1024;
+use crate::operations::DEFAULT_CHUNK_SIZE;
 
 #[derive(Debug, Error)]
 pub enum WatcherError {
@@ -406,20 +405,20 @@ async fn flush_scoped(
 enum FlushAction {
     /// The file is provably gone: unbind it, then forget its cached state.
     Unbind { qualified: String, fs_path: PathBuf },
-    /// The file's entity is stored: bind it, then record the post-ingest
-    /// state so the next event for this path (and the reverse-write that
-    /// follows from the tree-change emit) hits the stat-cache fast path.
-    Bind {
+    /// The file's blob is stored: bind its record unless the bytes are the
+    /// ones already bound (L-2), then record the post-ingest state so the
+    /// next event for this path (and the reverse-write that follows from the
+    /// tree-change emit) hits the stat-cache fast path.
+    Index {
         qualified: String,
-        hash: entity_hash::Hash,
         fs_path: PathBuf,
         metadata: Box<std::fs::Metadata>,
-        blob_hash: entity_hash::Hash,
+        record: AppFileData,
     },
 }
 
 /// Drain `pending` and decide what each event does to the tree. Stores the
-/// blobs and file entities; binds nothing.
+/// blobs; binds nothing.
 fn plan_flush(
     root: &RootMapping,
     pending: &Arc<Mutex<HashMap<PathBuf, FsEvent>>>,
@@ -527,42 +526,25 @@ fn plan_flush(
                 continue;
             }
         };
+        // L-1: F-2's record. Nobody declared a media type for a file found on
+        // a disk; the disk's time is the writer's, taken when the bytes are
+        // new — and they are new only if L-2 says so, in the applier.
         let modified_at = metadata
             .modified()
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as u64);
-        let media_type = mime_guess::from_path(&fs_path)
-            .first()
-            .map(|m| m.essence_str().to_string());
-        let file_data = FileData {
-            path: relative.clone(),
-            size: metadata.len(),
-            modified_at,
+        let record = AppFileData {
             content: blob_hash,
-            media_type,
-            written: false,
+            size: raw.len() as u64,
+            media_type: None,
+            modified_at,
         };
-        let file_entity = match file_data.to_entity() {
-            Ok(e) => e,
-            Err(e) => {
-                tracing::warn!(error = %e, "watcher build file entity failed");
-                continue;
-            }
-        };
-        let hash = match content_store.put(file_entity) {
-            Ok(h) => h,
-            Err(e) => {
-                tracing::warn!(error = %e, "watcher put file entity failed");
-                continue;
-            }
-        };
-        actions.push(FlushAction::Bind {
+        actions.push(FlushAction::Index {
             qualified,
-            hash,
             fs_path,
             metadata: Box::new(metadata),
-            blob_hash,
+            record,
         });
     }
     actions
@@ -589,18 +571,43 @@ async fn flush_pending_async(
                     tracing::warn!(path = %qualified, "local-files watcher: unbind refused; the binding stays")
                 }
             },
-            FlushAction::Bind {
+            FlushAction::Index {
                 qualified,
-                hash,
                 fs_path,
                 metadata,
-                blob_hash,
-            } => match writes.bind(&qualified, hash).await {
-                Ok(()) => stat_cache.record(&fs_path, &metadata, blob_hash),
-                Err(_) => {
-                    tracing::warn!(path = %qualified, "local-files watcher: bind refused; the next event retries")
+                record,
+            } => {
+                if let Some(bound) = crate::bound::unchanged(
+                    writes.pipeline.as_ref(),
+                    content_store.as_ref(),
+                    &qualified,
+                    &fs_path,
+                    record.content,
+                    crate::bound::LOCAL_DEFAULT,
+                )
+                .await
+                {
+                    stat_cache.record(&fs_path, &metadata, bound);
+                    continue;
                 }
-            },
+                let hash = match record.to_entity().map(|e| content_store.put(e)) {
+                    Ok(Ok(h)) => h,
+                    Ok(Err(e)) => {
+                        tracing::warn!(error = %e, "watcher put file record failed");
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "watcher build file record failed");
+                        continue;
+                    }
+                };
+                match writes.bind(&qualified, hash).await {
+                    Ok(()) => stat_cache.record(&fs_path, &metadata, record.content),
+                    Err(_) => {
+                        tracing::warn!(path = %qualified, "local-files watcher: bind refused; the next event retries")
+                    }
+                }
+            }
         }
     }
 }
@@ -681,6 +688,79 @@ mod tests {
             probe.unscoped(),
             Vec::<String>::new(),
             "a watcher flush bound outside any scope"
+        );
+    }
+
+    /// ⛔ **L-1 and L-2 on the watcher's road** (§11a; F-2, F-3). A flush
+    /// binds an `app/files/file` with no guessed `media_type`; a second flush
+    /// of the same bytes, under a new disk time and a COLD stat cache (so the
+    /// fast path cannot answer for it, as after a restart or a reverse
+    /// write's racy miss), rebinds nothing. Control: changed bytes rebind.
+    #[tokio::test]
+    async fn a_flush_of_the_bytes_already_bound_rebinds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let pid = "2KE7KzyoN21YiJyRe2ys7KidHQ4AEo3kjHpvEtHr3LgZsT";
+        let cs: Arc<dyn entity_store::ContentStore> =
+            Arc::new(entity_store::MemoryContentStore::new());
+        let li: Arc<dyn entity_store::LocationIndex> =
+            Arc::new(entity_store::MemoryLocationIndex::new());
+        let writes = crate::writes::TreeWrites {
+            pipeline: Arc::new(entity_store::Unhooked::new(li.clone())),
+        };
+        let mapping = crate::config::RootMapping {
+            name: "l2".into(),
+            prefix: "local/files/l2/".into(),
+            fs_root: root.clone(),
+            read_only: false,
+            exclude: vec![],
+            include: vec![],
+            publish_descriptors: false,
+        };
+        let file = root.join("notes.md");
+        let qualified = format!("/{pid}/local/files/l2/notes.md");
+        let flush = async || {
+            let pending = Arc::new(Mutex::new(HashMap::from([(
+                file.clone(),
+                FsEvent::Updated,
+            )])));
+            let cold = Arc::new(crate::stat_cache::StatCache::new());
+            flush_pending_async(&mapping, &pending, &cs, &writes, pid, &cold).await;
+            li.get(&qualified).expect("the flush bound the file")
+        };
+        let set_mtime = |secs: u64| {
+            std::fs::File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+                .unwrap();
+        };
+
+        std::fs::write(&file, b"# the same bytes\n").unwrap();
+        set_mtime(1_700_000_000);
+        let first = flush().await;
+        let record = cs.load(&first).await.unwrap().unwrap();
+        let decoded = crate::types::AppFileData::from_entity(&record)
+            .expect("L-1: the flush bound an app/files/file");
+        assert_eq!(
+            decoded.media_type, None,
+            "F-2: a guessed media type was bound"
+        );
+        assert_eq!(decoded.modified_at, Some(1_700_000_000_000));
+
+        set_mtime(1_700_000_100);
+        assert_eq!(
+            flush().await,
+            first,
+            "L-2: a flush of unchanged bytes rebound the path"
+        );
+
+        std::fs::write(&file, b"# changed bytes\n").unwrap();
+        assert_ne!(
+            flush().await,
+            first,
+            "control: a flush of changed bytes rebinds"
         );
     }
 
