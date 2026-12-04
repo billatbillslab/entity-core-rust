@@ -722,6 +722,7 @@ mod tests {
         };
         let cap = |resources: Vec<String>| entity_capability::CapabilityToken {
             grants: vec![entity_capability::GrantEntry {
+                readable: true,
                 handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
                 resources: entity_capability::PathScope::new(resources),
                 operations: entity_capability::IdScope::new(vec!["get".into()]),

@@ -1,0 +1,444 @@
+//! ⭐ **The status-code vocabulary is FROZEN, and widening it is a deliberate
+//! act `[MUST]` (§3.3's Default-code force, `0.8.2.7`; `X-10`).**
+//!
+//! §3.3: *"An undefined spelling is non-conformant, and it falls back to that
+//! status's default."* So every `code` this tree puts on the wire owes a
+//! definition in a specification — core's §3.3 enumerations, or the code table
+//! of the extension that raises it. Nothing in `make test`, `make clippy` or
+//! `make features` asks that question, and `validate-complete.sh` cannot: a
+//! refusal nobody drives carries whatever spelling the handler happened to
+//! choose, and go's gate only sees the ones its vectors reach.
+//!
+//! ⛔ **This is why `0.8.3.25` found four undefined spellings here** — `401
+//! unauthenticated`, `409 already_registered`, `429 capacity_exhausted` and
+//! `409 branch_exists` — **every one of them shipped, green, for months.**
+//! Three had a *defined* code sitting unused beside them (`authentication_failed`,
+//! `path_exists`, `rate_limited`); the fourth had no allocation at all, and
+//! still does (routed to arch). `entity-core-go` emitted seven of the same
+//! class and `entity-core-py` five, so this is a cohort-wide blind spot rather
+//! than one tree's sloppiness — which is the argument for a gate rather than a
+//! review habit.
+//!
+//! **How this test works, and what it does NOT claim.** It freezes the SET of
+//! spellings. It does **not** verify that each one has a spec home — doing that
+//! for all 179 is owed work, named in `docs/agents/memory/CONFORMANCE-GATES.md`.
+//! What it buys is that the set cannot GROW or change by accident: adding a
+//! refusal with a new spelling fails here, and the author must then come to
+//! this list and, in the same edit, satisfy themselves the code is defined
+//! somewhere. **The check moves the question from "did anyone think to ask" to
+//! "the build asked."**
+//!
+//! ⚠ **Deleting a code from the list is as much a decision as adding one.** The
+//! equality assertion is two-sided on purpose: a code that disappears means a
+//! refusal path was removed or its spelling changed, and either is worth a
+//! sentence in the commit message.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+/// Spellings this tree has emitted and MUST NOT emit again — each one defined
+/// in no specification, each replaced by the defined code beside it.
+///
+/// Kept separate from the frozen set because a regression here is a different
+/// event from a widening: it means somebody reintroduced a spelling we removed
+/// on evidence, and the message should say so rather than reading as
+/// "the list needs updating".
+const RETIRED: &[(&str, &str)] = &[
+    ("unauthenticated", "§3.3's 401 default is `authentication_failed` (§5.2a)"),
+    ("already_registered", "§3.3's 409 row defines `path_exists`"),
+    ("capacity_exhausted", "§3.3's 429 default is `rate_limited`; EXTENSION-SIGNALING §8.2 uses it"),
+    ("branch_exists", "no spec allocates a branch code; §3.3's 409 default is `conflict`"),
+    ("invalid_peer_pattern", "§4.7 forbids minting it — a synonym of `invalid_request` (P-8)"),
+    ("unknown_operation", "§3.3's 501 row: a synonym of `unsupported_operation` and MUST NOT be emitted (0.8.2.6)"),
+    ("http_status", "defined nowhere; the status decides (`not_found` / `service_unavailable`)"),
+    ("read_body", "defined nowhere; §3.3's 503 default is `service_unavailable`"),
+    ("network_error", "EXTENSION-SUBSTITUTE uses it in prose but its §3.2 owned-codes list omits it — routed; interim is the 503 default"),
+];
+
+/// Every `code` spelling reachable from a refusal site in this workspace.
+///
+/// ⚠ **Sorted, and regenerate it by running this test** — the failure message
+/// prints the current set in paste-ready form.
+const FROZEN: &[&str] = &[
+    "access_denied",
+    "active_branch",
+    "advertise_encode_failed",
+    "already_decided",
+    "ambiguous_input",
+    "ambiguous_parent",
+    "ambiguous_resource",
+    "assignee_excluded",
+    "assigner_authority_insufficient",
+    "attestation_not_indexed",
+    "authentication_failed",
+    "backend_error",
+    "base_not_a_version",
+    "base_not_found",
+    "bind_already_exists",
+    "bind_invalid_name",
+    "binding_cert_not_found",
+    "binding_cert_wrong_kind",
+    "binding_controller_not_live",
+    "binding_missing_agent_cert",
+    "binding_missing_handle_cert",
+    "bounds_exceeded",
+    "branch_not_found",
+    "bucket_full",
+    "candidate_write_failed",
+    "cap_issuance_failed",
+    "capability_denied",
+    "cert_invalid",
+    "cert_not_found",
+    "chain_to_quorum_not_found",
+    "chain_unreachable",
+    "checkout_denied_under_auto_version",
+    "compromise_recovery_rejected",
+    "conflict",
+    "connection_already_established",
+    "connection_failed",
+    "connection_sequence_error",
+    "content_store_requires_type_scope",
+    "controller_invalid",
+    "decode_entity",
+    "delegate_excluded",
+    "delegator_does_not_hold_role",
+    "delegator_must_be_local_peer",
+    "deliver_token_insufficient",
+    "embedded_cap_unauthorized",
+    "embedded_no_path",
+    "embedded_supersede",
+    "embedded_target_no_revocation_path",
+    "empty_query",
+    "encode_failed",
+    "endpoint_decode",
+    "entity_not_found",
+    "entry_decode",
+    "expired_on_arrival",
+    "forbidden_pattern",
+    "handler_expression_missing",
+    "handler_not_found",
+    "hash_mismatch",
+    "https_required",
+    "incompatible_hash_format",
+    "inner_store_failed",
+    "internal_error",
+    "invalid_action",
+    "invalid_assign_request",
+    "invalid_continuation",
+    "invalid_delegate_request",
+    "invalid_deliver_token",
+    "invalid_entity",
+    "invalid_envelope",
+    "invalid_expression",
+    "invalid_kind",
+    "invalid_manifest",
+    "invalid_mode",
+    "invalid_nonce",
+    "invalid_params",
+    "invalid_parent",
+    "invalid_path",
+    "invalid_prefix",
+    "invalid_request",
+    "invalid_resource_path",
+    "invalid_scope",
+    "invalid_strategy",
+    "invalid_threshold",
+    "invalid_transform_args",
+    "io_error",
+    "join_error",
+    "join_requires_slot_path",
+    "kind_mismatch",
+    "linkage_decode_failed",
+    "malformed_resource",
+    "manifest_pattern_mismatch",
+    "message_too_large",
+    "missing_author",
+    "missing_caller_capability",
+    "missing_contact_id",
+    "missing_deliver_token",
+    "missing_dispatch_capability",
+    "missing_function",
+    "missing_input",
+    "missing_mode",
+    "missing_target_cert",
+    "name_taken",
+    "namespace_invalid",
+    "no_authorization_path",
+    "no_conflict",
+    "no_head",
+    "no_inbox_relay",
+    "no_live_controller",
+    "no_local_state",
+    "no_parent",
+    "no_parent_cap",
+    "no_route",
+    "no_transport_source",
+    "non_canonical_ecf",
+    "not_entitled",
+    "not_found",
+    "not_in_history",
+    "not_registered",
+    "not_subscription_owner",
+    "not_suspended",
+    "parent_decode_failed",
+    "parent_not_found",
+    "path_exists",
+    "path_required",
+    "payload_too_large",
+    "payload_unauthorized",
+    "permission_denied",
+    "policy_rejected",
+    "previous_not_found",
+    "publish_only_for_agents",
+    "put_by_mismatch",
+    "quorum_not_found",
+    "rate_limited",
+    "reentry_dispatch_failed",
+    "rehash",
+    "remote_fetch_failed",
+    "replay",
+    "resolved_not_found",
+    "resource_target_mismatch",
+    "result_encode_failed",
+    "role_decode_failed",
+    "role_not_found",
+    "role_path_mismatch",
+    "scope_exceeds_authority",
+    "scope_exceeds_delegator_authority",
+    "scope_must_be_literal",
+    "sensitive_path",
+    "service_unavailable",
+    "sig_encode_failed",
+    "signature_path_conflict",
+    "signer_set_failed",
+    "snapshot_not_found",
+    "stale_expected_hash",
+    "stale_request",
+    "storage_error",
+    "storage_full",
+    "store_entry_encode_failed",
+    "store_failed",
+    "subscription_not_found",
+    "tag_exists",
+    "tag_not_found",
+    "target_not_found",
+    "token_derivation_failed",
+    "ttl_exhausted",
+    "type_not_authorized",
+    "type_not_found",
+    "unexpected_slot",
+    "unknown_backend",
+    "unknown_policy_mode",
+    "unknown_profile_ref",
+    "unknown_transform_op",
+    "unsupported_content_hash_format",
+    "unsupported_key_type",
+    "unsupported_mode",
+    "unsupported_operation",
+    "verify_failed",
+    "watcher_error",
+    "wrong_entry_type",
+    "wrong_substitute_type",
+];
+
+/// `error_entity("code", ..)`, `bad_request("code", ..)` and
+/// `STATUS_X, "code"` — the three shapes this tree spells a refusal in, plus
+/// the `CODE_*` constants the signaling and relay extensions route through.
+///
+/// ⚠ **The constant indirection is not optional to follow.** `entity-core-go`
+/// searched for literal spellings and reported `capacity_exhausted` as
+/// "not settled", because ours reaches the wire through
+/// `signaling::CODE_CAPACITY_EXHAUSTED` — a scanner that reads only literals
+/// returns clean on a tree that emits the code.
+fn scan() -> (BTreeSet<String>, usize) {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..");
+    let mut files = Vec::new();
+    for dir in ["core", "extensions", "cmd", "bindings"] {
+        collect_rs(&root.join(dir), &mut files);
+    }
+    assert!(
+        files.len() > 100,
+        "the scan found only {} .rs files — it has stopped looking at the tree, and a          scanner that finds nothing reports clean",
+        files.len()
+    );
+
+    let sources: Vec<String> = files
+        .iter()
+        .map(|p| std::fs::read_to_string(p).unwrap_or_default())
+        .collect();
+
+    // `const CODE_X: &str = "y";` — resolved first, because a call site may
+    // reference a constant defined in another crate.
+    let mut consts: Vec<(String, String)> = Vec::new();
+    for s in &sources {
+        for (idx, _) in s.match_indices("const CODE_") {
+            let rest = &s[idx + "const ".len()..];
+            let Some(colon) = rest.find(':') else {
+                continue;
+            };
+            let name = rest[..colon].trim().to_string();
+            let Some(eq) = rest.find('=') else { continue };
+            let after = &rest[eq + 1..];
+            if let Some(code) = first_string_literal(after, 40) {
+                consts.push((name, code));
+            }
+        }
+    }
+
+    let mut codes = BTreeSet::new();
+    let mut sites = 0usize;
+    for s in &sources {
+        for (needle, skip) in [
+            ("error_entity(", "error_entity(".len()),
+            ("bad_request(", "bad_request(".len()),
+        ] {
+            for (idx, _) in s.match_indices(needle) {
+                let after = &s[idx + skip..];
+                if let Some(code) = first_arg_code(after, &consts) {
+                    codes.insert(code);
+                    sites += 1;
+                }
+            }
+        }
+        // `STATUS_X,` followed by the code — the `build_error_response` and
+        // `HandlerResult::error` shapes.
+        for (idx, _) in s.match_indices("STATUS_") {
+            let after = &s[idx..];
+            let Some(comma) = after.find(',') else {
+                continue;
+            };
+            if after[..comma].contains(|c: char| !(c.is_ascii_uppercase() || c == '_')) {
+                continue;
+            }
+            if let Some(code) = first_arg_code(&after[comma + 1..], &consts) {
+                codes.insert(code);
+                sites += 1;
+            }
+        }
+    }
+    (codes, sites)
+}
+
+/// The next argument, as a code: a bare `"lowercase_literal"` or a `CODE_*`
+/// identifier resolved through the constant table. Comment lines are skipped —
+/// this repo puts the reasoning for a code immediately above it, so requiring
+/// the literal to be adjacent would miss exactly the best-documented sites.
+fn first_arg_code(after: &str, consts: &[(String, String)]) -> Option<String> {
+    let mut rest = after;
+    loop {
+        let trimmed = rest.trim_start();
+        if let Some(tail) = trimmed.strip_prefix("//") {
+            let nl = tail.find('\n')?;
+            rest = &tail[nl..];
+            continue;
+        }
+        if let Some(tail) = trimmed.strip_prefix('"') {
+            let end = tail.find('"')?;
+            let lit = &tail[..end];
+            return is_code_shaped(lit).then(|| lit.to_string());
+        }
+        if trimmed.starts_with("CODE_") {
+            let end = trimmed
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(trimmed.len());
+            let name = &trimmed[..end];
+            return consts
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.clone());
+        }
+        return None;
+    }
+}
+
+/// ⚠ **`window` is a CHARACTER budget, not a byte slice.** Slicing by a byte
+/// count panics the moment a comment in the window holds a non-ASCII character,
+/// and this tree's comments are full of `§`, `⛔` and `⚠` — the first run of
+/// this test died exactly there.
+fn first_string_literal(s: &str, window: usize) -> Option<String> {
+    let w: String = s.chars().take(window).collect();
+    let start = w.find('"')? + 1;
+    let end = w[start..].find('"')? + start;
+    let lit = &w[start..end];
+    is_code_shaped(lit).then(|| lit.to_string())
+}
+
+fn is_code_shaped(s: &str) -> bool {
+    !s.is_empty()
+        && s.starts_with(|c: char| c.is_ascii_lowercase())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b == b'_' || b.is_ascii_digit())
+}
+
+fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if p.file_name().is_some_and(|n| n == "target") {
+                continue;
+            }
+            collect_rs(&p, out);
+        } else if p.extension().is_some_and(|x| x == "rs") {
+            // ⚠ **Not this file.** Its own documentation quotes the shapes it
+            // matches (`error_entity("code", ..)`), so a scanner that reads
+            // itself reports a code the tree does not emit — which it did, on
+            // the first run, and the failure reads exactly like a real one.
+            if p.file_name()
+                .is_some_and(|n| n == "status_code_vocabulary.rs")
+            {
+                continue;
+            }
+            out.push(p);
+        }
+    }
+}
+
+#[test]
+fn no_refusal_emits_a_status_code_spelling_outside_the_frozen_set() {
+    let (found, sites) = scan();
+
+    // The floor. A scan that silently matches nothing prints byte-identically
+    // to a clean one, so the count is asserted rather than trusted.
+    assert!(
+        sites >= 500,
+        "the scanner matched only {sites} refusal sites where it used to match 683 — the          extraction has drifted away from how this tree spells a refusal, and a gate that          finds nothing reports clean. Fix the scanner before touching the list."
+    );
+
+    let frozen: BTreeSet<String> = FROZEN.iter().map(|s| s.to_string()).collect();
+
+    for (retired, why) in RETIRED {
+        assert!(
+            !found.contains(*retired),
+            "`{retired}` is back on the wire. It was removed on evidence, not taste:              {why}. This is a regression, not a list that needs updating."
+        );
+    }
+
+    let added: Vec<_> = found.difference(&frozen).collect();
+    let removed: Vec<_> = frozen.difference(&found).collect();
+    if added.is_empty() && removed.is_empty() {
+        return;
+    }
+
+    let paste = found
+        .iter()
+        .map(|c| format!("    \"{c}\","))
+        .collect::<Vec<_>>()
+        .join("\n");
+    panic!(
+        "the status-code vocabulary moved.
+
+  NEW: {added:?}
+  GONE: {removed:?}
+
+         For each NEW spelling, find its home in a specification BEFORE adding it here —          core §3.3's enumerations for a core condition, or the raising extension's own          code table. If it has no home, it is non-conformant (§3.3's Default-code force)          and the fix is the status's default code, not this list. For each GONE spelling,          say in the commit message which refusal path changed.
+
+         Paste-ready replacement for FROZEN:
+{paste}
+"
+    );
+}

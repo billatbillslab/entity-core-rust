@@ -133,6 +133,7 @@ struct Arm {
 fn arm(expect: bool, why: &'static str) -> Arm {
     Arm {
         grant: GrantEntry {
+            readable: true,
             handlers: wide(),
             resources: wide(),
             operations: IdScope::all(),

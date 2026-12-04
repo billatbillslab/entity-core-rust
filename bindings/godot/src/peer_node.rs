@@ -4531,6 +4531,7 @@ fn parse_grant_entries(grants: &VarArray) -> Result<Vec<entity_capability::Grant
         }
         let peers = dict_get_str_array(&dict, "peers").map(IdScope::new);
         out.push(GrantEntry {
+            readable: true,
             handlers: PathScope::new(handlers),
             resources: PathScope::new(resources),
             operations: IdScope::new(operations),

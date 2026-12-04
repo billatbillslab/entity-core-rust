@@ -1545,6 +1545,7 @@ fn mint_delivery_grant(
 
     let token = CapabilityToken {
         grants: vec![GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["system/inbox".into()]),
             resources: PathScope::new(vec![deliver_uri.into()]),
             operations: IdScope::new(vec!["receive".into()]),

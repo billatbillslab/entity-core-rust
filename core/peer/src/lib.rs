@@ -3239,10 +3239,17 @@ fn write_seed_policy_entry(
     if location_index.get(&path).is_some() {
         return Ok(());
     }
+    // Refuses an unreadable grant (§5.2 `grant_readable`, 0.8.3.24). A seed
+    // policy is a stored CEILING every later mint is bounded by, so writing a
+    // normalized version of a grant nobody signed is the worst place for it.
     let arr: Vec<entity_ecf::Value> = grants
         .iter()
         .map(entity_capability::encode_grant_entry)
-        .collect();
+        .collect::<Result<_, _>>()
+        // `BuildError` and not a new variant: `PeerError` is matched
+        // exhaustively downstream, so adding one is a breaking change
+        // (AGENTS.md), and this site is bootstrap-time by construction.
+        .map_err(|e: entity_capability::CapabilityError| PeerError::BuildError(e.to_string()))?;
     // ECF sorts map keys; the read path is key-agnostic. `grants` + `peer_pattern`
     // match the `system/capability/policy-entry` type definition.
     let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
@@ -4697,6 +4704,7 @@ mod tests {
         // The deputy's grant: everything, but only over `app/*`.
         let deputy_grant = CapabilityToken {
             grants: vec![GrantEntry {
+                readable: true,
                 handlers: PathScope::new(vec!["*".into()]),
                 resources: PathScope::new(vec!["app/*".into()]),
                 operations: IdScope::new(vec!["*".into()]),
@@ -5360,6 +5368,7 @@ mod tests {
             None,
             None,
             connection::DispatchCeiling::Handler(Some(Box::new(token(vec![GrantEntry {
+                readable: true,
                 handlers: PathScope::all(),
                 resources: PathScope::new(vec!["app/*".into()]),
                 operations: IdScope::all(),
@@ -7356,6 +7365,7 @@ mod tests {
             vec![(
                 "default".to_string(),
                 vec![GrantEntry {
+                    readable: true,
                     handlers: PathScope::new(vec!["*".into()]),
                     resources: PathScope::new(vec!["*".into()]),
                     operations: IdScope::new(vec!["*".into()]),
@@ -7549,6 +7559,7 @@ mod tests {
             .with_seed_policy(vec![(
                 "default".to_string(),
                 vec![GrantEntry {
+                    readable: true,
                     handlers: PathScope::new(vec!["system/continuation".into()]),
                     resources: PathScope::new(vec!["*".into()]),
                     operations: IdScope::new(vec!["resume".into(), "abandon".into()]),
@@ -7761,6 +7772,7 @@ mod tests {
             vec![(
                 "default".to_string(),
                 vec![GrantEntry {
+                    readable: true,
                     handlers: PathScope::new(vec!["*".into()]),
                     resources: PathScope::new(vec!["*".into()]),
                     operations: IdScope::new(vec!["*".into()]),
@@ -7998,6 +8010,7 @@ mod tests {
             vec![(
                 "default".to_string(),
                 vec![GrantEntry {
+                    readable: true,
                     handlers: PathScope::new(vec!["*".into()]),
                     resources: PathScope::new(vec!["*".into()]),
                     operations: IdScope::new(vec!["*".into()]),
@@ -9398,6 +9411,7 @@ mod tests {
         fn assembled() -> Vec<entity_capability::GrantEntry> {
             let mut grants = entity_capability::default_connection_grants();
             grants.push(entity_capability::GrantEntry {
+                readable: true,
                 handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
                 resources: entity_capability::PathScope::new(vec![]),
                 operations: entity_capability::IdScope::new(vec!["list".into()]),
@@ -9818,9 +9832,113 @@ mod tests {
         );
     }
 
-    /// §1.4 / §6.5 step 3 (PD-1h) — an inbound EXECUTE whose HANDLER URI names
-    /// a peer that is not us is refused `400 invalid_request` at
-    /// canonicalization, before handler resolution.
+    /// ⭐ **`C-13` / `X-2` — the address is read before `verify_request` on an
+    /// ESTABLISHED connection `[MUST]`.** Each frame below fails **both** the
+    /// address and verification, and the address is what must answer.
+    ///
+    /// ⛔ **The test one function down cannot see this, and that is the point.**
+    /// It presents a *verifiable* frame — a real cap with `peers: ["*"]` — so
+    /// verification passes and the gate is reached under either order. Every
+    /// row it has is green with the gate below `verify_request` and green with
+    /// it above. **A check that exercises a gate does not necessarily exercise
+    /// its POSITION**, and the position is what `X-2` rules on.
+    ///
+    /// Under the old order these three answered `401 authentication_failed`,
+    /// `401`, and `401` — go measured the first two plus the invalid-path row
+    /// red against us (`established_*_address_first`). Each names a remedy
+    /// (authenticate, obtain authority) that cannot make the request succeed at
+    /// *any* authentication state, because the address is wrong.
+    ///
+    /// **A bare connect-shaped EXECUTE is the vehicle**: no `author`, no
+    /// `capability`, so `verify_request` refuses it `401` for a missing author
+    /// — the cheapest frame that is independently refusable. go's rows use a
+    /// bad signature and an unreadable grant; the property under test is which
+    /// gate answers first, and all three inputs share it.
+    ///
+    /// **Mutation (move the gate back below `verify_request`): all three rows
+    /// go red at `401`.** The fourth row is the control — a well-formed LOCAL
+    /// address on the same bare shape must still be `401`, or the gate is
+    /// over-firing and these rows would pass for a peer that 400s everything.
+    #[tokio::test]
+    async fn the_address_is_refused_before_verification_on_an_established_connection() {
+        let peer = PeerBuilder::new()
+            .keypair(Keypair::from_seed([0xc1; 32]))
+            .build()
+            .unwrap();
+        let shared = peer.shared();
+        let local_pid = shared.peer_id.as_str().to_string();
+        let foreign = Keypair::from_seed([0xc2; 32]).peer_id().to_string();
+
+        // A peer-id-shaped first segment in a form §1.5 does not admit — the
+        // invalid-path row. `is_peer_id` accepts it on shape, §1.5 refuses the
+        // form, so it is `invalid_path` and not `invalid_request`.
+        let non_canonical = entity_crypto::legacy_sha256_peer_id_fixture(
+            &Keypair::from_seed([0xc3; 32]).public_key_bytes(),
+        )
+        .as_str()
+        .to_string();
+
+        let probe = |uri: String| {
+            let shared = shared.clone();
+            async move {
+                let params = entity_entity::Entity::new(
+                    entity_types::TYPE_TREE_GET_REQ,
+                    entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![])),
+                )
+                .expect("params");
+                let root =
+                    entity_protocol::build_connect_execute_at(&uri, "c13-probe", "get", &params)
+                        .expect("a bare EXECUTE at an arbitrary uri");
+                let resp =
+                    connection::dispatch_request(&entity_entity::Envelope::new(root), shared, None)
+                        .await;
+                let parsed =
+                    entity_protocol::parse_execute_response(&resp).expect("response parses");
+                let value: entity_ecf::Value = ciborium::from_reader(parsed.result.data.as_slice())
+                    .unwrap_or(entity_ecf::Value::Null);
+                let code = value
+                    .as_map()
+                    .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("code")))
+                    .and_then(|(_, v)| v.as_text())
+                    .unwrap_or_default()
+                    .to_string();
+                (parsed.status, code)
+            }
+        };
+
+        for uri in [
+            format!("entity://{foreign}/system/tree"),
+            format!("/{foreign}/system/tree"),
+        ] {
+            assert_eq!(
+                probe(uri.clone()).await,
+                (400, "invalid_request".to_string()),
+                "{uri}: a foreign namespace that ALSO fails verification is answered on \
+                 the address (§6.5's gate, ahead of verify_request — X-2), never `401`"
+            );
+        }
+
+        assert_eq!(
+            probe(format!("/{non_canonical}/system/tree")).await,
+            (400, "invalid_path".to_string()),
+            "a first segment in a form §1.5 does not admit is `invalid_path`, and it is \
+             still decided before verification"
+        );
+
+        // The control: same unverifiable shape, a well-formed LOCAL address.
+        // The address gate passes it through and verification refuses it.
+        assert_eq!(
+            probe(format!("/{local_pid}/system/tree")).await,
+            (401, "authentication_failed".to_string()),
+            "a well-formed local address on the same bare shape MUST still reach \
+             verification and fail there — without this row the three above pass for a \
+             peer that answers 400 to everything"
+        );
+    }
+
+    /// §1.4 / §6.5's address gate (PD-1h) — an inbound EXECUTE whose HANDLER
+    /// URI names a peer that is not us is refused `400 invalid_request` as an
+    /// address, before handler resolution.
     ///
     /// **The control is the whole test.** A bare "foreign uri → 400" assertion
     /// is satisfied by a peer that 400s the frame for any reason at all, so each
@@ -9880,6 +9998,7 @@ mod tests {
         // anything narrower on `peers`, Dimension 4 would deny the foreign row
         // on its own and the gate would be untestable through this path.
         let open = vec![entity_capability::GrantEntry {
+            readable: true,
             handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
             resources: entity_capability::PathScope::new(vec!["/*/*".into()]),
             operations: entity_capability::IdScope::new(vec!["get".into()]),
@@ -11471,6 +11590,7 @@ mod tests {
     #[tokio::test]
     async fn test_advertisement_filter_drops_unserved_entries_from_the_assembly() {
         let served = entity_capability::GrantEntry {
+            readable: true,
             handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
             resources: entity_capability::PathScope::new(vec![]),
             operations: entity_capability::IdScope::new(vec!["list".into()]),
@@ -11479,6 +11599,7 @@ mod tests {
             allowances: None,
         };
         let unserved = entity_capability::GrantEntry {
+            readable: true,
             handlers: entity_capability::PathScope::new(vec!["app/echo".into()]),
             resources: entity_capability::PathScope::new(vec![]),
             operations: entity_capability::IdScope::new(vec!["invoke".into()]),
@@ -11669,6 +11790,7 @@ mod tests {
         responder.set_grant_resolver(std::sync::Arc::new(|_peer, _hash| {
             let mut grants = entity_capability::default_connection_grants();
             grants.push(entity_capability::GrantEntry {
+                readable: true,
                 handlers: entity_capability::PathScope::new(vec!["system/network".into()]),
                 resources: entity_capability::PathScope::new(vec![]),
                 operations: entity_capability::IdScope::new(vec![
@@ -14263,6 +14385,7 @@ mod tests {
         let role = RoleData {
             name: "operator".into(),
             grants: vec![GrantEntry {
+                readable: true,
                 handlers: PathScope::new(vec!["system/tree".into()]),
                 resources: PathScope::new(vec!["shared/{context}/*".into()]),
                 operations: IdScope::new(vec!["get".into(), "put".into()]),

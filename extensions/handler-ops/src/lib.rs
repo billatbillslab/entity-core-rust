@@ -177,7 +177,13 @@ impl HandlersHandler {
                     return Ok(HandlerResult::error(
                         STATUS_CONFLICT,
                         error_entity(
-                            "already_registered",
+                            // §3.3's 409 row defines `path_exists` and it is
+                            // exactly this condition — a handler is already
+                            // bound at the resolved path. `already_registered`
+                            // is defined in no specification (X-10), and the
+                            // defined more-specific code is preferred over the
+                            // 409 default `conflict`.
+                            "path_exists",
                             &format!("handler already registered at pattern: {}", pattern),
                         ),
                     ));
@@ -1077,7 +1083,7 @@ mod tests {
         let r2 = handler.handle(&ctx2).await.unwrap();
         assert_eq!(r2.status, STATUS_CONFLICT);
         let data = decode_data(&r2.result).unwrap();
-        assert_eq!(data_str(&data, "code"), Some("already_registered".into()));
+        assert_eq!(data_str(&data, "code"), Some("path_exists".into()));
     }
 
     #[tokio::test(flavor = "multi_thread")]

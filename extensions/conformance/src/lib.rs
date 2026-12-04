@@ -398,6 +398,7 @@ impl Handler for DispatchOutboundHandler {
     /// the very check the reentry arm exists to exercise.
     fn internal_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
         Some(vec![entity_capability::GrantEntry {
+            readable: true,
             handlers: entity_capability::PathScope::new(vec![PATTERN_ECHO.to_string()]),
             operations: entity_capability::IdScope::new(vec!["echo".to_string()]),
             resources: entity_capability::PathScope::new(vec![format!("/*/{}", PATTERN_ECHO)]),

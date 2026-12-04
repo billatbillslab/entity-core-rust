@@ -1162,6 +1162,7 @@ mod tests {
 
         // Grant with type_scope only allowing "app/user"
         let grant = entity_capability::GrantEntry {
+            readable: true,
             handlers: entity_capability::PathScope::new(vec!["*".into()]),
             resources: entity_capability::PathScope::new(vec!["*".into()]),
             operations: entity_capability::IdScope::new(vec!["*".into()]),
@@ -1340,6 +1341,7 @@ mod tests {
         put_entity(&cs, &li, &indexes, "secret/s", "app/user", "secret");
 
         let g1 = entity_capability::GrantEntry {
+            readable: true,
             handlers: entity_capability::PathScope::new(vec!["*".into()]),
             resources: entity_capability::PathScope::new(vec!["/test_peer/users/*".into()]),
             operations: entity_capability::IdScope::new(vec!["find".into(), "get".into()]),
@@ -1348,6 +1350,7 @@ mod tests {
             allowances: None,
         };
         let g2 = entity_capability::GrantEntry {
+            readable: true,
             handlers: entity_capability::PathScope::new(vec!["system/inbox".into()]),
             resources: entity_capability::PathScope::new(vec!["/test_peer/secret/*".into()]),
             operations: entity_capability::IdScope::new(vec!["receive".into()]),
@@ -1412,6 +1415,7 @@ mod tests {
         put_entity(&cs, &li, &indexes, "users/secret", "app/user", "secret");
 
         let grant_with_exclude = |exclude: Vec<String>| entity_capability::GrantEntry {
+            readable: true,
             handlers: entity_capability::PathScope::new(vec!["*".into()]),
             resources: entity_capability::PathScope::with_exclude(
                 vec!["/test_peer/users/*".into()],
@@ -1524,6 +1528,7 @@ mod tests {
         const RUNNING: &str = "/test_peer/system/query";
 
         let grant = |handlers: &str, ops: Vec<&str>| entity_capability::GrantEntry {
+            readable: true,
             handlers: entity_capability::PathScope::new(vec![handlers.into()]),
             resources: entity_capability::PathScope::new(vec!["/test_peer/users/*".into()]),
             operations: entity_capability::IdScope::new(
@@ -1603,6 +1608,7 @@ mod tests {
 
         // Grant with max_results: 3
         let grant = entity_capability::GrantEntry {
+            readable: true,
             handlers: entity_capability::PathScope::new(vec!["*".into()]),
             resources: entity_capability::PathScope::new(vec!["*".into()]),
             operations: entity_capability::IdScope::new(vec!["*".into()]),
@@ -1647,6 +1653,7 @@ mod tests {
 
         // Grant with content_store scope (allowance) but no type_scope → should be 403
         let grant = entity_capability::GrantEntry {
+            readable: true,
             handlers: entity_capability::PathScope::new(vec!["*".into()]),
             resources: entity_capability::PathScope::new(vec!["*".into()]),
             operations: entity_capability::IdScope::new(vec!["*".into()]),

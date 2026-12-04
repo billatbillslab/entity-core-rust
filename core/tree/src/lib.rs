@@ -3412,6 +3412,7 @@ mod tests {
         let allowed_prefix = format!("/{}/docs/", peer);
         let attempted_prefix = format!("/{}/secret/", peer);
         let grant = GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["system/tree".into()]),
             resources: PathScope::new(vec![allowed_prefix.clone()]),
             operations: IdScope::new(vec!["snapshot".into()]),
@@ -3504,6 +3505,7 @@ mod tests {
         let attempted_prefix = format!("/{}/secret/", peer);
         let cap = entity_capability::CapabilityToken {
             grants: vec![entity_capability::GrantEntry {
+                readable: true,
                 handlers: entity_capability::PathScope::new(vec![format!("/{}/system/tree", peer)]),
                 resources: entity_capability::PathScope::new(vec![format!("/{}/allowed/*", peer)]),
                 operations: entity_capability::IdScope::new(vec!["snapshot".into()]),
@@ -3547,6 +3549,7 @@ mod tests {
     fn prefix_cap_excluding_secret(peer: &str) -> entity_capability::CapabilityToken {
         entity_capability::CapabilityToken {
             grants: vec![entity_capability::GrantEntry {
+                readable: true,
                 handlers: entity_capability::PathScope::new(vec![format!("/{}/system/tree", peer)]),
                 resources: entity_capability::PathScope::with_exclude(
                     vec![format!("/{}/app/*", peer)],
@@ -3704,6 +3707,7 @@ mod tests {
         // passes on both paths below.
         let wide = entity_capability::CapabilityToken {
             grants: vec![entity_capability::GrantEntry {
+                readable: true,
                 handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
                 resources: entity_capability::PathScope::new(vec!["/*/*".into()]),
                 operations: entity_capability::IdScope::new(vec!["get".into()]),
@@ -3724,6 +3728,7 @@ mod tests {
         // BOUND: it is not signed, it has no granter, and it confers nothing —
         // it only ever intersects.
         let declared = vec![entity_capability::GrantEntry {
+            readable: true,
             handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
             resources: entity_capability::PathScope::new(vec![format!("/{}/app/*", peer)]),
             operations: entity_capability::IdScope::new(vec!["get".into()]),
@@ -4057,6 +4062,7 @@ mod tests {
         let grant_without_get =
             |ops: entity_capability::IdScope| entity_capability::CapabilityToken {
                 grants: vec![entity_capability::GrantEntry {
+                    readable: true,
                     handlers: entity_capability::PathScope::new(vec![format!(
                         "/{}/system/tree",
                         peer
@@ -4169,6 +4175,7 @@ mod tests {
         let cap = entity_capability::CapabilityToken {
             grants: vec![
                 entity_capability::GrantEntry {
+                    readable: true,
                     handlers: entity_capability::PathScope::new(vec![format!(
                         "/{}/system/tree",
                         peer
@@ -4180,6 +4187,7 @@ mod tests {
                     allowances: None,
                 },
                 entity_capability::GrantEntry {
+                    readable: true,
                     handlers: entity_capability::PathScope::new(vec![format!(
                         "/{}/system/tree",
                         peer
@@ -4852,18 +4860,53 @@ mod tests {
     /// defect in `entity-core-go`'s `merge_noncanonical_byte_fidelity`: the
     /// check's purpose is sound, its fixture was not.
     ///
-    /// ⚠ **`undefined` was chosen by MEASUREMENT.** Re-measured against
-    /// ciborium 0.2.2 under strict admission: non-minimal uints, non-minimal
-    /// bstr/tstr lengths, indefinite lengths and tags all still change under
-    /// the round trip — **and every one of them is now refused at the
-    /// boundary, so none is usable here.** Of the canonical candidates (a
-    /// float16, an integer vs an equal float, a `u64` past `i64::MAX`, a large
-    /// negative, mixed-major-type keys, `null`, `-0.0`, `NaN`, `Infinity`)
-    /// **all survive byte-for-byte** and would leave this row with no teeth.
-    /// `0xF7` is the one that is admissible *and* lossy: ciborium decodes it
-    /// and `to_ecf` writes back `0xF6`.
-    fn noncanonical_entity() -> Entity {
-        Entity::new("test/noncanon", vec![0xa1, 0x61, 0x76, 0xf7]).unwrap()
+    /// ⛔ **And `0.8.3.24` retired `undefined` too, which leaves this row with
+    /// NO teeth-bearing fixture — deliberately, and the reason is structural.**
+    /// `0xF7` was chosen by measurement as the one value that was admissible
+    /// *and* lossy (ciborium decodes it; `to_ecf` writes back `0xF6`). ECF 1.11
+    /// now refuses `undefined` and every unassigned simple value at the
+    /// boundary, so like the non-minimal `1` before it, this fixture can no
+    /// longer reach `handle_merge` — the row would go red with `400
+    /// non_canonical_ecf` instead of measuring anything. arch predicted exactly
+    /// this (*"`undefined` stops being a teeth-bearing fidelity fixture and
+    /// becomes a refusal vector — your `.23`-era fidelity checks need another
+    /// candidate"*), and the honest answer is that **there is no other
+    /// candidate.**
+    ///
+    /// ⚠ **Re-measured, not assumed.** Every remaining candidate — float16
+    /// `1.0` / `-0.0` / `NaN` / `Infinity`, a float64 past f32 range, a `u64`
+    /// past `i64::MAX`, a large negative, `null`, `true`, an empty bstr, a
+    /// nested empty map, correctly-ordered mixed-major-type keys — is **the
+    /// identity** through decode → `to_ecf`. The ones that are still lossy
+    /// (`undefined`, a non-shortest float32, out-of-order mixed-major keys) are
+    /// all **inadmissible** now.
+    ///
+    /// ⭐ **That emptiness is a property of the boundary, not a gap.** Canonical
+    /// ECF is a *unique* encoding, so a canonical encoder is the identity on
+    /// every canonical input — which is precisely what §10.3's
+    /// *re-encode-and-compare* detection rests on. Strict §1.11 admission
+    /// therefore subsumes what this fixture used to catch: for admissible bytes
+    /// a decode+re-encode **cannot** change them, so the M1/M2 mutations below
+    /// are no longer reachable defects rather than undetected ones.
+    ///
+    /// ⛔ **The coverage that moved needs a control saying when it moves back,
+    /// and `entity_wire`'s `an_admissible_frame_is_a_fixed_point_of_our_encoder`
+    /// is it.** If a codec bump or an ECF revision ever makes some admissible
+    /// value lossy again, the invariant becomes violable again with no fixture
+    /// here to catch it — that gate fires and names this comment. Without it,
+    /// "no fixture is possible" silently decays into "nobody checked."
+    ///
+    /// So the fixture is now canonical, and the row proves the merge **path**
+    /// carries bytes and bindings correctly. It is retained rather than deleted
+    /// because the path assertions (the binding names the source hash, the
+    /// target resolves, the hash is the source's) still hold teeth that the
+    /// shape-only `test_handler_extract_*` rows do not.
+    fn canonical_fidelity_entity() -> Entity {
+        // A float16 `1.0`: canonical ECF (shortest form preserving the value,
+        // ECF §4.1 Rule 4), admissible, and a value `make_entity` would not
+        // otherwise author — so the row still exercises a `data` shape the
+        // happy path does not produce.
+        Entity::new("test/noncanon", vec![0xa1, 0x61, 0x76, 0xf9, 0x3c, 0x00]).unwrap()
     }
 
     /// Wrap an extract result as `source_envelope` and build merge params —
@@ -4951,7 +4994,7 @@ mod tests {
     #[tokio::test]
     async fn merge_from_an_envelope_preserves_entity_bytes() {
         for (label, ent) in [
-            ("non-canonical", noncanonical_entity()),
+            ("float16 data", canonical_fidelity_entity()),
             ("canonical control", make_entity("test/canon", "a")),
         ] {
             let source = make_tree();

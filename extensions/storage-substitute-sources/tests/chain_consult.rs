@@ -66,6 +66,7 @@ fn token_with_grant(grant: GrantEntry) -> CapabilityToken {
 
 fn properly_scoped_consult_grant() -> GrantEntry {
     GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/substitute/sources".into()]),
         resources: PathScope::new(vec![]),
         operations: IdScope::new(vec!["consult".into()]),
@@ -109,6 +110,7 @@ async fn wrong_handler_grant_denies() {
     // This is the regression test for the prior "any-token" bug.
     let hook = build_hook();
     let grant = GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![]),
         operations: IdScope::new(vec!["consult".into()]),
@@ -132,6 +134,7 @@ async fn wrong_operation_grant_denies() {
     // grant on system/substitute/sources) must not permit "consult".
     let hook = build_hook();
     let grant = GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/substitute/sources".into()]),
         resources: PathScope::new(vec![]),
         operations: IdScope::new(vec!["get".into()]),
@@ -171,6 +174,7 @@ async fn resource_outside_grant_scope_denies() {
     // consult against /peer-A/ns/other must not match.
     let hook = build_hook();
     let grant = GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/substitute/sources".into()]),
         resources: PathScope::new(vec![format!("/{}/ns/permitted", LOCAL_PEER)]),
         operations: IdScope::new(vec!["consult".into()]),

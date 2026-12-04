@@ -68,6 +68,7 @@ fn wildcard_seed() -> Vec<(String, Vec<GrantEntry>)> {
     vec![(
         "default".to_string(),
         vec![GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["*".into()]),
             resources: PathScope::new(vec!["*".into()]),
             operations: IdScope::new(vec!["*".into()]),

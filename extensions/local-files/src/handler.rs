@@ -240,6 +240,7 @@ impl Handler for LocalFilesHandler {
         // system/content/descriptor/* (gated per-root by publish_descriptors).
         Some(vec![
             GrantEntry {
+                readable: true,
                 handlers: PathScope::new(vec!["system/tree".into()]),
                 resources: PathScope::new(vec!["local/files/*".into()]),
                 operations: IdScope::new(vec!["get".into(), "put".into()]),
@@ -248,6 +249,7 @@ impl Handler for LocalFilesHandler {
                 allowances: None,
             },
             GrantEntry {
+                readable: true,
                 handlers: PathScope::new(vec!["system/subscription".into()]),
                 resources: PathScope::new(vec!["local/files/*".into()]),
                 operations: IdScope::new(vec!["subscribe".into(), "unsubscribe".into()]),
@@ -256,6 +258,7 @@ impl Handler for LocalFilesHandler {
                 allowances: None,
             },
             GrantEntry {
+                readable: true,
                 handlers: PathScope::new(vec!["system/content".into()]),
                 resources: PathScope::new(vec!["system/content".into()]),
                 operations: IdScope::new(vec!["ingest".into(), "get".into()]),
@@ -264,6 +267,7 @@ impl Handler for LocalFilesHandler {
                 allowances: None,
             },
             GrantEntry {
+                readable: true,
                 handlers: PathScope::new(vec!["system/tree".into()]),
                 resources: PathScope::new(vec!["system/content/descriptor/*".into()]),
                 operations: IdScope::new(vec!["put".into()]),

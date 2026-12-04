@@ -2209,6 +2209,7 @@ async fn amendment5_cap_token_scope_is_drift_free_vs_check_permission() {
     // `/{pid}/system/content/public/*`.
     let allowed_path = format!("/{}/system/content/public/*", peer_id);
     let grant = GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".to_string()]),
         operations: IdScope::new(vec!["get".to_string()]),
         resources: PathScope::new(vec![allowed_path.clone()]),
@@ -2327,6 +2328,7 @@ async fn cap_token_content_face_honors_patterned_and_unmatchable_handler_exclude
 
     let cap_with_handlers = |handlers: PathScope| CapabilityToken {
         grants: vec![GrantEntry {
+            readable: true,
             handlers,
             operations: IdScope::new(vec!["get".to_string()]),
             resources: PathScope::new(vec![format!("/{}/system/content/public/*", peer_id)]),
@@ -2445,6 +2447,7 @@ async fn every_scope_predicate_surfaces_a_bare_foreign_peer_id() {
     server.publish_root(root).expect("publish root");
 
     let grant = GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".to_string()]),
         operations: IdScope::new(vec!["get".to_string()]),
         resources: PathScope::new(vec![format!("/{}/system/content/public/*", peer_id)]),

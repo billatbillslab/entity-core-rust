@@ -329,3 +329,52 @@ from here.** Memory is where a finding waits while it is still only prose.
   grace path or a tight harness budget — and the honest report says which runs
   were taken and that it is unresolved, **before** anyone quotes the `0F` beside
   it. Recorded in `ROUTING-2026-10-02-c` §3.6 rather than re-run until green.
+
+## The status-code vocabulary gate, the 179 homes still owed, and why a literal grep lies
+
+**Symptom.** A `code` with no definition in any specification ships green for months. Nothing in
+`make test` / `make clippy` / `make features` asks the question, and `validate-complete.sh`
+cannot: a refusal nobody drives carries whatever spelling the handler chose.
+
+§3.3's **Default-code force** (`0.8.2.7`, `0.8.2.9`): *"An undefined spelling is non-conformant,
+and it falls back to that status's default."* Four rows named no default until `X-10` pinned them
+— 401 `authentication_failed`, 409 `conflict`, 429 `rate_limited`, 503 `service_unavailable` — so
+at those statuses the fallback had nothing to fall back to. **We were emitting four undefined
+spellings; go seven, py five.** Cohort-wide blind spot, which is the argument for a gate rather
+than a review habit.
+
+**The gate:** `core/handler/tests/status_code_vocabulary.rs`. Freezes the **set** of spellings —
+**179 distinct across 683 refusal sites** — plus a `RETIRED` denylist of the nine removed on
+evidence, which fires with its own message so a regression does not read as *"the list needs
+updating"*. Any addition, removal or rename fails, and the author must find the code's spec home
+in the same edit.
+
+⚠ **It follows the `CODE_*` constant indirection, and that is the load-bearing part.** Our
+`capacity_exhausted` reached the wire through `signaling::CODE_CAPACITY_EXHAUSTED`, so
+`entity-core-go`'s literal-only search reported it **"not settled"** against a tree that emits it
+— a scanner that reads only string literals returns **clean** on the defect. Any code-hygiene
+sweep in this ecosystem owes the constant hop.
+
+⛔ **OWED, and the gate does not claim it: the 179 spec homes are unverified.** The check asserts
+the set cannot *move*; it does not assert each member is *defined*. Most are extension-domain
+codes whose homes are their own extensions' code tables. The sweep is a real piece of work and was
+offered to go and py as a three-way split, since each seat knows its own extensions best. **Until
+it is done, a green vocabulary gate means "nothing new slipped in", not "every code is
+conformant."**
+
+Two things the sweep will have to settle, both filed in `docs/SPEC-AMBIGUITIES.md` and routed as
+`ARCH-R2`/`ARCH-R3`:
+
+- **A code used normatively in prose and omitted from its own document's code table.**
+  `EXTENSION-SUBSTITUTE` §3.2 closes a list of four owned codes; `network_error` is in four other
+  passages of the same document, one as `502 network_error`, and in test vector `TV-CDN-PUB-1`.
+- ⛔ **`502` is in no §3.3 row.** The status set is `200 · 207 · 400 · 401 · 403 · 404 · 409 · 429
+  · 500 · 501 · 503`, so a refusal at 502 has **no default `code` to fall back to and no
+  conformant spelling available at all** — `X-10`'s defect one status over, in an extension. Four
+  sites in this tree emit it; three are left pending the ruling.
+
+⚠ **And a method note worth more than either verdict: a whole-word grep for a code that is also an
+ordinary English word returns prose.** `unauthenticated` hits ten spec files because §4.7 writes
+*"an unauthenticated `ping`"*; `network_error` hits two because it is genuinely defined. Both were
+reported as *"found in neither"*, so the hit count cannot have been read. **Grep for the code in a
+code position** — a table row, a backticked `status code` pair — not for the bare word.

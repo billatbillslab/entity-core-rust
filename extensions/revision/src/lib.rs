@@ -1223,7 +1223,18 @@ impl RevisionHandler {
                 if self.location_index.get(&branch_path).is_some() {
                     return Ok(error_result(
                         STATUS_CONFLICT,
-                        "branch_exists",
+                        // §3.3's 409 default `code` (X-10). `branch_exists` is
+                        // defined in no specification: `EXTENSION-REVISION`
+                        // defines `tag_exists` and allocates no branch code, so
+                        // there is nothing more-specific to prefer and the
+                        // default is the only conformant spelling.
+                        //
+                        // ⚠ **OPEN with arch, and `entity-core-go` emits the
+                        // same default for the same reason** (go's `-e` §0 line
+                        // 6). If arch allocates a branch code, this is where it
+                        // lands; converging on the default meanwhile keeps the
+                        // cohort reading one answer rather than three.
+                        "conflict",
                         &format!("branch '{}' already exists", branch_name),
                     ));
                 }

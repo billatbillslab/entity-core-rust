@@ -116,6 +116,7 @@ fn derive_peer_pin(public_key: &[u8], key_type: KeyType) -> PeerPin {
 fn build_root_cap(granter_home: &Hash, grantee_home: &Hash, active_format: u8) -> (String, Hash) {
     let token = CapabilityToken {
         grants: vec![GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec![]),
             resources: PathScope::new(vec!["system/validate/matrix/*".into()]),
             operations: IdScope::new(vec![]),

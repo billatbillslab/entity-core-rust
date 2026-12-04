@@ -169,6 +169,7 @@ mod tests {
     ) -> Entity {
         let token = CapabilityToken {
             grants: vec![GrantEntry {
+                readable: true,
                 handlers: PathScope::new(vec!["system/tree".into()]),
                 operations: crate::IdScope::new(vec!["put".into()]),
                 resources: PathScope::new(vec!["/peer_b/data/*".into()]),
@@ -206,6 +207,7 @@ mod tests {
         let conn_cap = root_cap(&b_kp, b_id.content_hash, inst_id.content_hash);
 
         let attenuated = vec![GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["system/tree".into()]),
             operations: crate::IdScope::new(vec!["put".into()]),
             resources: PathScope::new(vec!["/peer_b/data/shared/*".into()]),
@@ -282,6 +284,7 @@ mod tests {
         let inst_kp = Keypair::generate();
         let inst_id = inst_kp.peer_entity().unwrap();
         let g = vec![GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec![]),
             operations: crate::IdScope::new(vec!["put".into()]),
             resources: PathScope::new(vec![]),

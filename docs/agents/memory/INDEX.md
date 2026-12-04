@@ -47,6 +47,11 @@ date that earned them. That is provenance, not session narration.
 | a panic or `assert!` reachable from caller input | `PATHS-AND-VALIDATION.md` |
 | twenty fixtures suddenly refused after a validator change | `PATHS-AND-VALIDATION.md` |
 | a race that the in-process load test cannot reproduce | `CONCURRENCY-AND-STATE.md` → forced interleave, not `-race` |
+| a stack overflow / `SIGABRT` on a received frame | `PATHS-AND-VALIDATION.md` → two walkers over the same bytes, one depth bound |
+| a rule that is pinned to a constant but reached through a configurable default | `TESTING-AND-EVIDENCE.md` → a claim that holds by coincidence of a default |
+| a byte-fidelity row whose fixture just became inadmissible | `TESTING-AND-EVIDENCE.md` → strict admission can empty a fixture class |
+| a refusal that moved EARLIER than it used to and broke a sibling's check | `SPEC-RULINGS-AND-ROUTING.md` → a new clause transcribed into a boundary outranks the gates that ran first |
+| a reject you were told to turn into a marked/flagged state | `SPEC-RULINGS-AND-ROUTING.md` → the rejection was doing unnoticed work elsewhere |
 | a retry, reconnect or re-negotiation that works once and then never | `CONCURRENCY-AND-STATE.md` → residue is an input |
 | a 100×+ slowdown on put | `CONCURRENCY-AND-STATE.md` → hot paths |
 | green `make test` + green `make clippy` over a defect | `BUILD-AND-RUST.md` → the cfg matrix and the package set |
@@ -68,6 +73,14 @@ date that earned them. That is provenance, not session narration.
 | a green row you cannot make fail, on a detector | `TESTING-AND-EVIDENCE.md` → two defects cancelling; a detector owes a false-positive control |
 | a whole suite still green after you added a gate to the path it covers | `TESTING-AND-EVIDENCE.md` → a file of refusals cannot see a refusal that moved; add the positive control first |
 | sixty fixtures red after a context field was added | `AUTHORIZATION-AND-CAPABILITY.md` → a hand-built context declares a dispatch kind it never chose; name the kind, do not fill the field |
+| a grant void here and honoured at a sibling, on identical signed bytes | `WIRE-AND-ENCODING.md` → *"is this a peer-id"* reads §1.5's tables; *"must I verify it"* reads local support |
+| a path segment under an unimplemented key type admitted as addressable | `WIRE-AND-ENCODING.md` → `has_declared_form` is not *implemented*, and Reserved codes have declared forms |
+| a ruling that CONFIRMS an argument your comment already made | `WIRE-AND-ENCODING.md` → the reasoning beside a check is not the check; re-read the predicate |
+| a `pub fn` more permissive than the spec, with a green test over it | `TESTING-AND-EVIDENCE.md` → a deleted rule produces no task, so the tests keep it |
+| a gate reordered and the suite green in BOTH orders | `TESTING-AND-EVIDENCE.md` → to test an order the input must fail both gates |
+| one classifier, two codes, and nine green negative rows | `TESTING-AND-EVIDENCE.md` → a negative corpus can be biased toward the hidden branch |
+| a sibling reports a code "not found in any spec" and you emit it | `CONFORMANCE-GATES.md` → a literal grep misses the `CODE_*` constant hop, and English words return prose |
+| an error `code` at 401 / 409 / 429 / 503, or any status at 502 | `CONFORMANCE-GATES.md` → §3.3's Default-code force, and 502 is in no row |
 | a new authority added to a check, and every existing row still passes | `AUTHORIZATION-AND-CAPABILITY.md` → they all live in the cells where the two authorities agree |
 | "where does this ceiling / row-1 check belong?" | `AUTHORIZATION-AND-CAPABILITY.md` → a shared helper cannot decide the row; the three entitlement shapes that are not row 1 |
 | a standing capability refused with *granter unresolvable* | `AUTHORIZATION-AND-CAPABILITY.md` → a locally-armed authority has no envelope; the dispatcher owes the granter entity |

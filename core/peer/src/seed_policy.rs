@@ -154,6 +154,7 @@ pub fn parse_seed_policy(json: &str) -> Result<Vec<(String, Vec<GrantEntry>)>, P
                 }
             }
             grants.push(GrantEntry {
+                readable: true,
                 handlers: PathScope::with_exclude(g.handlers.include, g.handlers.exclude),
                 resources: PathScope::with_exclude(g.resources.include, g.resources.exclude),
                 operations: IdScope::with_exclude(g.operations.include, g.operations.exclude),

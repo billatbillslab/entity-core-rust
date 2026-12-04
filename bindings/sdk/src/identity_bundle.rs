@@ -585,6 +585,7 @@ async fn run_restore_from_bundle(
     use entity_capability::{encode_grant_entry, GrantEntry, IdScope, PathScope};
     use entity_handler::ExecuteOptions;
     let grants = [GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["*".into()]),
         resources: PathScope::new(vec!["*".into()]),
         operations: IdScope::new(vec!["*".into()]),
@@ -596,7 +597,16 @@ async fn run_restore_from_bundle(
     let params_data = entity_ecf::to_ecf(&Value::Map(vec![
         (
             entity_ecf::text("controller_grants"),
-            Value::Array(grants.iter().map(encode_grant_entry).collect()),
+            // Refuses an unreadable grant (§5.2 `grant_readable`, 0.8.3.24).
+            Value::Array(
+                grants
+                    .iter()
+                    .map(encode_grant_entry)
+                    .collect::<Result<_, _>>()
+                    .map_err(|e: entity_capability::CapabilityError| {
+                        SdkError::HandlerError(e.to_string())
+                    })?,
+            ),
         ),
         (
             entity_ecf::text("trusts_quorum"),

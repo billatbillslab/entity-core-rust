@@ -34,6 +34,7 @@ fn make_handler() -> (
 fn caller_cap_tree_get_all(local_pid: &str, identity_hash: Hash) -> CapabilityToken {
     CapabilityToken {
         grants: vec![GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["system/tree".into()]),
             resources: PathScope::new(vec![canonicalize("data/*", local_pid)]),
             operations: IdScope::new(vec!["get".into(), "put".into()]),
@@ -55,7 +56,8 @@ fn request_params(grants: &[GrantEntry]) -> Entity {
     let arr: Vec<entity_ecf::Value> = grants
         .iter()
         .map(entity_capability::encode_grant_entry)
-        .collect();
+        .collect::<Result<_, _>>()
+        .expect("test fixtures are readable grants");
     let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
         entity_ecf::text("grants"),
         entity_ecf::Value::Array(arr),
@@ -75,7 +77,8 @@ fn delegate_params(parent: Hash, grants: &[GrantEntry]) -> Entity {
     let arr: Vec<entity_ecf::Value> = grants
         .iter()
         .map(entity_capability::encode_grant_entry)
-        .collect();
+        .collect::<Result<_, _>>()
+        .expect("test fixtures are readable grants");
     let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
         (entity_ecf::text("grants"), entity_ecf::Value::Array(arr)),
         (
@@ -121,6 +124,7 @@ async fn request_returns_attenuated_grant_with_included_token() {
     let caller = caller_cap_tree_get_all(&pid, identity_hash);
 
     let req_grants = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![canonicalize("data/foo", &pid)]),
         operations: IdScope::new(vec!["get".into()]),
@@ -162,6 +166,7 @@ async fn request_rejects_scope_exceeding_caller() {
 
     // Asking for write on /other-peer/* is not covered by caller's tree:get/put on /pid/data/*
     let req_grants = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec!["/some-other-peer/secret/*".into()]),
         operations: IdScope::new(vec!["get".into()]),
@@ -187,6 +192,7 @@ async fn request_without_caller_capability_is_unauthenticated() {
     let ctx = make_ctx(
         "request",
         request_params(&[GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["system/tree".into()]),
             resources: PathScope::new(vec!["data/*".into()]),
             operations: IdScope::new(vec!["get".into()]),
@@ -216,6 +222,7 @@ async fn delegate_attenuates_caller_held_parent() {
     let (handler, _kp, identity_hash, pid, store) = make_handler();
     let caller = caller_cap_tree_self(&pid, identity_hash);
     let req_grants = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![canonicalize("data/foo", &pid)]),
         operations: IdScope::new(vec!["get".into()]),
@@ -287,6 +294,7 @@ async fn delegate_rejects_remote_caller_with_501() {
     let remote_author = caller_author_hash();
     let parent_token = CapabilityToken {
         grants: vec![GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["system/tree".into()]),
             resources: PathScope::new(vec![canonicalize("data/*", &pid)]),
             operations: IdScope::new(vec!["get".into()]),
@@ -305,6 +313,7 @@ async fn delegate_rejects_remote_caller_with_501() {
     let parent_hash = store.put(parent_token.to_entity().unwrap()).unwrap();
 
     let req_grants = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![canonicalize("data/foo", &pid)]),
         operations: IdScope::new(vec!["get".into()]),
@@ -334,6 +343,7 @@ async fn delegate_rejects_remote_caller_with_501() {
 fn caller_cap_tree_self(local_pid: &str, identity_hash: Hash) -> CapabilityToken {
     CapabilityToken {
         grants: vec![GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["system/tree".into()]),
             resources: PathScope::new(vec![canonicalize("data/*", local_pid)]),
             operations: IdScope::new(vec!["get".into(), "put".into()]),
@@ -361,6 +371,7 @@ async fn delegate_rejects_non_holder() {
     let other_grantee = Hash::compute("system/peer", &[7, 7, 7]);
     let parent_for_other = CapabilityToken {
         grants: vec![GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["system/tree".into()]),
             resources: PathScope::new(vec![canonicalize("data/*", &pid)]),
             operations: IdScope::new(vec!["get".into()]),
@@ -379,6 +390,7 @@ async fn delegate_rejects_non_holder() {
     let parent_hash = store.put(parent_for_other.to_entity().unwrap()).unwrap();
 
     let req_grants = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![canonicalize("data/foo", &pid)]),
         operations: IdScope::new(vec!["get".into()]),
@@ -406,6 +418,7 @@ async fn delegate_response_includes_parent_chain() {
     let (handler, _kp, identity_hash, pid, _store) = make_handler();
     let caller = caller_cap_tree_self(&pid, identity_hash);
     let req_grants = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![canonicalize("data/foo", &pid)]),
         operations: IdScope::new(vec!["get".into()]),
@@ -468,6 +481,7 @@ async fn revoke_writes_marker_for_peer_issued_token() {
     let (handler, _kp, identity_hash, pid, store) = make_handler();
     let caller = caller_cap_tree_get_all(&pid, identity_hash);
     let req_grants = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![canonicalize("data/foo", &pid)]),
         operations: IdScope::new(vec!["get".into()]),
@@ -554,7 +568,8 @@ fn policy_entry_params_ttl(
     let arr: Vec<entity_ecf::Value> = grants
         .iter()
         .map(entity_capability::encode_grant_entry)
-        .collect();
+        .collect::<Result<_, _>>()
+        .expect("test fixtures are readable grants");
     let mut fields = vec![
         (entity_ecf::text("grants"), entity_ecf::Value::Array(arr)),
         (
@@ -585,6 +600,7 @@ async fn request_rejected_when_exceeds_policy_entry() {
     let author_hex = hex_of(&author);
 
     let policy_grants = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![canonicalize("data/*", &pid)]),
         operations: IdScope::new(vec!["get".into()]),
@@ -602,6 +618,7 @@ async fn request_rejected_when_exceeds_policy_entry() {
     assert_eq!(handler.handle(&cfg_ctx).await.unwrap().status, STATUS_OK);
 
     let req_grants = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![canonicalize("data/foo", &pid)]),
         operations: IdScope::new(vec!["put".into()]),
@@ -625,6 +642,7 @@ async fn configure_writes_policy_at_peer_path() {
     let (handler, _kp, _identity_hash, pid, store) = make_handler();
     let peer_hex = "00".to_string() + &"ab".repeat(32);
     let grants = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![canonicalize("data/*", &pid)]),
         operations: IdScope::new(vec!["get".into()]),
@@ -658,6 +676,7 @@ async fn configure_accepts_default_peer_pattern() {
     // with `*`-as-glob).
     let (handler, _kp, _identity_hash, pid, _store) = make_handler();
     let grants = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![canonicalize("data/*", &pid)]),
         operations: IdScope::new(vec!["get".into()]),
@@ -691,6 +710,7 @@ async fn configure_rejects_legacy_star_pattern() {
     // migrate to `default`).
     let (handler, _kp, _identity_hash, _pid, _store) = make_handler();
     let grants = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec!["data/*".into()]),
         operations: IdScope::new(vec!["get".into()]),
@@ -713,6 +733,7 @@ async fn configure_rejects_legacy_star_pattern() {
 async fn configure_rejects_partial_prefix_pattern() {
     let (handler, _kp, _identity_hash, pid, _store) = make_handler();
     let grants = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![canonicalize("data/*", &pid)]),
         operations: IdScope::new(vec!["get".into()]),
@@ -756,6 +777,7 @@ async fn pol_df_1_hex_form_match() {
     let remote_hex = hex_of(&remote_hash);
 
     let policy_grants = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![canonicalize("data/*", &pid)]),
         operations: IdScope::new(vec!["get".into()]),
@@ -777,6 +799,7 @@ async fn pol_df_1_hex_form_match() {
     // covered by both the cap AND the matched policy entry.
     let caller = caller_cap_tree_get_all(&pid, identity_hash);
     let req_grants = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![canonicalize("data/foo", &pid)]),
         operations: IdScope::new(vec!["get".into()]),
@@ -807,6 +830,7 @@ async fn pol_df_2_base58_form_match_and_canonicalize() {
     let remote_hex = hex_of(&remote_hash);
 
     let policy_grants = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![canonicalize("data/*", &pid)]),
         operations: IdScope::new(vec!["get".into()]),
@@ -835,6 +859,7 @@ async fn pol_df_2_base58_form_match_and_canonicalize() {
     // Request triggers the lookup → match → canonicalize.
     let caller = caller_cap_tree_get_all(&pid, identity_hash);
     let req_grants = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![canonicalize("data/foo", &pid)]),
         operations: IdScope::new(vec!["get".into()]),
@@ -877,6 +902,7 @@ async fn pol_df_3_hex_wins_over_base58() {
     // Write a permissive Base58-form entry that, if it matched, would allow
     // tree:put. Then write a restrictive hex-form entry — only tree:get.
     let permissive = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![canonicalize("data/*", &pid)]),
         operations: IdScope::new(vec!["get".into(), "put".into()]),
@@ -885,6 +911,7 @@ async fn pol_df_3_hex_wins_over_base58() {
         allowances: None,
     }];
     let restrictive = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![canonicalize("data/*", &pid)]),
         operations: IdScope::new(vec!["get".into()]),
@@ -916,6 +943,7 @@ async fn pol_df_3_hex_wins_over_base58() {
     // entry it would allow put; hex precedence MUST kick in → 403.
     let caller = caller_cap_tree_get_all(&pid, identity_hash);
     let req_grants = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![canonicalize("data/foo", &pid)]),
         operations: IdScope::new(vec!["put".into()]),
@@ -947,6 +975,7 @@ async fn pol_df_5_default_applies_when_no_specific_entry() {
 
     // Only a `default` entry — get-only.
     let default_grants = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![canonicalize("data/*", &pid)]),
         operations: IdScope::new(vec!["get".into()]),
@@ -965,6 +994,7 @@ async fn pol_df_5_default_applies_when_no_specific_entry() {
 
     let caller = caller_cap_tree_get_all(&pid, identity_hash);
     let req_grants = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![canonicalize("data/foo", &pid)]),
         operations: IdScope::new(vec!["get".into()]),
@@ -991,6 +1021,7 @@ async fn pol_df_5_default_applies_when_no_specific_entry() {
 async fn pol_df_6_invalid_peer_pattern_rejected() {
     let (handler, _kp, _identity_hash, _pid, _store) = make_handler();
     let grants = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec!["data/*".into()]),
         operations: IdScope::new(vec!["get".into()]),
@@ -1015,39 +1046,257 @@ async fn pol_df_6_invalid_peer_pattern_rejected() {
     );
 }
 
-/// POL-DF-7: `peer_pattern` hex width is format-relative (v7.70 §1.2 /
-/// V7 §3.5). A SHA-384 identity hash is 49 wire bytes → 98 hex chars; the
-/// validator MUST accept it, not just the 66-hex SHA-256 width. Regression
-/// for the cross-impl bug where a Rust SHA-384 peer rejected a valid
-/// canonical SHA-384 peer_pattern with `invalid_peer_pattern`.
+/// POL-DF-7, **INVERTED at `0.8.3.24` (U-2)**: a policy `peer_pattern` hex is
+/// an **identity** pointer, and §4.5a item 1a pins an identity entity to the
+/// ECFv1-SHA-256 floor *unconditionally* — so there is exactly **one** width,
+/// 66, and the 98-char SHA-384 spelling names nothing.
+///
+/// ⛔ **This row asserted the opposite, and its premise — *"a SHA-384 identity
+/// hash is 49 wire bytes → 98 hex chars"* — is false under item 1a** (*"on
+/// every connection, whatever the active format, and whatever the peer's home
+/// format"*; §4.5a item 4: the authored and floor-derived forms *"are the same
+/// bytes"*, so `signature.signer`, a cap's `granter`/`grantee` and **the
+/// `{peer_id_hex}` path segment** are *"one value"*). The row is not wrong
+/// about the world it was written in: it cites **v7.70** §1.2, and item 1a is
+/// **v7.77**. It went stale rather than having been mistaken.
+///
+/// ⚠ **It was also a cross-impl regression fix, so inverting it deserves the
+/// explicit check that the cohort moved too — and it has.** The original
+/// docstring records *"the cross-impl bug where a Rust SHA-384 peer rejected a
+/// valid canonical SHA-384 `peer_pattern`."* `entity-core-go` now *"accepts
+/// only 66 characters, and refuses any other width with `invalid_request`"*,
+/// derived independently from the same item-1a reasoning
+/// (`ROUTING-2026-10-05-a-…` §3 item 8). Two lineages, one width. `entity-core-py`
+/// is unmeasured on this cell and is named in the routed packet.
+///
+/// ⛔ **And this is where we DEPART from the folded text, deliberately and on
+/// the record.** §6.2's U-2 clause as folded says the hex must be *"the
+/// **active** format's length"* — 98 on a SHA-384 home — which would require a
+/// SHA-384 peer to refuse the only width item 1a can produce, leaving it unable
+/// to write any policy entry. The two rules cannot both hold; we implement
+/// item 1a, because it is the one that keeps a SHA-384 peer working. Filed in
+/// `docs/SPEC-AMBIGUITIES.md` and routed.
 #[test]
-fn pol_df_7_peer_pattern_hex_width_is_format_relative() {
-    // SHA-256: format byte 0x00 + 32-byte digest = 66 hex chars.
-    let sha256_hex = format!("00{}", "ab".repeat(32));
-    assert_eq!(sha256_hex.len(), 66);
-    assert!(
-        is_valid_peer_pattern(&sha256_hex),
-        "SHA-256 66-hex must pass"
+fn pol_df_7_a_policy_peer_pattern_hex_is_the_identity_floor_width_only() {
+    // SHA-256 floor: format byte 0x00 + 32-byte digest = 66 hex chars. The
+    // only width an identity pointer has.
+    let floor_hex = format!("00{}", "ab".repeat(32));
+    assert_eq!(floor_hex.len(), 66);
+    assert_eq!(
+        classify_peer_pattern(&floor_hex),
+        PeerPatternVerdict::Valid,
+        "the §4.5a item 1a floor width is the valid one"
     );
 
-    // SHA-384: format byte 0x01 + 48-byte digest = 98 hex chars.
+    // ⛔ The inverted cell: 98 hex declaring SHA-384 is no longer a peer
+    // pattern, because no `system/peer` entity is ever authored at `0x01`.
     let sha384_hex = format!("01{}", "cd".repeat(48));
     assert_eq!(sha384_hex.len(), 98);
-    assert!(
-        is_valid_peer_pattern(&sha384_hex),
-        "SHA-384 98-hex must pass"
+    assert_eq!(
+        classify_peer_pattern(&sha384_hex),
+        PeerPatternVerdict::InvalidRequest,
+        "98-hex is outside the three §6.2 forms: §4.5a item 1a authors every identity \
+         at the SHA-256 floor, so a `0x01`-prefixed identity pointer names nothing"
     );
 
-    // `default` and the negatives still hold.
-    assert!(is_valid_peer_pattern(POLICY_FALLBACK_SEGMENT));
-    // Right length but unallocated format byte (0x02) → reject.
-    assert!(!is_valid_peer_pattern(&format!("02{}", "ab".repeat(32))));
-    // 98 hex but declaring SHA-256 (0x00) → width/format mismatch, reject.
-    assert!(!is_valid_peer_pattern(&format!("00{}", "ab".repeat(48))));
-    // Odd length / non-hex / empty → reject.
-    assert!(!is_valid_peer_pattern("00abc"));
-    assert!(!is_valid_peer_pattern(&format!("00{}", "zz".repeat(32))));
-    assert!(!is_valid_peer_pattern(""));
+    assert_eq!(
+        classify_peer_pattern(POLICY_FALLBACK_SEGMENT),
+        PeerPatternVerdict::Valid
+    );
+
+    // The negatives, all `invalid_request` now — outside the three forms
+    // rather than a peer-id in a bad form (P-8's split).
+    for (label, bad) in [
+        ("unallocated format byte", format!("02{}", "ab".repeat(32))),
+        ("98 hex declaring SHA-256", format!("00{}", "ab".repeat(48))),
+        ("odd length", "00abc".to_string()),
+        (
+            "non-hex at the right length",
+            format!("00{}", "zz".repeat(32)),
+        ),
+        ("empty", String::new()),
+        // P-8's own cells: a wildcard and a slash are forms, not key types.
+        ("wildcard", "*".to_string()),
+        ("partial prefix", format!("00{}", "ab".repeat(8))),
+        ("a slash", "00ab/cd".to_string()),
+        ("uppercase hex", format!("00{}", "AB".repeat(32))),
+    ] {
+        assert_eq!(
+            classify_peer_pattern(&bad),
+            PeerPatternVerdict::InvalidRequest,
+            "{label} is outside the three §6.2 forms → `invalid_request`, never \
+             `invalid_peer_pattern` (a code in no spec) and never \
+             `unsupported_key_type` (which claims it IS a peer-id)"
+        );
+    }
+}
+
+/// ⭐ **`C-17` / `X-7` — §6.2's classification ORDER, and the hex test sits
+/// above the Base58 test `[MUST]`.**
+///
+/// ⛔ **Before this, the answer was decided by whether the value happened to
+/// contain a `0`.** Base58's alphabet excludes `0`, `O`, `I` and `l`, so a
+/// wrong-width lowercase-hex string **with** a `0` failed to Base58-decode and
+/// came back `invalid_request`, while one **without** a `0` decoded as some
+/// `key_type` and came back `unsupported_key_type`. Two values that are the
+/// same mistake, two codes, selected by an incidental property of the digits.
+///
+/// `"ab"×49` is the value go measured red against us (`poldf_c17_sha384_width_hex_refused`):
+/// 98 characters, every one a lowercase hex digit, not a single `0`. §6.2's
+/// existing MUST already said `invalid_request` for a hex entry of a
+/// non-admitted width; we were answering `unsupported_key_type`, which claims
+/// the value is a peer-id in a bad form when hex is **no form at all** in a
+/// `peers` scope and a form only at this path.
+///
+/// ⚠ **The paired `0`-bearing row is the whole point of the test.** The two
+/// values below differ only in that one contains `0` digits, and a classifier
+/// without step 3 answers them differently. **Mutation (drop the all-hex arm):
+/// `"ab"×49` goes red and `"ab"×24 + "0" + "ab"×24` stays green** — which is
+/// how the defect hid behind a suite that had nine negative rows for this
+/// function, every one of them carrying a `0`.
+#[test]
+fn pol_df_9_c17_the_hex_test_precedes_the_base58_test() {
+    // 98 lowercase hex characters, no `0` anywhere — Base58-decodable.
+    let no_zero = "ab".repeat(49);
+    assert_eq!(no_zero.len(), 98);
+    assert!(!no_zero.contains('0'));
+    assert!(
+        entity_crypto::PeerId::from(no_zero.as_str())
+            .decode()
+            .is_ok(),
+        "premise: this value DOES Base58-decode, which is why step 4 used to claim it"
+    );
+    assert_eq!(
+        classify_peer_pattern(&no_zero),
+        PeerPatternVerdict::InvalidRequest,
+        "an all-lowercase-hex value that is not `00` + 64 hex is the HEX form, refused \
+         `invalid_request` (§6.2's configure MUST) — step 3 decides it, so step 4 never \
+         sees it and cannot call it a bad peer-id"
+    );
+
+    // The same mistake, with `0`s in it. Identical verdict, and before X-7 it
+    // reached that verdict by a different route entirely (Base58 failure).
+    let with_zero = format!("{}0{}", "ab".repeat(24), "ab".repeat(24));
+    assert_eq!(with_zero.len(), 97);
+    assert!(with_zero.contains('0'));
+    assert!(
+        entity_crypto::PeerId::from(with_zero.as_str())
+            .decode()
+            .is_err(),
+        "premise: this one does NOT Base58-decode — the `0` is the only difference, and \
+         it is what used to select the code"
+    );
+    assert_eq!(
+        classify_peer_pattern(&with_zero),
+        PeerPatternVerdict::InvalidRequest,
+        "one code for both, whatever the digits happen to be"
+    );
+
+    // Step 1 and step 2 still come first, and step 2 reads §1.5's TABLES
+    // (`X-5`): a declared-form ML-DSA-65 pattern is accepted at `configure`
+    // even though this peer cannot verify ML-DSA-65.
+    assert_eq!(
+        classify_peer_pattern(POLICY_FALLBACK_SEGMENT),
+        PeerPatternVerdict::Valid,
+        "step 1 — the literal `default`"
+    );
+    let mldsa = entity_crypto::synthesize_peer_id_for_fixture(0x03, 0x01, &[0x5au8; 32])
+        .as_str()
+        .to_string();
+    assert_eq!(
+        classify_peer_pattern(&mldsa),
+        PeerPatternVerdict::Valid,
+        "step 2 — a policy `peer_pattern` is judged by §1.5's tables, 'never by which \
+         algorithms the peer implements' (§1.5 'Where this binds', X-5)"
+    );
+
+    // Step 2 cannot be shadowed by step 3: no canonical form in §1.5's table is
+    // 66 characters long (46–48 Base58), so a well-formed entry of either kind
+    // lands on its own step.
+    assert!(
+        !(46..=48).contains(&66usize),
+        "the orders cannot overlap — stated as an assertion so a future form that IS \
+         66 characters trips here rather than silently taking the hex branch"
+    );
+
+    // Step 4 still fires for a value that genuinely is a peer-id in a bad form
+    // and is not all-hex — the discriminator that keeps the two codes apart.
+    let wrong_form = entity_crypto::synthesize_peer_id_for_fixture(0x03, 0x00, &[0x5au8; 32])
+        .as_str()
+        .to_string();
+    assert!(
+        matches!(
+            classify_peer_pattern(&wrong_form),
+            PeerPatternVerdict::UnsupportedKeyType(_)
+        ),
+        "step 4 — decodes as a peer-id, wrong form → `unsupported_key_type`, got {:?}",
+        classify_peer_pattern(&wrong_form)
+    );
+
+    // Step 5 — a `/` is neither a hex digit nor a Base58 character.
+    assert_eq!(
+        classify_peer_pattern("00ab/cd"),
+        PeerPatternVerdict::InvalidRequest,
+        "step 5"
+    );
+}
+
+/// P-8's other half: a value that **does** decode as a peer-id, in a form §1.5
+/// does not admit, is `unsupported_key_type` — *"the defect is the form of an
+/// identity, and the remedy is present the identity in the form this protocol
+/// admits."*
+///
+/// ⚠ **The two codes are not interchangeable and this is the row that keeps
+/// them apart.** Answering `invalid_request` here tells the caller its value is
+/// malformed when its *key* is the problem; answering `unsupported_key_type`
+/// for the garbage above claims a non-peer-id decoded as one.
+#[test]
+fn pol_df_8_a_peer_id_in_an_unadmitted_form_is_unsupported_key_type() {
+    // ⚠ **A pinned literal, and it has to be.** §1.5's construction gate
+    // (0.8.3.21) refuses to MINT this spelling —
+    // `PeerId::from_public_key_with_hash_type(.., HASH_TYPE_SHA256)` is an
+    // `Err` for Ed25519 — which is the correct stronger posture and means the
+    // only way to present the input is as bytes somebody else authored. This
+    // is the same value `core/capability`'s `A_SHA` pins: the SHA-256 spelling
+    // of the Ed25519 key behind `A_ID`.
+    const A_SHA: &str = "2KMCSpFu3JwJeo1rPZ5gvGjLZjGtquTFT962uonUEUinA7";
+
+    // Premise check, so this row cannot pass because the value stopped
+    // decoding: it must still DECODE as a peer-id (that is what separates
+    // `unsupported_key_type` from `invalid_request`) and still be non-canonical.
+    let decoded = entity_crypto::PeerId::from(A_SHA)
+        .decode()
+        .expect("A_SHA must still decode as a peer-id — §1.5's legacy-decode carve-out");
+    assert_ne!(
+        decoded.classify_form(),
+        entity_crypto::PeerIdForm::Supported,
+        "A_SHA must still be a NON-canonical form, or this row proves nothing"
+    );
+
+    assert!(
+        matches!(
+            classify_peer_pattern(A_SHA),
+            PeerPatternVerdict::UnsupportedKeyType(_)
+        ),
+        "the SHA-256 spelling of an Ed25519 key decodes as a peer-id in a form §1.5 \
+         rejects → `unsupported_key_type`, got {:?}",
+        classify_peer_pattern(A_SHA)
+    );
+
+    // Control: the canonical spelling of the same identity is Valid, so the row
+    // above is measuring the FORM and not the string's shape.
+    const A_ID: &str = "2K65KvwBGvMDsRmByBz5Y8RGaTGptacSR5ourZKjqrcAyf";
+    if entity_crypto::PeerId::from(A_ID)
+        .decode()
+        .map(|d| d.classify_form() == entity_crypto::PeerIdForm::Supported)
+        .unwrap_or(false)
+    {
+        assert_eq!(
+            classify_peer_pattern(A_ID),
+            PeerPatternVerdict::Valid,
+            "a canonical Base58 PeerID is a valid §6.2 peer_pattern"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1077,7 +1326,8 @@ fn request_params_ttl(grants: &[GrantEntry], ttl_ms: u64) -> Entity {
     let arr: Vec<entity_ecf::Value> = grants
         .iter()
         .map(entity_capability::encode_grant_entry)
-        .collect();
+        .collect::<Result<_, _>>()
+        .expect("test fixtures are readable grants");
     let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
         (entity_ecf::text("grants"), entity_ecf::Value::Array(arr)),
         (
@@ -1110,6 +1360,7 @@ async fn request_mint_cannot_outlive_the_caller_capability() {
     caller.expires_at = Some(caller_expiry);
 
     let req_grants = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![canonicalize("data/foo", &pid)]),
         operations: IdScope::new(vec!["get".into()]),
@@ -1145,6 +1396,7 @@ async fn request_mint_is_bounded_by_the_policy_entrys_ttl() {
     let author_hex = hex_of(&author);
 
     let policy_grants = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![canonicalize("data/*", &pid)]),
         operations: IdScope::new(vec!["get".into(), "put".into()]),
@@ -1163,6 +1415,7 @@ async fn request_mint_is_bounded_by_the_policy_entrys_ttl() {
     assert_eq!(handler.handle(&cfg_ctx).await.unwrap().status, STATUS_OK);
 
     let req_grants = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![canonicalize("data/foo", &pid)]),
         operations: IdScope::new(vec!["get".into()]),
@@ -1197,6 +1450,7 @@ async fn request_mint_with_no_ceiling_anywhere_has_no_expiry() {
     let (handler, _kp, identity_hash, pid, _store) = make_handler();
     let caller = caller_cap_tree_get_all(&pid, identity_hash); // expires_at: None
     let req_grants = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![canonicalize("data/foo", &pid)]),
         operations: IdScope::new(vec!["get".into()]),
@@ -1283,6 +1537,7 @@ async fn an_empty_policy_entry_is_accepted_and_withdraws_future_mints() {
     // A `default` entry wide enough to authorize the request below — the
     // fallback the empty exact entry must suppress rather than fall through to.
     let wide = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![canonicalize("data/*", &pid)]),
         operations: IdScope::new(vec!["get".into(), "put".into()]),
@@ -1317,6 +1572,7 @@ async fn an_empty_policy_entry_is_accepted_and_withdraws_future_mints() {
     );
 
     let req_grants = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![canonicalize("data/foo", &pid)]),
         operations: IdScope::new(vec!["get".into()]),
@@ -1362,6 +1618,7 @@ async fn an_empty_policy_entry_is_accepted_and_withdraws_future_mints() {
 
 fn request_grants(pid: &str) -> Vec<GrantEntry> {
     vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![canonicalize("data/foo", pid)]),
         operations: IdScope::new(vec!["get".into()]),
@@ -1496,7 +1753,8 @@ async fn a_ttl_ms_that_does_not_fit_u64_declares_no_bound() {
     let arr: Vec<entity_ecf::Value> = request_grants(&pid)
         .iter()
         .map(entity_capability::encode_grant_entry)
-        .collect();
+        .collect::<Result<_, _>>()
+        .expect("test fixtures are readable grants");
     // The bignum shape: `2^64 + 5`, which CBOR cannot carry as a uint at all.
     let huge = ciborium::Value::Tag(
         2,
@@ -1546,6 +1804,7 @@ async fn minting_a_capability_with_an_unmatchable_scope_pattern_is_400_invalid_p
         (
             "resources.exclude — the fail-OPEN direction, and the worked case",
             GrantEntry {
+                readable: true,
                 handlers: PathScope::new(vec!["system/tree".into()]),
                 resources: PathScope::with_exclude(
                     vec![canonicalize("data/*", &pid)],
@@ -1560,6 +1819,7 @@ async fn minting_a_capability_with_an_unmatchable_scope_pattern_is_400_invalid_p
         (
             "resources.include",
             GrantEntry {
+                readable: true,
                 handlers: PathScope::new(vec!["system/tree".into()]),
                 resources: PathScope::new(vec!["../escape/*".into()]),
                 operations: IdScope::new(vec!["get".into()]),
@@ -1571,6 +1831,7 @@ async fn minting_a_capability_with_an_unmatchable_scope_pattern_is_400_invalid_p
         (
             "handlers.exclude",
             GrantEntry {
+                readable: true,
                 handlers: PathScope::with_exclude(
                     vec!["system/tree".into()],
                     vec!["*/sneaky".into()],
@@ -1611,6 +1872,7 @@ async fn minting_a_capability_with_an_unmatchable_scope_pattern_is_400_invalid_p
     // refusal above is not the ordinary attenuation denial.
     let caller = caller_cap_tree_get_all(&pid, identity_hash);
     let ok = GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::with_exclude(
             vec![canonicalize("data/*", &pid)],
@@ -1645,6 +1907,7 @@ async fn delegating_a_capability_with_an_unmatchable_scope_pattern_is_400_invali
     let (handler, _kp, identity_hash, pid, store) = make_handler();
     let parent_token = CapabilityToken {
         grants: vec![GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["system/tree".into()]),
             resources: PathScope::new(vec![canonicalize("data/*", &pid)]),
             operations: IdScope::new(vec!["get".into()]),
@@ -1663,6 +1926,7 @@ async fn delegating_a_capability_with_an_unmatchable_scope_pattern_is_400_invali
     let parent_hash = store.put(parent_token.to_entity().unwrap()).unwrap();
 
     let child = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::with_exclude(
             vec![canonicalize("data/*", &pid)],
@@ -1687,6 +1951,7 @@ async fn delegating_a_capability_with_an_unmatchable_scope_pattern_is_400_invali
 
     // CONTROL: the same delegation with a well-formed exclude succeeds.
     let child = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::with_exclude(
             vec![canonicalize("data/*", &pid)],
@@ -1706,4 +1971,341 @@ async fn delegating_a_capability_with_an_unmatchable_scope_pattern_is_400_invali
     );
     let res = handler.handle(&ctx).await.unwrap();
     assert_eq!(res.status, STATUS_OK);
+}
+
+// ---------------------------------------------------------------------------
+// P-2 — the mint-side ladder, at ALL THREE issuing operations (0.8.3.24)
+// ---------------------------------------------------------------------------
+
+/// Params carrying a raw `grants` value verbatim, so the rows below can present
+/// shapes `encode_grant_entry` refuses to author — an unreadable grant, a
+/// non-array `grants`, an absent one. **This is the whole point of the
+/// fixtures**: the ladder exists for bytes our own encoder cannot produce, so a
+/// fixture built through `encode_grant_entry` measures nothing.
+fn raw_grants_params(
+    entity_type: &str,
+    grants: Option<ciborium::Value>,
+    extra: Vec<(ciborium::Value, ciborium::Value)>,
+) -> Entity {
+    let mut fields: Vec<(ciborium::Value, ciborium::Value)> = extra;
+    if let Some(g) = grants {
+        fields.push((entity_ecf::text("grants"), g));
+    }
+    Entity::new(
+        entity_type,
+        entity_ecf::to_ecf(&ciborium::Value::Map(fields)),
+    )
+    .unwrap()
+}
+
+/// A grant map with `handlers` missing — unreadable per §3.6 / keystone G-2.
+fn unreadable_grant_value() -> ciborium::Value {
+    let scope = |inc: &str| {
+        ciborium::Value::Map(vec![(
+            entity_ecf::text("include"),
+            ciborium::Value::Array(vec![entity_ecf::text(inc)]),
+        )])
+    };
+    ciborium::Value::Map(vec![
+        (entity_ecf::text("operations"), scope("*")),
+        (entity_ecf::text("resources"), scope("*")),
+    ])
+}
+
+/// A readable grant map, for the controls.
+fn readable_grant_value() -> ciborium::Value {
+    let scope = |inc: &str| {
+        ciborium::Value::Map(vec![(
+            entity_ecf::text("include"),
+            ciborium::Value::Array(vec![entity_ecf::text(inc)]),
+        )])
+    };
+    ciborium::Value::Map(vec![
+        (entity_ecf::text("handlers"), scope("system/tree")),
+        (entity_ecf::text("operations"), scope("get")),
+        (entity_ecf::text("resources"), scope("*")),
+    ])
+}
+
+fn result_code(res: &HandlerResult) -> String {
+    let val: ciborium::Value =
+        ciborium::de::from_reader(res.result.data.as_slice()).unwrap_or(ciborium::Value::Null);
+    val.as_map()
+        .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("code")))
+        .and_then(|(_, v)| v.as_text())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// ⛔ **An unreadable grant is refused at every issuing operation, and this row
+/// closes a hole `0.8.3.24` OPENED.**
+///
+/// Before this revision `decode_grant_entry` returned `Err` on a missing
+/// dimension, so the decoder refused an unreadable grant — with the wrong code,
+/// which is what go measured, but refused. §5.6's per-pair attenuation requires
+/// *marking* the grant instead of rejecting it, which means an unreadable grant
+/// now decodes successfully and reaches the mint. Without P-2's readability
+/// rung we would have **issued** one. A fail-closed defect traded for a
+/// fail-open one is not a fix.
+#[tokio::test]
+async fn p2_an_unreadable_grant_is_refused_at_every_issuing_operation() {
+    let (handler, _kp, identity_hash, pid, _store) = make_handler();
+    let author = caller_author_hash();
+    let bad = ciborium::Value::Array(vec![unreadable_grant_value()]);
+
+    // request
+    let ctx = make_ctx(
+        "request",
+        raw_grants_params("system/capability/request", Some(bad.clone()), vec![]),
+        Some(caller_cap_tree_get_all(&pid, identity_hash)),
+        author,
+        None,
+    );
+    let res = handler.handle(&ctx).await.unwrap();
+    assert_eq!(
+        res.status, STATUS_BAD_REQUEST,
+        "request: unreadable grant refused"
+    );
+    assert_eq!(
+        result_code(&res),
+        "invalid_request",
+        "request: §3.6 — an unreadable grant is `invalid_request` BEFORE the subset \
+         bound, never an attenuation 403 and never the decoder's `invalid_params`"
+    );
+
+    // delegate — ⚠ `author` must be the LOCAL identity: `delegate` is
+    // same-peer-only in v1 and answers `501 unsupported_operation` to any other
+    // author, before any of P-2's rungs. A foreign author here would make this
+    // row pass for the wrong reason, which is how it was first written.
+    let ctx = make_ctx(
+        "delegate",
+        raw_grants_params(
+            "system/capability/delegate-request",
+            Some(bad.clone()),
+            vec![(
+                entity_ecf::text("parent"),
+                ciborium::Value::Bytes(Hash::compute("x", &[1]).to_bytes().to_vec()),
+            )],
+        ),
+        Some(caller_cap_tree_get_all(&pid, identity_hash)),
+        identity_hash,
+        None,
+    );
+    let res = handler.handle(&ctx).await.unwrap();
+    assert_eq!(
+        res.status, STATUS_BAD_REQUEST,
+        "delegate: unreadable grant refused"
+    );
+    assert_eq!(
+        result_code(&res),
+        "invalid_request",
+        "delegate: the shape refusal precedes the subset bound, so the caller is not \
+         told its scope was too wide when its grant was unreadable"
+    );
+
+    // ⛔ configure — which had NO grant validation at all before 0.8.3.24.
+    let ctx = make_ctx(
+        "configure",
+        raw_grants_params(
+            TYPE_CAP_POLICY_ENTRY,
+            Some(bad),
+            vec![(
+                entity_ecf::text("peer_pattern"),
+                entity_ecf::text(POLICY_FALLBACK_SEGMENT),
+            )],
+        ),
+        Some(caller_cap_tree_get_all(&pid, identity_hash)),
+        author,
+        None,
+    );
+    let res = handler.handle(&ctx).await.unwrap();
+    assert_eq!(
+        res.status, STATUS_BAD_REQUEST,
+        "configure: an unreadable grant MUST NOT be STORED — a policy entry is a \
+         CEILING every later mint is bounded by, so storing one that satisfies nothing \
+         makes every subsequent `request` from that peer fail the subset bound against \
+         an unreadable ceiling, and the caller is told its scope was too wide"
+    );
+    assert_eq!(
+        result_code(&res),
+        "invalid_request",
+        "configure: P-2's code"
+    );
+}
+
+/// Rung 1: the `grants` list itself — absent, `null`, or not an array — read on
+/// the **raw** params, because a typed decode turns it into the decoder's own
+/// code and cannot tell absent from empty.
+#[tokio::test]
+async fn p2_rung_one_reads_the_grants_list_on_the_raw_params() {
+    let (handler, _kp, identity_hash, pid, _store) = make_handler();
+    let author = caller_author_hash();
+
+    for (label, grants) in [
+        ("null", Some(ciborium::Value::Null)),
+        ("an integer", Some(ciborium::Value::Integer(7.into()))),
+        ("a map", Some(ciborium::Value::Map(vec![]))),
+        ("a text string", Some(entity_ecf::text("all"))),
+        ("absent", None),
+    ] {
+        let ctx = make_ctx(
+            "request",
+            raw_grants_params("system/capability/request", grants, vec![]),
+            Some(caller_cap_tree_get_all(&pid, identity_hash)),
+            author,
+            None,
+        );
+        let res = handler.handle(&ctx).await.unwrap();
+        assert_eq!(
+            res.status, STATUS_BAD_REQUEST,
+            "`grants` = {label}: §3.6 requires an array at every issuing operation"
+        );
+        assert_eq!(
+            result_code(&res),
+            "invalid_request",
+            "`grants` = {label}: P-2 names `invalid_request`, read on the raw params"
+        );
+    }
+}
+
+/// ⭐ **The ORDER — rung 2 above rung 3.** A grant that is BOTH unreadable and
+/// carries a non-canonical `peers` value answers `invalid_request`, not
+/// `unsupported_key_type`: P-2 puts the shape defect first. Without this row a
+/// ladder with the two rungs swapped passes every other test here.
+#[tokio::test]
+async fn p2_readability_outranks_the_peers_value_code() {
+    let (handler, _kp, identity_hash, pid, _store) = make_handler();
+    let author = caller_author_hash();
+
+    // Unreadable (no `handlers`) AND a bogus `peers` value.
+    let both = ciborium::Value::Map(vec![
+        (
+            entity_ecf::text("operations"),
+            ciborium::Value::Map(vec![(
+                entity_ecf::text("include"),
+                ciborium::Value::Array(vec![entity_ecf::text("*")]),
+            )]),
+        ),
+        (
+            entity_ecf::text("peers"),
+            ciborium::Value::Map(vec![(
+                entity_ecf::text("include"),
+                ciborium::Value::Array(vec![entity_ecf::text("not-a-peer-id")]),
+            )]),
+        ),
+        (
+            entity_ecf::text("resources"),
+            ciborium::Value::Map(vec![(
+                entity_ecf::text("include"),
+                ciborium::Value::Array(vec![entity_ecf::text("*")]),
+            )]),
+        ),
+    ]);
+    let ctx = make_ctx(
+        "request",
+        raw_grants_params(
+            "system/capability/request",
+            Some(ciborium::Value::Array(vec![both])),
+            vec![],
+        ),
+        Some(caller_cap_tree_get_all(&pid, identity_hash)),
+        author,
+        None,
+    );
+    let res = handler.handle(&ctx).await.unwrap();
+    assert_eq!(res.status, STATUS_BAD_REQUEST);
+    assert_eq!(
+        result_code(&res),
+        "invalid_request",
+        "a grant that fails BOTH rungs is answered by the FIRST — P-2 orders the shape \
+         defect above the `peers` value code. If this says `unsupported_key_type` the \
+         two rungs are swapped"
+    );
+}
+
+/// ⛔ **The positive control for the whole ladder.** A readable grant still
+/// reaches the mint at `configure`, and an **absent** `grants` key is still
+/// accepted — `lookup_policy_entry` reads a missing one as *"not an entry we
+/// can consult"*, so refusing it would break a legitimate shape. Without this
+/// row every assertion above passes for a handler that refuses `configure`
+/// outright.
+#[tokio::test]
+async fn p2_a_readable_grant_and_an_absent_grants_key_both_still_configure() {
+    let (handler, _kp, identity_hash, pid, _store) = make_handler();
+    let author = caller_author_hash();
+
+    let ok = make_ctx(
+        "configure",
+        raw_grants_params(
+            TYPE_CAP_POLICY_ENTRY,
+            Some(ciborium::Value::Array(vec![readable_grant_value()])),
+            vec![(
+                entity_ecf::text("peer_pattern"),
+                entity_ecf::text(POLICY_FALLBACK_SEGMENT),
+            )],
+        ),
+        Some(caller_cap_tree_get_all(&pid, identity_hash)),
+        author,
+        None,
+    );
+    let res = handler.handle(&ok).await.unwrap();
+    assert_eq!(
+        res.status,
+        STATUS_OK,
+        "CONTROL: a readable grant still configures — got {} {}",
+        res.status,
+        result_code(&res)
+    );
+
+    // `grants` absent entirely: a policy entry that is not one to consult.
+    let absent = make_ctx(
+        "configure",
+        raw_grants_params(
+            TYPE_CAP_POLICY_ENTRY,
+            None,
+            vec![(
+                entity_ecf::text("peer_pattern"),
+                entity_ecf::text(POLICY_FALLBACK_SEGMENT),
+            )],
+        ),
+        Some(caller_cap_tree_get_all(&pid, identity_hash)),
+        author,
+        None,
+    );
+    let res = handler.handle(&absent).await.unwrap();
+    assert_eq!(
+        res.status,
+        STATUS_OK,
+        "CONTROL: an ABSENT `grants` key is a legitimate policy-entry shape — \
+         `lookup_policy_entry` reads it as 'not an entry we can consult'. Rung 1's \
+         absent-case applies to `request`/`delegate`, not here. Got {} {}",
+        res.status,
+        result_code(&res)
+    );
+
+    // And `grants: []` — the withdrawal form — is still accepted, which is why
+    // `decode_policy_grants` returns three states rather than two.
+    let withdrawal = make_ctx(
+        "configure",
+        raw_grants_params(
+            TYPE_CAP_POLICY_ENTRY,
+            Some(ciborium::Value::Array(vec![])),
+            vec![(
+                entity_ecf::text("peer_pattern"),
+                entity_ecf::text(POLICY_FALLBACK_SEGMENT),
+            )],
+        ),
+        Some(caller_cap_tree_get_all(&pid, identity_hash)),
+        author,
+        None,
+    );
+    let res = handler.handle(&withdrawal).await.unwrap();
+    assert_eq!(
+        res.status,
+        STATUS_OK,
+        "CONTROL: `grants: []` is the WITHDRAWAL form, distinct from absent, and still \
+         accepted. Got {} {}",
+        res.status,
+        result_code(&res)
+    );
 }

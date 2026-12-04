@@ -1340,6 +1340,7 @@ mod tests {
         // Exact match on all 3 dimensions
         let cap = CapabilityToken {
             grants: vec![GrantEntry {
+                readable: true,
                 handlers: PathScope::new(vec!["system/inbox".into()]),
                 resources: PathScope::new(vec!["user/inbox".into()]),
                 operations: IdScope::new(vec!["receive".into()]),
@@ -1367,6 +1368,7 @@ mod tests {
         // Wildcard grants pass all dimensions
         let wildcard_cap = CapabilityToken {
             grants: vec![GrantEntry {
+                readable: true,
                 handlers: PathScope::new(vec!["*".into()]),
                 resources: PathScope::new(vec!["*".into()]),
                 operations: IdScope::new(vec!["*".into()]),
@@ -1391,6 +1393,7 @@ mod tests {
         // Subtree: "system/inbox/*" matches base "system/inbox"
         let subtree_cap = CapabilityToken {
             grants: vec![GrantEntry {
+                readable: true,
                 handlers: PathScope::new(vec!["system/inbox/*".into()]),
                 resources: PathScope::new(vec!["user/inbox/*".into()]),
                 operations: IdScope::new(vec!["*".into()]),

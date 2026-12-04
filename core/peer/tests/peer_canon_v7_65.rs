@@ -110,6 +110,7 @@ fn peer_pattern_1_canonical_form_match() {
     let canonical_pid = PeerId::from_public_key(&pk).to_string();
 
     let grant = GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![format!("/{}/files/*", canonical_pid)]),
         operations: IdScope::new(vec!["get".into()]),

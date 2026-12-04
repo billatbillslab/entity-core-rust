@@ -217,6 +217,7 @@ pub const SIGNALING_SEED_CAPS: &[&str] = &[
 /// every inbound call to it.
 pub fn signaling_seed_grants() -> Vec<entity_capability::GrantEntry> {
     vec![entity_capability::GrantEntry {
+        readable: true,
         handlers: entity_capability::PathScope::new(vec![PATTERN.into()]),
         resources: entity_capability::PathScope::new(vec![]),
         operations: entity_capability::IdScope::new(
@@ -239,7 +240,16 @@ pub const CODE_MESSAGE_TOO_LARGE: &str = "message_too_large";
 /// The key already holds `max_messages_per_key` live messages — 429.
 pub const CODE_BUCKET_FULL: &str = "bucket_full";
 /// The node is at `max_keys` — 429.
-pub const CODE_CAPACITY_EXHAUSTED: &str = "capacity_exhausted";
+/// §3.3's 429 default `code` (X-10), and `EXTENSION-SIGNALING` §8.2's own
+/// spelling for an admission-control refusal — *"refuses excess with
+/// `rate_limited`"*, tabulated in its error table.
+///
+/// ⚠ **The constant keeps its `CAPACITY_EXHAUSTED` name because the
+/// `CoreError` variant it maps does** (`CoreError::CapacityExhausted`); the
+/// wire **value** was `"capacity_exhausted"`, a spelling defined in no
+/// specification. A constant whose name no longer matches its value is a small
+/// cost against renaming a cross-crate error variant in a code-hygiene unit.
+pub const CODE_CAPACITY_EXHAUSTED: &str = "rate_limited";
 /// An operation this signaling handler does not implement — **501**, §3.3's
 /// 501 row default (0.8.2.7). This is what `reflect` gets on the wrapped
 /// surface (§1.4): it is not served here, and "not served here" is precisely

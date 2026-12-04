@@ -62,7 +62,19 @@ impl RoleData {
 
     pub fn to_entity(&self) -> Result<Entity, RoleError> {
         let mut fields: Vec<(Value, Value)> = Vec::new();
-        let grants_val = Value::Array(self.grants.iter().map(encode_grant_entry).collect());
+        // `encode_grant_entry` refuses an unreadable grant (§5.2
+        // `grant_readable`, 0.8.3.24). A role is decoded and re-encoded, so
+        // this is one of the paths that would otherwise emit a well-formed
+        // grant the granter never signed.
+        let grants_val = Value::Array(
+            self.grants
+                .iter()
+                .map(encode_grant_entry)
+                .collect::<Result<_, _>>()
+                .map_err(|e: entity_capability::CapabilityError| {
+                    RoleError::Encode(e.to_string())
+                })?,
+        );
         fields.push((text("grants"), grants_val));
         if let Some(meta) = &self.metadata {
             fields.push((text("metadata"), Value::Map(meta.clone())));
@@ -472,6 +484,7 @@ mod tests {
 
     fn sample_grant() -> GrantEntry {
         GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["system/tree".into()]),
             resources: PathScope::new(vec!["shared/*".into()]),
             operations: IdScope::new(vec!["get".into(), "put".into()]),

@@ -358,6 +358,7 @@ impl PeerContext {
             .mint_cross_peer_chain_capability(
                 &remote,
                 vec![entity_capability::GrantEntry {
+                    readable: true,
                     handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
                     resources: entity_capability::PathScope::new(vec![format!("/{remote}/*")]),
                     operations: entity_capability::IdScope::new(vec!["extract".into()]),

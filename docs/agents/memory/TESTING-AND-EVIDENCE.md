@@ -613,3 +613,154 @@ from here.** Memory is where a finding waits while it is still only prose.
   can author measures the codec, not the boundary** — and a spec change can turn
   a good fixture into an unauthorable one overnight, silently, from outside the
   repo.
+
+## A claim that holds by coincidence of a default reads exactly like one that holds by construction
+
+**Mechanism.** A rule is pinned to a constant (*"authored at the ECFv1-SHA-256 floor"*) and the
+code reaches it through a **configurable** default that happens to equal that constant. Every
+test passes, the comment beside it asserts the rule, and the assertion is true — until a
+deployment moves the default.
+
+`HelloData::to_entity` called `Entity::new`, which reads the **process home** format
+(`set_default_hash_format`, set once at peer construction). §4.7 / 0.8.3.14 requires both legs of
+`hello` to be authored at the floor `0x00`. On the default SHA-256 home the home format *is* the
+floor, so the hello came out at `0x00` and the comment at the paired receive-side check read
+*"`to_entity` always emits the floor, which is the conformant shape."* A peer started
+`--hash-type sha384` authored its hello at `0x01` and **was refused at §4.7 step 4 by every
+conformant responder, its own included**. Measured under `set_default_hash_format(0x01)`: `0x01`.
+
+⚠ **The receive half was implemented AND tested.** Both halves of the rule existed; only the
+authoring half was coincidental. A paired-direction test proves nothing about which half is
+load-bearing when both run on the same default.
+
+⛔ **The whole cohort was blind at once, which is the part that generalises.** `entity-core-go`
+had the identical defect and found it only by running `HASH_TYPE=sha384 validate-complete.sh`,
+which it had not run since `0.8.3.14`. go's own `hello` probes were being refused at the floor
+check before reaching the step they test — so **go's gate could not measure any seat's SHA-384
+handshake until go fixed its own**. A green cross-impl run over that window is evidence about
+nobody's SHA-384 surface, including the runner's.
+
+**Enforcement.** `core/protocol/tests/hello_floor_authoring.rs` — it *sets* the home format
+rather than trusting it, and loops `0x00`/`0x01` with a sanity assert that the home really moved
+(or the loop is vacuous). Generalised grep: `Entity::new(` on any value the spec pins to a
+constant format; the pinned ones are `system/peer` (§4.5a item 1a) and both `hello` legs
+(0.8.3.14), and both want `new_with_format(.., HASH_ALGORITHM_SHA256)`.
+
+**Provenance.** 0.8.3.24 build, 2026-10-05. Relayed as go's item 7 in
+`ROUTING-2026-10-05-a-entity-core-rust-entity-core-py-build-0-8-3-24-…`; measured here before
+fixing.
+
+## Strict canonical admission can EMPTY a fixture class, and the emptiness needs its own alarm
+
+**Mechanism.** A byte-fidelity row needs a fixture that is **admissible and lossy** — bytes the
+boundary accepts and the codec's decode→re-encode changes — because the transform under scrutiny
+is the identity on everything the codec itself authors. Tighten admission and the lossy values
+become inadmissible one by one, until the class is empty and the row silently measures nothing.
+
+Twice, now. `{"v": 1}` with a non-minimal `1` was retired by `0.8.3.23` (§1.11 refuses
+non-canonical frames at admission). `{"v": undefined}` (`0xF7`) — chosen by measurement as the
+*only* remaining admissible-and-lossy value — was retired by `0.8.3.24` / ECF 1.11.
+
+⛔ **And there is no third candidate, structurally rather than for want of looking.** Canonical
+ECF is a **unique** encoding, so a canonical encoder is the identity on every canonical input —
+which is exactly what §10.3's *re-encode-and-compare* detection rests on. *Admissible ⇒ not
+lossy* is now a theorem. Re-measured against ciborium 0.2.2 under `0.8.3.24` admission: float16
+`1.0`/`-0.0`/`NaN`/`Infinity`, a float64 past f32 range, a `u64` past `i64::MAX`, a large
+negative, `null`, `true`, an empty bstr, a nested empty map and correctly-ordered
+mixed-major-type keys are **all** the identity; the three still lossy (`undefined`, a
+non-shortest float32, out-of-order mixed-major keys) are **all inadmissible**.
+
+⚠ **So coverage MOVED rather than vanished — but say which.** `merge_byte_fidelity_vector`'s five
+discriminators (M1/M2/M6/M7/M8, all once-live re-encode defects) now describe **unreachable**
+defects rather than undetected ones: for admissible bytes a decode+re-encode cannot change them.
+What is genuinely lost is the **regression** signal — reintroduce any of those five re-encodes
+today and the row stays green.
+
+⭐ **The emptiness is load-bearing, so it gets an alarm, not a comment.** If a codec bump or a
+spec revision makes some admissible value lossy again, byte infidelity is a live defect again
+*with no fixture left to catch it*, and nothing would say so. Without the alarm, *"no fixture is
+possible"* decays silently into *"nobody checked."*
+
+**Enforcement.** `entity_wire`'s `an_admissible_frame_is_a_fixed_point_of_our_encoder` — the
+converse of `a_frame_our_own_encoder_produced_is_always_canonical`, swept over hand-written
+admissible frames (not encoder output, which would be circular), and its failure message names
+the two headers that depend on it. The retired fixtures are kept as **refusal** vectors in the
+same file, which is more conformance signal than either gave as a fidelity fixture.
+
+**Provenance.** 0.8.3.24 build, 2026-10-05; arch predicted it in
+`ROUTING-2026-10-03-b-entity-core-go-0-8-3-24-is-folded-…` and go relayed it as *"your fidelity
+fixture needs another candidate"* — the answer is that there isn't one.
+
+## A spec revision that DELETES a rule leaves the tests asserting it, and then the tests are the rule
+
+**Symptom.** A `pub fn` is more permissive than the current spec, there is a green test asserting
+the old behaviour, and two other tests in the same file assert the new one. The suite passes.
+
+⛔ **`0.8.3.21` removed §1.5's second spelling of an identity. `pim_3_mixed_form_interop` asserted
+*"both forms … verify against the same public_key"* — the deleted carve-out, verbatim — and stayed
+green for the whole interval, holding `verify_public_key_bytes` permissive underneath it.** §4.6
+step 3 binds a remote identity on that function's answer, so the fossil was not cosmetic: it
+pinned an admission. The SHA-256 spelling of an Ed25519 key would have bound an identity there.
+
+⚠ **Two neighbouring tests already asserted the post-`.21` rule** — the file contradicted itself
+and nothing noticed, because the three tests never touched the same function. **Agreement within a
+test file is not checked by anything.**
+
+⭐ **The reason this class is systematically missed: a removal has no new assertion to write.** A
+spec revision that *adds* a MUST produces a task ("write the test"), and someone does it. A
+revision that *deletes* one produces no artifact at all, so the only thing that changes is a
+sentence in a spec nobody re-greps. **When a revision deletes a rule, grep the test corpus for it
+in the same unit.** The handles that worked here:
+
+```bash
+rg -l 'wire-acceptance|mixed.form|both forms|carve-out|legacy' --glob '*.rs'
+rg 'v7\.6[0-9]|v7\.5[0-9]' --glob '*.rs' | rg -i 'test|assert'
+```
+
+A test or comment citing a version older than the rule it describes is the signal. Both sibling
+seats shipped the same two-spelling machinery, so this was routed as `GO-R2` rather than kept.
+
+## A check that exercises a gate does not necessarily exercise its POSITION
+
+**Symptom.** A gate is reordered and the whole suite stays green, in both orders. A sibling seat's
+check set then finds the ordering defect.
+
+⛔ **`inbound_execute_naming_a_foreign_peer_is_refused_before_handler_resolution` presents a
+VERIFIABLE frame** — a real cap with `peers: ["*"]`, the shape the conformance driver uses — so
+`verify_request` passes and the address gate is reached whichever side of it the gate sits on. It
+was green with the gate below `verify_request` and green with it above; **both measured in the
+same session.** `X-2`'s whole ruling was the position.
+
+⭐ **To test an ORDER, the input must fail BOTH gates.** That is the only shape where the answer
+discriminates: whichever gate is first is the one that answers. go's C-13 rows are built that way
+(foreign namespace **and** a bad signature; foreign namespace **and** an unreadable grant), which
+is why they found it and nothing of ours did.
+
+And the pairing a position-test needs, or the rows pass for a peer that 400s everything: **a
+control that passes the first gate and fails the second** — a well-formed *local* address on the
+same unverifiable shape, which must still reach verification and answer `401`. Gate:
+`the_address_is_refused_before_verification_on_an_established_connection`; mutation reds all three
+rows at `401 authentication_failed`.
+
+## A negative-test corpus can be systematically biased, and nine rows can all share one blind spot
+
+**Symptom.** A classifier gives two codes to one kind of input and a suite with nine negative rows
+for that function is green on all of them.
+
+⛔ **§6.2's `peer_pattern` classifier answered by whether the value happened to contain a `0`.**
+Base58's alphabet excludes `0`, `O`, `I` and `l`, so a wrong-width lowercase-hex string
+**containing** a `0` failed to Base58-decode → `invalid_request`, while one **without** → decoded
+as some `key_type` → `unsupported_key_type`. Same mistake, two codes, selected by a digit.
+
+⚠ **`pol_df_7` had nine negative rows for exactly this function and every one of them carried a
+`0`** — eight because they begin with the `00` format prefix, one because it is `"00abc"`. The
+corpus was not merely silent, it was *systematically* silent: the sample was drawn from a shape
+that correlates with the hidden branch. go's `"ab"×49` has no `0` in it, which is the whole
+reason their row caught it.
+
+⭐ **When a predicate's behaviour can turn on an incidental property of the input (an alphabet, a
+length parity, a prefix), pair every negative row with a twin differing only in that property.**
+Ours now does: `"ab"×49` beside `"ab"×24 + "0" + "ab"×24`, with the Base58-decodability of each
+asserted as a premise so the rows cannot pass for the wrong reason. A check set that samples one
+value from a biased corpus has a coin-flip chance of picking the one that happens to be right, and
+the two outcomes are indistinguishable from a single row.

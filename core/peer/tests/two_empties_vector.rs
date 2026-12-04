@@ -130,6 +130,7 @@ fn sign(kp: &Keypair, signer: entity_hash::Hash, target: entity_hash::Hash) -> E
 /// then "failed" while saying nothing at all about the empties.
 fn wide_tree_grant(_server_pid: &str) -> GrantEntry {
     GrantEntry {
+        readable: true,
         handlers: PathScope::all(),
         resources: PathScope::new(vec!["/*/*".into()]),
         operations: IdScope::all(),

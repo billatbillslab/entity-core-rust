@@ -585,6 +585,7 @@ fn sign_and_bind_cert(
 /// custom `controller_grants`.
 fn wildcard_grant() -> GrantEntry {
     GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["*".into()]),
         resources: PathScope::new(vec!["*".into()]),
         operations: IdScope::new(vec!["*".into()]),
@@ -604,7 +605,16 @@ fn build_configure_params(
     let fields: Vec<(Value, Value)> = vec![
         (
             entity_ecf::text("controller_grants"),
-            Value::Array(controller_grants.iter().map(encode_grant_entry).collect()),
+            // Refuses an unreadable grant (§5.2 `grant_readable`, 0.8.3.24).
+            Value::Array(
+                controller_grants
+                    .iter()
+                    .map(encode_grant_entry)
+                    .collect::<Result<_, _>>()
+                    .map_err(|e: entity_capability::CapabilityError| {
+                        SdkError::HandlerError(e.to_string())
+                    })?,
+            ),
         ),
         (
             entity_ecf::text("trusts_quorum"),

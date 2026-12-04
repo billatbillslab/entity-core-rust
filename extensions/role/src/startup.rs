@@ -295,6 +295,7 @@ mod tests {
 
     fn template_grant() -> GrantEntry {
         GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["system/tree".into()]),
             resources: PathScope::new(vec!["shared/{context}/*".into()]),
             operations: IdScope::new(vec!["get".into(), "put".into()]),

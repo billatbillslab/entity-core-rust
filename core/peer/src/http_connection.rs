@@ -177,6 +177,13 @@ impl HttpConnection {
         let remote_hello = entity_protocol::HelloData::from_entity(&hello_resp.result)
             .map_err(|e| PeerError::ConnectionError(format!("parse remote hello: {}", e)))?;
 
+        // §4.7's initiator-side form check on the response `hello` (X-4) — the
+        // http-live initiator is the second of this repo's two, and the rule is
+        // a property of being an initiator, not of the transport. One predicate
+        // serves both (`check_response_hello_peer_id`).
+        entity_protocol::check_response_hello_peer_id(&remote_hello.peer_id)
+            .map_err(|e| PeerError::ConnectionError(e.to_string()))?;
+
         // §4.5 initiator-side negotiation: active format = first match in our
         // order that the responder advertised (converges with the responder).
         let active_format = entity_protocol::negotiate_active_format(

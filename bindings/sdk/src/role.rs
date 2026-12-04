@@ -507,8 +507,26 @@ fn path_resource_opts(path: String) -> ExecuteOptions {
     }
 }
 
+/// ⚠ **`expect` on the grant encode, and the reason is the direction of the
+/// data.** [`encode_grant_entry`] refuses an unreadable grant (§5.2
+/// `grant_readable`, 0.8.3.24), but the grants here come from the SDK's own
+/// caller as constructed [`GrantEntry`] values — every literal in this tree is
+/// `readable: true`, and the only producer of `false` is `decode_grant_entry`,
+/// reading bytes off the wire. Nothing on an inbound path reaches this
+/// function. Passing a decoded grant to an **authoring** API is a caller bug,
+/// and failing loudly beats emitting a well-formed grant the granter never
+/// signed. It stays an `expect` rather than becoming a `Result` because the
+/// public `define`/`delegate` futures start their `execute` eagerly, so
+/// threading an error out would change their signature and their laziness —
+/// neither of which this item is.
 fn build_define_request(grants: &[GrantEntry], metadata: Option<ciborium::Value>) -> Entity {
-    let grants_val = ciborium::Value::Array(grants.iter().map(encode_grant_entry).collect());
+    let grants_val = ciborium::Value::Array(
+        grants
+            .iter()
+            .map(encode_grant_entry)
+            .collect::<Result<_, _>>()
+            .expect("role define: an SDK caller supplies readable grants"),
+    );
     let mut fields: Vec<(ciborium::Value, ciborium::Value)> =
         vec![(entity_ecf::text("grants"), grants_val)];
     if let Some(meta) = metadata {
@@ -544,7 +562,14 @@ fn build_delegate_request(
     scope: &[GrantEntry],
     expires_at: Option<u64>,
 ) -> Entity {
-    let scope_val = ciborium::Value::Array(scope.iter().map(encode_grant_entry).collect());
+    // Authoring path; see `build_define_request` for why this is an `expect`.
+    let scope_val = ciborium::Value::Array(
+        scope
+            .iter()
+            .map(encode_grant_entry)
+            .collect::<Result<_, _>>()
+            .expect("role delegate: an SDK caller supplies readable grants"),
+    );
     let mut fields: Vec<(ciborium::Value, ciborium::Value)> = vec![
         (entity_ecf::text("context"), entity_ecf::text(context)),
         (
@@ -791,6 +816,7 @@ mod tests {
 
     fn sample_grants() -> Vec<GrantEntry> {
         vec![GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["system/tree".into()]),
             resources: PathScope::new(vec!["app/notes/*".into()]),
             operations: IdScope::all(),

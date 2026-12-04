@@ -6620,3 +6620,203 @@ across restarts and a consumer MUST NOT read `connected` as reachability without
 connection. (c) needs no write and moves the obligation to readers.
 
 **Not asserted.** Not reproduced on a device, and go/py not read.
+
+## §6.2's `U-2` policy `peer_pattern` width CONTRADICTS §4.5a item 1a — a SHA-384 peer cannot satisfy both
+
+*Filed 2026-10-05, implementing `0.8.3.24`'s U-2 from `ROUTING-2026-10-03-b` (arch) §3, relayed by
+`ROUTING-2026-10-05-a-entity-core-rust-entity-core-py-build-0-8-3-24-g2-and-i1-are-answered-for-you-and-every-red-against-gos-gate`
+(go) §3 item 8. This is **not** a question with free degrees — it is two landed `[MUST]`s that
+cannot both hold, and we have picked one.*
+
+**The two passages.**
+
+- §6.2, as folded at `0.8.3.24` (keystone U-2): a policy hex `peer_pattern` *"must be the **active**
+  format's length, otherwise `400 invalid_request`"* — 98 hex characters on a SHA-384 home.
+- §4.5a **item 1a** (normative, v7.77): the `system/peer` identity entity *"is authored under
+  **ECFv1-SHA-256 (`0x00`) unconditionally** — on every connection, whatever the active format, and
+  whatever the peer's home format."* §1.2 calls it *"the one named exception"* to uniform
+  home-format authoring. §4.5a item 4 draws the consequence: the authored and the floor-derived
+  identity hash *"are the same bytes"*, so `signature.signer`, a cap's `granter`/`grantee` and **the
+  `{peer_id_hex}` path segment** are *"one value instead of two that coincide."* §1.8's
+  application note says the same thing again.
+
+**The contradiction.** A policy `peer_pattern` names a peer's `system/peer` identity entity. Item 1a
+guarantees that hash is `0x00` + a 32-byte digest — 33 bytes, **66 hex characters** — for every peer
+in the network, always. So on a SHA-384 home §6.2 requires refusing 98-character values' only
+alternative: it requires *demanding* 98 characters, which no identity hash can ever be. **A SHA-384
+peer that implements §6.2 as folded can never write a policy entry for any peer**, including itself.
+There is no input that satisfies both rules.
+
+**What we shipped (interim).** Item 1a. `is_invariant_pointer_hex`
+(`extensions/capability/src/lib.rs`) accepts exactly 66 lowercase-hex characters with a leading
+`00`, on every home format. It is the only reading under which a SHA-384 peer functions, and it is
+derived from the rule that is emphatic and repeated in three sections rather than from the one
+clause that is new.
+
+**This narrowed what we accepted, and the predecessor was wrong under either reading.** It read the
+leading format byte and accepted any allocated format's self-consistent width — 66 **or 98** — so it
+admitted a 98-character value that names nothing. Note this **inverts** `POL-DF-7`
+(`extensions/capability/src/tests.rs`), which asserted the 98-hex width MUST pass and was itself a
+cross-impl regression fix. That row cites **v7.70** §1.2; item 1a is **v7.77**, so the row went stale
+rather than having been mistaken. The test now carries the inversion and its reasoning.
+
+**Two lineages, independently.** `entity-core-go` *"accepts only 66 characters, and refuses any other
+width with `invalid_request`"*, reached from its own code and the same item-1a reasoning, and sent to
+arch tagged `unsure`. We confirm it from the citation chain above and do not think it is unsure.
+Per [ADR-0012] two ground-up implementations agreeing is worth more than either alone — though note
+honestly that we read go's packet before finishing this, so the *reading* is confirmation and only
+the citation chain is independent.
+
+**Ask.** Correct §6.2's U-2 clause to the §4.5a item 1a floor (66, unconditionally), or state
+explicitly why a policy `peer_pattern` is not an identity pointer — in which case what it points at,
+and how a peer derives it, both need saying. `entity-core-py` is unmeasured on this cell.
+
+**Measured.** The contradiction is derived from the spec text, not observed on the wire: on a
+SHA-256 home all three readings (ours-before, ours-now, go's, arch's folded) agree, which is why
+go's gate — a SHA-256 home — scores every one of them green. It bites only on a SHA-384 home, and
+go's SHA-384 gate does not drive `configure`.
+
+## §5.2 `grant_readable`'s `peers` clause, read literally, reorders itself ahead of §6.5's §1.4 address gate
+
+*Filed 2026-10-05, implementing `0.8.3.24`'s `grant_readable`. **Measured from outside**: the
+literal transcription took `entity-core-go`'s
+`authz.dispatch_inbound_foreign_namespace_refused` from `400 invalid_request` to
+`403 capability_denied` on a live run against our peer.*
+
+**The passage.** §5.2 / §3.6 (0.8.3.24): *"A grant-entry is readable when it is a map;
+`handlers`, `resources` and `operations` are each present and readable; **`peers`, if present and
+not null, is readable and holds only `*` and peer-ids**; and `constraints` and `allowances`, if
+present and not null, are maps."* And §5.6: `grant_readable` opens `grant_subset`, so it gates
+**attenuation**.
+
+**What a literal reading does.** Transcribe the emphasised clause into the decode boundary and a
+grant whose `peers` value is not a peer-id is unreadable; unreadable means `grant_subset` returns
+false; so the whole capability fails §5.6 attenuation inside `verify_request`. §6.5's established
+ladder runs `verify_request` **before** the §1.4 address gate — so an EXECUTE at a foreign handler
+uri, presented with such a cap, is answered `403 capability_denied` and the address refusal §6.5
+step 3 calls *"a gate, not an ordering preference"* **never fires**. The peer returns an
+authorization verdict about a request it owed an address refusal.
+
+go's fixture is built to exercise exactly that ordering and says so: a cap carrying
+`peers: {include: ["1FZfarForeignPeerRRRRRRRRRRRRRRRRRRRRRRRRRRRRR"]}` — *"a syntactic-but-unowned
+foreign peer id: exactly 46 Base58 chars so every impl's `is_peer_id` recognizes it"* — and the
+comment *"the peers scope on the delegated cap is irrelevant — **the gate fires ahead of
+authorization** — so any scope exercises it."*
+
+**⛔ The real divergence is the ORDERING, and go's source settles which half is in question.**
+Our first framing of this entry guessed the disagreement was about the clause. It is not.
+`ROUTING-2026-10-05-c-…` §3 states go's position plainly: *"Since `0.8.3.24` (§5.2
+`scope_readable`, `is_peers`), any `peers` value other than `*` or a **canonical peer-id** makes
+the grant unreadable"* — go implements the clause the same strict, FORM-based way we first did, and
+go still passes `dispatch_inbound_foreign_namespace_refused`. So the clause is not the variable.
+
+What differs is **where the §1.4 address gate sits relative to chain verification**:
+
+| | address gate | chain verification (`verify_request`) |
+|---|---|---|
+| `entity-core-go` (`core/protocol/execute.go` `handleExecute`) | **first**, at the top of dispatch | after |
+| `entity-core-rust` (`connection.rs` `dispatch_request`) | after | **first** |
+| §6.5's established pseudocode | after | **first** |
+
+go's comment at its gate: *"MUST be refused at canonicalization — 400 invalid_request — **BEFORE
+handler resolution AND before the connect branch**. §6.5 step 3 is a GATE, not an ordering
+preference."* go also confirms P-5's rung order inside that gate — *"a wire EXECUTE whose handler
+path fails `validate_absolute_path` is `400 invalid_path`, ordered BEFORE the foreign-namespace
+row"* — which is what we now implement.
+
+**So we follow §6.5's written ladder and go follows §6.5 step 3's prose, and the two disagree.**
+Under the written ladder, chain verification runs first, so a cap that fails §5.6 attenuation
+returns `403` and the address gate is never reached — which makes the gate's own `[MUST]`
+unreachable for exactly the inputs it was written to catch. Under go's reading the address refusal
+is unconditional and the strict `peers` clause is harmless.
+
+**Residual question (separable, and narrower than we first wrote).** Does §3.6 rule 2's
+*"peer-ids"* mean the SHAPE check (`is_peer_id`, ≥46 Base58) or the FORM check (§1.5's table,
+0.8.3.21: *"a value that decodes with any other `hash_type` … is not a peer-id"*)? go's *fixture*
+is built to satisfy the shape check while go's *implementation* applies the form check, so go's
+own gate only passes because of the ordering above. This matters to keystone's census, which go
+asks arch to carry: go reports four L4 `peers` cells (and the `L1-PEE-*` family) going stale
+because those operands now make a grant unreadable.
+
+**What we shipped (interim).** The **shape** of `peers` is readability — an ill-typed `peers`
+scope is normalized away at decode and cannot be re-judged later, so it must be caught there. The
+**values** are not: that clause stays in `peers_dimension_admits`, where it already was, and
+answers *"this grant satisfies no dispatch"* at the dispatch check — the effect §3.6 rule 2
+requires — without reordering ahead of the address gate. The mint side is unaffected:
+`non_canonical_peers_value` refuses it with `400 unsupported_key_type`, which is the code §3.6
+names there anyway rather than a readability refusal.
+
+**Ask — and it is now one ruling, not two.** **Rule on §6.5's established ladder: does the §1.4
+address gate precede `verify_request` or follow it?** Everything else falls out.
+
+- If it **precedes** (go's reading, and what §6.5 step 3's own prose says): §6.5's pseudocode
+  ordering is wrong and should be corrected, the `peers` clause can stay in attenuation
+  readability as written, and **we** hoist our gate — the cohort converges on go's shape. This is
+  the reading we expect to be right; we have not made the change because it is a non-trivial
+  reordering of our dispatch path and the ruling decides it.
+- If it **follows** (the pseudocode as written): then the §1.4 gate's `[MUST]` is unreachable
+  whenever the presented capability is independently refusable, go's
+  `dispatch_inbound_foreign_namespace_refused` needs its reference answer revisited, and the
+  `peers` clause needs to be excluded from attenuation readability — which is our interim choice.
+
+Separately, **rule shape-vs-form for *"peer-ids"* in §3.6 rule 2**, and note that go has asked
+arch to carry a census correction to `entity-core-keystone` on the strength of the form reading.
+
+**Measured.** Our full run of `../entity-core-go/scripts/validate-complete.sh rust` on a SHA-256
+home: the literal reading scored `1685 total, 1669 passed, 15 warned, 1 failed` with that one
+failure; the interim choice above is what the re-run measures.
+
+---
+
+## `EXTENSION-SUBSTITUTE` uses `network_error` normatively and omits it from its own owned-codes list — and the status it names is not a §3.3 row
+
+**Passages.** `EXTENSION-SUBSTITUTE.md` §3.2 closes with *"Error codes owned by this extension:
+`substitute_chain_pending` (503), `substitute_chain_exhausted` (informative 404 meta),
+`manifest_signature_invalid` (§7.2), `manifest_stale_seq` (§7.2)."* That reads as a complete
+enumeration — it is the only code table the document has. But three other passages of the same
+document use `network_error` as though it were owned:
+
+- §7-area prose: *"to the http convention built the URL and attempted the GET, answering **`502
+  network_error`**."*
+- the error-mapping sentence: *"transient errors (5xx, `network_error`) advance to the next
+  entry. A `404` for a hash referenced by a (valid-signature) manifest surfaces as
+  `network_error`."*
+- the publishing-order paragraph: *"Consumer on 404 during a path_index fetch: surface
+  `network_error`."*
+- and the test-vector list names `TV-CDN-PUB-1` as *"not-yet-uploaded hash → `network_error` +
+  advance"*, so a conformance row is keyed to it.
+
+**The ambiguity.** Two readings, and §3.3's Default-code force (`0.8.2.7`) makes them differ on
+the wire:
+
+1. `network_error` **is** owned by this extension and §3.2's list is incomplete. Then the code is
+   defined, every seat emitting it is conformant, and the list wants a fifth row.
+2. §3.2's list is authoritative and the prose uses `network_error` informally. Then the code is
+   defined nowhere, an undefined spelling is non-conformant, and the fallback is the status's
+   §3.3 default.
+
+**And a second question riding on it: `502` is not a row of §3.3.** §3.3's status set is
+`200 · 207 · 400 · 401 · 403 · 404 · 409 · 429 · 500 · 501 · 503`. `502` appears in no row, so a
+refusal at `502` has **no default `code` to fall back to** and therefore no conformant spelling
+available at all — which is `X-10`'s defect one status over, in an extension rather than in core.
+`core/handler` declares `STATUS_BAD_GATEWAY = 502` and this tree emits it at four sites.
+
+**What we shipped (interim).** Reading 2, because it fails closed and is conformant under either
+resolution: the transport-failure and body-read arms take §3.3's 503 default
+(`service_unavailable`), the origin-404 arm takes `not_found` (§3.2's own spelling for a terminal
+entry), and the *"other upstream status"* arm moves from `502` to `503` — the chain cannot tell
+the difference, since the error mapping advances on any 5xx. **Three content-integrity sites are
+left at `502`** (`decode_entity`, `hash_mismatch`, `rehash`) and are NOT changed: the question
+there is which *status* an origin serving wrong bytes deserves, and picking one would be inventing
+a rule rather than reading one.
+
+**Ask.** (a) Is `network_error` owned by `EXTENSION-SUBSTITUTE`, and at which status? (b) May an
+extension introduce a status core's §3.3 does not enumerate, and if so what supplies its default
+`code`? If the answer to (b) is no, the four `502` sites in this tree and the `502 network_error`
+sentence both move.
+
+**Provenance.** `entity-core-go` listed `network_error` / `http_status` / `read_body` as *"not
+settled by our search"* and asked us to check them against the extension's own code table
+(`ROUTING-2026-10-05-e` §2). We did; this is what the table says. ⚠ go's packet also reports the
+same whole-word search as finding `network_error` *"in neither"* spec repo, which is not what the
+search returns — it is in `EXTENSION-SUBSTITUTE` and `EXTENSION-NETWORK`. Correction routed.

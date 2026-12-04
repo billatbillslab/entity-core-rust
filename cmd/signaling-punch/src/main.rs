@@ -238,6 +238,7 @@ fn connect_seed() -> Vec<(String, Vec<GrantEntry>)> {
     vec![(
         "default".to_string(),
         vec![GrantEntry {
+            readable: true,
             handlers: entity_capability::PathScope::new(vec![entity_protocol::CONNECT_PATH.into()]),
             resources: entity_capability::PathScope::new(vec![]),
             operations: entity_capability::IdScope::new(vec!["ping".to_string()]),

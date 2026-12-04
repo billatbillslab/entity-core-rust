@@ -326,6 +326,21 @@ convergence* ([ADR-0012]). An `Option` on a required member makes the omission b
 representable and invisible; a bare field makes the compiler the gate and finds every site.
 When a spec revision adds a required member, change the **type**, not the call sites.
 
+⛔ **A value the spec PINS to a constant format must not be reached through a
+configurable default** — same surface, same cohort blindness, found at `0.8.3.24`. Two
+values are pinned: the `system/peer` identity entity (§4.5a item 1a) and **both legs of
+`hello`** (§4.7, 0.8.3.14), each *"whatever the home format"*. `HelloData::to_entity`
+used `Entity::new`, which reads the process home (`set_default_hash_format`), so a peer
+started `--hash-type sha384` authored its hello at `0x01` and **was refused at §4.7 step 4
+by every conformant responder, its own included**. Use
+`new_with_format(.., HASH_ALGORITHM_SHA256)`. ⚠ **The receive half was implemented *and*
+tested, and the comment beside it asserted the rule** — true only while the default
+happened to equal the constant. A claim that holds by coincidence of a default reads
+exactly like one that holds by construction. Every lane here runs the SHA-256 home, where
+the two agree, and **go's gate could not measure any seat's SHA-384 handshake until go
+fixed its own copy** of this. Gate: `hello_floor_authoring.rs`, which *sets* the home
+format rather than trusting it.
+
 - **Byte fidelity:** entity `data` must be preserved as-is — never decode+re-encode.
 - **ECF is deterministic:** sorted keys, minimal integers, definite lengths (RFC 8949 §4.2).
 - **Hash input is only `{type, data}`** — never the `content_hash` itself.
@@ -336,6 +351,29 @@ When a spec revision adds a required member, change the **type**, not the call s
   `docs/agents/memory/SPEC-RULINGS-AND-ROUTING.md`, along with our deliberate,
   filed departure from §4.1's pseudocode ordering. **Read it before implementing a
   routed item**; closing the item at the pointer leaves the defect in the tree.
+⛔ **§1.5 asks TWO questions and `KeyType` answers only one of them.** *"Is this a
+peer-id"* — grant readability, a `peers` value, a policy `peer_pattern`, a path's first
+segment — is a function of §1.5's **tables and the value, never of the algorithms the
+evaluating peer implements** (§5.2: *"two peers MUST decide one grant's readability
+identically"*): use `key_type_is_allocated` / `has_declared_form` / `in_declared_form`.
+*"Must I verify this identity"* — a `peer_id` field at `hello` or `authenticate` — is local
+support, `classify_form`, and refusing an allocated code we do not implement is conformant
+**there and nowhere else**. Reading the second predicate for the first made a signed grant
+naming a canonical ML-DSA-65 id (`0x03`, Allocated) **void here and honoured at go and py**.
+⚠ The three predicates differ: allocated-with-no-declared-form (`0xF0`–`0xFD`) and
+declared-form-but-Reserved (`0x04`–`0x0A`) are the controls that tell a real fix from a
+coincidence. `docs/agents/memory/WIRE-AND-ENCODING.md` carries the table of the five call
+sites; gate: `is_canonical_peer_id_reads_the_tables_not_what_this_peer_implements`.
+
+- **Every `code` we emit owes a definition in a specification** (§3.3's Default-code force,
+  `0.8.2.7`), and the gate is `core/handler/tests/status_code_vocabulary.rs`, which freezes the
+  179 spellings this tree emits. §3.3's 401/409/429/503 defaults are
+  `authentication_failed` / `conflict` / `rate_limited` / `service_unavailable`; prefer a
+  *defined* more-specific code over the default (`path_exists`, not `conflict`, for a path that
+  is already bound). ⚠ **`502` is in no §3.3 row**, so nothing emitted there can be conformant
+  — routed. A code-hygiene grep MUST follow the `CODE_*` constant hop; a literal-only search
+  reports clean on a tree that emits the code through one.
+
 - **`system/hash` is always a 33-byte CBOR bstr** (`algorithm || digest`, 0x00 + 32-byte
   digest) — as a single field, array element, or map key. NOT a flat `{format_code, digest}`
   record and NOT a CBOR map. (§4.5 bstr-extension overrides §2.8's named-type→record rule.)

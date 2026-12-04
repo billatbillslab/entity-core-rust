@@ -49,46 +49,68 @@
 //! A reader matching a failure message against this table should not read the
 //! shared code as "the mutation missed."
 //!
-//! # The two axes that make this observable, and why one is not enough
+//! # ⛔ Axis 1 is GONE as of `0.8.3.24`, and the five discriminators went with it
 //!
-//! The fixture is **lossy under re-encode** and the round trip is
-//! **cross-peer**. Drop either and the row passes against the broken code:
+//! The table above is the historical record, not a claim about today. This
+//! vector needed two axes — a fixture **lossy under re-encode** and a
+//! **cross-peer** round trip — and the first one no longer exists.
 //!
 //! 1. **Bytes `to_ecf` cannot author.** Every re-encode under scrutiny is the
-//!    *identity* on anything our own codec round-trips, so a fixture built by
-//!    `ciborium::from_reader` + `to_ecf` makes the broken and the fixed
-//!    implementation byte-identical. The fixture's `data` is `{"v":
-//!    undefined}` — CBOR simple value 23, `0xF7`.
+//!    *identity* on anything our own codec round-trips, so a fixture the codec
+//!    can author makes the broken and the fixed implementation byte-identical.
+//!    This fixture was therefore chosen by **measurement**, twice, and each
+//!    choice was retired by the next spec revision:
 //!
-//!    ⛔ **This fixture was `{"v": 1}` with the `1` written non-minimally
-//!    (`0x18 0x01`), and `0.8.3.23` made that input unreachable.** §1.11 now
-//!    refuses a non-canonical frame at the admission boundary, so the old
-//!    fixture could never cross a socket to be measured — the row would have
-//!    gone red for the right reason and stopped testing byte fidelity at all.
-//!    This is arch's §3.2 correction, which found the identical defect in
-//!    `entity-core-go`'s `merge_noncanonical_byte_fidelity`: *"The check's
-//!    purpose, catching a peer that rebuilds entity data from decoded values,
-//!    is sound; its fixture is not. Keep the fidelity teeth with a **canonical**
-//!    fixture that a lossy decoder breaks."*
+//!    - `{"v": 1}` with the `1` non-minimal (`0x18 0x01`) — retired by
+//!      `0.8.3.23`, which refuses a non-canonical frame at admission, so it
+//!      could never cross a socket to be measured. (Arch's §3.2 correction,
+//!      which found the same defect in go's `merge_noncanonical_byte_fidelity`:
+//!      *"keep the fidelity teeth with a **canonical** fixture that a lossy
+//!      decoder breaks."*)
+//!    - `{"v": undefined}` (`0xF7`) — the one value that was admissible *and*
+//!      lossy (`ciborium` decodes it, `to_ecf` writes back `0xF6`). **Retired by
+//!      `0.8.3.24`/ECF 1.11**, which makes `undefined` not-an-ECF-value. arch
+//!      predicted this exactly and go relayed it as *"your fidelity fixture
+//!      needs another candidate."*
 //!
-//!    ⚠ **`undefined` was chosen by MEASUREMENT, not by taste.** Of arch's
-//!    suggested replacements — unknown field, `null` vs absent, a float16, an
-//!    integer vs an equal float, a large integer — **every one survives this
-//!    codec's round trip byte-for-byte** and would have left the row with no
-//!    teeth at all: `to_ecf` emits shortest floats and length-first keys and
-//!    handles `u64` past `i64::MAX`, so it reproduces all of them exactly.
-//!    `undefined` is the one that does not: `ciborium` decodes `0xF7` and
-//!    `to_ecf` writes back `0xF6` (`null`). It is canonical ECF — no member of
-//!    §9.2's class — so it is admitted, and it is lossy through exactly the
-//!    decode-and-rebuild step the five mutations below install.
-//! 2. **Two peers.** The merge target must never have seen the entity. Merge
-//!    binds `path → hash` from the *source trie*; if the target already holds
-//!    that hash, the binding resolves whether or not the envelope ingest did
-//!    anything at all.
+//!    ⛔ **There is no third candidate, and the reason is structural rather
+//!    than a failure to look.** Canonical ECF is a *unique* encoding, so a
+//!    canonical encoder is **the identity on every canonical input** — which is
+//!    precisely what §10.3's re-encode-and-compare detection rests on. Strict
+//!    §1.11 admission therefore makes *admissible ⇒ not lossy* a theorem, not a
+//!    coincidence. Re-measured against ciborium 0.2.2 under `0.8.3.24`
+//!    admission: float16 `1.0`/`-0.0`/`NaN`/`Infinity`, a float64 past f32
+//!    range, a `u64` past `i64::MAX`, a large negative, `null`, `true`, an
+//!    empty bstr, a nested empty map and correctly-ordered mixed-major keys are
+//!    **all** the identity; the three still lossy (`undefined`, a non-shortest
+//!    float32, out-of-order mixed-major keys) are **all inadmissible**.
 //!
-//! **Measured, not argued:** against the pre-fix tree, the same fixture merged
-//! into a target sharing the source's store **passed**. Axis 2 alone is worth
-//! as little as axis 1 alone.
+//!    ⭐ **So M1/M2/M6/M7/M8 are now unreachable defects rather than undetected
+//!    ones** — for admissible bytes a decode+re-encode *cannot* change them.
+//!    The coverage moved to the admission boundary, which is the stronger place
+//!    for it. What is genuinely lost is the **regression** signal: reintroduce
+//!    any of those five re-encodes today and this row stays green.
+//!
+//!    ⛔ **That makes the emptiness load-bearing, so it has an alarm:**
+//!    `entity_wire`'s `an_admissible_frame_is_a_fixed_point_of_our_encoder`.
+//!    If a codec bump or an ECF revision ever makes some admissible value lossy
+//!    again, byte infidelity is a live defect again with no fixture here to
+//!    catch it — that gate fires and names this header. Without it, *"no fixture
+//!    is possible"* decays silently into *"nobody checked."*
+//!
+//! 2. **Two peers.** This axis is intact and still load-bearing. The merge
+//!    target must never have seen the entity: merge binds `path → hash` from the
+//!    *source trie*, so if the target already holds that hash the binding
+//!    resolves whether or not the envelope ingest did anything at all. Measured,
+//!    not argued — against the pre-fix tree the same fixture merged into a
+//!    target sharing the source's store **passed**.
+//!
+//! What the row still proves, and why it is kept rather than deleted: the
+//! cross-peer extract→merge pipeline carries bytes, bindings and statuses
+//! end-to-end across two sockets. And the two retired fixtures are now **refusal
+//! vectors** in this same file — `NON_CANONICAL` and `UNDEFINED` — which is
+//! strictly more conformance signal than either ever gave as a fidelity
+//! fixture.
 //!
 //! # What this says about the cohort's coverage
 //!
@@ -110,17 +132,45 @@ use entity_types::SignatureData;
 
 use std::sync::Arc;
 
-/// `{"v": undefined}` — CBOR simple value 23. See axis 1 in the header: this
-/// fixture **is** the test. It is canonical ECF (so it is admitted at the
-/// boundary) and `ciborium::from_reader` + `to_ecf` flattens it to `{"v":
-/// null}` — `0xa1 0x61 0x76 0xf6` — so any layer that rebuilds `data` from
-/// decoded values changes the bytes and the row goes red.
-const LOSSY_UNDER_REENCODE: [u8; 4] = [0xa1, 0x61, 0x76, 0xf7];
+/// `{"v": 1.0}` with the float written as a float16 — canonical ECF (shortest
+/// form preserving the value, ECF §4.1 Rule 4) and a `data` shape the happy
+/// path does not author.
+///
+/// ⛔ **This fixture is NOT lossy under re-encode, and that is the honest state
+/// of this vector after `0.8.3.24` — read the header's axis 1.** It is named
+/// for what it still does (carry bytes across the pipeline) and not for teeth
+/// it no longer has.
+const CANONICAL_FIDELITY_DATA: [u8; 6] = [0xa1, 0x61, 0x76, 0xf9, 0x3c, 0x00];
 
 /// The pre-`0.8.3.23` fixture, kept as the **negative** control: `{"v": 1}`
 /// with the `1` written non-minimally. It is no longer a byte-fidelity
 /// fixture — it is a non-canonical frame, and §1.11 refuses it at admission.
 const NON_CANONICAL: [u8; 5] = [0xa1, 0x61, 0x76, 0x18, 0x01];
+
+/// `{"v": undefined}` — **this vector's own former fixture, now a refusal
+/// vector**, and the second negative control beside [`NON_CANONICAL`].
+///
+/// ECF 1.11 (`0.8.3.24`, P-6) makes `undefined` not-an-ECF-value, so the bytes
+/// that used to be the only thing giving this file teeth are now the input a
+/// conformant peer must refuse `400 non_canonical_ecf`. `entity-core-go`
+/// measured our live peer **admitting it, 200** (`merge_p6_undefined_refused`),
+/// so this is the wire row for that red — asserted here rather than only in
+/// `core/wire`'s unit sweep, because the unit sweep is a floor under a vector
+/// and this file is the standing proof of that distinction.
+const UNDEFINED: [u8; 4] = [0xa1, 0x61, 0x76, 0xf7];
+
+/// `{"v": <unassigned simple E0>}` — go's other P-6 input, and the one that got
+/// **no response at all**: a 20-second timeout while our peer kept serving
+/// (`merge_p6_unassigned_simple_refused`). §4.11 owes a coded frame.
+///
+/// ⚠ **The silent drop was DOWNSTREAM of an admission gap, not a hole in the
+/// §4.11 path.** The walker admitted `0xE0` (its major-7 arm passed every
+/// `ai 0..=23`), so the frame reached dispatch and something past admission
+/// failed without answering. It is closed at the boundary now, where the
+/// refusal path is the one that already always answers — and `execute`'s own
+/// `expect` (*"the peer must ANSWER — a timeout here is a dropped frame, not a
+/// refusal"*) is what fails if that ever stops being true.
+const UNASSIGNED_SIMPLE: [u8; 4] = [0xa1, 0x61, 0x76, 0xe0];
 const SEED_TYPE: &str = "test/noncanon";
 
 fn sign(kp: &Keypair, signer: entity_hash::Hash, target: entity_hash::Hash) -> Entity {
@@ -139,6 +189,7 @@ fn sign(kp: &Keypair, signer: entity_hash::Hash, target: entity_hash::Hash) -> E
 /// fail for the wrong cause.
 fn wide_grant() -> GrantEntry {
     GrantEntry {
+        readable: true,
         handlers: PathScope::all(),
         resources: PathScope::new(vec!["/*/*".into()]),
         operations: IdScope::all(),
@@ -268,11 +319,11 @@ async fn a_non_canonical_entity_survives_extract_then_merge_to_a_second_peer() {
     // Index` reads the entity out of the content store to learn its type, so a
     // bind that precedes the put indexes nothing and every row goes trivially
     // empty.
-    let seeded = Entity::new(SEED_TYPE, LOSSY_UNDER_REENCODE.to_vec()).expect("seed entity");
+    let seeded = Entity::new(SEED_TYPE, CANONICAL_FIDELITY_DATA.to_vec()).expect("seed entity");
     let true_hash = seeded.content_hash;
     assert_eq!(
         seeded.data,
-        LOSSY_UNDER_REENCODE.to_vec(),
+        CANONICAL_FIDELITY_DATA.to_vec(),
         "Entity::new stores `data` verbatim, or this fixture is already flattened"
     );
     source
@@ -428,7 +479,7 @@ async fn a_non_canonical_entity_survives_extract_then_merge_to_a_second_peer() {
     );
     assert_eq!(
         got.data,
-        LOSSY_UNDER_REENCODE.to_vec(),
+        CANONICAL_FIDELITY_DATA.to_vec(),
         "§5.4 — the bytes crossed two sockets, an extract and a merge, unchanged"
     );
 }
@@ -491,33 +542,65 @@ async fn a_non_canonical_params_frame_is_refused_non_canonical_ecf() {
          admitted — got {status}"
     );
 
-    // ⛔ And the non-canonical twin: refused, with the code that names the
+    // ⛔ And the non-canonical twins: refused, with the code that names the
     // caller's remedy.
-    let bad_params = Entity::new(SEED_TYPE, NON_CANONICAL.to_vec()).expect("non-canonical params");
-    let (status, result) = execute(
-        &ep,
-        &client,
-        &server,
-        "noncanon-probe",
-        &format!("/{}/system/tree", server.pid),
-        "get",
-        &bad_params,
-        Some(&ResourceTarget {
-            targets: vec![format!("/{}/nothing/here", server.pid)],
-            exclude: vec![],
-        }),
-        &auth,
-    )
-    .await;
+    //
+    // Three inputs, three spec revisions, one class. `NON_CANONICAL` is
+    // `0.8.3.23`'s; `UNDEFINED` and `UNASSIGNED_SIMPLE` are ECF 1.11's (P-6)
+    // and are the two go measured against our live peer — one admitted `200`,
+    // the other answered **nothing at all** for 20 seconds. Driven through the
+    // same `execute` helper, whose own `expect` fails on a timeout, so a
+    // regression to the silent drop reddens here rather than hanging.
+    for (label, data, why) in [
+        (
+            "non-minimal integer",
+            NON_CANONICAL.to_vec(),
+            "a member of §9.2's class since 0.8.3.23 — NOT `invalid_request`, which \
+             would tell an honest caller its frame is broken when its encoder is",
+        ),
+        (
+            "undefined",
+            UNDEFINED.to_vec(),
+            "ECF 1.11: `undefined` is not an ECF value; go measured this peer ADMITTING \
+             it with 200 (`merge_p6_undefined_refused`)",
+        ),
+        (
+            "unassigned simple value",
+            UNASSIGNED_SIMPLE.to_vec(),
+            "ECF 1.11: every simple value but false/true/null is non-ECF. go got NO \
+             RESPONSE for this one (`merge_p6_unassigned_simple_refused`) — a \
+             pre-admission refusal owes a coded frame (§4.11)",
+        ),
+    ] {
+        let bad_params = Entity::new(SEED_TYPE, data).expect("params entity");
+        let (status, result) = execute(
+            &ep,
+            &client,
+            &server,
+            &format!("noncanon-probe-{label}"),
+            &format!("/{}/system/tree", server.pid),
+            "get",
+            &bad_params,
+            Some(&ResourceTarget {
+                targets: vec![format!("/{}/nothing/here", server.pid)],
+                exclude: vec![],
+            }),
+            &auth,
+        )
+        .await;
+
+        assert_eq!(
+            status,
+            400,
+            "{label}: refused at admission — {why}. Got {status} {}",
+            error_code(&result)
+        );
+        assert_eq!(
+            error_code(&result),
+            "non_canonical_ecf",
+            "{label}: the code names the caller's remedy (§4.7) — {why}"
+        );
+    }
 
     server.task.abort();
-
-    assert_eq!(status, 400, "a non-canonical frame is refused at admission");
-    assert_eq!(
-        error_code(&result),
-        "non_canonical_ecf",
-        "a non-minimal integer is a member of §9.2's class — NOT \
-         `invalid_request`, which would tell an honest caller its frame is \
-         broken when its encoder is (§4.7, 0.8.3.23)"
-    );
 }

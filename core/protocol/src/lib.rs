@@ -14,9 +14,10 @@ use thiserror::Error;
 // Re-export public API
 pub use connect::{
     build_authenticate_envelope, build_connect_execute, build_connect_execute_at,
-    default_advertised_hash_formats, default_advertised_key_types, default_advertised_protocols,
-    hello_timestamp_now, negotiate_active_format, protocols_compatible, AuthenticateData,
-    Connection, ConnectionState, HelloData, CONNECT_OPERATIONS, CONNECT_PATH,
+    check_response_hello_peer_id, default_advertised_hash_formats, default_advertised_key_types,
+    default_advertised_protocols, hello_timestamp_now, negotiate_active_format,
+    protocols_compatible, AuthenticateData, Connection, ConnectionState, HelloData,
+    CONNECT_OPERATIONS, CONNECT_PATH,
 };
 pub use response::{
     build_error_response, build_error_response_with_marker, build_execute_response,
@@ -279,10 +280,10 @@ impl ProtocolError {
     /// error-code registry. Stable across cohort impls — the
     /// AGILITY-UNKNOWN-1 / FORMAT-CODE-INTERPRETATION-1 / CAP-FREEZE-1 vectors
     /// assert on these exact strings. Errors without a dedicated registry
-    /// entry surface as the call-site default ("verification_failed",
-    /// "invalid_request", etc.); only dedicated-registry variants
-    /// override here. **Not `handshake_failed`** — 0.8.2.5 names that code
-    /// non-conformant outright, as a code appearing in no spec code set.
+    /// entry surface as the call-site default (see
+    /// [`ProtocolError::wire_error_code_or_default`]); only dedicated-registry
+    /// variants override here. **Not `handshake_failed`** — 0.8.2.5 names that
+    /// code non-conformant outright, as a code appearing in no spec code set.
     pub fn wire_error_code(&self) -> Option<&'static str> {
         match self {
             Self::UnsupportedKeyType(_) => Some("unsupported_key_type"),
@@ -312,7 +313,61 @@ impl ProtocolError {
             Self::InvalidSignature => Some("invalid_signature"),
             Self::MissingSignature => Some("missing_signature"),
             Self::HashMismatch => Some("hash_mismatch"),
+            // ⛔ **The 403 family carries `capability_denied`, and these arms
+            // exist because the DEFAULT used to answer for them** (0.8.3.24).
+            // Each of these is 403 in `wire_status_code` and had no entry here,
+            // so `wire_error_code().unwrap_or("verification_failed")` at the
+            // response boundary emitted **`403 verification_failed`** — a code
+            // §3.3 forbids on an authorization path outright: *"implementations
+            // MUST NOT surface a generic catch-all default (e.g.
+            // `verification_failed`) on an authorization path."* Two of them
+            // (`CapabilityInvalid`, `MissingEntity`) carry doc comments naming
+            // `capability_denied` as their required code while the code emitted
+            // the opposite; `MissingEntity` had an arm, `CapabilityInvalid` did
+            // not. The measurement that surfaced it is `entity-core-go`'s G-2
+            // row, which saw one of these on one input; the class is seven.
+            Self::AttenuationViolation
+            | Self::MissingCapability
+            | Self::MissingCapabilityEntity
+            | Self::GranteeMismatch
+            | Self::NotLocalPeer
+            | Self::CapabilityInvalid(_) => Some("capability_denied"),
+            // ⚠ **The OTHER 403 code, and the split is by whose authority
+            // failed** (0.8.3.13; §6.6 item 2): `permission_denied` is the
+            // **handler's own** grant missing or failing §6.8 validation, never
+            // a caller-side refusal. This variant is unconstructed in this tree
+            // today — `core/peer/connection.rs` emits the string directly at its
+            // three §6.8 sites — so it is mapped by NAME to keep the two codes
+            // from collapsing if a future site reaches for the variant instead.
+            Self::PermissionDenied(_) => Some("permission_denied"),
             _ => None,
+        }
+    }
+
+    /// The §4.7 `code` to put on the wire for this error: its dedicated
+    /// registry entry, or **the catch-all for its own status class**.
+    ///
+    /// ⛔ **The default has to depend on the STATUS, and that is the whole
+    /// point of this function existing** (§3.3, 0.8.3.24). The response
+    /// boundary used to write `wire_error_code().unwrap_or("verification_failed")`
+    /// — a status-blind default — so every 403 variant with no registry entry
+    /// went out as `403 verification_failed`. Enumerating the seven arms above
+    /// fixes today's seven; it does nothing about the eighth, because **the next
+    /// 403 variant anyone adds inherits the 400 catch-all by default and no test
+    /// that exists today fails.** This makes the status pick the default, so a
+    /// new variant is right without anybody remembering.
+    ///
+    /// Call this at a wire-response boundary rather than
+    /// [`ProtocolError::wire_error_code`] — `a_403_never_carries_a_400_catch_all`
+    /// is the gate, and it reads this function over every variant.
+    pub fn wire_error_code_or_default(&self) -> &'static str {
+        if let Some(code) = self.wire_error_code() {
+            return code;
+        }
+        match self.wire_status_code() {
+            STATUS_FORBIDDEN => "capability_denied",
+            STATUS_AUTH_FAILED => "authentication_failed",
+            _ => "verification_failed",
         }
     }
 

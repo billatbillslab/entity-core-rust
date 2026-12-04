@@ -113,6 +113,7 @@ fn make_caller_cap(grants: Vec<GrantEntry>, identity_hash: Hash) -> CapabilityTo
 fn wildcard_cap(identity_hash: Hash) -> CapabilityToken {
     make_caller_cap(
         vec![GrantEntry {
+            readable: true,
             handlers: PathScope::all(),
             resources: PathScope::all(),
             operations: IdScope::all(),
@@ -182,6 +183,7 @@ fn count_caps(li: &Arc<dyn LocationIndex>, cs: &Arc<dyn ContentStore>, prefix: &
 
 fn shared_template_grant() -> GrantEntry {
     GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec!["shared/{context}/*".into()]),
         operations: IdScope::new(vec!["get".into(), "put".into()]),
@@ -386,6 +388,7 @@ async fn assign_rl2_fails_closed_when_caller_authority_insufficient() {
     );
     let narrow_cap = make_caller_cap(
         vec![GrantEntry {
+            readable: true,
             handlers: PathScope::all(),
             resources: PathScope::all(),
             operations: IdScope::new(vec!["get".into()]),
@@ -640,6 +643,7 @@ async fn multi_role_per_peer_creates_distinct_assignments() {
         "admin",
         "auditor",
         vec![GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["system/tree".into()]),
             resources: PathScope::new(vec!["shared/{context}/*".into()]),
             operations: IdScope::new(vec!["get".into()]),
@@ -767,7 +771,11 @@ async fn unassign_role_omitted_form_removes_all_roles_for_peer() {
 // ---------------------------------------------------------------------------
 
 fn define_params(grants: &[GrantEntry]) -> Entity {
-    let arr: Vec<Value> = grants.iter().map(encode_grant_entry).collect();
+    let arr: Vec<Value> = grants
+        .iter()
+        .map(encode_grant_entry)
+        .collect::<Result<_, _>>()
+        .expect("test fixtures are readable grants");
     Entity::new(
         "system/role/define-request",
         to_ecf(&Value::Map(vec![(text("grants"), Value::Array(arr))])),
@@ -801,6 +809,7 @@ async fn define_rl2_fails_closed_when_caller_authority_insufficient() {
     let role_path = format!("/{}/{}", pid, path_role_definition("admin", "operator"));
     let narrow = make_caller_cap(
         vec![GrantEntry {
+            readable: true,
             handlers: PathScope::all(),
             resources: PathScope::all(),
             operations: IdScope::new(vec!["get".into()]),
@@ -848,6 +857,7 @@ async fn define_cascades_re_derive_for_existing_assignees() {
         "admin",
         "operator",
         vec![GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["system/tree".into()]),
             resources: PathScope::new(vec!["shared/{context}/*".into()]),
             operations: IdScope::new(vec!["get".into()]),
@@ -1024,7 +1034,11 @@ fn delegate_params(
     scope: &[GrantEntry],
     expires_at: Option<u64>,
 ) -> Entity {
-    let scope_arr: Vec<Value> = scope.iter().map(encode_grant_entry).collect();
+    let scope_arr: Vec<Value> = scope
+        .iter()
+        .map(encode_grant_entry)
+        .collect::<Result<_, _>>()
+        .expect("test fixtures are readable grants");
     let mut fields = vec![
         (text("context"), text(context)),
         (text("delegate"), Value::Bytes(delegate.to_bytes().to_vec())),
@@ -1074,6 +1088,7 @@ async fn delegate_issues_subset_cap_rooted_at_local_peer() {
 
     // Literal scope (no template variables — SI-20).
     let scope = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec!["shared/group/team-alpha/*".into()]),
         operations: IdScope::new(vec!["get".into()]),
@@ -1200,6 +1215,7 @@ async fn delegate_rejected_when_delegator_does_not_hold_role() {
     let (carol_hash, _) = make_assignee(&cs, 0xC5);
     // SI-20: scope must be literal (no `{context}` substrings).
     let scope = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec!["shared/admin/*".into()]),
         operations: IdScope::new(vec!["get".into()]),
@@ -1229,6 +1245,7 @@ async fn delegate_rejected_when_scope_amplifies_delegator_authority() {
         "admin",
         "operator",
         vec![GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["system/tree".into()]),
             resources: PathScope::new(vec!["shared/{context}/*".into()]),
             operations: IdScope::new(vec!["get".into()]),
@@ -1258,6 +1275,7 @@ async fn delegate_rejected_when_scope_amplifies_delegator_authority() {
 
     // Try to delegate `put` (delegator only has `get`).
     let bigger_scope = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec!["shared/admin/*".into()]),
         operations: IdScope::new(vec!["get".into(), "put".into()]),
@@ -1313,6 +1331,7 @@ async fn delegate_rejected_when_delegate_excluded() {
 
     // SI-20: scope must be literal.
     let scope = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec!["shared/admin/*".into()]),
         operations: IdScope::new(vec!["get".into()]),
@@ -1661,6 +1680,7 @@ fn is_attenuated_rejects_nil_child_against_finite_parent() {
     use entity_capability::is_attenuated;
     let parent = CapabilityToken {
         grants: vec![GrantEntry {
+            readable: true,
             handlers: PathScope::all(),
             resources: PathScope::all(),
             operations: IdScope::all(),
@@ -1890,6 +1910,7 @@ async fn pr1_delegate_chain_depth_is_two() {
 
     let (carol_hash, carol_seg) = make_assignee(&cs, 0xC0);
     let scope = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec!["shared/group/team-alpha/*".into()]),
         operations: IdScope::new(vec!["get".into()]),
@@ -2027,6 +2048,7 @@ mod policy_tests {
 
     fn guest_grants() -> Vec<GrantEntry> {
         vec![GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["system/tree".into()]),
             resources: PathScope::new(vec!["shared/public/*".into()]),
             operations: IdScope::new(vec!["get".into()]),

@@ -1699,6 +1699,7 @@ mod entity_native_tests {
 
         let entry = |handlers: Vec<String>, ops: Vec<String>, resources: Vec<String>| {
             entity_capability::GrantEntry {
+                readable: true,
                 handlers: entity_capability::PathScope::new(handlers),
                 resources: entity_capability::PathScope::new(resources),
                 operations: entity_capability::IdScope::new(ops),
@@ -1822,6 +1823,7 @@ mod entity_native_tests {
         // expression's impure reads. This is 3.34's own subject.
         let uncovering = entity_capability::CapabilityToken {
             grants: vec![entity_capability::GrantEntry {
+                readable: true,
                 handlers: entity_capability::PathScope::new(vec!["system/compute".into()]),
                 resources: entity_capability::PathScope::new(vec!["app/work/installed".into()]),
                 operations: entity_capability::IdScope::new(vec!["install".into()]),
@@ -1913,6 +1915,7 @@ mod entity_native_tests {
         // tree:get on "restricted/path" — eval-time check fails.
         let narrow_cap = entity_capability::CapabilityToken {
             grants: vec![entity_capability::GrantEntry {
+                readable: true,
                 handlers: entity_capability::PathScope::new(vec!["system/compute".into()]),
                 resources: entity_capability::PathScope::new(vec![
                     "app/work/restricted-eval".into()

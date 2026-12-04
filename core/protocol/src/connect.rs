@@ -198,7 +198,38 @@ impl HelloData {
         })
     }
 
-    /// Build a hello entity.
+    /// Build a hello entity, **authored at the ECFv1-SHA-256 floor whatever
+    /// this peer's home format is** `[MUST]` (§4.7, 0.8.3.14: *"both legs of
+    /// `hello` are authored under the floor, ECFv1-SHA-256 (`0x00`)"* — there
+    /// is no active format yet, so the value every party must read first is
+    /// pinned, as §4.5a item 1a pins the identity entity).
+    ///
+    /// ⛔ **This used to be `Entity::new`, and that reads the PROCESS HOME
+    /// format — so a peer started on a SHA-384 home authored its hello at
+    /// `0x01` and was refused by every conformant responder at §4.7 step 4,
+    /// its own included.** The receive half of the rule was already here and
+    /// tested; the comment beside it asserted *"`to_entity` always emits the
+    /// floor, which is the conformant shape"*, and that was true only while
+    /// `default_hash_format()` happened to be the floor. A claim that holds by
+    /// coincidence of a default reads exactly like one that holds by
+    /// construction.
+    ///
+    /// ⚠ **Nothing in this tree could see it, and the reason generalises.**
+    /// Every test and every lane runs on the default SHA-256 home, where the
+    /// home format *is* the floor and the two spellings agree — so the
+    /// encoder and the decoder agreed with each other and with every vector.
+    /// `entity-core-go` hit the identical defect, found it only by running
+    /// `HASH_TYPE=sha384 validate-complete.sh` (which it had not run since
+    /// `0.8.3.14`), and reported that **go's gate could not measure anyone's
+    /// SHA-384 handshake until go fixed its own** — so the cohort's SHA-384
+    /// surface was unmeasured on both sides at once. Measured here before
+    /// fixing, under `set_default_hash_format(0x01)`: `0x01`, not `0x00`.
+    ///
+    /// The fix is in the constructor rather than at the call sites for the
+    /// reason go gives: the validator's own custom `hello` probes go through
+    /// here too, so a call-site fix leaves the probes authoring at the home
+    /// format and being refused at the floor check before reaching the step
+    /// they test.
     pub fn to_entity(&self) -> Result<Entity, ProtocolError> {
         let mut entries = vec![
             (
@@ -245,7 +276,10 @@ impl HelloData {
         ));
 
         let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(entries));
-        Entity::new(TYPE_HELLO, data).map_err(|e| ProtocolError::Invalid(e.to_string()))
+        // `new_with_format(.., HASH_ALGORITHM_SHA256)` and NOT `Entity::new`,
+        // which reads the process home format — see the doc comment.
+        Entity::new_with_format(TYPE_HELLO, data, entity_hash::HASH_ALGORITHM_SHA256)
+            .map_err(|e| ProtocolError::Invalid(e.to_string()))
     }
 }
 
@@ -383,6 +417,45 @@ pub fn negotiate_active_format(initiator_order: &[String], responder_set: &[Stri
         .iter()
         .find(|f| responder_set.iter().any(|r| r == *f))
         .and_then(|f| entity_hash::format_code_for_string(f))
+}
+
+/// §4.7's initiator-side check on the **response** `hello`'s `peer_id`
+/// `[MUST]` (`0.8.3.24` *"The initiator checks the response `hello` too"*;
+/// form half ruled as `X-4`).
+///
+/// ⭐ **An initiator that skips this records a remote identity §1.5 says names
+/// no peer.** §1.5 binds *"wherever a peer-id is presented: in a `peer_id`
+/// field"*, and the response `hello`'s `peer_id` is one. Every later
+/// identity-equality comparison against the value — a cap's `grantee`, a
+/// `peers` scope, the session's own `remote_peer_id` — is then undefined, and
+/// `0.8.3.24` gives the reason in one line: *"A rule only one end of a
+/// handshake checks lets two permissive peers agree on a defect."*
+///
+/// ⚠ **Both of this repo's initiators checked NOTHING here — not the form, and
+/// not that the value decodes at all.** `HelloData::from_entity` enforces §4.7
+/// step 4 structure (member present, of its declared type) and stops there, so
+/// a responder could hand us any text string and we would carry it as an
+/// identity. That is wider than the defect `X-4` was raised for.
+///
+/// ⛔ **No frame goes back.** §4.4's close-with-no-frame disposition governs
+/// the initiator: it is not a responder, it has nothing to refuse *with*, and
+/// the handshake simply fails. Callers surface this as a connection error.
+///
+/// ⚠ **No conformance vector reaches this today** and that is a property of
+/// the harness, not of the rule: every probe in the cohort dials, so no
+/// initiator is ever under test. `C-8` is the vector and it needs a
+/// responder-side harness nobody has built — *authored, not yet exercised*
+/// (proposal §4). Our own gate for it is
+/// `a_non_canonical_response_hello_peer_id_fails_the_handshake`, which drives
+/// the predicate directly rather than over a socket.
+pub fn check_response_hello_peer_id(peer_id: &str) -> Result<(), ProtocolError> {
+    if entity_capability::is_canonical_peer_id(peer_id) {
+        return Ok(());
+    }
+    Err(ProtocolError::Invalid(format!(
+        "response hello.peer_id {peer_id:?} is not a peer-id in the one form §1.5 admits \
+         for its key_type — the handshake fails (§4.7, 0.8.3.24; X-4)"
+    )))
 }
 
 /// Connection handshake state.
@@ -665,10 +738,28 @@ impl Connection {
         // (`0x02+`), or an allocated one its `key_type` does not accept, decodes
         // perfectly well — it is an *address* in a form this peer does not
         // implement, and the caller's remedy is to present another form, not to
-        // fix a malformed frame. A malformed DIGEST length is the other way
-        // round: the value does not decode as a peer-id of the form it declares,
-        // so it is step 4 structure. `classify_form` is the one place that table
+        // fix a malformed frame. `classify_form` is the one place that table
         // lives (`entity_crypto`).
+        //
+        // ⛔ **A WRONG-LENGTH digest is the same fact, and this site had it the
+        // other way round `[MUST]` (`X-6`).** It read *"the value does not
+        // decode as a peer-id of the form it declares, so it is step 4
+        // structure"* and answered `400 invalid_request`. §7.4 settles it:
+        // `decode_peer_id` returns does-not-decode **only** for invalid Base58,
+        // a malformed varint or an empty digest, and says so in terms — *"It
+        // does NOT check the form: `is_canonical_peer_id` (§5.2) does that."*
+        // A 33-byte Ed25519 digest decodes. What is wrong with it is that it is
+        // in a form §1.5 does not admit, which §4.7 step 7 names explicitly:
+        // *"A `peer_id` in a form §1.5 does not admit is a key-type fact and is
+        // refused here, with the same code."* So all three rejecting variants
+        // are **step 7**, and the only `invalid_request` left on this surface is
+        // a value `decode_peer_id` cannot decode at all — refused above, before
+        // we reach here.
+        //
+        // ⚠ **go completed the handshake on this input** (`Base58(01 00 ‖ 33
+        // B)`, go `766d51c`) and we refused it at the wrong step, so the cohort
+        // disagreed two ways at once on one value and no vector covered it
+        // until `C-16`. Gated by `wrong_length_hello_peer_id_is_step_7`.
         //
         // ⭐ **0.8.3.21 widened what reaches the `UnsupportedHashType` arm, and
         // not one line here changed.** §1.5 now admits one `hash_type` per
@@ -688,11 +779,10 @@ impl Connection {
                 return Err(ProtocolError::UnsupportedHashType(ht));
             }
             entity_crypto::PeerIdForm::MalformedDigest { .. } => {
-                return Err(ProtocolError::InvalidRequest(
-                    "hello.peer_id digest length contradicts the key_type / hash_type \
-                     it declares — it does not decode as a peer-id of that form \
-                     (§4.7 step 4)",
-                ));
+                // Step 7, `400 unsupported_key_type` — the digest length is
+                // part of the form §1.5 declares for the `key_type`, so a
+                // contradiction is a key-type fact, not a structural one (X-6).
+                return Err(ProtocolError::UnsupportedKeyType(decoded_pid.key_type));
             }
         }
 
@@ -859,6 +949,39 @@ impl Connection {
         let decoded_pid = claimed_pid
             .decode()
             .map_err(|e| ProtocolError::Invalid(format!("authenticate peer_id decode: {e}")))?;
+
+        // ⭐ **The whole FORM, not just the `key_type` — `authenticate.peer_id`
+        // is a `peer_id` field `[MUST]` (§1.5; `X-6`'s sweep).** §1.5 names
+        // both homes in one sentence: a value in a form it does not admit is
+        // refused *"wherever a peer-id is presented: in a `peer_id` field
+        // (§4.6, §4.7 step 7)"* — §4.6 being this operation. This stanza
+        // checked `KeyType::from_byte` only, so the `hash_type` and
+        // digest-length halves of the form were never tested here.
+        //
+        // ⚠ **It was sound only by ORDERING, and that is not the same as being
+        // checked.** `process_hello` runs first on every live connection and
+        // refuses the form at step 7, and §4.6 step 3's second half then
+        // requires `authenticate.peer_id == hello.peer_id` — so nothing
+        // non-canonical could reach step 3 in practice. But what made it safe
+        // was a property of the *sequence*, while the MUST is on the *field*,
+        // and the check that was actually missing is the one §4.6 step 3 then
+        // leaned on: `verify_public_key_bytes` accepted **either** `hash_type`
+        // for any `key_type`, so the SHA-256 spelling of an Ed25519 key — not a
+        // peer-id since `0.8.3.21` — would have bound an identity here had it
+        // ever arrived. A guarantee that holds by coincidence of ordering reads
+        // exactly like one that holds by construction.
+        match decoded_pid.classify_form() {
+            entity_crypto::PeerIdForm::Supported => {}
+            entity_crypto::PeerIdForm::UnsupportedKeyType(b) => {
+                return Err(ProtocolError::UnsupportedKeyType(b));
+            }
+            entity_crypto::PeerIdForm::UnsupportedHashType(ht) => {
+                return Err(ProtocolError::UnsupportedHashType(ht));
+            }
+            entity_crypto::PeerIdForm::MalformedDigest { .. } => {
+                return Err(ProtocolError::UnsupportedKeyType(decoded_pid.key_type));
+            }
+        }
         let remote_key_type = KeyType::from_byte(decoded_pid.key_type)
             .map_err(|_| ProtocolError::UnsupportedKeyType(decoded_pid.key_type))?;
 
@@ -914,11 +1037,14 @@ impl Connection {
         // Grants resolve by `remote_peer_id`, so without it a caller proves a
         // key it holds and then acts under someone else's id.
         //
-        // Per v7.64 §1.5, PeerIDs come in two forms (identity-multihash and
-        // SHA-256 fingerprint); `verify_public_key_bytes` handles both forms and
-        // variable-length keys (32-byte Ed25519 / 57-byte Ed448) — re-deriving a
-        // single form locally and string-comparing would reject the other form
-        // for the same keypair.
+        // `verify_public_key_bytes` binds across the **per-`key_type`** form
+        // (identity-multihash for Ed25519, SHA-256-form for Ed448 and `0xFE`)
+        // and variable-length keys (32-byte Ed25519 / 57-byte Ed448) —
+        // re-deriving one form locally and string-comparing would reject a
+        // legitimate Ed448 identity. ⚠ This comment used to say *"PeerIDs come
+        // in two forms"* and that both were handled, which was v7.64's rule:
+        // `0.8.3.21` left one form per `key_type`, and the function now refuses
+        // a `hash_type` that is not the declared one rather than binding it.
         if !claimed_pid.verify_public_key_bytes(pub_key) {
             return Err(ProtocolError::IdentityMismatch(
                 "authenticate peer_id is not derived from authenticate.public_key",
@@ -1681,7 +1807,15 @@ mod connect_refusal_order_tests {
         let entity = {
             let built = hello.to_entity().unwrap();
             // Re-author at `format` so the floor rule is drivable: `to_entity`
-            // always emits the floor, which is the conformant shape.
+            // emits the floor, which is the conformant shape.
+            //
+            // ⚠ That sentence used to read *"always emits the floor"* and was
+            // true only by coincidence — `to_entity` called `Entity::new`,
+            // which reads the process HOME format, so it emitted the floor
+            // exactly as long as the home happened to be the floor. It is now
+            // true by construction (`0.8.3.24`; see `HelloData::to_entity`),
+            // and the re-author here is what makes the non-floor arm reachable
+            // at all.
             Entity::new_with_format(built.entity_type.as_str(), built.data, format).unwrap()
         };
         let exec = build_connect_execute("order-probe", "hello", &entity).unwrap();
@@ -1911,16 +2045,118 @@ mod connect_refusal_order_tests {
         );
 
         // And a peer-id that decodes, in a form we implement, whose DIGEST
-        // length contradicts that form: it does not decode as a peer-id OF THAT
-        // FORM, so it is step 4 too.
+        // length contradicts that form: **step 7, the same code** (X-6). The
+        // digest length is part of the form §1.5 declares for the `key_type`,
+        // and §7.4's `decode_peer_id` deliberately does not test it — so there
+        // is nothing structurally wrong with the value, only its form.
         let short_digest =
             entity_crypto::synthesize_peer_id_for_fixture(KeyType::Ed25519.byte(), 0x00, &[1u8; 8]);
         let mut h = good_hello(&remote);
         h.peer_id = short_digest.as_str().to_string();
         assert_eq!(
             hello_pair(&mut responder(), &h, FLOOR).unwrap_err(),
-            (400, "invalid_request".to_string()),
-            "a digest length contradicting the declared form is structure"
+            (400, "unsupported_key_type".to_string()),
+            "a digest length contradicting the declared form is a KEY-TYPE fact at step 7 \
+             (X-6) — this row asserted `invalid_request` and that was the defect"
+        );
+    }
+
+    /// ⭐ **`C-8` / `X-4` — the INITIATOR checks the response `hello`'s
+    /// `peer_id` form `[MUST]`.**
+    ///
+    /// ⚠ **No conformance vector reaches this, at any seat, and that is a fact
+    /// about the harness rather than the rule**: every probe in the cohort
+    /// dials, so no initiator is ever under test. `C-8` needs a responder-side
+    /// harness and nobody has one — *authored, not yet exercised*. So this test
+    /// drives the predicate directly, which is the honest thing a same-side
+    /// suite can do here, and it is the only gate the rule has.
+    ///
+    /// ⛔ **Both of this repo's initiators checked NOTHING — not the form, and
+    /// not that the value decodes** — so the bare-garbage row below is not a
+    /// hypothetical: a responder could hand us any text string and we would
+    /// carry it as a remote identity, and every later identity comparison
+    /// against it is undefined. `0.8.3.24`: *"A rule only one end of a
+    /// handshake checks lets two permissive peers agree on a defect."*
+    #[test]
+    fn a_non_canonical_response_hello_peer_id_fails_the_handshake() {
+        let ok = kp(11).peer_id().as_str().to_string();
+        assert!(
+            check_response_hello_peer_id(&ok).is_ok(),
+            "a canonical Ed25519 identity-form peer-id is accepted"
+        );
+
+        // A declared-form ML-DSA-65 responder id: a peer-id on every peer
+        // (`X-5`), even though we cannot verify the algorithm. This row is here
+        // because the obvious implementation of this check — `classify_form` —
+        // would reject it and refuse a conformant responder.
+        let mldsa = entity_crypto::synthesize_peer_id_for_fixture(0x03, 0x01, &[0x5au8; 32])
+            .as_str()
+            .to_string();
+        assert!(
+            check_response_hello_peer_id(&mldsa).is_ok(),
+            "the initiator's check is §1.5's FORM question, not a local-support one — \
+             refusing an allocated declared-form id here would make us unable to \
+             complete a handshake with a conformant ML-DSA-65 peer"
+        );
+
+        for (label, bad) in [
+            (
+                "the SHA-256 spelling of an Ed25519 key — not a peer-id since 0.8.3.21",
+                entity_crypto::legacy_sha256_peer_id_fixture(&[0x11u8; 32])
+                    .as_str()
+                    .to_string(),
+            ),
+            (
+                "a wrong-length digest under a declared form (X-6's value)",
+                entity_crypto::synthesize_peer_id_for_fixture(0x01, 0x00, &[0x22u8; 33])
+                    .as_str()
+                    .to_string(),
+            ),
+            (
+                "a Reserved key_type",
+                entity_crypto::synthesize_peer_id_for_fixture(0x04, 0x00, &[0x33u8; 32])
+                    .as_str()
+                    .to_string(),
+            ),
+            ("not a peer-id at all", "hello-i-am-a-peer".to_string()),
+            ("empty", String::new()),
+        ] {
+            assert!(
+                check_response_hello_peer_id(&bad).is_err(),
+                "{label}: the initiator MUST treat the handshake as failed — it recorded \
+                 this as a remote identity before X-4"
+            );
+        }
+    }
+
+    /// `C-16` / `X-6` on the exact wire value go measured: a `hello` whose
+    /// `peer_id` is `Base58(01 00 ‖ 33 B)` — an Ed25519 identity-form prefix
+    /// with a **33-byte** digest where the declared form fixes 32.
+    ///
+    /// ⚠ **Three seats, three answers, and no vector until `C-16`.** go
+    /// **completed the handshake** on this input (`766d51c`), py completes it
+    /// too (go's `-e` §3 measured `200`), and we refused it at step 4 with
+    /// `invalid_request`. The value is one byte away from valid and every
+    /// same-side round-trip in the cohort passed, because no seat constructs
+    /// one: only a hostile or buggy initiator does, and nothing was probing it.
+    #[test]
+    fn wrong_length_hello_peer_id_is_step_7() {
+        let remote = kp(7);
+        let thirty_three = [9u8; 33];
+        let pid = entity_crypto::synthesize_peer_id_for_fixture(
+            KeyType::Ed25519.byte(),
+            0x00,
+            &thirty_three,
+        );
+        let mut h = good_hello(&remote);
+        h.peer_id = pid.as_str().to_string();
+
+        assert_eq!(
+            hello_pair(&mut responder(), &h, FLOOR).unwrap_err(),
+            (400, "unsupported_key_type".to_string()),
+            "§4.7 step 7: a 33-byte Ed25519 digest DECODES (§7.4 checks Base58, the varints \
+             and non-emptiness, not the form), so it is a peer-id-shaped value in a form \
+             §1.5 does not admit — never `invalid_request`, and never admitted"
         );
     }
 

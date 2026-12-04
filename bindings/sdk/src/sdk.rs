@@ -1689,6 +1689,7 @@ fn mint_owner_self_cap(
     // cross-namespace write authority by default. `system/query` stays
     // read-only — it has no write surface.
     grants.push(entity_capability::GrantEntry {
+        readable: true,
         handlers: entity_capability::PathScope::new(vec![
             "system/tree".into(),
             "system/query".into(),
@@ -6801,6 +6802,7 @@ mod tests {
             .generate_keypair()
             .with_grant_resolver(|_pid, _hash| {
                 Some(vec![GrantEntry {
+                    readable: true,
                     handlers: PathScope::new(vec!["custom/handler".into()]),
                     resources: PathScope::new(vec!["/p".into()]),
                     operations: IdScope::new(vec!["op".into()]),
@@ -7214,6 +7216,7 @@ mod tests {
         let me = ctx.identity_hash();
         // Narrow scope: tree:get on app/* only.
         let grants = vec![entity_capability::GrantEntry {
+            readable: true,
             handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
             resources: entity_capability::PathScope::new(vec!["app/*".into()]),
             operations: entity_capability::IdScope::new(vec!["get".into()]),
@@ -7257,6 +7260,7 @@ mod tests {
         let pid = ctx.peer_id().to_string();
         let tree_path = format!("/{}/system/capability/grants/chain/test-chain-1", pid);
         let grants = vec![entity_capability::GrantEntry {
+            readable: true,
             handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
             resources: entity_capability::PathScope::new(vec!["app/*".into()]),
             operations: entity_capability::IdScope::new(vec!["get".into()]),
@@ -7282,6 +7286,7 @@ mod tests {
     fn mint_chain_capability_bound_empty_path_rejects() {
         let ctx = make_peer_context();
         let grants = vec![entity_capability::GrantEntry {
+            readable: true,
             handlers: entity_capability::PathScope::all(),
             resources: entity_capability::PathScope::all(),
             operations: entity_capability::IdScope::all(),

@@ -532,6 +532,62 @@ pub fn cbor_map_set_raw(map_bytes: &[u8], key: &str, value: &[u8]) -> Result<Vec
     Ok(out)
 }
 
+/// Read one **text** value out of a CBOR map by key, **structurally** — by
+/// walking item extents and decoding nothing but the value asked for.
+///
+/// ⛔ **This exists because `§4.11`'s correlation field was being recovered
+/// with a decoder the refused frame could defeat, and that turned a coded
+/// refusal back into a silent drop.** `connection.rs` recovered the
+/// `request_id` of a frame it was about to refuse by running
+/// `ciborium::from_reader::<Value>` over the whole root `data`. For the frames
+/// most in need of an answer that decode **fails** — an unassigned simple value
+/// anywhere in the root, including deep inside `params.data`, is a ciborium
+/// error (*"invalid type: simple, expected known simple value"*) — so
+/// `request_id` came back empty, the refusal went out **uncorrelated**, and the
+/// caller's correlation map never matched it. The caller then blocked to its own
+/// §6.11(c) deadline, which is indistinguishable from a dropped frame.
+///
+/// ⚠ **Measured, not reasoned about.** `entity-core-go` saw this as a 20-second
+/// timeout against our live peer with `0xE0` in a merge leaf
+/// (`merge_p6_unassigned_simple_refused`, `ROUTING-2026-10-05-a-…` §2), and it
+/// reproduced here on the first attempt: `undefined` recovered its id (ciborium
+/// decodes `0xF7`) and `0xE0` did not. **The input that defeats the decoder is
+/// exactly the input being refused** — a recovery path that shares the
+/// decoder's failure modes is a recovery path that fails when it is needed.
+///
+/// So this reads extents, never values: a nested item it cannot interpret is
+/// *skipped by length*, not parsed. Tags are still refused by
+/// [`cbor_item_end`], and a malformed head still errors — those are genuinely
+/// unrecoverable and §4.11's uncorrelated best-effort frame is the right answer
+/// for them.
+///
+/// `None` means *no such key, or the key's value is not text* — never *"the
+/// frame had something else in it I could not read."*
+pub fn cbor_map_get_text(map_bytes: &[u8], key: &str) -> Option<String> {
+    let (major, count, head_size) = parse_cbor_head(map_bytes, 0).ok()?;
+    if major != 5 {
+        return None;
+    }
+    let mut cursor = head_size;
+    for _ in 0..count {
+        // A non-text key is skipped by extent rather than failing the read:
+        // ECF allows mixed-major-type map keys (§1.3), and a map carrying one
+        // must not hide a `request_id` sitting beside it.
+        let after_key = cbor_item_end(map_bytes, cursor).ok()?;
+        let this_key = decode_cbor_text(map_bytes, cursor)
+            .ok()
+            .map(|(k, _)| k.to_string());
+        let value_end = cbor_item_end(map_bytes, after_key).ok()?;
+        if this_key.as_deref() == Some(key) {
+            return decode_cbor_text(map_bytes, after_key)
+                .ok()
+                .map(|(v, _)| v.to_string());
+        }
+        cursor = value_end;
+    }
+    None
+}
+
 // ---------------------------------------------------------------------------
 // CBOR byte-range walker (ENTITY-CBOR-ENCODING §4.2 — definite-length only)
 // ---------------------------------------------------------------------------
@@ -602,7 +658,40 @@ fn parse_cbor_head(data: &[u8], offset: usize) -> Result<(u8, u64, usize), WireE
 }
 
 /// Return the end offset (exclusive) of the CBOR item starting at `offset`.
+///
+/// ⛔ **Depth-bounded, and that bound is a LIVENESS control that was missing**
+/// (§4.10(d)'s depth bound, P-7; `0.8.3.24`). This walk is recursive and runs on
+/// attacker-supplied bytes, so without a bound a frame that is a few tens of
+/// kilobytes of nested array heads — one byte per level — overflows the stack
+/// and **aborts the process**. Measured, not inferred: 50 000 levels in a
+/// 50 007-byte frame, `signal: 6, SIGABRT`.
+///
+/// ⚠ **`require_canonical_ecf` already had this bound and that is exactly why
+/// this one was missed — the sibling walker looked covered.** It bounds *its
+/// own* walk at [`MAX_DEPTH`] and refuses the frame, correctly. But
+/// [`decode_envelope_root`] deliberately **does not run** the canonical walk —
+/// it is called on a frame that has *just been refused*, to recover the
+/// `request_id` for §4.11's coded refusal — and it reaches this function. So
+/// the pre-authentication path that **emits the refusal** was the one that
+/// killed the process: refusing the frame correctly and then dying while
+/// addressing the refusal. Two walkers, one bound, and the unbounded one sat
+/// downstream of the bounded one's error path.
+///
+/// Same class as the remote DoS `entity-core-py` reported on a null-byte path
+/// (`ROUTING-2026-10-01-b`): cheap to send, fatal to receive, reachable before
+/// any handshake. P-7's wording is *"the depth bound at **every** walk"* and
+/// this is what the word *every* is for.
 fn cbor_item_end(data: &[u8], offset: usize) -> Result<usize, WireError> {
+    cbor_item_end_at(data, offset, 0)
+}
+
+fn cbor_item_end_at(data: &[u8], offset: usize, depth: usize) -> Result<usize, WireError> {
+    if depth > canonical::MAX_DEPTH {
+        return Err(WireError::CborDecode(format!(
+            "CBOR nesting deeper than {} (§4.10(d) depth bound)",
+            canonical::MAX_DEPTH
+        )));
+    }
     let (major, value, head_size) = parse_cbor_head(data, offset)?;
     let after_head = offset + head_size;
     match major {
@@ -623,7 +712,7 @@ fn cbor_item_end(data: &[u8], offset: usize) -> Result<usize, WireError> {
             // array — head + N child items
             let mut cursor = after_head;
             for _ in 0..value {
-                cursor = cbor_item_end(data, cursor)?;
+                cursor = cbor_item_end_at(data, cursor, depth + 1)?;
             }
             Ok(cursor)
         }
@@ -631,8 +720,8 @@ fn cbor_item_end(data: &[u8], offset: usize) -> Result<usize, WireError> {
             // map — head + 2N child items
             let mut cursor = after_head;
             for _ in 0..value {
-                cursor = cbor_item_end(data, cursor)?; // key
-                cursor = cbor_item_end(data, cursor)?; // value
+                cursor = cbor_item_end_at(data, cursor, depth + 1)?; // key
+                cursor = cbor_item_end_at(data, cursor, depth + 1)?; // value
             }
             Ok(cursor)
         }

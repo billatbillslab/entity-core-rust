@@ -67,6 +67,7 @@ fn sign_entity(keypair: &Keypair, signer: Hash, target: Hash) -> Entity {
 
 fn ms_grants() -> Vec<GrantEntry> {
     vec![GrantEntry {
+        readable: true,
         handlers: PathScope::all(),
         resources: PathScope::all(),
         operations: IdScope::all(),
@@ -87,6 +88,7 @@ fn ms_grants() -> Vec<GrantEntry> {
 /// and expresses "full authority that survives re-delegation."
 fn ms_grants_xpeer() -> Vec<GrantEntry> {
     vec![GrantEntry {
+        readable: true,
         handlers: PathScope::all(),
         resources: PathScope::new(vec!["/*/*".into()]),
         operations: IdScope::all(),
@@ -848,6 +850,7 @@ fn vec19c_foreign_granter_bare_wildcard_chain_deny() {
 
     // leaf: granter = B (foreign), grantee = G, EXPLICIT path in V's namespace.
     let leaf_grants = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::all(),
         resources: PathScope::new(vec![format!("/{}/some/path", v.peer_id)]),
         operations: IdScope::all(),

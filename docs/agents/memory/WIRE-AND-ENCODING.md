@@ -329,3 +329,118 @@ from here.** Memory is where a finding waits while it is still only prose.
   `convergence.extractAndMerge` helper re-encodes the envelope in the **harness**
   (`cbor.Unmarshal` → `ecf.Encode`), so it would flatten the fixture before any peer saw it. That is
   a code read of their tree, not a drive — routed for them to confirm and to own the vector.
+
+## A status-blind default puts a 400-class code on a 403
+
+**Mechanism.** The response boundary writes `wire_error_code().unwrap_or("verification_failed")`.
+Every error variant with a dedicated §4.7 registry entry is right; every variant **without** one
+inherits the 400 catch-all **regardless of its own status**. §3.3 forbids exactly that: *"an
+implementation MUST NOT surface a generic catch-all default (e.g. `verification_failed`) on an
+authorization path."*
+
+**Seven** `ProtocolError` variants were 403 in `wire_status_code` and absent from
+`wire_error_code`, so an attenuation violation, a missing capability, a grantee mismatch, a
+non-local granter, a missing capability entity and an invalid capability all went out as
+**`403 verification_failed`**. Two of them (`CapabilityInvalid`, `MissingEntity`) carried doc
+comments *naming* `capability_denied` as their required code while the code emitted the opposite —
+`MissingEntity` had an arm, `CapabilityInvalid` did not.
+
+⚠ **A cross-impl gate sees one cell of this, not the class.** `entity-core-go` measured one input
+(G-2's missing-dimension grant) at `400 verification_failed` and tagged it *"impl bug, code
+class."* Fixing that one input is not fixing the class: the class is every refusal whose status is
+403/401 and whose variant has no dedicated code, and no vector in go's 1685 drives most of them.
+
+⛔ **Enumerating today's arms leaves tomorrow's.** Adding the seven arms is correct and
+insufficient — the eighth 403 variant anyone adds inherits the 400 catch-all and no existing test
+fails. **Make the default a function of the status**
+(`ProtocolError::wire_error_code_or_default`: 403 → `capability_denied`, 401 →
+`authentication_failed`, else `verification_failed`) and call *that* at the boundary.
+
+⚠ **And the two 403 codes do not collapse** (0.8.3.13; §6.6 item 2): `permission_denied` is the
+**handler's own** grant, `capability_denied` is the **caller's**. A status-keyed default must emit
+the caller-side code, with `permission_denied` as an explicit arm.
+
+**Enforcement.** `core/protocol/tests/authorization_path_codes.rs` —
+`a_403_never_carries_a_400_catch_all` sweeps a constructed instance of **every** variant (with a
+hand-maintained list plus a count assertion, because there is no reflection to enumerate from, so
+a new variant shrinking the sweep fails rather than passing quietly).
+
+**Provenance.** 0.8.3.24 build, 2026-10-05; traced from go's single G-2 row.
+
+## A correlation-recovery path must not share the decoder's failure modes
+
+**Mechanism.** §4.11 lets a pre-admission refusal go out **uncorrelated** only *"where the id is
+unavailable."* If the `request_id` is recovered with the same general-purpose decoder the frame is
+being refused *for*, then the frames most in need of an answer are exactly the ones that come back
+with an empty id — the refusal is emitted, carries no correlation, the caller's correlation map
+never matches it, and the caller blocks to its own §6.11(c) deadline. **A coded refusal that
+nobody can correlate is indistinguishable from a dropped frame**, which is the silent-drop defect
+`0.8.2.25` closed, re-entering through the correlation field.
+
+Measured from outside first: `entity-core-go` saw 20 seconds of silence from our peer on a merge
+leaf carrying `0xE0`. Reproduced locally on the first attempt. The recovery ran
+`ciborium::from_reader::<Value>` over the whole root `data`, and an unassigned simple value
+anywhere in that tree — including deep inside `params.data` — is a ciborium error (*"invalid type:
+simple, expected known simple value"*).
+
+⚠ **The discriminating pair is why one input would not have found it.** `undefined` (`0xF7`)
+recovered its id — ciborium decodes it — and `0xE0` did not. Two sibling values of one class,
+opposite outcomes.
+
+**The fix is structural reading, not a better decoder.** Walk item **extents** and decode only the
+one value asked for; a nested item the walker cannot interpret is skipped by length, never parsed
+(`entity_wire::cbor_map_get_text`). The same argument applies to *"is this key present"* after a
+typed decode — absent and empty-value arrive identically, and the spec distinguishes them (§3.6's
+policy `grants`: absent = *"not an entry to consult"*, `[]` = withdrawal).
+
+**Enforcement.** `core/wire/tests/correlation_survives_the_refusal.rs` — every refusable value must
+still yield its `request_id`, **plus** a row asserting that the old decoder-based recovery really
+does fail on `0xE0`, so *"ciborium would have managed that one too"* cannot be assumed of the next
+input somebody adds.
+
+**Provenance.** 0.8.3.24 / P-6, 2026-10-05.
+
+## Two questions wear the same words: *"is this a peer-id"* vs *"must I verify this identity"*
+
+**Symptom.** A grant naming a peer-id is void at this peer and honoured at `entity-core-go` or
+`entity-core-py`, on identical signed bytes. Or: a path segment under a key type we do not
+implement is admitted as *"addressable"* where §5.4 refuses it.
+
+⛔ **§1.5 holds TWO tables and this tree's `KeyType` enum is neither of them.** The enum covers the
+three codes we implement; the protocol allocates `0x01`, `0x02`, `0x03`, `0xF0`–`0xFE`, and
+declares a canonical form for eleven codes including Reserved ones. `0.8.3.24` split the
+predicates accordingly and `X-5` narrowed the comment that let a reader miss it:
+
+| site | the question | the predicate |
+|---|---|---|
+| `is_canonical_peer_id` — grant readability, a `peers` value | is this a peer-id | `key_type_is_allocated` ∧ `in_declared_form` |
+| `classify_peer_pattern` — §6.2 `configure` | is this a peer-id | same |
+| `check_path_peer_id_form` — §5.4's `.21` clause | is this a peer-id | `has_declared_form` ∧ ¬`in_declared_form` |
+| `process_hello` step 7 | must I **verify** this identity | `classify_form` (local support) |
+| `process_authenticate` step 0 | must I **verify** this identity | `classify_form` (local support) |
+
+§5.2 states the rule the left column serves: *"a function of §1.5's tables and the value, never of
+the algorithms the evaluating peer implements … **two peers MUST decide one grant's readability
+identically**."* Decide it from local support and two conformant peers compute different authority
+from one signed grant. §1.5's *"a peer that does not implement one still refuses it"* is the
+right column only — *"where it must verify it … and nowhere else"* — because the universal
+address space deliberately addresses identities this peer cannot verify (§1.4).
+
+⚠ **The three predicates are independent and each pair of them differs somewhere.** Allocated ∧ no
+declared form: `0xF0`–`0xFD` (not a peer-id anywhere). Declared form ∧ Reserved: `0x04`–`0x0A`
+(not a peer-id, but §5.4 **does** judge its form). Allocated ∧ declared ∧ unimplemented: `0x03`
+(a peer-id on every peer, and the cell where we split the cohort). **A test that gets `0x03`
+right and `0x04` or `0xF0` wrong is not reading the tables** — those two are the controls, and
+without them the fix is not attributable.
+
+⛔ **The hardest instance to see: a correct ARM reached through the wrong PREDICATE.**
+`check_path_peer_id_form` had *already argued itself to `X-5`'s conclusion* in its own comment —
+*"the literal reading conflates ALLOCATED with IMPLEMENTED"* — and `0.8.3.24` then wrote that
+reading into §5.4's pseudocode, confirming it. But the test under the prose was still
+`classify_form`, so *implemented* stood in for *has a declared form*, and eight codes fell on the
+wrong side. **The reasoning beside a check is not the check.** When a ruling confirms an argument
+you already made, re-read the predicate, not the prose.
+
+Gate: `is_canonical_peer_id_reads_the_tables_not_what_this_peer_implements` (`core/capability`),
+with the `0x04` / `0xF0` / wrong-length controls. Grep for new consumers:
+`rg 'classify_form' core/ extensions/` — every hit owes an answer to *which column am I in*.

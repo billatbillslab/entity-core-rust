@@ -731,17 +731,27 @@ pub async fn handle_connection(
                 // Genuinely undecodable bytes yield `""`, which is §4.11's
                 // best-effort uncorrelated frame and the behaviour below is
                 // unchanged for them.
+                // ⛔ **STRUCTURALLY, and that is load-bearing: this recovery
+                // used `ciborium::from_reader` and the refused frame could
+                // DEFEAT it.** An unassigned simple value anywhere in the root
+                // `data` — including deep inside `params.data`, which is where a
+                // merge leaf carries one — is a ciborium decode error, so the id
+                // came back empty, the refusal went out uncorrelated, and the
+                // caller blocked to its own §6.11(c) deadline. The coded frame
+                // was emitted and was invisible, which is the silent drop
+                // `0.8.2.25` closed re-entering through the correlation field —
+                // the hazard the comment above names, realised.
+                //
+                // ⚠ **Measured both ways.** go saw 20 s of silence on `0xE0`
+                // (`merge_p6_unassigned_simple_refused`); reproduced here, where
+                // `undefined` recovered its id and `0xE0` did not. **The input
+                // that defeats the decoder is the input being refused**, so the
+                // recovery must not share the decoder's failure modes.
+                // `cbor_map_get_text` walks extents and decodes only the one
+                // value — see its doc comment.
                 let recovered_request_id = entity_wire::decode_envelope_root(&frame)
                     .ok()
-                    .and_then(|root| {
-                        let value: ciborium::Value =
-                            ciborium::from_reader(root.data.as_slice()).ok()?;
-                        value.as_map()?.iter().find_map(|(k, v)| {
-                            (k.as_text() == Some("request_id"))
-                                .then(|| v.as_text().map(String::from))
-                                .flatten()
-                        })
-                    })
+                    .and_then(|root| entity_wire::cbor_map_get_text(&root.data, "request_id"))
                     .unwrap_or_default();
 
                 if let entity_wire::WireError::IncludedKeyMismatch { .. } = e {
@@ -1098,6 +1108,56 @@ fn pre_establishment_execute_refusal(envelope: &Envelope, local_pid: &str) -> Op
     let fields = entity_protocol::decode_execute_fields(&envelope.root.data).ok()?;
 
     let target_peer = EntityUri::extract_peer(&fields.uri, local_pid);
+
+    // ⛔ **§6.5's pre-establishment ladder has THREE rungs and `invalid_path` is
+    // the FIRST** (0.8.3.24 — P-5; the branch is drawn in §6.5's tree):
+    //
+    // ```
+    // +- Connection not established?
+    // |   +- path fails validate_absolute_path (§5.4) → 400 invalid_path
+    // |   +- foreign namespace (§1.4)                 → 400 invalid_request
+    // |   +- otherwise                                → 401 authentication_failed
+    // ```
+    //
+    // This function had rungs 2 and 3 and not rung 1, so **both** of go's P-5
+    // reds are this one omission answered from the wrong rung: a non-canonical
+    // peer segment fell to rung 2 (`400 invalid_request`) and a non-peer first
+    // segment fell all the way to rung 3 (`401 authentication_failed`).
+    //
+    // ⚠ **The order is wire-observable, exactly as §4.7's refusal order is**: an
+    // input that fails two rungs is answered by the first, so moving this below
+    // the namespace check would leave red #1 red while looking like a fix.
+    //
+    // ⚠ **Validate `qualify_path(uri)` and NOT
+    // `qualify_path(extract_handler_path(uri))`** — the latter is what the
+    // established path below used to do, and it *strips the authority and
+    // re-attaches ours*, so `entity://{non-canonical}/system/tree` reads as
+    // `/{us}/system/tree` and validates clean. `qualify_path` preserves the
+    // authority, which is the whole point here: the segment under scrutiny IS
+    // the authority. `check_path_peer_id_form` is the second call because §1.5's
+    // form table lives in `entity-crypto`, which `entity-entity` cannot depend
+    // on without a cycle — and it is the one that catches a 46-Base58-character
+    // value that `EntityUri::is_peer_id` accepts on SHAPE while §1.5 rejects on
+    // FORM. That shape/form gap is why red #1 presented as a namespace error.
+    let addressed_path = EntityUri::qualify_path(&fields.uri, local_pid);
+    if let Err(msg) = EntityUri::validate_path_input(EntityUri::extract_handler_path(&fields.uri))
+        .and_then(|()| EntityUri::validate_absolute_path(&addressed_path))
+        .and_then(|()| entity_crypto::check_path_peer_id_form(&addressed_path))
+    {
+        return Some(
+            build_error_response(
+                &fields.request_id,
+                STATUS_BAD_REQUEST,
+                "invalid_path",
+                &format!(
+                    "{msg} (§6.5's pre-establishment ladder rung 1: the address is \
+                     evaluated before authentication, §4.7)"
+                ),
+            )
+            .unwrap_or_else(|_| Envelope::new(envelope.root.clone())),
+        );
+    }
+
     if target_peer != local_pid {
         return Some(
             build_error_response(
@@ -1618,6 +1678,7 @@ fn advertised_served_scope(shared: &Arc<PeerShared>) -> Vec<entity_capability::G
                 .unwrap_or(&pattern)
                 .to_string();
             entity_capability::GrantEntry {
+                readable: true,
                 handlers: entity_capability::PathScope::new(vec![bare]),
                 resources: entity_capability::PathScope::new(vec!["*".into()]),
                 operations: entity_capability::IdScope::new(vec!["*".into()]),
@@ -2018,7 +2079,13 @@ fn verification_error_response(
     // generic verification_failed default. AGILITY-UNKNOWN-1 +
     // FORMAT-CODE-INTERPRETATION-1 + CAP-FREEZE-1 assert on the
     // dedicated codes returned via `wire_error_code()`.
-    let code = e.wire_error_code().unwrap_or("verification_failed");
+    //
+    // ⛔ **`_or_default`, not `.unwrap_or("verification_failed")`** (§3.3,
+    // 0.8.3.24). This line was the status-BLIND default, and it is the line
+    // that put `verification_failed` on seven different 403s — the code §3.3
+    // forbids on an authorization path. The default now follows the status;
+    // see `ProtocolError::wire_error_code_or_default`.
+    let code = e.wire_error_code_or_default();
     tracing::warn!(request_id = %request_id, status = status, error = %e, "request verification failed");
     build_error_response(request_id, status, code, &e.to_string())
         .unwrap_or_else(|_| Envelope::new(envelope.root.clone()))
@@ -2186,6 +2253,137 @@ pub(crate) async fn dispatch_request(
                     };
                 }
             }
+        }
+    }
+
+    // ⭐ **§6.5's ADDRESS GATE, and it precedes `verify_request` in EVERY
+    // connection state `[MUST]` (`X-2`).** The chain is one gate shared by both
+    // states, sitting between the connect carve-out above and verification
+    // below:
+    //
+    // ```
+    // +- URI = system/protocol/connect?   (ANY state)  → Connection handler
+    // +- The address, in EVERY connection state:
+    // |   +- Canonicalize URI path (§1.4, §5.4)
+    // |   +- validate_absolute_path fails (§5.4)  → 400 invalid_path
+    // |   +- peer_id != local_peer_id (§1.4)      → 400 invalid_request
+    // +- Connection not established?               → 401 authentication_failed
+    // +- Otherwise: verify_request → admit targets → resolve handler → …
+    // ```
+    //
+    // ⛔ **This block used to sit BELOW `verify_request`, and under that order
+    // the gate was unreachable for exactly the inputs it exists to catch.** Any
+    // request whose capability is independently refusable gets an authorization
+    // verdict first — and a misrouted request is the *typical* case, because its
+    // capability names the peer it was meant for, so the grant fails §5.6
+    // attenuation inside `verify_request`. Measured: a foreign-namespace EXECUTE
+    // carrying an unreadable grant was answered `403 capability_denied`, and one
+    // with a bad signature `401 authentication_failed`. Both name a remedy —
+    // authenticate, obtain authority — that **cannot make the request succeed at
+    // any authentication state**, because the address is wrong. go's three
+    // `*_address_first` rows measured all three of ours red.
+    //
+    // ⚠ **We transcribed §6.5's pseudocode faithfully and the pseudocode was
+    // the outlier.** Every prose home said address-first — §6.5's own note
+    // (*"refused **as an address** and never becomes an authorization
+    // question"*), §4.7 (*"Authentication state cannot change the answer, so
+    // evaluating it first can only mislead"*), and the proposal that drew §4.7's
+    // table, which claimed *"address-first is the order the pipeline already
+    // has"* — a sentence true of the prose and never of the chain. We held the
+    // reorder for the ruling rather than diverging from the drawn ladder, and
+    // argued for it; arch ruled address-first and §6.5's chain moves.
+    //
+    // ⛔ **Canonicalization computes the DISPATCH PATH and must not rewrite
+    // `execute.data.uri`**, which `verify_request` hashes (§5.2 step 1). Hence
+    // `qualify_path` into a local, and the envelope is untouched.
+    //
+    // `fields.uri` rather than `verified.uri`: the same bytes, decoded before
+    // verification instead of after. `verify_request` does not rewrite the URI,
+    // so hoisting the gate cannot change which address it reads — only when.
+    //
+    // `check_path_peer_id_form` is a second call because §1.5's form table lives
+    // in `entity-crypto`, which `entity-entity` cannot depend on without a
+    // cycle — and it is the one that matters here, because
+    // `EntityUri::is_peer_id` accepts any 46 Base58 characters on **shape**
+    // while §1.5 rejects a non-declared form. That shape/form gap is why this
+    // input used to present as a namespace error rather than a path error.
+    //
+    // ⚠ **A frame whose EXECUTE data does not decode has no address to
+    // evaluate**, so it falls through to `verify_request` and is refused there
+    // — the `if let` is that fact, not a permissive fallback.
+    if let Ok(fields) = entity_protocol::decode_execute_fields(&envelope.root.data) {
+        let local_pid = shared.keypair.peer_id();
+
+        // Rung 1 — `validate_absolute_path` plus §1.5's form clause on the
+        // first segment. ⛔ `qualify_path(&fields.uri, ..)` and NOT
+        // `qualify_path(extract_handler_path(..), ..)`: the latter *strips the
+        // authority and re-attaches ours*, so `entity://{non-canonical}/…`
+        // would validate clean. The segment under scrutiny IS the authority.
+        let addressed_path = EntityUri::qualify_path(&fields.uri, local_pid.as_str());
+        if let Err(msg) = EntityUri::validate_absolute_path(&addressed_path)
+            .and_then(|()| entity_crypto::check_path_peer_id_form(&addressed_path))
+        {
+            tracing::warn!(
+                request_id = %fields.request_id,
+                uri = %fields.uri,
+                error = %msg,
+                "inbound EXECUTE address fails validate_absolute_path (§6.5's address gate)"
+            );
+            return build_error_response(
+                &fields.request_id,
+                STATUS_BAD_REQUEST,
+                "invalid_path",
+                &format!("{msg} (§6.5: the address precedes verification in every state)"),
+            )
+            .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
+        }
+
+        // Rung 2 — §1.4's inbound-dispatch routing gate. An EXECUTE whose
+        // HANDLER URI names a peer that is not us is refused *as an address*,
+        // `400 invalid_request`.
+        //
+        // ⛔ Not `404 handler_not_found` (§6.2 — false: we HAVE the handler, we
+        // are refusing the address) and not `403 capability_denied` (§5.2a's
+        // pre-dispatch row — there is no authorization verdict here; since
+        // `X-2`, not an authentication one either).
+        //
+        // The shape §6.5 forbids, and which this repo shipped before the gate
+        // existed, is a privilege escalation and not merely a wrong status:
+        // `extract_handler_path` drops the authority from
+        // `entity://{them}/system/tree`, `qualify_path` re-attaches OURS, the
+        // request runs against our handler, and Dimension 4 *allows* it
+        // outright whenever the presented grant carries a matching `peers`
+        // scope. Measured live by `entity-core-go`: foreign handler uri → 200,
+        // local control → 200, on all three ground-up impls.
+        //
+        // Scope: the handler uri only, NOT the resource target. A
+        // `system/tree:put` at `entity://{local}/system/tree` carrying
+        // `targets: ["/{them}/…"]` is §1.4's universal-address-space slot — a
+        // LOCAL write into the region our own store holds for them — and stays
+        // conformant. That is the `resources` dimension; this is the address.
+        //
+        // Inbound only. `make_execute_fn` (§1.4 internal dispatch) returns at
+        // its own `is_remote` branch, so a handler's follow-mirror sub-dispatch
+        // never routes through here.
+        let target_peer = EntityUri::extract_peer(&fields.uri, local_pid.as_str());
+        if target_peer != local_pid.as_str() {
+            tracing::warn!(
+                request_id = %fields.request_id,
+                uri = %fields.uri,
+                target_peer = %target_peer,
+                "inbound EXECUTE targets a foreign namespace — refused as an address, \
+                 ahead of verification"
+            );
+            return build_error_response(
+                &fields.request_id,
+                STATUS_BAD_REQUEST,
+                "invalid_request",
+                &format!(
+                    "handler uri targets peer {}, which is not this peer",
+                    target_peer
+                ),
+            )
+            .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
         }
     }
 
@@ -2388,60 +2586,11 @@ pub(crate) async fn dispatch_request(
 
     let local_pid = shared.keypair.peer_id();
 
-    // §1.4 / §6.5 step 3 (PD-1h) — INBOUND DISPATCH ROUTING GATE.
-    //
-    // An inbound EXECUTE whose HANDLER URI names a peer that is not us is
-    // refused *as an address*, `400 invalid_request`, before the path is
-    // interpreted and before any handler is resolved. §6.5 step 3 calls this a
-    // "gate, not an ordering preference" and forbids the shape we had: strip
-    // the foreign peer id, resolve the local handler at the remainder, and let
-    // §5.2 Dimension 4 decide. That path is a privilege escalation, not merely
-    // a wrong status — `extract_handler_path` drops the authority from
-    // `entity://{them}/system/tree` and `qualify_path` re-attaches OURS, so the
-    // request runs against our handler, and Dimension 4 *allows* it outright
-    // whenever the presented grant happens to carry a matching `peers` scope.
-    // Measured live by entity-core-go before this landed: foreign handler uri →
-    // 200, local control → 200 (all three ground-up impls).
-    //
-    // It must run BEFORE `validate_path_input`: the refusal precedes the
-    // interpretation, so a malformed foreign address is reported as the foreign
-    // address it is. And the code is `invalid_request`, never `404
-    // handler_not_found` (§6.2 — false: we HAVE the handler, we are refusing the
-    // address) and never `403 capability_denied` (§5.2a pre-dispatch row — there
-    // is no authorization verdict here, the request never reaches authorization).
-    //
-    // Scope: the handler uri only, NOT the resource target. A `system/tree:put`
-    // at `entity://{local}/system/tree` carrying `targets: ["/{them}/…"]` is the
-    // §1.4 universal-address-space slot — a LOCAL write into the region our own
-    // store holds for them — and stays conformant. That is the `resources`
-    // dimension; this is the address.
-    //
-    // Inbound only. `make_execute_fn` (§1.4 internal dispatch) never routes
-    // through here and returns at its own `is_remote` branch, so a handler's
-    // follow-mirror sub-dispatch is untouched.
-    //
-    // Reads `EntityUri::extract_peer` — the §5.2 `extract_peer` Dimension 4
-    // reads at the call site below. One implementation on purpose: a routing
-    // concept spelled twice is a fork nobody sees until a peer does.
-    let target_peer = EntityUri::extract_peer(&verified.uri, local_pid.as_str());
-    if target_peer != local_pid.as_str() {
-        tracing::warn!(
-            request_id = %verified.request_id,
-            uri = %verified.uri,
-            target_peer = %target_peer,
-            "inbound EXECUTE targets a foreign namespace — refused at canonicalization"
-        );
-        return build_error_response(
-            &verified.request_id,
-            STATUS_BAD_REQUEST,
-            "invalid_request",
-            &format!(
-                "handler uri targets peer {}, which is not this peer",
-                target_peer
-            ),
-        )
-        .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
-    }
+    // §6.5's address gate — both rungs — now runs BEFORE `verify_request`
+    // (`X-2`); see the block above the verification call. Nothing re-tests the
+    // address here: a second copy of a routing concept is a fork nobody sees
+    // until a peer does, and the hoisted gate reads the same `fields.uri` bytes
+    // `verified.uri` carries.
 
     // V1: Validate and qualify handler path (R12)
     let bare_path = EntityUri::extract_handler_path(&verified.uri);
@@ -6526,6 +6675,209 @@ mod marker_injection_tests {
         assert_eq!(
             names, reserved,
             "rejected-marker body drifted from the §3.10.6 registry"
+        );
+    }
+}
+
+#[cfg(test)]
+mod pre_establishment_ladder_tests {
+    use super::*;
+
+    // ⛔ **§6.5's pre-establishment ladder is ORDERED and the order is
+    // wire-observable** (0.8.3.24 — P-5):
+    //
+    // ```text
+    // +- path fails validate_absolute_path (§5.4) → 400 invalid_path
+    // +- foreign namespace (§1.4)                 → 400 invalid_request
+    // +- otherwise                                → 401 authentication_failed
+    // ```
+    //
+    // ⚠ **Both of go's P-5 reds were ONE missing rung answered from the wrong
+    // one**, which is why they are gated together here rather than as two
+    // unrelated codes: `pre_establishment_execute_refusal` had rungs 2 and 3
+    // and no rung 1, so a non-canonical peer segment fell to rung 2 (`400
+    // invalid_request`) and a non-peer first segment fell all the way to rung 3
+    // (`401 authentication_failed`). An input that fails two rungs is answered
+    // by the first, so a fix that adds rung 1 *below* the namespace check
+    // leaves red #1 red while looking correct — the `ordered` row is the one
+    // that catches that.
+    //
+    // ⚠ **The shape/form gap is why these presented as namespace and auth
+    // errors rather than as path errors.** `EntityUri::is_peer_id` accepts any
+    // 46 Base58 characters, so a non-canonical spelling passes it and
+    // `extract_peer` returns it as a *foreign* peer; only §1.5's form table
+    // (`entity_crypto::check_path_peer_id_form`) rejects it. A test that varied
+    // only well-formed peer-ids could never have found this.
+
+    /// `A_SHA` — the SHA-256 spelling of an Ed25519 key, pinned in
+    /// `core/capability`. 46 Base58 characters, so `is_peer_id` accepts it on
+    /// shape; §1.5 rejects it on form.
+    const NON_CANONICAL_PEER: &str = "2KMCSpFu3JwJeo1rPZ5gvGjLZjGtquTFT962uonUEUinA7";
+
+    fn execute_envelope(uri: &str) -> Envelope {
+        let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+            (entity_ecf::text("operation"), entity_ecf::text("get")),
+            (entity_ecf::text("request_id"), entity_ecf::text("rid-1")),
+            (entity_ecf::text("uri"), entity_ecf::text(uri)),
+        ]));
+        Envelope::new(
+            entity_entity::Entity::new(entity_types::TYPE_EXECUTE, data).expect("execute entity"),
+        )
+    }
+
+    /// `(status, code)` of the refusal, or `None` when the frame is passed
+    /// through (our own connect surface).
+    ///
+    /// Reads the code off the error entity's own `data`, via
+    /// `parse_execute_response` — the `result` field is typed `core/entity` so
+    /// it carries the `{type, data, content_hash}` wrapper, and the `code` lives
+    /// inside that `data` rather than beside `status`.
+    fn refusal(uri: &str, local_pid: &str) -> Option<(u32, String)> {
+        let env = pre_establishment_execute_refusal(&execute_envelope(uri), local_pid)?;
+        let parsed = entity_protocol::parse_execute_response(&env).expect("response parses");
+        let value: ciborium::Value =
+            ciborium::from_reader(parsed.result.data.as_slice()).unwrap_or(ciborium::Value::Null);
+        let code = value
+            .as_map()
+            .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("code")))
+            .and_then(|(_, v)| v.as_text())
+            .unwrap_or_default()
+            .to_string();
+        Some((parsed.status, code))
+    }
+
+    fn local() -> String {
+        entity_crypto::Keypair::from_seed([0x5a; 32])
+            .peer_id()
+            .to_string()
+    }
+
+    /// ⛔ **Rung 1 — go's red #2**: a first segment that is not a peer-id at all
+    /// is `400 invalid_path`, not the `401 authentication_failed` it used to
+    /// fall through to.
+    #[test]
+    fn a_non_peer_first_segment_is_invalid_path_not_401() {
+        let pid = local();
+        for uri in [
+            "/notapeer/system/tree",
+            "/x/system/tree",
+            "entity:///system/tree",
+        ] {
+            let got = refusal(uri, &pid);
+            assert_eq!(
+                got.as_ref().map(|(s, c)| (*s, c.as_str())),
+                Some((400, "invalid_path")),
+                "{uri}: §6.5 rung 1 — a first segment that is not a peer-id fails \
+                 validate_absolute_path. Got {got:?}"
+            );
+        }
+    }
+
+    /// ⛔ **Rung 1 — go's red #1**: a peer segment that decodes as a peer-id in
+    /// a form §1.5 does not admit is `400 invalid_path`, not the `400
+    /// invalid_request` rung 2 was answering.
+    #[test]
+    fn a_non_canonical_peer_segment_is_invalid_path_not_invalid_request() {
+        let pid = local();
+        for uri in [
+            format!("/{NON_CANONICAL_PEER}/system/tree"),
+            format!("entity://{NON_CANONICAL_PEER}/system/tree"),
+        ] {
+            let got = refusal(&uri, &pid);
+            assert_eq!(
+                got.as_ref().map(|(s, c)| (*s, c.as_str())),
+                Some((400, "invalid_path")),
+                "{uri}: §1.5 — 'as the first segment of an absolute path … it fails \
+                 validate_absolute_path (§5.4), 400 invalid_path'. `is_peer_id` accepts \
+                 this on SHAPE, so rung 2 claimed it as a foreign namespace. Got {got:?}"
+            );
+        }
+    }
+
+    /// ⭐ **The ORDER, which is the property a per-code fix does not give.** A
+    /// well-formed foreign peer-id reaches rung 2 and a non-canonical one does
+    /// not — so rung 1 is genuinely above rung 2 rather than merely present.
+    #[test]
+    fn rung_one_precedes_rung_two_and_rung_two_still_fires() {
+        let pid = local();
+        let foreign = entity_crypto::Keypair::from_seed([0x77; 32])
+            .peer_id()
+            .to_string();
+
+        assert_eq!(
+            refusal(&format!("/{foreign}/system/tree"), &pid)
+                .as_ref()
+                .map(|(s, c)| (*s, c.as_str())),
+            Some((400, "invalid_request")),
+            "rung 2 still fires for a WELL-FORMED foreign namespace — if this became \
+             `invalid_path`, rung 1 would be over-firing and the §1.4 gate would be dead"
+        );
+        assert_eq!(
+            refusal(&format!("/{NON_CANONICAL_PEER}/system/tree"), &pid)
+                .as_ref()
+                .map(|(s, c)| (*s, c.as_str())),
+            Some((400, "invalid_path")),
+            "and the non-canonical one is answered by rung 1, above it"
+        );
+    }
+
+    /// Rung 3 survives: a well-formed local address on a non-connect path is
+    /// still `401 authentication_failed`. Without this the two rows above pass
+    /// for a peer that answers `invalid_path` to everything.
+    #[test]
+    fn rung_three_still_answers_401_for_a_well_formed_local_address() {
+        let pid = local();
+        for uri in [
+            format!("/{pid}/system/tree"),
+            "system/tree".to_string(),
+            format!("entity://{pid}/system/tree"),
+        ] {
+            let got = refusal(&uri, &pid);
+            assert_eq!(
+                got.as_ref().map(|(s, c)| (*s, c.as_str())),
+                Some((401, "authentication_failed")),
+                "{uri}: rung 3 — addressed to us, well-formed, non-connect, no handshake. \
+                 Got {got:?}"
+            );
+        }
+    }
+
+    /// ⛔ **And our own connect surface is still passed through**, which rung 1
+    /// must not swallow: §4.2 makes `system/protocol/connect` reachable in any
+    /// connection state, and if this returned a refusal no peer could ever
+    /// handshake. The positive control for the whole file.
+    #[test]
+    fn our_own_connect_surface_is_never_refused_here() {
+        let pid = local();
+        for uri in [
+            format!("/{pid}/system/protocol/connect"),
+            "system/protocol/connect".to_string(),
+            format!("entity://{pid}/system/protocol/connect"),
+        ] {
+            assert!(
+                pre_establishment_execute_refusal(&execute_envelope(&uri), &pid).is_none(),
+                "{uri}: our own connect surface MUST pass through — a refusal here makes \
+                 the peer unreachable"
+            );
+        }
+    }
+
+    /// A FOREIGN-qualified connect URI is still refused, and that is a security
+    /// property rather than a code preference: `extract_handler_path` drops the
+    /// authority and `qualify_path` re-attaches ours, so without a check that
+    /// reads the authority this frame reads as our own connect surface.
+    #[test]
+    fn a_foreign_qualified_connect_uri_is_still_refused() {
+        let pid = local();
+        let foreign = entity_crypto::Keypair::from_seed([0x77; 32])
+            .peer_id()
+            .to_string();
+        let got = refusal(&format!("entity://{foreign}/system/protocol/connect"), &pid);
+        assert_eq!(
+            got.as_ref().map(|(s, c)| (*s, c.as_str())),
+            Some((400, "invalid_request")),
+            "a foreign-qualified connect URI is refused as an address, not served as our \
+             own connect surface. Got {got:?}"
         );
     }
 }

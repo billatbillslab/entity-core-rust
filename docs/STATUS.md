@@ -45,6 +45,54 @@ just self-tested.
 
 ## Where we left off
 
+_2026-10-05: **Built to `ENTITY-CORE-PROTOCOL` 0.8.3.24 and the revision after it, and the
+theme of the round was predicates that answered the wrong question.** Six items landed. The one
+worth reading first: whether a peer identifier is *well-formed* is a fact about the protocol's
+own allocation tables, and we were deciding it from **which algorithms this build happens to
+implement**. The difference is invisible until two peers compare notes — so a signed grant
+naming a correctly-formed ML-DSA-65 identity counted for **nothing here and counted at the Go
+and Python peers**, on identical bytes. The specification forbids exactly that, in one sentence:
+two peers must decide one grant's readability identically. Nothing in this repository could see
+it, because every test here asks one implementation what it thinks._
+
+_⭐ **And the fix was not where the report pointed.** One predicate had five callers, and they
+were not asking one question: *"is this a peer identifier"* (a grant's scope, a policy entry, a
+path segment) and *"must I verify this identity"* (a handshake field) read different tables, and
+refusing an algorithm you cannot verify is correct in the second case and a cohort split in the
+first. The site that mattered most had **already written the right argument in its own comment**
+and then tested the wrong thing underneath it. The reasoning beside a check is not the check._
+
+_Also landed: the address of an incoming request is now read before its signature in **every**
+connection state. Under the previous order the address check was unreachable for exactly the
+requests it exists to catch — a misdelivered request usually carries credentials for the peer it
+was meant for, so it failed the credential check first and was told to authenticate, which could
+never have made it succeed. Three refusal codes defined in no specification were replaced by the
+defined ones, a wrong-length identifier at the handshake now gets the right refusal, and a
+connection initiator now checks the identifier the far end sends back — ours checked nothing at
+all, which is wider than the issue that was raised._
+
+_Measured from outside rather than self-reported: the Go peer's full cross-implementation check
+set, run twice against a live Rust peer — once on each supported hash algorithm —
+**1,702 checks, 0 failures, 0 skips** on both, all eight passes clean. Every one of the six
+checks that were failing against this peer now passes, named individually. The warnings are the
+same families as the previous run; none is new._
+
+_⚠ **One finding is about tests rather than code, and it generalizes.** When a specification
+revision **deletes** a rule, it produces no work item — there is no new behaviour to implement
+and no new test to write — so the tests asserting the deleted rule simply stay, green, and the
+rule survives in them. We found one doing precisely that: a test written for a compatibility
+allowance removed four revisions earlier, still passing, holding a function permissive enough to
+accept an identity form the specification no longer recognizes. Two tests in the same file
+already asserted the current rule. Nothing noticed, because no test touched both functions. A
+rule removed from a specification has to be removed from the tests that assert it, or the tests
+are the rule._
+
+_The same session added a build-time check that freezes the set of refusal codes this
+implementation can emit — 179 of them, across 683 sites — so a new undefined one cannot ship
+quietly again. It does not yet verify that each of the 179 is defined somewhere; that sweep is
+named as outstanding rather than implied._
+
+
 _2026-10-02: **Built to `ENTITY-CORE-PROTOCOL` 0.8.3.23, and the most useful finding came
 from outside the cohort.** Five units landed: one `hash_type` per `key_type` (`0.8.3.21`),
 which **deleted** about 240 lines — a whole comparison-time canonicalizer and the

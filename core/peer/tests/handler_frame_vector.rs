@@ -103,6 +103,7 @@ fn sign(kp: &Keypair, signer: entity_hash::Hash, target: entity_hash::Hash) -> E
 /// the row measures their union.
 fn grant(handlers: &str, ops: &[&str], resources: &str) -> GrantEntry {
     GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec![handlers.into()]),
         resources: PathScope::new(vec![resources.into()]),
         operations: IdScope::new(ops.iter().map(|s| s.to_string()).collect()),

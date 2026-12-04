@@ -2155,6 +2155,7 @@ fn test_resolve_relative_path_helper() {
 fn cap_with_tree_read(scope: Vec<&str>) -> entity_capability::CapabilityToken {
     entity_capability::CapabilityToken {
         grants: vec![entity_capability::GrantEntry {
+            readable: true,
             handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
             resources: entity_capability::PathScope::new(
                 scope.into_iter().map(String::from).collect(),
@@ -2420,6 +2421,7 @@ fn test_apply_capability_field_dual_check_denies_outside_handler_grant() {
     // would silently pass).
     let handler_grant = entity_capability::CapabilityToken {
         grants: vec![entity_capability::GrantEntry {
+            readable: true,
             handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
             resources: entity_capability::PathScope::new(vec!["app/foo/*".into()]),
             operations: entity_capability::IdScope::new(vec!["get".into()]),

@@ -137,6 +137,7 @@ fn sign(kp: &Keypair, signer: entity_hash::Hash, target: entity_hash::Hash) -> E
 /// is the check immediately above the grant load — the one edge §6.5 orders.
 fn caller_grant(covers_operation: bool) -> GrantEntry {
     GrantEntry {
+        readable: true,
         handlers: PathScope::all(),
         resources: PathScope::new(vec!["/*/*".into()]),
         operations: if covers_operation {

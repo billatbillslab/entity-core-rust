@@ -180,3 +180,36 @@ from here.** Memory is where a finding waits while it is still only prose.
   universal**; a bare `*` in an **id** scope **is** universal, because the id
   matcher never canonicalizes; `/*/x` consumes **exactly one** segment and is not
   a prefix. Routed for an editorial fix as `RZ-H`.
+
+## Two walkers over the same bytes, one depth bound — and the unbounded one sits on the bounded one's ERROR path
+
+**Mechanism.** A recursive walk over attacker-supplied bytes needs a depth bound or a frame of
+nested array heads — **one byte per level**, so the attacker pays nothing — overflows the stack and
+**aborts the process**. `require_canonical_ecf` had that bound (`MAX_DEPTH = 128`) and refused the
+frame correctly. `cbor_item_end`, the *other* recursive walker over the same bytes, had none.
+
+⛔ **And the sibling's bound is precisely why this was missed.** `decode_envelope_root`
+**deliberately does not run** the canonical walk — it is called on a frame that has *just been
+refused*, to recover the `request_id` for §4.11's coded refusal — and it reaches `cbor_item_end`.
+So the pre-authentication path that **emits the refusal** was the one that killed the process:
+refusing the frame correctly, then dying while addressing the refusal. The unbounded walker sat
+**downstream of the bounded walker's error path**, which is the one place a reader checking "is the
+walk bounded?" does not look.
+
+Measured, not inferred: 50 000 levels in a 50 007-byte frame → `signal: 6, SIGABRT`, *"has
+overflowed its stack"*. Same class as the remote DoS `entity-core-py` reported on a null-byte path
+(`ROUTING-2026-10-01-b`): cheap to send, fatal to receive, reachable before any handshake.
+
+⭐ **P-7's wording is *"the depth bound at EVERY walk"* and the word *every* is the rule.** Grep
+for recursive descent over received bytes: a `fn` that calls itself on a cursor into `&[u8]`.
+In this tree that is `canonical::walk` and `cbor_item_end`; a third one is the next defect.
+
+**Enforcement.** `core/wire/tests/depth_bound_at_every_walk.rs` — drives 200 / 5 000 / 50 000
+levels through **both** walkers and through `decode_envelope_root` specifically. A regression does
+not fail this test, it **aborts the test binary**, which is unmistakable. It carries the
+no-false-positive half too (ordinary nesting of 0–20 still decodes) — and note that the
+negative-path fixture is **not** reusable as the positive-path one: a bare nested array where
+`root` must be an entity map is refused on shape at every depth, including zero, which reads as
+the bound being too tight.
+
+**Provenance.** 0.8.3.24 / P-7, 2026-10-05.

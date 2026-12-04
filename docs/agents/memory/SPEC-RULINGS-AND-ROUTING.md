@@ -497,3 +497,81 @@ from here.** Memory is where a finding waits while it is still only prose.
   `grep -l 'Last read' docs/status/TRACKER-*.md` is a five-file closed list, and
   a tracker whose line lacks a letter is a tracker that has not been re-scanned.
   The id of the rule is not the fix; the re-scan is.
+
+## A literal transcription of a NEW clause can reorder itself ahead of an EXISTING ordered gate
+
+**Mechanism.** A revision adds a predicate and names where it is consulted (*"`grant_readable`
+opens the loop in `check_permission`, `check_grant_covers`, `check_path_permission` and
+`grant_subset`"*). Transcribing it at the **decode boundary** instead is tempting — the value it
+judges is normalized away later, so the boundary looks like the only place it *can* live — and it
+silently promotes the refusal **above every gate that used to run first**.
+
+`0.8.3.24`'s §5.2 says a grant is readable only if *"`peers`, if present and not null, is readable
+and **holds only `*` and peer-ids**."* Folded into `decode_grant_entry`, a grant whose `peers`
+value is not a peer-id became unreadable → `grant_subset` false → the whole capability fails §5.6
+attenuation **inside `verify_request`** — which §6.5's established ladder runs **before** the §1.4
+address gate. So an EXECUTE at a foreign handler uri got `403 capability_denied`, and the address
+refusal §6.5 step 3 calls *"a gate, not an ordering preference"* never fired. The peer answered an
+authorization verdict about a request it owed an address refusal.
+
+⚠ **The outside measurement caught it and our own suite did not.**
+`authz.dispatch_inbound_foreign_namespace_refused` went `400 invalid_request` →
+`403 capability_denied` on a live run; `make test` stayed green through the regression, because no
+row of ours drove a *foreign* handler uri with a cap whose `peers` value fails the form check. go's
+fixture is built for exactly that ordering and says so in the source: a cap carrying *"a
+syntactic-but-unowned foreign peer id: exactly 46 Base58 chars so every impl's `is_peer_id`
+recognizes it"*, with the comment *"the peers scope on the delegated cap is irrelevant — **the gate
+fires ahead of authorization** — so any scope exercises it."*
+
+⭐ **The test to apply before transcribing a new predicate into a boundary: what used to answer
+first, and does it still?** Split the clause if the answer is no. Here the **shape** of `peers` is
+decode-time readability (an ill-typed scope is normalized away and cannot be re-judged later) and
+the **values** are not — they stay at the dispatch check (`peers_dimension_admits`) and at mint
+(`non_canonical_peers_value` → `400 unsupported_key_type`, which is where §3.6 puts them anyway).
+
+**Enforcement.** `core/capability/tests/grant_readable.rs`'s
+`a_peers_value_that_is_not_a_peer_id_is_not_a_decode_time_readability_failure` — it asserts the
+*non*-refusal, with the shape half beside it, so the two halves of one spec sentence cannot drift
+back together. Filed in `docs/SPEC-AMBIGUITIES.md` with both open questions (shape-vs-form for
+*"peer-ids"*; whether the clause gates attenuation at all given the ordering) and routed.
+
+**Provenance.** 0.8.3.24 build, 2026-10-05 — shipped, measured by go's gate, reverted the same
+session.
+
+## Turning a fail-closed REJECT into a marked state opens the surface that used to be covered by the rejection
+
+**Mechanism.** A revision requires carrying an invalid value instead of rejecting it, because some
+*other* rule needs to see its neighbours. The rejection was doing unnoticed work elsewhere; the
+mark does not.
+
+`0.8.3.24` makes attenuation **per grant pair** (§5.6, keystone G-5): a readable sibling parent
+grant must still cover the child, so a decoder that fails the whole token on one ill-typed grant is
+fail-closed and **too** closed. Correct fix: mark the grant unreadable, keep it in the list. But
+`decode_grant_entry` returning `Err` had also been the **only** thing stopping an unreadable grant
+from being **minted** — so the moment it decoded successfully, `request`, `delegate` and
+`configure` would all have *issued* one. **A fail-closed defect traded for a fail-open one is not a
+fix.**
+
+⚠ **go built it the strict way first and had to back it out** (`-a` §3 item 2), which is the
+cross-impl half: the per-pair rule is what forces the mark, and the mark is what opens the mint.
+The two halves land together or not at all.
+
+⭐ **The check to run when a reject becomes a mark: grep every path the `Err` used to short-circuit
+and ask what now reaches it.** Here: the three issuing operations (P-2's ladder), and the encoder —
+re-encoding a marked grant emits a **well-formed grant the granter never signed**, because the
+ill-typed value was normalized at decode. Making the encoder fallible puts the compiler on it.
+
+⚠ **And P-2's rung 1 must precede the typed decode, not follow it.** *"Read on the raw params,
+because a typed decode turns it into the decode error's code"* — our
+`decode_capability_request` answers a non-array `grants` with `"grants must be an array"`,
+surfaced as `invalid_params`, so a rung placed after it is unreachable code that reads like a
+check. Measured: the first cut landed below the decode and the `grants: null` row failed with
+`invalid_params`.
+
+**Enforcement.** `extensions/capability/src/tests.rs` —
+`p2_an_unreadable_grant_is_refused_at_every_issuing_operation` (all three ops, `configure`
+included), `p2_rung_one_reads_the_grants_list_on_the_raw_params`,
+`p2_readability_outranks_the_peers_value_code`, and
+`core/capability/tests/grant_readable.rs`'s `an_unreadable_grant_is_never_re_encoded`.
+
+**Provenance.** 0.8.3.24 / P-2 + G-5, 2026-10-05.

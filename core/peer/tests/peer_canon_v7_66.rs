@@ -443,6 +443,7 @@ fn cap_freeze_1_cross_format_chain_refused() {
         .expect("grantee peer entity constructs");
 
     let single_grant = vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec!["/*".into()]),
         operations: IdScope::new(vec!["get".into()]),

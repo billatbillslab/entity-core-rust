@@ -61,7 +61,15 @@ impl PeerConfigData {
         }
         fields.push((
             text("controller_grants"),
-            Value::Array(self.controller_grants.iter().map(grant_to_value).collect()),
+            // Refuses an unreadable grant (§5.2 `grant_readable`, 0.8.3.24) —
+            // a peer config is decoded and re-encoded, so this is a path that
+            // would otherwise author a grant the granter never signed.
+            Value::Array(
+                self.controller_grants
+                    .iter()
+                    .map(grant_to_value)
+                    .collect::<Result<_, _>>()?,
+            ),
         ));
         fields.push((
             text("trusts_quorum"),
@@ -301,8 +309,8 @@ pub(crate) fn decode_grants(
     Ok(out)
 }
 
-fn grant_to_value(g: &GrantEntry) -> Value {
-    encode_grant_entry(g)
+fn grant_to_value(g: &GrantEntry) -> Result<Value, IdentityError> {
+    encode_grant_entry(g).map_err(|e| IdentityError::Encode(e.to_string()))
 }
 
 pub(crate) fn decode_bindings(

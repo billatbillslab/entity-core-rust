@@ -4790,6 +4790,7 @@ async fn classifier_rows_decide_set_resolver_config_the_way_row_7_drives_them() 
 fn registry_cap(operations: &[&str]) -> entity_capability::CapabilityToken {
     entity_capability::CapabilityToken {
         grants: vec![entity_capability::GrantEntry {
+            readable: true,
             handlers: entity_capability::PathScope::new(vec![format!("/{PEER}/system/registry")]),
             resources: entity_capability::PathScope::new(vec![format!(
                 "/{PEER}/system/registry/*"

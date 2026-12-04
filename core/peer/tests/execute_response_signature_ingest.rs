@@ -45,6 +45,7 @@ fn wildcard_policy() -> Vec<(String, Vec<GrantEntry>)> {
     vec![(
         "default".to_string(),
         vec![GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["*".into()]),
             resources: PathScope::new(vec!["*".into()]),
             operations: IdScope::new(vec!["*".into()]),
@@ -96,6 +97,7 @@ async fn a_capability_minted_in_an_execute_response_lands_with_its_signature_bou
 
     // §6.2 `request`: ask A for a narrow grant over its own tree.
     let grants = [GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/tree".into()]),
         resources: PathScope::new(vec![format!("/{}/data/*", a_pid)]),
         operations: IdScope::new(vec!["get".into()]),
@@ -111,7 +113,8 @@ async fn a_capability_minted_in_an_execute_response_lands_with_its_signature_bou
                 grants
                     .iter()
                     .map(entity_capability::encode_grant_entry)
-                    .collect(),
+                    .collect::<Result<_, _>>()
+                    .expect("test fixtures are readable grants"),
             ),
         )])),
     )

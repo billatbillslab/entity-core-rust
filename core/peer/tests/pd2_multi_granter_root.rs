@@ -77,6 +77,7 @@ fn sign(kp: &Keypair, signer: entity_hash::Hash, target: entity_hash::Hash) -> E
 /// credential's own dimensions, so (d) coverage is never what refuses.
 fn covers_echo() -> Vec<GrantEntry> {
     vec![GrantEntry {
+        readable: true,
         handlers: PathScope::new(vec!["system/validate/echo".into()]),
         resources: PathScope::new(vec!["*".into()]),
         operations: IdScope::new(vec!["echo".into()]),

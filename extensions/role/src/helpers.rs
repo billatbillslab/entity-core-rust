@@ -39,6 +39,7 @@ pub fn is_excluded(
 /// canonicalization or validation.
 pub fn resolve_grant_templates(grant: &GrantEntry, context: &str, peer_id: &str) -> GrantEntry {
     GrantEntry {
+        readable: true,
         handlers: resolve_path_scope(&grant.handlers, context, peer_id),
         resources: resolve_path_scope(&grant.resources, context, peer_id),
         operations: resolve_id_scope(&grant.operations, context, peer_id),
@@ -102,6 +103,7 @@ mod tests {
     #[test]
     fn template_resolution_substitutes_path_scopes() {
         let grant = GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["system/tree".into()]),
             resources: PathScope::new(vec!["shared/{context}/*".into(), "by/{peer_id}/*".into()]),
             operations: IdScope::new(vec!["get".into(), "put".into()]),
@@ -117,6 +119,7 @@ mod tests {
     #[test]
     fn template_resolution_substitutes_id_scopes() {
         let grant = GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["*".into()]),
             resources: PathScope::new(vec![]),
             operations: IdScope::new(vec!["op-{context}".into()]),

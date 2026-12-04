@@ -2216,6 +2216,13 @@ pub async fn perform_connect_with_dispatch(
     let remote_hello = entity_protocol::HelloData::from_entity(&resp.result)
         .map_err(|e| PeerError::ConnectionError(format!("parse remote hello: {}", e)))?;
 
+    // §4.7's initiator-side form check on the response `hello` (X-4). Ordered
+    // ahead of negotiation deliberately: the `peer_id` is the identity the rest
+    // of this handshake binds to, so a value that names no peer must not reach
+    // `build_authenticate_envelope` or the session's `remote_peer_id`.
+    entity_protocol::check_response_hello_peer_id(&remote_hello.peer_id)
+        .map_err(|e| PeerError::ConnectionError(e.to_string()))?;
+
     // §4.5 initiator-side negotiation: derive the connection's active
     // `content_hash_format` from the responder's advertised set, using our
     // own preference order (converges on the value the responder computed).
@@ -3199,6 +3206,7 @@ pub fn generate_deliver_token(
 
     let token = entity_capability::CapabilityToken {
         grants: vec![entity_capability::GrantEntry {
+            readable: true,
             handlers: entity_capability::PathScope::new(vec![
                 "system/inbox".to_string(),
                 "system/inbox/*".to_string(),

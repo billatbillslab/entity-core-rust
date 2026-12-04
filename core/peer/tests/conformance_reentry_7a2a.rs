@@ -164,6 +164,7 @@ fn wildcard() -> Vec<(String, Vec<GrantEntry>)> {
     vec![(
         "default".to_string(),
         vec![GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["*".into()]),
             resources: PathScope::new(vec!["*".into()]),
             operations: IdScope::new(vec!["*".into()]),
@@ -233,6 +234,7 @@ async fn dispatch_outbound_roundtrip_op(
     // did.
     let echo_only = |peers: Option<IdScope>| {
         vec![GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["system/validate/echo".into()]),
             resources: PathScope::new(vec!["*".into()]),
             operations: IdScope::new(vec!["echo".into()]),
@@ -252,6 +254,7 @@ async fn dispatch_outbound_roundtrip_op(
             // Dimension 4 satisfied outright, Dimension 2 (operations) not — so
             // a refusal here can only be Dimensions 1-3, never the peers scope.
             Some(vec![GrantEntry {
+                readable: true,
                 handlers: PathScope::new(vec!["system/validate/echo".into()]),
                 resources: PathScope::new(vec!["*".into()]),
                 operations: IdScope::new(vec!["not-echo".into()]),
@@ -319,6 +322,7 @@ async fn dispatch_outbound_roundtrip_op(
     };
     let cap = CapabilityToken {
         grants: vec![GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["system/validate/echo".into()]),
             resources: PathScope::new(vec!["*".into()]),
             // Minted over the operation actually being sub-dispatched — §7a.1's

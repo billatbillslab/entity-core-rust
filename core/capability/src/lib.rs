@@ -95,6 +95,29 @@ impl IdScope {
 /// for authorization to succeed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GrantEntry {
+    /// §5.2's `grant_readable` `[MUST]` (0.8.3.24) — `false` means **this grant
+    /// satisfies nothing, in any dimension and either position**, and it is
+    /// never re-encoded.
+    ///
+    /// ⛔ **A flag and not a decode error, because rejecting the token voids a
+    /// readable SIBLING.** 0.8.3.24 makes attenuation **per grant pair** (§5.6,
+    /// keystone G-5): a readable parent grant may still cover the child even
+    /// when an ill-typed sibling sits beside it in the same token. The obvious
+    /// shape — `decode_grant_entry` returning `Err` on an unreadable dimension,
+    /// which is what this tree did until `0.8.3.24` — is fail-closed but *too*
+    /// closed, and it also answered the wrong code: a `CapabilityError` on the
+    /// authority path surfaces as `400 verification_failed`, which §3.3 forbids
+    /// there. An unreadable grant is a grant that **grants nothing**, so the
+    /// refusal is `403 capability_denied` and it is reached by the ordinary
+    /// no-grant-matched fallthrough.
+    ///
+    /// ⚠ **Every value this tree constructs is readable by construction** — the
+    /// field is `true` at every literal — so the only producer of `false` is
+    /// [`decode_grant_entry`], reading bytes somebody else signed. It is a bare
+    /// `bool` rather than an `Option<Unreadable>` for the same reason
+    /// [`NEVER_MATCH`] is a sentinel: the value has to survive *in the grant
+    /// list* so the per-pair rule can still see its neighbours.
+    pub readable: bool,
     pub handlers: PathScope,
     pub resources: PathScope,
     pub operations: IdScope,
@@ -139,6 +162,7 @@ pub struct GrantEntry {
 pub fn default_connection_grants() -> Vec<GrantEntry> {
     vec![
         GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["system/tree".into()]),
             resources: PathScope::new(vec!["system/type/*".into(), "system/handler/*".into()]),
             operations: IdScope::new(vec!["get".into()]),
@@ -147,6 +171,7 @@ pub fn default_connection_grants() -> Vec<GrantEntry> {
             allowances: None,
         },
         GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["system/capability".into()]),
             resources: PathScope::new(vec![]),
             operations: IdScope::new(vec!["request".into()]),
@@ -155,6 +180,7 @@ pub fn default_connection_grants() -> Vec<GrantEntry> {
             allowances: None,
         },
         GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["system/network".into()]),
             // No resource scope: reflection addresses no tree resource, and
             // attaching one reads as "not granted" rather than as the mistake
@@ -201,6 +227,7 @@ pub fn debug_open_grants() -> Vec<GrantEntry> {
     vec![
         // Query grant with content_store scope + wildcard type_scope
         GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["system/query".into()]),
             resources: PathScope::new(vec!["/*/*".into()]),
             operations: IdScope::new(vec!["find".into(), "count".into()]),
@@ -210,6 +237,7 @@ pub fn debug_open_grants() -> Vec<GrantEntry> {
         },
         // General wildcard grant — resources are cross-namespace.
         GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["*".into()]),
             resources: PathScope::new(vec!["/*/*".into()]),
             operations: IdScope::new(vec!["*".into()]),
@@ -246,6 +274,7 @@ pub fn capability_path_for_multisig_root(cap_hash: &Hash) -> String {
 /// peer-init; neither subsumes the other).
 pub fn owner_self_grant(peer_id: &str) -> Vec<GrantEntry> {
     vec![GrantEntry {
+        readable: true,
         handlers: PathScope::all(),
         resources: PathScope::new(vec![format!("/{}/*", peer_id)]),
         operations: IdScope::all(),
@@ -269,6 +298,7 @@ pub fn owner_self_grant(peer_id: &str) -> Vec<GrantEntry> {
 /// cross-namespace read grant on top).
 pub fn wildcard_handler_grant() -> Vec<GrantEntry> {
     vec![GrantEntry {
+        readable: true,
         handlers: PathScope::all(),
         resources: PathScope::all(),
         operations: IdScope::all(),
@@ -342,6 +372,7 @@ pub fn wildcard_handler_grant() -> Vec<GrantEntry> {
 /// theirs (a foreign peer authorizes its own writes through `dispatch_request`).
 pub fn default_handler_self_grant() -> Vec<GrantEntry> {
     vec![GrantEntry {
+        readable: true,
         handlers: PathScope::all(),
         // R-5 form — see `debug_open_grants`. Bare `*` would canonicalize to
         // `/{local}/*` and exclude the foreign-namespace paths this peer's own
@@ -690,16 +721,37 @@ pub fn matches_id_scope(value: &str, include: &[String], exclude: &[String]) -> 
 /// resolver before `.21` landed; `entity-core-go` hit the same thing and
 /// reports the same conclusion (`ROUTING-2026-10-02-d` §2).
 ///
-/// Form validity is [`entity_crypto::DecodedPeerId::classify_form`] — the
-/// single home of §1.5's table (0.8.3.16) — and not a second table here.
+/// ⛔ **This predicate reads §1.5's TABLES, never what this peer implements
+/// `[MUST]` (`0.8.3.24`; comment narrowed by `X-5`).** §5.2's pseudocode is
+/// *"if `p` does not decode, **or `key_type` is not allocated (§1.5)**:
+/// return false; return `in_declared_form(key_type, hash_type, digest)"*, and
+/// §1.5 defines *allocated* as **listed in the seed table with a status other
+/// than Reserved** — a fact about the protocol version, not about this build.
+///
+/// ⚠ **It used to route through
+/// [`entity_crypto::DecodedPeerId::classify_form`], and that was a live
+/// cross-peer ALLOW split.** `classify_form` starts at `KeyType::from_byte`,
+/// which knows the three codes we implement, so a canonical **ML-DSA-65**
+/// peer-id (`Base58(03 01 ‖ 32 B)`, `0x03` = Allocated) was *"not a peer-id"*
+/// here and **is** one at `entity-core-go` and `entity-core-py`: a received,
+/// signed grant whose `peers` named one was **void at this peer and honoured
+/// at theirs**. §5.2 forbids exactly that — *"two peers MUST decide one
+/// grant's readability identically"* — and the grant's bytes plus the protocol
+/// version are the only admissible inputs. Measured on the wire by go's
+/// `peers_exclude_allocated_unimplemented_id_readable` row before this landed.
+///
+/// §1.5's *"a peer that does not implement one still refuses it"* is **not**
+/// about this predicate: it is the `unsupported_key_type` rule, and it binds
+/// *"where it must **verify** the identity — a `peer_id` field at `hello` or
+/// `authenticate` (§4.7 step 7) — and nowhere else."* Naming an identity in a
+/// scope is not verifying it, and the universal address space deliberately
+/// addresses identities this peer cannot verify (§1.4).
 pub fn is_canonical_peer_id(p: &str) -> bool {
-    use entity_crypto::{PeerId, PeerIdForm};
-
-    match PeerId::from(p).decode() {
-        // "if p does not decode, or key_type is not allocated: return false",
-        // and a digest whose length contradicts its declared form does not
-        // decode AS a peer-id of that form either.
-        Ok(dec) => dec.classify_form() == PeerIdForm::Supported,
+    match entity_crypto::PeerId::from(p).decode() {
+        Ok(dec) => {
+            entity_crypto::key_type_is_allocated(dec.key_type)
+                && entity_crypto::in_declared_form(dec.key_type, dec.hash_type, dec.digest.len())
+        }
         Err(_) => false,
     }
 }
@@ -1008,6 +1060,11 @@ fn check_permission_inner(
     relax_peers: bool,
 ) -> bool {
     for grant in &capability.grants {
+        // §3.6 / §5.2 `grant_readable` (0.8.3.24) — BEFORE any dimension.
+        if !grant_readable(grant) {
+            continue;
+        }
+
         // Operations (id-scope, §5.2 — literal match, no canonicalization)
         if !matches_id_scope(
             operation,
@@ -1084,6 +1141,11 @@ pub fn check_permission_with_grant(
     granter_peer_id: &str,
 ) -> Option<GrantEntry> {
     for grant in &capability.grants {
+        // §3.6 / §5.2 `grant_readable` (0.8.3.24) — BEFORE any dimension.
+        if !grant_readable(grant) {
+            continue;
+        }
+
         // Operations (id-scope, §5.2 — literal match, no canonicalization)
         if !matches_id_scope(
             operation,
@@ -1487,48 +1549,53 @@ fn grants_admit_path(
     let canonical_path = canonicalize(path, local_peer_id);
 
     grants.iter().any(|grant| {
-        matches_scope(
-            handler_pattern,
-            &grant.handlers.include,
-            &grant.handlers.exclude,
-            local_peer_id,
-        ) && matches_id_scope(
-            operation,
-            &grant.operations.include,
-            &grant.operations.exclude,
-        ) && path_scope_admits_subject(
-            // ⛔ **A FOURTH site of 0.8.2.21's fail-open, which the ruling does
-            // not enumerate because all three of its sites are in §5.2 — and
-            // this one is OURS, not the spec's.** §6.3's own pseudocode reads
-            // `matches_scope(canonical_path, grant.resources, …)`; this line
-            // open-coded it as `is_covered_by(include) && !is_covered_by(exclude)`,
-            // which is `matches_scope`'s body with the 0.8.2.21 arm missing. An
-            // unmatchable resource exclude therefore carved out nothing HERE
-            // even after the three §5.2 sites were fixed — and this is the check
-            // that is SOLE enforcement when `resource` is absent.
-            //
-            // The enforcement point is the call, not a fourth copy of the arm:
-            // one rule, one function. Grep `is_covered_by(` on any path that is
-            // implementing a scope rather than asking a containment question.
-            //
-            // **Frames (PR-8) survive the switch.** `matches_scope` canonicalizes
-            // its value with the peer id it is given, and `canonical_path` is
-            // already absolute — canonicalizing an absolute path is identity — so
-            // passing `granter_peer_id` puts the grant's patterns in the granter
-            // frame without moving the path into it.
-            //
-            // ⛔ **And a fifth shape at the same line: the subject may be a
-            // PATTERN, and `matches_scope` answers the wrong question for one**
-            // (§6.3, 0.8.2.22 — J3). `matches_scope`'s exclude test is
-            // `matches_pattern`, a literal comparison, so a subject of
-            // `/{p}/app/*` does not "match" the exclude `/{p}/app/secret` and is
-            // ALLOWED — while the set it names plainly contains the excluded
-            // path. See [`path_scope_admits_subject`] for the split.
-            &canonical_path,
-            &grant.resources,
-            local_peer_id,
-            granter_peer_id,
-        )
+        // §6.3 inherits `grant_readable` (0.8.3.24) — and so does every listing
+        // that reaches a tree walk through here.
+        grant_readable(grant)
+            && matches_scope(
+                handler_pattern,
+                &grant.handlers.include,
+                &grant.handlers.exclude,
+                local_peer_id,
+            )
+            && matches_id_scope(
+                operation,
+                &grant.operations.include,
+                &grant.operations.exclude,
+            )
+            && path_scope_admits_subject(
+                // ⛔ **A FOURTH site of 0.8.2.21's fail-open, which the ruling does
+                // not enumerate because all three of its sites are in §5.2 — and
+                // this one is OURS, not the spec's.** §6.3's own pseudocode reads
+                // `matches_scope(canonical_path, grant.resources, …)`; this line
+                // open-coded it as `is_covered_by(include) && !is_covered_by(exclude)`,
+                // which is `matches_scope`'s body with the 0.8.2.21 arm missing. An
+                // unmatchable resource exclude therefore carved out nothing HERE
+                // even after the three §5.2 sites were fixed — and this is the check
+                // that is SOLE enforcement when `resource` is absent.
+                //
+                // The enforcement point is the call, not a fourth copy of the arm:
+                // one rule, one function. Grep `is_covered_by(` on any path that is
+                // implementing a scope rather than asking a containment question.
+                //
+                // **Frames (PR-8) survive the switch.** `matches_scope` canonicalizes
+                // its value with the peer id it is given, and `canonical_path` is
+                // already absolute — canonicalizing an absolute path is identity — so
+                // passing `granter_peer_id` puts the grant's patterns in the granter
+                // frame without moving the path into it.
+                //
+                // ⛔ **And a fifth shape at the same line: the subject may be a
+                // PATTERN, and `matches_scope` answers the wrong question for one**
+                // (§6.3, 0.8.2.22 — J3). `matches_scope`'s exclude test is
+                // `matches_pattern`, a literal comparison, so a subject of
+                // `/{p}/app/*` does not "match" the exclude `/{p}/app/secret` and is
+                // ALLOWED — while the set it names plainly contains the excluded
+                // path. See [`path_scope_admits_subject`] for the split.
+                &canonical_path,
+                &grant.resources,
+                local_peer_id,
+                granter_peer_id,
+            )
     })
 }
 
@@ -1889,6 +1956,20 @@ fn grant_subset(
     parent_granter_peer_id: &str,
     local_peer_id: &str,
 ) -> bool {
+    // ⛔ **§5.6 `grant_readable`, and the per-PAIR position is the rule, not an
+    // implementation detail** (0.8.3.24, keystone G-5). An unreadable grant
+    // covers nothing and is covered by nothing — but the verdict belongs
+    // *here*, on the pair, and not one level up on the token: `grant_covered_by`
+    // reaches this through `.any()` over the parent grants, so an unreadable
+    // parent grant disqualifies **itself** while a readable sibling parent grant
+    // can still cover the child. Lifting this check to `is_attenuated_inner` (or
+    // refusing the whole token at decode, which is what this tree did before
+    // `0.8.3.24`) is fail-closed and WRONG: it voids the readable sibling, and
+    // go measured exactly that failure building its own copy.
+    if !grant_readable(child) || !grant_readable(parent) {
+        return false;
+    }
+
     if !grant_axes_subset(
         child,
         parent,
@@ -2198,7 +2279,10 @@ impl CapabilityToken {
     }
 
     /// Encode to ECF bytes suitable for creating an entity.
-    pub fn to_ecf(&self) -> Vec<u8> {
+    ///
+    /// Fallible since 0.8.3.24: it refuses a token carrying an unreadable grant
+    /// (see [`encode_grant_entry`]).
+    pub fn to_ecf(&self) -> Result<Vec<u8>, CapabilityError> {
         use entity_ecf::{text, uinteger, Value};
 
         let mut entries = Vec::new();
@@ -2226,7 +2310,11 @@ impl CapabilityToken {
         entries.push((text("granter"), encode_granter(&self.granter)));
 
         // grants
-        let grants: Vec<Value> = self.grants.iter().map(|g| g.to_value()).collect();
+        let grants: Vec<Value> = self
+            .grants
+            .iter()
+            .map(|g| g.to_value())
+            .collect::<Result<_, _>>()?;
         entries.push((text("grants"), Value::Array(grants)));
 
         // not_before
@@ -2239,7 +2327,7 @@ impl CapabilityToken {
             entries.push((text("parent"), Value::Bytes(p.to_bytes().to_vec())));
         }
 
-        entity_ecf::to_ecf(&Value::Map(entries))
+        Ok(entity_ecf::to_ecf(&Value::Map(entries)))
     }
 
     /// Create an entity from this capability token under the process home
@@ -2259,7 +2347,7 @@ impl CapabilityToken {
         &self,
         format_code: u8,
     ) -> Result<entity_entity::Entity, CapabilityError> {
-        let data = self.to_ecf();
+        let data = self.to_ecf()?;
         entity_entity::Entity::new_with_format(entity_types::TYPE_CAP_TOKEN, data, format_code)
             .map_err(|e| CapabilityError::EntityError(e.to_string()))
     }
@@ -2381,7 +2469,7 @@ fn decode_temporal_field(v: &ciborium::Value, field: &str) -> Result<Option<u64>
 }
 
 impl GrantEntry {
-    fn to_value(&self) -> entity_ecf::Value {
+    fn to_value(&self) -> Result<entity_ecf::Value, CapabilityError> {
         encode_grant_entry(self)
     }
 }
@@ -2389,8 +2477,27 @@ impl GrantEntry {
 /// Encode a grant entry to ECF CBOR. Public so consumer extensions
 /// (identity peer-config, role) can serialize grants without a full
 /// CapabilityToken round-trip.
-pub fn encode_grant_entry(g: &GrantEntry) -> entity_ecf::Value {
+pub fn encode_grant_entry(g: &GrantEntry) -> Result<entity_ecf::Value, CapabilityError> {
     use entity_ecf::{text, Value};
+
+    // ⛔ **An unreadable grant is NEVER re-encoded** (0.8.3.24; go's `-a` §3
+    // item 3). Once an ill-typed grant is *marked* rather than rejected, every
+    // encoder becomes a forgery risk: the ill-typed value was normalized away at
+    // decode, so re-encoding emits a **well-formed grant the granter never
+    // signed** — narrower or wider than the original, and indistinguishable
+    // from an authentic one downstream. `bindings/sdk/src/role.rs` is the live
+    // decode→re-encode path in this tree, which is why this returns a `Result`
+    // rather than trusting its callers: the signature is the enforcement point,
+    // and the compiler names every site.
+    if !grant_readable(g) {
+        return Err(CapabilityError::Invalid(
+            "refusing to re-encode an unreadable grant: the ill-typed value was \
+             normalized at decode, so the output would be a well-formed grant \
+             the granter never signed (§5.2 grant_readable, 0.8.3.24)"
+                .into(),
+        ));
+    }
+
     let mut entries = Vec::new();
     if let Some(ref allowances) = g.allowances {
         entries.push((text("allowances"), string_map_to_ecf(allowances)));
@@ -2404,7 +2511,7 @@ pub fn encode_grant_entry(g: &GrantEntry) -> entity_ecf::Value {
         entries.push((text("peers"), scope_to_value_id(peers)));
     }
     entries.push((text("resources"), scope_to_value_path(&g.resources)));
-    Value::Map(entries)
+    Ok(Value::Map(entries))
 }
 
 /// Convert a BTreeMap<String, ciborium::Value> to entity_ecf::Value for encoding.
@@ -2552,6 +2659,22 @@ pub fn decode_granter(value: &ciborium::Value) -> Result<Granter, CapabilityErro
 /// Made public so handler-side code (e.g., the handlers handler installing a
 /// derived grant from a manifest's `internal_scope` array) can decode without
 /// going through full CapabilityToken::from_entity round-trips.
+/// ⛔ **The only producer of an unreadable [`GrantEntry`], and the ONLY place a
+/// scope's shape is read** (§5.2 `grant_readable`, 0.8.3.24). An ill-typed
+/// dimension does not error and is not repaired: the entry comes back with
+/// `readable: false`, satisfies nothing, and keeps its place in the list so
+/// §5.6's per-pair attenuation can still see its siblings.
+///
+/// ⚠ **What this replaced was a silent widener, measured, not reviewed.** The
+/// predecessor read `exclude` with `if let Some(arr) = v.as_array()` and
+/// `if let Some(s) = item.as_text()`, so an `exclude: [7]` **dropped the
+/// exclusion and kept the `include`** — `{include: ["*"], exclude: ["secret"]}`
+/// with one ill-typed element became `{include: ["*"]}`, a grant strictly wider
+/// than the one the granter signed, with no error anywhere. `exclude: "delete"`
+/// (a text string, not an array) did the same. That is 0.8.2.21's sentinel
+/// fail-open reached through the **type** of the value instead of the spelling
+/// of the pattern, which is precisely what P-1 names, and it was live here.
+/// Two P-1 inputs, two fail-opens: see also `constraints` below.
 pub fn decode_grant_entry(value: &ciborium::Value) -> Result<GrantEntry, CapabilityError> {
     let map = value
         .as_map()
@@ -2563,85 +2686,195 @@ pub fn decode_grant_entry(value: &ciborium::Value) -> Result<GrantEntry, Capabil
     let mut peers = None;
     let mut constraints = None;
     let mut allowances = None;
+    // Set by any clause that reads an ill-typed value. Never cleared.
+    let mut readable = true;
 
     for (k, v) in map {
         match k.as_text() {
-            Some("handlers") => handlers = Some(decode_path_scope(v)?),
-            Some("resources") => resources = Some(decode_path_scope(v)?),
-            Some("operations") => operations = Some(decode_id_scope(v)?),
-            Some("peers") => peers = Some(decode_id_scope(v)?),
-            Some("constraints") => constraints = Some(decode_string_keyed_map(v)),
-            Some("allowances") => allowances = Some(decode_string_keyed_map(v)),
+            Some("handlers") => handlers = read_scope_lists(v),
+            Some("resources") => resources = read_scope_lists(v),
+            Some("operations") => operations = read_scope_lists(v),
+            // §1: a present CBOR `null` on an OPTIONAL field is absent, so
+            // `peers: null` takes its §3.6 default (this peer alone) rather
+            // than being unreadable — keystone G-3, folded at 0.8.3.24.
+            // ⛔ **The SHAPE of `peers` is readability; its VALUES are NOT
+            // judged here, and that placement is measured rather than
+            // preferred.** §5.2's clause reads *"`peers`, if present and not
+            // null, is readable and holds only `*` and peer-ids"*, so a literal
+            // transcription sets `readable = false` for a non-peer-id value
+            // right here. This tree did that for one commit and
+            // `entity-core-go`'s gate caught it:
+            // `authz.dispatch_inbound_foreign_namespace_refused` went from
+            // `400 invalid_request` to **`403 capability_denied`**.
+            //
+            // Why: that check delegates a cap carrying
+            // `peers: {include: ["1FZfarForeignPeerRRR…"]}` — a deliberately
+            // *syntactic-but-unowned* id, 46 Base58 characters so every impl's
+            // `is_peer_id` accepts it on shape — and then sends an EXECUTE at a
+            // FOREIGN handler uri. go's own comment: *"the peers scope on the
+            // delegated cap is irrelevant — **the gate fires ahead of
+            // authorization** — so any scope exercises it."* Marking the grant
+            // unreadable at decode makes the whole capability fail §5.6
+            // attenuation inside `verify_request`, which §6.5 runs **before**
+            // the §1.4 address gate — so the address refusal §6.5 step 3 calls
+            // *"a gate, not an ordering preference"* never fires, and the peer
+            // answers an authorization verdict about a request it should have
+            // refused as an address.
+            //
+            // So the value clause stays in [`peers_dimension_admits`], where it
+            // was and where it still answers *"this grant satisfies no
+            // dispatch"* — the effect §3.6 rule 2 requires — without reordering
+            // itself ahead of the address gate. The **mint** side is covered by
+            // `non_canonical_peers_value`, which is where §3.6 puts it anyway
+            // (`400 unsupported_key_type`, not a readability refusal).
+            //
+            // ⚠ **There is a real cross-impl question underneath, and it is
+            // ROUTED rather than decided here**: whether §3.6 rule 2's
+            // *"peer-ids"* means the SHAPE check (`is_peer_id`, ≥46 Base58 —
+            // which is what go's fixture is built to satisfy) or the FORM check
+            // (§1.5's table, which is what our `is_canonical_peer_id` applies),
+            // and whether the clause participates in **attenuation**
+            // readability at all given the ordering above. See
+            // `docs/SPEC-AMBIGUITIES.md`.
+            Some("peers") => {
+                if !matches!(v, ciborium::Value::Null) {
+                    match read_scope_lists(v) {
+                        Some((include, exclude)) => peers = Some(IdScope { include, exclude }),
+                        None => readable = false,
+                    }
+                }
+            }
+            // ⛔ **The second P-1 fail-open, and go found its own copy of it
+            // (`-a` §3 item 1).** The predecessor's doc comment said
+            // *"non-map values are treated as empty maps (defensive)"* — but an
+            // empty `constraints` map is **unconstrained**, so a non-map
+            // `constraints` meant to narrow `type_scope` leaked every type. The
+            // defensive default was the widest value in the domain.
+            Some("constraints") => {
+                if !matches!(v, ciborium::Value::Null) {
+                    match read_string_keyed_map(v) {
+                        Some(m) => constraints = Some(m),
+                        None => readable = false,
+                    }
+                }
+            }
+            Some("allowances") => {
+                if !matches!(v, ciborium::Value::Null) {
+                    match read_string_keyed_map(v) {
+                        Some(m) => allowances = Some(m),
+                        None => readable = false,
+                    }
+                }
+            }
             _ => {}
         }
     }
 
+    // A required dimension missing, `null`, or ill-typed is unreadable (§3.6,
+    // keystone G-2) — *not* a decode error, and the empty scope substituted
+    // here is inert: `readable: false` is what denies, and an all-empty scope
+    // set matches nothing even if a future caller forgets to ask.
+    let dimension = |read: Option<(Vec<String>, Vec<String>)>, flag: &mut bool| match read {
+        Some((include, exclude)) => (include, exclude),
+        None => {
+            *flag = false;
+            (Vec::new(), Vec::new())
+        }
+    };
+    let (h_inc, h_exc) = dimension(handlers, &mut readable);
+    let (r_inc, r_exc) = dimension(resources, &mut readable);
+    let (o_inc, o_exc) = dimension(operations, &mut readable);
+
     Ok(GrantEntry {
-        handlers: handlers
-            .ok_or_else(|| CapabilityError::Invalid("missing handlers in grant".into()))?,
-        resources: resources
-            .ok_or_else(|| CapabilityError::Invalid("missing resources in grant".into()))?,
-        operations: operations
-            .ok_or_else(|| CapabilityError::Invalid("missing operations in grant".into()))?,
+        readable,
+        handlers: PathScope {
+            include: h_inc,
+            exclude: h_exc,
+        },
+        resources: PathScope {
+            include: r_inc,
+            exclude: r_exc,
+        },
+        operations: IdScope {
+            include: o_inc,
+            exclude: o_exc,
+        },
         peers,
         constraints,
         allowances,
     })
 }
 
-/// Decode a CBOR map into a BTreeMap<String, ciborium::Value>.
-/// Non-map values are treated as empty maps (defensive).
-fn decode_string_keyed_map(
+/// A `constraints` / `allowances` value (§5.2): a map, or **unreadable**.
+///
+/// `None` is unreadable. Non-text keys are skipped rather than fatal — the
+/// readability clause 0.8.3.24 states is *"`constraints` and `allowances`, if
+/// present and not null, are maps"*, and it does not reach into the keys.
+fn read_string_keyed_map(
     value: &ciborium::Value,
-) -> std::collections::BTreeMap<String, ciborium::Value> {
+) -> Option<std::collections::BTreeMap<String, ciborium::Value>> {
+    let entries = value.as_map()?;
     let mut result = std::collections::BTreeMap::new();
-    if let Some(entries) = value.as_map() {
-        for (k, v) in entries {
-            if let Some(key) = k.as_text() {
-                result.insert(key.to_string(), v.clone());
-            }
+    for (k, v) in entries {
+        if let Some(key) = k.as_text() {
+            result.insert(key.to_string(), v.clone());
         }
     }
-    result
+    Some(result)
 }
 
-/// Decode include/exclude string lists from a CBOR scope map.
-fn decode_scope_lists(
-    value: &ciborium::Value,
-) -> Result<(Vec<String>, Vec<String>), CapabilityError> {
-    let map = value
-        .as_map()
-        .ok_or_else(|| CapabilityError::Invalid("scope must be a map".into()))?;
+/// §5.2 `grant_readable`'s scope clause (0.8.3.24): *"a scope is readable when
+/// it is a map whose `include` is an array of text strings and whose `exclude`,
+/// if present and not null, is likewise."*
+///
+/// `None` is unreadable, and that is the entire return domain — **there is no
+/// partial read**, which is the property the predecessor lacked. One ill-typed
+/// element makes the whole scope unreadable; it does not yield the readable
+/// subset.
+fn read_scope_lists(value: &ciborium::Value) -> Option<(Vec<String>, Vec<String>)> {
+    let map = value.as_map()?;
 
-    let mut include = Vec::new();
+    let mut include: Option<Vec<String>> = None;
     let mut exclude = Vec::new();
 
     for (k, v) in map {
-        let target = match k.as_text() {
-            Some("include") => &mut include,
-            Some("exclude") => &mut exclude,
-            _ => continue,
-        };
-        if let Some(arr) = v.as_array() {
-            for item in arr {
-                if let Some(s) = item.as_text() {
-                    target.push(s.to_string());
+        match k.as_text() {
+            Some("include") => include = Some(read_text_array(v)?),
+            Some("exclude") => {
+                // Optional field, so `null` is absent (§1).
+                if !matches!(v, ciborium::Value::Null) {
+                    exclude = read_text_array(v)?;
                 }
             }
+            _ => {}
         }
     }
 
-    Ok((include, exclude))
+    // `include` is REQUIRED by the clause above; our own encoder emits it
+    // unconditionally (`scope_to_value_path`), empty included.
+    Some((include?, exclude))
 }
 
-fn decode_path_scope(value: &ciborium::Value) -> Result<PathScope, CapabilityError> {
-    let (include, exclude) = decode_scope_lists(value)?;
-    Ok(PathScope { include, exclude })
+/// An array of text strings, or `None` for anything else — including an array
+/// with one non-text element.
+fn read_text_array(value: &ciborium::Value) -> Option<Vec<String>> {
+    value
+        .as_array()?
+        .iter()
+        .map(|item| item.as_text().map(str::to_string))
+        .collect()
 }
 
-fn decode_id_scope(value: &ciborium::Value) -> Result<IdScope, CapabilityError> {
-    let (include, exclude) = decode_scope_lists(value)?;
-    Ok(IdScope { include, exclude })
+/// §5.2 `grant_readable` (0.8.3.24) as a predicate, for the grant loops.
+///
+/// ⛔ **Every loop that filters by grant opens with this, before any
+/// dimension** — §3.6, §5.2, §5.6, §6.3, and so every listing. The decode
+/// boundary has already done the reading; this is the gate those loops share,
+/// so that adding a loop and forgetting the gate is a visible omission rather
+/// than a silent one. Grep: a `for grant in` / `.grants.iter()` with no
+/// `grant_readable` above it.
+pub fn grant_readable(grant: &GrantEntry) -> bool {
+    grant.readable
 }
 
 fn decode_delegation_caveats(
@@ -2719,6 +2952,77 @@ pub enum CapabilityError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ⭐ **`X-5` — readability is a function of the BYTES and the protocol
+    /// version, never of this peer's algorithm set `[MUST]`.** §5.2: *"two
+    /// peers MUST decide one grant's readability identically."*
+    ///
+    /// ⛔ **The ML-DSA-65 row is a measured cross-peer ALLOW split, not a
+    /// hypothetical.** `0x03` is **Allocated** in §1.5's seed table with a
+    /// declared form of SHA-256-form, and this peer does not implement the
+    /// algorithm — so under the old predicate (`classify_form`, which starts at
+    /// `KeyType::from_byte`) a signed grant naming one in `peers` was **void
+    /// here and honoured at `entity-core-go` and `entity-core-py`.** go
+    /// measured it on the wire (`peers_exclude_allocated_unimplemented_id_readable`).
+    ///
+    /// **Mutation (route this back through `classify_form`): the `0x03` row
+    /// goes red and nothing else moves** — which is why the defect survived a
+    /// green suite. The three control rows below are what make the fix
+    /// attributable: `0x04` is in the canonical-form table but **Reserved**, so
+    /// table-membership alone is not the test; `0xF0` is **allocated with no
+    /// declared form**, so allocation alone is not either; and a wrong digest
+    /// length under an allocated code is still not a peer-id.
+    #[test]
+    fn is_canonical_peer_id_reads_the_tables_not_what_this_peer_implements() {
+        let d32 = [0x5au8; 32];
+        let syn = |kt, ht, d: &[u8]| {
+            entity_crypto::synthesize_peer_id_for_fixture(kt, ht, d)
+                .as_str()
+                .to_string()
+        };
+
+        // ML-DSA-65 (0x03): Allocated, declared form = SHA-256-form + 32 B.
+        // This peer cannot verify the algorithm and that is irrelevant here.
+        assert!(
+            is_canonical_peer_id(&syn(0x03, 0x01, &d32)),
+            "a declared-form ML-DSA-65 id IS a peer-id on every peer (§1.5 'Where this \
+             binds'), whatever the local algorithm set — this returned false and split \
+             grant readability across the cohort"
+        );
+
+        // Ed25519 and 0xFE: implemented here, and still decided by the table.
+        assert!(is_canonical_peer_id(&syn(0x01, 0x00, &d32)));
+        assert!(is_canonical_peer_id(&syn(0xFE, 0x01, &d32)));
+
+        // Control 1 — 0x04 (SLH-DSA-SHA2-128s) has a declared form AND is
+        // Reserved. §1.2's Status force governs §1.5's table too, so a
+        // Reserved code is one no peer supports: not allocated, not a peer-id.
+        assert!(
+            !is_canonical_peer_id(&syn(0x04, 0x00, &d32)),
+            "a Reserved key_type is not allocated, so it is no peer-id however \
+             well-formed — table membership is not allocation"
+        );
+
+        // Control 2 — 0xF0 is allocated (experimental range, deployment-local)
+        // and §1.5's canonical-form table gives it no form. There is no form to
+        // be in, so `in_declared_form` is false.
+        assert!(
+            !is_canonical_peer_id(&syn(0xF0, 0x01, &d32)),
+            "allocated with NO declared form is not a peer-id either — allocation is \
+             not sufficient"
+        );
+
+        // Control 3 — the right code, the wrong form.
+        assert!(
+            !is_canonical_peer_id(&syn(0x03, 0x00, &d32)),
+            "wrong hash_type"
+        );
+        assert!(
+            !is_canonical_peer_id(&syn(0x03, 0x01, &[0x5au8; 31])),
+            "a 31-byte digest under a 32-byte declared form names no key"
+        );
+        assert!(!is_canonical_peer_id("not-base58-at-all-0OIl"));
+    }
 
     /// ⚠ **A fixture peer id MUST now DECODE, not merely look Base58** — and
     /// this constant has been tightened twice by the same lesson, one notch
@@ -3072,6 +3376,7 @@ mod tests {
 
     fn make_grant(handlers: &[&str], resources: &[&str], ops: &[&str]) -> GrantEntry {
         GrantEntry {
+            readable: true,
             handlers: PathScope::new(handlers.iter().map(|s| s.to_string()).collect()),
             resources: PathScope::new(resources.iter().map(|s| s.to_string()).collect()),
             operations: IdScope::new(ops.iter().map(|s| s.to_string()).collect()),
@@ -3626,6 +3931,7 @@ mod tests {
     #[test]
     fn minting_a_peers_value_in_a_form_1_5_does_not_admit_is_caught() {
         let grant = |peers: IdScope| GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["/*/*".into()]),
             resources: PathScope::new(vec!["/*/*".into()]),
             operations: IdScope::all(),
@@ -3764,9 +4070,11 @@ mod tests {
     /// (`system/capability/path-scope` / `system/capability/id-scope`), so a
     /// grant can carry a mismatched pair and a transcribing implementation must
     /// refuse it. In this tree the scope type is fixed by the **dimension name**
-    /// at the decoder — `decode_grant_entry` sends `handlers`/`resources` to
-    /// `decode_path_scope` and `operations`/`peers` to `decode_id_scope`, with no
-    /// wire field consulted — so `PathScope` and `IdScope` are distinct Rust
+    /// at the decoder — `decode_grant_entry` reads every dimension through the
+    /// one shape-checking `read_scope_lists` and then *constructs* a `PathScope`
+    /// for `handlers`/`resources` and an `IdScope` for `operations`/`peers`, the
+    /// dimension name deciding which and no wire field consulted — so
+    /// `PathScope` and `IdScope` are distinct Rust
     /// types and a mismatched pair does not typecheck. `grant_axes_subset` calls
     /// `scope_subset_path` and `scope_subset_id` on fixed dimensions; there is no
     /// call site where the two could meet.
@@ -4146,6 +4454,7 @@ mod tests {
     /// a handler, everything else unconstrained.
     fn advertised_entry(handler: &str, ops: Vec<&str>) -> GrantEntry {
         GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec![handler.into()]),
             resources: PathScope::new(vec!["*".into()]),
             operations: IdScope::new(ops.into_iter().map(String::from).collect()),
@@ -4157,6 +4466,7 @@ mod tests {
 
     fn grant_entry(handlers: Vec<&str>, ops: Vec<&str>) -> GrantEntry {
         GrantEntry {
+            readable: true,
             handlers: PathScope::new(handlers.into_iter().map(String::from).collect()),
             resources: PathScope::new(vec![]),
             operations: IdScope::new(ops.into_iter().map(String::from).collect()),
@@ -4640,6 +4950,7 @@ mod tests {
         let secret = format!("/{}/secret", LOCAL_PEER);
         let cap = |exclude: Vec<String>| {
             make_token(vec![GrantEntry {
+                readable: true,
                 handlers: PathScope::new(vec!["system/tree".into()]),
                 resources: PathScope::with_exclude(vec!["/*/*".into()], exclude),
                 operations: IdScope::new(vec!["get".into()]),
@@ -4677,6 +4988,7 @@ mod tests {
     /// A grant covering `get` on everything, for whichever authority needs it.
     fn wide_get() -> Vec<GrantEntry> {
         vec![GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["system/tree".into()]),
             resources: PathScope::new(vec!["/*/*".into()]),
             operations: IdScope::new(vec!["get".into()]),
@@ -4689,6 +5001,7 @@ mod tests {
     /// A grant covering `get` only under `app/`.
     fn narrow_get() -> Vec<GrantEntry> {
         vec![GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["system/tree".into()]),
             resources: PathScope::new(vec![format!("/{}/app/*", LOCAL_PEER)]),
             operations: IdScope::new(vec!["get".into()]),
@@ -4923,6 +5236,7 @@ mod tests {
 
         let cap = |exclude: Vec<String>| {
             make_token(vec![GrantEntry {
+                readable: true,
                 handlers: PathScope::new(vec!["system/tree".into()]),
                 resources: PathScope::with_exclude(vec![format!("/{}/app/*", LOCAL_PEER)], exclude),
                 operations: IdScope::new(vec!["get".into()]),
@@ -5017,6 +5331,7 @@ mod tests {
         );
 
         let grants = vec![GrantEntry {
+            readable: true,
             handlers: PathScope::all(),
             resources: PathScope::with_exclude(vec!["/*/*".into()], vec!["*/secret".into()]),
             operations: IdScope::all(),
@@ -5033,6 +5348,7 @@ mod tests {
         // `include`-only reading is the one that would leave the fail-OPEN
         // direction unguarded.
         let handler_side = vec![GrantEntry {
+            readable: true,
             handlers: PathScope::with_exclude(vec!["*".into()], vec!["../escape".into()]),
             resources: PathScope::all(),
             operations: IdScope::all(),
@@ -5049,6 +5365,7 @@ mod tests {
         // id-scopes — literal matching, no canonicalization — so a `*/`-leading
         // OPERATION is a legal (if odd) literal and is deliberately not swept.
         let ok = vec![GrantEntry {
+            readable: true,
             handlers: PathScope::new(vec!["system/tree".into()]),
             resources: PathScope::with_exclude(vec!["/*/*".into()], vec!["/*/secret".into()]),
             operations: IdScope::new(vec!["*/weird".into()]),
@@ -5349,6 +5666,7 @@ mod tests {
         let token = CapabilityToken {
             grants: vec![
                 GrantEntry {
+                    readable: true,
                     handlers: PathScope::new(vec!["system/tree".into()]),
                     resources: PathScope::with_exclude(
                         vec!["system/type/*".into()],
@@ -5360,6 +5678,7 @@ mod tests {
                     allowances: None,
                 },
                 GrantEntry {
+                    readable: true,
                     handlers: PathScope::new(vec!["system/capability".into()]),
                     resources: PathScope::none(),
                     operations: IdScope::new(vec!["request".into()]),

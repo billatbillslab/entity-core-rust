@@ -144,10 +144,120 @@ pub const EXPERIMENTAL_TEST_PUBLIC_KEY_LEN: usize = 64;
 /// 2+2+digest; see [`PeerId::decode`].
 pub const PEER_ID_BYTE_LEN: usize = 34;
 
+// ---------------------------------------------------------------------------
+// §1.5's TABLES, as protocol facts — the half that is NOT about this peer
+// ---------------------------------------------------------------------------
+
+/// §1.5's seed-table allocation status `[MUST]` (`0.8.3.24`): true when `code`
+/// is listed with a status **other than Reserved**.
+///
+/// ⛔ **This is not [`KeyType::from_byte`], and conflating the two is the
+/// defect `X-5` rules out.** `from_byte` answers *does THIS peer implement
+/// it*; this answers *does the PROTOCOL VERSION allocate it*. §5.2's
+/// `is_canonical_peer_id` comment pins the split in terms: the predicate is
+/// *"a function of §1.5's tables and the value, never of the algorithms the
+/// evaluating peer implements … two peers MUST decide one grant's readability
+/// identically."* Decide readability from local support and two conformant
+/// peers compute different authority from the same signed bytes — a
+/// cross-peer ALLOW split on identical input, which is the thing readability
+/// exists to remove.
+///
+/// Allocated: `0x01` (Production), `0x02` (Validated), `0x03` (Allocated),
+/// `0xF0`–`0xFD` (Experimental range, deployment-local), `0xFE`
+/// (Experimental). Everything else in the 8-bit space is **Reserved**,
+/// including `0x00` and `0xFF`, and §1.2's `Status` force — which §1.5 says
+/// governs its table too — makes a Reserved code one no peer supports.
+pub const fn key_type_is_allocated(code: u8) -> bool {
+    matches!(code, 0x01 | 0x02 | 0x03 | 0xF0..=0xFE)
+}
+
+/// §5.2's `has_declared_form` `[MUST]` (`0.8.3.24`) — *"true exactly for the
+/// codes in §1.5's canonical-form table of the protocol version implemented —
+/// **reserved codes included**, since the table fixes their form in advance."*
+///
+/// ⚠ **Reserved-included is the counter-intuitive half and it is deliberate.**
+/// §1.5 fixes the canonical form of reserved codes *"in advance so that
+/// allocation needs no second decision"*, so `0x09` has a declared form and is
+/// not allocated. The two predicates are therefore independent: a peer-id
+/// needs **both** (`is_canonical_peer_id`), while §5.4's path clause needs
+/// only this one — *"a `key_type` with no declared form is left addressable,
+/// because the universal address space addresses identities this peer cannot
+/// verify (§1.4)"*. The experimental range `0xF0`–`0xFD` is the opposite
+/// corner: allocated, no declared form, so no value under it is a peer-id.
+pub const fn has_declared_form(code: u8) -> bool {
+    canonical_hash_type_of(code).is_some()
+}
+
+/// The one `hash_type` §1.5's canonical-form table declares for `code`, or
+/// `None` when the code is not in that table.
+///
+/// Transcribed from §1.5's canonical-form table, **not** from
+/// [`KeyType::canonical_hash_type`]: that method covers the three codes this
+/// peer implements, and the table covers eleven. The size-cutoff principle
+/// §1.5 states — identity-form for raw public keys ≤ 32 bytes, SHA-256-form
+/// above it — is the *rationale* for these values and is not re-derived here,
+/// because a future allocation declares its form at allocation time and the
+/// table is the authority.
+pub const fn canonical_hash_type_of(code: u8) -> Option<u8> {
+    match code {
+        0x01 => Some(HASH_TYPE_IDENTITY), // Ed25519, 32 B
+        0x02 => Some(HASH_TYPE_SHA256),   // Ed448, 57 B
+        0x03 => Some(HASH_TYPE_SHA256),   // ML-DSA-65, 1952 B
+        0x04 => Some(HASH_TYPE_IDENTITY), // SLH-DSA-SHA2-128s, 32 B
+        0x05 => Some(HASH_TYPE_SHA256),   // ML-DSA-44, 1312 B
+        0x06 => Some(HASH_TYPE_SHA256),   // ML-DSA-87, 2592 B
+        0x07 => Some(HASH_TYPE_SHA256),   // FALCON-512, 897 B
+        0x08 => Some(HASH_TYPE_SHA256),   // SLH-DSA-SHA2-192s, 48 B
+        0x09 => Some(HASH_TYPE_IDENTITY), // secp256k1, 33 B compressed
+        0x0A => Some(HASH_TYPE_IDENTITY), // P-256, 33 B compressed
+        0xFE => Some(HASH_TYPE_SHA256),   // experimental-test, 64 B synthetic
+        _ => None,
+    }
+}
+
+/// §5.2's `declared_digest_length` `[MUST]` (`0.8.3.24`, given a definition by
+/// `X-8`) — *"the public-key size for identity-multihash, 32 bytes for
+/// SHA-256-form"*, the public-key sizes being §1.5's canonical-form table's
+/// `Pubkey` column.
+///
+/// `None` exactly when [`has_declared_form`] is false.
+pub const fn declared_digest_length(code: u8) -> Option<usize> {
+    match canonical_hash_type_of(code) {
+        Some(HASH_TYPE_SHA256) => Some(32),
+        Some(_) => match code {
+            0x01 => Some(32),        // Ed25519 raw public key
+            0x04 => Some(32),        // SLH-DSA-SHA2-128s raw public key
+            0x09 | 0x0A => Some(33), // secp256k1 / P-256, compressed point
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+/// §5.2's `in_declared_form` `[MUST]` (`0.8.3.24`) — *"the one form §1.5's
+/// canonical-form table declares for `key_type`: its canonical `hash_type`,
+/// and the digest length that `hash_type` fixes … A digest of any other
+/// length names no key."*
+///
+/// False for a `key_type` with no declared form: there is no form to be in.
+pub fn in_declared_form(key_type: u8, hash_type: u8, digest_len: usize) -> bool {
+    canonical_hash_type_of(key_type) == Some(hash_type)
+        && declared_digest_length(key_type) == Some(digest_len)
+}
+
 /// Central allocation table for `key_type` per V7 §1.5 v7.66 reserved-range
 /// table. Codifies the two-surface mapping (varint byte / entity-data
 /// string), the canonical `hash_type`, the expected `public_key` length,
 /// and signature support — eliminating per-callsite hardcoding.
+///
+/// ⚠ **This enum is the LOCAL-SUPPORT half of §1.5 and names three codes;
+/// the protocol allocates more.** Where a question is *"is this a peer-id"* —
+/// grant readability, a `peers` value, a policy `peer_pattern`, a path's first
+/// segment — the authority is [`key_type_is_allocated`] /
+/// [`in_declared_form`], never this enum. Where a question is *"must I verify
+/// this identity"* — a `peer_id` field at `hello` or `authenticate`, a
+/// signature — it is this enum, and refusing an allocated code we do not
+/// implement is then conformant (§1.5 *Where this binds*).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyType {
     /// Production Ed25519 — V7 §1.5 / canonical `hash_type = 0x00`
@@ -664,48 +774,53 @@ pub fn check_path_peer_id_form(path: &str) -> Result<(), String> {
     let Ok(dec) = PeerId::from(first).decode() else {
         return Ok(());
     };
-    match dec.classify_form() {
-        PeerIdForm::Supported => return Ok(()),
-        // ⚠ **An UNALLOCATED `key_type` is left to the shape check, and this
-        // is a deliberate two-reading decision rather than an oversight.**
-        //
-        // §5.4's clause reads *"if `decode_peer_id(segments[0])` decodes and
-        // not `is_canonical_peer_id(segments[0])`"*, and §7.4's
-        // `decode_peer_id` decodes on Base58 + two varints + a non-empty
-        // digest **without checking allocation** — so the literal reading
-        // refuses a segment with an unallocated `key_type` too, because
-        // `is_canonical_peer_id` is false for it.
-        //
-        // ⛔ **We take the narrower reading, matching `entity-core-go`
-        // (`core/store/store.go`: *"a Base58 segment that does not decode as a
-        // peer-id of an allocated key_type is left to it — not every tree
-        // path's first segment is a real minted peer-id in internal use"*).**
-        // Three reasons, in order of weight:
-        //
-        // 1. **It is the harm `0.8.3.21` names.** The unit removed the *second
-        //    spelling of an allocated key type*. A segment whose `key_type` is
-        //    not allocated is not a peer-id *in a form §1.5 does not admit* —
-        //    it is not a peer-id at all, which is the preceding `is_peer_id`
-        //    shape check's question, and that check deliberately admits it.
-        // 2. **The literal reading conflates ALLOCATED with IMPLEMENTED.**
-        //    §5.2 says *"key_type is not allocated (§1.5)"* — a protocol fact.
-        //    `classify_form` answers *does this peer implement it*. Under the
-        //    literal reading an older peer refuses every path rooted at a
-        //    future key_type's peer-id, which is a §1.5 agility regression
-        //    dressed as a canonicalization check.
-        // 3. **Measured, not argued:** the literal reading refuses go's
-        //    `universal_address_space` fixture (`key_type 0x00`, `hash_type
-        //    0x38`) and takes 6 vectors red against a cohort that is green —
-        //    `foreign_namespace_*` ×4 and `serving_mode` ×2. Routed to arch
-        //    for a ruling; if the literal reading is confirmed, this arm and
-        //    go's fixture both move.
-        PeerIdForm::UnsupportedKeyType(_) => return Ok(()),
-        PeerIdForm::UnsupportedHashType(_) | PeerIdForm::MalformedDigest { .. } => {}
+    // ⭐ **§5.4's clause is `has_declared_form(kt) and not
+    // in_declared_form(kt, ht, digest)` — the TABLES, not what we implement
+    // `[MUST]` (`0.8.3.24`).** The pseudocode spells both halves:
+    //
+    // ```
+    // if decode_peer_id(segments[0]) decodes as (kt, ht, digest)
+    //    and has_declared_form(kt) and not in_declared_form(kt, ht, digest):
+    //   return error("non-canonical peer_id segment")
+    // ```
+    //
+    // ⚠ **The ARM below was right and the PREDICATE under it was wrong, which
+    // is the harder half to see** (`X-5`). This site already argued that
+    // *"the literal reading conflates ALLOCATED with IMPLEMENTED"* and left an
+    // unallocated `key_type` addressable — and `0.8.3.24` then wrote that
+    // reading into the pseudocode as `has_declared_form`, confirming it. But
+    // the test was `classify_form`, so **implemented** stood in for
+    // **has a declared form**, and the two differ on eight codes: a
+    // non-canonical `0x03` (ML-DSA-65, which HAS a declared form) was let
+    // through as *"addressable"* when §5.4 refuses it, and so were `0x04`–`0x0A`.
+    // A correct arm reached through the wrong predicate reads exactly like a
+    // correct check.
+    //
+    // The narrower reading's own justification is unchanged and is now the
+    // spec's: §1.5 (`0.8.3.24`) — *"a `key_type` with no declared form is left
+    // addressable, because the universal address space addresses identities
+    // this peer cannot verify (§1.4), and refusing them would make an older
+    // peer refuse every path rooted at a future algorithm's peer-ids."* It
+    // also keeps go's `universal_address_space` fixture (`key_type 0x00`,
+    // `hash_type 0x38`) green, which is how we measured the question in the
+    // first place. `0x00` is Reserved AND has no declared form, so it is left
+    // to the `is_peer_id` shape check under either predicate.
+    if !has_declared_form(dec.key_type) {
+        return Ok(());
+    }
+    if in_declared_form(dec.key_type, dec.hash_type, dec.digest.len()) {
+        return Ok(());
     }
     Err(format!(
         "first segment '{}' decodes as a peer-id in a form §1.5 does not admit \
-         (key_type {:#04x} / hash_type {:#04x}) — it names no peer (§5.4, 0.8.3.21)",
-        first, dec.key_type, dec.hash_type
+         (key_type {:#04x} / hash_type {:#04x}, {}-byte digest; the declared form is \
+         hash_type {:#04x} with a {}-byte digest) — it names no peer (§5.4, 0.8.3.21)",
+        first,
+        dec.key_type,
+        dec.hash_type,
+        dec.digest.len(),
+        canonical_hash_type_of(dec.key_type).unwrap_or_default(),
+        declared_digest_length(dec.key_type).unwrap_or_default(),
     ))
 }
 
@@ -1010,11 +1125,26 @@ impl PeerId {
     /// identity-form (digest == public_key) and SHA-256-form
     /// (digest == SHA-256(public_key)). Length-agnostic over `public_key`
     /// to admit non-32-byte keys (e.g., `0xFE`'s 64-byte synthetic key).
+    /// ⛔ **The `hash_type` must be the one §1.5 DECLARES for the `key_type`
+    /// `[MUST]` (`0.8.3.21`).** This used to accept either `hash_type` for any
+    /// `key_type` — the pre-`.21` two-spelling carve-out — which made it
+    /// answer `true` for the SHA-256 spelling of an Ed25519 key, a value §1.5
+    /// no longer admits as a peer-id at all. §4.6 step 3 binds an identity on
+    /// this function's answer, so a `true` here is an admission: the
+    /// permissiveness was load-bearing in the one direction that matters.
+    ///
+    /// It was unreachable in practice — `process_hello` refuses the form at
+    /// step 7 and §4.6 step 3 requires the two `peer_id`s to match — but
+    /// "unreachable through the paths that exist today" is a property of the
+    /// callers, and this is a `pub fn`.
     pub fn verify_public_key_bytes(&self, public_key: &[u8]) -> bool {
         let dec = match self.decode() {
             Ok(d) => d,
             Err(_) => return false,
         };
+        if canonical_hash_type_of(dec.key_type) != Some(dec.hash_type) {
+            return false;
+        }
         match dec.hash_type {
             HASH_TYPE_IDENTITY => dec.digest.as_slice() == public_key,
             HASH_TYPE_SHA256 => dec.digest.as_slice() == Sha256::digest(public_key).as_slice(),
@@ -1862,13 +1992,28 @@ mod tests {
         );
     }
 
-    /// PIM-3: both forms decode and verify against the same public_key
-    /// (wire-decode parity per V7 §1.5 v7.65 wire-acceptance carve-out).
-    /// The two PeerID STRINGS remain distinct (different hash_type byte);
-    /// under v7.65 the underlying content_hash(system/peer) is invariant
-    /// (see [peer_identity_hash_invariant_under_wire_form]).
+    /// PIM-3, **inverted by `0.8.3.21`**: only the form §1.5 declares for the
+    /// `key_type` binds a public key. The second spelling still *decodes* —
+    /// `decode_peer_id` is deliberately form-blind (§7.4) — and that is the
+    /// whole of what survives.
+    ///
+    /// ⛔ **This test asserted the opposite until `X-6`'s sweep, and it was
+    /// load-bearing.** It was written for the v7.65 *"wire-acceptance
+    /// carve-out"*, which required decoders to accept the SHA-256 spelling of
+    /// an Ed25519 key and canonicalize it; `0.8.3.21` deleted that carve-out
+    /// and left `verify_public_key_bytes` accepting either `hash_type` — with
+    /// this test standing over it, green, asserting the deleted rule. §4.6
+    /// step 3 binds a remote identity on that function's answer, so the
+    /// fossil was not cosmetic: it pinned an admission.
+    ///
+    /// ⚠ **Two neighbouring tests already asserted the post-`.21` rule**
+    /// (`pim_2_sha256_form_decodes_but_is_no_longer_a_peer_id`,
+    /// `the_legacy_sha256_form_is_refused_not_accepted`), so the file
+    /// contradicted itself and the suite was green anyway: the three tests
+    /// never touched the same function. **A rule removed from the spec has to
+    /// be removed from the tests that assert it, or the tests keep it.**
     #[test]
-    fn pim_3_mixed_form_interop() {
+    fn pim_3_one_form_per_key_type_is_the_only_one_that_binds() {
         let kp = Keypair::from_seed(TEST_SEED);
         let pk = kp.public_key_bytes();
         let pid_identity = PeerId::from_public_key(&pk);
@@ -1877,13 +2022,24 @@ mod tests {
         // Same keypair, two distinct PeerID strings.
         assert_ne!(pid_identity, pid_sha256);
 
-        // Both verify against the same public_key.
+        // The declared form for Ed25519 is identity-multihash, and it binds.
         assert!(pid_identity.verify_public_key(&pk));
-        assert!(pid_sha256.verify_public_key(&pk));
 
-        // Cross-check: identity-form PID does NOT verify against a different
-        // public_key, even if the SHA-256 happens to match (it can't, but
-        // defensive: the wrong key fails under both forms).
+        // The SHA-256 spelling is not a peer-id (§1.5 "One form per
+        // `key_type`"), so it binds nothing — even though its digest IS
+        // SHA-256(pk) and the pre-`.21` comparison therefore matched.
+        assert!(
+            !pid_sha256.verify_public_key(&pk),
+            "the SHA-256 spelling of an Ed25519 key is not a peer-id since 0.8.3.21, so it \
+             MUST NOT bind an identity at §4.6 step 3 — this assertion was inverted while \
+             the carve-out it was written for no longer existed"
+        );
+
+        // It still decodes: §7.4's `decode_peer_id` checks Base58, the varints
+        // and a non-empty digest, and explicitly not the form.
+        assert!(pid_sha256.decode().is_ok());
+
+        // And the wrong key fails under both spellings.
         let other = Keypair::from_seed([0u8; 32]).public_key_bytes();
         assert!(!pid_identity.verify_public_key(&other));
         assert!(!pid_sha256.verify_public_key(&other));

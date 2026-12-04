@@ -62,6 +62,7 @@ fn covers_nothing() -> Vec<GrantEntry> {
 /// A grant wide on every dimension.
 fn covers_everything() -> Vec<GrantEntry> {
     vec![GrantEntry {
+        readable: true,
         handlers: PathScope::all(),
         resources: PathScope::new(vec!["/*/*".into()]),
         operations: IdScope::all(),

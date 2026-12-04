@@ -955,6 +955,7 @@ impl Handler for NetworkHandler {
         Some(vec![
             // §3.1 block.
             entity_capability::GrantEntry {
+                readable: true,
                 handlers: path_scope(&["system/tree"]),
                 resources: path_scope(&["system/*"]),
                 operations: id_scope(&["get", "put"]),
@@ -963,6 +964,7 @@ impl Handler for NetworkHandler {
                 allowances: None,
             },
             entity_capability::GrantEntry {
+                readable: true,
                 handlers: path_scope(&["system/subscription"]),
                 resources: path_scope(&["system/*"]),
                 operations: id_scope(&["subscribe", "unsubscribe"]),
@@ -971,6 +973,7 @@ impl Handler for NetworkHandler {
                 allowances: None,
             },
             entity_capability::GrantEntry {
+                readable: true,
                 handlers: path_scope(&["system/protocol/connect"]),
                 resources: path_scope(&["*"]),
                 operations: id_scope(&["hello", "authenticate"]),
@@ -980,6 +983,7 @@ impl Handler for NetworkHandler {
             },
             // Graph-authorization additions (spec-issue item 3).
             entity_capability::GrantEntry {
+                readable: true,
                 handlers: path_scope(&[HANDLER_PATTERN]),
                 resources: path_scope(&[
                     HANDLER_PATTERN,
@@ -1000,6 +1004,7 @@ impl Handler for NetworkHandler {
                 allowances: None,
             },
             entity_capability::GrantEntry {
+                readable: true,
                 handlers: path_scope(&["system/continuation"]),
                 resources: path_scope(&["system/network/*", "system/inbox/network/*"]),
                 operations: id_scope(&["advance"]),

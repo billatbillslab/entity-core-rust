@@ -122,10 +122,16 @@ impl CapabilityHandler {
                 return Ok(HandlerResult::error(
                     STATUS_UNAUTHENTICATED,
                     error_entity(
-                        "unauthenticated",
+                        // §3.3's 401 default `code` (X-10). `unauthenticated` is
+                        // defined in no specification, and §3.3's Default-code
+                        // force has made an undefined spelling non-conformant
+                        // since `0.8.2.7` — the row simply named no default to
+                        // fall back to until X-10 pinned `authentication_failed`
+                        // (the code §5.2a already assigns to this class).
+                        "authentication_failed",
                         "request requires an authenticated caller capability",
                     ),
-                ))
+                ));
             }
         };
         let author = match ctx.author {
@@ -134,12 +140,24 @@ impl CapabilityHandler {
                 return Ok(HandlerResult::error(
                     STATUS_UNAUTHENTICATED,
                     error_entity(
-                        "unauthenticated",
+                        // §3.3's 401 default `code` (X-10). `unauthenticated` is
+                        // defined in no specification, and §3.3's Default-code
+                        // force has made an undefined spelling non-conformant
+                        // since `0.8.2.7` — the row simply named no default to
+                        // fall back to until X-10 pinned `authentication_failed`
+                        // (the code §5.2a already assigns to this class).
+                        "authentication_failed",
                         "request requires an EXECUTE author identity",
                     ),
-                ))
+                ));
             }
         };
+
+        // P-2 rung 1, BEFORE the typed decode — see `grants_list_shape_refusal`
+        // for why the order is the requirement and not a preference.
+        if let Some(refusal) = grants_list_shape_refusal(&ctx.params) {
+            return Ok(refusal);
+        }
 
         let req = match decode_capability_request(&ctx.params) {
             Ok(r) => r,
@@ -172,37 +190,13 @@ impl CapabilityHandler {
         // reach different authorization decisions on the same capability bytes.
         // The evaluation-side deny in `matches_scope` / `check_resource_scope`
         // is the other layer and neither substitutes for the other.
-        // §1.5 / §3.6 (0.8.3.21) — a `peers` value that is not a peer-id in
-        // the one form §1.5 admits is refused HERE, at mint, with the key-type
-        // code: *"in a `peers` value at mint (§3.6) the refusal is `400
-        // unsupported_key_type`."* Not `invalid_path` — the value is an
-        // identity in a form this protocol does not admit, not a path.
-        if let Some(bad) = entity_capability::non_canonical_peers_value(&req.grants) {
-            return Ok(HandlerResult::error(
-                STATUS_BAD_REQUEST,
-                error_entity(
-                    "unsupported_key_type",
-                    &format!(
-                        "`peers` value {:?} is not a peer-id in the one form §1.5 admits \
-                         for its key_type — each identity has exactly one peer-id string \
-                         (§1.5, §3.6, 0.8.3.21)",
-                        bad
-                    ),
-                ),
-            ));
-        }
-        if let Some(bad) = entity_capability::unmatchable_scope_pattern(&req.grants) {
-            return Ok(HandlerResult::error(
-                STATUS_BAD_REQUEST,
-                error_entity(
-                    "invalid_path",
-                    &format!(
-                        "scope pattern matches nothing and would silently widen the grant: \
-                         {:?} (a peer-wildcard is `/*/…`, not `*/…`)",
-                        bad
-                    ),
-                ),
-            ));
+        //
+        // ⭐ **All four mint rungs are one function now** — see
+        // [`issuable_grants_refusal`] for the order and for the readability
+        // rung `0.8.3.24` added. They were two open-coded checks here and two
+        // in `delegate`, which is how `configure` ended up with none of them.
+        if let Some(refusal) = issuable_grants_refusal(&req.grants) {
+            return Ok(refusal);
         }
 
         // The matched policy entry is consulted twice — as the scope CEILING
@@ -437,10 +431,16 @@ impl CapabilityHandler {
                 return Ok(HandlerResult::error(
                     STATUS_UNAUTHENTICATED,
                     error_entity(
-                        "unauthenticated",
+                        // §3.3's 401 default `code` (X-10). `unauthenticated` is
+                        // defined in no specification, and §3.3's Default-code
+                        // force has made an undefined spelling non-conformant
+                        // since `0.8.2.7` — the row simply named no default to
+                        // fall back to until X-10 pinned `authentication_failed`
+                        // (the code §5.2a already assigns to this class).
+                        "authentication_failed",
                         "delegate requires an EXECUTE author identity",
                     ),
-                ))
+                ));
             }
         };
 
@@ -467,6 +467,11 @@ impl CapabilityHandler {
         // V7.62 §3.6 amended: input is `system/capability/delegate-request`
         // = {parent, grants, ttl_ms?}. Parent moved off the resource_target
         // (where v7.60-era impl read it) and into params.
+        // P-2 rung 1, BEFORE the typed decode (see `grants_list_shape_refusal`).
+        if let Some(refusal) = grants_list_shape_refusal(&ctx.params) {
+            return Ok(refusal);
+        }
+
         let req = match decode_delegate_request(&ctx.params) {
             Ok(r) => r,
             Err(msg) => {
@@ -491,37 +496,15 @@ impl CapabilityHandler {
         // widening compounds: `is_attenuated` reads the child's `exclude` as a
         // narrowing, so an unmatchable exclude passes the subset check as
         // though it narrowed and then carves out nothing at use.
-        // §1.5 / §3.6 (0.8.3.21) — a `peers` value that is not a peer-id in
-        // the one form §1.5 admits is refused HERE, at mint, with the key-type
-        // code: *"in a `peers` value at mint (§3.6) the refusal is `400
-        // unsupported_key_type`."* Not `invalid_path` — the value is an
-        // identity in a form this protocol does not admit, not a path.
-        if let Some(bad) = entity_capability::non_canonical_peers_value(&req.grants) {
-            return Ok(HandlerResult::error(
-                STATUS_BAD_REQUEST,
-                error_entity(
-                    "unsupported_key_type",
-                    &format!(
-                        "`peers` value {:?} is not a peer-id in the one form §1.5 admits \
-                         for its key_type — each identity has exactly one peer-id string \
-                         (§1.5, §3.6, 0.8.3.21)",
-                        bad
-                    ),
-                ),
-            ));
-        }
-        if let Some(bad) = entity_capability::unmatchable_scope_pattern(&req.grants) {
-            return Ok(HandlerResult::error(
-                STATUS_BAD_REQUEST,
-                error_entity(
-                    "invalid_path",
-                    &format!(
-                        "scope pattern matches nothing and would silently widen the grant: \
-                         {:?} (a peer-wildcard is `/*/…`, not `*/…`)",
-                        bad
-                    ),
-                ),
-            ));
+        //
+        // ⚠ **And delegation is where the readability rung bites hardest.**
+        // §5.6's attenuation is per grant PAIR, so an unreadable child grant is
+        // covered by nothing and would fail the subset bound anyway — but it
+        // would fail it as an *attenuation violation* (`403`), telling the
+        // caller its scope was too wide when its grant was unreadable. P-2
+        // puts the shape refusal first for that reason.
+        if let Some(refusal) = issuable_grants_refusal(&req.grants) {
+            return Ok(refusal);
         }
 
         let parent_entity = match self.content_store.get(&parent_hash) {
@@ -643,16 +626,70 @@ impl CapabilityHandler {
                 ));
             }
         };
-        if !is_valid_peer_pattern(&peer_pattern) {
-            return Ok(HandlerResult::error(
-                STATUS_BAD_REQUEST,
-                error_entity(
-                    "invalid_peer_pattern",
-                    &format!(
-                        "peer_pattern must be the literal `{POLICY_FALLBACK_SEGMENT}`, a §3.5 invariant-pointer peer hash (format-relative hex: 66 chars SHA-256, 98 chars SHA-384), or a Base58 PeerID; got: {peer_pattern:?}"
+        // P-8 (0.8.3.24): two codes, split by whether the value decodes AS a
+        // peer-id. `invalid_peer_pattern` — which this site minted until
+        // `0.8.3.24`, and which go measured on all three of its
+        // `poldf_configure_*` cells — appears in no specification.
+        match classify_peer_pattern(&peer_pattern) {
+            PeerPatternVerdict::Valid => {}
+            PeerPatternVerdict::UnsupportedKeyType(why) => {
+                return Ok(HandlerResult::error(
+                    STATUS_BAD_REQUEST,
+                    error_entity(
+                        "unsupported_key_type",
+                        &format!(
+                            "peer_pattern decodes as a peer-id in a form §1.5 does not admit \
+                             ({why}); got: {peer_pattern:?}"
+                        ),
                     ),
-                ),
-            ));
+                ));
+            }
+            PeerPatternVerdict::InvalidRequest => {
+                return Ok(HandlerResult::error(
+                    STATUS_BAD_REQUEST,
+                    error_entity(
+                        "invalid_request",
+                        &format!(
+                            "peer_pattern must be the literal `{POLICY_FALLBACK_SEGMENT}`, a §3.5 invariant-pointer peer hash (66 hex chars — the §4.5a item 1a SHA-256 floor, unconditionally), or a Base58 PeerID; got: {peer_pattern:?}"
+                        ),
+                    ),
+                ));
+            }
+        }
+
+        // ⛔ **`configure` is an ISSUING operation and had NO grant validation
+        // at all** (P-2, `0.8.3.24`; go's `-a` §3 item 4). It checked the
+        // params' entity type and the `peer_pattern` and then stored
+        // `ctx.params` verbatim — no readability check, no `peers` check, no
+        // shape check on the `grants` array.
+        //
+        // ⚠ **It matters MORE here than at `request`/`delegate`, not less: a
+        // stored policy entry is a CEILING every later mint is bounded by.** An
+        // unreadable grant written here satisfies nothing (§5.2), so every
+        // subsequent `request` from that peer fails the §6.2 step-3 subset
+        // bound against a ceiling that cannot be read — and the caller is told
+        // *"requested scope exceeds the matched policy entry's grants"*, which
+        // sends them to fix the wrong thing. keystone's §5 found all five of
+        // its peers storing ill-typed grants; go found its own copy.
+        //
+        // The `grants` key is OPTIONAL on a policy entry — `lookup_policy_entry`
+        // treats a missing one as "not an entry we can consult" and
+        // `grants: []` as the withdrawal form — so the ladder runs only when
+        // the key is present, and rung 1's absent-case does not apply.
+        match decode_policy_grants(&ctx.params) {
+            // Absent `grants` — not an entry to consult; nothing to validate.
+            Ok(None) => {}
+            Ok(Some(grants)) => {
+                if let Some(refusal) = issuable_grants_refusal(&grants) {
+                    return Ok(refusal);
+                }
+            }
+            Err(msg) => {
+                return Ok(HandlerResult::error(
+                    STATUS_BAD_REQUEST,
+                    error_entity("invalid_request", &msg),
+                ));
+            }
         }
 
         // Persist the policy entity as-is. Per §6.2 the cross-cutting
@@ -1062,6 +1099,185 @@ fn decode_delegate_request(params: &Entity) -> Result<DelegateRequest, String> {
     })
 }
 
+/// ⛔ **P-2's mint-side ladder, in order, for ALL THREE issuing operations**
+/// (§3.6, `0.8.3.24`): `request`, `delegate` **and `configure`**.
+///
+/// ```text
+/// grants absent / null / not an array           -> 400 invalid_request
+/// any grant unreadable (§5.2 grant_readable)    -> 400 invalid_request
+/// a non-canonical `peers` value                 -> 400 unsupported_key_type
+/// an unmatchable scope pattern (§5.4, ours)     -> 400 invalid_path
+/// ...and all of it BEFORE the subset bound.
+/// ```
+///
+/// ⛔ **The readability rung is new and it closes a hole `0.8.3.24` OPENED
+/// here.** Before this revision `decode_grant_entry` returned `Err` on a
+/// missing dimension, so an unreadable grant was refused by the decoder — with
+/// the wrong code, which is what go measured, but refused. Marking the grant
+/// instead of rejecting it (which §5.6's per-pair rule requires) means an
+/// unreadable grant now **decodes successfully and reaches the mint**, so
+/// without this rung we would have *issued* one. A fail-closed defect traded
+/// for a fail-open one is not a fix; this is the other half of that change.
+///
+/// ⚠ **Rung 1 reads the RAW params and not the decoded struct, deliberately.**
+/// A typed decode turns *"grants must be an array"* into the decoder's own
+/// error code (`invalid_params` here), and P-2 names `invalid_request` — the
+/// same reason go gives: *"read on the raw params, because a typed decode turns
+/// it into the decode error's code."* An absent `grants` is also
+/// indistinguishable from `grants: []` after decoding, and those are different
+/// facts.
+///
+/// ⚠ **`configure` had NO grant validation of any kind** — not a readability
+/// check, not a `peers` check, not even a shape check; it stored `ctx.params`
+/// verbatim. go found the same gap in its own `configure` and keystone's §5
+/// found all five of its peers storing ill-typed grants. It matters more than
+/// the mint path: **a stored policy entry is a CEILING every later mint is
+/// bounded by**, so an unreadable grant written here is a ceiling that
+/// satisfies nothing, and every subsequent `request` from that peer silently
+/// fails the subset bound against it with no indication why.
+/// A policy entry's `grants`, for [`issuable_grants_refusal`] to judge:
+/// `Ok(None)` when the key is **absent**, `Ok(Some(..))` when it is present and
+/// an array, `Err` on anything else.
+///
+/// ⚠ **The three-way return is the point.** A policy entry's `grants` is
+/// optional — `lookup_policy_entry` reads a missing one as *"not an entry we
+/// can consult"* and `grants: []` as the **withdrawal form** — so *absent* and
+/// *empty* are different facts and a `Vec<GrantEntry>` cannot tell them apart.
+/// Collapsing them would either refuse the withdrawal form or skip the ladder
+/// on a malformed entry.
+///
+/// Only the array's *shape* is fatal here: an **unreadable** entry decodes
+/// successfully (that is what `grant_readable` is for) and is caught by the
+/// ladder's rung 2, with the code P-2 names.
+fn decode_policy_grants(params: &Entity) -> Result<Option<Vec<GrantEntry>>, String> {
+    let val: ciborium::Value = ciborium::de::from_reader(params.data.as_slice())
+        .map_err(|e| format!("decode policy-entry: {e}"))?;
+    let map = val
+        .as_map()
+        .ok_or_else(|| "policy-entry data must be a map".to_string())?;
+    let Some((_, value)) = map.iter().find(|(k, _)| k.as_text() == Some("grants")) else {
+        return Ok(None);
+    };
+    let arr = value
+        .as_array()
+        .ok_or_else(|| "`grants` must be an array (§3.6, P-2)".to_string())?;
+    arr.iter()
+        .map(|e| decode_grant_entry(e).map_err(|err| format!("decode grant entry: {err}")))
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+/// ⛔ **P-2's rung 1, and it MUST run before the typed decode** (§3.6,
+/// `0.8.3.24`): the `grants` list is absent, `null`, or not an array →
+/// `400 invalid_request`.
+///
+/// ⚠ **Read on the RAW params, and the ordering against the decoder is the
+/// whole requirement** — go states the reason and we measured it: *"read on the
+/// raw params, because a typed decode turns it into the decode error's code."*
+/// `decode_capability_request` answers a non-array `grants` with
+/// `"grants must be an array"`, which this handler surfaces as
+/// **`invalid_params`** — so calling this after the decode is unreachable code
+/// that looks like a check. The first cut of this landed below the decode and
+/// the `grants = null` row failed with `invalid_params`, which is how the
+/// ordering got measured rather than assumed.
+///
+/// A typed decode also cannot distinguish **absent** from **`[]`**, and those
+/// are different facts (`[]` is the policy withdrawal form).
+fn grants_list_shape_refusal(params: &Entity) -> Option<HandlerResult> {
+    let raw: ciborium::Value = match ciborium::de::from_reader(params.data.as_slice()) {
+        Ok(v) => v,
+        Err(e) => {
+            return Some(HandlerResult::error(
+                STATUS_BAD_REQUEST,
+                error_entity("invalid_request", &format!("params do not decode: {e}")),
+            ))
+        }
+    };
+    let entry = raw
+        .as_map()
+        .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("grants")))
+        .map(|(_, v)| v.clone());
+    match entry {
+        Some(ciborium::Value::Array(_)) => None,
+        other => {
+            let what = match other {
+                None => "absent",
+                Some(ciborium::Value::Null) => "null",
+                Some(_) => "not an array",
+            };
+            Some(HandlerResult::error(
+                STATUS_BAD_REQUEST,
+                error_entity(
+                    "invalid_request",
+                    &format!(
+                        "`grants` is {what} — §3.6 requires an array at every issuing \
+                         operation, refused before the subset bound (P-2, 0.8.3.24)"
+                    ),
+                ),
+            ))
+        }
+    }
+}
+
+fn issuable_grants_refusal(grants: &[GrantEntry]) -> Option<HandlerResult> {
+    // Rung 2 — readability, before any dimension and before the `peers` value.
+    if let Some(i) = grants
+        .iter()
+        .position(|g| !entity_capability::grant_readable(g))
+    {
+        return Some(HandlerResult::error(
+            STATUS_BAD_REQUEST,
+            error_entity(
+                "invalid_request",
+                &format!(
+                    "grant entry {i} is unreadable — a required dimension is missing, null \
+                     or ill-typed, a scope is not a map of text-string arrays, a `peers` \
+                     value is neither `*` nor a peer-id, or `constraints`/`allowances` is \
+                     present and not a map (§3.6, §5.2 grant_readable, 0.8.3.24). A grant \
+                     the verifier cannot read grants nothing, so minting one is refused \
+                     before the subset bound"
+                ),
+            ),
+        ));
+    }
+
+    // Rung 3 — §1.5 / §3.6: a non-canonical `peers` value as the only defect
+    // carries the KEY-TYPE code, not `invalid_request`. It is below rung 2
+    // because P-2 orders it there: an unreadable grant is a shape defect and
+    // answers first, so a grant that is both gets `invalid_request`.
+    if let Some(bad) = entity_capability::non_canonical_peers_value(grants) {
+        return Some(HandlerResult::error(
+            STATUS_BAD_REQUEST,
+            error_entity(
+                "unsupported_key_type",
+                &format!(
+                    "`peers` value {bad:?} is not a peer-id in the one form §1.5 admits \
+                     for its key_type — each identity has exactly one peer-id string \
+                     (§1.5, §3.6, 0.8.3.21)"
+                ),
+            ),
+        ));
+    }
+
+    // Rung 4 — §5.4's unmatchable-pattern refusal (0.8.2.21). Ours, not P-2's,
+    // and it stays last: it is about a pattern that is well-typed and means
+    // nothing, which is a narrower defect than an unreadable grant.
+    if let Some(bad) = entity_capability::unmatchable_scope_pattern(grants) {
+        return Some(HandlerResult::error(
+            STATUS_BAD_REQUEST,
+            error_entity(
+                "invalid_path",
+                &format!(
+                    "scope pattern matches nothing and would silently widen the grant: \
+                     {bad:?} (a peer-wildcard is `/*/…`, not `*/…`)"
+                ),
+            ),
+        ));
+    }
+
+    None
+}
+
 fn decode_capability_request(params: &Entity) -> Result<CapabilityRequest, String> {
     let val: ciborium::Value = ciborium::de::from_reader(params.data.as_slice())
         .map_err(|e| format!("decode capability-request: {e}"))?;
@@ -1153,45 +1369,161 @@ fn decode_policy_peer_pattern(params: &Entity) -> Result<String, String> {
 /// `peer_pattern` makes the resolver behave undefined for that entry,
 /// so the handler MUST reject it at `configure` time with `400
 /// invalid_peer_pattern`.
-fn is_valid_peer_pattern(s: &str) -> bool {
-    if s == POLICY_FALLBACK_SEGMENT {
-        return true;
-    }
-    if is_invariant_pointer_hex(s) {
-        return true;
-    }
-    // Base58 PeerID form: decodes and the (key_type, hash_type) pair is
-    // one we recognize. Length is bounded by the existing decoder.
-    entity_crypto::PeerId::from(s).validate().is_ok()
+/// The verdict on a §6.2 policy `peer_pattern`, carrying **which refusal** —
+/// P-8 (`0.8.3.24`).
+///
+/// ⛔ **`invalid_peer_pattern` is defined in no specification and this type is
+/// why it is gone.** This handler minted it, and go's gate measured all three
+/// of its `poldf_configure_*` cells against us as
+/// `400 invalid_peer_pattern` — a code §4.7 forbids minting (it is a synonym of
+/// `invalid_request`). A `bool` could not carry the ruled split, so the
+/// predecessor's single refusal site had nothing to discriminate with; making
+/// the **verdict** the return type puts the choice where the evidence is.
+#[derive(Debug, PartialEq)]
+enum PeerPatternVerdict {
+    Valid,
+    /// It **decodes as a peer-id** and the form is not one §1.5 admits — the
+    /// SHA-256 spelling of an Ed25519 key, an unallocated `key_type`, or a
+    /// digest whose length contradicts its declared form. The defect is the
+    /// *form of an identity*, so the remedy is *present the identity in the
+    /// form this protocol admits* → **`400 unsupported_key_type`**.
+    UnsupportedKeyType(String),
+    /// It is outside the three §6.2 forms altogether — a partial prefix, a
+    /// wildcard, a slash, empty, length-but-non-hex, Base58 garbage →
+    /// **`400 invalid_request`**.
+    InvalidRequest,
 }
 
-/// Whether `s` is a §3.5 invariant-pointer hex form: lowercase hex of the
-/// full wire hash (leading format-code byte + digest). Rather than
-/// hardcoding per-format widths, we read the format byte and check the
-/// total length against the format registry ([`digest_len_for_format`]) —
-/// so SHA-256 (66 chars), SHA-384 (98 chars), and any future allocated
-/// format are all accepted, while a width that doesn't match its declared
-/// format byte is rejected. v7.70 §1.2.
+/// §6.2's **classification order** `[MUST]` (`X-7`) — *"`configure` decides
+/// which form a `peer_pattern` is in this order, and the first that applies
+/// decides the outcome."*
 ///
-/// Single-byte format codes only: every allocated format (SHA-256/`0x00`,
-/// SHA-384/`0x01`) encodes its code in one varint byte. A multi-byte
-/// format code (none allocated, v7.67 §5.4) would need the full LEB128
-/// decode here.
+/// ```text
+/// 1. the literal `default`                        → the default entry
+/// 2. is_canonical_peer_id(p)                      → the Base58 form
+/// 3. non-empty and every character lowercase hex  → the hex form if it is
+///    `00` + 64 hex digits, otherwise 400 invalid_request
+/// 4. decode_peer_id(p) decodes                    → 400 unsupported_key_type
+/// 5. anything else                                → 400 invalid_request
+/// ```
+///
+/// ⛔ **Step 3 ahead of step 4 is the whole ruling, and without it the answer
+/// was decided by whether the value happened to contain a `0`.** §6.2 lists
+/// three forms and two refusal codes and gave no order, so this function tried
+/// the hex form only at its *accepting* width and then fell through to the
+/// Base58 decode. Base58's alphabet excludes `0`, `O`, `I` and `l`, so a
+/// wrong-width lowercase-hex string **containing** a `0` failed to decode and
+/// came back `invalid_request`, while one **without** a `0` decoded as some
+/// `key_type` and came back `unsupported_key_type`. Two values that are the
+/// same kind of mistake, two codes, selected by an incidental property of the
+/// digits — go measured `"ab"×49` (98 characters, no `0`) red against us at
+/// `400 unsupported_key_type` where §6.2's existing MUST already said
+/// `invalid_request`. **A lowercase-hex value is a form only at this path**
+/// (§6.2): hex is no form at all in a `peers` scope, where the same value may
+/// legitimately be `unsupported_key_type`.
+///
+/// ⚠ **Step 2 must precede step 3, and cannot misclassify.** No canonical form
+/// in §1.5's table is 66 characters long — identity forms of ≤ 33-byte keys and
+/// 34-byte SHA-256 forms are 46–48 Base58 characters — so a well-formed entry
+/// of either kind lands on its own step. Step 2 is
+/// [`entity_capability::is_canonical_peer_id`], which reads §1.5's **tables**
+/// (`X-5`), so a declared-form ML-DSA-65 pattern is accepted here even though
+/// this peer cannot verify that algorithm: a policy `peer_pattern` is judged by
+/// §1.5's tables, *"never by which algorithms the peer implements"* (§1.5
+/// *Where this binds*).
+///
+/// ⚠ **`is_peer_id` is NOT used here.** It is §5.4's path-segment pre-filter
+/// (a 46-character Base58 floor), and keystone classifying by it is why a
+/// 44-character `Base58(01 00 ‖ 31 B)` was `invalid_request` at `configure`
+/// and `unsupported_key_type` in `peers` — one value, two codes, on one peer.
+fn classify_peer_pattern(s: &str) -> PeerPatternVerdict {
+    // 1 — the literal fallback segment.
+    if s == POLICY_FALLBACK_SEGMENT {
+        return PeerPatternVerdict::Valid;
+    }
+
+    // 2 — the Base58 peer-id form, by §1.5's tables.
+    if entity_capability::is_canonical_peer_id(s) {
+        return PeerPatternVerdict::Valid;
+    }
+
+    // 3 — all-lowercase-hex is the hex form, and `00` + 64 hex is its only
+    // admissible spelling (§4.5a item 1a; see `is_invariant_pointer_hex`).
+    // Anything else all-hex is `invalid_request` and never reaches step 4.
+    if !s.is_empty() && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return if is_invariant_pointer_hex(s) {
+            PeerPatternVerdict::Valid
+        } else {
+            PeerPatternVerdict::InvalidRequest
+        };
+    }
+
+    // 4 — it decodes as a peer-id, in a form §1.5 does not admit. The same
+    // predicate a `peers` scope uses (`decode_peer_id`), so a value carrying
+    // no `/` takes the same code on both surfaces (§3.6).
+    match entity_crypto::PeerId::from(s).decode() {
+        Ok(decoded) => PeerPatternVerdict::UnsupportedKeyType(format!(
+            "decodes as key_type {:#04x} / hash_type {:#04x} with a {}-byte digest, \
+             which is not the one form §1.5 declares for that key_type",
+            decoded.key_type,
+            decoded.hash_type,
+            decoded.digest.len(),
+        )),
+        // 5 — outside the three §6.2 forms altogether. A value carrying a `/`
+        // lands here, because `/` is neither a hex digit nor a Base58 character.
+        Err(_) => PeerPatternVerdict::InvalidRequest,
+    }
+}
+
+/// Whether `s` is a §3.5 invariant-pointer hex form for an **identity**:
+/// lowercase hex of the full 33-byte wire hash — format code `0x00` plus a
+/// 32-byte SHA-256 digest — i.e. exactly **66 characters**.
+///
+/// ⛔ **One width, unconditionally, and that is `§4.5a item 1a` rather than a
+/// simplification** (`U-2`, `0.8.3.24`). A policy `peer_pattern` names a peer's
+/// `system/peer` identity entity, and item 1a is emphatic about what that hash
+/// is: the identity entity *"is authored under **ECFv1-SHA-256 (`0x00`)
+/// unconditionally** — on every connection, whatever the active format, and
+/// whatever the peer's home format."* §1.2's home-format paragraph calls it
+/// *"the one named exception"* to uniform home-format authoring, and §4.5a
+/// item 4 spells out the consequence this function depends on: the authored
+/// identity hash and the floor-derived one *"are the same bytes"*, so
+/// `signature.signer`, a cap's `granter`/`grantee` and **the `{peer_id_hex}`
+/// path segment** are *"one value instead of two that coincide."*
+///
+/// So 66 is not *the floor's width*, it is **the only width an identity hash
+/// can ever have**. There is nothing to read a format byte for.
+///
+/// ⚠ **This narrows what we accepted, and the predecessor was wrong under
+/// EVERY reading.** It read the leading format byte and accepted any allocated
+/// format's self-consistent width — 66 **or 98** — which admits a 98-character
+/// value that no `system/peer` entity can produce and so names nothing. The
+/// comment justifying it (*"rather than hardcoding per-format widths …so any
+/// future allocated format is accepted"*) is good instinct applied to the one
+/// surface where item 1a makes it wrong.
+///
+/// ⛔ **And it puts us in conflict with §6.2's folded `U-2` clause, which we
+/// believe is the text that is wrong.** `0.8.3.24` folded keystone's U-2 as
+/// *"policy hex `peer_pattern` must be the **active** format's length,
+/// otherwise `400 invalid_request`"* — 98 characters on a SHA-384 home. Under
+/// that reading a SHA-384 peer MUST refuse the only width item 1a can ever
+/// produce, and could therefore never write a policy entry at all. The two
+/// rules cannot both hold. `entity-core-go` reached the same conclusion from
+/// its own code and sent it to arch as `unsure` (`ROUTING-2026-10-05-a-…` §3
+/// item 8); this is a **second, independent lineage** agreeing, with the
+/// citation chain above, which per [ADR-0012] is worth more than either
+/// reading alone. Filed in `docs/SPEC-AMBIGUITIES.md` and routed; the interim
+/// choice is the one that keeps a SHA-384 peer functional.
+///
+/// ⚠ **Scope: identities only.** A §3.5 invariant pointer to any *other*
+/// entity is home-format-relative and genuinely does need the format byte read
+/// — this function is not the general reader and must not be reused as one.
+const IDENTITY_POINTER_HEX_LEN: usize = 2 * (1 + 32);
+
 fn is_invariant_pointer_hex(s: &str) -> bool {
-    if s.len() < 2
-        || !s.len().is_multiple_of(2)
-        || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return false;
-    }
-    let format_code = match u8::from_str_radix(&s[..2], 16) {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-    match entity_hash::digest_len_for_format(format_code) {
-        Some(digest_len) => s.len() == 2 * (1 + digest_len),
-        None => false,
-    }
+    s.len() == IDENTITY_POINTER_HEX_LEN
+        && s.starts_with("00")
+        && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn build_revocation_entity(rv: &CapabilityRevocation, revoked_at: u64) -> Result<Entity, String> {

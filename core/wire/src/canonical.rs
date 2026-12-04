@@ -50,12 +50,31 @@
 //!
 //! So this walker is deliberately **conservative about structure**: anything
 //! that is not well-formed CBOR — a truncated head, a reserved additional-info
-//! value, a payload running past the end, invalid UTF-8 — returns
-//! [`WireError::CborDecode`] and lands on `invalid_request`. Only a
-//! well-formed-but-non-canonical encoding returns
-//! [`WireError::NonCanonicalEcf`]. Getting this backwards sends an honest caller
-//! to the wrong remedy: *re-encode canonically* is useless advice to a peer
-//! whose frame was truncated in transit.
+//! value, a payload running past the end — returns [`WireError::CborDecode`] and
+//! lands on `invalid_request`. Only a well-formed-but-non-canonical encoding
+//! returns [`WireError::NonCanonicalEcf`]. Getting this backwards sends an
+//! honest caller to the wrong remedy: *re-encode canonically* is useless advice
+//! to a peer whose frame was truncated in transit.
+//!
+//! ⚠ **ECF 1.11 draws that line itself, and it MOVED one member.** The
+//! normative sentence is the boundary, not this paragraph's examples:
+//!
+//! > **Not well-formed** → `invalid_request`: truncated (including after a tag
+//! > head), a reserved additional-information value (28–30), a two-byte simple
+//! > value below 32. **Well-formed but not ECF** → `non_canonical_ecf`: a tag, an
+//! > indefinite length, a non-minimal head, a non-shortest float, a non-canonical
+//! > NaN, keys out of order, duplicate keys, invalid UTF-8 in a text string,
+//! > `undefined`, and any unassigned simple value.
+//!
+//! **`invalid UTF-8` used to be listed above as a structural refusal and is now
+//! the non-canonical arm** — this file said so in a comment and answered
+//! `invalid_request`, and so did go and py: the whole cohort shipped the
+//! pre-1.11 reading. `undefined` and the unassigned simple values were
+//! **admitted** outright. All three were measured against our live peer by
+//! `entity-core-go`, two as `merge_p6_*` reds and one as a 20-second silence;
+//! the sweep is `every_non_canonical_member_is_refused_with_its_own_code`, and
+//! the two arms are deliberately checked by two tests so a member cannot move
+//! between them unnoticed.
 //!
 //! ## No false positive on our own encoder's output
 //!
@@ -83,7 +102,7 @@ use crate::WireError;
 /// defines is an envelope → `included` → entity → `data` → a handler's own
 /// nesting, which is single digits — and far below the ~10k frames that
 /// threaten an 8 MiB stack.
-const MAX_DEPTH: usize = 128;
+pub(crate) const MAX_DEPTH: usize = 128;
 
 /// Refuse any frame that is not canonical ECF — the whole class, at every
 /// position in the frame `[MUST]` (§1.11; ECF §9.2).
@@ -235,12 +254,28 @@ fn walk(data: &[u8], offset: usize, depth: usize) -> Result<usize, WireError> {
                     "CBOR string/bytes runs past end of frame".into(),
                 ));
             }
-            // §9.2 item 5: validate UTF-8 in text strings. Invalid UTF-8 makes
-            // the item not well-formed, so it is the structural arm.
+            // §9.2 item 5 (ECF 1.11): invalid UTF-8 in a text string is
+            // `400 non_canonical_ecf`, **not** the structural arm.
+            //
+            // ⚠ **This moved, and the comment it replaced had the old reading.**
+            // Until 1.11 it read *"invalid UTF-8 makes the item not well-formed,
+            // so it is the structural arm"* and answered `invalid_request`. The
+            // 1.11 line that governs is explicit: *"Not well-formed →
+            // `invalid_request`: truncated (including after a tag head), a
+            // reserved additional-information value (28–30), a two-byte simple
+            // value below 32. Well-formed but not ECF → `non_canonical_ecf`: …
+            // invalid UTF-8 in a text string, `undefined`, and any unassigned
+            // simple value."* Bad UTF-8 *is* well-formed CBOR — the head and the
+            // length are intact and the item's extent is known — so the remedy
+            // is *re-encode canonically*, which is what `non_canonical_ecf`
+            // tells the sender. go measured us at `invalid_request` here
+            // (`merge_p6_invalid_utf8_refused`) and so did py; the whole cohort
+            // had the pre-1.11 reading.
             if h.major == 3 && std::str::from_utf8(&data[after_head..end]).is_err() {
-                return Err(WireError::CborDecode(
-                    "CBOR text string is not valid UTF-8".into(),
-                ));
+                return Err(WireError::NonCanonicalEcf {
+                    offset,
+                    reason: "CBOR text string is not valid UTF-8",
+                });
             }
             Ok(end)
         }
@@ -305,26 +340,76 @@ fn walk(data: &[u8], offset: usize, depth: usize) -> Result<usize, WireError> {
         // member is the one with a pinned cross-impl vector and its own
         // `preadmission_disposition` arm, and collapsing it would make a
         // regression in the tag rule read as a generic canonicity failure.
-        6 => Err(WireError::CborTag { offset }),
+        6 => {
+            // ⚠ **Truncation wins over the tag rule, and ECF 1.11 names this
+            // cell by hand**: *"Not well-formed → `invalid_request`: truncated
+            // (**including after a tag head**)…"*. A frame that ends at the tag
+            // head has no tagged item to object to, so it is the structural
+            // refusal, not the policy one. Swept in from the same normative
+            // sentence as the simple-value arms rather than left for a later
+            // vector to find — the pointer we were routed named `undefined`.
+            if after_head >= data.len() {
+                return Err(WireError::CborDecode(
+                    "CBOR frame is truncated after a tag head".into(),
+                ));
+            }
+            Err(WireError::CborTag { offset })
+        }
 
         // Simple values and floats.
         7 => {
             match h.ai {
-                // false / true / null / undefined and the other immediate
-                // simple values. ECF uses 20..=22; the rest are well-formed and
-                // are not members of the non-canonical class, so they are not
-                // refused HERE — a type check downstream is the right place to
-                // object to an `undefined` where a bool was declared.
-                0..=23 => Ok(after_head),
-                // One-byte simple value. RFC 8949: values below 32 MUST use the
-                // immediate form, so this encoding is not well-formed.
+                // ⛔ **ECF admits exactly three simple values — `false` (20),
+                // `true` (21) and `null` (22) — and every other one is
+                // `400 non_canonical_ecf`** (ECF 1.11 §9.2; `F7` row: *"undefined
+                // — not an ECF value: encoders MUST NOT emit it; decoders refuse
+                // it"*, and *"every simple value other than false, true and null
+                // is likewise not ECF"*).
+                //
+                // ⚠ **The arm this replaced admitted all of `0..=23`, and the
+                // comment argued for it:** *"the rest are well-formed and are
+                // not members of the non-canonical class … a type check
+                // downstream is the right place to object to an `undefined`
+                // where a bool was declared."* That was the pre-1.11 reading and
+                // it was wrong in a way a same-side test could not see: nothing
+                // we encode emits `undefined` or an unassigned simple, so no
+                // round-trip ever presented one. go measured both — a merge leaf
+                // carrying `0xF7` was **admitted 200** here, and one carrying
+                // `0xE0` got no response at all.
+                //
+                // Deferring to "a type check downstream" is also the wrong shape
+                // for a §1.11 boundary rule: the boundary refuses the bytes, and
+                // a value whose in-memory representation differs between
+                // implementations must never reach a type check at all. Admitting
+                // it and objecting later is exactly what §1.11 forbids —
+                // *"accepts only canonical conformant bytes at the boundary."*
+                20..=22 => Ok(after_head),
+                0..=19 => Err(WireError::NonCanonicalEcf {
+                    offset,
+                    reason: "CBOR unassigned simple value (ECF admits only false, true, null)",
+                }),
+                23 => Err(WireError::NonCanonicalEcf {
+                    offset,
+                    reason: "CBOR `undefined` is not an ECF value (ECF 1.11 §9.2)",
+                }),
+                // One-byte simple value. Two dispositions on one head, and the
+                // split is RFC 8949 well-formedness:
+                // - below 32 the immediate form is mandatory, so the encoding is
+                //   **not well-formed** → `invalid_request` (1.11 names this
+                //   case explicitly: *"a two-byte simple value below 32"*);
+                // - 32..=255 is well-formed and **unassigned**, so it is the
+                //   non-canonical arm with every other simple value above.
                 24 => {
                     if h.value < 32 {
                         Err(WireError::CborDecode(
                             "CBOR simple value < 32 encoded in the two-byte form".into(),
                         ))
                     } else {
-                        Ok(after_head)
+                        Err(WireError::NonCanonicalEcf {
+                            offset,
+                            reason:
+                                "CBOR unassigned simple value (ECF admits only false, true, null)",
+                        })
                     }
                 }
                 // Floats — ECF §4.1 Rule 4 (shortest encoding preserving the
@@ -489,6 +574,50 @@ mod tests {
             ("non-shortest float32", &[0xFA, 0x3F, 0xC0, 0x00, 0x00]),
             // A non-canonical quiet NaN — Rule 4a pins it to F9 7E00.
             ("non-canonical NaN", &[0xF9, 0x7E, 0x01]),
+            // ---------------------------------------------------------------
+            // ECF 1.11 (P-6) — the three members this walker ADMITTED, swept
+            // from the normative sentence rather than from the pointer.
+            //
+            // ⛔ **`undefined` was admitted 200 here**, measured by go against
+            // our live peer (`merge_p6_undefined_refused`). The arm that
+            // admitted it argued *"a type check downstream is the right place
+            // to object"* — the wrong shape for a §1.11 boundary rule.
+            ("undefined", &[0xF7]),
+            ("undefined inside a map", &[0xA1, 0x61, b'v', 0xF7]),
+            // ⛔ **And `0xE0` got NO RESPONSE AT ALL** — a 20 s timeout while
+            // our peer kept serving (`merge_p6_unassigned_simple_refused`). A
+            // pre-admission refusal owes a coded frame (§4.11).
+            ("unassigned simple value E0", &[0xE0]),
+            (
+                "unassigned simple value E0 in a map",
+                &[0xA1, 0x61, b'v', 0xE0],
+            ),
+            // The whole unassigned immediate range, both ends, so the arm is
+            // pinned as a RANGE and not as the one byte go happened to send.
+            ("unassigned simple value 0", &[0xE0]),
+            ("unassigned simple value 19", &[0xF3]),
+            // The two-byte form at 32 and at 255: well-formed (the immediate
+            // form cannot express them) and unassigned, so non-canonical —
+            // whereas `f8 18` below 32 is the NOT-well-formed sibling and sits
+            // in `undecodable_bytes_stay_invalid_request_not_non_canonical`.
+            ("two-byte unassigned simple 32", &[0xF8, 0x20]),
+            ("two-byte unassigned simple 255", &[0xF8, 0xFF]),
+            // ⚠ **Moved HERE from the `invalid_request` sweep by ECF 1.11.**
+            // Bad UTF-8 is well-formed CBOR — head and length intact, extent
+            // known — so the remedy is *re-encode canonically*. go measured us
+            // (and py) at `invalid_request`: the whole cohort had the pre-1.11
+            // reading (`merge_p6_invalid_utf8_refused`).
+            ("invalid utf-8 in a text string", &[0x61, 0xFF]),
+            (
+                "invalid utf-8 inside a map value",
+                &[0xA1, 0x61, b'v', 0x61, 0xFF],
+            ),
+            ("invalid utf-8 in a map KEY", &[0xA1, 0x61, 0xFF, 0x01]),
+            // A lone surrogate — valid-looking three-byte UTF-8 that Rust's
+            // `from_utf8` rejects. Sibling input, same arm; included because
+            // `0xFF` is a shape no encoder emits and a reader could take the
+            // row to be about stray bytes rather than about UTF-8.
+            ("lone surrogate in a text string", &[0x63, 0xED, 0xA0, 0x80]),
         ];
 
         for (label, bytes) in cases {
@@ -548,9 +677,22 @@ mod tests {
             ("truncated head", &[0x18]),
             ("text runs past end", &[0x63, b'a']),
             ("reserved additional-info 28", &[0x1C]),
-            ("invalid utf-8 in a text string", &[0x61, 0xFF]),
             ("trailing bytes after the root item", &[0x01, 0x01]),
+            // ⛔ **1.11 names this cell by hand and truncation WINS over the
+            // tag rule**: *"truncated (including after a tag head)."* A frame
+            // ending at the tag head has no tagged item to object to.
+            ("truncated after a tag head", &[0xC1]),
+            // 1.11: *"a two-byte simple value below 32"* — the immediate form
+            // is mandatory there, so the encoding is not well-formed. Its
+            // sibling (`f8 20`, value 32) is well-formed-but-unassigned and
+            // sits in the non-canonical row below.
+            ("two-byte simple value below 32", &[0xF8, 0x18]),
         ];
+        // ⚠ **`invalid utf-8 in a text string` was a row HERE and ECF 1.11
+        // moved it** to `non_canonical_ecf` — see the non-canonical sweep. It
+        // is called out rather than silently deleted: the whole cohort shipped
+        // the pre-1.11 reading, and a reader comparing this list against go's
+        // or py's needs to know this row moved rather than vanished.
         for (label, bytes) in cases {
             match require_canonical_ecf(bytes) {
                 Err(WireError::CborDecode(_)) => {}
@@ -596,6 +738,86 @@ mod tests {
             matches!(decode_envelope(&tagged), Err(WireError::CborTag { .. })),
             "a tag in the ENVELOPE map is the same member with the same code (0.8.3.23)"
         );
+    }
+
+    /// ⭐ **The CONVERSE of the gate below, and it carries a consequence
+    /// somewhere else in the tree.** That one says *everything our encoder
+    /// writes is admissible*; this one says **every admissible frame is a fixed
+    /// point of our encoder** — decode it and write it back and the bytes are
+    /// identical.
+    ///
+    /// This is canonical ECF's defining property (a canonical encoding is
+    /// *unique*, so a canonical encoder is the identity on canonical input), and
+    /// it is what §10.3's *re-encode-and-compare* detection rests on. It is
+    /// asserted rather than assumed because of what it costs elsewhere:
+    ///
+    /// ⛔ **`core/tree`'s `canonical_fidelity_entity` depends on this being
+    /// true.** §5.4's byte-fidelity row used to need a fixture that was
+    /// admissible *and* lossy, because a decode+re-encode could silently rewrite
+    /// entity `data`. `0.8.3.24` refused `undefined` — the last such value — so
+    /// that fixture class is now **empty**, and the fidelity row's M1/M2
+    /// mutations became unreachable defects rather than undetected ones. The
+    /// emptiness is load-bearing. If a codec bump or an ECF revision ever makes
+    /// some admissible value lossy again, byte infidelity becomes a live defect
+    /// again *with no fixture left in `core/tree` to catch it* — and nothing
+    /// would say so. **This test is that alarm**, which is why it sweeps values
+    /// rather than one.
+    #[test]
+    fn an_admissible_frame_is_a_fixed_point_of_our_encoder() {
+        // Hand-written admissible frames, deliberately NOT encoder output —
+        // the sibling gate already covers that direction, and a fixed-point
+        // claim proved only over our own output is circular.
+        let admissible: &[(&str, &[u8])] = &[
+            ("float16 1.0", &[0xa1, 0x61, 0x76, 0xf9, 0x3c, 0x00]),
+            ("float16 -0.0", &[0xa1, 0x61, 0x76, 0xf9, 0x80, 0x00]),
+            ("float16 NaN", &[0xa1, 0x61, 0x76, 0xf9, 0x7e, 0x00]),
+            ("float16 Inf", &[0xa1, 0x61, 0x76, 0xf9, 0x7c, 0x00]),
+            (
+                "float64 past f32 range",
+                &[
+                    0xa1, 0x61, 0x76, 0xfb, 0x7e, 0x3c, 0xf5, 0x6e, 0x8b, 0x8f, 0x0b, 0x4f,
+                ],
+            ),
+            (
+                "u64 past i64::MAX",
+                &[
+                    0xa1, 0x61, 0x76, 0x1b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                ],
+            ),
+            (
+                "large negative",
+                &[
+                    0xa1, 0x61, 0x76, 0x3b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe,
+                ],
+            ),
+            ("null", &[0xa1, 0x61, 0x76, 0xf6]),
+            ("true", &[0xa1, 0x61, 0x76, 0xf5]),
+            ("empty bstr", &[0xa1, 0x61, 0x76, 0x40]),
+            ("nested empty map", &[0xa1, 0x61, 0x76, 0xa0]),
+            // Mixed-major-type keys in ECF order (length first, then
+            // lexicographic): `h'00'` encodes as `41 00`, `"v"` as `61 76`.
+            (
+                "mixed-major keys, in order",
+                &[0xa2, 0x41, 0x00, 0x02, 0x61, 0x76, 0x01],
+            ),
+        ];
+
+        for (label, bytes) in admissible {
+            require_canonical_ecf(bytes)
+                .unwrap_or_else(|e| panic!("{label}: fixture must be admissible — got {e:?}"));
+            let value: ciborium::Value = ciborium::de::from_reader(&bytes[..])
+                .unwrap_or_else(|e| panic!("{label}: admissible bytes must decode — {e}"));
+            let re = entity_ecf::to_ecf(&value);
+            assert_eq!(
+                re.as_slice(),
+                *bytes,
+                "{label}: an admissible frame MUST be a fixed point of `to_ecf`. If this \
+                 row is failing, a decode+re-encode can now rewrite admissible entity \
+                 `data` — byte infidelity is a LIVE defect again, and `core/tree`'s \
+                 §5.4 fidelity row needs a teeth-bearing fixture restored (see \
+                 `canonical_fidelity_entity`, which documents why its class is empty)."
+            );
+        }
     }
 
     /// ⭐ **The no-false-positive gate.** Anything `entity_ecf` / `encode_envelope`

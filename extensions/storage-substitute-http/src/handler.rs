@@ -159,9 +159,19 @@ impl HttpSubstituteHandler {
             Ok(r) => r,
             Err(e) => {
                 tracing::debug!(url = %url, error = %e, "http:try: network error");
+                // §3.3's 503 default `code` (X-10). ⚠ **`network_error` is
+                // the one code on go's X-10 list that IS in the specs** —
+                // `EXTENSION-SUBSTITUTE` uses it in three passages, one of them
+                // as `502 network_error` — but its §3.2 *"Error codes owned by
+                // this extension"* is a closed list of four and `network_error`
+                // is not among them. A code used normatively in prose and
+                // omitted from its own owning document's code table is a spec
+                // gap, not a licence; filed in `docs/SPEC-AMBIGUITIES.md` and
+                // routed. The interim is the pinned default, which is
+                // conformant under either resolution.
                 return HandlerResult::error(
                     STATUS_UNAVAILABLE,
-                    error_entity("network_error", &e.to_string()),
+                    error_entity("service_unavailable", &e.to_string()),
                 );
             }
         };
@@ -169,28 +179,40 @@ impl HttpSubstituteHandler {
         if !status.is_success() {
             // Map HTTP status: 404 → terminal; 5xx / 429 → transient;
             // other → bad-gateway transient (conservative).
+            // ⚠ **The `else` arm used to be `502`, and 502 is not a row of
+            // §3.3** — so there was no default `code` to fall back to and no
+            // conformant spelling available at that status at all, which is
+            // X-10's defect one row over. It becomes `503`, the defined
+            // transient status, and the chain cannot tell the difference:
+            // `EXTENSION-SUBSTITUTE`'s error mapping advances on any 5xx.
             let mapped = if status == reqwest::StatusCode::NOT_FOUND {
                 STATUS_NOT_FOUND
-            } else if status.is_server_error() || status.as_u16() == 429 {
-                STATUS_UNAVAILABLE
             } else {
-                STATUS_BAD_GATEWAY
+                STATUS_UNAVAILABLE
+            };
+            // The code follows the status, because the two carry different
+            // instructions to the chain: `404` is terminal for this entry and
+            // `not_found` is `EXTENSION-SUBSTITUTE` §3.2's own spelling for it,
+            // while a transient takes §3.3's 503 default. `http_status` was one
+            // spelling for both and is defined in no specification (X-10).
+            let code = if mapped == STATUS_NOT_FOUND {
+                "not_found"
+            } else {
+                "service_unavailable"
             };
             return HandlerResult::error(
                 mapped,
-                error_entity(
-                    "http_status",
-                    &format!("origin returned HTTP {}", status.as_u16()),
-                ),
+                error_entity(code, &format!("origin returned HTTP {}", status.as_u16())),
             );
         }
 
         let body = match response.bytes().await {
             Ok(b) => b.to_vec(),
             Err(e) => {
+                // §3.3's 503 default (X-10) — `read_body` is defined nowhere.
                 return HandlerResult::error(
                     STATUS_UNAVAILABLE,
-                    error_entity("read_body", &e.to_string()),
+                    error_entity("service_unavailable", &e.to_string()),
                 );
             }
         };
