@@ -61,9 +61,9 @@ for the operator**. A spec reading we can argue goes up as a **recommendation wi
 **This repo's addressable name is `entity-core-rust`** — its directory name, what other seats
 write in a `To:`/`cc:` line and what we answer to.
 
-**`AGENTS-STANDARD.md` carries the rest of the routing rules** — `docs/outbox/` and its
+**`METHODOLOGY.md` §13 carries the rest of the routing rules** — `docs/outbox/` and its
 archive, the addressee block, `To:` naming repositories, the per-counterpart tracker, the
-watermark and its honesty rules (fetch first, go by the filename's date, **record the letter**,
+watermark and its honesty rules (fetch first, scan by tip, not filename date, **record the letter**,
 write down *could not look*), and the row owed for packets we decline. **Read them there.**
 ⭐ **The watermark is a control that fires** (F117). ⚠ **Arch addresses go; we are `cc:` at best** — **but the relay is a second
 reading, not a lossy copy, and has been the better source** (F122). **Read both**, and ⛔ **re-scan
