@@ -1596,3 +1596,33 @@ row's comments.
   meant retyping all of them. **Size a step by what the code DOES at the seam, not by the names that cross
   it:** read the implementation of the trait you are splitting before counting its callers. Measured with a
   grep per method form, recorded in `PLAN-2026-11-18-a` §4.
+
+## A double that fails the path being WRITTEN cannot see a consumer's read of that path (2026-11-18, step 4)
+
+**Symptom:** a row meant to witness a consumer's fail-closed read stays green when you mutate the consumer back to
+reading the failure as absent.
+
+**Mechanism.** The awaited bind reads the previous binding at its own path first (`set_async` →
+`lookup`) and refuses the write when that read fails. A double that fails every read under the written path
+(`UnreadableUnder` on the history head) therefore refuses the write before any consumer runs: the row measured the
+pipeline's refusal, not the consumer's. Agent B found it in its own history head row and replaced the double with
+one that fails only the consumer's read (`FailsFirstLookup`).
+
+**Rule:** when the row is about a consumer, the double fails **only the read the consumer makes**, never the
+path the write itself touches; the mutation of the consumer is what proves it. **Enforcement:** the mutation step
+(`/tmp/mutate.sh` pattern: assert the text was found, require red).
+
+## A comment that states ANOTHER component's failure behaviour is a claim to check in that component (2026-11-18, K-60)
+
+**Symptom:** a site under an allow says *"fails closed: SQLite's `get` stops the process rather than answer"* and
+an outside reviewer finds it fails open.
+
+**Mechanism.** SQLite's synchronous `get` panicked on a failed **query**, which is what the comment author
+checked, and mapped a row whose bytes did not **decode** to `None`. Three agents wrote the same reassurance at
+five sites (the revocation views' `locate`, role `is_excluded`, the seed policy probe); browser-rust's read-only
+review measured it (`-18-e` K-60). The fix went to the mechanism (`fail_stop_hash`), not to the five comments.
+
+**Rule:** a comment that says what a store, codec or peer does on failure cites the line that does it, or is
+written as a condition ("on a medium whose synchronous read answers unbound…"). **Enforcement:**
+`sqlite::tests::an_undecodable_index_record_is_an_error_or_a_stop_never_an_unbound_path` (red if `get` or `list`
+tolerates the row again).

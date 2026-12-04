@@ -20,7 +20,8 @@ use entity_ecf::Value;
 use entity_handler::{
     Handler, HandlerContext, HandlerError, HandlerResult, STATUS_BAD_REQUEST, STATUS_NOT_SUPPORTED,
 };
-use entity_store::{ContentStore, LocationIndex, StoreError};
+use entity_hash::Hash;
+use entity_store::{ContentStore, EmitContext, LocationIndex, StoreError, WritePipeline};
 
 use crate::data::{ForwardRequest, ForwardResult, PollRequest, PollResult, PutResult, StoreEntry};
 use crate::forwarder::{ForwardCtx, ForwardOutcome, RelayForwarder};
@@ -42,6 +43,10 @@ const STATUS_INSUFFICIENT_STORAGE: u32 = 507;
 pub struct RelayHandler {
     content_store: Arc<dyn ContentStore>,
     location_index: Arc<dyn LocationIndex>,
+    /// The write pipeline this handler binds through ([`Self::with_pipeline`]).
+    /// `None` only for a handler built with [`Self::new`] alone, which binds
+    /// through the synchronous write until step 5 deletes it.
+    pipeline: Option<Arc<dyn WritePipeline>>,
     peer_id: String,
     qualified_pattern: String,
     store: ModeStore,
@@ -75,6 +80,7 @@ impl RelayHandler {
         Self {
             content_store,
             location_index,
+            pipeline: None,
             peer_id: local_peer_id,
             qualified_pattern,
             store: ModeStore::new(),
@@ -84,6 +90,38 @@ impl RelayHandler {
             store_retention_ms: None,
             max_storage_bytes: None,
         }
+    }
+
+    /// ⭐ Bind through the awaited write pipeline (PLAN-2026-11-18-a step 4):
+    /// a write that does not land answers its refusal's own pair (`500
+    /// storage_error`, `409 cascade_depth_exceeded`, ...), never a stored
+    /// entry. The pipeline is also the index this handler reads.
+    pub fn with_pipeline(mut self, pipeline: Arc<dyn WritePipeline>) -> Self {
+        self.location_index = pipeline.clone();
+        self.pipeline = Some(pipeline);
+        self
+    }
+
+    /// Bind `path` → `hash`: `Some(refusal)` when the write did not land. A
+    /// halt (committed, a consumer stopped the chain) answers as before.
+    async fn bind(&self, path: &str, hash: Hash, what: &str) -> Option<HandlerResult> {
+        match &self.pipeline {
+            Some(pipeline) => {
+                let cascade = pipeline.set_async(path, hash, EmitContext::default()).await;
+                entity_handler::write_refusal_result(&cascade, what)
+            }
+            None => {
+                self.bind_unwired(path, hash);
+                None
+            }
+        }
+    }
+
+    // step 5 deletes: a handler built without `with_pipeline` binds through
+    // the synchronous write, which reports nothing.
+    #[allow(clippy::disallowed_methods)]
+    fn bind_unwired(&self, path: &str, hash: Hash) {
+        self.location_index.set(path, hash);
     }
 
     /// Configure the §8.1 retention ceiling (`relay_store_retention`, ms).
@@ -237,13 +275,13 @@ impl RelayHandler {
         let mut entry = entry;
         entry.expires_at = self.clamp_expiry(now, entry.expires_at);
 
-        self.store_entry(ctx, &entry, &entry.namespace)
+        self.store_entry(ctx, &entry, &entry.namespace).await
     }
 
     /// Store the inner envelope (opaque) + the store-entry, index at the §3.2
     /// path, and append to the relay-owned poll log. Shared by `:put` and the
     /// §6.2.1 Mode-F fallback. Returns a `put-result`.
-    fn store_entry(
+    async fn store_entry(
         &self,
         ctx: &HandlerContext,
         entry: &StoreEntry,
@@ -331,7 +369,9 @@ impl RelayHandler {
             // governs both reads. path→hash; the bytes still live once in the
             // content store (dedup preserved across namespaces).
             let inner_path = inner_store_path(&self.peer_id, namespace, &inner_hash.to_hex());
-            self.location_index.set(&inner_path, inner_hash);
+            if let Some(refused) = self.bind(&inner_path, inner_hash, "relay put").await {
+                return refused;
+            }
         }
 
         if let Err(e) = self.content_store.put(store_entry_entity) {
@@ -343,7 +383,9 @@ impl RelayHandler {
         }
 
         let path = store_entry_path(&self.peer_id, namespace, &entry_hash.to_hex());
-        self.location_index.set(&path, entry_hash);
+        if let Some(refused) = self.bind(&path, entry_hash, "relay put").await {
+            return refused;
+        }
         self.store
             .put(namespace, entry_hash, entry.expires_at, cost, now);
 
@@ -629,7 +671,7 @@ impl RelayHandler {
                 // store_entry returns a put-result; we re-shape to a
                 // forward-result {queued-fallback}. Reuse the storage path so
                 // the inner envelope + log entry land identically to a wire :put.
-                let put = self.store_entry(ctx, &fallback_entry, &namespace);
+                let put = self.store_entry(ctx, &fallback_entry, &namespace).await;
                 if put.status != entity_handler::STATUS_OK {
                     return put; // surface the storage error fail-closed
                 }
@@ -688,7 +730,9 @@ impl RelayHandler {
             }
         };
         let path = advertise_path(&self.peer_id, &self.peer_id);
-        self.location_index.set(&path, hash);
+        if let Some(refused) = self.bind(&path, hash, "relay advertise").await {
+            return refused;
+        }
 
         let fields = vec![
             (entity_ecf::text("advertised"), Value::Bool(true)),

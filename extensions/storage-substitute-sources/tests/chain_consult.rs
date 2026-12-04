@@ -5,6 +5,8 @@
 //! the v1 algorithm short-circuits, error mappings, and the cap-axis
 //! grant check (per the named-capability-mapping ruling) in
 //! isolation.
+// Rows build fixtures with the synchronous writes until step 5 deletes them.
+#![allow(clippy::disallowed_methods)]
 
 use std::sync::Arc;
 

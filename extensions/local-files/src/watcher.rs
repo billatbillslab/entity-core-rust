@@ -14,6 +14,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use entity_content::create_blob_fastcdc;
 use entity_store::{ContentStore, LocationIndex};
+
+use crate::writes::TreeWrites;
 use notify::{
     event::{CreateKind, ModifyKind, RemoveKind},
     EventKind, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher,
@@ -52,11 +54,37 @@ pub struct Watcher {
 impl Watcher {
     /// Start watching `root`. The async event loop runs as a tokio task;
     /// when this `Watcher` is dropped or `stop()` is called the loop exits.
+    ///
+    /// Its writes are the synchronous ones (no pipeline); the handler starts
+    /// its watchers with its own writes instead. step 5 deletes this form.
     pub fn start(
         root: RootMapping,
         debounce_ms: u64,
         content_store: Arc<dyn ContentStore>,
         location_index: Arc<dyn LocationIndex>,
+        local_peer_id: String,
+        stat_cache: Arc<crate::stat_cache::StatCache>,
+    ) -> Result<Self, WatcherError> {
+        Self::start_writes(
+            root,
+            debounce_ms,
+            content_store,
+            TreeWrites {
+                index: location_index,
+                pipeline: None,
+            },
+            local_peer_id,
+            stat_cache,
+        )
+    }
+
+    /// [`Self::start`] with `writes`: the task's flushes go through the
+    /// awaited pipeline when `writes` carries one.
+    pub(crate) fn start_writes(
+        root: RootMapping,
+        debounce_ms: u64,
+        content_store: Arc<dyn ContentStore>,
+        writes: TreeWrites,
         local_peer_id: String,
         stat_cache: Arc<crate::stat_cache::StatCache>,
     ) -> Result<Self, WatcherError> {
@@ -84,7 +112,7 @@ impl Watcher {
         let root_for_task = root.clone();
         let pending_for_task = pending.clone();
         let cs_for_task = content_store.clone();
-        let li_for_task = location_index.clone();
+        let writes_for_task = writes.clone();
         let peer_for_task = local_peer_id.clone();
         let cache_for_task = stat_cache.clone();
 
@@ -103,7 +131,7 @@ impl Watcher {
                             &root_for_task,
                             &pending_for_task,
                             &cs_for_task,
-                            &li_for_task,
+                            &writes_for_task,
                             &peer_for_task,
                             &cache_for_task,
                         )
@@ -151,7 +179,7 @@ impl Watcher {
                             &root_for_task,
                             &pending_for_task,
                             &cs_for_task,
-                            &li_for_task,
+                            &writes_for_task,
                             &peer_for_task,
                             &cache_for_task,
                         )
@@ -168,12 +196,17 @@ impl Watcher {
         // checks `pending` at startup. To avoid changing the loop shape,
         // arm a flush by sending a no-op event on the channel.
         // Simpler approach: flush synchronously here before returning.
+        //
+        // step 5: `start` is synchronous (its callers are the synchronous
+        // startup and a synchronous helper), so this seed flush binds through
+        // the synchronous writes and reports nothing; every later flush is
+        // the task's, awaited.
         if !pending.lock().unwrap().is_empty() {
             flush_pending(
                 &root,
                 &pending,
                 &content_store,
-                &location_index,
+                &writes.index,
                 &local_peer_id,
                 &stat_cache,
             );
@@ -380,41 +413,55 @@ async fn flush_scoped(
     root: &RootMapping,
     pending: &Arc<Mutex<HashMap<PathBuf, FsEvent>>>,
     content_store: &Arc<dyn ContentStore>,
-    location_index: &Arc<dyn LocationIndex>,
+    writes: &TreeWrites,
     local_peer_id: &str,
     stat_cache: &Arc<crate::stat_cache::StatCache>,
 ) {
-    let ((), kept) = entity_store::scope::run(async {
-        flush_pending(
-            root,
-            pending,
-            content_store,
-            location_index,
-            local_peer_id,
-            stat_cache,
-        )
-    })
+    let ((), kept) = entity_store::scope::run(flush_pending_async(
+        root,
+        pending,
+        content_store,
+        writes,
+        local_peer_id,
+        stat_cache,
+    ))
     .await;
     if let Err(e) = kept {
         tracing::warn!(root = ?root.fs_root, error = %e, "local-files watcher: flush not kept");
     }
 }
 
-fn flush_pending(
+/// What one flush does to the tree, decided once for both appliers: the
+/// drained events, read off the disk, as binds and unbinds.
+enum FlushAction {
+    /// The file is provably gone: unbind it, then forget its cached state.
+    Unbind { qualified: String, fs_path: PathBuf },
+    /// The file's entity is stored: bind it, then record the post-ingest
+    /// state so the next event for this path (and the reverse-write that
+    /// follows from the tree-change emit) hits the stat-cache fast path.
+    Bind {
+        qualified: String,
+        hash: entity_hash::Hash,
+        fs_path: PathBuf,
+        metadata: Box<std::fs::Metadata>,
+        blob_hash: entity_hash::Hash,
+    },
+}
+
+/// Drain `pending` and decide what each event does to the tree. Stores the
+/// blobs and file entities; binds nothing.
+fn plan_flush(
     root: &RootMapping,
     pending: &Arc<Mutex<HashMap<PathBuf, FsEvent>>>,
     content_store: &Arc<dyn ContentStore>,
-    location_index: &Arc<dyn LocationIndex>,
     local_peer_id: &str,
     stat_cache: &Arc<crate::stat_cache::StatCache>,
-) {
+) -> Vec<FlushAction> {
     let drained: Vec<(PathBuf, FsEvent)> = {
         let mut map = pending.lock().unwrap();
         map.drain().collect()
     };
-    if drained.is_empty() {
-        return;
-    }
+    let mut actions = Vec::new();
     for (fs_path, event) in drained {
         let relative = match fs_path.strip_prefix(&root.fs_root) {
             Ok(p) => p.to_string_lossy().to_string(),
@@ -445,8 +492,7 @@ fn flush_pending(
             // deletion synced on. Neither present nor provably gone: no change.
             match disk_says_gone(&root.fs_root, &fs_path) {
                 Some(true) => {
-                    location_index.remove(&qualified);
-                    stat_cache.forget(&fs_path);
+                    actions.push(FlushAction::Unbind { qualified, fs_path });
                     continue;
                 }
                 Some(false) => {} // present — an arrival, ingested below.
@@ -541,12 +587,83 @@ fn flush_pending(
                 continue;
             }
         };
-        location_index.set(&qualified, hash);
-        // Record the post-ingest state into the stat-cache so the next
-        // watcher event for this path hits the fast path (and the
-        // reverse-write path that follows from the tree-change emit
-        // also hits the fast path via the shared cache).
-        stat_cache.record(&fs_path, &metadata, blob_hash);
+        actions.push(FlushAction::Bind {
+            qualified,
+            hash,
+            fs_path,
+            metadata: Box::new(metadata),
+            blob_hash,
+        });
+    }
+    actions
+}
+
+/// One flush through the synchronous writes (the seed flush in
+/// [`Watcher::start_writes`], and the rows).
+// step 5 deletes: the synchronous applier, for the synchronous seed flush.
+#[allow(clippy::disallowed_methods)]
+fn flush_pending(
+    root: &RootMapping,
+    pending: &Arc<Mutex<HashMap<PathBuf, FsEvent>>>,
+    content_store: &Arc<dyn ContentStore>,
+    location_index: &Arc<dyn LocationIndex>,
+    local_peer_id: &str,
+    stat_cache: &Arc<crate::stat_cache::StatCache>,
+) {
+    for action in plan_flush(root, pending, content_store, local_peer_id, stat_cache) {
+        match action {
+            FlushAction::Unbind { qualified, fs_path } => {
+                location_index.remove(&qualified);
+                stat_cache.forget(&fs_path);
+            }
+            FlushAction::Bind {
+                qualified,
+                hash,
+                fs_path,
+                metadata,
+                blob_hash,
+            } => {
+                location_index.set(&qualified, hash);
+                stat_cache.record(&fs_path, &metadata, blob_hash);
+            }
+        }
+    }
+}
+
+/// One flush through `writes`, awaited. ⛔ **A write that did not land
+/// changes no cached state**: the stat-cache is what lets the next event skip
+/// a re-ingest, so recording a bind the tree never took would make the file
+/// invisible to every later flush. It is logged and left for the next event
+/// to retry.
+async fn flush_pending_async(
+    root: &RootMapping,
+    pending: &Arc<Mutex<HashMap<PathBuf, FsEvent>>>,
+    content_store: &Arc<dyn ContentStore>,
+    writes: &TreeWrites,
+    local_peer_id: &str,
+    stat_cache: &Arc<crate::stat_cache::StatCache>,
+) {
+    for action in plan_flush(root, pending, content_store, local_peer_id, stat_cache) {
+        match action {
+            FlushAction::Unbind { qualified, fs_path } => match writes.unbind(&qualified).await {
+                Ok(()) => stat_cache.forget(&fs_path),
+                Err(_) => {
+                    tracing::warn!(path = %qualified, "local-files watcher: unbind refused; the binding stays")
+                }
+            },
+            FlushAction::Bind {
+                qualified,
+                hash,
+                fs_path,
+                metadata,
+                blob_hash,
+            } => match writes.bind(&qualified, hash).await {
+                Ok(()) => stat_cache.record(&fs_path, &metadata, blob_hash),
+                Err(_) => {
+                    tracing::warn!(path = %qualified, "local-files watcher: bind refused; the next event retries")
+                }
+            },
+        }
     }
 }
 
@@ -570,6 +687,8 @@ pub(crate) fn disk_says_gone(root: &std::path::Path, path: &std::path::Path) -> 
 
 #[cfg(test)]
 mod tests {
+    // Rows build fixtures with the synchronous writes until step 5 deletes them.
+    #![allow(clippy::disallowed_methods)]
     use super::{disk_says_gone, flush_pending, FsEvent};
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
@@ -710,5 +829,103 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The watcher task over a real pipeline whose inner index is `inner`,
+    /// on `dir`, with `cache`; the file it then writes, and that file's path.
+    async fn watch_and_write(
+        inner: Arc<dyn entity_store::LocationIndex>,
+        dir: &std::path::Path,
+        cache: Arc<crate::stat_cache::StatCache>,
+    ) -> (super::Watcher, std::path::PathBuf) {
+        let pid = "2KE7KzyoN21YiJyRe2ys7KidHQ4AEo3kjHpvEtHr3LgZsT";
+        let pipeline = Arc::new(entity_store::NotifyingLocationIndex::new(
+            inner,
+            Arc::new(|_| {}),
+        ));
+        let mapping = crate::config::RootMapping {
+            name: "piped".into(),
+            prefix: "local/files/piped/".into(),
+            fs_root: dir.canonicalize().unwrap(),
+            read_only: false,
+            exclude: vec![],
+            include: vec![],
+            publish_descriptors: false,
+        };
+        let watcher = super::Watcher::start_writes(
+            mapping,
+            10,
+            Arc::new(entity_store::MemoryContentStore::new()),
+            crate::writes::TreeWrites {
+                index: pipeline.clone(),
+                pipeline: Some(pipeline),
+            },
+            pid.to_string(),
+            cache,
+        )
+        .unwrap();
+        let file = dir.canonicalize().unwrap().join("f");
+        std::fs::write(&file, b"x").unwrap();
+        (watcher, file)
+    }
+
+    fn cached(cache: &crate::stat_cache::StatCache, file: &std::path::Path) -> bool {
+        let md = std::fs::symlink_metadata(file).unwrap();
+        matches!(
+            cache.probe(file, &md),
+            crate::stat_cache::ProbeResult::Hit(_)
+        )
+    }
+
+    /// ⛔ **A flush whose bind is refused records nothing in the stat-cache**
+    /// — recorded, the next event for the unchanged file would hit the fast
+    /// path and the file would never be bound. Through the watcher's task
+    /// over a real pipeline, with a control that the same flush over a
+    /// readable index does record.
+    ///
+    /// **Mutation:** in `flush_pending_async`, record the stat-cache entry
+    /// whatever the bind answered; the refused file reads as cached and this
+    /// goes red.
+    #[tokio::test]
+    async fn a_refused_watcher_bind_leaves_the_file_uncached_for_the_next_event() {
+        let pid = "2KE7KzyoN21YiJyRe2ys7KidHQ4AEo3kjHpvEtHr3LgZsT";
+
+        let control_dir = tempfile::tempdir().unwrap();
+        let control_cache = Arc::new(crate::stat_cache::StatCache::new());
+        let (w, file) = watch_and_write(
+            Arc::new(entity_store::MemoryLocationIndex::new()),
+            control_dir.path(),
+            control_cache.clone(),
+        )
+        .await;
+        let mut recorded = false;
+        for _ in 0..300 {
+            if cached(&control_cache, &file) {
+                recorded = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        w.stop();
+        assert!(recorded, "control: a landed bind records the file");
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(crate::stat_cache::StatCache::new());
+        let (w, file) = watch_and_write(
+            Arc::new(entity_store::testing::UnreadableUnder::new(format!(
+                "/{pid}/local/files/piped/"
+            ))),
+            dir.path(),
+            cache.clone(),
+        )
+        .await;
+        for _ in 0..60 {
+            assert!(
+                !cached(&cache, &file),
+                "a bind the pipeline refused was recorded as ingested"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        w.stop();
     }
 }

@@ -1091,9 +1091,17 @@ async fn render_leaf(
         }
     }
 
-    let h = match shared.location_index.get(abs_path) {
-        Some(h) => h,
-        None => return not_found_opaque(),
+    // ⛔ A binding the index could not read is a 500, never the not-held 404.
+    let h = match shared.location_index.lookup(abs_path).await {
+        Ok(Some(h)) => h,
+        Ok(None) => return not_found_opaque(),
+        Err(e) => {
+            tracing::warn!(error = %e, path = %abs_path, "http_live: the index could not be read");
+            return text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage error".to_string(),
+            );
+        }
     };
 
     // Build the 2-key bare pointer `ECF({type:"system/hash",
@@ -1163,7 +1171,20 @@ async fn render_listing(
     } else {
         format!("{}/", abs_path)
     };
-    let entries_raw = shared.location_index.list(&list_prefix);
+    // ⛔ A listing that failed partway is a 500, never a shorter listing
+    // (store DRAFT 2 §5.4).
+    let entries_raw = match entity_store::scan_all(shared.location_index.as_ref(), &list_prefix)
+        .await
+    {
+        Ok(entries) => entries,
+        Err(e) => {
+            tracing::warn!(error = %e, prefix = %list_prefix, "http_live: the listing could not be read");
+            return text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage error".to_string(),
+            );
+        }
+    };
 
     // Group raw bindings by their immediate child name, scope-filtered.
     use std::collections::BTreeMap;

@@ -34,7 +34,7 @@ const MAX_QUERY_LIMIT: u64 = 10_000;
 
 // Re-exports
 pub use index::{QueryIndexStore, QueryIndexes};
-pub use indexing::IndexingLocationIndex;
+pub use indexing::{IndexingLocationIndex, QueryIndexHook, QUERY_INDEX_CONSUMER};
 #[cfg(feature = "sqlite")]
 pub use sqlite_index::SqliteQueryIndexes;
 
@@ -2014,6 +2014,8 @@ mod tests {
 #[cfg(test)]
 #[cfg(feature = "sqlite")]
 mod sqlite_handler_tests {
+    // Rows build fixtures with the synchronous writes until step 5 deletes them.
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_handler::STATUS_OK;
     use entity_store::sqlite::SqliteStore;

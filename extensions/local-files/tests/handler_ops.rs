@@ -915,3 +915,45 @@ async fn read_over_an_unreadable_blob_is_a_storage_error_not_a_missing_blob() {
         "an unreadable blob was answered as a missing one"
     );
 }
+
+/// ⛔ **K-59: a content-mode write whose blob holds a chunk the store cannot
+/// read is `500 storage_error`**, never `400 internal_error` ("decode blob"):
+/// the blob is read where a read can wait and fail, before the blocking disk
+/// write. Nothing reaches the disk.
+#[tokio::test]
+async fn a_content_mode_write_over_an_unreadable_chunk_is_a_storage_error() {
+    let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    let cs: Arc<dyn ContentStore> = store.clone();
+    let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+    let tmp = tempfile::tempdir().unwrap();
+    let h = Arc::new(LocalFilesHandler::new(
+        TEST_PEER.to_string(),
+        cs.clone(),
+        li,
+    ));
+    h.add_root(
+        "shared",
+        RootConfigData {
+            prefix: "local/files/shared/".into(),
+            filesystem_root: tmp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        },
+    )
+    .expect("add_root");
+    let payload = vec![7u8; 3 * CONTENT_MIN_CHUNK_SIZE as usize];
+    let blob = create_blob_fastcdc(&cs, &payload, CONTENT_MIN_CHUNK_SIZE as usize).unwrap();
+    let (_, chunks) = entity_content::blob_chunk_hashes(&cs, &blob).unwrap();
+    store.make_unreadable(chunks[0]);
+
+    let res = h
+        .handle(&make_ctx(
+            "write",
+            "local/files/shared/held.bin",
+            write_params(None, Some(blob)),
+        ))
+        .await
+        .unwrap();
+    let code = entity_handler::decode_error_entity(&res.result).and_then(|(c, _)| c);
+    assert_eq!((res.status, code.as_deref()), (500, Some("storage_error")));
+    assert!(!tmp.path().join("held.bin").exists(), "nothing written");
+}

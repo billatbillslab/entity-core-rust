@@ -30,51 +30,7 @@ use entity_store::{ContentStore, LocationIndex};
 use crate::eval::EvalContext;
 use crate::types::*;
 
-/// Run a walk whose resolver is synchronous (the expression walker's,
-/// `check_creator_authority`'s, `collect_authority_chain`'s) over `included`
-/// and what the store holds, with the store read through `load`.
-///
-/// The walk is run, every hash it asked for and did not get is loaded, and it
-/// is run again until it asks for nothing new — the same entities it would
-/// have read with `get`, each read once. ⛔ **A read that fails is `Err`**,
-/// never a sub-expression or a link the walk skipped (K-41). Not held is
-/// `None`, as before.
-async fn load_for_sync_walk<R>(
-    store: &dyn ContentStore,
-    included: &std::collections::HashMap<entity_hash::Hash, Entity>,
-    walk: impl Fn(&dyn Fn(&entity_hash::Hash) -> Option<Entity>) -> R,
-) -> Result<R, entity_store::StoreError> {
-    let mut loaded: std::collections::HashMap<entity_hash::Hash, Entity> =
-        std::collections::HashMap::new();
-    let mut tried: std::collections::HashSet<entity_hash::Hash> = std::collections::HashSet::new();
-    loop {
-        let missed = std::sync::Mutex::new(Vec::<entity_hash::Hash>::new());
-        let result = {
-            let resolve = |h: &entity_hash::Hash| -> Option<Entity> {
-                if let Some(e) = included.get(h).or_else(|| loaded.get(h)) {
-                    return Some(e.clone());
-                }
-                if !tried.contains(h) {
-                    missed.lock().unwrap_or_else(|e| e.into_inner()).push(*h);
-                }
-                None
-            };
-            walk(&resolve)
-        };
-        let missed = missed.into_inner().unwrap_or_else(|e| e.into_inner());
-        if missed.is_empty() {
-            return Ok(result);
-        }
-        for h in missed {
-            if !tried.insert(h) {
-                continue;
-            }
-            if let Some(e) = store.load(&h).await? {
-                loaded.insert(h, e);
-            }
-        }
-    }
-}
+use entity_store::load_for_sync_walk;
 
 /// The entity bound at `qualified`: `Ok(None)` when unbound or not held, `Err`
 /// when the index or the body could not be read (K-41).
@@ -212,6 +168,93 @@ impl ComputeHandler {
     pub fn with_engine(mut self, engine: Arc<engine::ComputeEngine>) -> Self {
         self.engine = Some(engine);
         self
+    }
+
+    /// The pipeline install and uninstall write through: the engine's — the
+    /// peer's own. `None` for a handler built without an engine, which
+    /// writes through the synchronous index (step 5 removes the choice).
+    fn pipeline(&self) -> Option<&Arc<dyn entity_store::WritePipeline>> {
+        self.engine.as_ref().map(|e| e.pipeline())
+    }
+
+    /// Bind `path → hash`. ⛔ Through the pipeline, a bind refused before it
+    /// bound is `Some(refusal)` — never an installation answered that is not
+    /// there.
+    async fn bind(&self, path: &str, hash: entity_hash::Hash, what: &str) -> Option<HandlerResult> {
+        let Some(pipeline) = self.pipeline() else {
+            self.bind_unawaited(path, hash);
+            return None;
+        };
+        let cascade = pipeline
+            .set_async(path, hash, entity_store::ExecutionContext::default())
+            .await;
+        entity_handler::write_refusal_result(&cascade, what)
+    }
+
+    /// Unbind `path`; [`Self::bind`]'s rule.
+    async fn unbind(&self, path: &str, what: &str) -> Option<HandlerResult> {
+        let Some(pipeline) = self.pipeline() else {
+            self.unbind_unawaited(path);
+            return None;
+        };
+        let (_, cascade) = pipeline
+            .remove_async(path, entity_store::ExecutionContext::default())
+            .await;
+        entity_handler::write_refusal_result(&cascade, what)
+    }
+
+    // step 5 deletes: the synchronous writes, for a handler built without an
+    // engine (no pipeline). ⚠ A refused bind is not seen there.
+    #[allow(clippy::disallowed_methods)]
+    fn bind_unawaited(&self, path: &str, hash: entity_hash::Hash) {
+        self.location_index.set(path, hash);
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn unbind_unawaited(&self, path: &str) {
+        self.location_index.remove(path);
+    }
+
+    /// Keep `chain` under `effect`: through the pipeline's awaited keep when
+    /// there is one.
+    async fn keep(
+        &self,
+        chain: &[Entity],
+        included: &std::collections::HashMap<entity_hash::Hash, Entity>,
+        effect: &str,
+    ) -> Result<(), entity_handler::KeepRefusal> {
+        match self.pipeline() {
+            Some(pipeline) => {
+                entity_handler::keep_chain_async(
+                    chain,
+                    included,
+                    effect,
+                    self.content_store.as_ref(),
+                    pipeline.as_ref(),
+                    &self.retentions,
+                )
+                .await
+            }
+            None => entity_handler::keep_chain(
+                chain,
+                included,
+                effect,
+                self.content_store.as_ref(),
+                self.location_index.as_ref(),
+                &self.retentions,
+            ),
+        }
+    }
+
+    /// End `generation` without its binding. A read that fails leaves it held
+    /// (`abandon_loaded`), logged: the caller is already refusing.
+    async fn abandon(&self, generation: entity_store::BoundRetention<'_>) {
+        if let Err(e) = generation
+            .abandon_loaded(self.location_index.as_ref(), self.content_store.as_ref())
+            .await
+        {
+            tracing::error!(error = %e, "compute: an abandoned generation stays held");
+        }
     }
 
     async fn handle_eval(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
@@ -848,35 +891,80 @@ impl ComputeHandler {
                 kept_chain.extend(chain.into_iter().map(|(e, _)| e));
             }
         }
+        // Phase 4's walk (§3.3), read before anything is held: ⛔ a
+        // sub-expression this peer cannot READ is `500`, never an installation
+        // whose reactive dependencies silently miss the paths beneath it.
+        let dep_paths = match &self.engine {
+            Some(engine) => match engine.dependency_paths(&root_path, &expression).await {
+                Ok(paths) => Some(paths),
+                Err(e) => {
+                    return Ok(entity_handler::store_refusal_result(
+                        &e,
+                        "system/compute:install: the expression's dependencies",
+                    ))
+                }
+            },
+            None => None,
+        };
         let generation = self.retentions.begin_bound(&qualified_subgraph, &authority);
-        if let Err(entity_handler::KeepRefusal::Internal(e)) = entity_handler::keep_chain(
-            &kept_chain,
-            &ctx.included,
-            generation.effect(),
-            self.content_store.as_ref(),
-            self.location_index.as_ref(),
-            &self.retentions,
-        ) {
-            generation.abandon(self.location_index.as_ref(), self.content_store.as_ref());
-            return Err(HandlerError::Internal(format!(
-                "compute install: keep the installation's chain: {e}"
-            )));
+        match self
+            .keep(&kept_chain, &ctx.included, generation.effect())
+            .await
+        {
+            Ok(()) => {}
+            Err(entity_handler::KeepRefusal::Internal(e)) => {
+                self.abandon(generation).await;
+                return Err(HandlerError::Internal(format!(
+                    "compute install: keep the installation's chain: {e}"
+                )));
+            }
+            Err(refusal @ entity_handler::KeepRefusal::Storage { .. }) => {
+                self.abandon(generation).await;
+                let (status, code) = refusal.status_code();
+                return Ok(HandlerResult::error(
+                    status,
+                    entity_handler::error_entity(
+                        code,
+                        &format!(
+                            "system/compute:install: keep the installation's chain: {}",
+                            refusal.message()
+                        ),
+                    ),
+                ));
+            }
+            Err(_) => {}
         }
         let metadata_hash = match self.content_store.put(metadata_entity) {
             Ok(h) => h,
             Err(e) => {
-                generation.abandon(self.location_index.as_ref(), self.content_store.as_ref());
+                self.abandon(generation).await;
                 return Err(HandlerError::Internal(format!(
                     "compute install: store the subgraph: {e}"
                 )));
             }
         };
-        self.location_index.set(&qualified_subgraph, metadata_hash);
-        generation.settle(self.location_index.as_ref(), self.content_store.as_ref());
+        if let Some(refused) = self
+            .bind(&qualified_subgraph, metadata_hash, "system/compute:install")
+            .await
+        {
+            self.abandon(generation).await;
+            return Ok(refused);
+        }
+        let settled = generation
+            .settle_loaded(self.location_index.as_ref(), self.content_store.as_ref())
+            .await;
 
-        // Phase 4: Register dependencies for reactive mode (§3.3)
-        if let Some(ref engine) = self.engine {
-            engine.register_subgraph_dependencies(&subgraph_path, &root_path, &expression);
+        // Phase 4: Register dependencies for reactive mode (§3.3). The
+        // subgraph is bound, so it is registered whatever the settle read.
+        if let (Some(engine), Some(dep_paths)) = (&self.engine, dep_paths) {
+            engine.register_dependency_paths(&subgraph_path, &root_path, dep_paths);
+        }
+        if let Err(e) = settled {
+            // Bound, and its retention left held (the safe side).
+            return Ok(entity_handler::store_refusal_result(
+                &e,
+                "system/compute:install: the installed subgraph",
+            ));
         }
 
         // Return result
@@ -972,12 +1060,17 @@ impl ComputeHandler {
             return Ok(HandlerResult::error(STATUS_NOT_FOUND, err));
         }
 
+        // ⛔ An unbind the pipeline refused is that refusal's answer: the
+        // subgraph is still bound, so it stays registered and retained.
+        if let Some(refused) = self.unbind(&qualified, "system/compute:uninstall").await {
+            return Ok(refused);
+        }
+
         // Remove dependency registrations (§3.4)
         if let Some(ref engine) = self.engine {
             engine.dependency_index.remove_subgraph(&subgraph_path);
         }
 
-        self.location_index.remove(&qualified);
         // The authority ends at §3.4 uninstall: release its retention
         // (companion item 20), after the unbinding. A link another effect
         // retains stays held.
@@ -2421,6 +2514,60 @@ mod entity_native_tests {
             Some(h),
             "nothing is unbound on a failed read"
         );
+    }
+
+    /// ⛔ **An `uninstall` whose unbind the pipeline refuses answers that
+    /// refusal's pair, never `200`** (step 4). Before: the synchronous
+    /// `remove` on the peer's pipeline was refused in silence, the answer was
+    /// `200`, and the dependency registrations were dropped first — a
+    /// subgraph still bound that no longer re-evaluates. A local peer id that
+    /// is not a peer id (§5.4) is refused by every pipeline write, so the
+    /// subgraph is seeded under the pipeline, in the index it wraps.
+    #[test]
+    fn an_uninstall_whose_unbind_is_refused_answers_the_refusal() {
+        let peer = "peerx";
+        let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let inner = Arc::new(MemoryLocationIndex::new());
+        let pipeline = Arc::new(entity_store::NotifyingLocationIndex::new(
+            inner.clone(),
+            Arc::new(|_| {}),
+        ));
+        let engine = Arc::new(engine::ComputeEngine::new(
+            cs.clone(),
+            pipeline.clone(),
+            peer.to_string(),
+            Hash::compute("test", b"identity"),
+        ));
+        let subgraph = Entity::new(
+            TYPE_SUBGRAPH,
+            entity_ecf::to_ecf(&entity_ecf::cbor_map! { "status" => entity_ecf::text("active") }),
+        )
+        .unwrap();
+        let h = cs.put(subgraph).unwrap();
+        let path = format!("/{peer}/system/compute/processes/x");
+        inner.set(&path, h);
+        engine.dependency_index.add(
+            &format!("/{peer}/app/data/x"),
+            engine::DependencyEntry {
+                expression_uri: "app/expr".into(),
+                subgraph_path: "system/compute/processes/x".into(),
+            },
+        );
+        let handler =
+            ComputeHandler::new(cs, pipeline, peer.to_string()).with_engine(engine.clone());
+        let mut ctx = make_handler_context("uninstall");
+        ctx.resource_target = Some(entity_capability::ResourceTarget {
+            targets: vec!["system/compute/processes/x".to_string()],
+            exclude: vec![],
+        });
+        let r = block_on(handler.handle_uninstall(&ctx)).unwrap();
+        assert_eq!(
+            pair(&r),
+            (400, Some("invalid_path".into())),
+            "a refused unbind was answered as uninstalled"
+        );
+        assert_eq!(inner.get(&path), Some(h), "it stays bound");
+        assert_eq!(engine.dependency_index.len(), 1, "and it stays reactive");
     }
 
     /// ⛔ **Stored authority keeps its chain, and its end releases it**

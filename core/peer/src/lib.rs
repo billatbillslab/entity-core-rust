@@ -89,7 +89,7 @@ pub mod transport_profile;
 #[cfg(all(target_arch = "wasm32", feature = "signaling"))]
 pub mod worker_webrtc;
 
-pub use ingest::{ingest_envelope_signatures, IngestError};
+pub use ingest::{ingest_envelope_signatures, ingest_envelope_signatures_async, IngestError};
 
 use std::sync::Arc;
 
@@ -1071,6 +1071,9 @@ impl Peer {
     }
 
     /// The current published-root head hash served by `MANIFEST_GET`, if any.
+    // step 5 deletes: a synchronous `pub` read, kept for its callers in other
+    // crates; [`Self::published_root_head_async`] is the waiting form.
+    #[allow(clippy::disallowed_methods)]
     pub fn published_root_head(&self) -> Option<entity_hash::Hash> {
         let shared = self.shared();
         shared
@@ -1078,6 +1081,20 @@ impl Peer {
             .get(&published_root::published_root_head_path(
                 shared.peer_id.as_str(),
             ))
+    }
+
+    /// [`Self::published_root_head`] through a read that waits and fails:
+    /// `Err` is *could not say*, never *no head*.
+    pub async fn published_root_head_async(
+        &self,
+    ) -> entity_store::IndexResult<Option<entity_hash::Hash>> {
+        let shared = self.shared();
+        shared
+            .location_index
+            .lookup(&published_root::published_root_head_path(
+                shared.peer_id.as_str(),
+            ))
+            .await
     }
 
     /// Start engines and return, without listening for connections.
@@ -1742,19 +1759,11 @@ impl PeerBuilder {
             .location_index
             .unwrap_or_else(|| Arc::new(MemoryLocationIndex::new()));
 
-        // --- Query extension: wrap with IndexingLocationIndex for synchronous index updates ---
+        // --- Query extension: the indexes, maintained by `QueryIndexHook` (below) ---
         #[cfg(feature = "query")]
         let query_indexes: Arc<dyn entity_query::QueryIndexStore> = self
             .query_indexes
             .unwrap_or_else(|| Arc::new(entity_query::QueryIndexes::new()));
-
-        #[cfg(feature = "query")]
-        let base_location_index: Arc<dyn LocationIndex> =
-            Arc::new(entity_query::IndexingLocationIndex::new(
-                base_location_index,
-                content_store.clone(),
-                query_indexes.clone(),
-            ));
 
         // Wrap location index with emit pathway dispatcher (SYSTEM-COMPOSITION §1.3)
         // Two-phase delivery: sync hooks (Phase 1) + broadcast (Phase 2)
@@ -1775,10 +1784,28 @@ impl PeerBuilder {
         let notifying_li: Arc<dyn LocationIndex> = emit_dispatcher.clone();
         // The same object, typed as the pipeline (K-54 (b)).
         let pipeline: Arc<dyn entity_store::WritePipeline> = emit_dispatcher.clone();
+        // ⛔ **The query indexer is a write-time consumer, registered FIRST**
+        // (K-54 (b) / K-55; step 4). It was `IndexingLocationIndex`, below the
+        // dispatcher, reading each bound body inside a synchronous `set` and
+        // leaving a path unindexed when the read failed, the write answering
+        // `200`. As the first consumer it sees every committed write, cascade
+        // writes included, before any consumer that queries; its awaited form
+        // reads the body with `load` and halts `500 storage_error` when it
+        // cannot. First, because a consumer before it that halted would skip
+        // it, and the index would disagree with a committed binding. Never the
+        // decorator as well: that indexes every write twice.
+        #[cfg(feature = "query")]
+        emit_dispatcher.register_hook(Arc::new(entity_query::QueryIndexHook::new(
+            content_store.clone(),
+            query_indexes.clone(),
+            peer_id.as_str(),
+        )));
         // ⛔ **A retention ends when its authority is no longer bound, however
         // that happens** (companion DRAFT 9 item 6): a plain `tree:put` removal
         // or replacement of a stored authority's binding ends its retention at
-        // the COMMITTED write. Registered FIRST, before any hook that can halt
+        // the COMMITTED write. Registered first after the query indexer (which
+        // halts only when the bound body cannot be read — and this observer
+        // halts on that same body), before any hook that can halt
         // the cascade: a halt skips later hooks, and the binding has committed
         // all the same (`binding_committed: true`).
         emit_dispatcher.register_hook(Arc::new(entity_store::RetentionEndHook::new(
@@ -1858,23 +1885,35 @@ impl PeerBuilder {
                 .content_hash;
             let (key_type, pubkey) = (keypair.key_type(), keypair.public_key_bytes());
             Arc::new(move || {
-                let registry = registry.upgrade()?;
-                connection::dispatch_serve_bound(
-                    "system/tree",
-                    &registry,
-                    cs.as_ref(),
-                    li.as_ref(),
-                    &pid,
-                    identity_hash,
-                    key_type,
-                    &pubkey,
-                )
+                let (registry, cs, li, pid, pubkey) = (
+                    registry.clone(),
+                    cs.clone(),
+                    li.clone(),
+                    pid.clone(),
+                    pubkey.clone(),
+                );
+                Box::pin(async move {
+                    let Some(registry) = registry.upgrade() else {
+                        return Ok(None);
+                    };
+                    connection::dispatch_serve_bound(
+                        "system/tree",
+                        &registry,
+                        cs.as_ref(),
+                        li.as_ref(),
+                        &pid,
+                        identity_hash,
+                        key_type,
+                        &pubkey,
+                    )
+                    .await
+                })
             })
         };
         handler_registry.register(Arc::new(
             signature_handler::SignatureHandler::new_serving_remote_callers(
                 content_store.clone(),
-                notifying_li.clone(),
+                pipeline.clone(),
                 retentions.clone(),
                 &pid,
                 keypair
@@ -1905,6 +1944,8 @@ impl PeerBuilder {
             let hash = content_store
                 .put(entity)
                 .map_err(|e| PeerError::BuildError(e.to_string()))?;
+            // step 5: boot binds through the synchronous write; `PeerBuilder::build` is a sync `pub fn`.
+            #[allow(clippy::disallowed_methods)]
             notifying_li.set(&qualified_path, hash);
         }
 
@@ -1915,6 +1956,8 @@ impl PeerBuilder {
         let identity_hash = content_store
             .put(identity)
             .map_err(|e| PeerError::BuildError(e.to_string()))?;
+        // step 5: boot binds through the synchronous write; `PeerBuilder::build` is a sync `pub fn`.
+        #[allow(clippy::disallowed_methods)]
         notifying_li.set(&format!("/{}/system/identity/{}", pid, pid), identity_hash);
 
         // RE-2: announce the local peer's runtime status to the tree.
@@ -1959,11 +2002,14 @@ impl PeerBuilder {
 
         #[cfg(feature = "inbox")]
         {
-            let inbox = Arc::new(entity_inbox::InboxHandler::new(
-                content_store.clone(),
-                notifying_li.clone(),
-                pid.clone(),
-            ));
+            let inbox = Arc::new(
+                entity_inbox::InboxHandler::new(
+                    content_store.clone(),
+                    notifying_li.clone(),
+                    pid.clone(),
+                )
+                .with_pipeline(pipeline.clone()),
+            );
             handler_registry.register(inbox);
             bootstrap_handler(
                 &content_store,
@@ -2010,7 +2056,9 @@ impl PeerBuilder {
             // start with an empty index and notifications silently drop
             // until subscribers re-subscribe. Closes the gap that
             // triggered the restart-equivalence work.
-            sub_engine.load();
+            // ⛔ A subscription the store holds and cannot read FAILS THE START
+            // (step 4): skipped, its notifications dropped in silence.
+            sub_engine.try_load()?;
             let subscription = Arc::new(entity_subscription::SubscriptionHandler::new(
                 sub_engine.clone(),
                 content_store.clone(),
@@ -2057,6 +2105,8 @@ impl PeerBuilder {
             let config_hash = content_store
                 .put(config_entity)
                 .map_err(|e| PeerError::BuildError(e.to_string()))?;
+            // step 5: boot binds through the synchronous write; `PeerBuilder::build` is a sync `pub fn`.
+            #[allow(clippy::disallowed_methods)]
             notifying_li.set(&format!("/{}/system/clock/config", pid), config_hash);
         }
 
@@ -2079,11 +2129,14 @@ impl PeerBuilder {
 
         #[cfg(feature = "history")]
         {
-            let history_handler = Arc::new(entity_history::HistoryHandler::new(
-                content_store.clone(),
-                notifying_li.clone(),
-                pid.clone(),
-            ));
+            let history_handler = Arc::new(
+                entity_history::HistoryHandler::new(
+                    content_store.clone(),
+                    notifying_li.clone(),
+                    pid.clone(),
+                )
+                .with_pipeline(pipeline.clone()),
+            );
             handler_registry.register(history_handler);
             bootstrap_handler(
                 &content_store,
@@ -2175,6 +2228,8 @@ impl PeerBuilder {
             let ih = content_store
                 .put(iface)
                 .map_err(|e| PeerError::BuildError(e.to_string()))?;
+            // step 5: boot binds through the synchronous write; `PeerBuilder::build` is a sync `pub fn`.
+            #[allow(clippy::disallowed_methods)]
             notifying_li.set(&format!("/{}/system/handler/system/query", pid), ih);
             // 2. Handler entity (dispatch target, references interface)
             let query_handler_data = entity_ecf::to_ecf(&entity_ecf::cbor_map! {
@@ -2186,6 +2241,8 @@ impl PeerBuilder {
             let hh = content_store
                 .put(handler_ent)
                 .map_err(|e| PeerError::BuildError(e.to_string()))?;
+            // step 5: boot binds through the synchronous write; `PeerBuilder::build` is a sync `pub fn`.
+            #[allow(clippy::disallowed_methods)]
             notifying_li.set(&format!("/{}/system/query", pid), hh);
         }
 
@@ -2213,6 +2270,7 @@ impl PeerBuilder {
                     identity_hash,
                     keypair.clone_identity(),
                 )
+                .with_pipeline(pipeline.clone())
                 .with_retentions(retentions.clone()),
             );
             handler_registry.register(handlers_handler);
@@ -2296,6 +2354,7 @@ impl PeerBuilder {
                     identity_entity,
                     keypair.clone_identity(),
                 )
+                .with_pipeline(pipeline.clone())
                 .with_retentions(retentions.clone()),
             );
             handler_registry.register(capability_handler.clone());
@@ -2331,18 +2390,24 @@ impl PeerBuilder {
         // re-writes them. Closes EXTENSION-ATTESTATION §5.7 invariant.
         #[cfg(feature = "attestation")]
         {
-            let li_for_load: Arc<dyn LocationIndex> = notifying_li.clone();
-            attestation_index.load(&content_store, &li_for_load, &pid);
+            // ⛔ An attestation the rebuild cannot read FAILS THE START (step 4):
+            // skipped, its supersede or revocation was missing and its target
+            // looked live. "Hold the target as not live" is not available —
+            // the target of an unreadable attestation is what is unknown.
+            attestation_index.try_load(content_store.as_ref(), notifying_li.as_ref(), &pid)?;
         }
 
         #[cfg(feature = "attestation")]
         {
-            let attestation_handler = Arc::new(entity_attestation::AttestationHandler::new(
-                content_store.clone(),
-                notifying_li.clone(),
-                attestation_index.clone(),
-                pid.clone(),
-            ));
+            let attestation_handler = Arc::new(
+                entity_attestation::AttestationHandler::new(
+                    content_store.clone(),
+                    notifying_li.clone(),
+                    attestation_index.clone(),
+                    pid.clone(),
+                )
+                .with_pipeline(pipeline.clone()),
+            );
             handler_registry.register(attestation_handler);
             bootstrap_handler(
                 &content_store,
@@ -2373,14 +2438,17 @@ impl PeerBuilder {
 
         #[cfg(feature = "quorum")]
         {
-            let quorum_handler = Arc::new(entity_quorum::QuorumHandler::new(
-                content_store.clone(),
-                notifying_li.clone(),
-                attestation_index.clone(),
-                resolver_registry.clone(),
-                signer_set_cache.clone(),
-                pid.clone(),
-            ));
+            let quorum_handler = Arc::new(
+                entity_quorum::QuorumHandler::new(
+                    content_store.clone(),
+                    notifying_li.clone(),
+                    attestation_index.clone(),
+                    resolver_registry.clone(),
+                    signer_set_cache.clone(),
+                    pid.clone(),
+                )
+                .with_pipeline(pipeline.clone()),
+            );
             // Item 34: QUORUM keeps a synced event's entitled signatures
             // BEFORE it binds (retain, keep, bind, release).
             emit_dispatcher.register_pre_bind_hook(quorum_handler.clone());
@@ -2421,6 +2489,7 @@ impl PeerBuilder {
                     identity_hash,
                     keypair.clone_identity(),
                 )
+                .with_pipeline(pipeline.clone())
                 .with_retentions(retentions.clone()),
             );
             // Item 34: IDENTITY keeps a synced cert's entitled signatures
@@ -2463,13 +2532,16 @@ impl PeerBuilder {
         // `operations()` slice; keep them in sync.
         #[cfg(feature = "role")]
         {
-            let role_handler = Arc::new(entity_role::RoleHandler::new(
-                content_store.clone(),
-                notifying_li.clone(),
-                pid.clone(),
-                identity_hash,
-                keypair.clone_identity(),
-            ));
+            let role_handler = Arc::new(
+                entity_role::RoleHandler::new(
+                    content_store.clone(),
+                    notifying_li.clone(),
+                    pid.clone(),
+                    identity_hash,
+                    keypair.clone_identity(),
+                )
+                .with_pipeline(pipeline.clone()),
+            );
             handler_registry.register(role_handler);
             bootstrap_handler(
                 &content_store,
@@ -2493,12 +2565,15 @@ impl PeerBuilder {
             // actually fleet-wide; without this, sibling peers in a
             // multi-device fleet would keep role-derived tokens for an
             // excluded peer until the next manual re-derive.
-            let exclusion_sweep_hook = Arc::new(entity_role::RoleExclusionSweepHook::new(
-                content_store.clone(),
-                notifying_li.clone(),
-                pid.clone(),
-                identity_hash,
-            ));
+            let exclusion_sweep_hook = Arc::new(
+                entity_role::RoleExclusionSweepHook::new(
+                    content_store.clone(),
+                    notifying_li.clone(),
+                    pid.clone(),
+                    identity_hash,
+                )
+                .with_pipeline(pipeline.clone()),
+            );
             emit_dispatcher.register_hook(exclusion_sweep_hook);
         }
 
@@ -2531,18 +2606,22 @@ impl PeerBuilder {
         // is present (§10), so the local store works out of the box.
         #[cfg(feature = "registry")]
         {
-            let resolution_log = Arc::new(entity_registry::ResolutionLog::new(
-                content_store.clone(),
-                notifying_li.clone(),
-                pid.clone(),
-                1024,
-            ));
+            let resolution_log = Arc::new(
+                entity_registry::ResolutionLog::new(
+                    content_store.clone(),
+                    notifying_li.clone(),
+                    pid.clone(),
+                    1024,
+                )
+                .with_pipeline(pipeline.clone()),
+            );
             let registry_handler = entity_registry::RegistryHandler::new(
                 content_store.clone(),
                 notifying_li.clone(),
                 pid.clone(),
                 resolution_log,
-            );
+            )
+            .with_pipeline(pipeline.clone());
             // The §2.2 live remote-read transport for `peer-issued` chain
             // entries. Wired unconditionally where it can be built: it costs
             // nothing until a chain entry is BOTH `peer-issued` and carries an
@@ -2571,11 +2650,14 @@ impl PeerBuilder {
                 ],
             )?;
 
-            let local_name_handler = Arc::new(entity_registry::LocalNameHandler::new(
-                content_store.clone(),
-                notifying_li.clone(),
-                pid.clone(),
-            ));
+            let local_name_handler = Arc::new(
+                entity_registry::LocalNameHandler::new(
+                    content_store.clone(),
+                    notifying_li.clone(),
+                    pid.clone(),
+                )
+                .with_pipeline(pipeline.clone()),
+            );
             handler_registry.register(local_name_handler);
             bootstrap_handler(
                 &content_store,
@@ -2597,12 +2679,15 @@ impl PeerBuilder {
             // arms it. The §6.9a owner-self-grant still lets the local operator
             // drive its own ops, including the §6a.9.2 arming pair. The injected
             // signer is K_registry (the peer's own identity).
-            let register_handler = Arc::new(entity_registry::RegisterRequestHandler::new(
-                content_store.clone(),
-                notifying_li.clone(),
-                pid.clone(),
-                keypair.clone_identity(),
-            ));
+            let register_handler = Arc::new(
+                entity_registry::RegisterRequestHandler::new(
+                    content_store.clone(),
+                    notifying_li.clone(),
+                    pid.clone(),
+                    keypair.clone_identity(),
+                )
+                .with_pipeline(pipeline.clone()),
+            );
             handler_registry.register(register_handler.clone());
             bootstrap_registered(
                 &content_store,
@@ -2630,12 +2715,15 @@ impl PeerBuilder {
             #[cfg(not(target_arch = "wasm32"))]
             backends.push(Arc::new(entity_discovery::MdnsBackend::new()));
 
-            let discovery_handler = Arc::new(entity_discovery::DiscoveryHandler::new(
-                content_store.clone(),
-                notifying_li.clone(),
-                pid.clone(),
-                backends,
-            ));
+            let discovery_handler = Arc::new(
+                entity_discovery::DiscoveryHandler::new(
+                    content_store.clone(),
+                    notifying_li.clone(),
+                    pid.clone(),
+                    backends,
+                )
+                .with_pipeline(pipeline.clone()),
+            );
             handler_registry.register(discovery_handler);
             bootstrap_handler(
                 &content_store,
@@ -2689,6 +2777,7 @@ impl PeerBuilder {
                     notifying_li.clone(),
                     pid.clone(),
                 )
+                .with_pipeline(pipeline.clone())
                 .with_forwarder(forwarder)
                 .with_inbox_relay_resolver(inbox_relay_resolver)
                 // §8.1 / §8.2 (v1.3) operator bounds. Both default-off; when
@@ -2801,6 +2890,8 @@ impl PeerBuilder {
             let iface_hash = content_store
                 .put(iface)
                 .map_err(|e| PeerError::BuildError(e.to_string()))?;
+            // step 5: boot binds through the synchronous write; `PeerBuilder::build` is a sync `pub fn`.
+            #[allow(clippy::disallowed_methods)]
             notifying_li.set(
                 &format!("/{}/system/handler/system/type/constraint", pid),
                 iface_hash,
@@ -2815,6 +2906,8 @@ impl PeerBuilder {
             let hh = content_store
                 .put(handler_ent)
                 .map_err(|e| PeerError::BuildError(e.to_string()))?;
+            // step 5: boot binds through the synchronous write; `PeerBuilder::build` is a sync `pub fn`.
+            #[allow(clippy::disallowed_methods)]
             notifying_li.set(&format!("/{}/system/type/constraint", pid), hh);
 
             let type_handler = Arc::new(entity_type_system::TypeHandler::new(
@@ -2855,7 +2948,7 @@ impl PeerBuilder {
             // gap that was blocking NamespaceScope serving-mode.
             let mut content_handler =
                 entity_content::SystemContentHandler::new(&pid, content_store.clone())
-                    .with_location_index(notifying_li.clone());
+                    .with_pipeline(pipeline.clone());
             if let Some(budget) = self.config.content_get_frame_budget {
                 content_handler = content_handler.with_frame_budget(budget);
             }
@@ -2890,6 +2983,8 @@ impl PeerBuilder {
             let iface_hash = content_store
                 .put(iface)
                 .map_err(|e| PeerError::BuildError(e.to_string()))?;
+            // step 5: boot binds through the synchronous write; `PeerBuilder::build` is a sync `pub fn`.
+            #[allow(clippy::disallowed_methods)]
             notifying_li.set(
                 &format!("/{}/system/handler/system/content", pid),
                 iface_hash,
@@ -2903,6 +2998,8 @@ impl PeerBuilder {
             let hh = content_store
                 .put(handler_ent)
                 .map_err(|e| PeerError::BuildError(e.to_string()))?;
+            // step 5: boot binds through the synchronous write; `PeerBuilder::build` is a sync `pub fn`.
+            #[allow(clippy::disallowed_methods)]
             notifying_li.set(&format!("/{}/system/content", pid), hh);
         }
 
@@ -2915,11 +3012,14 @@ impl PeerBuilder {
         // peer's tree-change broadcast.
         #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
         let local_files_handler = {
-            let h = Arc::new(entity_local_files::LocalFilesHandler::new(
-                pid.clone(),
-                content_store.clone(),
-                notifying_li.clone(),
-            ));
+            let h = Arc::new(
+                entity_local_files::LocalFilesHandler::new(
+                    pid.clone(),
+                    content_store.clone(),
+                    notifying_li.clone(),
+                )
+                .with_pipeline(pipeline.clone()),
+            );
             handler_registry.register(h.clone());
             bootstrap_handler(
                 &content_store,
@@ -2938,6 +3038,8 @@ impl PeerBuilder {
                 let hash = content_store
                     .put(entity)
                     .map_err(|e| PeerError::BuildError(e.to_string()))?;
+                // step 5: boot binds through the synchronous write; `PeerBuilder::build` is a sync `pub fn`.
+                #[allow(clippy::disallowed_methods)]
                 notifying_li.set(&qualified_path, hash);
             }
             // Rehydrate root mappings from configs already in the tree
@@ -3044,8 +3146,8 @@ impl PeerBuilder {
             identity_hash,
         ));
         // Register synchronous emit pathway hooks in spec order
-        // (SYSTEM-COMPOSITION §2.2). Query is already at position 1 via
-        // IndexingLocationIndex decorator. Hooks registered here are positions 2-6.
+        // (SYSTEM-COMPOSITION §2.2). Query is at position 1: `QueryIndexHook`,
+        // registered first. Hooks registered here are positions 2-6.
         #[cfg(feature = "clock")]
         emit_dispatcher.register_hook(clock_engine.clone());
         #[cfg(feature = "clock")]
@@ -3141,6 +3243,8 @@ impl PeerBuilder {
                             // it (§3.4.1a: the name is opaque), so an operator
                             // config for the same prefix coexists rather than
                             // being displaced.
+                            // step 5: boot binds through the synchronous write; `PeerBuilder::build` is a sync `pub fn`.
+                            #[allow(clippy::disallowed_methods)]
                             notifying_li.set(
                                 &format!("/{}/system/tree/tracking-config/publishedroot", pid),
                                 cfg_hash,
@@ -3338,6 +3442,9 @@ impl PeerPhase {
 /// `started_at` is set when the peer first reaches `Ready`; pass
 /// `None` to omit the field (`starting`/`draining` typically don't
 /// carry it). `last_phase_transition` is always set to "now".
+// step 5: boot writes through the synchronous write; called only from the synchronous
+// `PeerBuilder::build` (`pub`).
+#[allow(clippy::disallowed_methods)]
 fn write_peer_self_status(
     phase: PeerPhase,
     started_at: Option<u64>,
@@ -3406,6 +3513,9 @@ fn write_peer_self_status(
 /// **An advertised limit is a promise a relay can break** (§4.1), which is why
 /// publishing it discloses nothing new: §5.1's threat model already bounds an
 /// intermediary to drop-or-delay.
+// step 5: boot writes through the synchronous write; called only from the synchronous
+// `PeerBuilder::build` (`pub`).
+#[allow(clippy::disallowed_methods)]
 #[cfg(feature = "relay")]
 fn publish_relay_self_advertise(
     store: &Arc<dyn ContentStore>,
@@ -3520,6 +3630,9 @@ fn bootstrap_registered(
     )
 }
 
+// step 5: boot writes through the synchronous write; called only from the synchronous
+// `PeerBuilder::build` (`pub`).
+#[allow(clippy::disallowed_methods)]
 fn bootstrap_handler(
     store: &Arc<dyn ContentStore>,
     index: &Arc<dyn LocationIndex>,
@@ -3579,6 +3692,11 @@ fn bootstrap_handler(
 /// Class I — install-once. The entry carries no install-event data, but
 /// re-writing on every restart would churn a persistent content store; check
 /// the canonical path and skip if already bound (mirrors `create_handler_grant`).
+// step 5: boot reads and writes through the synchronous index; called only from the
+// synchronous `PeerBuilder::build` (`pub`). ⚠ The install-once probe fails OPEN on a
+// medium whose synchronous `get` answers *unbound* on a failed read: the seed entry
+// is written over the bound one (memory cannot fail; SQLite's `get` stops the process).
+#[allow(clippy::disallowed_methods)]
 fn write_seed_policy_entry(
     content_store: &Arc<dyn ContentStore>,
     location_index: &Arc<dyn LocationIndex>,
@@ -3617,7 +3735,7 @@ fn write_seed_policy_entry(
     Ok(())
 }
 
-// step 4: called only from the synchronous `PeerBuilder::build` (`pub`). A
+// step 5: called only from the synchronous `PeerBuilder::build` (`pub`). A
 // grant it cannot read is not re-recorded, and root trust then refuses it
 // (-K §5.5): the fail-closed direction.
 #[allow(clippy::disallowed_methods)]
@@ -6643,6 +6761,44 @@ mod tests {
             result.status, 200,
             "pure-functional handler with empty grants must dispatch (§S3)"
         );
+    }
+
+    /// ⛔ **K-59: an entity-native dispatch whose expression cannot be read is
+    /// `500 storage_error`**, through the dispatcher's real road. The
+    /// synchronous dispatch read the unreadable body as absent; its awaited
+    /// sibling existed with no production caller.
+    #[cfg(feature = "handlers")]
+    #[cfg(feature = "compute")]
+    #[tokio::test]
+    async fn an_entity_native_dispatch_over_an_unreadable_expression_is_a_storage_error() {
+        let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let peer = PeerBuilder::new()
+            .keypair(test_keypair())
+            .content_store(store.clone())
+            .build()
+            .unwrap();
+        register_compute_handler(&peer, "app/pure", entity_ecf::Value::Array(vec![])).await;
+        let empty = || {
+            entity_entity::Entity::new(
+                "primitive/null",
+                entity_ecf::to_ecf(&entity_ecf::Value::Null),
+            )
+            .unwrap()
+        };
+        let control = peer.execute("app/pure", "compute", empty()).await.unwrap();
+        assert_eq!(control.status, 200, "control");
+
+        let pid = peer.shared().peer_id.to_string();
+        #[allow(clippy::disallowed_methods)]
+        let expr = peer
+            .shared()
+            .location_index
+            .get(&format!("/{pid}/app/pure/expr"))
+            .expect("the expression is bound");
+        store.make_unreadable(expr);
+        let r = peer.execute("app/pure", "compute", empty()).await.unwrap();
+        let code = entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c);
+        assert_eq!((r.status, code.as_deref()), (500, Some("storage_error")));
     }
 
     /// Register on `system/*` is refused with `403 forbidden_pattern`.
@@ -14174,7 +14330,7 @@ mod tests {
         let expired = bind(marker(now_ms - 30 * 60 * 60 * 1000));
         let fresh = bind(marker(now_ms - 60 * 1000));
 
-        connection::maybe_collect_chain_error_markers(&shared);
+        connection::maybe_collect_chain_error_markers(&shared).await;
 
         assert!(
             shared.location_index.get(&expired).is_none(),
@@ -14189,7 +14345,7 @@ mod tests {
         // Throttled: the next denial in the same minute must not pay for
         // another scan of the tree.
         let expired_again = bind(marker(now_ms - 40 * 60 * 60 * 1000));
-        connection::maybe_collect_chain_error_markers(&shared);
+        connection::maybe_collect_chain_error_markers(&shared).await;
         assert!(
             shared.location_index.get(&expired_again).is_some(),
             "the sweep must be throttled off the dispatch path"

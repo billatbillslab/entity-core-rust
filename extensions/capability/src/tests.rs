@@ -3508,3 +3508,200 @@ async fn an_unreadable_restricting_policy_entry_is_a_storage_error_not_the_wider
         "nothing is minted on a failed read"
     );
 }
+
+// ---------------------------------------------------------------------------
+// PLAN-2026-11-18-a step 4: the write path can wait
+// ---------------------------------------------------------------------------
+
+// The double lives in a `#[cfg(test)]` module of its own: this file is
+// included only under `cfg(test)`, which a source scanner cannot see
+// (`every_location_index_states_its_waiting_reads.rs` reads a file's
+// production part as everything above its first `#[cfg(test)] mod`).
+#[cfg(test)]
+mod doubles_failsafter {
+    use super::*;
+
+    /// A medium whose waiting reads under `prefix` answer the first `allow`
+    /// reads there and fail every one after; synchronous reads and writes answer.
+    pub(super) struct FailsAfter {
+        pub(super) inner: MemoryLocationIndex,
+        pub(super) prefix: String,
+        pub(super) allow: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FailsAfter {
+        pub(super) fn refuses(&self, path: &str) -> bool {
+            use std::sync::atomic::Ordering;
+            if !path.starts_with(&self.prefix) && !self.prefix.starts_with(path) {
+                return false;
+            }
+            self.allow
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_err()
+        }
+        pub(super) fn refusal<'a, T: Send + 'a>() -> entity_store::IndexFuture<'a, T> {
+            entity_store::index_ready(Err(entity_store::StoreError::Internal(
+                "the index could not be read (a test double)".into(),
+            )))
+        }
+    }
+
+    impl LocationIndex for FailsAfter {
+        fn set(&self, path: &str, hash: Hash) {
+            self.inner.set(path, hash)
+        }
+        fn get(&self, path: &str) -> Option<Hash> {
+            self.inner.get(path)
+        }
+        fn has(&self, path: &str) -> bool {
+            self.inner.has(path)
+        }
+        fn remove(&self, path: &str) -> Option<Hash> {
+            self.inner.remove(path)
+        }
+        fn list(&self, prefix: &str) -> Vec<entity_store::LocationEntry> {
+            self.inner.list(prefix)
+        }
+        fn len_prefix(&self, prefix: &str) -> usize {
+            self.inner.len_prefix(prefix)
+        }
+        fn lookup<'a>(&'a self, path: &'a str) -> entity_store::IndexFuture<'a, Option<Hash>> {
+            if self.refuses(path) {
+                return Self::refusal();
+            }
+            self.inner.lookup(path)
+        }
+        fn probe<'a>(&'a self, path: &'a str) -> entity_store::IndexFuture<'a, bool> {
+            if self.refuses(path) {
+                return Self::refusal();
+            }
+            self.inner.probe(path)
+        }
+        fn scan<'a>(
+            &'a self,
+            prefix: &'a str,
+            after: Option<&'a str>,
+            limit: usize,
+        ) -> entity_store::IndexFuture<'a, entity_store::ScanPage> {
+            if self.refuses(prefix) {
+                return Self::refusal();
+            }
+            self.inner.scan(prefix, after, limit)
+        }
+    }
+}
+use doubles_failsafter::FailsAfter;
+
+/// [`make_handler`] over a dispatcher whose medium answers the first `allow`
+/// waiting reads under `/{pid}/{unreadable}` and fails the rest — so the
+/// pipeline refuses a bind there (it cannot read the binding it would
+/// replace) after the handler's own reads have been answered.
+fn handler_refusing_binds_under(
+    unreadable: &str,
+    allow: usize,
+) -> (
+    CapabilityHandler,
+    Keypair,
+    Hash,
+    String,
+    Arc<dyn LocationIndex>,
+) {
+    let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+    let kp = Keypair::generate();
+    let identity_entity = kp.peer_entity().unwrap();
+    let identity_hash = Hash::compute(entity_crypto::TYPE_PEER, &identity_entity.data);
+    let pid = kp.peer_id().as_str().to_string();
+    let medium: Arc<dyn LocationIndex> = Arc::new(FailsAfter {
+        inner: MemoryLocationIndex::new(),
+        prefix: format!("/{pid}/{unreadable}"),
+        allow: std::sync::atomic::AtomicUsize::new(allow),
+    });
+    let d = Arc::new(entity_store::NotifyingLocationIndex::new(
+        medium.clone(),
+        Arc::new(|_| {}),
+    ));
+    let handler = CapabilityHandler::new(
+        store,
+        d.clone(),
+        pid.clone(),
+        identity_hash,
+        identity_entity,
+        entity_crypto::IdentityKeypair::Ed25519(kp.clone_inner()),
+    )
+    .with_pipeline(d);
+    (handler, kp, identity_hash, pid, medium)
+}
+
+fn pair(r: &HandlerResult) -> (u32, Option<String>) {
+    (
+        r.status,
+        entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c),
+    )
+}
+
+/// ⛔ **Step 4 — a `revoke` whose marker did not bind revoked nothing, and
+/// says so** (S-7: the marker IS the revocation). The synchronous `set` had no
+/// answer, so a refused bind answered `200` and the marker as its result over
+/// a token still live. Now `(500, storage_error)`, nothing bound.
+#[tokio::test]
+async fn step4_a_revoke_whose_marker_does_not_bind_is_a_storage_error() {
+    let (handler, kp, identity_hash, pid, medium) =
+        // One read answered: `revoke`'s own check for an existing marker.
+        handler_refusing_binds_under("system/capability/revocations/", 1);
+    let target = Hash::compute("system/capability/token", b"some token");
+    let r = handler
+        .handle(&revoke_ctx(
+            target,
+            &pid,
+            identity_hash,
+            kp.peer_entity().unwrap(),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        pair(&r),
+        (500, Some("storage_error".into())),
+        "a marker that did not bind was answered as a revocation"
+    );
+    assert!(medium
+        .list(&format!("/{pid}/system/capability/revocations/"))
+        .is_empty());
+}
+
+/// ⛔ **Step 4 — a `configure` whose policy entry did not bind is the store's
+/// answer**, never `200` over a policy that is not in force.
+#[tokio::test]
+async fn step4_a_configure_whose_entry_does_not_bind_is_a_storage_error() {
+    let (handler, _kp, _identity_hash, pid, medium) =
+        handler_refusing_binds_under("system/capability/policy/", 0);
+    let peer_hex = "00".to_string() + &"ab".repeat(32);
+    let grants = vec![GrantEntry {
+        readable: true,
+        handlers: PathScope::new(vec!["system/tree".into()]),
+        resources: PathScope::new(vec![canonicalize("data/*", &pid)]),
+        operations: IdScope::new(vec!["get".into()]),
+        peers: None,
+        constraints: None,
+        allowances: None,
+    }];
+    let r = handler
+        .handle(&make_ctx(
+            "configure",
+            policy_entry_params(&peer_hex, &grants),
+            None,
+            caller_author_hash(),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        pair(&r),
+        (500, Some("storage_error".into())),
+        "an entry that did not bind was answered as configured"
+    );
+    assert!(medium
+        .get(&format!("/{pid}/system/capability/policy/{peer_hex}"))
+        .is_none());
+}

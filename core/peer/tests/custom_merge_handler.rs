@@ -4,6 +4,8 @@
 //! dispatcher; this one is the road a deployment takes — a compiled handler
 //! mounted on the peer, the owner's own `merge`, and the dispatcher's ceiling
 //! and resolution in between.
+// Rows build fixtures with the synchronous writes until step 5 deletes them
+#![allow(clippy::disallowed_methods)]
 
 use std::sync::Arc;
 

@@ -794,13 +794,18 @@ impl NetworkHandler {
     /// network`, minted at bootstrap from `internal_scope`). Prefer the
     /// dispatch context's value; fall back to the tree binding for
     /// contexts assembled without it.
-    fn handler_grant_hash(&self, ctx: &HandlerContext) -> Option<Hash> {
-        ctx.handler_grant_hash.or_else(|| {
-            self.location_index.get(&format!(
+    ///
+    /// ⛔ `Err` when the binding could not be read — never *not bound*.
+    async fn handler_grant_hash(&self, ctx: &HandlerContext) -> Result<Option<Hash>, StoreError> {
+        if let Some(hash) = ctx.handler_grant_hash {
+            return Ok(Some(hash));
+        }
+        self.location_index
+            .lookup(&format!(
                 "/{}/system/capability/grants/{}",
                 self.local_peer_id, HANDLER_PATTERN
             ))
-        })
+            .await
     }
 
     /// Current §3.13 status value for a maintained peer, if recorded.
@@ -1188,7 +1193,16 @@ impl NetworkHandler {
         // subscriptions must not accumulate).
         let graph_needed = !session.state.lock().unwrap().graph_installed;
         if graph_needed {
-            let Some(grant_hash) = self.handler_grant_hash(ctx) else {
+            let grant_hash = match self.handler_grant_hash(ctx).await {
+                Ok(grant_hash) => grant_hash,
+                Err(e) => {
+                    return Ok(entity_handler::store_refusal_result(
+                        &e,
+                        "maintain-peer: the handler grant binding could not be read",
+                    ))
+                }
+            };
+            let Some(grant_hash) = grant_hash else {
                 return Ok(error_result(
                     STATUS_INTERNAL_ERROR,
                     "internal_error",
@@ -1196,12 +1210,18 @@ impl NetworkHandler {
                 ));
             };
             if reconnect_enabled {
-                if let Err(e) = self.install_reconnect_continuations(&session, grant_hash) {
+                if let Err(e) = self
+                    .install_reconnect_continuations(&session, grant_hash)
+                    .await
+                {
                     return Ok(error_result(STATUS_INTERNAL_ERROR, "storage_error", &e));
                 }
             }
             if resubscribe_enabled {
-                if let Err(e) = self.install_resubscribe_continuation(&session, grant_hash) {
+                if let Err(e) = self
+                    .install_resubscribe_continuation(&session, grant_hash)
+                    .await
+                {
                     return Ok(error_result(STATUS_INTERNAL_ERROR, "storage_error", &e));
                 }
             }
@@ -1476,19 +1496,21 @@ impl NetworkHandler {
     /// the lifecycle subscription's delivery target) and the one-shot
     /// backoff continuation (managed-namespace resident — advanced only by
     /// the handler's delayed self-advance, never via `system/inbox/*`).
-    fn install_reconnect_continuations(
+    async fn install_reconnect_continuations(
         &self,
         session: &Arc<Session>,
         grant_hash: Hash,
     ) -> Result<(), String> {
-        let st = session.state.lock().unwrap();
         let peer_id = session.peer_id.clone();
         let mut reconnect_fields = vec![(entity_ecf::text("peer_id"), entity_ecf::text(&peer_id))];
-        if let Some(addr) = &st.params.address {
-            reconnect_fields.push((entity_ecf::text("address"), entity_ecf::text(addr)));
-        }
-        let raw = st.params.raw.clone();
-        drop(st);
+        // The guard ends with this block: the binds below are awaited.
+        let raw = {
+            let st = session.state.lock().unwrap();
+            if let Some(addr) = &st.params.address {
+                reconnect_fields.push((entity_ecf::text("address"), entity_ecf::text(addr)));
+            }
+            st.params.raw.clone()
+        };
         let reconnect_params = entity_ecf::to_ecf(&entity_ecf::Value::Map(reconnect_fields));
 
         // Standing on-disconnect trigger (result_field null, remaining null),
@@ -1515,7 +1537,8 @@ impl NetworkHandler {
             reconnect_params,
             Some((backoff_path.as_str(), "advance")),
             grant_hash,
-        )?;
+        )
+        .await?;
         // Standing backoff resident re-EXECUTing maintain-peer with the
         // session's original request bytes (arch ruling 1).
         //
@@ -1537,11 +1560,12 @@ impl NetworkHandler {
             None,
             grant_hash,
         )
+        .await
     }
 
     /// Writes the standing on-reconnect continuation dispatching the
     /// internal restore-subscriptions operation (§4.1 step 3 / §7).
-    fn install_resubscribe_continuation(
+    async fn install_resubscribe_continuation(
         &self,
         session: &Arc<Session>,
         grant_hash: Hash,
@@ -1559,6 +1583,7 @@ impl NetworkHandler {
             None,
             grant_hash,
         )
+        .await
     }
 
     /// Stores a `system/continuation` entity and binds it at `path` via a
@@ -1569,7 +1594,7 @@ impl NetworkHandler {
     /// execution count: there is no longer a caller that wants one, and a
     /// one-shot cannot survive this graph anyway (the re-install lands inside
     /// the dispatch while the advance's consume runs after it).
-    fn bind_continuation(
+    async fn bind_continuation(
         &self,
         session: &Session,
         path: &str,
@@ -1626,8 +1651,8 @@ impl NetworkHandler {
             operation: Some("maintain-peer".to_string()),
             ..Default::default()
         };
-        self.location_index.set_with_context(path, hash, bind_ctx);
-        Ok(())
+        let cascade = self.location_index.set_async(path, hash, bind_ctx).await;
+        entity_handler::refused_as_store_error(&cascade, path).map_err(|e| e.to_string())
     }
 
     /// Creates one lifecycle subscription on the remote's status path
@@ -1733,7 +1758,11 @@ impl NetworkHandler {
         session: &Arc<Session>,
         link: &Arc<dyn PeerLink>,
     ) -> Result<(), String> {
-        let Some(grant_hash) = self.handler_grant_hash(ctx) else {
+        let Some(grant_hash) = self
+            .handler_grant_hash(ctx)
+            .await
+            .map_err(|e| format!("the network handler grant binding could not be read: {e}"))?
+        else {
             return Err("network handler grant not bound".to_string());
         };
         let raw = session.state.lock().unwrap().params.raw.clone();
@@ -1748,7 +1777,8 @@ impl NetworkHandler {
             raw,
             None,
             grant_hash,
-        )?;
+        )
+        .await?;
         self.schedule_backoff_advance(session, link).await;
         Ok(())
     }
@@ -1966,10 +1996,38 @@ impl NetworkHandler {
         // managed-namespace backoff resident. Real tree deletion (the §4.2
         // pseudocode's `put null`); deletion markers are the tree layer's
         // concern.
+        //
+        // ⛔ A prefix that cannot be listed, or a removal the pipeline refused,
+        // is not a clean release: the rest of the teardown still runs (the
+        // session is already gone), and the answer is the failure's own pair,
+        // never a `release-result` whose `cleaned_up` reads as complete.
         let mut cleaned_up: Vec<String> = Vec::new();
+        let mut refused: Option<HandlerResult> = None;
         for prefix in [self.inbox_prefix(&peer_id), self.managed_prefix(&peer_id)] {
-            for entry in self.location_index.list(&prefix) {
-                if self.location_index.remove(&entry.path).is_some() {
+            let entries = match entity_store::scan_all(self.location_index.as_ref(), &prefix).await
+            {
+                Ok(entries) => entries,
+                Err(e) => {
+                    refused.get_or_insert_with(|| {
+                        entity_handler::store_refusal_result(
+                            &e,
+                            "release-peer: the lifecycle residents could not be listed",
+                        )
+                    });
+                    continue;
+                }
+            };
+            for entry in entries {
+                let (removed, cascade) = self
+                    .location_index
+                    .remove_async(&entry.path, ExecutionContext::default())
+                    .await;
+                if let Some(refusal) = entity_handler::write_refusal_result(
+                    &cascade,
+                    "release-peer: a lifecycle resident's removal",
+                ) {
+                    refused.get_or_insert(refusal);
+                } else if removed.is_some() {
                     cleaned_up.push(entry.path.clone());
                 }
             }
@@ -2001,6 +2059,9 @@ impl NetworkHandler {
                 // value standing.
                 link.write_released(&peer_id, &hash);
             }
+        }
+        if let Some(refused) = refused {
+            return Ok(refused);
         }
 
         let result_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
@@ -2523,6 +2584,8 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    // Rows build fixtures with the synchronous writes until step 5 deletes them.
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_store::LocationIndex;
 
@@ -3758,6 +3821,228 @@ mod tests {
             (r.status, code.as_deref()),
             (500, Some("storage_error")),
             "an unreadable subscription was left out of the report"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // Step 4 (PLAN-2026-11-18-a): the awaited writes and the waiting reads,
+    // through the handler's real entry point.
+    // -----------------------------------------------------------------
+
+    /// A link that connects every peer and counts the self-executes (the
+    /// lifecycle subscribes) the handler makes after the graph.
+    struct ConnectsLink {
+        executes: Mutex<usize>,
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+    impl PeerLink for ConnectsLink {
+        async fn probe_address(&self, _address: &str) -> bool {
+            false
+        }
+        async fn ensure_connected(
+            &self,
+            peer_id: &str,
+            _address: Option<&str>,
+        ) -> Result<ConnectedPeer, String> {
+            Ok(ConnectedPeer {
+                peer_id: peer_id.to_string(),
+                identity_hash: Hash::compute("t", peer_id.as_bytes()),
+            })
+        }
+        fn evict(&self, _peer_id: &str) {}
+        fn is_connected(&self, _peer_id: &str) -> bool {
+            true
+        }
+        fn identity_hash_of(&self, _peer_id: &str) -> Option<Hash> {
+            None
+        }
+        async fn self_execute(
+            &self,
+            _uri: &str,
+            _operation: &str,
+            _params: Entity,
+            _opts: ExecuteOptions,
+        ) -> Result<HandlerResult, HandlerError> {
+            *self.executes.lock().unwrap() += 1;
+            Err(HandlerError::Internal("not served by this double".into()))
+        }
+        fn mint_deliver_token(
+            &self,
+            _deliver_uri: &str,
+        ) -> Result<(Entity, Entity, Entity), String> {
+            Err("not served by this double".into())
+        }
+        fn write_released(&self, _peer_id: &str, _identity_hash: &Hash) {}
+        fn write_retry_exhausted(&self, _p: &str, _i: &Hash, _f: u64) {}
+        fn mark_connection_closed(&self, _identity_hash: &Hash) {}
+        fn schedule(&self, _delay_ms: u64, _task: ScheduledTask) {}
+    }
+
+    fn real_peer() -> String {
+        entity_crypto::Keypair::generate().peer_id().to_string()
+    }
+
+    /// A handler over a real dispatcher whose inner index is `inner`.
+    fn piped_handler(
+        inner: Arc<dyn LocationIndex>,
+        local: &str,
+    ) -> (Arc<NetworkHandler>, Arc<ConnectsLink>) {
+        let pipeline = Arc::new(entity_store::NotifyingLocationIndex::new(
+            inner,
+            Arc::new(|_| {}),
+        ));
+        let h = Arc::new(NetworkHandler::new(
+            Arc::new(entity_store::MemoryContentStore::new()),
+            pipeline,
+            local.to_string(),
+        ));
+        let link = Arc::new(ConnectsLink {
+            executes: Mutex::new(0),
+        });
+        h.bind(link.clone());
+        (h, link)
+    }
+
+    fn op_ctx(operation: &str, params: Entity, grant: Option<Hash>) -> HandlerContext {
+        let execute = Entity::new("system/protocol/execute", vec![0xa0]).unwrap();
+        let mut b = entity_handler::HandlerContext::builder(execute, params)
+            .pattern(HANDLER_PATTERN)
+            .operation(operation);
+        if let Some(g) = grant {
+            b = b.handler_grant_hash(g);
+        }
+        b.build()
+    }
+
+    fn maintain_params(peer: &str) -> Entity {
+        Entity::new(
+            TYPE_MAINTAIN_REQUEST,
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
+                entity_ecf::text("peer_id"),
+                entity_ecf::text(peer),
+            )])),
+        )
+        .unwrap()
+    }
+
+    fn release_params(peer: &str) -> Entity {
+        Entity::new(
+            TYPE_RELEASE_REQUEST,
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                (entity_ecf::text("peer_id"), entity_ecf::text(peer)),
+                (entity_ecf::text("reason"), entity_ecf::text("idle")),
+            ])),
+        )
+        .unwrap()
+    }
+
+    fn pair(r: &HandlerResult) -> (u32, Option<String>) {
+        (r.status, decode_text_field(&r.result.data, "code"))
+    }
+
+    /// ⛔ **An unreadable handler-grant binding is a storage error, not "not
+    /// bound"**: `(500, storage_error)`, where `get` answered `None` and
+    /// maintain-peer refused `(500, internal_error)` naming the wrong cause.
+    ///
+    /// **Mutation:** in `handler_grant_hash`, answer the lookup's `Err` as
+    /// `Ok(None)`; the pair becomes `internal_error` and this goes red.
+    #[tokio::test]
+    async fn an_unreadable_handler_grant_binding_is_500_storage_error() {
+        let local = real_peer();
+        let (h, _) = piped_handler(
+            Arc::new(entity_store::testing::UnreadableUnder::new(format!(
+                "/{local}/system/capability/grants/"
+            ))),
+            &local,
+        );
+        let out = h
+            .handle(&op_ctx(
+                "maintain-peer",
+                maintain_params(&real_peer()),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(pair(&out), (500, Some("storage_error".to_string())));
+    }
+
+    /// ⛔ **A continuation whose binding does not land is not an installed
+    /// graph.** The index under the inbox residents cannot be read, so the
+    /// pipeline refuses the write: maintain-peer answers `(500,
+    /// storage_error)` and subscribes nothing. The synchronous write
+    /// discarded the refusal, so the handler went on to subscribe a
+    /// lifecycle whose continuation was never bound.
+    ///
+    /// **Mutation:** in `bind_continuation`, answer `Ok(())` whatever the
+    /// cascade says; the handler goes on to subscribe and this goes red.
+    #[tokio::test]
+    async fn a_refused_continuation_bind_is_500_storage_error_and_subscribes_nothing() {
+        let local = real_peer();
+        let remote = real_peer();
+        let (h, link) = piped_handler(
+            Arc::new(entity_store::testing::UnreadableUnder::new(format!(
+                "/{local}/system/inbox/network/"
+            ))),
+            &local,
+        );
+        let out = h
+            .handle(&op_ctx(
+                "maintain-peer",
+                maintain_params(&remote),
+                Some(Hash::compute("t", b"grant")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(pair(&out), (500, Some("storage_error".to_string())));
+        assert_eq!(
+            *link.executes.lock().unwrap(),
+            0,
+            "subscribed over an unbound graph"
+        );
+    }
+
+    /// ⛔ **A release whose residents cannot be listed is not a clean
+    /// release**: `(500, storage_error)`, where `list` answered empty and the
+    /// release reported `cleaned_up: []` with the residents still bound.
+    ///
+    /// **Mutation:** answer the `scan_all` failure with an empty listing
+    /// (`Err(_) => Vec::new()`); the release answers `200` and this goes red.
+    #[tokio::test]
+    async fn a_release_whose_residents_cannot_be_listed_is_500_storage_error() {
+        let local = real_peer();
+        let remote = real_peer();
+        let (h, _) = piped_handler(
+            Arc::new(entity_store::testing::UnreadableUnder::new(format!(
+                "/{local}/system/network/peers/"
+            ))),
+            &local,
+        );
+        let out = h
+            .handle(&op_ctx("release-peer", release_params(&remote), None))
+            .await
+            .unwrap();
+        assert_eq!(pair(&out), (500, Some("storage_error".to_string())));
+    }
+
+    /// A release removes the residents through the pipeline and names them.
+    #[tokio::test]
+    async fn a_release_removes_the_residents_through_the_pipeline() {
+        let local = real_peer();
+        let remote = real_peer();
+        let index = Arc::new(entity_store::MemoryLocationIndex::new());
+        let (h, _) = piped_handler(index.clone(), &local);
+        let resident = format!("/{local}/system/network/peers/{remote}/on-reconnect-backoff");
+        index.set(&resident, Hash::compute("t", b"resident"));
+        let out = h
+            .handle(&op_ctx("release-peer", release_params(&remote), None))
+            .await
+            .unwrap();
+        assert_eq!(out.status, STATUS_OK, "{:?}", pair(&out));
+        assert!(
+            index.get(&resident).is_none(),
+            "the resident is still bound"
         );
     }
 }

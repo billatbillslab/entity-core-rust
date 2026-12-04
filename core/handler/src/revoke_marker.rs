@@ -33,7 +33,7 @@
 use entity_ecf::{text, to_ecf, uinteger, Value};
 use entity_entity::Entity;
 use entity_hash::{revocation_marker_path, Hash};
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::{ContentStore, EmitContext, LocationIndex, StoreError, WritePipeline};
 
 /// `system/capability/revocation`.
 pub const TYPE_REVOCATION: &str = "system/capability/revocation";
@@ -61,6 +61,8 @@ pub const TYPE_REVOCATION: &str = "system/capability/revocation";
 /// path that re-wrote the marker would be refused `403 permission_denied` —
 /// about a token that is, in fact, revoked. A sweep that runs twice (an
 /// exclude after an unassign) hits exactly that.
+// step 5 deletes: a synchronous helper kept for other crates' synchronous callers; the awaited sibling is `write_revocation_marker_async`.
+#[allow(clippy::disallowed_methods)]
 pub fn write_revocation_marker(
     local_peer_id: &str,
     token: &Hash,
@@ -74,7 +76,52 @@ pub fn write_revocation_marker(
     if location_index.get(&path).is_some() {
         return true;
     }
+    let Some(entity) = revocation_marker(token, revoked_by, expires_at, revoked_at_ms) else {
+        return false;
+    };
+    let Ok(hash) = content_store.put(entity) else {
+        return false;
+    };
+    location_index.set(&path, hash);
+    true
+}
 
+/// [`write_revocation_marker`] through the awaited write (PLAN-2026-11-18-a
+/// step 4). Idempotent as it is. **`Err` is a marker that may not be written**:
+/// the existing one could not be read, the store refused the entity, or the
+/// pipeline refused the bind — and a revocation that wrote no marker revoked
+/// nothing (S-7), so the caller reports it, never treats it as done.
+pub async fn write_revocation_marker_async(
+    local_peer_id: &str,
+    token: &Hash,
+    revoked_by: Hash,
+    expires_at: Option<u64>,
+    revoked_at_ms: u64,
+    content_store: &dyn ContentStore,
+    pipeline: &dyn WritePipeline,
+) -> Result<(), StoreError> {
+    let path = revocation_marker_path(local_peer_id, token);
+    if pipeline.lookup(&path).await?.is_some() {
+        return Ok(());
+    }
+    let entity =
+        revocation_marker(token, revoked_by, expires_at, revoked_at_ms).ok_or_else(|| {
+            StoreError::Internal(format!("revocation marker for {token}: not encodable"))
+        })?;
+    let hash = content_store.put(entity)?;
+    let cascade = pipeline
+        .set_async(&path, hash, EmitContext::default())
+        .await;
+    crate::refused_as_store_error(&cascade, &path)
+}
+
+/// The marker entity: one statement of its fields for both writes.
+fn revocation_marker(
+    token: &Hash,
+    revoked_by: Hash,
+    expires_at: Option<u64>,
+    revoked_at_ms: u64,
+) -> Option<Entity> {
     let mut fields = vec![
         (text("token"), Value::Bytes(token.to_bytes().to_vec())),
         (text("revoked_at"), uinteger(revoked_at_ms)),
@@ -86,14 +133,7 @@ pub fn write_revocation_marker(
     if let Some(exp) = expires_at {
         fields.push((text("expires_at"), uinteger(exp)));
     }
-    let Ok(entity) = Entity::new(TYPE_REVOCATION, to_ecf(&Value::Map(fields))) else {
-        return false;
-    };
-    let Ok(hash) = content_store.put(entity) else {
-        return false;
-    };
-    location_index.set(&path, hash);
-    true
+    Entity::new(TYPE_REVOCATION, to_ecf(&Value::Map(fields))).ok()
 }
 
 /// The earliest `expires_at` on `token`'s chain, resolving from the store.

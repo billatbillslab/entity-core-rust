@@ -23,7 +23,9 @@ use entity_capability::CapabilityToken;
 use entity_entity::Entity;
 use entity_handler::HandlerError;
 use entity_hash::Hash;
-use entity_store::{ChangeType, ContentStore, ExecutionContext, SyncTreeHook, TreeChangeEvent};
+use entity_store::{
+    ChangeType, ContentStore, ExecutionContext, PipelineFuture, SyncTreeHook, TreeChangeEvent,
+};
 
 // Platform-aware task spawning: tokio::spawn on native, wasm_bindgen_futures::spawn_local on WASM.
 // On native, the start() method uses tokio::spawn directly for JoinHandle return type,
@@ -293,6 +295,12 @@ impl Engine {
     }
 
     /// The retention set this engine (and its handler) retains into.
+    /// The pipeline the engine writes through — the peer's own, so the
+    /// handler's writes run every Phase-1 consumer.
+    pub(crate) fn pipeline(&self) -> &Arc<dyn entity_store::WritePipeline> {
+        &self.location_index
+    }
+
     pub fn retentions(&self) -> &Arc<entity_store::Retentions> {
         &self.retentions
     }
@@ -358,28 +366,99 @@ impl Engine {
     /// path_index entry is append-only, so subsequent rebuilds would
     /// duplicate. This method is intended to be called once per build,
     /// before any runtime `register()` calls.
-    // step 4: called once from the synchronous peer builder (`core/peer`). A
-    // subscription whose body fails to read is skipped here, so its
-    // notifications drop until this read can wait and refuse the boot.
+    // step 5 deletes: called once from the synchronous peer builder
+    // (`core/peer` `PeerBuilder::build`). ⚠ FAILS OPEN: a subscription whose
+    // body fails to read is skipped here (logged), so its notifications drop.
+    // [`Self::load_async`] refuses instead; the builder moves to it.
     #[allow(clippy::disallowed_methods)]
     pub fn load(&self) {
-        let prefix = format!("/{}/system/subscription/", self.local_peer_id);
+        let prefix = self.subscription_prefix();
         let mut loaded = 0usize;
         for entry in self.location_index.list(&prefix) {
             let Some(entity) = self.content_store.get(&entry.hash) else {
+                tracing::error!(
+                    path = %entry.path,
+                    "subscription engine: a bound subscription could not be read; skipped"
+                );
                 continue;
             };
-            let Some(sub) = crate::decode_subscription_entity(&entity) else {
-                continue;
-            };
-            self.register(sub);
-            loaded += 1;
+            loaded += self.register_stored(&entity);
         }
         tracing::debug!(
             local_peer_id = %self.local_peer_id,
             loaded,
             "subscription engine routing index rebuilt from tree"
         );
+    }
+
+    /// [`Self::load`] through the reads that wait and fail: the routing index
+    /// rebuilt from the bound subscriptions, and how many it registered.
+    ///
+    /// ⛔ **A subscription this peer could not READ refuses the load (`Err`),
+    /// and NOTHING is registered** — never a subscription skipped, whose
+    /// notifications then drop in silence while every other one works. A
+    /// failed read is not absence (§6.7.6): the caller refuses the boot
+    /// rather than start a peer that has silently forgotten subscriptions.
+    /// A bound subscription whose body is not held (`Ok(None)`) or does not
+    /// decode is not one, and is skipped, as before.
+    pub async fn load_async(&self) -> Result<usize, entity_store::StoreError> {
+        let prefix = self.subscription_prefix();
+        let entries = entity_store::scan_all(self.location_index.as_ref(), &prefix).await?;
+        let mut stored = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if let Some(entity) = self.content_store.load(&entry.hash).await? {
+                stored.push(entity);
+            }
+        }
+        let loaded = stored.iter().map(|e| self.register_stored(e)).sum();
+        tracing::debug!(
+            local_peer_id = %self.local_peer_id,
+            loaded,
+            "subscription engine routing index rebuilt from tree"
+        );
+        Ok(loaded)
+    }
+
+    /// [`Self::load_async`] for a synchronous boot (`PeerBuilder::build`): the
+    /// same rule, read synchronously. A bound subscription the store HOLDS and
+    /// cannot read refuses the load and registers nothing; one it does not
+    /// hold is skipped. ⚠ "Held and unreadable" is `has` true and `get` none,
+    /// which is exact for a body kept in memory — a subscription is small —
+    /// and is the attestation index's `try_load` rule. Step 5 deletes it with
+    /// the synchronous read, when the boot can wait.
+    // step 5 deletes: the synchronous boot's form.
+    #[allow(clippy::disallowed_methods)]
+    pub fn try_load(&self) -> Result<usize, entity_store::StoreError> {
+        let prefix = self.subscription_prefix();
+        let mut stored = Vec::new();
+        for entry in self.location_index.list(&prefix) {
+            match self.content_store.get(&entry.hash) {
+                Some(entity) => stored.push(entity),
+                None if self.content_store.has(&entry.hash) => {
+                    return Err(entity_store::StoreError::Internal(format!(
+                        "the subscription at {} is held and could not be read",
+                        entry.path
+                    )))
+                }
+                None => {}
+            }
+        }
+        Ok(stored.iter().map(|e| self.register_stored(e)).sum())
+    }
+
+    fn subscription_prefix(&self) -> String {
+        format!("/{}/system/subscription/", self.local_peer_id)
+    }
+
+    /// Register a stored subscription entity: 1 when it decodes, else 0.
+    fn register_stored(&self, entity: &Entity) -> usize {
+        match crate::decode_subscription_entity(entity) {
+            Some(sub) => {
+                self.register(sub);
+                1
+            }
+            None => 0,
+        }
     }
 
     /// Register a subscription in the engine.
@@ -511,25 +590,295 @@ impl Engine {
 const CASCADE_DEPTH_SUBSCRIPTION_SUPPRESS: u32 = 8;
 
 impl SyncTreeHook for Engine {
-    // step 4: a `SyncTreeHook` runs inside the synchronous bind and cannot
-    // wait. A deliver_token that fails to read is the §4.7 capability
-    // rejection (a lost marker, the subscription ended); a payload that fails
-    // to read is delivered hash-only, as a resolution miss is (§2.2).
+    // step 5 deletes: the synchronous form, for the synchronous write road.
+    // ⚠ Its reads cannot fail: a deliver_token that fails to read is the
+    // §4.7 capability rejection there (a lost marker, the subscription
+    // ended); the awaited form halts instead.
     #[allow(clippy::disallowed_methods)]
     fn on_tree_change(
         &self,
         event: &TreeChangeEvent,
         ctx: &mut ExecutionContext,
     ) -> Result<(), entity_store::CascadeHalt> {
-        if ctx.cascade_depth >= CASCADE_DEPTH_SUBSCRIPTION_SUPPRESS {
+        let Some((event_name, matched)) = self.matched(event, ctx) else {
             return Ok(());
+        };
+        let attribution = sync_attribution(ctx);
+        let mut to_terminate = Vec::new();
+        for m in matched {
+            let outcome = match m {
+                Matched::Marker(marker) => Outcome::Marker(marker),
+                Matched::Deliver(sub) => {
+                    let token = self.content_store.get(&sub.deliver_token);
+                    let payload = payload_hash(&sub, event).and_then(|h| {
+                        let found = self.content_store.get(&h);
+                        if found.is_none() {
+                            payload_miss(&sub, event, &h, None);
+                        }
+                        found.map(|e| (h, e))
+                    });
+                    self.decide(event, event_name, ctx, sub, token, payload)
+                }
+            };
+            match outcome {
+                Outcome::Marker(marker) => {
+                    crate::chain_error::write_lost_error_marker(
+                        &self.content_store,
+                        &self.location_index,
+                        &self.local_peer_id,
+                        ctx.chain_id.as_deref().unwrap_or(""),
+                        &marker.subscription_id,
+                        &marker.deliver_uri,
+                        marker.reason,
+                        marker.status,
+                        crate::chain_error::capture_failure_timestamp_ms(),
+                        &attribution,
+                    );
+                    if marker.terminate {
+                        to_terminate.push(marker.subscription_id);
+                    }
+                }
+                Outcome::Queue(queued) => self.queue(*queued),
+                Outcome::Skip => {}
+            }
+        }
+        // Terminate subscriptions outside the matching loop (avoids lock contention).
+        for id in to_terminate {
+            self.terminate_subscription(&id);
+        }
+        Ok(())
+    }
+
+    /// ⛔ **A deliver_token this peer could not READ halts the notifier `500
+    /// storage_error`; it is never the §4.7 capability rejection.** Read as
+    /// missing, the token's failed read bound a `capability_denied` marker
+    /// and TERMINATED the subscription — a destructive act on a precondition
+    /// that was never established (§6.7.6). Every read is taken before any
+    /// write, so a halt leaves the subscriptions, their markers and their
+    /// deliveries as they were; the binding that fired it stays.
+    ///
+    /// A payload that fails to read is delivered hash-only, as a resolution
+    /// miss is: §2.2 makes `include_payload` best-effort (*never fail-stop*),
+    /// and the receiver may fall back to a `get`.
+    fn on_tree_change_async<'a>(
+        &'a self,
+        event: &'a TreeChangeEvent,
+        ctx: &'a mut ExecutionContext,
+    ) -> PipelineFuture<'a, Result<(), entity_store::CascadeHalt>> {
+        Box::pin(async move {
+            let Some((event_name, matched)) = self.matched(event, ctx) else {
+                return Ok(());
+            };
+            // Every read first, so a failed one halts before anything is written.
+            let mut read = Vec::with_capacity(matched.len());
+            for m in matched {
+                read.push(match m {
+                    Matched::Marker(marker) => Read::Marker(marker),
+                    Matched::Deliver(sub) => {
+                        let token =
+                            self.content_store
+                                .load(&sub.deliver_token)
+                                .await
+                                .map_err(|e| {
+                                    storage_halt(
+                                        &e,
+                                        &format!(
+                                            "the deliver_token of {} could not be read",
+                                            sub.subscription_id
+                                        ),
+                                    )
+                                })?;
+                        let payload = match payload_hash(&sub, event) {
+                            None => None,
+                            Some(h) => match self.content_store.load(&h).await {
+                                Ok(Some(e)) => Some((h, e)),
+                                Ok(None) => {
+                                    payload_miss(&sub, event, &h, None);
+                                    None
+                                }
+                                Err(e) => {
+                                    payload_miss(&sub, event, &h, Some(&e));
+                                    None
+                                }
+                            },
+                        };
+                        Read::Deliver(sub, token, payload)
+                    }
+                });
+            }
+            let attribution = sync_attribution(ctx);
+            let mut to_terminate = Vec::new();
+            for r in read {
+                let outcome = match r {
+                    Read::Marker(marker) => Outcome::Marker(marker),
+                    Read::Deliver(sub, token, payload) => {
+                        self.decide(event, event_name, ctx, sub, token, payload)
+                    }
+                };
+                match outcome {
+                    Outcome::Marker(marker) => {
+                        crate::chain_error::write_lost_error_marker_async(
+                            self.content_store.as_ref(),
+                            self.location_index.as_ref(),
+                            &self.local_peer_id,
+                            ctx.chain_id.as_deref().unwrap_or(""),
+                            &marker.subscription_id,
+                            &marker.deliver_uri,
+                            marker.reason,
+                            marker.status,
+                            crate::chain_error::capture_failure_timestamp_ms(),
+                            &attribution,
+                        )
+                        .await
+                        .map_err(|e| storage_halt(&e, "a §4.7 lost marker did not land"))?;
+                        if marker.terminate {
+                            to_terminate.push(marker.subscription_id);
+                        }
+                    }
+                    Outcome::Queue(queued) => self.queue(*queued),
+                    Outcome::Skip => {}
+                }
+            }
+            for id in to_terminate {
+                self.terminate_subscription_async(&id)
+                    .await
+                    .map_err(|e| storage_halt(&e, &format!("{id} could not be ended")))?;
+            }
+            Ok(())
+        })
+    }
+
+    fn name(&self) -> &str {
+        NOTIFIER
+    }
+
+    fn handler_pattern(&self) -> &str {
+        "system/subscription"
+    }
+}
+
+/// The notifier's consumer name (§4.4), on every halt it reports.
+const NOTIFIER: &str = "subscription/notifier";
+
+/// A store failure inside the notifier: an ERRORED halt, so the write that
+/// fired it answers `207` naming this consumer, never `Ok`.
+fn storage_halt(e: &entity_store::StoreError, what: &str) -> entity_store::CascadeHalt {
+    let (status, code) = entity_handler::store_refusal(e);
+    entity_store::CascadeHalt {
+        consumer_name: NOTIFIER.to_string(),
+        error_code: status,
+        wire_code: code.to_string(),
+        error_message: format!("{what}: {e}"),
+        is_error: true,
+    }
+}
+
+/// W6 attribution shared by every §4.7 marker the notifier binds (ruling
+/// 18). These fire inside the hook with the triggering caller's context still
+/// in hand; the delivery worker captures the same fields into `DeliveryWork`.
+fn sync_attribution(ctx: &ExecutionContext) -> crate::chain_error::MarkerAttribution {
+    crate::chain_error::MarkerAttribution {
+        author: ctx.author,
+        caller_capability: ctx.caller_capability,
+        request_id: ctx.request_id.clone(),
+        operation: "notify",
+    }
+}
+
+/// The changed entity a subscription that opted into `include_payload`
+/// bundles (§2.2 v3.14): the direct entity at the new hash only; a remove
+/// bundles nothing.
+fn payload_hash(sub: &SubscriptionData, event: &TreeChangeEvent) -> Option<Hash> {
+    if sub.include_payload {
+        event.new_hash
+    } else {
+        None
+    }
+}
+
+fn payload_miss(
+    sub: &SubscriptionData,
+    event: &TreeChangeEvent,
+    hash: &Hash,
+    failed: Option<&entity_store::StoreError>,
+) {
+    match failed {
+        None => tracing::debug!(
+            subscription_id = %sub.subscription_id,
+            path = %event.path,
+            hash = %hash,
+            "include_payload: source-side resolution miss — \
+             delivering hash-only (EXTENSION-SUBSCRIPTION v3.14 §2.2)"
+        ),
+        Some(e) => tracing::warn!(
+            subscription_id = %sub.subscription_id,
+            path = %event.path,
+            hash = %hash,
+            error = %e,
+            "include_payload: the changed entity could not be read — \
+             delivering hash-only (EXTENSION-SUBSCRIPTION v3.14 §2.2)"
+        ),
+    }
+}
+
+/// A §4.7 lost marker the notifier binds, and whether the subscription ends.
+struct LostMarker {
+    subscription_id: String,
+    deliver_uri: String,
+    reason: &'static str,
+    status: u32,
+    terminate: bool,
+}
+
+/// What the notifier decided for one matched subscription before any read.
+// Transient, one per matched subscription, never stored: boxing buys nothing.
+#[allow(clippy::large_enum_variant)]
+enum Matched {
+    /// Limit suppression (§4.6): a marker, nothing read.
+    Marker(LostMarker),
+    /// A delivery, pending the deliver_token (and payload) reads.
+    Deliver(SubscriptionData),
+}
+
+/// [`Matched`] with its reads taken (the awaited form reads all first).
+#[allow(clippy::large_enum_variant)]
+enum Read {
+    Marker(LostMarker),
+    Deliver(SubscriptionData, Option<Entity>, Option<(Hash, Entity)>),
+}
+
+/// What one matched subscription comes to.
+enum Outcome {
+    Marker(LostMarker),
+    Queue(Box<Queued>),
+    Skip,
+}
+
+/// A notification ready to leave once its write is kept.
+struct Queued {
+    work: DeliveryWork,
+    emit_event: Option<EmitEvent>,
+    emit_hooks: Vec<(String, EmitHookFn)>,
+}
+
+impl Engine {
+    /// ⛔ **ONE notifier decision, both roads** — the part before any read:
+    /// suppression, the self-guard, the event filter and the limits. `None`
+    /// when nothing matches.
+    fn matched(
+        &self,
+        event: &TreeChangeEvent,
+        ctx: &ExecutionContext,
+    ) -> Option<(&'static str, Vec<Matched>)> {
+        if ctx.cascade_depth >= CASCADE_DEPTH_SUBSCRIPTION_SUPPRESS {
+            return None;
         }
 
         // Self-guard: skip paths under the subscription handler's own prefix.
         // Prevents recursive notifications when subscription entities are written.
         let sub_prefix = format!("/{}/system/subscription/", self.local_peer_id);
         if event.path.starts_with(&sub_prefix) {
-            return Ok(());
+            return None;
         }
 
         let event_name = match event.change_type {
@@ -540,7 +889,7 @@ impl SyncTreeHook for Engine {
 
         let matching_ids = self.match_subscriptions(&event.path);
         if matching_ids.is_empty() {
-            return Ok(());
+            return None;
         }
 
         tracing::debug!(
@@ -550,232 +899,150 @@ impl SyncTreeHook for Engine {
             "subscription sync hook: processing event"
         );
 
-        // Collect IDs that need termination (deferred to avoid holding locks during removal).
-        let mut to_terminate = Vec::new();
+        let mut matched = Vec::new();
+        let mut subs = self.subscriptions.write().unwrap();
+        for sub_id in matching_ids {
+            let Some(sub) = subs.get_mut(&sub_id) else {
+                continue;
+            };
+            if !sub.data.events.contains(&event_name.to_string()) {
+                continue;
+            }
+            let action = check_limits(
+                &sub.data.limits,
+                sub.delivered_count,
+                sub.created_at,
+                sub.last_delivery,
+            );
+            matched.push(match action {
+                // EXTENSION-SUBSCRIPTION §4.7: limit-exceeded suppression
+                // terminating this subscription binds a chain-error marker
+                // so chain_trace can distinguish "terminated by policy"
+                // from silent drop.
+                LimitAction::Terminate(reason) => Matched::Marker(LostMarker {
+                    subscription_id: sub.data.subscription_id.clone(),
+                    deliver_uri: sub.data.deliver_uri.clone(),
+                    reason,
+                    status: 0,
+                    terminate: true,
+                }),
+                // §4.7: this notification is suppressed (e.g. rate_limited)
+                // but the subscription continues.
+                LimitAction::Deny(reason) => Matched::Marker(LostMarker {
+                    subscription_id: sub.data.subscription_id.clone(),
+                    deliver_uri: sub.data.deliver_uri.clone(),
+                    reason,
+                    status: 0,
+                    terminate: false,
+                }),
+                LimitAction::Allow => Matched::Deliver(sub.data.clone()),
+            });
+        }
+        Some((event_name, matched))
+    }
 
-        // W6 attribution shared by every synchronous §4.7 marker bind below
-        // (ruling 18). These sites fire inside `on_tree_change` with the
-        // triggering caller's context still in hand; the async delivery-worker
-        // site captures the same fields into `DeliveryWork` instead.
-        let sync_attribution = crate::chain_error::MarkerAttribution {
-            author: ctx.author,
-            caller_capability: ctx.caller_capability,
-            request_id: ctx.request_id.clone(),
-            operation: "notify",
+    /// ⛔ **ONE notifier decision, both roads** — the part after the reads:
+    /// the deliver_token's presence and expiry, then the notification.
+    /// `token` is `None` only when it is not held (the awaited road halts on
+    /// a failed read before it gets here).
+    fn decide(
+        &self,
+        event: &TreeChangeEvent,
+        event_name: &str,
+        ctx: &ExecutionContext,
+        sub_data: SubscriptionData,
+        token: Option<Entity>,
+        payload: Option<(Hash, Entity)>,
+    ) -> Outcome {
+        let sub_id = sub_data.subscription_id.clone();
+        let capability_denied = || {
+            Outcome::Marker(LostMarker {
+                subscription_id: sub_id.clone(),
+                deliver_uri: sub_data.deliver_uri.clone(),
+                reason: crate::chain_error::REASON_CAPABILITY_DENIED,
+                status: 403,
+                terminate: true,
+            })
+        };
+        // §4.7 capability rejection: token missing.
+        let Some(deliver_token) = token else {
+            return capability_denied();
         };
 
-        for sub_id in matching_ids {
-            let sub_data = {
-                let mut subs = self.subscriptions.write().unwrap();
-                let sub = match subs.get_mut(&sub_id) {
-                    Some(s) => s,
-                    None => continue,
-                };
-
-                // Check event filter
-                if !sub.data.events.contains(&event_name.to_string()) {
-                    continue;
-                }
-
-                // Check limits
-                let action = check_limits(
-                    &sub.data.limits,
-                    sub.delivered_count,
-                    sub.created_at,
-                    sub.last_delivery,
-                );
-
-                match action {
-                    LimitAction::Terminate(reason) => {
-                        let id = sub.data.subscription_id.clone();
-                        let deliver_uri = sub.data.deliver_uri.clone();
-                        drop(subs);
-                        // EXTENSION-SUBSCRIPTION §4.7: limit-exceeded
-                        // suppression terminating this subscription binds a
-                        // chain-error marker so chain_trace can distinguish
-                        // "terminated by policy" from silent drop.
-                        crate::chain_error::write_lost_error_marker(
-                            &self.content_store,
-                            &self.location_index,
-                            &self.local_peer_id,
-                            ctx.chain_id.as_deref().unwrap_or(""),
-                            &id,
-                            &deliver_uri,
-                            reason,
-                            0,
-                            crate::chain_error::capture_failure_timestamp_ms(),
-                            &sync_attribution,
-                        );
-                        to_terminate.push(id);
-                        continue;
-                    }
-                    LimitAction::Deny(reason) => {
-                        let id = sub.data.subscription_id.clone();
-                        let deliver_uri = sub.data.deliver_uri.clone();
-                        drop(subs);
-                        // §4.7: this notification is suppressed (e.g.
-                        // rate_limited) but the subscription continues.
-                        crate::chain_error::write_lost_error_marker(
-                            &self.content_store,
-                            &self.location_index,
-                            &self.local_peer_id,
-                            ctx.chain_id.as_deref().unwrap_or(""),
-                            &id,
-                            &deliver_uri,
-                            reason,
-                            0,
-                            crate::chain_error::capture_failure_timestamp_ms(),
-                            &sync_attribution,
-                        );
-                        continue;
-                    }
-                    LimitAction::Allow => {}
-                }
-
-                sub.data.clone()
-            };
-
-            // Validate delivery token exists in content store
-            let deliver_token = match self.content_store.get(&sub_data.deliver_token) {
-                Some(e) => e,
-                None => {
-                    // §4.7 capability rejection: token missing.
-                    crate::chain_error::write_lost_error_marker(
-                        &self.content_store,
-                        &self.location_index,
-                        &self.local_peer_id,
-                        ctx.chain_id.as_deref().unwrap_or(""),
-                        &sub_id,
-                        &sub_data.deliver_uri,
-                        crate::chain_error::REASON_CAPABILITY_DENIED,
-                        403,
-                        crate::chain_error::capture_failure_timestamp_ms(),
-                        &sync_attribution,
-                    );
-                    to_terminate.push(sub_id.clone());
-                    continue;
-                }
-            };
-
-            // Check token expiry
-            if let Ok(cap) = CapabilityToken::from_entity(&deliver_token) {
-                let now_ms = web_time::SystemTime::now()
-                    .duration_since(web_time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64;
-                if let Some(expires) = cap.expires_at {
-                    if now_ms > expires {
-                        // §4.7 capability rejection: token expired.
-                        crate::chain_error::write_lost_error_marker(
-                            &self.content_store,
-                            &self.location_index,
-                            &self.local_peer_id,
-                            ctx.chain_id.as_deref().unwrap_or(""),
-                            &sub_id,
-                            &sub_data.deliver_uri,
-                            crate::chain_error::REASON_CAPABILITY_DENIED,
-                            403,
-                            crate::chain_error::capture_failure_timestamp_ms(),
-                            &sync_attribution,
-                        );
-                        to_terminate.push(sub_id.clone());
-                        continue;
-                    }
+        // Check token expiry
+        if let Ok(cap) = CapabilityToken::from_entity(&deliver_token) {
+            let now_ms = web_time::SystemTime::now()
+                .duration_since(web_time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            if let Some(expires) = cap.expires_at {
+                if now_ms > expires {
+                    // §4.7 capability rejection: token expired.
+                    return capability_denied();
                 }
             }
+        }
 
-            // Build notification entity
-            let notification_entity = match build_notification(
-                &sub_data.subscription_id,
-                event_name,
-                &event.path,
-                &event.hash,
-                event.previous_hash.as_ref(),
-            ) {
-                Some(e) => e,
-                None => continue,
-            };
+        // Build notification entity
+        let Some(notification_entity) = build_notification(
+            &sub_data.subscription_id,
+            event_name,
+            &event.path,
+            &event.hash,
+            event.previous_hash.as_ref(),
+        ) else {
+            return Outcome::Skip;
+        };
 
-            // EXTENSION-SUBSCRIPTION §2.2 v3.14: bundle changed entity into
-            // the delivery envelope's `included` map for subscribers that
-            // opted in via include_payload. Normative semantics:
-            //   - direct entity at notification.hash only (no closure)
-            //   - removes (event.new_hash is None) bundle nothing
-            //   - source-side resolution failure ⇒ deliver hash-only + debug
-            //     log (never fail-stop); receiver MAY fall back to GET.
-            let mut delivery_included: HashMap<Hash, Entity> = HashMap::new();
-            if sub_data.include_payload {
-                if let Some(new_hash) = event.new_hash {
-                    match self.content_store.get(&new_hash) {
-                        Some(entity) => {
-                            delivery_included.insert(new_hash, entity);
-                        }
-                        None => {
-                            tracing::debug!(
-                                subscription_id = %sub_id,
-                                path = %event.path,
-                                hash = %new_hash,
-                                "include_payload: source-side resolution miss — \
-                                 delivering hash-only (EXTENSION-SUBSCRIPTION v3.14 §2.2)"
-                            );
-                        }
-                    }
-                }
-            }
+        // EXTENSION-SUBSCRIPTION §2.2 v3.14: bundle changed entity into
+        // the delivery envelope's `included` map for subscribers that
+        // opted in via include_payload. Normative semantics:
+        //   - direct entity at notification.hash only (no closure)
+        //   - removes (event.new_hash is None) bundle nothing
+        //   - source-side resolution failure ⇒ deliver hash-only + debug
+        //     log (never fail-stop); receiver MAY fall back to GET.
+        let delivery_included: HashMap<Hash, Entity> = payload.into_iter().collect();
 
-            let notification_hash = notification_entity.content_hash;
-            let request = DeliveryRequest {
-                request_id: format!("notif-{}-{}", sub_id, now_nanos()),
-                deliver_uri: sub_data.deliver_uri.clone(),
-                deliver_token,
-                params: notification_entity,
-                resource: Some(entity_capability::ResourceTarget {
-                    targets: vec![sub_data.deliver_uri.clone()],
-                    exclude: vec![],
-                }),
-                included: delivery_included,
-            };
+        let notification_hash = notification_entity.content_hash;
+        let request = DeliveryRequest {
+            request_id: format!("notif-{}-{}", sub_id, now_nanos()),
+            deliver_uri: sub_data.deliver_uri.clone(),
+            deliver_token,
+            params: notification_entity,
+            resource: Some(entity_capability::ResourceTarget {
+                targets: vec![sub_data.deliver_uri.clone()],
+                exclude: vec![],
+            }),
+            included: delivery_included,
+        };
 
-            // GUIDE-INSPECTABILITY v1.2 §2.1 #6 emit hook. Fires after the
-            // notification entity is built and before delivery is queued,
-            // observer-only; cannot affect dispatch.
-            let emit_hooks = self.snapshot_emit_hooks();
-            let emit_event = (!emit_hooks.is_empty()).then(|| EmitEvent {
-                subscription_id: sub_id.clone(),
-                source_change_uri: event.path.clone(),
-                notification_hash,
-                timestamp_ms: crate::chain_error::capture_failure_timestamp_ms(),
-            });
+        // GUIDE-INSPECTABILITY v1.2 §2.1 #6 emit hook. Fires after the
+        // notification entity is built and before delivery is queued,
+        // observer-only; cannot affect dispatch.
+        let emit_hooks = self.snapshot_emit_hooks();
+        let emit_event = (!emit_hooks.is_empty()).then(|| EmitEvent {
+            subscription_id: sub_id.clone(),
+            source_change_uri: event.path.clone(),
+            notification_hash,
+            timestamp_ms: crate::chain_error::capture_failure_timestamp_ms(),
+        });
 
-            tracing::debug!(
-                subscription_id = %sub_id,
-                deliver_uri = %sub_data.deliver_uri,
-                event = event_name,
-                path = %event.path,
-                "subscription sync hook: queuing notification for delivery"
-            );
+        tracing::debug!(
+            subscription_id = %sub_id,
+            deliver_uri = %sub_data.deliver_uri,
+            event = event_name,
+            path = %event.path,
+            "subscription sync hook: queuing notification for delivery"
+        );
 
-            // Queue for async delivery on the shard owning this
-            // subscription_id (preserves within-sub FIFO ordering per
-            // v3.15 §5.2; distributes load across DELIVERY_SHARD_COUNT
-            // workers). If the receiver is dropped (engine shutting
-            // down), silently discard — this is non-critical.
-            //
-            // chain_id is propagated from the source change's
-            // ExecutionContext per §4.5 so that terminal delivery failures
-            // can bind a §4.7 chain-error marker at the correct path.
-            //
-            // ⛔ **A notification is output, so it waits for the write it
-            // reports to be kept** (`entity_store::scope::after_commit`, K-47).
-            // This hook runs at write time, inside the writer's scope: queued
-            // directly, the worker could deliver a change a failed commit then
-            // drops. The emit event rides with it — it says the notification
-            // left.
-            let shard = shard_for(&sub_id);
-            let tx = self.delivery_txs[shard].clone();
-            let work = DeliveryWork {
+        Outcome::Queue(Box::new(Queued {
+            work: DeliveryWork {
                 subscription_id: sub_id,
                 request,
+                // chain_id is propagated from the source change's
+                // ExecutionContext per §4.5 so that terminal delivery
+                // failures can bind a §4.7 chain-error marker at the
+                // correct path.
                 chain_id: ctx.chain_id.clone().unwrap_or_default(),
                 // W6 attribution (ruling 18): snapshot the triggering caller's
                 // identity/cap/request-id now, while we still hold the context —
@@ -783,31 +1050,37 @@ impl SyncTreeHook for Engine {
                 author: ctx.author,
                 caller_capability: ctx.caller_capability,
                 request_id: ctx.request_id.clone(),
-            };
-            entity_store::scope::after_commit(Box::new(move || {
-                if let Some(emit_event) = emit_event {
-                    for (_name, hook) in &emit_hooks {
-                        hook(&emit_event);
-                    }
+            },
+            emit_event,
+            emit_hooks,
+        }))
+    }
+
+    /// Queue for async delivery on the shard owning this subscription_id
+    /// (preserves within-sub FIFO ordering per v3.15 §5.2; distributes load
+    /// across DELIVERY_SHARD_COUNT workers). If the receiver is dropped
+    /// (engine shutting down), silently discard — this is non-critical.
+    ///
+    /// ⛔ **A notification is output, so it waits for the write it reports
+    /// to be kept** (`entity_store::scope::after_commit`, K-47). This runs at
+    /// write time, inside the writer's scope: queued directly, the worker
+    /// could deliver a change a failed commit then drops. The emit event
+    /// rides with it — it says the notification left.
+    fn queue(&self, queued: Queued) {
+        let Queued {
+            work,
+            emit_event,
+            emit_hooks,
+        } = queued;
+        let tx = self.delivery_txs[shard_for(&work.subscription_id)].clone();
+        entity_store::scope::after_commit(Box::new(move || {
+            if let Some(emit_event) = emit_event {
+                for (_name, hook) in &emit_hooks {
+                    hook(&emit_event);
                 }
-                let _ = tx.send(work);
-            }));
-        }
-
-        // Terminate subscriptions outside the matching loop (avoids lock contention).
-        for id in to_terminate {
-            self.terminate_subscription(&id);
-        }
-
-        Ok(())
-    }
-
-    fn name(&self) -> &str {
-        "subscription/notifier"
-    }
-
-    fn handler_pattern(&self) -> &str {
-        "system/subscription"
+            }
+            let _ = tx.send(work);
+        }));
     }
 }
 
@@ -870,9 +1143,11 @@ impl Engine {
                 // delivery failure from silent drop. Classification per
                 // V7 §6.12; mirrors continuation §3.10.5.
                 let reason = crate::chain_error::classify_transport_failure(&err_text);
-                crate::chain_error::write_lost_error_marker(
-                    &self.content_store,
-                    &self.location_index,
+                // The worker answers no one: a marker that did not land is
+                // logged, loudly, rather than reported written.
+                if let Err(e) = crate::chain_error::write_lost_error_marker_async(
+                    self.content_store.as_ref(),
+                    self.location_index.as_ref(),
                     &self.local_peer_id,
                     &work.chain_id,
                     &work.subscription_id,
@@ -886,7 +1161,15 @@ impl Engine {
                         request_id: work.request_id.clone(),
                         operation: "deliver",
                     },
-                );
+                )
+                .await
+                {
+                    tracing::error!(
+                        subscription_id = %work.subscription_id,
+                        error = %e,
+                        "subscription §4.7: the delivery failure's lost marker did not land"
+                    );
+                }
                 // §2.1 #7 deliver hook — failure arm.
                 if !deliver_hooks.is_empty() {
                     let event = DeliverEvent {
@@ -918,13 +1201,35 @@ impl Engine {
         results
     }
 
+    // step 5 deletes: the synchronous unbind, for the notifier's synchronous
+    // form (the synchronous write road).
+    #[allow(clippy::disallowed_methods)]
     fn terminate_subscription(&self, id: &str) {
         self.remove(id);
-        let path = format!("/{}/system/subscription/{}", self.local_peer_id, id);
+        let path = self.subscription_path(id);
         self.location_index.remove(&path);
         // An end §3 gives the subscription: its authority ends, and so does
         // the retention of its chain (companion item 20), after the unbinding.
         self.retentions.release_bound_at(&path);
+    }
+
+    /// [`Self::terminate_subscription`] through the awaited unbind. ⛔ An
+    /// unbind refused before it unbound is `Err`, and the retention of the
+    /// subscription's chain is NOT released: it is still bound.
+    async fn terminate_subscription_async(&self, id: &str) -> Result<(), entity_store::StoreError> {
+        self.remove(id);
+        let path = self.subscription_path(id);
+        let (_, cascade) = self
+            .location_index
+            .remove_async(&path, ExecutionContext::default())
+            .await;
+        entity_handler::refused_as_store_error(&cascade, &path)?;
+        self.retentions.release_bound_at(&path);
+        Ok(())
+    }
+
+    fn subscription_path(&self, id: &str) -> String {
+        format!("/{}/system/subscription/{}", self.local_peer_id, id)
     }
 }
 
@@ -1029,6 +1334,8 @@ fn now_nanos() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    // Rows build fixtures with the synchronous writes until step 5 deletes them.
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_store::LocationIndex;
     use entity_store::{MemoryContentStore, MemoryLocationIndex};
@@ -1925,5 +2232,149 @@ mod tests {
             }
             assert_eq!(got, expected_per_shard[shard], "shard {shard} FIFO order");
         }
+    }
+
+    /// A peer id a real pipeline accepts as a path's first segment.
+    const PEER: &str = "testPeerAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    /// A peer's pipeline with the engine registered as its notifier, over
+    /// `store`: the road a real write reaches the consumer by.
+    fn notifier_over(
+        store: Arc<dyn ContentStore>,
+    ) -> (Arc<entity_store::NotifyingLocationIndex>, Arc<Engine>) {
+        let index = Arc::new(entity_store::NotifyingLocationIndex::new(
+            Arc::new(MemoryLocationIndex::new()),
+            Arc::new(|_| {}),
+        ));
+        let engine = Arc::new(Engine::new(store, index.clone(), PEER.to_string()));
+        index.register_hook(engine.clone());
+        (index, engine)
+    }
+
+    fn lost_markers(index: &dyn LocationIndex) -> Vec<String> {
+        index
+            .list(&format!("/{PEER}/system/runtime/chain-errors/lost/"))
+            .into_iter()
+            .map(|e| e.path)
+            .collect()
+    }
+
+    fn errored(cascade: &entity_store::CascadeResult) -> Vec<(String, u32, String)> {
+        cascade
+            .consumers_errored
+            .iter()
+            .map(|h| (h.consumer_name.clone(), h.error_code, h.wire_code.clone()))
+            .collect()
+    }
+
+    /// ⛔ **An awaited write whose matching subscription's deliver_token
+    /// cannot be READ halts the notifier `(500, storage_error)`; the
+    /// subscription is NOT ended and no `capability_denied` marker is
+    /// bound** (step 4). Before: the failed read was the §4.7 capability
+    /// rejection — a marker naming the token denied, and the subscription
+    /// terminated and unbound over a token that is held. The control is the
+    /// same subscription with its token NOT held: that is the rejection, and
+    /// stays one.
+    #[tokio::test]
+    async fn an_unreadable_deliver_token_halts_the_notifier_and_ends_nothing() {
+        use entity_store::WritePipeline;
+        let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let store: Arc<dyn ContentStore> = cold.clone();
+        let (index, engine) = notifier_over(store.clone());
+        let token = Entity::new("system/capability", vec![0xa0]).unwrap();
+        let token_hash = store.put(token).unwrap();
+        cold.make_unreadable(token_hash);
+        let mut sub = make_sub_data("sub-held", &format!("/{PEER}/app/*"));
+        sub.deliver_token = token_hash;
+        engine.register(sub);
+        let sub_path = format!("/{PEER}/system/subscription/sub-held");
+        index.set(&sub_path, Hash::compute("t", b"the subscription"));
+
+        let path = format!("/{PEER}/app/data");
+        let cascade = index
+            .set_async(&path, Hash::compute("t", b"x"), ExecutionContext::default())
+            .await;
+        assert!(
+            cascade.binding_committed,
+            "a halt never reverses the binding"
+        );
+        assert_eq!(
+            errored(&cascade),
+            vec![(NOTIFIER.to_string(), 500, "storage_error".to_string())],
+            "an unreadable token must halt, not read as denied"
+        );
+        assert!(
+            engine
+                .subscriptions
+                .read()
+                .unwrap()
+                .contains_key("sub-held"),
+            "the subscription was ended over a token that is held"
+        );
+        assert!(index.get(&sub_path).is_some(), "it stays bound");
+        assert_eq!(lost_markers(index.as_ref()), Vec::<String>::new());
+
+        // Control: a token that is NOT held is the §4.7 rejection.
+        let mut gone = make_sub_data("sub-gone", &format!("/{PEER}/other/*"));
+        gone.deliver_token = Hash::compute("phantom", b"never stored");
+        engine.register(gone);
+        let cascade = index
+            .set_async(
+                &format!("/{PEER}/other/data"),
+                Hash::compute("t", b"y"),
+                ExecutionContext::default(),
+            )
+            .await;
+        assert!(cascade.is_complete(), "control: {cascade:?}");
+        assert!(!engine
+            .subscriptions
+            .read()
+            .unwrap()
+            .contains_key("sub-gone"));
+        let markers = lost_markers(index.as_ref());
+        assert_eq!(markers.len(), 1, "control: one marker, {markers:?}");
+        assert!(
+            markers[0].contains("/sub-gone/capability_denied/"),
+            "{markers:?}"
+        );
+    }
+
+    /// ⛔ **The boot load refuses over a subscription it could not READ, and
+    /// registers nothing** (step 4): the synchronous `load` skips it, so its
+    /// notifications drop in silence while every other one works. Control: the
+    /// same two subscriptions, readable, load as two.
+    #[tokio::test]
+    async fn the_awaited_load_refuses_over_an_unreadable_subscription() {
+        let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let store: Arc<dyn ContentStore> = cold.clone();
+        let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let mut hashes = vec![];
+        for id in ["sub-1", "sub-2"] {
+            let entity = crate::encode_subscription_entity(&make_sub_data(id, "app/*")).unwrap();
+            let h = store.put(entity).unwrap();
+            index.set(&format!("/{PEER}/system/subscription/{id}"), h);
+            hashes.push(h);
+        }
+        let engine = || {
+            Engine::new(
+                store.clone(),
+                entity_store::Unhooked::over(index.clone()),
+                PEER.to_string(),
+            )
+        };
+        let control = engine();
+        assert_eq!(control.load_async().await.unwrap(), 2, "control");
+
+        cold.make_unreadable(hashes[1]);
+        let booting = engine();
+        let loaded = booting.load_async().await;
+        assert!(
+            loaded.is_err(),
+            "an unreadable subscription was skipped: {loaded:?}"
+        );
+        assert!(
+            booting.subscriptions.read().unwrap().is_empty(),
+            "a refused load registered part of the index"
+        );
     }
 }

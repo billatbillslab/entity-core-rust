@@ -20,8 +20,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, RwLock};
 
+use entity_entity::Entity;
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::{ContentStore, LocationEntry, LocationIndex, StoreError};
 use entity_types::TYPE_ATTESTATION;
 
 use crate::data::AttestationData;
@@ -212,33 +213,146 @@ impl AttestationIndex {
     /// Idempotent: re-inserting an already-known hash is a no-op (see
     /// `insert`). Backend-portable — uses only `ContentStore` and
     /// `LocationIndex` trait methods.
-    // step 4: called once from the synchronous peer builder
-    // (`core/peer`), before any handler dispatches. ⚠ An entry whose body
-    // fails to read is skipped, so a supersede or revocation that cannot be
-    // read leaves its target looking live until the write path can wait and
-    // this read can refuse the boot.
-    #[allow(clippy::disallowed_methods)]
+    ///
+    /// ⚠ **Fails OPEN, and is kept only for its caller** (`core/peer`'s
+    /// synchronous builder): what [`Self::try_load`] or [`Self::load_async`]
+    /// would refuse is logged here and the boot goes on, so an unreadable
+    /// supersede or revocation leaves its target looking live. Step 5
+    /// deletes it; a caller moves to [`Self::load_async`] (or, from a
+    /// synchronous builder, [`Self::try_load`]) and fails the boot.
     pub fn load(
         &self,
         content_store: &Arc<dyn ContentStore>,
         location_index: &Arc<dyn LocationIndex>,
         local_peer_id: &str,
     ) {
-        let prefix = format!("/{}/system/attestation/", local_peer_id);
-        let mut loaded = 0usize;
-        for entry in location_index.list(&prefix) {
-            let Some(entity) = content_store.get(&entry.hash) else {
-                continue;
-            };
-            if entity.entity_type != TYPE_ATTESTATION {
-                continue;
-            }
-            let Ok(att) = AttestationData::from_entity(&entity) else {
-                continue;
-            };
-            self.insert(entry.hash, att);
-            loaded += 1;
+        if let Err(e) = self.try_load(
+            content_store.as_ref(),
+            location_index.as_ref(),
+            local_peer_id,
+        ) {
+            tracing::error!(
+                local_peer_id,
+                error = %e,
+                "AttestationIndex rebuilt with attestations it could not read: their targets may read as live"
+            );
         }
-        tracing::debug!(local_peer_id, loaded, "AttestationIndex rebuilt from tree");
+    }
+
+    /// ⛔ **The rebuild, refusing what it could not read** (EXTENSION-
+    /// ATTESTATION §5.7; core §6.7.6 item 3). An attestation this peer holds
+    /// and cannot read is not *no attestation*: skipped, an unreadable
+    /// supersede or revocation left its target looking live for the whole
+    /// run. So the rebuild indexes every attestation it CAN read and then
+    /// answers `Err` naming the rest — **the boot fails**, rather than serve
+    /// answers a continuously-running peer would not give. (*Hold the target
+    /// as not live* is not available: the target of an attestation that
+    /// cannot be read is exactly what is unknown.) A hash the store does not
+    /// hold is absent, not unreadable, and is skipped as before.
+    ///
+    /// The synchronous form, for a synchronous builder: *held and
+    /// unreadable* is `has` without a `get`. [`Self::load_async`] is the
+    /// form that waits.
+    // step 5 deletes: the synchronous reads, for `core/peer`'s synchronous
+    // builder (`load_async` reads through `scan_all` / `load`).
+    #[allow(clippy::disallowed_methods)]
+    pub fn try_load(
+        &self,
+        content_store: &dyn ContentStore,
+        location_index: &dyn LocationIndex,
+        local_peer_id: &str,
+    ) -> Result<usize, StoreError> {
+        let prefix = attestation_prefix(local_peer_id);
+        let mut rebuild = Rebuild::default();
+        for entry in location_index.list(&prefix) {
+            let body = match content_store.get(&entry.hash) {
+                Some(e) => Ok(Some(e)),
+                None if content_store.has(&entry.hash) => Err(StoreError::Internal(format!(
+                    "{} is held and its body could not be read",
+                    entry.hash
+                ))),
+                None => Ok(None),
+            };
+            rebuild.admit(self, &entry, body);
+        }
+        rebuild.finish(local_peer_id)
+    }
+
+    /// [`Self::try_load`] through reads that wait and fail: the listing is
+    /// `scan_all` (a listing that fails refuses the boot) and each body is
+    /// `load`. **The boot's caller answers `Err` by not starting.**
+    pub async fn load_async(
+        &self,
+        content_store: &dyn ContentStore,
+        location_index: &dyn LocationIndex,
+        local_peer_id: &str,
+    ) -> Result<usize, StoreError> {
+        let prefix = attestation_prefix(local_peer_id);
+        let mut rebuild = Rebuild::default();
+        for entry in entity_store::scan_all(location_index, &prefix).await? {
+            let body = content_store.load(&entry.hash).await;
+            rebuild.admit(self, &entry, body);
+        }
+        rebuild.finish(local_peer_id)
+    }
+}
+
+fn attestation_prefix(local_peer_id: &str) -> String {
+    format!("/{}/system/attestation/", local_peer_id)
+}
+
+/// One rebuild's tally: the decision for each entry, for both forms.
+#[derive(Default)]
+struct Rebuild {
+    loaded: usize,
+    first: Option<StoreError>,
+    unread: Vec<String>,
+}
+
+impl Rebuild {
+    fn admit(
+        &mut self,
+        index: &AttestationIndex,
+        entry: &LocationEntry,
+        body: Result<Option<Entity>, StoreError>,
+    ) {
+        let entity = match body {
+            Ok(Some(e)) => e,
+            Ok(None) => return,
+            Err(e) => {
+                self.unread
+                    .push(format!("{} ({}): {e}", entry.path, entry.hash));
+                self.first.get_or_insert(e);
+                return;
+            }
+        };
+        if entity.entity_type != TYPE_ATTESTATION {
+            return;
+        }
+        let Ok(att) = AttestationData::from_entity(&entity) else {
+            return;
+        };
+        index.insert(entry.hash, att);
+        self.loaded += 1;
+    }
+
+    fn finish(self, local_peer_id: &str) -> Result<usize, StoreError> {
+        let Some(first) = self.first else {
+            tracing::debug!(
+                local_peer_id,
+                loaded = self.loaded,
+                "AttestationIndex rebuilt from tree"
+            );
+            return Ok(self.loaded);
+        };
+        let message = format!(
+            "the attestation index could not be rebuilt: {} bound attestation(s) could not be read: {}",
+            self.unread.len(),
+            self.unread.join("; ")
+        );
+        Err(match first {
+            StoreError::Full(_) => StoreError::Full(message),
+            StoreError::Internal(_) => StoreError::Internal(message),
+        })
     }
 }

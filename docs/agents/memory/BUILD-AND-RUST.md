@@ -252,3 +252,16 @@ the `*_sites.rs` gates) judges the **union** of the branches, which no agent eve
 shared signature), and **the full gate runs once, on the merge, before anything is pushed.** While agent worktrees
 live under `.claude/worktrees/` in this tree, no container may mount the main tree (`:Z` relabels them too).
 **Enforcement:** the full gate on the merge commit. There is no check for the base SHA; it is a brief line.
+
+⛔ **The Agent tool's `isolation: "worktree"` is created from the DEFAULT branch (`master`, the last release), not
+from `dev`** (2026-11-18, step 4: all four agents' worktrees were at the `0.10.0` cut, 339 commits behind; the brief's
+base-SHA line stopped every one before an edit, which is the line paying for itself). **Create the worktrees
+yourself** — `git worktree add -b step4-a /tmp/step4-a <sha>`, outside the main tree so no container's `:Z` mount
+reaches them — and hand each agent its absolute path with the instruction to use it for every read and command.
+
+⚠ **`Cargo.lock` is not committed, so a fresh worktree resolves a fresh one**, and that is not a no-op: on
+2026-11-18 it floated `wasm-bindgen` to 0.2.130 while the `wasm-test` image pins its runner to 0.2.129, and
+`make test-browser` failed with *"rust Wasm file schema version: 0.2.130 / this binary schema version: 0.2.129"*
+before any test ran — a failure of the worktree, read at first as one of the change. **Copy the main tree's
+`Cargo.lock` into a gate worktree before `make`**; every other lane passed on the floated lock, so only the browser
+lane shows it.

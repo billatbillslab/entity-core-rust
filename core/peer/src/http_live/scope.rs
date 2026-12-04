@@ -186,7 +186,12 @@ impl ScopePredicate for NamespaceScope {
         // whose path ends with `/{namespace}/{hex_h}` and starts with
         // `/{some_pid}/` followed by `{namespace}/`.
         let suffix = format!("/{}/{}", self.namespace, hex_h);
-        for entry in shared.location_index.list("/") {
+        // ⛔ An index that could not be listed to the end is `Err`, never
+        // *not in scope* (a 404 for a hash this peer serves).
+        let entries = entity_store::scan_all(shared.location_index.as_ref(), "/")
+            .await
+            .map_err(|e| ScopeError::Storage(e.to_string()))?;
+        for entry in entries {
             if !entry.path.ends_with(&suffix) {
                 continue;
             }
@@ -377,7 +382,13 @@ impl ScopePredicate for CapTokenScope {
                     None => continue,
                 };
                 let bind_path = format!("{}/{}", ns_prefix, hex_h);
-                if shared.location_index.get(&bind_path).is_none() {
+                // ⛔ A binding that could not be read is `Err`, never unbound.
+                if !shared
+                    .location_index
+                    .probe(&bind_path)
+                    .await
+                    .map_err(|e| ScopeError::Storage(e.to_string()))?
+                {
                     continue;
                 }
                 // ⛔ **The grant loop ENUMERATES candidate namespaces; the

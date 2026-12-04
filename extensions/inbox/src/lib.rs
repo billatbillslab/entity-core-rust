@@ -21,12 +21,17 @@ use entity_handler::{
     ExecuteOptions, Handler, HandlerContext, HandlerError, HandlerResult, STATUS_NOT_SUPPORTED,
     STATUS_OK,
 };
-use entity_store::{ContentStore, LocationIndex};
+use entity_hash::Hash;
+use entity_store::{ContentStore, EmitContext, LocationIndex, WritePipeline};
 
 /// The inbox handler: system/inbox with operation "receive".
 pub struct InboxHandler {
     content_store: Arc<dyn ContentStore>,
     location_index: Arc<dyn LocationIndex>,
+    /// The write pipeline this handler binds through ([`Self::with_pipeline`]).
+    /// `None` only for a handler built with [`Self::new`] alone, which binds
+    /// through the synchronous write until step 5 deletes it.
+    pipeline: Option<Arc<dyn WritePipeline>>,
     qualified_pattern: String,
     /// Needed by the §3.3/§5.2 subject derivation.
     local_peer_id: String,
@@ -42,10 +47,48 @@ impl InboxHandler {
         Self {
             content_store,
             location_index,
+            pipeline: None,
             qualified_pattern,
             local_peer_id,
         }
     }
+
+    /// ⭐ Bind through the awaited write pipeline (PLAN-2026-11-18-a step 4):
+    /// a message whose binding does not land answers the refusal's own pair,
+    /// never a receipt. The pipeline is also the index this handler reads.
+    pub fn with_pipeline(mut self, pipeline: Arc<dyn WritePipeline>) -> Self {
+        self.location_index = pipeline.clone();
+        self.pipeline = Some(pipeline);
+        self
+    }
+
+    /// Bind `path` → `hash`: `Some(refusal)` when the write did not land. A
+    /// halt (committed, a consumer stopped the chain) answers as before.
+    async fn bind(&self, path: &str, hash: Hash) -> Option<HandlerResult> {
+        match &self.pipeline {
+            Some(pipeline) => {
+                let cascade = pipeline.set_async(path, hash, EmitContext::default()).await;
+                entity_handler::write_refusal_result(&cascade, "inbox receive: the message")
+            }
+            None => {
+                bind_unwired(self.location_index.as_ref(), path, hash);
+                None
+            }
+        }
+    }
+}
+
+// step 5 deletes: a handler built without `with_pipeline` binds through the
+// synchronous write, which reports nothing.
+#[allow(clippy::disallowed_methods)]
+fn bind_unwired(location_index: &dyn LocationIndex, path: &str, hash: Hash) {
+    location_index.set(path, hash);
+}
+
+// step 5 deletes: as `bind_unwired`, for the advance's cleanup.
+#[allow(clippy::disallowed_methods)]
+fn unbind_unwired(location_index: &dyn LocationIndex, path: &str) {
+    location_index.remove(path);
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
@@ -170,7 +213,9 @@ impl InboxHandler {
             .content_store
             .put(params_entity.clone())
             .map_err(|e| HandlerError::Internal(e.to_string()))?;
-        self.location_index.set(&storage_path, stored_hash);
+        if let Some(refused) = self.bind(&storage_path, stored_hash).await {
+            return Ok(refused);
+        }
 
         tracing::debug!(
             request_id = %ctx.request_id,
@@ -183,7 +228,20 @@ impl InboxHandler {
         // If found, spawn the advance asynchronously to avoid deadlock —
         // continuation dispatch may make remote calls that block if the
         // serve loop is occupied (same rationale as Go's goroutine approach).
-        if let Some(cont_hash) = self.location_index.get(&path) {
+        //
+        // ⛔ An index that cannot be read at the path is not "no continuation"
+        // (A-17f-3): answered `500 storage_error`, never a mailbox receipt
+        // with the advance skipped.
+        let at_path = match self.location_index.lookup(&path).await {
+            Ok(at_path) => at_path,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "inbox receive: the index at the path could not be read",
+                ))
+            }
+        };
+        if let Some(cont_hash) = at_path {
             // ⛔ A body read may wait, and a failed one is not an absent one
             // (PLAN-2026-11-17-c stage 1): answered `500 storage_error`, not
             // "accepted" with the advance silently skipped. The message is
@@ -208,6 +266,7 @@ impl InboxHandler {
                         let params_entity = params_entity.clone();
                         let storage_path = storage_path.clone();
                         let location_index = self.location_index.clone();
+                        let pipeline = self.pipeline.clone();
 
                         tracing::debug!(path = %path, "inbox: continuation found, spawning async advance");
                         // ⛔ **A spawned task is its own root, so it opens its
@@ -224,6 +283,7 @@ impl InboxHandler {
                                     &params_entity,
                                     &storage_path,
                                     &location_index,
+                                    pipeline.as_deref(),
                                 ))
                                 .await;
                             match kept {
@@ -281,6 +341,7 @@ async fn try_advance_continuation_async(
     params_entity: &Entity,
     storage_path: &str,
     location_index: &Arc<dyn LocationIndex>,
+    pipeline: Option<&dyn WritePipeline>,
 ) -> bool {
     // Per INBOX spec §3.2: unwrap InboxDeliveryData before advancing.
     // The type string is `entity_types::TYPE_INBOX_DELIVERY`, spelled literally
@@ -343,7 +404,20 @@ async fn try_advance_continuation_async(
         Ok(result) => {
             if check_advanced(&result.result) {
                 tracing::debug!(path = %path, "inbox: continuation advanced, cleaning up stored message");
-                location_index.remove(storage_path);
+                match pipeline {
+                    Some(pipeline) => {
+                        let (_, cascade) = pipeline
+                            .remove_async(storage_path, EmitContext::default())
+                            .await;
+                        if !cascade.binding_committed {
+                            // The advance happened; the message stays bound
+                            // (a stored message nobody removes is a retry's
+                            // binding, never a lost advance).
+                            tracing::warn!(path = %path, storage_path = %storage_path, "inbox: advanced, but the message's removal was refused; the message stays");
+                        }
+                    }
+                    None => unbind_unwired(location_index.as_ref(), storage_path),
+                }
                 true
             } else {
                 tracing::debug!(path = %path, "inbox: continuation not advanced, message stays");
@@ -419,6 +493,8 @@ fn make_error_entity(code: &str, message: &str) -> Entity {
 
 #[cfg(test)]
 mod tests {
+    // Rows build fixtures with the synchronous writes until step 5 deletes them.
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_store::{MemoryContentStore, MemoryLocationIndex};
 
@@ -792,5 +868,101 @@ mod tests {
         // Result should be valid CBOR
         let val: ciborium::Value = ciborium::from_reader(result.as_slice()).unwrap();
         assert!(val.as_map().is_some());
+    }
+
+    // -------------------------------------------------------------------
+    // Step 4 (PLAN-2026-11-18-a): the awaited write and the waiting reads
+    // -------------------------------------------------------------------
+
+    fn result_code(r: &HandlerResult) -> Option<String> {
+        let v: ciborium::Value = ciborium::from_reader(r.result.data.as_slice()).ok()?;
+        v.as_map()?.iter().find_map(|(k, v)| {
+            (k.as_text() == Some("code")).then(|| v.as_text().map(str::to_string))?
+        })
+    }
+
+    /// ⛔ **A message whose binding does not land is not a receipt.** The
+    /// index under the delivery path cannot be read, so the pipeline refuses
+    /// the write before it binds: `(500, storage_error)`, where the
+    /// synchronous `set` answered a receipt naming a path nothing was bound
+    /// at.
+    ///
+    /// **Mutation:** in `InboxHandler::bind`, discard `write_refusal_result`
+    /// and answer `None`; the receive answers `200` and this goes red.
+    #[tokio::test]
+    async fn a_message_whose_bind_is_refused_answers_500_storage_error_not_a_receipt() {
+        let pid = test_peer_id();
+        let unreadable = Arc::new(entity_store::testing::UnreadableUnder::new(format!(
+            "/{pid}/user/messages/"
+        )));
+        let pipeline = Arc::new(entity_store::NotifyingLocationIndex::new(
+            unreadable.clone(),
+            Arc::new(|_| {}),
+        ));
+        let inbox = InboxHandler::new(
+            Arc::new(MemoryContentStore::new()),
+            pipeline.clone(),
+            pid.clone(),
+        )
+        .with_pipeline(pipeline);
+        let ctx = make_ctx(&inbox, "receive", "user/messages");
+        let result = inbox.handle(&ctx).await.unwrap();
+        assert_eq!(
+            (result.status, result_code(&result).as_deref()),
+            (500, Some("storage_error")),
+            "a refused bind answered as a receipt"
+        );
+        assert!(unreadable
+            .list(&format!("/{pid}/user/messages/"))
+            .is_empty());
+    }
+
+    /// ⛔ **An index that cannot be read at the delivery path is not "no
+    /// continuation"** (A-17f-3). With `get` it was `None`: the message was
+    /// receipted and a continuation bound there was never advanced.
+    ///
+    /// **Mutation:** answer the `lookup`'s `Err` as `None` (the mailbox
+    /// fallback); the receive answers `200` and this goes red.
+    #[tokio::test]
+    async fn an_unreadable_index_at_the_delivery_path_is_a_storage_error_not_a_receipt() {
+        let pid = test_peer_id();
+        // Unreadable AT the delivery path only (the message binds below it,
+        // at `/{pid}/user/messages/{key}`, which the double also refuses —
+        // so this inbox binds through the synchronous road, which does not
+        // read, and the row isolates the continuation lookup).
+        let index = Arc::new(entity_store::testing::UnreadableUnder::new(format!(
+            "/{pid}/user/messages"
+        )));
+        let inbox = InboxHandler::new(Arc::new(MemoryContentStore::new()), index, pid.clone());
+        let ctx = make_ctx(&inbox, "receive", "user/messages");
+        let result = inbox.handle(&ctx).await.unwrap();
+        assert_eq!(
+            (result.status, result_code(&result).as_deref()),
+            (500, Some("storage_error")),
+            "an unreadable index at the path was answered as no continuation"
+        );
+    }
+
+    /// A receive through the pipeline binds the message where a reader finds it.
+    #[tokio::test]
+    async fn a_receive_through_the_pipeline_binds_the_message() {
+        let pid = test_peer_id();
+        let pipeline = Arc::new(entity_store::NotifyingLocationIndex::new(
+            Arc::new(MemoryLocationIndex::new()),
+            Arc::new(|_| {}),
+        ));
+        let inbox = InboxHandler::new(
+            Arc::new(MemoryContentStore::new()),
+            pipeline.clone(),
+            pid.clone(),
+        )
+        .with_pipeline(pipeline.clone());
+        let ctx = make_ctx(&inbox, "receive", "user/messages");
+        let result = inbox.handle(&ctx).await.unwrap();
+        assert_eq!(result.status, STATUS_OK, "{:?}", result_code(&result));
+        let listed = entity_store::scan_all(pipeline.as_ref(), &format!("/{pid}/user/messages/"))
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
     }
 }

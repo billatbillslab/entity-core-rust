@@ -210,6 +210,144 @@ impl crate::LocationIndex for ScopeProbe {
     }
 }
 
+/// A location index whose **waiting reads fail** for every path under
+/// `unreadable` (`lookup`, `probe`, `scan`), while its synchronous reads still
+/// answer from memory: a medium that cannot answer, seen by the form that can
+/// say so. The instrument for §6.7.6 item 3 (*an actor that cannot establish a
+/// fact does not act on either answer*) at a site that moved to the waiting
+/// reads.
+pub struct UnreadableUnder {
+    inner: crate::MemoryLocationIndex,
+    unreadable: String,
+}
+
+impl UnreadableUnder {
+    pub fn new(unreadable: impl Into<String>) -> Self {
+        Self {
+            inner: crate::MemoryLocationIndex::new(),
+            unreadable: unreadable.into(),
+        }
+    }
+
+    fn refuses(&self, path: &str) -> bool {
+        path.starts_with(&self.unreadable)
+    }
+
+    fn refusal<'a, T: Send + 'a>(&self) -> crate::IndexFuture<'a, T> {
+        crate::index_ready(Err(StoreError::Internal(format!(
+            "the index under {} could not be read (a test double)",
+            self.unreadable
+        ))))
+    }
+}
+
+impl crate::LocationIndex for UnreadableUnder {
+    fn set(&self, path: &str, hash: Hash) {
+        self.inner.set(path, hash);
+    }
+    fn get(&self, path: &str) -> Option<Hash> {
+        self.inner.get(path)
+    }
+    fn has(&self, path: &str) -> bool {
+        self.inner.has(path)
+    }
+    fn remove(&self, path: &str) -> Option<Hash> {
+        self.inner.remove(path)
+    }
+    fn list(&self, prefix: &str) -> Vec<crate::LocationEntry> {
+        self.inner.list(prefix)
+    }
+    fn len_prefix(&self, prefix: &str) -> usize {
+        self.inner.len_prefix(prefix)
+    }
+    fn lookup<'a>(&'a self, path: &'a str) -> crate::IndexFuture<'a, Option<Hash>> {
+        if self.refuses(path) {
+            return self.refusal();
+        }
+        self.inner.lookup(path)
+    }
+    fn probe<'a>(&'a self, path: &'a str) -> crate::IndexFuture<'a, bool> {
+        if self.refuses(path) {
+            return self.refusal();
+        }
+        self.inner.probe(path)
+    }
+    fn scan<'a>(
+        &'a self,
+        prefix: &'a str,
+        after: Option<&'a str>,
+        limit: usize,
+    ) -> crate::IndexFuture<'a, crate::ScanPage> {
+        if self.refuses(prefix) || self.unreadable.starts_with(prefix) {
+            return self.refusal();
+        }
+        self.inner.scan(prefix, after, limit)
+    }
+}
+
+/// A content store whose writes are **deferred and then refused**: each `put`
+/// lands in memory and enlists the write scope it was made in, and that
+/// scope's commit fails `StoreError::Full`. A store that holds a scope's writes
+/// and cannot keep them, without IndexedDB: the instrument for a writer that
+/// must answer a refused **commit**, not only a refused put.
+///
+/// ⚠ The bytes stay readable here after the refusal; a real deferred store
+/// drops them. A row asserts what the writer ANSWERS, not what the store holds.
+pub struct RefusesCommit {
+    inner: MemoryContentStore,
+    me: std::sync::OnceLock<std::sync::Weak<RefusesCommit>>,
+    commits: AtomicUsize,
+}
+
+impl RefusesCommit {
+    pub fn new() -> std::sync::Arc<Self> {
+        let store = std::sync::Arc::new(Self {
+            inner: MemoryContentStore::new(),
+            me: std::sync::OnceLock::new(),
+            commits: AtomicUsize::new(0),
+        });
+        let _ = store.me.set(std::sync::Arc::downgrade(&store));
+        store
+    }
+
+    /// How many scope commits were attempted (and refused).
+    pub fn commits(&self) -> usize {
+        self.commits.load(Ordering::Relaxed)
+    }
+}
+
+impl crate::scope::Deferred for RefusesCommit {
+    fn commit(&self, _scope: crate::scope::ScopeId) -> crate::scope::CommitFuture {
+        self.commits.fetch_add(1, Ordering::Relaxed);
+        Box::pin(std::future::ready(Err(StoreError::Full(
+            "the medium refused the commit (a test double)".into(),
+        ))))
+    }
+    fn discard(&self, _scope: crate::scope::ScopeId) {}
+}
+
+impl ContentStore for RefusesCommit {
+    fn put(&self, entity: Entity) -> Result<Hash, StoreError> {
+        if let Some(me) = self.me.get().and_then(std::sync::Weak::upgrade) {
+            let me: std::sync::Arc<dyn crate::scope::Deferred> = me;
+            crate::scope::enlist(&me);
+        }
+        self.inner.put(entity)
+    }
+    fn get(&self, hash: &Hash) -> Option<Entity> {
+        self.inner.get(hash)
+    }
+    fn has(&self, hash: &Hash) -> bool {
+        self.inner.has(hash)
+    }
+    fn remove(&self, hash: &Hash) -> bool {
+        self.inner.remove(hash)
+    }
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

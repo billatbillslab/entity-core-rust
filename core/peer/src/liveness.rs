@@ -52,6 +52,11 @@ use crate::PeerShared;
 /// mask the transport/handshake outcome the caller is about to return.
 /// Errors are logged and swallowed — same contract as the R6 session
 /// writes at the same seams.
+// step 5: the observability writes take the index as `&dyn LocationIndex`
+// because their callers do: the dial API (`remote::get_or_connect`, `pub`)
+// and the synchronous `NetworkLink` / keepalive paths. Step 5 threads the
+// pipeline through them. A write, no read: nothing here can fail open.
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn write_peer_status(
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
@@ -98,9 +103,9 @@ pub(crate) fn write_peer_status(
 /// read-modify-write: [`write_peer_status`] stays a straight write. A
 /// miss (never written, evicted, undecodable) is an ordinary "no status
 /// known" — every caller has a defined behaviour for it.
-// step 4: read by the network link's synchronous writers, the liveness
-// demotion and the keepalive's synchronous escalation; it waits when the
-// write path can.
+// step 5: read by the network link's synchronous writers, the liveness
+// demotion and the keepalive's synchronous escalation, which stay synchronous
+// until step 5.
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn read_peer_status(
     content_store: &dyn ContentStore,

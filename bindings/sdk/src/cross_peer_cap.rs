@@ -333,6 +333,8 @@ fn parent_cap_token_expiry(parent: &Entity) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    // Rows build fixtures with the synchronous mint until step 5 deletes it (K-56).
+    #![allow(deprecated)]
     use super::*;
     use crate::sdk::PeerContextBuilder;
     use entity_capability::{IdScope, PathScope};

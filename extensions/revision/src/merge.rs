@@ -602,6 +602,10 @@ fn decode_deletion_resolution_config(data: &[u8]) -> Option<(String, DeletionRes
 // ---------------------------------------------------------------------------
 
 /// Store a conflict entity at `/{pid}/system/revision/{prefix_hash}/conflicts/{path}`.
+// step 5 deletes: the synchronous form (`pub`). ⚠ An unreadable prior
+// conflict reads as none there (the new one does not record `supersedes`),
+// and a refused bind is not seen. [`store_conflict_async`] is the awaited form.
+#[allow(clippy::disallowed_methods)]
 pub fn store_conflict(
     store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
@@ -611,14 +615,57 @@ pub fn store_conflict(
     remote_version: Hash,
     local_peer_id: &str,
 ) -> Result<Hash, String> {
-    let conflict_path = format!(
+    let conflict_path = conflict_path(local_peer_id, prefix_hash, info);
+    let supersedes = location_index.get(&conflict_path);
+    let entity = conflict_entity(info, supersedes, local_version, remote_version)?;
+    let hash = store.put(entity).map_err(|e| e.to_string())?;
+    location_index.set(&conflict_path, hash);
+    Ok(hash)
+}
+
+/// [`store_conflict`] through the awaited read and write. ⛔ `Err` when the
+/// prior conflict could not be read (never a conflict that forgets the one
+/// it supersedes) or the bind was refused (never a conflict reported stored
+/// that is not there).
+pub async fn store_conflict_async(
+    store: &dyn ContentStore,
+    pipeline: &dyn entity_store::WritePipeline,
+    prefix_hash: &str,
+    info: &ConflictInfo,
+    local_version: Hash,
+    remote_version: Hash,
+    local_peer_id: &str,
+) -> Result<Hash, entity_store::StoreError> {
+    let conflict_path = conflict_path(local_peer_id, prefix_hash, info);
+    let supersedes = pipeline.lookup(&conflict_path).await?;
+    let entity = conflict_entity(info, supersedes, local_version, remote_version)
+        .map_err(entity_store::StoreError::Internal)?;
+    let hash = store.put(entity)?;
+    let cascade = pipeline
+        .set_async(
+            &conflict_path,
+            hash,
+            entity_store::ExecutionContext::default(),
+        )
+        .await;
+    entity_handler::refused_as_store_error(&cascade, &conflict_path)?;
+    Ok(hash)
+}
+
+fn conflict_path(local_peer_id: &str, prefix_hash: &str, info: &ConflictInfo) -> String {
+    format!(
         "/{}/system/revision/{}/conflicts/{}",
         local_peer_id, prefix_hash, info.path
-    );
+    )
+}
 
-    // Check for existing conflict to supersede
-    let supersedes = location_index.get(&conflict_path);
-
+/// ⛔ **ONE conflict entity, both forms.**
+fn conflict_entity(
+    info: &ConflictInfo,
+    supersedes: Option<Hash>,
+    local_version: Hash,
+    remote_version: Hash,
+) -> Result<Entity, String> {
     let mut fields = Vec::new();
 
     if let Some(base) = &info.base {
@@ -679,9 +726,7 @@ pub fn store_conflict(
 
     let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(fields));
     let entity = Entity::new("system/revision/conflict", data).map_err(|e| e.to_string())?;
-    let hash = store.put(entity).map_err(|e| e.to_string())?;
-    location_index.set(&conflict_path, hash);
-    Ok(hash)
+    Ok(entity)
 }
 
 // ---------------------------------------------------------------------------

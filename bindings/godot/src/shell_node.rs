@@ -121,6 +121,9 @@ impl PeerBinding for GodotPeerBinding {
         })
     }
 
+    // K-55: a synchronous engine-facing call over the deprecated L0 write; moves to the
+    // awaited write with browser-rust's step-5 work (`StoreAccess::put_async`).
+    #[allow(deprecated)]
     fn put_entity(
         &self,
         peer_id: &str,
@@ -161,6 +164,9 @@ impl PeerBinding for GodotPeerBinding {
         Ok(())
     }
 
+    // K-55: a synchronous engine-facing call over the deprecated L0 write; moves to the
+    // awaited write with browser-rust's step-5 work (`StoreAccess::put_async`).
+    #[allow(deprecated)]
     fn remove_entity(&self, peer_id: &str, path: &str) {
         if peer_id != self.peer_id {
             return;

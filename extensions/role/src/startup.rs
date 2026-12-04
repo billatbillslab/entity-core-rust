@@ -72,6 +72,10 @@ pub enum StartupError {
 /// `qualified_prefix` is `/{local_peer_id}/`. `context` and `role_name`
 /// follow the usual conventions (R10 reserved-name rejection deferred
 /// to caller).
+// step 5: a synchronous `pub` L0 helper with no caller in this workspace (its
+// only callers are this module's rows), so no awaited sibling is added until
+// one needs it. ⚠ Its bind cannot report a write that did not commit.
+#[allow(clippy::disallowed_methods)]
 pub fn startup_role_definition(
     content_store: &Arc<dyn ContentStore>,
     location_index: &Arc<dyn LocationIndex>,
@@ -117,7 +121,8 @@ pub fn startup_role_definition(
 /// (SI-1).
 #[allow(clippy::too_many_arguments)]
 // R4 startup assignment: each input is a distinct SI seam
-// step 4: a synchronous `pub` startup path (it writes through the sync tree).
+// step 5: a synchronous `pub` startup path (it writes through the sync tree)
+// with no caller in this workspace but this module's rows; as above.
 // A definition that fails to read is `RoleNotFound`: no cap is issued, which
 // fails closed.
 #[allow(clippy::disallowed_methods)]

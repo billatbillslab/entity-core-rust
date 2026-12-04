@@ -20,6 +20,8 @@
 //! - Second POST with same session ID → server reuses session state
 
 #![cfg(all(feature = "http-live", not(target_arch = "wasm32")))]
+// Rows build fixtures with the synchronous writes until step 5 deletes them
+#![allow(clippy::disallowed_methods)]
 
 use std::sync::Arc;
 
@@ -2660,4 +2662,75 @@ async fn http_outbound_resolver_selects_http_profile_when_no_tcp() {
     // stream-transport Connector. (The actual dial would fail since
     // there's no listener at :9999 — that's not what this test gates;
     // it gates the selection.)
+}
+
+/// [`spawn_poll_listener_with_namespace`] over an index whose waiting reads
+/// fail under `/{pid}/{unreadable}` (its synchronous reads still answer, so
+/// the fixtures bind as before).
+async fn spawn_poll_listener_unreadable_under(
+    seed: u8,
+    namespace: &str,
+    unreadable: Option<&str>,
+) -> (
+    String,
+    String,
+    std::sync::Arc<entity_peer::PeerShared>,
+    tokio::task::JoinHandle<()>,
+) {
+    let peer_id = Keypair::from_seed([seed; 32]).peer_id().to_string();
+    let mut builder = PeerBuilder::new().keypair(Keypair::from_seed([seed; 32]));
+    if let Some(unreadable) = unreadable {
+        builder = builder.location_index(Arc::new(entity_store::testing::UnreadableUnder::new(
+            format!("/{peer_id}/{unreadable}"),
+        )));
+    }
+    let server = builder.build().expect("peer builds");
+    let shared = server.shared();
+    server.start_engines(&shared);
+    let listener = HttpLiveListener::bind_poll("127.0.0.1:0", "")
+        .await
+        .expect("poll listener binds")
+        .with_scope(Arc::new(NamespaceScope::new(namespace)));
+    let url = format!("http://{}", listener.bound_addr());
+    let shared_clone = shared.clone();
+    let handle = tokio::spawn(async move {
+        let _ = listener.serve(shared_clone).await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    (url, peer_id, shared, handle)
+}
+
+/// ⛔ Step 4: **every index read a poll GET makes waits and fails, and a
+/// failure is a `500`, never the not-held `404`** — the tree leaf (`lookup`),
+/// the listing (`scan_all`, never a shorter listing), and the content face's
+/// namespace scan. Each arm has a `200` control on the same server over a
+/// readable index (the content face scans from `/`, so no prefix of the
+/// index can be unreadable and that scan still read).
+#[tokio::test]
+async fn a_poll_get_over_an_unreadable_index_is_a_500_not_the_not_held_404() {
+    let ns = "system/content/public";
+    let client = reqwest::Client::new();
+    for (unreadable, expect) in [(None, 200u16), (Some("system/"), 500u16)] {
+        let (url, peer_id, shared, handle) =
+            spawn_poll_listener_unreadable_under(0x7a, ns, unreadable).await;
+        let entity = Entity::new("test/blob", b"step 4".to_vec()).expect("entity");
+        let h = publish_into_namespace(&shared, &peer_id, ns, entity);
+        let leaf = format!("{url}/{peer_id}/{ns}/{}.bin", hex_encode(&h.to_bytes()));
+        let listing = format!("{url}/{peer_id}/{ns}.list");
+        let content = format!("{url}/content/{}", hex_encode(&h.to_bytes()));
+        for (arm, target) in [("leaf", leaf), ("listing", listing), ("content", content)] {
+            let status = client
+                .get(&target)
+                .send()
+                .await
+                .expect("GET sends")
+                .status()
+                .as_u16();
+            assert_eq!(
+                status, expect,
+                "{arm} with the index unreadable under {unreadable:?}"
+            );
+        }
+        handle.abort();
+    }
 }

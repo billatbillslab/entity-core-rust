@@ -33,11 +33,22 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use entity_entity::Entity;
 use entity_handler::{Handler, HandlerContext, HandlerError, HandlerResult};
-use entity_store::{ContentStore, LocationIndex, Retentions};
+use entity_store::{ContentStore, Retentions, WritePipeline};
 
 /// Resolves `system/tree`'s serve bound as the dispatcher computes it, for a
 /// remote `keep`'s reach check. `None` is a bound that cannot be read.
-pub type TreeServeBound = Arc<dyn Fn() -> Option<entity_capability::ServeBound> + Send + Sync>;
+///
+/// ⛔ **Awaited, and `Err` when the bound could not be READ** (K-59): the
+/// synchronous form read an unreadable `system/tree` manifest as *no manifest*,
+/// and the reach check ran under the compiled `max_scope` instead of the
+/// operator's. `Ok(None)` is a bound that does not resolve (refused, `403`).
+pub type TreeServeBound = Arc<
+    dyn Fn() -> entity_store::PipelineFuture<
+            'static,
+            Result<Option<entity_capability::ServeBound>, entity_store::StoreError>,
+        > + Send
+        + Sync,
+>;
 
 /// The `system/signature/keep-request` type name.
 pub const TYPE_KEEP_REQUEST: &str = "system/signature/keep-request";
@@ -47,7 +58,9 @@ pub const TYPE_KEEP_RESULT: &str = "system/signature/keep-result";
 /// The handler at `system/signature`.
 pub struct SignatureHandler {
     content_store: Arc<dyn ContentStore>,
-    location_index: Arc<dyn LocationIndex>,
+    /// The write pipeline (K-54 (b)): a kept signature binds through its
+    /// awaited write, so its consumers run awaited and a refusal is answered.
+    location_index: Arc<dyn WritePipeline>,
     retentions: Arc<Retentions>,
     qualified_pattern: String,
     local_peer_id: String,
@@ -62,7 +75,7 @@ impl SignatureHandler {
     /// A handler over the peer's stores and its ONE retention set.
     pub fn new(
         content_store: Arc<dyn ContentStore>,
-        location_index: Arc<dyn LocationIndex>,
+        location_index: Arc<dyn WritePipeline>,
         retentions: Arc<Retentions>,
         local_peer_id: &str,
     ) -> Self {
@@ -83,7 +96,7 @@ impl SignatureHandler {
     /// at the reach check — an unreadable bound is never "no ceiling".
     pub fn new_serving_remote_callers(
         content_store: Arc<dyn ContentStore>,
-        location_index: Arc<dyn LocationIndex>,
+        location_index: Arc<dyn WritePipeline>,
         retentions: Arc<Retentions>,
         local_peer_id: &str,
         local_identity: entity_hash::Hash,
@@ -107,7 +120,7 @@ impl SignatureHandler {
             }
     }
 
-    fn keep(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn keep(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         // `signature` and `identity` are typed-struct fields — bare maps, read
         // AS CARRIED (C DRAFT 7: a decoder that rebuilt the identity would
         // judge a different one than the one that arrived).
@@ -132,15 +145,18 @@ impl SignatureHandler {
             }
         };
         if self.is_remote(ctx) {
-            return self.keep_remote(ctx, &signature, identity);
+            return self.keep_remote(ctx, &signature, identity).await;
         }
-        match entity_handler::keep_signature(
+        match entity_handler::keep_signature_async(
             &signature,
             identity,
             self.content_store.as_ref(),
             self.location_index.as_ref(),
             &self.retentions,
-        ) {
+            entity_store::ExecutionContext::default(),
+        )
+        .await
+        {
             Ok(kept) => kept_result(&kept),
             Err(refusal) => Ok(refusal_result(&refusal)),
         }
@@ -169,7 +185,7 @@ impl SignatureHandler {
     /// serve bound — never the peer's state — so 6's answer is exactly the one
     /// `get P` already gave. Rule 3's second half ends the recursion: a kept
     /// signature is never itself kept at a remote caller's request.
-    fn keep_remote(
+    async fn keep_remote(
         &self,
         ctx: &HandlerContext,
         signature: &Entity,
@@ -218,7 +234,16 @@ impl SignatureHandler {
             return Ok(refusal_result(&refusal));
         }
         // 5.
-        if !self.caller_may_get(ctx, &held_at) {
+        let may_get = match self.caller_may_get(ctx, &held_at).await {
+            Ok(may_get) => may_get,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "keep: system/tree's serve bound",
+                ))
+            }
+        };
+        if !may_get {
             return Ok(refused(
                 403,
                 "capability_denied",
@@ -227,15 +252,28 @@ impl SignatureHandler {
             ));
         }
         // 6.
-        if self.location_index.get(&held_at) != Some(*request.target()) {
+        // ⛔ A binding the index could not read is `500 storage_error`, never
+        // `404 target_not_held` (§6.7.6 item 2).
+        let bound = match self.location_index.lookup(&held_at).await {
+            Ok(bound) => bound,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    &format!("keep: the index could not be read at {held_at}"),
+                ))
+            }
+        };
+        if bound != Some(*request.target()) {
             return Ok(refusal_result(&entity_handler::KeepRefusal::TargetNotHeld));
         }
-        match entity_handler::store_kept(
+        match entity_handler::store_kept_async(
             &request,
             self.content_store.as_ref(),
             self.location_index.as_ref(),
-            &|path, hash| self.location_index.set(path, hash),
-        ) {
+            entity_store::ExecutionContext::default(),
+        )
+        .await
+        {
             Ok(kept) => kept_result(&kept),
             Err(refusal) => Ok(refusal_result(&refusal)),
         }
@@ -246,12 +284,19 @@ impl SignatureHandler {
     /// peer granted, and a multi-signature root, in this peer's), and
     /// `system/tree`'s serve bound, in this peer's. Any input that cannot be
     /// read refuses.
-    fn caller_may_get(&self, ctx: &HandlerContext, path: &str) -> bool {
+    async fn caller_may_get(
+        &self,
+        ctx: &HandlerContext,
+        path: &str,
+    ) -> Result<bool, entity_store::StoreError> {
         let Some(principal) = ctx.principal_capability.as_ref() else {
-            return false;
+            return Ok(false);
         };
-        let Some(bound) = self.tree_serve_bound.as_ref().and_then(|resolve| resolve()) else {
-            return false;
+        let Some(resolve) = self.tree_serve_bound.as_ref() else {
+            return Ok(false);
+        };
+        let Some(bound) = resolve().await? else {
+            return Ok(false);
         };
         let frame = if principal.granter.as_single().is_some()
             && principal.granter.as_single() == self.local_identity.as_ref()
@@ -265,9 +310,9 @@ impl SignatureHandler {
             )
         };
         let Some(frame) = frame else {
-            return false;
+            return Ok(false);
         };
-        entity_capability::check_caller_path(
+        Ok(entity_capability::check_caller_path(
             "get",
             path,
             principal,
@@ -275,7 +320,7 @@ impl SignatureHandler {
             "system/tree",
             &self.local_peer_id,
             &frame,
-        )
+        ))
     }
 }
 
@@ -312,7 +357,7 @@ fn refused(status: u32, code: &str, message: &str) -> HandlerResult {
 impl Handler for SignatureHandler {
     async fn handle(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         match ctx.operation.as_str() {
-            "keep" => self.keep(ctx),
+            "keep" => self.keep(ctx).await,
             other => Ok(refused(
                 entity_handler::STATUS_NOT_SUPPORTED,
                 "unsupported_operation",

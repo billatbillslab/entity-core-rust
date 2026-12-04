@@ -360,3 +360,25 @@ red. **Grep:** `durable_through(` reached from a scoped road.
   the peer to suspect**, returning a bare string that lost `(507, storage_full)`. Now its own arm:
   `store_refusal_result`, no demote. **Grep before adding a send-side error arm:**
   `demote_peer_on_transport_error` and check that no `PeerError::Storage` can reach it.
+
+## ⛔ State that measures a CALL STACK must travel with the call once the call can wait (2026-11-18, step 4)
+
+**Symptom:** concurrent writes refuse each other `409 cascade_depth_exceeded` at depth 1, or a depth bound that
+never fires on the awaited road.
+
+**Mechanism.** The cascade depth was one `Mutex<u32>` on the dispatcher, incremented around each Phase-1 run. That
+measured *this* cascade only while every cascade was one synchronous call stack. Once a consumer awaits a disk read,
+a second write starts while the first is suspended inside its consumers and reads the first one's depth as its own.
+The same is true of anything shaped *"how deep am I / which scope am I in"*: the write scope (`scope.rs`) solved it
+first, by installing state per poll.
+
+**Rule:** such state is installed for a synchronous run (`cascade_depth::enter`) and **per poll** for an awaited one
+(`cascade_depth::at_depth`), keyed by its owner, never held in a field across an await. **Enforcement:**
+`the_write_path_waits.rs`'s `two_awaited_writes_in_flight_together_each_run_at_their_own_depth` (red when the depth
+stays installed across a suspension) and `an_awaited_cascade_nests_its_depth_and_is_refused_at_the_bound`.
+
+⚠ **Related shape, accepted for step 4 only:** identity and role drive their shared async logic on the synchronous
+road by polling it once with a no-op waker (`road.rs::on_the_sync_road`); a future that pends is reported as a store
+error (fail closed), never blocked on. It is sound only while every read on that road is ready at first poll. Step 5
+deletes it with the synchronous road.
+

@@ -1,3 +1,25 @@
 disallowed-methods = [
     { path = "entity_store::ContentStore::get", reason = "a body read may wait: use `load` (PLAN-2026-11-17-c stage 1)" },
+    # Step 4 (PLAN-2026-11-18-a): the write path can wait. A synchronous write runs the synchronous
+    # consumers and discards what they did; the awaited write runs each consumer's awaited form and
+    # reports the cascade. Step 5 deletes the synchronous forms.
+    { path = "entity_tree::TreeHandler::put", reason = "a write may wait and reports what happened: use `put_async` (step 4, K-55)" },
+    { path = "entity_tree::TreeHandler::remove", reason = "a write may wait and reports what happened: use `remove_async` (step 4, K-55)" },
+    { path = "entity_store::LocationIndex::set", reason = "a write may wait: bind through the pipeline's `set_async` (step 4)" },
+    { path = "entity_store::LocationIndex::remove", reason = "a write may wait: unbind through the pipeline's `remove_async` (step 4)" },
+    { path = "entity_store::LocationIndex::compare_and_swap", reason = "a write may wait: `compare_and_swap_async` (step 4)" },
+    { path = "entity_store::LocationIndex::compare_and_remove", reason = "a write may wait: `compare_and_remove_async` (step 4)" },
+    { path = "entity_store::LocationIndex::compare_and_create", reason = "a write may wait: `compare_and_create_async` (step 4)" },
+    { path = "entity_store::WritePipeline::set_with_context", reason = "a write may wait: `set_async` (step 4)" },
+    { path = "entity_store::WritePipeline::set_with_context_carrying", reason = "a write may wait: `set_carrying_async` (step 4)" },
+    { path = "entity_store::WritePipeline::keep_before_bind", reason = "a keeper may wait: `keep_before_bind_async` (step 4)" },
+    { path = "entity_store::WritePipeline::merge_committed", reason = "an arrival pass may wait: `merge_committed_async` (step 4)" },
+    { path = "entity_store::WritePipeline::remove_with_context", reason = "a write may wait: `remove_async` (step 4)" },
+    { path = "entity_store::WritePipeline::compare_and_swap_with_context", reason = "a write may wait: `compare_and_swap_async` (step 4)" },
+    { path = "entity_store::WritePipeline::compare_and_remove_with_context", reason = "a write may wait: `compare_and_remove_async` (step 4)" },
+    { path = "entity_store::WritePipeline::compare_and_create_with_context", reason = "a write may wait: `compare_and_create_async` (step 4)" },
+    # A-17f-3: the index reads that wait and fail. A failed read is never absence.
+    { path = "entity_store::LocationIndex::get", reason = "an index read may wait and fail: `lookup` (A-17f-3, step 4)" },
+    { path = "entity_store::LocationIndex::has", reason = "an index read may wait and fail: `probe` (A-17f-3, step 4)" },
+    { path = "entity_store::LocationIndex::list", reason = "an index read may wait and fail: `scan` / `scan_all` (A-17f-3, step 4)" },
 ]

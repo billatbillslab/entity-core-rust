@@ -670,8 +670,26 @@ impl PeerManager {
     /// Prefer [`dispatch_write`](Self::dispatch_write) for state mutations —
     /// this stays available for bootstrapping and tests.
     #[allow(dead_code)]
+    #[deprecated(note = "use `put_entity_async`: it waits until the write is kept (K-55)")]
+    #[allow(deprecated)]
     pub fn put_entity(&self, peer_id: &str, path: &str, entity: Entity) -> Option<Hash> {
         self.sdk.peer(peer_id)?.store().put(path, entity).ok()
+    }
+
+    /// [`Self::put_entity`], awaited (L0): kept before it returns, and the
+    /// outcome says whether a consumer halted (K-55).
+    pub async fn put_entity_async(
+        &self,
+        peer_id: &str,
+        path: &str,
+        entity: Entity,
+    ) -> Result<(Hash, crate::WriteOutcome), SdkError> {
+        self.sdk
+            .peer(peer_id)
+            .ok_or_else(|| SdkError::UnknownPeer(peer_id.to_string()))?
+            .store()
+            .put_async(path, entity)
+            .await
     }
 
     /// Dispatch a state write via L1 (async, capability-checked), fire-and-forget.
@@ -725,6 +743,8 @@ impl PeerManager {
 
 #[cfg(test)]
 mod tests {
+    // Rows build fixtures with the synchronous L0 writes until step 5 deletes them (K-55).
+    #![allow(deprecated)]
     use super::*;
     use entity_ecf::{text, to_ecf};
 

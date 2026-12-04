@@ -454,6 +454,8 @@ impl RelayForwarder for PeerRelayForwarder {
 
 #[cfg(test)]
 mod tests {
+    // Rows build fixtures with the synchronous writes until step 5 deletes them
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_store::{MemoryContentStore, MemoryLocationIndex};
 

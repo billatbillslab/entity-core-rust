@@ -5707,3 +5707,374 @@ async fn register_over_an_unreadable_issuer_policy_is_a_storage_error_not_curate
         "an unreadable issuer-policy was answered as unarmed"
     );
 }
+
+// ---------------------------------------------------------------------------
+// PLAN-2026-11-18-a step 4: the write path can wait, and a read that fails is
+// never an absence
+// ---------------------------------------------------------------------------
+
+// The double lives in a `#[cfg(test)]` module of its own: this file is
+// included only under `cfg(test)`, which a source scanner cannot see
+// (`every_location_index_states_its_waiting_reads.rs` reads a file's
+// production part as everything above its first `#[cfg(test)] mod`).
+#[cfg(test)]
+mod doubles_failsafter {
+    use super::*;
+
+    /// A medium whose waiting reads under each armed prefix answer that arm's
+    /// first `allow` reads and fail every one after; synchronous reads and every
+    /// write answer.
+    pub(super) struct FailsAfter {
+        inner: MemoryLocationIndex,
+        armed: std::sync::Mutex<Vec<(String, usize)>>,
+        /// Prefixes whose next waiting read fails, once.
+        once: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FailsAfter {
+        pub(super) fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: MemoryLocationIndex::new(),
+                armed: std::sync::Mutex::new(Vec::new()),
+                once: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+        pub(super) fn arm(&self, prefix: impl Into<String>, allow: usize) {
+            self.armed.lock().unwrap().push((prefix.into(), allow));
+        }
+        pub(super) fn arm_once(&self, prefix: impl Into<String>) {
+            self.once.lock().unwrap().push(prefix.into());
+        }
+        pub(super) fn refuses(&self, path: &str, scan: bool) -> bool {
+            {
+                let mut once = self.once.lock().unwrap();
+                if let Some(i) = once
+                    .iter()
+                    .position(|p| path.starts_with(p.as_str()) || (scan && p.starts_with(path)))
+                {
+                    once.remove(i);
+                    return true;
+                }
+            }
+            let mut armed = self.armed.lock().unwrap();
+            for (p, allow) in armed.iter_mut() {
+                if path.starts_with(p.as_str()) || (scan && p.starts_with(path)) {
+                    if *allow == 0 {
+                        return true;
+                    }
+                    *allow -= 1;
+                }
+            }
+            false
+        }
+        pub(super) fn refusal<'a, T: Send + 'a>() -> entity_store::IndexFuture<'a, T> {
+            entity_store::index_ready(Err(entity_store::StoreError::Internal(
+                "the index could not be read (a test double)".into(),
+            )))
+        }
+    }
+
+    impl LocationIndex for FailsAfter {
+        fn set(&self, path: &str, hash: Hash) {
+            self.inner.set(path, hash)
+        }
+        fn get(&self, path: &str) -> Option<Hash> {
+            self.inner.get(path)
+        }
+        fn has(&self, path: &str) -> bool {
+            self.inner.has(path)
+        }
+        fn remove(&self, path: &str) -> Option<Hash> {
+            self.inner.remove(path)
+        }
+        fn list(&self, prefix: &str) -> Vec<entity_store::LocationEntry> {
+            self.inner.list(prefix)
+        }
+        fn len_prefix(&self, prefix: &str) -> usize {
+            self.inner.len_prefix(prefix)
+        }
+        fn lookup<'a>(&'a self, path: &'a str) -> entity_store::IndexFuture<'a, Option<Hash>> {
+            if self.refuses(path, false) {
+                return Self::refusal();
+            }
+            self.inner.lookup(path)
+        }
+        fn probe<'a>(&'a self, path: &'a str) -> entity_store::IndexFuture<'a, bool> {
+            if self.refuses(path, false) {
+                return Self::refusal();
+            }
+            self.inner.probe(path)
+        }
+        fn scan<'a>(
+            &'a self,
+            prefix: &'a str,
+            after: Option<&'a str>,
+            limit: usize,
+        ) -> entity_store::IndexFuture<'a, entity_store::ScanPage> {
+            if self.refuses(prefix, true) {
+                return Self::refusal();
+            }
+            self.inner.scan(prefix, after, limit)
+        }
+    }
+}
+use doubles_failsafter::FailsAfter;
+
+/// The peer's wiring over a [`FailsAfter`] medium: `(cs, dispatcher, medium)`.
+fn flaky_stores() -> (
+    Arc<dyn ContentStore>,
+    Arc<entity_store::NotifyingLocationIndex>,
+    Arc<FailsAfter>,
+) {
+    let medium = FailsAfter::new();
+    let d = Arc::new(entity_store::NotifyingLocationIndex::new(
+        medium.clone(),
+        Arc::new(|_| {}),
+    ));
+    (Arc::new(MemoryContentStore::new()), d, medium)
+}
+
+fn pair(r: &entity_handler::HandlerResult) -> (u32, Option<String>) {
+    (
+        r.status,
+        entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c),
+    )
+}
+
+/// ⛔ **Step 4 — `local-name:bind` whose pointer did not bind is `500`, not
+/// `200`**: the pipeline cannot read the pointer it would replace (the op's
+/// own read of the current head is answered first).
+#[tokio::test]
+async fn step4_a_local_name_bind_whose_pointer_does_not_bind_is_a_storage_error() {
+    let (cs, d, medium) = flaky_stores();
+    let li: Arc<dyn LocationIndex> = d.clone();
+    let pet = LocalNameHandler::new(cs.clone(), li, PEER.into()).with_pipeline(d);
+    let pointer = crate::local_name_pointer_path(PEER, "alice");
+    medium.arm(pointer.clone(), 1);
+    let r = pet
+        .handle(&ctx(
+            "bind",
+            vec![
+                (text("name"), text("alice")),
+                (text("target_peer_id"), text("z6MkAlice")),
+            ],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        pair(&r),
+        (500, Some("storage_error".into())),
+        "a pointer that did not bind was answered as bound"
+    );
+    assert!(medium.get(&pointer).is_none());
+}
+
+/// An `open` registry over the flaky medium, and its handler.
+fn flaky_open_registry() -> (RegisterRequestHandler, Arc<FailsAfter>, String) {
+    let (cs, d, medium) = flaky_stores();
+    let li: Arc<dyn LocationIndex> = d.clone();
+    let registry = IdentityKeypair::Ed25519(Keypair::generate());
+    let rid = registry.peer_id().as_str().to_string();
+    install_policy(
+        &cs,
+        &li,
+        &rid,
+        &IssuerPolicyData {
+            mode: MODE_OPEN.into(),
+            ..Default::default()
+        },
+    );
+    let handler = reg_handler(&cs, &li, &registry).with_pipeline(d);
+    (handler, medium, rid)
+}
+
+/// ⛔ **Step 4 — `register-request` reads the nonce record and the by-name
+/// pointer with reads that fail**: a nonce it cannot read is `500`, never
+/// *not seen* (a replay honoured), and a by-name pointer it cannot read is
+/// `500`, never *free* (a name issued over a binding that may hold it).
+#[tokio::test]
+async fn step4_register_refuses_a_nonce_or_a_name_it_cannot_read() {
+    let owner = Keypair::generate();
+    for what in ["the nonce record", "the by-name pointer"] {
+        let (handler, medium, rid) = flaky_open_registry();
+        let by_name = crate::by_name_pointer_path(&rid, "billslab.com");
+        // Once: the check's own read fails, and only it — so the answer is
+        // the check's, not the later bind's.
+        if what == "the nonce record" {
+            medium.arm_once(format!("/{rid}/system/registry/register-nonce/"));
+        } else {
+            medium.arm_once(by_name.clone());
+        }
+        let r = handler
+            .handle(&register_ctx(
+                mk_request("billslab.com", owner.peer_id().as_str(), b"s4"),
+                &owner,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            pair(&r),
+            (500, Some("storage_error".into())),
+            "{what}: a failed read was answered as absent"
+        );
+        assert!(medium.get(&by_name).is_none(), "{what}: nothing issued");
+    }
+}
+
+/// ⛔ **Step 4 — a `revoke-request` whose revocation pointer did not bind is
+/// `500`, never `revoked: true`**: a revocation no reader finds excludes
+/// nothing.
+#[tokio::test]
+async fn step4_a_registry_revoke_whose_pointer_does_not_bind_is_a_storage_error() {
+    let (handler, medium, rid) = flaky_open_registry();
+    let owner = Keypair::generate();
+    let issued = handler
+        .handle(&register_ctx(
+            mk_request("billslab.com", owner.peer_id().as_str(), b"r4"),
+            &owner,
+        ))
+        .await
+        .unwrap();
+    let bh = binding_hash_of(&issued);
+    medium.arm(crate::revocation_prefix(&rid), 0);
+    let r = handler
+        .handle(&signed_op_ctx(
+            "revoke-request",
+            TYPE_REVOKE_REQUEST,
+            vec![(text("binding_hash"), Value::Bytes(bh.to_bytes().to_vec()))],
+            &owner,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        pair(&r),
+        (500, Some("storage_error".into())),
+        "a revocation that did not bind was answered as revoked"
+    );
+}
+
+/// ⛔ **Step 4 — `set-issuer-policy` whose policy did not bind is `500`**,
+/// never the policy echoed back as stored.
+#[tokio::test]
+async fn step4_a_set_issuer_policy_that_does_not_bind_is_a_storage_error() {
+    let (handler, medium, rid) = flaky_open_registry();
+    medium.arm(crate::issuer_policy_path(&rid), 0);
+    let policy = Entity::new(
+        entity_types::TYPE_REGISTRY_ISSUER_POLICY,
+        to_ecf(&Value::Map(vec![
+            (text("default_ttl"), entity_ecf::integer(3_600_000)),
+            (text("max_ttl"), entity_ecf::integer(86_400_000)),
+            (text("mode"), text(MODE_OPEN)),
+        ])),
+    )
+    .unwrap();
+    let r = handler
+        .handle(&policy_ctx("set-issuer-policy", policy))
+        .await
+        .unwrap();
+    assert_eq!(
+        pair(&r),
+        (500, Some("storage_error".into())),
+        "a policy that did not bind was answered as stored"
+    );
+}
+
+/// A pinned registry's tree, read in-process: what the live reader would
+/// fetch over the wire.
+struct TreeOf {
+    cs: Arc<dyn ContentStore>,
+    li: Arc<dyn LocationIndex>,
+}
+
+#[async_trait::async_trait]
+impl crate::peer_issued::RegistryTreeReader for TreeOf {
+    async fn read_path(&self, _endpoint: &str, absolute_path: &str) -> Option<Hash> {
+        self.li.get(absolute_path)
+    }
+    async fn read_content(&self, _endpoint: &str, hash: &Hash) -> Option<Entity> {
+        self.cs.get(hash)
+    }
+}
+
+/// ⛔ **Step 4 — the warm cache binds the revocation BEFORE the by-name
+/// pointer, and a revocation that did not bind leaves the name uncached.** A
+/// registry issues a binding and revokes it; this peer warms its cache, and
+/// the revocation's local pointer does not bind. In the old order the by-name
+/// pointer bound first — the revoked binding cached and reachable with its
+/// revocation missing, a silent fail-OPEN. Control: with the medium readable
+/// the name is cached and resolves revoked (`None`).
+#[tokio::test]
+async fn step4_the_warm_cache_never_caches_a_binding_whose_revocation_did_not_bind() {
+    // The registry, its binding, and its revocation of it.
+    let (rcs, rli) = stores();
+    let registry = IdentityKeypair::Ed25519(Keypair::generate());
+    let rid = registry.peer_id().as_str().to_string();
+    install_policy(
+        &rcs,
+        &rli,
+        &rid,
+        &IssuerPolicyData {
+            mode: MODE_OPEN.into(),
+            ..Default::default()
+        },
+    );
+    let source = reg_handler(&rcs, &rli, &registry);
+    let owner = Keypair::generate();
+    let issued = source
+        .handle(&register_ctx(
+            mk_request("billslab.com", owner.peer_id().as_str(), b"w1"),
+            &owner,
+        ))
+        .await
+        .unwrap();
+    let bh = binding_hash_of(&issued);
+    let revoked = source
+        .handle(&signed_op_ctx(
+            "revoke-request",
+            TYPE_REVOKE_REQUEST,
+            vec![(text("binding_hash"), Value::Bytes(bh.to_bytes().to_vec()))],
+            &owner,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(revoked.status, 200, "fixture: revoked at the registry");
+    let reader = TreeOf { cs: rcs, li: rli };
+    let entry = pi_entry(
+        &rid,
+        Some(Value::Map(vec![(
+            text("endpoint"),
+            text("http://registry"),
+        )])),
+    );
+
+    for armed in [false, true] {
+        let (cs, d, medium) = flaky_stores();
+        let li: Arc<dyn LocationIndex> = d.clone();
+        let pipeline: Arc<dyn entity_store::WritePipeline> = d.clone();
+        if armed {
+            medium.arm(revocation_prefix(&rid), 0);
+        }
+        crate::peer_issued::warm_cache_through(
+            &reader,
+            &cs,
+            &li,
+            &pipeline,
+            &entry,
+            "billslab.com",
+        )
+        .await;
+        let by_name = by_name_pointer_path(&rid, "billslab.com");
+        if armed {
+            assert!(
+                medium.get(&by_name).is_none(),
+                "a binding whose revocation did not bind was cached reachable"
+            );
+        } else {
+            assert_eq!(medium.get(&by_name), Some(bh), "control: cached");
+            assert!(
+                resolve_now(&cs, &li, &entry, "billslab.com").is_none(),
+                "control: and resolves revoked"
+            );
+        }
+    }
+}

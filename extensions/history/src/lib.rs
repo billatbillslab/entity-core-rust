@@ -26,6 +26,10 @@ use crate::engine::canonicalize_pattern;
 pub struct HistoryHandler {
     content_store: Arc<dyn ContentStore>,
     location_index: Arc<dyn LocationIndex>,
+    /// The peer's pipeline, when the builder names it: `rollback` rebinds
+    /// through its awaited write and answers a refused bind. Absent, it
+    /// rebinds through the synchronous `set` (step 5 removes the choice).
+    pipeline: Option<Arc<dyn entity_store::WritePipeline>>,
     local_peer_id: String,
     qualified_pattern: String,
 }
@@ -40,9 +44,42 @@ impl HistoryHandler {
         Self {
             content_store,
             location_index,
+            pipeline: None,
             local_peer_id,
             qualified_pattern,
         }
+    }
+
+    /// Rebind through `pipeline`'s awaited write (step 4) — the peer's own,
+    /// the same index `location_index` reads.
+    pub fn with_pipeline(mut self, pipeline: Arc<dyn entity_store::WritePipeline>) -> Self {
+        self.pipeline = Some(pipeline);
+        self
+    }
+
+    /// ⛔ The rollback's rebind. Through the pipeline: a bind refused before
+    /// it bound is that refusal's answer, never `restored`.
+    async fn rebind(&self, path: &str, target_hash: Hash) -> Option<HandlerResult> {
+        match &self.pipeline {
+            Some(pipeline) => {
+                let cascade = pipeline
+                    .set_async(path, target_hash, entity_store::ExecutionContext::default())
+                    .await;
+                entity_handler::write_refusal_result(&cascade, "system/history:rollback")
+            }
+            None => {
+                self.rebind_unawaited(path, target_hash);
+                None
+            }
+        }
+    }
+
+    // step 5 deletes: the synchronous rebind, for a handler built without
+    // its pipeline (`core/peer` names it with `with_pipeline`). ⚠ A refused
+    // bind is not seen here and is answered `restored`.
+    #[allow(clippy::disallowed_methods)]
+    fn rebind_unawaited(&self, path: &str, target_hash: Hash) {
+        self.location_index.set(path, target_hash);
     }
 }
 
@@ -306,7 +343,9 @@ impl HistoryHandler {
 
         // Restore by rebinding the path to the old entity's hash.
         // This goes through normal set, which will itself be recorded in history.
-        self.location_index.set(&path, target_hash);
+        if let Some(refused) = self.rebind(&path, target_hash).await {
+            return Ok(refused);
+        }
 
         let result_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
             (entity_ecf::text("path"), entity_ecf::text(&path)),
@@ -1132,5 +1171,52 @@ mod tests {
             (500, Some("storage_error")),
             "an unreadable transition ended the walk: a shorter history was served"
         );
+    }
+
+    /// ⛔ **A rollback whose rebind the pipeline refuses answers that
+    /// refusal's pair, never `restored`** (step 4). Before: the synchronous
+    /// `set` on the peer's pipeline was refused in silence and the rollback
+    /// answered `200` with the path still bound to the newer entity. A path
+    /// whose first segment is not a peer id (§5.4) is refused by every
+    /// pipeline write, so the history is seeded under the pipeline, in the
+    /// index it wraps.
+    #[tokio::test]
+    async fn a_rollback_whose_rebind_is_refused_answers_the_refusal() {
+        let pid = test_peer_id();
+        let store = Arc::new(MemoryContentStore::new());
+        let inner = Arc::new(MemoryLocationIndex::new());
+        let pipeline = Arc::new(entity_store::NotifyingLocationIndex::new(
+            inner.clone(),
+            Arc::new(|_| {}),
+        ));
+        let handler =
+            HistoryHandler::new(store, pipeline.clone(), pid.clone()).with_pipeline(pipeline);
+        let path = "/peerx/docs/readme".to_string();
+        let original = Entity::new("test/doc", entity_ecf::to_ecf(&entity_ecf::text("a"))).unwrap();
+        let original_hash = handler.content_store.put(original).unwrap();
+        let newer = Entity::new("test/doc", entity_ecf::to_ecf(&entity_ecf::text("b"))).unwrap();
+        let newer_hash = handler.content_store.put(newer).unwrap();
+        inner.set(&path, newer_hash);
+        let t1 = store_transition(&handler, &path, "created", Some(original_hash), None);
+        let t2 = store_transition(&handler, &path, "updated", Some(newer_hash), Some(t1));
+        inner.set(&format!("/{pid}/system/history/head{path}"), t2);
+
+        let params_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+            (entity_ecf::text("path"), entity_ecf::text(&path)),
+            (
+                entity_ecf::text("target_hash"),
+                entity_ecf::Value::Bytes(original_hash.to_bytes().to_vec()),
+            ),
+        ]));
+        let params = Entity::new(entity_types::TYPE_HISTORY_ROLLBACK_PARAMS, params_data).unwrap();
+        let ctx = make_ctx(&handler, "rollback", params);
+        let r = handler.handle(&ctx).await.unwrap();
+        let code = entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c);
+        assert_eq!(
+            (r.status, code.as_deref()),
+            (400, Some("invalid_path")),
+            "a refused rebind was answered as restored"
+        );
+        assert_eq!(inner.get(&path), Some(newer_hash), "nothing was restored");
     }
 }

@@ -16,6 +16,8 @@
 //! handler that refused everything would fail the controls.
 
 #![cfg(not(target_arch = "wasm32"))]
+// Rows build fixtures with the synchronous writes until step 5 deletes them
+#![allow(clippy::disallowed_methods)]
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -29,7 +31,7 @@ use entity_handler::{Handler, HandlerContext};
 use entity_hash::Hash;
 use entity_peer::signature_handler::{SignatureHandler, TreeServeBound};
 use entity_store::{
-    ContentStore, LocationIndex, MemoryContentStore, MemoryLocationIndex, Retentions,
+    ContentStore, MemoryContentStore, MemoryLocationIndex, Retentions, WritePipeline,
 };
 use entity_types::SignatureData;
 
@@ -37,7 +39,7 @@ struct World {
     local: Keypair,
     caller: Keypair,
     cs: Arc<dyn ContentStore>,
-    li: Arc<dyn LocationIndex>,
+    li: Arc<dyn WritePipeline>,
     retentions: Arc<Retentions>,
 }
 
@@ -47,7 +49,7 @@ impl World {
             local: Keypair::from_seed([0x61; 32]),
             caller: Keypair::from_seed([0x62; 32]),
             cs: Arc::new(MemoryContentStore::new()),
-            li: Arc::new(MemoryLocationIndex::new()),
+            li: entity_store::Unhooked::over(Arc::new(MemoryLocationIndex::new())),
             retentions: Arc::new(Retentions::new()),
         }
     }
@@ -72,7 +74,7 @@ impl World {
     }
     fn handler(&self, bound: Option<Vec<GrantEntry>>) -> SignatureHandler {
         let resolver: TreeServeBound = Arc::new(move || {
-            bound.clone().map(|grants| {
+            Box::pin(std::future::ready(Ok(bound.clone().map(|grants| {
                 ServeBound::for_handler(
                     Some(grants),
                     &CapabilityToken {
@@ -87,7 +89,7 @@ impl World {
                         delegation_caveats: None,
                     },
                 )
-            })
+            }))))
         });
         SignatureHandler::new_serving_remote_callers(
             self.cs.clone(),
@@ -395,7 +397,7 @@ async fn a_built_peer_resolves_the_tree_bound_and_admits_a_legitimate_keep() {
         local,
         caller,
         cs: shared.content_store.clone(),
-        li: shared.location_index.clone(),
+        li: shared.pipeline.clone(),
         retentions: Arc::new(Retentions::new()),
     };
     let r = handler
@@ -412,4 +414,143 @@ async fn a_built_peer_resolves_the_tree_bound_and_admits_a_legitimate_keep() {
         .await
         .unwrap();
     assert_eq!(answer(&r), (403, "capability_denied".into()), "control");
+}
+
+/// ⛔ **K-59: `system/tree`'s serve bound that cannot be READ refuses the keep
+/// `500 storage_error`.** The synchronous resolver read an unreadable manifest
+/// as *no manifest*, resolved the compiled handler alone, and checked the reach
+/// under its compiled `max_scope` instead of the operator's.
+#[tokio::test]
+async fn a_tree_bound_whose_manifest_cannot_be_read_is_a_storage_error() {
+    let local = Keypair::from_seed([0x67; 32]);
+    let caller = Keypair::from_seed([0x68; 32]);
+    let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    let peer = entity_peer::PeerBuilder::new()
+        .keypair(Keypair::from_seed([0x67; 32]))
+        .content_store(store.clone())
+        .build()
+        .unwrap();
+    let pid = local.peer_id().to_string();
+    let shared = peer.shared();
+    let e = Entity::new("test/doc", entity_ecf::to_ecf(&entity_ecf::text("t"))).unwrap();
+    let t = shared.content_store.put(e).unwrap();
+    let at = format!("/{pid}/app/doc");
+    shared.location_index.set(&at, t);
+    let handler = shared
+        .handler_registry
+        .get(&format!("/{pid}/system/signature"))
+        .expect("the signature handler is registered");
+    let w = World {
+        local,
+        caller,
+        cs: shared.content_store.clone(),
+        li: shared.pipeline.clone(),
+        retentions: Arc::new(Retentions::new()),
+    };
+    let keep = || {
+        w.ctx(
+            w.request(&w.caller, t),
+            std::slice::from_ref(&at),
+            &["app/*"],
+        )
+    };
+    assert_eq!(
+        handler.handle(&keep()).await.unwrap().status,
+        200,
+        "control"
+    );
+
+    let manifest = shared
+        .location_index
+        .get(&format!("/{pid}/system/tree"))
+        .expect("system/tree's manifest is bound");
+    store.make_unreadable(manifest);
+    let r = handler.handle(&keep()).await.unwrap();
+    assert_eq!(answer(&r), (500, "storage_error".into()));
+}
+
+/// A world whose index's waiting reads fail under `app/` (its synchronous
+/// reads still answer): a medium that cannot answer, seen by the form that can
+/// say so.
+fn unreadable_under_app() -> World {
+    let mut w = World::new();
+    let inner = Arc::new(entity_store::testing::UnreadableUnder::new(w.p("app/")));
+    w.li = entity_store::Unhooked::over(inner);
+    w
+}
+
+/// ⛔ Step 4: **a remote keep whose step 6 cannot read the binding at P is
+/// `500 storage_error`**, never `404 target_not_held` — which tells the caller
+/// the peer does not hold what it may well hold (§6.7.6 item 2). Driven
+/// through the handler with the inbound wire context; control on a readable
+/// index of the same shape.
+#[tokio::test]
+async fn a_remote_keep_whose_binding_cannot_be_read_is_a_storage_error() {
+    let w = World::new();
+    let t = w.bind("app/doc", "t");
+    let r = w
+        .handler(tree_bound())
+        .handle(&w.ctx(w.request(&w.caller, t), &[w.p("app/doc")], &["app/*"]))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "control: {:?}", answer(&r));
+
+    let w = unreadable_under_app();
+    let t = w.bind("app/doc", "t");
+    let r = w
+        .handler(tree_bound())
+        .handle(&w.ctx(w.request(&w.caller, t), &[w.p("app/doc")], &["app/*"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        answer(&r),
+        (500, "storage_error".into()),
+        "a binding that could not be read was answered as not held"
+    );
+    assert!(!pointer_bound(&w, &w.caller, &t), "and nothing was kept");
+}
+
+/// ⛔ Step 4: **a local keep whose *is it held* scan fails is `500
+/// storage_error`**, never `404 target_not_held` and never kept: the handler
+/// keeps through `keep_signature_async`, whose held check scans the index to
+/// the end or says it could not.
+#[tokio::test]
+async fn a_local_keep_whose_held_check_cannot_read_is_a_storage_error() {
+    let local_ctx = |w: &World, params: Entity| {
+        let execute = Entity::new(
+            "system/protocol/execute",
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
+                entity_ecf::text("operation"),
+                entity_ecf::text("keep"),
+            )])),
+        )
+        .unwrap();
+        HandlerContext::builder(execute, params)
+            .pattern(format!("/{}/system/signature", w.pid()))
+            .operation("keep")
+            .included(HashMap::new())
+            .build()
+    };
+    let w = World::new();
+    let t = w.bind("app/doc", "t");
+    let r = w
+        .handler(tree_bound())
+        .handle(&local_ctx(&w, w.request(&w.local, t)))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "control: {:?}", answer(&r));
+
+    let w = unreadable_under_app();
+    let t = w.bind("app/doc", "t");
+    let r = w
+        .handler(tree_bound())
+        .handle(&local_ctx(&w, w.request(&w.local, t)))
+        .await
+        .unwrap();
+    assert_eq!(
+        answer(&r),
+        (500, "storage_error".into()),
+        "a held check that could not read the index was answered as not held"
+    );
+    assert!(!pointer_bound(&w, &w.local, &t), "and nothing was kept");
 }

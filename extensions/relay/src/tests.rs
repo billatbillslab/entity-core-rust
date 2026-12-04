@@ -2009,3 +2009,132 @@ async fn an_unreachable_hop_still_takes_the_6_2_1_fallback() {
         "and the fallback actually stored something"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Step 4 (PLAN-2026-11-18-a): the writes go through the awaited pipeline
+// ---------------------------------------------------------------------------
+
+/// A relay whose pipeline is a real dispatcher over `inner`, and the
+/// dispatcher (to read back through).
+/// A peer id a real pipeline accepts as a path's first segment.
+fn piped_peer() -> String {
+    IdentityKeypair::from(Keypair::generate())
+        .peer_id()
+        .as_str()
+        .to_string()
+}
+
+fn piped_relay(
+    cs: &Arc<dyn ContentStore>,
+    inner: Arc<dyn LocationIndex>,
+    peer: &str,
+) -> (RelayHandler, Arc<entity_store::NotifyingLocationIndex>) {
+    let pipeline = Arc::new(entity_store::NotifyingLocationIndex::new(
+        inner,
+        Arc::new(|_| {}),
+    ));
+    let r = RelayHandler::new(cs.clone(), pipeline.clone(), peer.into())
+        .with_pipeline(pipeline.clone());
+    (r, pipeline)
+}
+
+/// ⛔ **A put whose bind does not land is the refusal's own pair, never a
+/// stored entry** (§4.3: fail-closed, no partial effect). The index under the
+/// relay's store cannot be read, so the pipeline refuses the write before it
+/// binds (`500 storage_error`); the synchronous `set` answered `200` with a
+/// `stored_at` the relay was not holding.
+///
+/// **Mutation:** in `RelayHandler::bind`, discard `write_refusal_result` and
+/// answer `None`; the put answers `200` and this goes red.
+#[tokio::test]
+async fn a_put_whose_bind_is_refused_answers_500_storage_error_and_stores_nothing() {
+    let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+    let peer = piped_peer();
+    let unreadable = Arc::new(entity_store::testing::UnreadableUnder::new(format!(
+        "/{peer}/system/relay/store/"
+    )));
+    let (r, _) = piped_relay(&cs, unreadable.clone(), &peer);
+    let kp = IdentityKeypair::from(Keypair::generate());
+    let inner = inner_envelope(7);
+
+    let put = r
+        .handle(&put_ctx(&kp, "alice-ns", None, &inner))
+        .await
+        .unwrap();
+    assert_eq!(
+        (put.status, result_code(&put).as_deref()),
+        (500, Some("storage_error")),
+        "a refused bind answered as stored"
+    );
+    assert!(unreadable
+        .list(&format!("/{peer}/system/relay/store/"))
+        .is_empty());
+    assert_eq!(
+        r.live_store_bytes(now_ms_for_tests()),
+        0,
+        "the poll log took an entry that was never bound"
+    );
+}
+
+/// A put through the pipeline binds both paths where the poller reads them.
+#[tokio::test]
+async fn a_put_through_the_pipeline_binds_the_entry_and_the_inner() {
+    let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+    let peer = piped_peer();
+    let (r, pipeline) = piped_relay(&cs, Arc::new(MemoryLocationIndex::new()), &peer);
+    let kp = IdentityKeypair::from(Keypair::generate());
+    let inner = inner_envelope(8);
+    let put = r
+        .handle(&put_ctx(&kp, "alice-ns", None, &inner))
+        .await
+        .unwrap();
+    assert_eq!(put.status, 200, "{:?}", result_code(&put));
+    let inner_path = inner_store_path(&peer, "alice-ns", &inner.content_hash.to_hex());
+    assert_eq!(
+        pipeline.lookup(&inner_path).await.unwrap(),
+        Some(inner.content_hash)
+    );
+}
+
+/// The same for `:advertise`: a refused bind is not `advertised: true`.
+///
+/// **Mutation:** as above; the advertise answers `200`.
+#[tokio::test]
+async fn an_advertise_whose_bind_is_refused_answers_500_storage_error() {
+    let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+    let peer = piped_peer();
+    let (r, _) = piped_relay(
+        &cs,
+        Arc::new(entity_store::testing::UnreadableUnder::new(format!(
+            "/{peer}/system/relay/advertise/"
+        ))),
+        &peer,
+    );
+    let ad = AdvertiseData {
+        modes: vec![MODE_STORE.into()],
+        endpoints: vec![],
+        limits: AdvertiseLimits {
+            max_envelope_size: None,
+            max_storage_bytes: None,
+            max_retention_ms: None,
+            forward_rate_limit: None,
+        },
+        caps_required: vec![],
+        expires_at: None,
+    };
+    let res = r
+        .handle(&ctx("advertise", ad.to_entity().unwrap(), None, vec![]))
+        .await
+        .unwrap();
+    assert_eq!(
+        (res.status, result_code(&res).as_deref()),
+        (500, Some("storage_error"))
+    );
+}
+
+fn now_ms_for_tests() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}

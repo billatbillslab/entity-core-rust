@@ -161,6 +161,21 @@ pub trait PreBindHook: Send + Sync {
         carried: &HashMap<Hash, Entity>,
         binds: &HashSet<Hash>,
     ) -> Option<PreBindRelease>;
+
+    /// [`Self::before_bind`] as an awaited write runs it, so a keeper can read
+    /// what it selects through a read that waits and fails. **The default is
+    /// the synchronous form**; a keeper that reads stored bodies overrides it.
+    fn before_bind_async<'a>(
+        &'a self,
+        path: &'a str,
+        hash: Hash,
+        carried: &'a HashMap<Hash, Entity>,
+        binds: &'a HashSet<Hash>,
+    ) -> PipelineFuture<'a, Option<PreBindRelease>> {
+        Box::pin(std::future::ready(
+            self.before_bind(path, hash, carried, binds),
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -189,6 +204,13 @@ pub trait PostMergeHook: Send + Sync {
 
     /// Judge what the merge bound. `applied` is in the merge's bind order.
     fn after_merge(&self, applied: &[(String, Hash)]);
+
+    /// [`Self::after_merge`] as an awaited merge runs it. **The default is the
+    /// synchronous form**; a pass that reads stored bodies overrides it.
+    fn after_merge_async<'a>(&'a self, applied: &'a [(String, Hash)]) -> PipelineFuture<'a, ()> {
+        self.after_merge(applied);
+        Box::pin(std::future::ready(()))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -227,7 +249,38 @@ pub trait SyncTreeHook: Send + Sync {
     /// Handler pattern for per-write context attribution (SYSTEM-COMPOSITION §1.4).
     /// The dispatcher sets `ctx.handler_pattern` to this value before calling `on_tree_change`.
     fn handler_pattern(&self) -> &str;
+
+    /// [`Self::on_tree_change`] as an awaited write runs it
+    /// ([`WritePipeline::set_async`] and its siblings), so a consumer can read
+    /// through a read that waits and fails (`load`, `lookup`, `scan`).
+    ///
+    /// **The default is the synchronous form**, so a consumer that reads
+    /// nothing stored needs nothing here. A consumer that reads overrides it,
+    /// and writes through the pipeline's `*_async` writes, so its own
+    /// cascade waits too.
+    ///
+    /// ⛔ **A read that fails is not an absence here either** (§6.7.6): a
+    /// consumer that cannot establish what it acts on halts with
+    /// `is_error: true` (`500 storage_error`), and the write still lands —
+    /// a halt never reverses a binding.
+    fn on_tree_change_async<'a>(
+        &'a self,
+        event: &'a TreeChangeEvent,
+        ctx: &'a mut ExecutionContext,
+    ) -> PipelineFuture<'a, Result<(), CascadeHalt>> {
+        Box::pin(std::future::ready(self.on_tree_change(event, ctx)))
+    }
 }
+
+/// What a pipeline write that may wait returns, and what an awaited Phase-1
+/// consumer returns: `Send` on native, where dispatch futures are; not on
+/// wasm. The same split as [`LoadFuture`].
+#[cfg(not(target_arch = "wasm32"))]
+pub type PipelineFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+/// What a pipeline write that may wait returns (wasm: not `Send`).
+#[cfg(target_arch = "wasm32")]
+pub type PipelineFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 'a>>;
 
 /// Maximum cascade depth before the system refuses the write (§3.2).
 pub const CASCADE_DEPTH_LIMIT: u32 = 32;
@@ -360,6 +413,44 @@ impl CascadeResult {
     }
 }
 
+/// ⭐ **What a write that landed reports** (store DRAFT 2 §5.1, §5.3: *an L0
+/// write reports what the commit and the chain did*). A write that did not
+/// land is not an outcome but a refusal, the caller's error type
+/// (`500 storage_error` / `507 storage_full`, or a pre-write refusal's pair).
+///
+/// ⛔ **A halt is never indistinguishable from a full commit.** The synchronous
+/// L0 put discarded its [`CascadeResult`], so a write whose chain stopped
+/// reported *saved*; this is the type that carries it out.
+#[derive(Debug, Clone)]
+pub enum WriteOutcome {
+    /// The commit happened and every Phase-1 consumer completed (`200`).
+    Committed,
+    /// The commit happened and the chain stopped (`207`). The cascade names
+    /// who completed, who halted and who was skipped: the content of the
+    /// `system/tree/partial-result`. The binding stays.
+    Halted(CascadeResult),
+}
+
+impl WriteOutcome {
+    /// The outcome of a write whose binding committed, or the cascade back
+    /// when the write was refused before it bound (`binding_committed: false`).
+    pub fn of(cascade: CascadeResult) -> Result<Self, CascadeResult> {
+        if !cascade.binding_committed {
+            return Err(cascade);
+        }
+        Ok(if cascade.is_complete() {
+            Self::Committed
+        } else {
+            Self::Halted(cascade)
+        })
+    }
+
+    /// True for a full commit; false for a halt.
+    pub fn is_committed(&self) -> bool {
+        matches!(self, Self::Committed)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // NotifyingLocationIndex — emit pathway dispatcher (SYSTEM-COMPOSITION §1.3)
 // ---------------------------------------------------------------------------
@@ -379,7 +470,6 @@ pub struct NotifyingLocationIndex {
     inner: Arc<dyn LocationIndex>,
     sync_hooks: RwLock<Vec<Arc<dyn SyncTreeHook>>>,
     on_change_broadcast: Arc<dyn Fn(TreeChangeEvent) + Send + Sync>,
-    cascade_depth: Mutex<u32>,
     /// Per-chain cascade depth accumulator (P1). Tracks the accumulated
     /// cascade depth for each chain_id across peers, preventing a chain
     /// crossing N peers from allowing N×CASCADE_DEPTH_LIMIT total depth.
@@ -415,7 +505,6 @@ impl NotifyingLocationIndex {
             inner,
             sync_hooks: RwLock::new(Vec::new()),
             on_change_broadcast,
-            cascade_depth: Mutex::new(0),
             chain_cascade_depths: Mutex::new(HashMap::new()),
             context_field_registry: RwLock::new(Vec::new()),
             pre_bind_hooks: RwLock::new(Vec::new()),
@@ -452,38 +541,59 @@ impl NotifyingLocationIndex {
     }
 }
 
-/// RAII guard that decrements cascade_depth on drop, even if a hook panics.
-struct CascadeGuard<'a> {
-    depth: &'a Mutex<u32>,
+/// The per-write fields a Phase-1 consumer runs under (SYSTEM-COMPOSITION
+/// §1.4): the dispatcher sets the consumer's own, then puts the writer's back.
+struct Attribution {
+    handler_pattern: Option<String>,
+    operation: Option<String>,
+    capability: Option<Hash>,
+    handler_grant: Option<Hash>,
 }
 
-impl Drop for CascadeGuard<'_> {
-    fn drop(&mut self) {
-        // Use unwrap_or_else to handle poisoned mutex during panic unwind.
-        // If the mutex is poisoned, we still need to decrement to avoid
-        // permanently bricking the cascade counter.
-        let mut guard = self.depth.lock().unwrap_or_else(|e| e.into_inner());
-        *guard -= 1;
+impl Attribution {
+    fn to_consumer(ctx: &mut ExecutionContext, hook: &dyn SyncTreeHook) -> Self {
+        let saved = Self {
+            handler_pattern: ctx.handler_pattern.take(),
+            operation: ctx.operation.take(),
+            capability: ctx.capability.take(),
+            handler_grant: ctx.handler_grant.take(),
+        };
+        ctx.handler_pattern = Some(hook.handler_pattern().to_string());
+        ctx.operation = Some(hook.name().to_string());
+        saved
+    }
+
+    fn restore(self, ctx: &mut ExecutionContext) {
+        ctx.handler_pattern = self.handler_pattern;
+        ctx.operation = self.operation;
+        ctx.capability = self.capability;
+        ctx.handler_grant = self.handler_grant;
     }
 }
 
+/// One Phase-1 run, prepared: the context at its depth, the event, the hooks.
+struct PreparedEvent {
+    ctx: ExecutionContext,
+    event: TreeChangeEvent,
+    hooks: Vec<Arc<dyn SyncTreeHook>>,
+}
+
+// the storage layer: implements and forwards the synchronous index (step 4's lock is for its consumers)
+#[allow(clippy::disallowed_methods)]
 impl NotifyingLocationIndex {
-    /// Shared dispatch logic: fire sync hooks then broadcast.
-    /// Called after the tree mutation and no-op check have passed.
-    ///
-    /// Returns a `CascadeResult` describing which consumers ran, halted, or
-    /// were skipped. On halt, subsequent Phase 1 consumers are skipped and the
-    /// Phase 2 broadcast does NOT fire (PROPOSAL-CASCADE-SEMANTICS §4.2).
-    #[tracing::instrument(
-        level = "debug",
-        skip_all,
-        fields(
-            path = %path,
-            change = ?change_type,
-            hooks = tracing::field::Empty,
-        ),
-    )]
-    fn dispatch_event(
+    /// This dispatcher's key for its cascade depth ([`cascade_depth`]).
+    fn id(&self) -> usize {
+        self as *const Self as usize
+    }
+
+    /// The depth a write starting now would run its consumers at.
+    fn depth_here(&self) -> u32 {
+        cascade_depth::current(self.id())
+    }
+
+    /// Everything a Phase-1 run does before its first consumer, shared by the
+    /// synchronous and the awaited run.
+    fn prepare_event(
         &self,
         path: &str,
         hash: Hash,
@@ -491,17 +601,9 @@ impl NotifyingLocationIndex {
         new_hash: Option<Hash>,
         change_type: ChangeType,
         context: Option<ExecutionContext>,
-    ) -> CascadeResult {
-        // Increment cascade depth. The guard decrements on drop (panic-safe).
-        {
-            *self.cascade_depth.lock().unwrap() += 1;
-        }
-        let _guard = CascadeGuard {
-            depth: &self.cascade_depth,
-        };
-
+    ) -> PreparedEvent {
         let mut ctx = context.unwrap_or_default();
-        ctx.cascade_depth = *self.cascade_depth.lock().unwrap();
+        ctx.cascade_depth = self.depth_here() + 1;
 
         // Cross-peer cascade depth tracking (P1): when a chain_id is present,
         // check accumulated depth across peers. This prevents a chain crossing
@@ -533,78 +635,168 @@ impl NotifyingLocationIndex {
         // Clone the hook list to avoid holding RwLock during dispatch
         // (hooks may write to tree, triggering nested dispatch calls).
         let hooks: Vec<Arc<dyn SyncTreeHook>> = self.sync_hooks.read().unwrap().clone();
-        let hook_names: Vec<String> = hooks.iter().map(|h| h.name().to_string()).collect();
         tracing::Span::current().record("hooks", hooks.len());
+        PreparedEvent { ctx, event, hooks }
+    }
+
+    /// The consumer at `at` halted: later consumers are skipped and Phase 2
+    /// does not fire (§4.2).
+    fn halted(
+        path: &str,
+        halt: CascadeHalt,
+        completed: Vec<String>,
+        hooks: &[Arc<dyn SyncTreeHook>],
+        at: usize,
+        depth: u32,
+    ) -> CascadeResult {
+        let skipped: Vec<String> = hooks[at + 1..]
+            .iter()
+            .map(|h| h.name().to_string())
+            .collect();
+        tracing::warn!(
+            path = %path,
+            consumer = %halt.consumer_name,
+            error_code = halt.error_code,
+            error = %halt.error_message,
+            "cascade halted by Phase 1 consumer"
+        );
+        let (halted, errored) = if halt.is_error {
+            (Vec::new(), vec![halt])
+        } else {
+            (vec![halt], Vec::new())
+        };
+        CascadeResult {
+            binding_committed: true,
+            consumers_completed: completed,
+            consumers_halted: halted,
+            consumers_errored: errored,
+            consumers_skipped: skipped,
+            cascade_depth: depth,
+        }
+    }
+
+    /// Every consumer completed: Phase 2 with the settled context.
+    fn settled(
+        &self,
+        event: TreeChangeEvent,
+        ctx: ExecutionContext,
+        completed: Vec<String>,
+    ) -> CascadeResult {
+        // Rebuild the event with post-hook context so Phase 2 consumers
+        // (revision, UI, FFI) see the settled execution state.
+        let depth = ctx.cascade_depth;
+        let settled_event = TreeChangeEvent {
+            context: Some(ctx),
+            ..event
+        };
+        // ⛔ Phase 2 is output: announced once the write is kept (`scope::after_commit`).
+        let broadcast = self.on_change_broadcast.clone();
+        scope::after_commit(Box::new(move || broadcast(settled_event)));
+        CascadeResult::success(completed, depth)
+    }
+
+    /// Shared dispatch logic: fire sync hooks then broadcast.
+    /// Called after the tree mutation and no-op check have passed.
+    ///
+    /// Returns a `CascadeResult` describing which consumers ran, halted, or
+    /// were skipped. On halt, subsequent Phase 1 consumers are skipped and the
+    /// Phase 2 broadcast does NOT fire (PROPOSAL-CASCADE-SEMANTICS §4.2).
+    #[tracing::instrument(
+        level = "debug",
+        skip_all,
+        fields(
+            path = %path,
+            change = ?change_type,
+            hooks = tracing::field::Empty,
+        ),
+    )]
+    fn dispatch_event(
+        &self,
+        path: &str,
+        hash: Hash,
+        previous_hash: Option<Hash>,
+        new_hash: Option<Hash>,
+        change_type: ChangeType,
+        context: Option<ExecutionContext>,
+    ) -> CascadeResult {
+        let PreparedEvent {
+            mut ctx,
+            event,
+            hooks,
+        } = self.prepare_event(path, hash, previous_hash, new_hash, change_type, context);
+        // The consumers' own writes nest one level below this one.
+        let _entered = cascade_depth::enter(self.id(), ctx.cascade_depth);
         let mut completed: Vec<String> = Vec::new();
-
         for (i, hook) in hooks.iter().enumerate() {
-            // Save per-write fields from the original writer, set hook's values
-            // (SYSTEM-COMPOSITION §1.4: dispatcher sets per-write fields per consumer).
-            let saved_pattern = ctx.handler_pattern.take();
-            let saved_operation = ctx.operation.take();
-            let saved_capability = ctx.capability.take();
-            let saved_grant = ctx.handler_grant.take();
-
-            ctx.handler_pattern = Some(hook.handler_pattern().to_string());
-            ctx.operation = Some(hook.name().to_string());
-
+            let saved = Attribution::to_consumer(&mut ctx, hook.as_ref());
             let hook_span = tracing::trace_span!(
                 "sync_hook",
                 consumer = %hook.name(),
                 pattern = %hook.handler_pattern(),
             );
             let result = hook_span.in_scope(|| hook.on_tree_change(&event, &mut ctx));
-
-            // Restore per-write fields for next hook
-            ctx.handler_pattern = saved_pattern;
-            ctx.operation = saved_operation;
-            ctx.capability = saved_capability;
-            ctx.handler_grant = saved_grant;
-
-            match result {
-                Ok(()) => {
-                    completed.push(hook_names[i].clone());
-                }
-                Err(halt) => {
-                    let skipped: Vec<String> = hook_names[i + 1..].to_vec();
-                    tracing::warn!(
-                        path = %path,
-                        consumer = %halt.consumer_name,
-                        error_code = halt.error_code,
-                        error = %halt.error_message,
-                        "cascade halted by Phase 1 consumer"
-                    );
-                    // Phase 2 broadcast does NOT fire on halt (§4.2).
-                    let (halted, errored) = if halt.is_error {
-                        (Vec::new(), vec![halt])
-                    } else {
-                        (vec![halt], Vec::new())
-                    };
-                    return CascadeResult {
-                        binding_committed: true,
-                        consumers_completed: completed,
-                        consumers_halted: halted,
-                        consumers_errored: errored,
-                        consumers_skipped: skipped,
-                        cascade_depth: ctx.cascade_depth,
-                    };
-                }
+            saved.restore(&mut ctx);
+            if let Err(halt) = result {
+                return Self::halted(path, halt, completed, &hooks, i, ctx.cascade_depth);
             }
+            completed.push(hook.name().to_string());
         }
+        self.settled(event, ctx, completed)
+    }
 
-        // Phase 2: async broadcast with settled context.
-        // Rebuild the event with post-hook context so Phase 2 consumers
-        // (revision, UI, FFI) see the settled execution state.
-        let settled_event = TreeChangeEvent {
-            context: Some(ctx.clone()),
-            ..event
+    /// [`Self::dispatch_event`] for an awaited write: each consumer runs its
+    /// [`SyncTreeHook::on_tree_change_async`], in the same order, with the
+    /// same halting, at a depth carried by this run rather than by the thread.
+    #[tracing::instrument(
+        level = "debug",
+        skip_all,
+        fields(
+            path = %path,
+            change = ?change_type,
+            hooks = tracing::field::Empty,
+        ),
+    )]
+    async fn dispatch_event_async(
+        &self,
+        path: &str,
+        hash: Hash,
+        previous_hash: Option<Hash>,
+        new_hash: Option<Hash>,
+        change_type: ChangeType,
+        context: Option<ExecutionContext>,
+    ) -> CascadeResult {
+        use tracing::Instrument;
+        let PreparedEvent {
+            mut ctx,
+            event,
+            hooks,
+        } = self.prepare_event(path, hash, previous_hash, new_hash, change_type, context);
+        let depth = ctx.cascade_depth;
+        let run = async {
+            let mut completed: Vec<String> = Vec::new();
+            for (i, hook) in hooks.iter().enumerate() {
+                let saved = Attribution::to_consumer(&mut ctx, hook.as_ref());
+                let hook_span = tracing::trace_span!(
+                    "sync_hook",
+                    consumer = %hook.name(),
+                    pattern = %hook.handler_pattern(),
+                );
+                let result = hook
+                    .on_tree_change_async(&event, &mut ctx)
+                    .instrument(hook_span)
+                    .await;
+                saved.restore(&mut ctx);
+                if let Err(halt) = result {
+                    return Err(Self::halted(path, halt, completed, &hooks, i, depth));
+                }
+                completed.push(hook.name().to_string());
+            }
+            Ok(completed)
         };
-        // ⛔ Phase 2 is output: announced once the write is kept (`scope::after_commit`).
-        let broadcast = self.on_change_broadcast.clone();
-        scope::after_commit(Box::new(move || broadcast(settled_event)));
-
-        CascadeResult::success(completed, ctx.cascade_depth)
-        // _guard drops here, decrementing cascade_depth
+        match cascade_depth::at_depth(self.id(), depth, run).await {
+            Ok(completed) => self.settled(event, ctx, completed),
+            Err(halted) => halted,
+        }
     }
 
     /// The cross-peer cascade bound (P1; §3.2's depth-32 across peers), refused
@@ -617,7 +809,7 @@ impl NotifyingLocationIndex {
         context: Option<&ExecutionContext>,
     ) -> Option<CascadeResult> {
         let chain_id = context?.chain_id.as_ref()?;
-        let depth = *self.cascade_depth.lock().unwrap() + 1;
+        let depth = self.depth_here() + 1;
         let accumulated = self
             .chain_cascade_depths
             .lock()
@@ -649,7 +841,15 @@ impl NotifyingLocationIndex {
         ))
     }
 
-    fn set_impl(&self, path: &str, hash: Hash, context: Option<ExecutionContext>) -> CascadeResult {
+    /// ⛔ **Every write's pre-write refusals, in one place, for every write
+    /// form** — synchronous and awaited, bind, unbind and the three CAS forms.
+    /// A refusal here lands nothing (`binding_committed: false`). The CAS forms
+    /// answer it as a mismatch, which is what they answered before.
+    fn refused_before_write(
+        &self,
+        path: &str,
+        context: Option<&ExecutionContext>,
+    ) -> Option<CascadeResult> {
         // ⛔ **S-7's grow-only reservation is DELETED — revision 12 withdrew
         // it.** Revision 14's S-7 is explicit: *"raw `tree:put` there is
         // allowed as everywhere, and unbinding a marker restores what it
@@ -663,7 +863,7 @@ impl NotifyingLocationIndex {
                 error = %e,
                 "invalid path — refusing write (§5.4 validate_absolute_path)"
             );
-            return CascadeResult::rejected(
+            return Some(CascadeResult::rejected(
                 CascadeHalt {
                     consumer_name: "system".to_string(),
                     error_code: 400,
@@ -672,32 +872,34 @@ impl NotifyingLocationIndex {
                     is_error: false,
                 },
                 0,
-            );
+            ));
         }
 
         // Cascade depth check — refuse write at threshold (§4.7 pre-write rejection).
-        {
-            let depth = self.cascade_depth.lock().unwrap();
-            if *depth >= CASCADE_DEPTH_LIMIT {
-                tracing::error!(
-                    path = %path,
-                    depth = *depth,
-                    "cascade depth limit reached, refusing write"
-                );
-                return CascadeResult::rejected(
-                    CascadeHalt {
-                        consumer_name: "system".to_string(),
-                        error_code: CASCADE_DEPTH_EXCEEDED_STATUS,
-                        wire_code: CODE_CASCADE_DEPTH_EXCEEDED.to_string(),
-                        error_message: format!("cascade depth limit {CASCADE_DEPTH_LIMIT} reached"),
-                        is_error: false,
-                    },
-                    *depth,
-                );
-            }
+        let depth = self.depth_here();
+        if depth >= CASCADE_DEPTH_LIMIT {
+            tracing::error!(
+                path = %path,
+                depth,
+                "cascade depth limit reached, refusing write"
+            );
+            return Some(CascadeResult::rejected(
+                CascadeHalt {
+                    consumer_name: "system".to_string(),
+                    error_code: CASCADE_DEPTH_EXCEEDED_STATUS,
+                    wire_code: CODE_CASCADE_DEPTH_EXCEEDED.to_string(),
+                    error_message: format!("cascade depth limit {CASCADE_DEPTH_LIMIT} reached"),
+                    is_error: false,
+                },
+                depth,
+            ));
         }
 
-        if let Some(refused) = self.cross_peer_depth_refusal(path, context.as_ref()) {
+        self.cross_peer_depth_refusal(path, context)
+    }
+
+    fn set_impl(&self, path: &str, hash: Hash, context: Option<ExecutionContext>) -> CascadeResult {
+        if let Some(refused) = self.refused_before_write(path, context.as_ref()) {
             return refused;
         }
         let previous = self.inner.get(path);
@@ -720,31 +922,7 @@ impl NotifyingLocationIndex {
         new_hash: Hash,
         context: Option<ExecutionContext>,
     ) -> Result<CascadeResult, CasError> {
-        if let Err(e) = entity_entity::EntityUri::validate_absolute_path(path) {
-            tracing::error!(
-                path = %path,
-                error = %e,
-                "invalid path — refusing CAS (§5.4 validate_absolute_path)"
-            );
-            return Err(CasError::Mismatch(expected));
-        }
-
-        {
-            let depth = self.cascade_depth.lock().unwrap();
-            if *depth >= CASCADE_DEPTH_LIMIT {
-                tracing::error!(
-                    path = %path,
-                    depth = *depth,
-                    "cascade depth limit reached, refusing CAS"
-                );
-                return Err(CasError::Mismatch(expected));
-            }
-        }
-
-        if self
-            .cross_peer_depth_refusal(path, context.as_ref())
-            .is_some()
-        {
+        if self.refused_before_write(path, context.as_ref()).is_some() {
             return Err(CasError::Mismatch(expected));
         }
         self.inner.compare_and_swap(path, expected, new_hash)?;
@@ -769,31 +947,7 @@ impl NotifyingLocationIndex {
         expected: Hash,
         context: Option<ExecutionContext>,
     ) -> Result<(Hash, CascadeResult), CasError> {
-        if let Err(e) = entity_entity::EntityUri::validate_absolute_path(path) {
-            tracing::error!(
-                path = %path,
-                error = %e,
-                "invalid path — refusing CAS remove (§5.4 validate_absolute_path)"
-            );
-            return Err(CasError::Mismatch(expected));
-        }
-
-        {
-            let depth = self.cascade_depth.lock().unwrap();
-            if *depth >= CASCADE_DEPTH_LIMIT {
-                tracing::error!(
-                    path = %path,
-                    depth = *depth,
-                    "cascade depth limit reached, refusing CAS remove"
-                );
-                return Err(CasError::Mismatch(expected));
-            }
-        }
-
-        if self
-            .cross_peer_depth_refusal(path, context.as_ref())
-            .is_some()
-        {
+        if self.refused_before_write(path, context.as_ref()).is_some() {
             return Err(CasError::Mismatch(expected));
         }
         let removed = self.inner.compare_and_remove(path, expected)?;
@@ -814,31 +968,7 @@ impl NotifyingLocationIndex {
         new_hash: Hash,
         context: Option<ExecutionContext>,
     ) -> Result<CascadeResult, CasError> {
-        if let Err(e) = entity_entity::EntityUri::validate_absolute_path(path) {
-            tracing::error!(
-                path = %path,
-                error = %e,
-                "invalid path — refusing CAS-create (§5.4 validate_absolute_path)"
-            );
-            return Err(CasError::Mismatch(Hash::zero()));
-        }
-
-        {
-            let depth = self.cascade_depth.lock().unwrap();
-            if *depth >= CASCADE_DEPTH_LIMIT {
-                tracing::error!(
-                    path = %path,
-                    depth = *depth,
-                    "cascade depth limit reached, refusing CAS-create"
-                );
-                return Err(CasError::Mismatch(Hash::zero()));
-            }
-        }
-
-        if self
-            .cross_peer_depth_refusal(path, context.as_ref())
-            .is_some()
-        {
+        if self.refused_before_write(path, context.as_ref()).is_some() {
             return Err(CasError::Mismatch(Hash::zero()));
         }
         self.inner.compare_and_create(path, new_hash)?;
@@ -858,54 +988,7 @@ impl NotifyingLocationIndex {
         path: &str,
         context: Option<ExecutionContext>,
     ) -> (Option<Hash>, CascadeResult) {
-        if let Err(e) = entity_entity::EntityUri::validate_absolute_path(path) {
-            tracing::error!(
-                path = %path,
-                error = %e,
-                "invalid path — refusing remove (§5.4 validate_absolute_path)"
-            );
-            return (
-                None,
-                CascadeResult::rejected(
-                    CascadeHalt {
-                        consumer_name: "system".to_string(),
-                        error_code: 400,
-                        wire_code: "invalid_path".to_string(),
-                        error_message: format!("invalid path: {}", e),
-                        is_error: false,
-                    },
-                    0,
-                ),
-            );
-        }
-
-        {
-            let depth = self.cascade_depth.lock().unwrap();
-            if *depth >= CASCADE_DEPTH_LIMIT {
-                tracing::error!(
-                    path = %path,
-                    depth = *depth,
-                    "cascade depth limit reached, refusing remove"
-                );
-                return (
-                    None,
-                    CascadeResult::rejected(
-                        CascadeHalt {
-                            consumer_name: "system".to_string(),
-                            error_code: CASCADE_DEPTH_EXCEEDED_STATUS,
-                            wire_code: CODE_CASCADE_DEPTH_EXCEEDED.to_string(),
-                            error_message: format!(
-                                "cascade depth limit {CASCADE_DEPTH_LIMIT} reached"
-                            ),
-                            is_error: false,
-                        },
-                        *depth,
-                    ),
-                );
-            }
-        }
-
-        if let Some(refused) = self.cross_peer_depth_refusal(path, context.as_ref()) {
+        if let Some(refused) = self.refused_before_write(path, context.as_ref()) {
             return (None, refused);
         }
         let removed = self.inner.remove(path);
@@ -917,8 +1000,178 @@ impl NotifyingLocationIndex {
             (None, CascadeResult::empty_success())
         }
     }
+
+    // -- The awaited writes: the same steps, each consumer awaited ----------
+
+    async fn set_async_impl(
+        &self,
+        path: &str,
+        hash: Hash,
+        context: ExecutionContext,
+    ) -> CascadeResult {
+        if let Some(refused) = self.refused_before_write(path, Some(&context)) {
+            return refused;
+        }
+        // ⛔ A previous binding the index cannot read is refused before the
+        // write (§6.7.6 item 3): binding over it would report `Created` for a
+        // replacement, and the consumers would end nothing they hold for it.
+        let previous = match self.inner.lookup(path).await {
+            Ok(previous) => previous,
+            Err(e) => return storage_refusal(path, &e, self.depth_here()),
+        };
+        self.inner.set(path, hash);
+        let (change_type, previous_hash) = match previous {
+            Some(prev) if prev == hash => return CascadeResult::empty_success(),
+            Some(prev) => (ChangeType::Modified, Some(prev)),
+            None => (ChangeType::Created, None),
+        };
+        self.dispatch_event_async(
+            path,
+            hash,
+            previous_hash,
+            Some(hash),
+            change_type,
+            Some(context),
+        )
+        .await
+    }
+
+    async fn remove_async_impl(
+        &self,
+        path: &str,
+        context: ExecutionContext,
+    ) -> (Option<Hash>, CascadeResult) {
+        if let Some(refused) = self.refused_before_write(path, Some(&context)) {
+            return (None, refused);
+        }
+        match self.inner.remove(path) {
+            Some(prev) => {
+                let cascade = self
+                    .dispatch_event_async(
+                        path,
+                        prev,
+                        Some(prev),
+                        None,
+                        ChangeType::Deleted,
+                        Some(context),
+                    )
+                    .await;
+                (Some(prev), cascade)
+            }
+            None => (None, CascadeResult::empty_success()),
+        }
+    }
+
+    async fn cas_swap_async_impl(
+        &self,
+        path: &str,
+        expected: Hash,
+        new_hash: Hash,
+        context: ExecutionContext,
+    ) -> Result<CascadeResult, CasError> {
+        if self.refused_before_write(path, Some(&context)).is_some() {
+            return Err(CasError::Mismatch(expected));
+        }
+        self.inner.compare_and_swap(path, expected, new_hash)?;
+        if expected == new_hash {
+            return Ok(CascadeResult::empty_success());
+        }
+        Ok(self
+            .dispatch_event_async(
+                path,
+                new_hash,
+                Some(expected),
+                Some(new_hash),
+                ChangeType::Modified,
+                Some(context),
+            )
+            .await)
+    }
+
+    async fn cas_remove_async_impl(
+        &self,
+        path: &str,
+        expected: Hash,
+        context: ExecutionContext,
+    ) -> Result<(Hash, CascadeResult), CasError> {
+        if self.refused_before_write(path, Some(&context)).is_some() {
+            return Err(CasError::Mismatch(expected));
+        }
+        let removed = self.inner.compare_and_remove(path, expected)?;
+        let cascade = self
+            .dispatch_event_async(
+                path,
+                removed,
+                Some(removed),
+                None,
+                ChangeType::Deleted,
+                Some(context),
+            )
+            .await;
+        Ok((removed, cascade))
+    }
+
+    async fn cas_create_async_impl(
+        &self,
+        path: &str,
+        new_hash: Hash,
+        context: ExecutionContext,
+    ) -> Result<CascadeResult, CasError> {
+        if self.refused_before_write(path, Some(&context)).is_some() {
+            return Err(CasError::Mismatch(Hash::zero()));
+        }
+        self.inner.compare_and_create(path, new_hash)?;
+        Ok(self
+            .dispatch_event_async(
+                path,
+                new_hash,
+                None,
+                Some(new_hash),
+                ChangeType::Created,
+                Some(context),
+            )
+            .await)
+    }
+
+    async fn keep_before_bind_async_impl(
+        &self,
+        path: &str,
+        hash: Hash,
+        carried: &HashMap<Hash, Entity>,
+        binds: &HashSet<Hash>,
+    ) -> Vec<PreBindRelease> {
+        if carried.is_empty() {
+            return Vec::new();
+        }
+        let hooks: Vec<Arc<dyn PreBindHook>> = self.pre_bind_hooks.read().unwrap().clone();
+        let mut releases = Vec::new();
+        for hook in &hooks {
+            if let Some(release) = hook.before_bind_async(path, hash, carried, binds).await {
+                releases.push(release);
+            }
+        }
+        releases
+    }
 }
 
+/// A write refused before it touched the index because a read it rests on
+/// failed: `500 storage_error`, nothing landed.
+fn storage_refusal(path: &str, error: &StoreError, depth: u32) -> CascadeResult {
+    tracing::error!(path = %path, error = %error, "index read failed — refusing write");
+    CascadeResult::rejected(
+        CascadeHalt {
+            consumer_name: "system".to_string(),
+            error_code: 500,
+            wire_code: "storage_error".to_string(),
+            error_message: format!("the index could not be read at {path}: {error}"),
+            is_error: true,
+        },
+        depth,
+    )
+}
+
+// the storage layer: implements and forwards the synchronous index (step 4's lock is for its consumers)
+#[allow(clippy::disallowed_methods)]
 impl LocationIndex for NotifyingLocationIndex {
     fn set(&self, path: &str, hash: Hash) {
         let _ = self.set_impl(path, hash, None);
@@ -976,6 +1229,8 @@ impl LocationIndex for NotifyingLocationIndex {
 }
 
 /// The pipeline half: what a write runs above the store (K-54 (b)).
+// the storage layer: implements and forwards the synchronous index (step 4's lock is for its consumers)
+#[allow(clippy::disallowed_methods)]
 impl WritePipeline for NotifyingLocationIndex {
     fn set_with_context(&self, path: &str, hash: Hash, ctx: ExecutionContext) -> CascadeResult {
         self.set_impl(path, hash, Some(ctx))
@@ -1059,6 +1314,94 @@ impl WritePipeline for NotifyingLocationIndex {
         ctx: ExecutionContext,
     ) -> Result<CascadeResult, CasError> {
         self.cas_create_impl(path, new_hash, Some(ctx))
+    }
+
+    fn set_async<'a>(
+        &'a self,
+        path: &'a str,
+        hash: Hash,
+        ctx: EmitContext,
+    ) -> PipelineFuture<'a, CascadeResult> {
+        Box::pin(self.set_async_impl(path, hash, ctx))
+    }
+
+    fn set_carrying_async<'a>(
+        &'a self,
+        path: &'a str,
+        hash: Hash,
+        ctx: EmitContext,
+        carried: &'a HashMap<Hash, Entity>,
+        binds: &'a HashSet<Hash>,
+    ) -> PipelineFuture<'a, CascadeResult> {
+        Box::pin(async move {
+            // Retain, keep — then bind, then release.
+            let releases = self
+                .keep_before_bind_async_impl(path, hash, carried, binds)
+                .await;
+            let result = self.set_async_impl(path, hash, ctx).await;
+            for release in releases {
+                release();
+            }
+            result
+        })
+    }
+
+    fn keep_before_bind_async<'a>(
+        &'a self,
+        path: &'a str,
+        hash: Hash,
+        carried: &'a HashMap<Hash, Entity>,
+        binds: &'a HashSet<Hash>,
+    ) -> PipelineFuture<'a, Vec<PreBindRelease>> {
+        Box::pin(self.keep_before_bind_async_impl(path, hash, carried, binds))
+    }
+
+    fn merge_committed_async<'a>(
+        &'a self,
+        applied: &'a [(String, Hash)],
+    ) -> PipelineFuture<'a, ()> {
+        Box::pin(async move {
+            let hooks: Vec<Arc<dyn PostMergeHook>> = self.post_merge_hooks.read().unwrap().clone();
+            for hook in hooks {
+                hook.after_merge_async(applied).await;
+            }
+        })
+    }
+
+    fn remove_async<'a>(
+        &'a self,
+        path: &'a str,
+        ctx: EmitContext,
+    ) -> PipelineFuture<'a, (Option<Hash>, CascadeResult)> {
+        Box::pin(self.remove_async_impl(path, ctx))
+    }
+
+    fn compare_and_swap_async<'a>(
+        &'a self,
+        path: &'a str,
+        expected: Hash,
+        new_hash: Hash,
+        ctx: EmitContext,
+    ) -> PipelineFuture<'a, Result<CascadeResult, CasError>> {
+        Box::pin(self.cas_swap_async_impl(path, expected, new_hash, ctx))
+    }
+
+    fn compare_and_remove_async<'a>(
+        &'a self,
+        path: &'a str,
+        expected: Hash,
+        ctx: EmitContext,
+    ) -> PipelineFuture<'a, Result<(Hash, CascadeResult), CasError>> {
+        Box::pin(self.cas_remove_async_impl(path, expected, ctx))
+    }
+
+    fn compare_and_create_async<'a>(
+        &'a self,
+        path: &'a str,
+        new_hash: Hash,
+        ctx: EmitContext,
+    ) -> PipelineFuture<'a, Result<CascadeResult, CasError>> {
+        Box::pin(self.cas_create_async_impl(path, new_hash, ctx))
     }
 }
 
@@ -1535,6 +1878,8 @@ pub fn path_is_storable(path: &str) -> bool {
 /// permission_denied`, confirmed: the reservation's code"*).
 pub const CODE_PERMISSION_DENIED: &str = "permission_denied";
 
+// the storage layer: implements and forwards the synchronous index (step 4's lock is for its consumers)
+#[allow(clippy::disallowed_methods)]
 pub trait LocationIndex: Send + Sync {
     /// Set a path to point to a hash.
     ///
@@ -1661,6 +2006,8 @@ pub trait LocationIndex: Send + Sync {
 /// ⚠ **A plain [`LocationIndex::set`] on the pipeline runs its hooks too**,
 /// with no context: about 400 writers bind that way. They move to the
 /// pipeline's awaitable writes in step 4 (`PLAN-2026-11-18-a`), not here.
+// the storage layer: implements and forwards the synchronous index (step 4's lock is for its consumers)
+#[allow(clippy::disallowed_methods)]
 pub trait WritePipeline: LocationIndex {
     /// Bind `path → hash` with the context the hooks attribute it to.
     fn set_with_context(&self, path: &str, hash: Hash, ctx: EmitContext) -> CascadeResult;
@@ -1726,6 +2073,115 @@ pub trait WritePipeline: LocationIndex {
         new_hash: Hash,
         ctx: EmitContext,
     ) -> Result<CascadeResult, CasError>;
+
+    // -- The awaited writes (PLAN-2026-11-18-a step 4; store DRAFT 2 §5.1) --
+    //
+    // ⭐ **The write path can wait.** Each is the synchronous write above with
+    // every Phase-1 consumer run through its awaited form
+    // ([`SyncTreeHook::on_tree_change_async`]), so a consumer reads through a
+    // read that waits and fails. Order, halting and the pre-write refusals are
+    // the synchronous write's, by construction: one implementation of each.
+    //
+    // The defaults run the synchronous write, which is exact for a pipeline
+    // with no consumer that waits ([`Unhooked`]). The dispatcher overrides
+    // every one.
+    //
+    // ⚠ **A consumer that writes from its awaited form writes through these**,
+    // or its own cascade runs the synchronous consumers.
+
+    /// [`Self::set_with_context`], awaited.
+    fn set_async<'a>(
+        &'a self,
+        path: &'a str,
+        hash: Hash,
+        ctx: EmitContext,
+    ) -> PipelineFuture<'a, CascadeResult> {
+        Box::pin(std::future::ready(self.set_with_context(path, hash, ctx)))
+    }
+
+    /// [`Self::set_with_context_carrying`], awaited: retain, keep, bind,
+    /// release, with each keeper's [`PreBindHook::before_bind_async`].
+    fn set_carrying_async<'a>(
+        &'a self,
+        path: &'a str,
+        hash: Hash,
+        ctx: EmitContext,
+        carried: &'a HashMap<Hash, Entity>,
+        binds: &'a HashSet<Hash>,
+    ) -> PipelineFuture<'a, CascadeResult> {
+        Box::pin(std::future::ready(
+            self.set_with_context_carrying(path, hash, ctx, carried, binds),
+        ))
+    }
+
+    /// [`Self::keep_before_bind`], awaited.
+    fn keep_before_bind_async<'a>(
+        &'a self,
+        path: &'a str,
+        hash: Hash,
+        carried: &'a HashMap<Hash, Entity>,
+        binds: &'a HashSet<Hash>,
+    ) -> PipelineFuture<'a, Vec<PreBindRelease>> {
+        Box::pin(std::future::ready(
+            self.keep_before_bind(path, hash, carried, binds),
+        ))
+    }
+
+    /// [`Self::merge_committed`], awaited: each pass's
+    /// [`PostMergeHook::after_merge_async`].
+    fn merge_committed_async<'a>(
+        &'a self,
+        applied: &'a [(String, Hash)],
+    ) -> PipelineFuture<'a, ()> {
+        self.merge_committed(applied);
+        Box::pin(std::future::ready(()))
+    }
+
+    /// [`Self::remove_with_context`], awaited.
+    fn remove_async<'a>(
+        &'a self,
+        path: &'a str,
+        ctx: EmitContext,
+    ) -> PipelineFuture<'a, (Option<Hash>, CascadeResult)> {
+        Box::pin(std::future::ready(self.remove_with_context(path, ctx)))
+    }
+
+    /// [`Self::compare_and_swap_with_context`], awaited.
+    fn compare_and_swap_async<'a>(
+        &'a self,
+        path: &'a str,
+        expected: Hash,
+        new_hash: Hash,
+        ctx: EmitContext,
+    ) -> PipelineFuture<'a, Result<CascadeResult, CasError>> {
+        Box::pin(std::future::ready(
+            self.compare_and_swap_with_context(path, expected, new_hash, ctx),
+        ))
+    }
+
+    /// [`Self::compare_and_remove_with_context`], awaited.
+    fn compare_and_remove_async<'a>(
+        &'a self,
+        path: &'a str,
+        expected: Hash,
+        ctx: EmitContext,
+    ) -> PipelineFuture<'a, Result<(Hash, CascadeResult), CasError>> {
+        Box::pin(std::future::ready(
+            self.compare_and_remove_with_context(path, expected, ctx),
+        ))
+    }
+
+    /// [`Self::compare_and_create_with_context`], awaited.
+    fn compare_and_create_async<'a>(
+        &'a self,
+        path: &'a str,
+        new_hash: Hash,
+        ctx: EmitContext,
+    ) -> PipelineFuture<'a, Result<CascadeResult, CasError>> {
+        Box::pin(std::future::ready(
+            self.compare_and_create_with_context(path, new_hash, ctx),
+        ))
+    }
 }
 
 /// ⚠ **No pipeline: an index whose writes run no hook, keeper or arrival pass**,
@@ -1746,6 +2202,8 @@ impl Unhooked {
     }
 }
 
+// the storage layer: implements and forwards the synchronous index (step 4's lock is for its consumers)
+#[allow(clippy::disallowed_methods)]
 impl LocationIndex for Unhooked {
     fn set(&self, path: &str, hash: Hash) {
         self.0.set(path, hash)
@@ -1793,6 +2251,8 @@ impl LocationIndex for Unhooked {
     }
 }
 
+// the storage layer: implements and forwards the synchronous index (step 4's lock is for its consumers)
+#[allow(clippy::disallowed_methods)]
 impl WritePipeline for Unhooked {
     fn set_with_context(&self, path: &str, hash: Hash, _ctx: EmitContext) -> CascadeResult {
         self.0.set(path, hash);
@@ -1959,6 +2419,8 @@ impl MemoryLocationIndex {
     }
 }
 
+// the storage layer: implements and forwards the synchronous index (step 4's lock is for its consumers)
+#[allow(clippy::disallowed_methods)]
 impl LocationIndex for MemoryLocationIndex {
     fn set(&self, path: &str, hash: Hash) {
         // §5.4 (0.8.2.21) — the boundary guard. Covers Opfs and Idb too: both
@@ -2087,15 +2549,20 @@ pub const LARGE_BODY_BYTES: usize = 64 * 1024;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
+mod cascade_depth;
 pub mod retention;
 /// The write scope: a write is kept before it is seen (`scope::run`).
 pub mod scope;
 pub use retention::{
-    bound_effect, effect_at, is_bound_anywhere, is_held, AuthorityReader, BoundRetention,
-    RetentionEndHook, Retentions,
+    bound_effect, effect_at, is_bound_anywhere, is_bound_anywhere_async, is_held, is_held_async,
+    AuthorityReader, BoundRetention, RetentionEndHook, Retentions,
 };
 
 pub mod flush_policy;
+
+/// A synchronous walk over a store that may wait: one statement of the rule.
+pub mod sync_walk;
+pub use sync_walk::load_for_sync_walk;
 
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
@@ -2567,8 +3034,8 @@ mod tests {
         let hash = Hash::compute("t", &entity_ecf::to_ecf(&entity_ecf::text("v")));
         let path = format!("/{}/test/path", TEST_PEER);
 
-        // Simulate depth at limit
-        *index.cascade_depth.lock().unwrap() = CASCADE_DEPTH_LIMIT;
+        // A write made from a consumer running at the limit.
+        let _at_limit = cascade_depth::enter(index.id(), CASCADE_DEPTH_LIMIT);
         let cr = index.set_with_context(&path, hash, ExecutionContext::default());
 
         assert!(!cr.binding_committed);
@@ -2589,9 +3056,6 @@ mod tests {
             index.get(&path).is_none(),
             "write should not have committed"
         );
-
-        // Reset depth for cleanup
-        *index.cascade_depth.lock().unwrap() = 0;
     }
 
     /// ⛔ **The cross-peer bound refuses BEFORE the write, as the local one

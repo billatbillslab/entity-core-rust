@@ -539,6 +539,151 @@ mod handler_tests {
             .ends_with(&crate::handler::candidate_key_id("mock", "here")));
     }
 
+    // -------------------------------------------------------------------
+    // Step 4 (PLAN-2026-11-18-a): the awaited writes and the waiting reads
+    // -------------------------------------------------------------------
+
+    /// An index whose waiting reads fail while `failing` is set: a medium
+    /// that cannot answer for a while.
+    #[derive(Default)]
+    struct FlakyIndex {
+        inner: MemoryLocationIndex,
+        failing: std::sync::atomic::AtomicBool,
+    }
+
+    impl FlakyIndex {
+        fn fail(&self, on: bool) {
+            self.failing.store(on, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn refuses(&self) -> bool {
+            self.failing.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl LocationIndex for FlakyIndex {
+        fn set(&self, path: &str, hash: entity_hash::Hash) {
+            self.inner.set(path, hash)
+        }
+        fn get(&self, path: &str) -> Option<entity_hash::Hash> {
+            self.inner.get(path)
+        }
+        fn has(&self, path: &str) -> bool {
+            self.inner.has(path)
+        }
+        fn remove(&self, path: &str) -> Option<entity_hash::Hash> {
+            self.inner.remove(path)
+        }
+        fn list(&self, prefix: &str) -> Vec<entity_store::LocationEntry> {
+            self.inner.list(prefix)
+        }
+        fn len_prefix(&self, prefix: &str) -> usize {
+            self.inner.len_prefix(prefix)
+        }
+        fn lookup<'a>(
+            &'a self,
+            path: &'a str,
+        ) -> entity_store::IndexFuture<'a, Option<entity_hash::Hash>> {
+            if self.refuses() {
+                return entity_store::index_ready(Err(entity_store::StoreError::Internal(
+                    "the index could not be read (a test double)".into(),
+                )));
+            }
+            self.inner.lookup(path)
+        }
+    }
+
+    fn real_peer() -> String {
+        entity_crypto::Keypair::generate().peer_id().to_string()
+    }
+
+    fn piped(
+        inner: Arc<dyn LocationIndex>,
+        peer: &str,
+        backend: Arc<dyn DiscoveryBackend>,
+    ) -> (DiscoveryHandler, Arc<entity_store::NotifyingLocationIndex>) {
+        let pipeline = Arc::new(entity_store::NotifyingLocationIndex::new(
+            inner,
+            Arc::new(|_| {}),
+        ));
+        let h = DiscoveryHandler::new(
+            Arc::new(MemoryContentStore::new()),
+            pipeline.clone(),
+            peer.into(),
+            vec![backend],
+        )
+        .with_pipeline(pipeline.clone());
+        (h, pipeline)
+    }
+
+    fn code_of(r: &entity_handler::HandlerResult) -> Option<String> {
+        result_map(r)
+            .iter()
+            .find(|(k, _)| k.as_text() == Some("code"))
+            .and_then(|(_, v)| v.as_text().map(str::to_string))
+    }
+
+    /// ⛔ **A candidate whose binding does not land is not in the snapshot.**
+    /// The pipeline refuses the write (the index cannot be read under it):
+    /// `(500, storage_error)`, where the synchronous `set` answered a scan
+    /// naming a candidate nothing was bound for.
+    ///
+    /// **Mutation:** in `DiscoveryHandler::bind`, answer `Ok(())` whatever
+    /// `write_refusal_result` says; the scan answers `200` and this goes red.
+    #[tokio::test]
+    async fn a_candidate_whose_bind_is_refused_answers_500_storage_error() {
+        let index = Arc::new(FlakyIndex::default());
+        index.fail(true);
+        let peer = real_peer();
+        let (h, _) = piped(index.clone(), &peer, switch(vec![obs("svc-a", None)]));
+        let res = h.handle(&scan_ctx("mock")).await.unwrap();
+        assert_eq!(
+            (res.status, code_of(&res).as_deref()),
+            (500, Some("storage_error"))
+        );
+        assert!(index.list(&candidate_prefix(&peer, "mock")).is_empty());
+    }
+
+    /// ⛔ **A reap that cannot read the binding keeps the candidate and
+    /// reaps it on a later pass** — never "no longer bound", which dropped it
+    /// from the session index and left it bound at the watchable prefix
+    /// forever (class 5's unbounded growth, by another road).
+    ///
+    /// **Mutation:** in `unbind_if_still`, answer the `lookup`'s `Err` with
+    /// `true`; the aged candidate is never reaped and this goes red.
+    #[tokio::test]
+    async fn a_reap_that_cannot_read_the_binding_keeps_the_candidate_for_the_next_pass() {
+        let index = Arc::new(FlakyIndex::default());
+        let peer = real_peer();
+        let backend = switch(vec![obs("gone", None), obs("here", None)]);
+        let (h, _) = piped(index.clone(), &peer, backend.clone());
+        let h = h.with_grace_window_ms(20);
+        let prefix = candidate_prefix(&peer, "mock");
+        assert_eq!(h.handle(&scan_ctx("mock")).await.unwrap().status, 200);
+        assert_eq!(index.list(&prefix).len(), 2);
+
+        *backend.observations.lock().unwrap() = vec![obs("here", None)];
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        index.fail(true);
+        h.handle(&scan_ctx("mock")).await.unwrap();
+        assert_eq!(
+            index.list(&prefix).len(),
+            2,
+            "a binding that could not be read was unbound"
+        );
+
+        index.fail(false);
+        h.handle(&scan_ctx("mock")).await.unwrap();
+        let left = index.list(&prefix);
+        assert_eq!(
+            left.len(),
+            1,
+            "the aged candidate was never reaped: {left:?}"
+        );
+        assert!(left[0]
+            .path
+            .ends_with(&crate::handler::candidate_key_id("mock", "here")));
+    }
+
     #[tokio::test]
     async fn scan_over_ceiling_surfaces_overflow_not_silent() {
         let (cs, li) = stores();

@@ -24,6 +24,8 @@
 //! the §5.4 sweep is a property of the *index boundary* that each backend must
 //! enforce for itself, and the enumeration of backends is the thing that goes
 //! stale.
+// Rows build fixtures with the synchronous writes until step 5 deletes them
+#![allow(clippy::disallowed_methods)]
 
 use entity_hash::Hash;
 use entity_store::{path_is_storable, LocationIndex, MemoryLocationIndex};
@@ -37,6 +39,7 @@ fn h(tag: &str) -> Hash {
 /// to a `MemoryLocationIndex` and are wasm32-only, so guarding `Memory` covers
 /// three; `Sqlite` is the second home.
 fn backends() -> Vec<(&'static str, Arc<dyn LocationIndex>)> {
+    #[cfg_attr(not(feature = "sqlite"), allow(unused_mut))]
     let mut out: Vec<(&'static str, Arc<dyn LocationIndex>)> =
         vec![("memory", Arc::new(MemoryLocationIndex::new()))];
     #[cfg(feature = "sqlite")]

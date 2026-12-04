@@ -160,8 +160,8 @@ pub fn ingest_envelope_signatures(
 /// one up (`find_signature_by_signer`) still finds it, as landed §6.5
 /// promises — the context is *"a contract surface, not a binding shape"*
 /// (`EXTENSION-ATTESTATION` §4.0).
-// step 4: a synchronous ingest whose every other step is a write
-// (`keep_with_identity`); it waits when the write path can. An identity it
+// step 5: a synchronous ingest whose every other step is a write
+// (`keep_with_identity`); it stays synchronous while its callers do. An identity it
 // cannot read keeps no signature (a later verify refuses, never admits).
 #[allow(clippy::disallowed_methods)]
 pub fn ingest_envelope_signatures_scoped(
@@ -204,32 +204,7 @@ pub fn ingest_envelope_signatures_scoped(
     // bounded direction: a responder cannot make this peer store signatures
     // over statements it never kept.
     let mut count = 0;
-    for entity in included.values() {
-        if entity.entity_type != TYPE_SIGNATURE {
-            continue;
-        }
-        let sig = match SignatureData::from_entity(entity) {
-            Ok(s) => s,
-            // A malformed signature entity is not a statement; skip it.
-            Err(_) => continue,
-        };
-        // ⛔ **The envelope's OWN signature is not kept `[MUST]`** (§6.5; C
-        // item 4): `verify_request` consumes it and nothing dereferences it
-        // afterwards. Identified by what it points AT — `target == root`.
-        if root_content_hash == Some(sig.target) {
-            continue;
-        }
-        // ⛔ **A caller keeps only signatures it relies on** (`POST-0.8.3.31-A`
-        // DRAFT 2 §2.4, the §6.5 sentence). What a solicited response hands
-        // this peer as EVIDENCE for something it holds is a capability's
-        // GRANTER signature over that capability: the connection capability
-        // at connect, a capability minted in an EXECUTE_RESPONSE. A
-        // signature by anyone else, or over anything else, is consumed and
-        // not kept — this kept every verifying signature by any signer over
-        // any held target (arch's audit, X-2).
-        if !is_a_carried_capabilitys_granter_signature(&sig, included) {
-            continue;
-        }
+    for (entity, sig) in signatures_to_keep(root_content_hash, included) {
         let Some(identity) = content_store
             .get(&sig.signer)
             .or_else(|| included.get(&sig.signer).cloned())
@@ -251,6 +226,92 @@ pub fn ingest_envelope_signatures_scoped(
     Ok(count)
 }
 
+/// The carried signatures a solicited envelope's ingest keeps — **one rule,
+/// both forms**: each is a signature entity that decodes, is not the
+/// envelope's own, and is a carried capability's granter signature.
+fn signatures_to_keep(
+    root_content_hash: Option<Hash>,
+    included: &BTreeMap<Hash, Entity>,
+) -> Vec<(&Entity, SignatureData)> {
+    included
+        .values()
+        .filter(|entity| entity.entity_type == TYPE_SIGNATURE)
+        // A malformed signature entity is not a statement; skip it.
+        .filter_map(|entity| SignatureData::from_entity(entity).ok().map(|s| (entity, s)))
+        // ⛔ **The envelope's OWN signature is not kept `[MUST]`** (§6.5; C
+        // item 4): `verify_request` consumes it and nothing dereferences it
+        // afterwards. Identified by what it points AT — `target == root`.
+        .filter(|(_, sig)| root_content_hash != Some(sig.target))
+        // ⛔ **A caller keeps only signatures it relies on** (`POST-0.8.3.31-A`
+        // DRAFT 2 §2.4, the §6.5 sentence). What a solicited response hands
+        // this peer as EVIDENCE for something it holds is a capability's
+        // GRANTER signature over that capability: the connection capability
+        // at connect, a capability minted in an EXECUTE_RESPONSE. A
+        // signature by anyone else, or over anything else, is consumed and
+        // not kept — this kept every verifying signature by any signer over
+        // any held target (arch's audit, X-2).
+        .filter(|(_, sig)| is_a_carried_capabilitys_granter_signature(sig, included))
+        .collect()
+}
+
+/// [`ingest_envelope_signatures`] through the awaited keep (step 4): the
+/// signer identity is read through `load` and each signature kept through
+/// `keep_with_identity_async`, so its pointer binds through the pipeline's
+/// awaited write. ⛔ **An identity that could not be read, and a keep the store
+/// could not do, are `Err`** — the synchronous form skipped both as if the
+/// identity were unknown or the target not held.
+pub async fn ingest_envelope_signatures_async(
+    root_content_hash: Option<Hash>,
+    included: &BTreeMap<Hash, Entity>,
+    content_store: &dyn ContentStore,
+    pipeline: &dyn entity_store::WritePipeline,
+    retentions: &entity_store::Retentions,
+) -> Result<usize, IngestError> {
+    // Phase 1, as the synchronous form.
+    for entity in included.values() {
+        if entity.entity_type == TYPE_PEER && !content_store.has(&entity.content_hash) {
+            content_store
+                .put(entity.clone())
+                .map_err(|e| IngestError::Io(e.to_string()))?;
+        }
+    }
+    let mut count = 0;
+    for (entity, sig) in signatures_to_keep(root_content_hash, included) {
+        let identity = match content_store
+            .load(&sig.signer)
+            .await
+            .map_err(|e| IngestError::Io(e.to_string()))?
+        {
+            Some(identity) => identity,
+            None => match included.get(&sig.signer) {
+                Some(identity) => identity.clone(),
+                None => continue,
+            },
+        };
+        match entity_handler::keep_with_identity_async(
+            entity,
+            &identity,
+            content_store,
+            pipeline,
+            retentions,
+        )
+        .await
+        {
+            Ok(kept) => {
+                if kept.stored {
+                    count += 1;
+                }
+            }
+            Err(refusal @ entity_handler::KeepRefusal::Storage { .. }) => {
+                return Err(IngestError::Io(refusal.message()));
+            }
+            // Not held, not verified: consumed and not kept, as before.
+            Err(_) => {}
+        }
+    }
+    Ok(count)
+}
+
 /// `sig` is the granter's signature over a capability token `included`
 /// carries — a single-sig granter whose identity hash is `sig.signer`.
 fn is_a_carried_capabilitys_granter_signature(
@@ -267,6 +328,8 @@ fn is_a_carried_capabilitys_granter_signature(
 
 #[cfg(test)]
 mod tests {
+    // Rows build fixtures with the synchronous writes until step 5 deletes them
+    #![allow(clippy::disallowed_methods)]
     //! A solicited envelope's signatures are the caller's to keep (post-
     //! `0.8.3.30` C §2 items 3, 3a). Each row pins what `keep` admits on this
     //! path: a verifying signature over a target this peer HOLDS, stored at

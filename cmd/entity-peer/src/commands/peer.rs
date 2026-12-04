@@ -8,6 +8,30 @@ use entity_core::peer::{keepalive, PeerBuilder, PeerConfig};
 
 use crate::config;
 
+/// Bind `path` → `hash` through the peer's awaited write pipeline
+/// (PLAN-2026-11-18-a step 4). ⛔ A write that did not land is an error
+/// naming the refusal's pair, never a line printed as configured.
+async fn bind(
+    peer: &entity_core::peer::Peer,
+    path: &str,
+    hash: entity_core::hash::Hash,
+) -> anyhow::Result<()> {
+    let cascade = peer
+        .pipeline()
+        .set_async(path, hash, entity_core::store::EmitContext::default())
+        .await;
+    if cascade.binding_committed {
+        return Ok(());
+    }
+    let why = cascade
+        .consumers_halted
+        .first()
+        .or(cascade.consumers_errored.first())
+        .map(|h| format!("{} {}: {}", h.error_code, h.wire_code, h.error_message))
+        .unwrap_or_else(|| "refused".to_string());
+    anyhow::bail!("{path} did not bind: {why}")
+}
+
 /// Initialize a new peer.
 pub fn init(
     name: &str,
@@ -477,8 +501,12 @@ pub async fn start(
         let config_entity =
             entity_core::entity::Entity::new(entity_core::types::TYPE_HISTORY_CONFIG, data)?;
         let config_hash = peer.content_store().put(config_entity)?;
-        peer.location_index()
-            .set(&format!("/{}/system/history/config/cli", pid), config_hash);
+        bind(
+            &peer,
+            &format!("/{}/system/history/config/cli", pid),
+            config_hash,
+        )
+        .await?;
         println!(
             "  history: enabled for pattern {:?}{}",
             pattern,
@@ -546,8 +574,12 @@ pub async fn start(
             ..Default::default()
         };
         let config_hash = peer.content_store().put(config.to_entity()?)?;
-        peer.location_index()
-            .set(&entity_registry::resolver_config_path(&pid), config_hash);
+        bind(
+            &peer,
+            &entity_registry::resolver_config_path(&pid),
+            config_hash,
+        )
+        .await?;
     }
 
     // --files: register a root mapping for the local/files handler. Matches
@@ -562,7 +594,8 @@ pub async fn start(
             ..Default::default()
         };
         peer.local_files_handler()
-            .add_root(&root_name, cfg)
+            .add_root_async(&root_name, cfg)
+            .await
             .map_err(|e| anyhow::anyhow!("add files root: {e}"))?;
         println!(
             "  files:   {} → {} (tree prefix: {}{})",
@@ -592,7 +625,7 @@ pub async fn start(
     // fields are populated. Bound at
     // `/{pid}/system/peer/transport/{own_identity_hex}/primary` — the same
     // path the dialer resolves a remote's profile from.
-    if let Err(e) = publish_self_tcp_profile(&peer, tcp_addr) {
+    if let Err(e) = publish_self_tcp_profile(&peer, tcp_addr).await {
         tracing::error!("self-publish TCP transport profile failed: {}", e);
     }
 
@@ -613,7 +646,11 @@ pub async fn start(
     if publish_root {
         // ⛔ A head that is bound and cannot be READ fails the start, never
         // "no head bound": the peer would serve a manifest it cannot produce.
-        let head = match peer.published_root_head() {
+        let bound = match peer.published_root_head_async().await {
+            Ok(bound) => bound,
+            Err(e) => anyhow::bail!("publish-root: the head binding could not be read: {e}"),
+        };
+        let head = match bound {
             Some(h) => match peer.content_store().load(&h).await {
                 Ok(found) => found.map(|e| (h, e)),
                 Err(e) => anyhow::bail!("publish-root: the head {} could not be read: {e}", h),
@@ -878,7 +915,7 @@ fn parse_files_flag(value: &str) -> anyhow::Result<(String, String, String)> {
 /// (EXTENSION-NETWORK §6.5.2a). The `endpoint.url` advertises the bound
 /// TCP listener; the §6.5.1 enum fields (`supported_ops`, `freshness`,
 /// `nonce_required`, `cap_flow`) are populated by `for_local_listener`.
-fn publish_self_tcp_profile(
+async fn publish_self_tcp_profile(
     peer: &entity_core::peer::Peer,
     tcp_addr: std::net::SocketAddr,
 ) -> anyhow::Result<()> {
@@ -906,7 +943,7 @@ fn publish_self_tcp_profile(
         .put(entity)
         .map_err(|e| anyhow::anyhow!("store transport profile: {e}"))?;
     let path = format!("/{}/system/peer/transport/{}/primary", pid, identity_hex);
-    peer.location_index().set(&path, hash);
+    bind(peer, &path, hash).await?;
     println!("  transport: {} → tcp://{}", path, tcp_addr);
     Ok(())
 }
@@ -932,7 +969,7 @@ fn decode_hex(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-pub fn issue_binding(
+pub async fn issue_binding(
     name: &str,
     bind_name: &str,
     target_peer_id: &str,
@@ -1087,21 +1124,31 @@ pub fn issue_binding(
     //    (companion DRAFT 9 item 6: retain, keep, bind, release) — `window`
     //    holds the body until its binding below does.
     let window = entity_core::store::Retentions::new();
-    entity_core::handler::keep_ahead(
+    entity_core::handler::keep_ahead_async(
         &sig_entity,
         &signer.peer_entity()?,
         peer.content_store().as_ref(),
-        peer.location_index().as_ref(),
+        peer.pipeline().as_ref(),
         &window,
+        entity_core::store::EmitContext::default(),
     )
+    .await
     .0
     .map_err(|r| anyhow::anyhow!("registry signature was not kept: {}", r.message()))?;
 
     // 4. tree pointers: §3 universal binding-body path + §2.2 by-name index.
-    peer.location_index()
-        .set(&binding_body_path(registry_id, &binding_hash), binding_hash);
-    peer.location_index()
-        .set(&by_name_pointer_path(registry_id, &norm), binding_hash);
+    bind(
+        &peer,
+        &binding_body_path(registry_id, &binding_hash),
+        binding_hash,
+    )
+    .await?;
+    bind(
+        &peer,
+        &by_name_pointer_path(registry_id, &norm),
+        binding_hash,
+    )
+    .await?;
 
     println!("issued peer-issued binding");
     println!("  registry : {registry_id}");
@@ -1113,4 +1160,40 @@ pub fn issue_binding(
         println!("  ttl_ms   : {ttl}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod step4_tests {
+    use std::sync::Arc;
+
+    /// ⛔ **A CLI write that did not land is an error, not a line printed as
+    /// configured.** The peer's index cannot be read under the history
+    /// config, so its pipeline refuses the bind before it binds: `bind`
+    /// answers `Err` naming `500 storage_error`, where the synchronous `set`
+    /// printed `history: enabled` over nothing.
+    ///
+    /// **Mutation:** in `bind`, return `Ok(())` whatever the cascade says;
+    /// this goes red.
+    #[tokio::test]
+    async fn a_refused_cli_bind_is_an_error_naming_the_refusal() {
+        let kp = entity_core::crypto::IdentityKeypair::Ed25519(
+            entity_core::crypto::Keypair::from_seed([0xD4u8; 32]),
+        );
+        let pid = kp.peer_id().as_str().to_string();
+        let peer = entity_core::peer::PeerBuilder::new()
+            .identity_keypair(kp)
+            .location_index(Arc::new(entity_store::testing::UnreadableUnder::new(
+                format!("/{pid}/system/history/"),
+            )))
+            .build()
+            .expect("peer builds");
+        let path = format!("/{pid}/system/history/config/cli");
+        let err = super::bind(&peer, &path, entity_core::hash::Hash::compute("t", b"cfg"))
+            .await
+            .expect_err("a refused bind answered as bound");
+        assert!(
+            err.to_string().contains("500 storage_error"),
+            "the refusal's pair is not named: {err}"
+        );
+    }
 }

@@ -19,15 +19,21 @@ pub use signature::{
     signer_signed, store_kept, verifiable_key_type, verifies_under, verify_keep_request,
     KeepRefusal, KeepRequest, Kept,
 };
+pub use signature::{
+    keep_ahead_async, keep_chain_async, keep_signature_async, keep_with_identity_async,
+    store_kept_async,
+};
 /// S-7's *"every operation that revokes writes a marker"* — see [`revoke_marker`].
 pub mod revoke_marker;
 pub use revoke_marker::{
     earliest_chain_expiry, load_earliest_chain_expiry, write_revocation_marker,
+    write_revocation_marker_async,
 };
 pub mod issuance_record;
 pub use issuance_record::{
-    drop_issuance_record, holds_issuance_record, record_issuance, store_refusal,
-    store_refusal_result, STATUS_INSUFFICIENT_STORAGE,
+    drop_issuance_record, drop_issuance_record_async, holds_issuance_record,
+    holds_issuance_record_async, record_issuance, record_issuance_async, refused_as_store_error,
+    store_refusal, store_refusal_result, write_refusal_result, STATUS_INSUFFICIENT_STORAGE,
 };
 // ⛔ **`seam_mint` is DELETED — revision 11 withdrew the seam rule**
 // (`entity-core-protocol` `42ee763`). What bounds a mint now is S-15: the
@@ -1561,6 +1567,8 @@ pub enum HandlerError {
 
 #[cfg(test)]
 mod tests {
+    // Rows build fixtures with the synchronous writes until step 5 deletes them
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_store::{MemoryContentStore, MemoryLocationIndex};
 

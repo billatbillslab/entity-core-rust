@@ -480,3 +480,90 @@ fn get_retry_with_missing_hashes_completes_closure() {
         "no further partition needed for the retry-sized request"
     );
 }
+
+// --- step 4 (PLAN-2026-11-18-a): the §6.4.2 binding through the pipeline ---
+
+fn real_peer() -> String {
+    entity_crypto::Keypair::generate().peer_id().to_string()
+}
+
+fn piped_handler(
+    peer: &str,
+    inner: Arc<dyn entity_store::LocationIndex>,
+) -> (
+    SystemContentHandler,
+    Arc<entity_store::NotifyingLocationIndex>,
+) {
+    let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+    let pipeline = Arc::new(entity_store::NotifyingLocationIndex::new(
+        inner,
+        Arc::new(|_| {}),
+    ));
+    (
+        SystemContentHandler::new(peer, store).with_pipeline(pipeline.clone()),
+        pipeline,
+    )
+}
+
+fn ingest_entity_params() -> Entity {
+    Entity::new(
+        "system/content/ingest-request",
+        entity_ecf::to_ecf(&cbor_map! {
+            "entity" => cbor_map! {
+                "type" => text("system/peer"),
+                "data" => cbor_map! { "peer_id" => text("p") }
+            }
+        }),
+    )
+    .unwrap()
+}
+
+fn run_as(handler: &SystemContentHandler, peer: &str, params: Entity) -> HandlerResult {
+    let ctx = HandlerContext::builder(params.clone(), params)
+        .pattern(format!("/{peer}/system/content"))
+        .operation("ingest")
+        .request_id("test")
+        .resource_target(ResourceTarget {
+            targets: vec!["system/content".to_string()],
+            exclude: vec![],
+        })
+        .build();
+    block_on(handler.handle(&ctx)).expect("handler did not error")
+}
+
+/// ⛔ **An ingest whose §6.4.2 binding does not land is not an
+/// `ingest-result`.** The index under the namespace cannot be read, so the
+/// pipeline refuses the write: `(500, storage_error)`, where the synchronous
+/// `set` answered `200` for content `system/tree:get` cannot find.
+///
+/// **Mutation:** in `write_namespace_binding`, discard the pipeline's
+/// `write_refusal_result` (answer `None`); the ingest answers `200` and this
+/// goes red.
+#[test]
+fn an_ingest_whose_binding_is_refused_answers_500_storage_error() {
+    let peer = real_peer();
+    let (handler, _) = piped_handler(
+        &peer,
+        Arc::new(entity_store::testing::UnreadableUnder::new(format!(
+            "/{peer}/system/content"
+        ))),
+    );
+    let res = run_as(&handler, &peer, ingest_entity_params());
+    assert_error_kind(&res, 500, "storage_error");
+}
+
+/// An ingest through the pipeline binds `<namespace>/{hex(H)}`.
+#[test]
+fn an_ingest_through_the_pipeline_binds_the_namespace_leaf() {
+    let peer = real_peer();
+    let (handler, pipeline) =
+        piped_handler(&peer, Arc::new(entity_store::MemoryLocationIndex::new()));
+    let res = run_as(&handler, &peer, ingest_entity_params());
+    assert_eq!(res.status, STATUS_OK);
+    let listed = block_on(entity_store::scan_all(
+        pipeline.as_ref(),
+        &format!("/{peer}/system/content/"),
+    ))
+    .unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+}

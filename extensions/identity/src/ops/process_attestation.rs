@@ -16,7 +16,9 @@ use crate::kinds::{
 };
 use crate::lifecycle::{self, LifecycleRefusal};
 use crate::paths::{path_contact_quorum_publish, PATH_PEER_CONFIG};
+use crate::road::{Road, Unfinished};
 use crate::validation::{identity_confers_function, identity_verify_cert};
+use entity_store::StoreError;
 
 impl IdentityHandler {
     pub(crate) async fn handle_process_attestation(
@@ -77,7 +79,9 @@ impl IdentityHandler {
                 ))
             }
         };
-        Ok(self.process_bound(&attestation_hash, &att, &actx, ctx.author))
+        Ok(self
+            .process_bound_on(Road::Awaited, &attestation_hash, &att, &actx, ctx.author)
+            .await)
     }
 
     /// ⛔ **§6.3 over a statement a caller names, on the INVOKED road.** Its
@@ -86,19 +90,30 @@ impl IdentityHandler {
     /// ([`crate::arrival`]), so the rule is stated once; the arrival pass
     /// orders them to a fixed point over a whole merge (repair set §7.2) and
     /// alone unbinds (phase 2a).
-    pub(crate) fn process_bound(
+    pub(crate) async fn process_bound_on(
         &self,
+        road: Road,
         attestation_hash: &Hash,
         att: &AttestationData,
-        actx: &crate::validation::IdentityCtx,
+        actx: &crate::validation::IdentityCtx<'_>,
         author: Option<Hash>,
     ) -> HandlerResult {
         // ⛔ A quorum-publish seeds the contacts cache only as its handle's
         // quorum's head, signed by the handle (companion DRAFT 14 item 46,
         // DRAFT 15 item 54, `seed_contacts_cache`).
+        // ⛔ **This reader's anchor is `peer-config`, and the verdict reads it
+        // synchronously** (`agent_anchor`, inside phase 1): a failed read
+        // there is *no anchor*, which refuses `400 attestation_not_verified`
+        // and skips every cap effect. Read it first, with a read that fails
+        // (step 4): `500`, nothing judged.
+        if let Err(e) = self.read_peer_config_on(road).await {
+            return store_failure(&e);
+        }
         let kind = att.kind().unwrap_or("");
         if kind == entity_quorum::KIND_QUORUM_PUBLISH {
-            self.seed_contacts_cache(&att.attesting);
+            if let Err(e) = self.seed_contacts_cache_on(road, &att.attesting).await {
+                return store_failure(&e);
+            }
             return status_ok();
         }
 
@@ -119,9 +134,23 @@ impl IdentityHandler {
         if let Err(r) = self.judge_bound(attestation_hash, att, actx) {
             return r;
         }
-        self.follow_handle_if_rotation(attestation_hash, att, actx);
-        self.apply_cap_effects(attestation_hash, att, actx, author);
-        status_ok()
+        // ⛔ **A side effect that could not read what it acts on is `500
+        // storage_error` / `507`, never `200`** (§6.7.6 item 3): the cascade
+        // marks every cap it can read first, and the answer names the rest.
+        let effects = match self
+            .follow_handle_if_rotation_on(road, attestation_hash, att, actx)
+            .await
+        {
+            Ok(()) => {
+                self.apply_cap_effects_on(road, attestation_hash, att, actx, author)
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+        match effects {
+            Ok(()) => status_ok(),
+            Err(e) => store_failure(&e),
+        }
     }
 
     /// ⛔ **§6.3 phase 1 — ONE statement of it, for every road**: a local
@@ -157,28 +186,41 @@ impl IdentityHandler {
     /// handoff's or recovery's contacts-entry move (item 54). Split from
     /// [`Self::apply_cap_effects`] so the arrival pass can run it as a
     /// statement is accepted and judge again (repair set §7.2).
-    pub(crate) fn follow_handle_if_rotation(
+    pub(crate) async fn follow_handle_if_rotation_on(
         &self,
+        road: Road,
         attestation_hash: &Hash,
         att: &AttestationData,
-        actx: &crate::validation::IdentityCtx,
-    ) {
+        actx: &crate::validation::IdentityCtx<'_>,
+    ) -> Result<(), StoreError> {
         if matches!(
             att.kind(),
             Some(KIND_IDENTITY_ROTATION_HANDOFF | KIND_IDENTITY_ROTATION_RECOVERY)
         ) {
-            self.follow_handle(attestation_hash, att, actx);
+            self.follow_handle_on(road, attestation_hash, att, actx)
+                .await?;
         }
+        Ok(())
     }
 
-    /// Phase 2b's cap side effects, which no identity verdict reads.
-    pub(crate) fn apply_cap_effects(
+    /// Phase 2b's cap side effects, which no identity verdict reads. `Err`
+    /// is a cascade that could not read every cap it sweeps (it marked every
+    /// one it could); an issuance that fails is an observation event, as
+    /// PI-5 has it, and not an `Err`.
+    pub(crate) async fn apply_cap_effects_on(
         &self,
+        road: Road,
         attestation_hash: &Hash,
         att: &AttestationData,
-        actx: &crate::validation::IdentityCtx,
+        actx: &crate::validation::IdentityCtx<'_>,
         author: Option<Hash>,
-    ) {
+    ) -> Result<(), StoreError> {
+        // ⛔ **The anchor is read from `peer-config`, and one that cannot be
+        // read is an `Err` here, never *no anchor*** (step 4): the walks below
+        // read it synchronously (`agent_anchor`), where a failed read is no
+        // anchor and every cap effect — the revocation cascades included —
+        // silently does not run.
+        self.read_peer_config_on(road).await?;
         let kind = att.kind().unwrap_or("");
         // PI-5 (PROPOSAL-IDENTITY-COMPOSITION-CLEANUP §PI-5, Rev 3):
         // Phase 2 — dispatch side-effect handlers per (kind, function).
@@ -198,10 +240,10 @@ impl IdentityHandler {
                 // the grant side. A contact's handoff is on no road of ours,
                 // so it mints nothing and marks nothing.
                 let Some(anchor) = lifecycle::agent_anchor(actx) else {
-                    return;
+                    return Ok(());
                 };
                 if !identity_confers_function(att, "controller", actx) {
-                    return;
+                    return Ok(());
                 }
                 let holders = crate::holders::controller_holders(&anchor, actx);
                 match kind {
@@ -210,8 +252,23 @@ impl IdentityHandler {
                     // claim that the old key is compromised. It only moved the
                     // handle cache, and K_C kept its cap.
                     KIND_IDENTITY_ROTATION_RECOVERY if att.attesting == anchor => {
-                        if let Ok(Some(target)) = lifecycle::lifecycle_target(att, actx) {
-                            self.end_holders_of(&target, &anchor, &holders, actx);
+                        // ⛔ A target that cannot be re-established here is a
+                        // failure, never a recovery that ends nothing (K-60):
+                        // the recovery was verified against it, so a miss now
+                        // is a store that could not answer, and skipping left
+                        // the compromised key's controller cap live.
+                        match lifecycle::lifecycle_target(att, actx) {
+                            Ok(Some(target)) => {
+                                self.end_holders_of_on(road, &target, &anchor, &holders, actx)
+                                    .await?
+                            }
+                            Ok(None) => {}
+                            Err(refusal) => {
+                                return Err(StoreError::Internal(format!(
+                                    "a recovery's target could not be re-established to end \
+                                     the holders it supersedes: {refusal:?}"
+                                )))
+                            }
                         }
                     }
                     // ⛔ **A handoff moves the function** (§7.12 rule 3): its
@@ -220,7 +277,8 @@ impl IdentityHandler {
                     // on our road, or it is not ours to judge.
                     KIND_IDENTITY_ROTATION_HANDOFF => {
                         if holders.is_counted(attestation_hash) && !holders.holds(&att.attesting) {
-                            self.revoke_peer_to_controller_cap(&att.attesting);
+                            self.revoke_peer_to_controller_cap_on(road, &att.attesting)
+                                .await?;
                         }
                     }
                     _ => {}
@@ -231,7 +289,7 @@ impl IdentityHandler {
                 // a recovered key (cut F) nor a handed-off key (cut G) got the
                 // cap the statement exists to move.
                 if holders.head(attestation_hash).is_none() {
-                    return;
+                    return Ok(());
                 }
                 let handler_id = "maybe_issue_local_controller_cap";
                 // ⛔ **Repair set §7.6 rule 3: this mint reads the record, so
@@ -239,9 +297,10 @@ impl IdentityHandler {
                 // wrote outlives the caller's authority; minting from it as
                 // the peer's own act after that authority ended is the road
                 // py named. A dead record still matches and mints nothing.
-                if let Some(pc) = self.read_peer_config() {
+                if let Some(pc) = self.read_peer_config_on(road).await? {
                     if !self.peer_config_live(&pc) {
-                        self.emit_controller_event(
+                        self.emit_controller_event_on(
+                            road,
                             "failure_observation",
                             handler_id,
                             attestation_hash,
@@ -250,23 +309,30 @@ impl IdentityHandler {
                             "peer_config's minted_under is revoked or unresolvable, or its \
                              expires_at has passed: it mints nothing (IDENTITY repair set \
                              §7.6 rule 3)",
-                        );
-                    } else if let Err(e) = self.issue_peer_to_controller_cap(
-                        &att.attested,
-                        &pc.controller_grants,
-                        author,
-                        // §7.10 amended: no later than the road, nor the record.
-                        holders.cap_expiry(&att.attested, pc.expires_at),
-                        pc.minted_under,
-                    ) {
-                        self.emit_controller_event(
+                        )
+                        .await;
+                    } else if let Err(e) = self
+                        .issue_peer_to_controller_cap_on(
+                            road,
+                            &att.attested,
+                            &pc.controller_grants,
+                            author,
+                            // §7.10 amended: no later than the road, nor the record.
+                            holders.cap_expiry(&att.attested, pc.expires_at),
+                            pc.minted_under,
+                        )
+                        .await
+                    {
+                        self.emit_controller_event_on(
+                            road,
                             "failure_observation",
                             handler_id,
                             attestation_hash,
                             kind,
                             "cap_issuance_failed",
-                            &e,
-                        );
+                            &e.to_string(),
+                        )
+                        .await;
                     }
                 }
             }
@@ -277,20 +343,24 @@ impl IdentityHandler {
                 // cascade is the anchor's alone** (§7.11 amended): a contact's
                 // retirement ends no capability here.
                 let Some(anchor) = lifecycle::agent_anchor(actx) else {
-                    return;
+                    return Ok(());
                 };
                 if att.attesting != anchor {
-                    return;
+                    return Ok(());
                 }
                 if let Ok(Some(target)) = lifecycle::lifecycle_target(att, actx) {
                     let holders = crate::holders::controller_holders(&anchor, actx);
-                    self.end_holders_of(&target, &anchor, &holders, actx);
+                    self.end_holders_of_on(road, &target, &anchor, &holders, actx)
+                        .await?;
                 }
             }
             // §6.3's `(revocation, *)` row (repair set §7.14 item 3).
-            entity_attestation::KIND_REVOCATION => self.end_caps_on_revoked_roads(actx),
+            entity_attestation::KIND_REVOCATION => {
+                self.end_caps_on_revoked_roads_on(road, actx).await?
+            }
             _ => {}
         }
+        Ok(())
     }
 
     /// ⛔ **`(revocation, *) → revoke_local_caps_for_attested`, on every road,
@@ -307,18 +377,38 @@ impl IdentityHandler {
     /// `revoke_attestation`**, so the quorum's revocation of the controller
     /// cert, made at another of its agents, ended the cert and left the cap
     /// presentable (`identity_r82_a_revocation_arriving_by_sync_*`).
-    pub(crate) fn end_caps_on_revoked_roads(&self, actx: &crate::validation::IdentityCtx) {
+    ///
+    /// ⛔ **A granted cap whose grantee cannot be read is reported** (step 4):
+    /// it was *no key*, so a revoked controller's cap that failed to read was
+    /// never asked about. Every key that can be read is still swept.
+    pub(crate) async fn end_caps_on_revoked_roads_on(
+        &self,
+        road: Road,
+        actx: &crate::validation::IdentityCtx<'_>,
+    ) -> Result<(), StoreError> {
+        // As `apply_cap_effects_on`: an anchor that cannot be read is an `Err`.
+        self.read_peer_config_on(road).await?;
         let Some(anchor) = lifecycle::agent_anchor(actx) else {
-            return;
+            return Ok(());
         };
         let holders = crate::holders::controller_holders(&anchor, actx);
+        let mut unfinished = Unfinished::default();
         let mut keys: Vec<Hash> = Vec::new();
-        for g in self.granted_controller_caps() {
-            if let Some(k) = self.granted_cap_grantee(&g) {
-                if !keys.contains(&k) && !holders.holds(&k) {
-                    keys.push(k);
+        match self.granted_controller_caps_on(road).await {
+            Ok(granted) => {
+                for g in granted {
+                    match self.granted_cap_grantee_on(road, &g.cap).await {
+                        Ok(Some(k)) => {
+                            if !keys.contains(&k) && !holders.holds(&k) {
+                                keys.push(k);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => unfinished.note(format!("granted cap {}", g.cap), e),
+                    }
                 }
             }
+            Err(e) => unfinished.note("the granted-controller-cap index", e),
         }
         let attx = actx.attestation_ctx();
         for key in keys {
@@ -343,9 +433,10 @@ impl IdentityHandler {
                 })
             });
             if revoked {
-                self.revoke_peer_to_controller_cap(&key);
+                unfinished.absorb(self.revoke_peer_to_controller_cap_on(road, &key).await);
             }
         }
+        unfinished.finish("identity: the (revocation, *) cap cascade")
     }
 
     /// ⛔ **An ending reaches every holder it ends** (repair set §7.11 rule 2
@@ -358,24 +449,29 @@ impl IdentityHandler {
     /// not end a cap this peer granted, wherever two identities share a key.
     /// Each of the three marked `target.attested` alone, so a key handed off
     /// from the ended cert kept its cap.
-    pub(crate) fn end_holders_of(
+    pub(crate) async fn end_holders_of_on(
         &self,
+        road: Road,
         target: &(Hash, AttestationData),
         anchor: &Hash,
         holders: &crate::holders::Roads,
-        actx: &crate::validation::IdentityCtx,
-    ) {
+        actx: &crate::validation::IdentityCtx<'_>,
+    ) -> Result<(), StoreError> {
         if !identity_confers_function(&target.1, "controller", actx) {
-            return;
+            return Ok(());
         }
         if crate::holders::road_root(target, actx).map(|(_, r)| r.attesting) != Some(*anchor) {
-            return;
+            return Ok(());
         }
+        // Every key is swept even when one could not be: the first sweep's
+        // failure does not leave the second key's cap live.
+        let mut unfinished = Unfinished::default();
         for key in crate::holders::descendant_keys(target, actx) {
             if !holders.holds(&key) {
-                self.revoke_peer_to_controller_cap(&key);
+                unfinished.absorb(self.revoke_peer_to_controller_cap_on(road, &key).await);
             }
         }
+        unfinished.finish("identity: an ending's cap cascade")
     }
 
     /// ⛔ **The contacts entry follows its handle, only where the NEW handle
@@ -388,17 +484,18 @@ impl IdentityHandler {
     /// Without h′'s signature a recovery moves nothing: Q′ would otherwise
     /// recover a cert of its own onto the victim's key v and seed the
     /// victim's empty `contacts/{hex(v)}`. Returns whether an entry moved.
-    pub(crate) fn follow_handle(
+    pub(crate) async fn follow_handle_on(
         &self,
+        road: Road,
         ev_hash: &Hash,
         ev: &AttestationData,
-        actx: &crate::validation::IdentityCtx,
-    ) -> bool {
+        actx: &crate::validation::IdentityCtx<'_>,
+    ) -> Result<bool, StoreError> {
         let old = match ev.kind() {
             Some(KIND_IDENTITY_ROTATION_HANDOFF) => ev.attesting,
             Some(KIND_IDENTITY_ROTATION_RECOVERY) => {
                 let Some(old) = lifecycle::old_handle(ev) else {
-                    return false;
+                    return Ok(false);
                 };
                 if !entity_attestation::verify_specific_signer(
                     ev_hash,
@@ -406,33 +503,42 @@ impl IdentityHandler {
                     &ev.attested,
                     &actx.attestation_ctx(),
                 ) {
-                    return false;
+                    return Ok(false);
                 }
                 old
             }
-            _ => return false,
+            _ => return Ok(false),
         };
         if old == ev.attested {
-            return false;
+            return Ok(false);
         }
         let Some(entry) = lifecycle::contacts_entry(&old, actx) else {
-            return false;
+            return Ok(false);
         };
-        self.location_index.set(
+        self.bind_on(
+            road,
             &self.qualify(&path_contact_quorum_publish(&ev.attested)),
             entry,
-        );
-        true
+        )
+        .await?;
+        Ok(true)
     }
 
-    // step 4: read by the §6.3 phase-2 cap effects, which the arrival pass (a
-    // `PostMergeHook`) runs synchronously. A failed read is no `peer-config`.
-    #[allow(clippy::disallowed_methods)]
-    fn read_peer_config(&self) -> Option<PeerConfigData> {
+    /// The bound `peer-config`. ⛔ **A failed read is an `Err`, not *no
+    /// record*** (step 4): read as no record, the cap effects minted nothing
+    /// and answered `200`.
+    pub(crate) async fn read_peer_config_on(
+        &self,
+        road: Road,
+    ) -> Result<Option<PeerConfigData>, StoreError> {
         let path = self.qualify(PATH_PEER_CONFIG);
-        let pc_hash = self.location_index.get(&path)?;
-        let pc_entity = self.content_store.get(&pc_hash)?;
-        PeerConfigData::from_entity(&pc_entity).ok()
+        let Some(pc_hash) = self.binding_on(road, &path).await? else {
+            return Ok(None);
+        };
+        let Some(pc_entity) = self.body_on(road, &pc_hash).await? else {
+            return Ok(None);
+        };
+        Ok(PeerConfigData::from_entity(&pc_entity).ok())
     }
 
     /// ⛔ **`seed_contacts_cache` for `quorum_id`** (IDENTITY §6.3 and
@@ -457,7 +563,22 @@ impl IdentityHandler {
     ///
     /// A fork, or a chain whose only candidate is revoked, seeds nothing.
     /// Returns the hash seeded.
-    pub(crate) fn seed_contacts_cache(&self, quorum_id: &Hash) -> Option<Hash> {
+    /// `Err` only for a bind that did not commit.
+    pub(crate) async fn seed_contacts_cache_on(
+        &self,
+        road: Road,
+        quorum_id: &Hash,
+    ) -> Result<Option<Hash>, StoreError> {
+        let Some((path, head)) = self.contacts_seed(quorum_id) else {
+            return Ok(None);
+        };
+        self.bind_on(road, &path, head).await?;
+        Ok(Some(head))
+    }
+
+    /// The decision of [`Self::seed_contacts_cache_on`]: where `head` is
+    /// seeded, if it is.
+    fn contacts_seed(&self, quorum_id: &Hash) -> Option<(String, Hash)> {
         let included = std::collections::HashMap::new();
         let actx = self.ctx(&included);
         let qctx = actx.quorum_ctx();
@@ -494,10 +615,13 @@ impl IdentityHandler {
         } else if !handle_signed() {
             return None;
         }
-        self.location_index
-            .set(&self.qualify(&path_contact_quorum_publish(&handle)), head);
-        Some(head)
+        Some((self.qualify(&path_contact_quorum_publish(&handle)), head))
     }
+}
+
+/// A side effect that could not read what it acts on, as the op's answer.
+pub(crate) fn store_failure(e: &StoreError) -> HandlerResult {
+    entity_handler::store_refusal_result(e, "identity: a §6.3 side effect")
 }
 
 /// A lifecycle refusal on the wire: `404 attestation_not_found` for a target

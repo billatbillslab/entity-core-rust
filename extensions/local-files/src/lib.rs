@@ -45,6 +45,8 @@ pub mod stat_cache;
 pub mod types;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod watcher;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod writes;
 
 pub use domain_types::all_domain_types;
 #[cfg(not(target_arch = "wasm32"))]

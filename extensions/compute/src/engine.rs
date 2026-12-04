@@ -4,7 +4,9 @@ use std::sync::{Arc, RwLock};
 use entity_ecf::ValueExt;
 use entity_entity::Entity;
 use entity_hash::Hash;
-use entity_store::{CascadeHalt, ContentStore, ExecutionContext, SyncTreeHook, TreeChangeEvent};
+use entity_store::{
+    CascadeHalt, ContentStore, ExecutionContext, PipelineFuture, SyncTreeHook, TreeChangeEvent,
+};
 
 use crate::eval::{self, qualify_path, EvalContext};
 use crate::types::*;
@@ -109,7 +111,31 @@ impl ComputeEngine {
             &included,
             Some(root_path),
         );
+        self.register_dependency_paths(subgraph_path, root_path, dep_paths);
+    }
 
+    /// The tree paths `expression` looks up (§7.1), read through `load`:
+    /// ⛔ `Err` when a sub-expression could not be read, never a dependency
+    /// set missing the paths beneath it (a subgraph that then never
+    /// re-evaluates when they change).
+    pub async fn dependency_paths(
+        &self,
+        root_path: &str,
+        expression: &Entity,
+    ) -> Result<Vec<String>, entity_store::StoreError> {
+        entity_store::load_for_sync_walk(self.content_store.as_ref(), &HashMap::new(), |resolve| {
+            walker::walk_tree_lookups_with(expression, resolve, Some(root_path))
+        })
+        .await
+    }
+
+    /// Register `dep_paths` (from [`Self::dependency_paths`]) for a subgraph.
+    pub fn register_dependency_paths(
+        &self,
+        subgraph_path: &str,
+        root_path: &str,
+        dep_paths: Vec<String>,
+    ) {
         for path in dep_paths {
             let qualified = qualify_path(&path, &self.local_peer_id);
             self.dependency_index.add(
@@ -123,153 +149,224 @@ impl ComputeEngine {
     }
 
     /// Rebuild the dependency index by scanning installed subgraphs (§7.1).
-    // step 4: the engine is synchronous: `core/peer` calls this at startup, and its
-    // reads are the same as the `SyncTreeHook`'s (`on_tree_change`).
+    // step 5 deletes: `core/peer` calls this at startup, synchronously.
+    // ⚠ FAILS OPEN: a subgraph or expression that cannot be read is skipped,
+    // so it never re-evaluates. [`Self::rebuild_index_async`] refuses instead.
     #[allow(clippy::disallowed_methods)]
     pub fn rebuild_index(&self) {
         self.dependency_index.clear();
-        let prefix = format!("/{}/system/compute/processes/", self.local_peer_id);
-        let entries = self.location_index.list(&prefix);
-
-        for entry in entries {
-            let subgraph_entity = match self.content_store.get(&entry.hash) {
-                Some(e) => e,
-                None => continue,
-            };
-
-            if subgraph_entity.entity_type != TYPE_SUBGRAPH {
+        let prefix = self.processes_prefix();
+        for entry in self.location_index.list(&prefix) {
+            let Some(subgraph_entity) = self.content_store.get(&entry.hash) else {
                 continue;
-            }
-
-            let data = match decode_data(&subgraph_entity) {
-                Some(d) => d,
-                None => continue,
             };
-
-            let status = data_str(&data, "status").unwrap_or_default();
-            if status != "active" {
+            let Some(root_path) = active_root(&subgraph_entity) else {
                 continue;
-            }
-
-            let root_path = match data_str(&data, "root_expression_path") {
-                Some(p) => p,
-                None => continue,
             };
-
             let qualified_root = qualify_path(&root_path, &self.local_peer_id);
-            let expr_hash = match self.location_index.get(&qualified_root) {
-                Some(h) => h,
-                None => continue,
+            let Some(expr_hash) = self.location_index.get(&qualified_root) else {
+                continue;
             };
-
-            let expression = match self.content_store.get(&expr_hash) {
-                Some(e) => e,
-                None => continue,
+            let Some(expression) = self.content_store.get(&expr_hash) else {
+                continue;
             };
-
             if !is_compute_expression(&expression) {
                 continue;
             }
-
-            let bare_subgraph = entry
-                .path
-                .strip_prefix(&format!("/{}/", self.local_peer_id))
-                .unwrap_or(&entry.path)
-                .to_string();
-
+            let bare_subgraph = self.bare(&entry.path);
             self.register_subgraph_dependencies(&bare_subgraph, &root_path, &expression);
         }
     }
 
-    // step 4: reached only from `SyncTreeHook::on_tree_change`, which cannot wait.
+    /// [`Self::rebuild_index`] through the reads that wait and fail, and how
+    /// many subgraphs it registered.
+    ///
+    /// ⛔ **A subgraph, expression or sub-expression this peer could not READ
+    /// refuses the rebuild (`Err`) and leaves the index as it was** — never a
+    /// subgraph skipped, which then never re-evaluates while every other one
+    /// does. Every read is taken before the index is touched. The caller
+    /// refuses the boot.
+    pub async fn rebuild_index_async(&self) -> Result<usize, entity_store::StoreError> {
+        let prefix = self.processes_prefix();
+        let mut found = Vec::new();
+        for entry in entity_store::scan_all(self.location_index.as_ref(), &prefix).await? {
+            let Some(subgraph_entity) = self.content_store.load(&entry.hash).await? else {
+                continue;
+            };
+            let Some(root_path) = active_root(&subgraph_entity) else {
+                continue;
+            };
+            let qualified_root = qualify_path(&root_path, &self.local_peer_id);
+            let Some(expr_hash) = self.location_index.lookup(&qualified_root).await? else {
+                continue;
+            };
+            let Some(expression) = self.content_store.load(&expr_hash).await? else {
+                continue;
+            };
+            if !is_compute_expression(&expression) {
+                continue;
+            }
+            let dep_paths = self.dependency_paths(&root_path, &expression).await?;
+            found.push((self.bare(&entry.path), root_path, dep_paths));
+        }
+        self.dependency_index.clear();
+        let registered = found.len();
+        for (bare_subgraph, root_path, dep_paths) in found {
+            self.register_dependency_paths(&bare_subgraph, &root_path, dep_paths);
+        }
+        Ok(registered)
+    }
+
+    fn processes_prefix(&self) -> String {
+        format!("/{}/system/compute/processes/", self.local_peer_id)
+    }
+
+    fn bare(&self, path: &str) -> String {
+        path.strip_prefix(&format!("/{}/", self.local_peer_id))
+            .unwrap_or(path)
+            .to_string()
+    }
+
+    /// The pipeline the engine writes through — the peer's own.
+    pub(crate) fn pipeline(&self) -> &Arc<dyn entity_store::WritePipeline> {
+        &self.location_index
+    }
+
+    // step 5 deletes: the synchronous re-evaluation, for the synchronous write
+    // road. ⚠ Its reads cannot fail: an unreadable installation grant FREEZES
+    // the subgraph there (`installation_grant_invalid`, permanent), an
+    // unreadable expression or result skips; the awaited form halts.
     #[allow(clippy::disallowed_methods)]
     fn re_evaluate(&self, entry: &DependencyEntry, ctx: &mut ExecutionContext) {
         let qualified_subgraph = qualify_path(&entry.subgraph_path, &self.local_peer_id);
-        let subgraph_hash = match self.location_index.get(&qualified_subgraph) {
-            Some(h) => h,
-            None => {
-                self.dependency_index.remove_subgraph(&entry.subgraph_path);
-                return;
-            }
-        };
-
-        let subgraph = match self.content_store.get(&subgraph_hash) {
-            Some(e) => e,
-            None => return,
-        };
-
-        if subgraph.entity_type != TYPE_SUBGRAPH {
+        let Some(subgraph_hash) = self.location_index.get(&qualified_subgraph) else {
+            self.dependency_index.remove_subgraph(&entry.subgraph_path);
             return;
-        }
-
-        let data = match decode_data(&subgraph) {
-            Some(d) => d,
-            None => return,
         };
-
-        let root_path = match data_str(&data, "root_expression_path") {
-            Some(p) => p,
-            None => return,
+        let Some(subgraph) = self.content_store.get(&subgraph_hash) else {
+            return;
         };
-
-        let result_path = match data_str(&data, "result_path") {
-            Some(p) => p,
-            None => return,
+        let Some(installed) = Installed::of(&subgraph) else {
+            return;
         };
-
-        // §7.2: Verify installation grant is still available and not expired
-        let grant_hash = data_hash(&data, "installation_grant");
-        let installation_grant = grant_hash.and_then(|h| self.content_store.get(&h));
-        let grant_token = installation_grant
-            .as_ref()
-            .and_then(|e| entity_capability::CapabilityToken::from_entity(e).ok());
-
-        if let Some(ref token) = grant_token {
-            if let Some(expires_at) = token.expires_at {
-                let now = web_time::SystemTime::now()
-                    .duration_since(web_time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                if now > expires_at {
-                    self.freeze_subgraph(
-                        &entry.subgraph_path,
-                        &result_path,
-                        "installation_grant_invalid",
-                        ctx,
-                    );
-                    return;
-                }
-            }
-        } else if grant_hash.is_some() {
-            // Grant hash recorded but entity not found or not decodable
+        let grant = installed
+            .grant_hash
+            .and_then(|h| self.content_store.get(&h));
+        let Some(grant_token) = installed.grant_verdict(grant.as_ref()) else {
             self.freeze_subgraph(
                 &entry.subgraph_path,
-                &result_path,
+                &installed.result_path,
                 "installation_grant_invalid",
                 ctx,
             );
             return;
+        };
+        let qualified_root = qualify_path(&installed.root_path, &self.local_peer_id);
+        let Some(expr_hash) = self.location_index.get(&qualified_root) else {
+            self.dependency_index.remove_subgraph(&entry.subgraph_path);
+            return;
+        };
+        let Some(expression) = self.content_store.get(&expr_hash) else {
+            return;
+        };
+        let qualified_result = qualify_path(&installed.result_path, &self.local_peer_id);
+        match self.evaluate(&expression, &installed, grant_token.as_ref()) {
+            Evaluated::Error(error_entity) => {
+                let error_hash = self.content_store.put(error_entity).expect("store error");
+                self.location_index
+                    .set_with_context(&qualified_result, error_hash, ctx.clone());
+            }
+            Evaluated::Result(result_entity) => {
+                if self.location_index.get(&qualified_result) == Some(result_entity.content_hash) {
+                    return;
+                }
+                let stored_hash = self.content_store.put(result_entity).expect("store result");
+                self.location_index
+                    .set_with_context(&qualified_result, stored_hash, ctx.clone());
+            }
         }
+    }
 
-        let qualified_root = qualify_path(&root_path, &self.local_peer_id);
-        let expr_hash = match self.location_index.get(&qualified_root) {
-            Some(h) => h,
-            None => {
-                self.dependency_index.remove_subgraph(&entry.subgraph_path);
-                return;
+    /// [`Self::re_evaluate`] through the reads and the writes that wait.
+    ///
+    /// ⛔ **A subgraph, grant, expression or result this peer could not READ
+    /// halts the cascade `500 storage_error`** — never a FROZEN subgraph (an
+    /// unreadable grant read as missing froze it `installation_grant_invalid`,
+    /// permanently), never a result skipped or rewritten. A write that could
+    /// not be kept halts too. The binding that fired it stays.
+    ///
+    /// ⚠ **The evaluator itself is synchronous** (a trampoline under
+    /// `stacker`): what the expression looks up while it evaluates is still
+    /// read through the synchronous reads (step 5).
+    async fn re_evaluate_async(
+        &self,
+        entry: &DependencyEntry,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), CascadeHalt> {
+        let qualified_subgraph = qualify_path(&entry.subgraph_path, &self.local_peer_id);
+        let Some(subgraph_hash) = self.read_index(&qualified_subgraph).await? else {
+            self.dependency_index.remove_subgraph(&entry.subgraph_path);
+            return Ok(());
+        };
+        let Some(subgraph) = self.read_body(&subgraph_hash).await? else {
+            return Ok(());
+        };
+        let Some(installed) = Installed::of(&subgraph) else {
+            return Ok(());
+        };
+        let grant = match installed.grant_hash {
+            Some(h) => self.read_body(&h).await?,
+            None => None,
+        };
+        let Some(grant_token) = installed.grant_verdict(grant.as_ref()) else {
+            return self
+                .freeze_subgraph_async(
+                    &entry.subgraph_path,
+                    &installed.result_path,
+                    "installation_grant_invalid",
+                    ctx,
+                )
+                .await;
+        };
+        let qualified_root = qualify_path(&installed.root_path, &self.local_peer_id);
+        let Some(expr_hash) = self.read_index(&qualified_root).await? else {
+            self.dependency_index.remove_subgraph(&entry.subgraph_path);
+            return Ok(());
+        };
+        let Some(expression) = self.read_body(&expr_hash).await? else {
+            return Ok(());
+        };
+        let qualified_result = qualify_path(&installed.result_path, &self.local_peer_id);
+        let to_write = match self.evaluate(&expression, &installed, grant_token.as_ref()) {
+            Evaluated::Error(error_entity) => error_entity,
+            Evaluated::Result(result_entity) => {
+                if self.read_index(&qualified_result).await? == Some(result_entity.content_hash) {
+                    return Ok(());
+                }
+                result_entity
             }
         };
+        self.write_async(&qualified_result, to_write, ctx).await
+    }
 
-        let expression = match self.content_store.get(&expr_hash) {
-            Some(e) => e,
-            None => return,
-        };
-
+    /// ⛔ **ONE evaluation, both roads**: the entity a re-evaluation writes
+    /// at the result path — an evaluation error as-is (`budget_exhausted` is
+    /// transient, §7.3: written, never frozen), else the result, which is
+    /// written only if it differs from what is bound (the convergence check).
+    // step 5 deletes: the evaluator is synchronous (a trampoline under
+    // `stacker`) and reads through the synchronous reads.
+    #[allow(clippy::disallowed_methods)]
+    fn evaluate(
+        &self,
+        expression: &Entity,
+        installed: &Installed,
+        grant_token: Option<&entity_capability::CapabilityToken>,
+    ) -> Evaluated {
         // §7.4: Reactive budget bounded by installation grant constraints
-        let mut budget = reactive_budget(grant_token.as_ref());
+        let mut budget = reactive_budget(grant_token);
 
         // v3.7 D5: Load authorized data hashes from subgraph metadata
-        let authorized_hashes = load_authorized_hashes(&data);
+        let authorized_hashes = load_authorized_hashes(&installed.data);
 
         let included = HashMap::new();
         let mut eval_ctx = EvalContext::new(
@@ -278,26 +375,19 @@ impl ComputeEngine {
             &included,
             &self.local_peer_id,
         )
-        .with_capability(grant_token.as_ref())
+        .with_capability(grant_token)
         .with_authorized_hashes(authorized_hashes)
-        .with_subgraph_root(Some(root_path.clone()));
+        .with_subgraph_root(Some(installed.root_path.clone()));
 
         let scope = crate::types::Scope::new();
-        let result = eval::evaluate(&expression, &scope, &mut budget, &mut eval_ctx);
+        let result = eval::evaluate(expression, &scope, &mut budget, &mut eval_ctx);
 
         // Handle evaluation errors — write to result_path but do NOT freeze
         // (budget_exhausted is transient, §7.3)
         if let ComputeValue::Error(ref err) = result {
-            let error_entity = err.to_entity();
-            let error_hash = self.content_store.put(error_entity).expect("store error");
-            let qualified_result = qualify_path(&result_path, &self.local_peer_id);
-            self.location_index
-                .set_with_context(&qualified_result, error_hash, ctx.clone());
-            return;
+            return Evaluated::Error(err.to_entity());
         }
 
-        // Convergence check: compare result hash with existing
-        //
         // §2.4: the result_path write is a materialization site, named in the
         // same sentence as the SA-9 `store` crossing — so the **SA-1 value
         // form** of a `compute/error` (an error entity that evaluated
@@ -306,28 +396,16 @@ impl ComputeEngine {
         // this it would pass through `to_result_entity` carrying whatever
         // `message`/`at` its author wrote, and two peers writing the same error
         // to the same path would diverge on hash — defeating the convergence
-        // check immediately below, and every reactive consumer keyed on it.
-        // (`to_result_entity` itself must NOT strip: it also serves the F10
-        // dispatch-boundary form in `lib.rs`, where `message` is permitted.)
-        let result_entity = match &result {
+        // check, and every reactive consumer keyed on it. (`to_result_entity`
+        // itself must NOT strip: it also serves the F10 dispatch-boundary form
+        // in `lib.rs`, where `message` is permitted.)
+        Evaluated::Result(match &result {
             ComputeValue::Entity(e) if e.entity_type == TYPE_ERROR => materialize_error_value(e),
             _ => result.to_result_entity(&expression.content_hash),
-        };
-        let new_hash = result_entity.content_hash;
-
-        let qualified_result = qualify_path(&result_path, &self.local_peer_id);
-        let old_hash = self.location_index.get(&qualified_result);
-
-        if old_hash == Some(new_hash) {
-            return;
-        }
-
-        let stored_hash = self.content_store.put(result_entity).expect("store result");
-        self.location_index
-            .set_with_context(&qualified_result, stored_hash, ctx.clone());
+        })
     }
 
-    // step 4: reached only from `SyncTreeHook::on_tree_change`, which cannot wait.
+    // step 5 deletes: the synchronous freeze, for the synchronous write road.
     #[allow(clippy::disallowed_methods)]
     fn freeze_subgraph(
         &self,
@@ -336,16 +414,10 @@ impl ComputeEngine {
         error_code: &str,
         ctx: &mut ExecutionContext,
     ) {
-        // §2.4 (amended — Q1): the frozen error written to result_path is a
-        // materialized/stored `compute/error`, so its canonical content is
-        // `code` **alone** — no `message` in the content hash (diagnostic-only
-        // fields would diverge the hash cross-impl).
-        let error_data = entity_ecf::cbor_map! {
-            "code" => entity_ecf::text(error_code)
-        };
-        let error_entity =
-            Entity::new(TYPE_ERROR, entity_ecf::to_ecf(&error_data)).expect("error entity");
-        let error_hash = self.content_store.put(error_entity).expect("store error");
+        let error_hash = self
+            .content_store
+            .put(frozen_error(error_code))
+            .expect("store error");
 
         let qualified_result = qualify_path(result_path, &self.local_peer_id);
         self.location_index
@@ -355,20 +427,187 @@ impl ComputeEngine {
         let qualified_subgraph = qualify_path(subgraph_path, &self.local_peer_id);
         if let Some(sg_hash) = self.location_index.get(&qualified_subgraph) {
             if let Some(sg_entity) = self.content_store.get(&sg_hash) {
-                if let Some(mut sg_data) = decode_data(&sg_entity) {
-                    entity_ecf::map_insert(&mut sg_data, "status", entity_ecf::text("frozen"));
-                    let new_data = entity_ecf::to_ecf(&sg_data);
-                    if let Ok(updated) = Entity::new(TYPE_SUBGRAPH, new_data) {
-                        let updated_hash = self
-                            .content_store
-                            .put(updated)
-                            .expect("store frozen subgraph");
-                        self.location_index.set(&qualified_subgraph, updated_hash);
-                    }
+                if let Some(updated) = frozen_metadata(&sg_entity) {
+                    let updated_hash = self
+                        .content_store
+                        .put(updated)
+                        .expect("store frozen subgraph");
+                    self.location_index.set(&qualified_subgraph, updated_hash);
                 }
             }
         }
     }
+
+    /// [`Self::freeze_subgraph`] through the reads and the writes that wait.
+    /// A failed read or a write not kept halts; the status write is the
+    /// metadata the read found, frozen.
+    async fn freeze_subgraph_async(
+        &self,
+        subgraph_path: &str,
+        result_path: &str,
+        error_code: &str,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), CascadeHalt> {
+        let qualified_result = qualify_path(result_path, &self.local_peer_id);
+        self.write_async(&qualified_result, frozen_error(error_code), ctx)
+            .await?;
+        let qualified_subgraph = qualify_path(subgraph_path, &self.local_peer_id);
+        let Some(sg_hash) = self.read_index(&qualified_subgraph).await? else {
+            return Ok(());
+        };
+        let Some(sg_entity) = self.read_body(&sg_hash).await? else {
+            return Ok(());
+        };
+        let Some(updated) = frozen_metadata(&sg_entity) else {
+            return Ok(());
+        };
+        self.write_async(
+            &qualified_subgraph,
+            updated,
+            &mut ExecutionContext::default(),
+        )
+        .await
+    }
+
+    async fn read_index(&self, path: &str) -> Result<Option<Hash>, CascadeHalt> {
+        self.location_index
+            .lookup(path)
+            .await
+            .map_err(|e| storage_halt(&e, &format!("{path} could not be read")))
+    }
+
+    async fn read_body(&self, hash: &Hash) -> Result<Option<Entity>, CascadeHalt> {
+        self.content_store
+            .load(hash)
+            .await
+            .map_err(|e| storage_halt(&e, &format!("{hash} could not be read")))
+    }
+
+    /// Keep `entity` and bind it at `path` through the awaited write: a body
+    /// not kept, or a bind refused before it bound, halts.
+    async fn write_async(
+        &self,
+        path: &str,
+        entity: Entity,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), CascadeHalt> {
+        let hash = self
+            .content_store
+            .put(entity)
+            .map_err(|e| storage_halt(&e, &format!("{path} could not be stored")))?;
+        let cascade = self.location_index.set_async(path, hash, ctx.clone()).await;
+        entity_handler::refused_as_store_error(&cascade, path)
+            .map_err(|e| storage_halt(&e, "a compute write did not bind"))
+    }
+}
+
+/// The reactive consumer's name (§4.4), on every halt it reports.
+const REACTIVE: &str = "compute/reactive";
+
+/// A store failure inside re-evaluation: an ERRORED halt, so the write that
+/// fired it answers `207` naming this consumer, never `Ok`.
+fn storage_halt(e: &entity_store::StoreError, what: &str) -> CascadeHalt {
+    let (status, code) = entity_handler::store_refusal(e);
+    CascadeHalt {
+        consumer_name: REACTIVE.to_string(),
+        error_code: status,
+        wire_code: code.to_string(),
+        error_message: format!("{what}: {e}"),
+        is_error: true,
+    }
+}
+
+/// What a re-evaluation writes at the result path.
+enum Evaluated {
+    /// An evaluation error: written unconditionally.
+    Error(Entity),
+    /// A result: written unless it is what is bound.
+    Result(Entity),
+}
+
+/// An installed subgraph's metadata, as re-evaluation reads it.
+struct Installed {
+    data: ciborium::Value,
+    root_path: String,
+    result_path: String,
+    grant_hash: Option<Hash>,
+}
+
+impl Installed {
+    fn of(subgraph: &Entity) -> Option<Self> {
+        if subgraph.entity_type != TYPE_SUBGRAPH {
+            return None;
+        }
+        let data = decode_data(subgraph)?;
+        let root_path = data_str(&data, "root_expression_path")?;
+        let result_path = data_str(&data, "result_path")?;
+        let grant_hash = data_hash(&data, "installation_grant");
+        Some(Self {
+            data,
+            root_path,
+            result_path,
+            grant_hash,
+        })
+    }
+
+    /// §7.2: the installation grant is still available and not expired.
+    /// `Some(token)` (none recorded is `Some(None)`) to evaluate under, or
+    /// `None` to freeze `installation_grant_invalid`. `grant` is the body the
+    /// recorded hash resolved to, `None` only when it is not held.
+    fn grant_verdict(
+        &self,
+        grant: Option<&Entity>,
+    ) -> Option<Option<entity_capability::CapabilityToken>> {
+        let token = grant.and_then(|e| entity_capability::CapabilityToken::from_entity(e).ok());
+        match token {
+            Some(token) => {
+                if let Some(expires_at) = token.expires_at {
+                    let now = web_time::SystemTime::now()
+                        .duration_since(web_time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    if now > expires_at {
+                        return None;
+                    }
+                }
+                Some(Some(token))
+            }
+            // Grant hash recorded but entity not held or not decodable
+            None if self.grant_hash.is_some() => None,
+            None => Some(None),
+        }
+    }
+}
+
+/// §2.4 (amended — Q1): the frozen error written to result_path is a
+/// materialized/stored `compute/error`, so its canonical content is `code`
+/// **alone** — no `message` in the content hash (diagnostic-only fields would
+/// diverge the hash cross-impl).
+fn frozen_error(error_code: &str) -> Entity {
+    let error_data = entity_ecf::cbor_map! {
+        "code" => entity_ecf::text(error_code)
+    };
+    Entity::new(TYPE_ERROR, entity_ecf::to_ecf(&error_data)).expect("error entity")
+}
+
+/// The subgraph metadata with its status set to `frozen`.
+fn frozen_metadata(sg_entity: &Entity) -> Option<Entity> {
+    let mut sg_data = decode_data(sg_entity)?;
+    entity_ecf::map_insert(&mut sg_data, "status", entity_ecf::text("frozen"));
+    Entity::new(TYPE_SUBGRAPH, entity_ecf::to_ecf(&sg_data)).ok()
+}
+
+/// ⛔ **ONE rebuild rule, both roads**: the root expression path of an
+/// ACTIVE installed subgraph, or `None` for anything else.
+fn active_root(subgraph: &Entity) -> Option<String> {
+    if subgraph.entity_type != TYPE_SUBGRAPH {
+        return None;
+    }
+    let data = decode_data(subgraph)?;
+    if data_str(&data, "status").unwrap_or_default() != "active" {
+        return None;
+    }
+    data_str(&data, "root_expression_path")
 }
 
 /// Load authorized_data_hashes from subgraph metadata (v3.7 D5).
@@ -421,67 +660,112 @@ fn reactive_budget(grant_token: Option<&entity_capability::CapabilityToken>) -> 
 // ---------------------------------------------------------------------------
 
 impl SyncTreeHook for ComputeEngine {
-    // step 4: `SyncTreeHook` is synchronous until the write path can wait.
+    // step 5 deletes: the synchronous form, for the synchronous write road.
     #[allow(clippy::disallowed_methods)]
     fn on_tree_change(
         &self,
         event: &TreeChangeEvent,
         ctx: &mut ExecutionContext,
     ) -> Result<(), CascadeHalt> {
-        // Self-guard: skip writes under system/compute/
-        if event.path.starts_with(&self.compute_path_prefix) {
-            return Ok(());
-        }
-
-        let entries = self.dependency_index.lookup(&event.path);
-        if entries.is_empty() {
-            return Ok(());
-        }
-
-        for entry in entries {
+        for entry in self.dependents(event) {
             // Load subgraph metadata to check status
             let qualified_subgraph = qualify_path(&entry.subgraph_path, &self.local_peer_id);
-            let sg_hash = match self.location_index.get(&qualified_subgraph) {
-                Some(h) => h,
-                None => continue,
-            };
-            let sg_entity = match self.content_store.get(&sg_hash) {
-                Some(e) => e,
-                None => continue,
-            };
-            let sg_data = match decode_data(&sg_entity) {
-                Some(d) => d,
-                None => continue,
-            };
-
-            let status = data_str(&sg_data, "status").unwrap_or_default();
-            if status == "frozen" {
+            let Some(sg_hash) = self.location_index.get(&qualified_subgraph) else {
                 continue;
-            }
-
-            let result_path = match data_str(&sg_data, "result_path") {
-                Some(p) => p,
-                None => continue,
             };
-
-            // Cascade depth check: >= 16 → freeze (§7.3)
-            if ctx.cascade_depth >= CASCADE_DEPTH_COMPUTE_FREEZE {
-                self.freeze_subgraph(&entry.subgraph_path, &result_path, "cascade_limit", ctx);
+            let Some(sg_entity) = self.content_store.get(&sg_hash) else {
                 continue;
+            };
+            match Reaction::of(&sg_entity, ctx) {
+                Reaction::Skip => {}
+                Reaction::Freeze(result_path) => {
+                    self.freeze_subgraph(&entry.subgraph_path, &result_path, "cascade_limit", ctx)
+                }
+                Reaction::Evaluate => self.re_evaluate(&entry, ctx),
             }
-
-            self.re_evaluate(&entry, ctx);
         }
-
         Ok(())
     }
 
+    /// ⛔ **A subgraph this peer could not READ halts the cascade `500
+    /// storage_error`**, never one skipped (its result left stale) or one
+    /// re-evaluated on a guess. See [`ComputeEngine::re_evaluate_async`].
+    fn on_tree_change_async<'a>(
+        &'a self,
+        event: &'a TreeChangeEvent,
+        ctx: &'a mut ExecutionContext,
+    ) -> PipelineFuture<'a, Result<(), CascadeHalt>> {
+        Box::pin(async move {
+            for entry in self.dependents(event) {
+                let qualified_subgraph = qualify_path(&entry.subgraph_path, &self.local_peer_id);
+                let Some(sg_hash) = self.read_index(&qualified_subgraph).await? else {
+                    continue;
+                };
+                let Some(sg_entity) = self.read_body(&sg_hash).await? else {
+                    continue;
+                };
+                match Reaction::of(&sg_entity, ctx) {
+                    Reaction::Skip => {}
+                    Reaction::Freeze(result_path) => {
+                        self.freeze_subgraph_async(
+                            &entry.subgraph_path,
+                            &result_path,
+                            "cascade_limit",
+                            ctx,
+                        )
+                        .await?
+                    }
+                    Reaction::Evaluate => self.re_evaluate_async(&entry, ctx).await?,
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn name(&self) -> &str {
-        "compute/reactive"
+        REACTIVE
     }
 
     fn handler_pattern(&self) -> &str {
         "system/compute"
+    }
+}
+
+impl ComputeEngine {
+    /// The subgraphs `event` re-evaluates. Self-guard: none for a write
+    /// under `system/compute/`.
+    fn dependents(&self, event: &TreeChangeEvent) -> Vec<DependencyEntry> {
+        if event.path.starts_with(&self.compute_path_prefix) {
+            return Vec::new();
+        }
+        self.dependency_index.lookup(&event.path)
+    }
+}
+
+/// ⛔ **ONE reaction, both roads**: what a dependency change does to a
+/// subgraph, from its metadata.
+enum Reaction {
+    Skip,
+    /// Cascade depth ≥ 16 → freeze (§7.3), at this result path.
+    Freeze(String),
+    Evaluate,
+}
+
+impl Reaction {
+    fn of(sg_entity: &Entity, ctx: &ExecutionContext) -> Self {
+        let Some(sg_data) = decode_data(sg_entity) else {
+            return Self::Skip;
+        };
+        if data_str(&sg_data, "status").unwrap_or_default() == "frozen" {
+            return Self::Skip;
+        }
+        let Some(result_path) = data_str(&sg_data, "result_path") else {
+            return Self::Skip;
+        };
+        if ctx.cascade_depth >= CASCADE_DEPTH_COMPUTE_FREEZE {
+            return Self::Freeze(result_path);
+        }
+        Self::Evaluate
     }
 }
 
@@ -495,7 +779,7 @@ mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::*;
     use ciborium::Value;
-    use entity_store::{ContentStore, MemoryContentStore, MemoryLocationIndex};
+    use entity_store::{ContentStore, LocationIndex, MemoryContentStore, MemoryLocationIndex};
 
     // ⚠ **MUST decode as a peer-id, not merely look Base58** — 0.8.2.29 /
     // 0.8.3.20 canonicalize both operands of the `peers` match (§3.6 rule 4), and
@@ -968,5 +1252,145 @@ mod tests {
         let entries = engine.dependency_index.lookup(&qualified);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].expression_uri, "app/expr/1");
+    }
+
+    /// A subgraph over `app/data/x` whose installation grant is `grant`,
+    /// bound with its expression in `li`; returns the subgraph path.
+    fn install_over(cs: &Arc<dyn ContentStore>, li: &dyn LocationIndex, grant: Hash) -> String {
+        let lookup_h = cs.put(make_tree_lookup("app/data/x")).unwrap();
+        li.set(&format!("/{}/app/expr/1", TEST_PID), lookup_h);
+        let meta_data = entity_ecf::cbor_map! {
+            "installation_grant" => Value::Bytes(grant.to_bytes().to_vec()),
+            "installed_by" => Value::Bytes(Hash::compute("test", b"author").to_bytes().to_vec()),
+            "result_path" => entity_ecf::text("app/results/1"),
+            "root_expression" => Value::Bytes(lookup_h.to_bytes().to_vec()),
+            "root_expression_path" => entity_ecf::text("app/expr/1"),
+            "status" => entity_ecf::text("active")
+        };
+        let meta_h = cs
+            .put(Entity::new(TYPE_SUBGRAPH, entity_ecf::to_ecf(&meta_data)).unwrap())
+            .unwrap();
+        let path = format!("/{}/system/compute/processes/test1", TEST_PID);
+        li.set(&path, meta_h);
+        path
+    }
+
+    fn status_of(cs: &Arc<dyn ContentStore>, li: &dyn LocationIndex, path: &str) -> String {
+        let e = cs.get(&li.get(path).unwrap()).unwrap();
+        data_str(&decode_data(&e).unwrap(), "status").unwrap()
+    }
+
+    /// ⛔ **An awaited write whose subgraph's installation grant is held and
+    /// cannot be READ halts the cascade `(500, storage_error)` and does NOT
+    /// freeze the subgraph** (step 4). Before: the failed read was *grant not
+    /// found*, which froze it `installation_grant_invalid` — permanently, over
+    /// a grant that is held. Control: a grant NOT held does freeze, as §7.2
+    /// says. Driven through a real `NotifyingLocationIndex` write.
+    #[tokio::test]
+    async fn an_unreadable_installation_grant_halts_and_does_not_freeze() {
+        use entity_store::WritePipeline;
+        for held in [false, true] {
+            let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+            let cs: Arc<dyn ContentStore> = cold.clone();
+            let index = Arc::new(entity_store::NotifyingLocationIndex::new(
+                Arc::new(MemoryLocationIndex::new()),
+                Arc::new(|_| {}),
+            ));
+            let grant = if held {
+                let token = entity_capability::CapabilityToken {
+                    minted_under: None,
+                    grants: entity_capability::wildcard_handler_grant(),
+                    granter: entity_capability::Granter::Single(Hash::compute("t", b"granter")),
+                    grantee: Hash::compute("t", b"grantee"),
+                    parent: None,
+                    created_at: 0,
+                    expires_at: None,
+                    not_before: None,
+                    delegation_caveats: None,
+                };
+                let h = cs.put(token.to_entity().unwrap()).unwrap();
+                cold.make_unreadable(h);
+                h
+            } else {
+                Hash::compute("t", b"a grant never stored")
+            };
+            let sg = install_over(&cs, index.as_ref(), grant);
+            let engine = Arc::new(ComputeEngine::new(
+                cs.clone(),
+                index.clone(),
+                TEST_PID.to_string(),
+                Hash::compute("test", b"identity"),
+            ));
+            engine.dependency_index.add(
+                &format!("/{}/app/data/x", TEST_PID),
+                DependencyEntry {
+                    expression_uri: "app/expr/1".into(),
+                    subgraph_path: "system/compute/processes/test1".into(),
+                },
+            );
+            index.register_hook(engine.clone());
+            let lit_h = cs.put(make_literal_int(42)).unwrap();
+            let cascade = index
+                .set_async(
+                    &format!("/{}/app/data/x", TEST_PID),
+                    lit_h,
+                    ExecutionContext::default(),
+                )
+                .await;
+            assert!(cascade.binding_committed);
+            let errored: Vec<_> = cascade
+                .consumers_errored
+                .iter()
+                .map(|h| (h.consumer_name.as_str(), h.error_code, h.wire_code.as_str()))
+                .collect();
+            if held {
+                assert_eq!(
+                    errored,
+                    vec![(REACTIVE, 500, "storage_error")],
+                    "an unreadable grant must halt"
+                );
+                assert_eq!(
+                    status_of(&cs, index.as_ref(), &sg),
+                    "active",
+                    "a held grant that could not be read froze the subgraph"
+                );
+            } else {
+                assert!(cascade.is_complete(), "control: {cascade:?}");
+                assert_eq!(status_of(&cs, index.as_ref(), &sg), "frozen", "control");
+            }
+        }
+    }
+
+    /// ⛔ **The boot rebuild refuses over a subgraph it could not READ, and
+    /// leaves the index as it was** (step 4): the synchronous rebuild skips
+    /// it, so it never re-evaluates. Control: readable, it registers one.
+    #[tokio::test]
+    async fn the_awaited_rebuild_refuses_over_an_unreadable_subgraph() {
+        let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let cs: Arc<dyn ContentStore> = cold.clone();
+        let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
+            Arc::new(MemoryLocationIndex::new()),
+        ));
+        let sg = install_over(&cs, li.as_ref(), Hash::compute("t", b"grant"));
+        let engine = ComputeEngine::new(
+            cs.clone(),
+            li.clone(),
+            TEST_PID.to_string(),
+            Hash::compute("test", b"identity"),
+        );
+        assert_eq!(engine.rebuild_index_async().await.unwrap(), 1, "control");
+        assert_eq!(engine.dependency_index.len(), 1, "control");
+
+        cold.make_unreadable(li.get(&sg).unwrap());
+        let rebuilt = engine.rebuild_index_async().await;
+        assert!(
+            rebuilt.is_err(),
+            "an unreadable subgraph was skipped: {rebuilt:?}"
+        );
+        assert_eq!(
+            engine.dependency_index.len(),
+            1,
+            "a refused rebuild touched the index"
+        );
     }
 }

@@ -14,15 +14,16 @@ use entity_handler::{
     STATUS_OK, STATUS_RATE_LIMITED,
 };
 use entity_hash::Hash;
-use entity_store::{CasError, ContentStore, LocationIndex};
+use entity_store::{CasError, ContentStore};
 use web_time::Instant;
 
 /// v1.23 §3.4 A.1 — the collect half of the §3.10 marker obligation.
 pub mod marker_collect;
 
 pub use marker_collect::{
-    collect_expired_markers, retention_from_config, DEFAULT_MARKER_RETENTION_MS,
-    MARKER_RETENTION_CONFIG_PATH, MARKER_RETENTION_FIELD, RETAIN_MARKERS_FOREVER,
+    collect_expired_markers, collect_expired_markers_async, retention_from_config,
+    retention_from_config_async, DEFAULT_MARKER_RETENTION_MS, MARKER_RETENTION_CONFIG_PATH,
+    MARKER_RETENTION_FIELD, RETAIN_MARKERS_FOREVER,
 };
 
 // ---------------------------------------------------------------------------
@@ -372,48 +373,7 @@ fn capture_failure_timestamp_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Run a walk whose resolver is synchronous (`check_creator_authority`'s) over
-/// `included` and what the store holds, with the store read through `load`.
-///
-/// The walk is run, every hash it asked for and did not get is loaded, and it
-/// is run again until it asks for nothing new — the same entities it would
-/// have read with `get`, each read once. ⛔ **A read that fails is `Err`**,
-/// never a link the walk could not reach (K-41). Not held is `None`, as before.
-async fn load_for_sync_walk<R>(
-    store: &dyn ContentStore,
-    included: &HashMap<Hash, Entity>,
-    walk: impl Fn(&dyn Fn(&Hash) -> Option<Entity>) -> R,
-) -> Result<R, entity_store::StoreError> {
-    let mut loaded: HashMap<Hash, Entity> = HashMap::new();
-    let mut tried: HashSet<Hash> = HashSet::new();
-    loop {
-        let missed = std::sync::Mutex::new(Vec::<Hash>::new());
-        let result = {
-            let resolve = |h: &Hash| -> Option<Entity> {
-                if let Some(e) = included.get(h).or_else(|| loaded.get(h)) {
-                    return Some(e.clone());
-                }
-                if !tried.contains(h) {
-                    missed.lock().unwrap_or_else(|e| e.into_inner()).push(*h);
-                }
-                None
-            };
-            walk(&resolve)
-        };
-        let missed = missed.into_inner().unwrap_or_else(|e| e.into_inner());
-        if missed.is_empty() {
-            return Ok(result);
-        }
-        for h in missed {
-            if !tried.insert(h) {
-                continue;
-            }
-            if let Some(e) = store.load(&h).await? {
-                loaded.insert(h, e);
-            }
-        }
-    }
-}
+use entity_store::load_for_sync_walk;
 
 impl ContinuationHandler {
     pub fn new(
@@ -498,7 +458,7 @@ impl ContinuationHandler {
     /// — §3.4 A.1's window is an eligibility threshold, not a deadline — and it
     /// is bounded by one window's worth of markers. Same shape as Go's
     /// `maybeCollectMarkers`, and the same stated cost.
-    fn maybe_collect_markers(&self) {
+    async fn maybe_collect_markers(&self) {
         let now = Instant::now();
         {
             // Throttle first: both the config lookup and the sweep stay off the
@@ -515,37 +475,55 @@ impl ContinuationHandler {
             }
             *last = Some(now);
         }
-        self.collect_markers_at(capture_failure_timestamp_ms());
+        self.collect_markers_at(capture_failure_timestamp_ms())
+            .await;
     }
 
     /// The sweep at a caller-supplied `now_ms`, with the effective window
     /// resolved. Split from the throttle so a test can drive it at a fixed
     /// clock (mirrors Go's `maybeCollectMarkersAt`).
-    fn collect_markers_at(&self, now_ms: u64) {
-        // The same index, read as one: the collector binds through the pipeline.
-        let location_index: Arc<dyn LocationIndex> = self.location_index.clone();
-        let retention = marker_collect::retention_from_config(
-            &self.content_store,
-            &location_index,
+    ///
+    /// ⛔ A config that could not be read skips the sweep — never the default
+    /// window over an operator's unreadable *keep forever*.
+    async fn collect_markers_at(&self, now_ms: u64) {
+        let retention = match marker_collect::retention_from_config_async(
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
             &self.local_peer_id,
         )
-        .unwrap_or(self.marker_retention_ms);
+        .await
+        {
+            Ok(configured) => configured.unwrap_or(self.marker_retention_ms),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "v1.23 §3.4 A.1: the marker retention config could not be read; sweep skipped"
+                );
+                return;
+            }
+        };
         if retention == marker_collect::RETAIN_MARKERS_FOREVER {
             return;
         }
-        let collected = marker_collect::collect_expired_markers(
-            &self.content_store,
-            &location_index,
+        match marker_collect::collect_expired_markers_async(
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
             &self.local_peer_id,
             retention,
             now_ms,
-        );
-        if collected > 0 {
-            tracing::debug!(
+        )
+        .await
+        {
+            Ok(collected) if collected > 0 => tracing::debug!(
                 collected,
                 retention_ms = retention,
                 "v1.23 §3.4 A.1: collected expired chain-error marker(s)"
-            );
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(
+                error = %e,
+                "v1.23 §3.4 A.1: the marker listing could not be read; nothing collected"
+            ),
         }
     }
 
@@ -963,7 +941,7 @@ impl ContinuationHandler {
     /// **Observation sink only** — MUST NOT trigger advancement, retry, or
     /// any reactive behavior. Bind failure logs `tracing::warn!` per
     /// §3.10.8 visibility convention.
-    fn write_lost_error_marker(
+    async fn write_lost_error_marker(
         &self,
         ce: &ChainErr,
         failed_uri: &str,
@@ -982,6 +960,7 @@ impl ContinuationHandler {
             None,
             &[],
         )
+        .await
     }
 
     /// STANDING-MODEL §4: the same lost-error marker as
@@ -994,7 +973,7 @@ impl ContinuationHandler {
     /// `bindJoinLateMarker`, which reuses the status slot rather than adding
     /// a fifth marker-body field for one reason code).
     #[allow(clippy::too_many_arguments)]
-    fn write_lost_error_marker_ext(
+    async fn write_lost_error_marker_ext(
         &self,
         ce: &ChainErr,
         failed_uri: &str,
@@ -1013,7 +992,7 @@ impl ContinuationHandler {
         // as the write having silently failed. Throttled, so the dispatch path
         // does not carry a scan. (Same ordering and the same reason as Go's
         // `maybeCollectMarkers` in `advance.go`.)
-        self.maybe_collect_markers();
+        self.maybe_collect_markers().await;
 
         let safe_reason = sanitize_reason_segment(reason);
         // Both coordinates originate on the wire (`bounds.chain_id` and the
@@ -1124,8 +1103,20 @@ impl ContinuationHandler {
                     operation: Some("advance".to_string()),
                     ..Default::default()
                 };
-                self.location_index
-                    .set_with_context(&marker_path, h, bind_ctx);
+                // Best-effort, as the failure it records is the answer the
+                // caller gives: a marker that did not bind is logged at
+                // error, never reported written.
+                let cascade = self
+                    .location_index
+                    .set_async(&marker_path, h, bind_ctx)
+                    .await;
+                if let Err(e) = entity_handler::refused_as_store_error(&cascade, &marker_path) {
+                    tracing::error!(
+                        path = %marker_path,
+                        error = %e,
+                        "F11/§3.10.8: lost-error marker bind REFUSED",
+                    );
+                }
             }
             Err(e) => {
                 tracing::warn!(
@@ -1209,6 +1200,10 @@ impl ContinuationHandler {
         }
         let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(body));
 
+        // ⛔ The answer names `suspended_at`, so a suspension that did not
+        // land is not answered as one: a refused bind is that refusal's pair,
+        // a refused body `500`/`507`. The chain is stopped either way — this
+        // returns before any dispatch.
         match Entity::new("system/continuation/suspended", data) {
             Ok(entity) => match self.content_store.put(entity) {
                 Ok(h) => {
@@ -1223,8 +1218,16 @@ impl ContinuationHandler {
                         operation: Some("advance".to_string()),
                         ..Default::default()
                     };
-                    self.location_index
-                        .set_with_context(&suspended_path, h, bind_ctx);
+                    let cascade = self
+                        .location_index
+                        .set_async(&suspended_path, h, bind_ctx)
+                        .await;
+                    if let Some(refused) = entity_handler::write_refusal_result(
+                        &cascade,
+                        "system/continuation: the §3.9 suspension (chain still stopped)",
+                    ) {
+                        return Ok(refused);
+                    }
                     tracing::info!(
                         chain_id = %chain_err.chain_id,
                         chain_depth = depth,
@@ -1238,6 +1241,10 @@ impl ContinuationHandler {
                         error = %e,
                         "§3.9 suspend: suspended-entity put FAILED (chain still stopped)"
                     );
+                    return Ok(entity_handler::store_refusal_result(
+                        &e,
+                        "system/continuation: the §3.9 suspension (chain still stopped)",
+                    ));
                 }
             },
             Err(e) => {
@@ -1327,7 +1334,8 @@ impl ContinuationHandler {
                         CODE_ON_ERROR_DISPATCH_FAILED,
                         ts,
                         None,
-                    );
+                    )
+                    .await;
                 }
                 if let Some(refusal) = self.handle_remaining_executions(path).await? {
                     return Ok(refusal);
@@ -1365,7 +1373,8 @@ impl ContinuationHandler {
                 CODE_MERGE_VALUE_NOT_MAP,
                 ts,
                 None,
-            );
+            )
+            .await;
         }
 
         let params_entity = Entity::new("primitive/any", dispatch_params)
@@ -1458,7 +1467,8 @@ impl ContinuationHandler {
                         CODE_BOUNDS_EXCEEDED,
                         ts,
                         None,
-                    );
+                    )
+                    .await;
                 }
                 return self
                     .suspend_for_chain_depth(
@@ -1530,7 +1540,8 @@ impl ContinuationHandler {
                         &reason,
                         ts,
                         mirror,
-                    );
+                    )
+                    .await;
                 }
                 if let Some(refusal) = self.handle_remaining_executions(path).await? {
                     return Ok(refusal);
@@ -1590,7 +1601,8 @@ impl ContinuationHandler {
                         reason,
                         ts,
                         None,
-                    );
+                    )
+                    .await;
                 }
                 if let Some(refusal) = self.handle_remaining_executions(path).await? {
                     return Ok(refusal);
@@ -1708,7 +1720,8 @@ impl ContinuationHandler {
                     None,
                     Some(parent_path),
                     std::slice::from_ref(&slot_name.to_string()),
-                );
+                )
+                .await;
                 return Ok(join_slot_dropped_stale(slot_name, rid, join.round_id));
             }
         }
@@ -1758,7 +1771,8 @@ impl ContinuationHandler {
                     None,
                     Some(parent_path),
                     &errored,
-                );
+                )
+                .await;
             }
 
             let aggregated = encode_received_map(&received);
@@ -1836,7 +1850,8 @@ impl ContinuationHandler {
             .await
             {
                 Ok(_) => {
-                    self.finish_join_round(parent_path, join_before_reset)?;
+                    self.finish_join_round(parent_path, join_before_reset)
+                        .await?;
                     Ok(advancement_result(true))
                 }
                 Err(e) => {
@@ -1895,9 +1910,11 @@ impl ContinuationHandler {
                                 CODE_ON_ERROR_DISPATCH_FAILED,
                                 ts,
                                 None,
-                            );
+                            )
+                            .await;
                         }
-                        self.finish_join_round(parent_path, join_before_reset)?;
+                        self.finish_join_round(parent_path, join_before_reset)
+                            .await?;
                         Ok(advancement_result(true))
                     } else {
                         Err(e)
@@ -1912,7 +1929,7 @@ impl ContinuationHandler {
                 round_started_ms,
                 ..join
             };
-            self.store_join(parent_path, &updated)?;
+            self.store_join(parent_path, &updated).await?;
 
             // Return partial result
             let remaining_arr: Vec<entity_ecf::Value> =
@@ -1941,24 +1958,41 @@ impl ContinuationHandler {
     /// deadline-driven abandon/fire-partial paths so all four age the join
     /// identically (a fire-partial that skipped this would let a counted
     /// join fire more times than it was installed for).
-    fn finish_join_round(&self, parent_path: &str, join: JoinData) -> Result<(), HandlerError> {
+    ///
+    /// ⛔ A join this peer could not READ, or an unbind the pipeline refused,
+    /// is `Err` and ends nothing: the body stays, the retention stays held.
+    async fn finish_join_round(
+        &self,
+        parent_path: &str,
+        join: JoinData,
+    ) -> Result<(), HandlerError> {
         match join.remaining_executions {
             Some(n) if n <= 1 => {
-                if let Some(hash) = self.location_index.get(parent_path) {
+                let bound = self
+                    .location_index
+                    .lookup(parent_path)
+                    .await
+                    .map_err(|e| join_storage_error(parent_path, &e))?;
+                let (_, cascade) = self
+                    .location_index
+                    .remove_async(parent_path, entity_store::ExecutionContext::default())
+                    .await;
+                entity_handler::refused_as_store_error(&cascade, parent_path)
+                    .map_err(|e| join_storage_error(parent_path, &e))?;
+                if let Some(hash) = bound {
                     self.content_store.remove(&hash);
                 }
-                self.location_index.remove(parent_path);
                 // The authority ends here: release its retention (companion item 20).
                 self.retentions.release_bound_at(parent_path);
             }
             Some(n) => {
                 let mut updated = reset_join_round(join);
                 updated.remaining_executions = Some(n - 1);
-                self.store_join(parent_path, &updated)?;
+                self.store_join(parent_path, &updated).await?;
             }
             None => {
                 let updated = reset_join_round(join);
-                self.store_join(parent_path, &updated)?;
+                self.store_join(parent_path, &updated).await?;
             }
         }
         Ok(())
@@ -1991,8 +2025,9 @@ impl ContinuationHandler {
             None,
             Some(parent_path),
             &missing,
-        );
-        if let Err(e) = self.finish_join_round(parent_path, join) {
+        )
+        .await;
+        if let Err(e) = self.finish_join_round(parent_path, join).await {
             tracing::warn!(
                 parent_path = %parent_path,
                 error = %e,
@@ -2074,7 +2109,7 @@ impl ContinuationHandler {
                 tracing::warn!(parent_path = %parent_path, error = %e, "STANDING-MODEL §4: fire-partial params assembly FAILED");
             }
         }
-        if let Err(e) = self.finish_join_round(parent_path, join) {
+        if let Err(e) = self.finish_join_round(parent_path, join).await {
             tracing::warn!(
                 parent_path = %parent_path,
                 error = %e,
@@ -2120,7 +2155,15 @@ impl ContinuationHandler {
 
             match cont.remaining_executions {
                 Some(n) if n <= 1 => {
-                    match self.location_index.compare_and_remove(path, current_hash) {
+                    match self
+                        .location_index
+                        .compare_and_remove_async(
+                            path,
+                            current_hash,
+                            entity_store::ExecutionContext::default(),
+                        )
+                        .await
+                    {
                         Ok(_) => {
                             self.content_store.remove(&current_hash);
                             // The authority ends here: release its retention (companion item 20).
@@ -2145,9 +2188,15 @@ impl ContinuationHandler {
                         .map_err(|e| HandlerError::Internal(e.to_string()))?;
                     match self
                         .location_index
-                        .compare_and_swap(path, current_hash, new_hash)
+                        .compare_and_swap_async(
+                            path,
+                            current_hash,
+                            new_hash,
+                            entity_store::ExecutionContext::default(),
+                        )
+                        .await
                     {
-                        Ok(()) => return Ok(None),
+                        Ok(_) => return Ok(None),
                         Err(CasError::NotFound) => return Ok(None),
                         Err(CasError::Mismatch(_)) => continue,
                     }
@@ -2157,7 +2206,9 @@ impl ContinuationHandler {
         }
     }
 
-    fn store_join(&self, path: &str, join: &JoinData) -> Result<(), HandlerError> {
+    /// Bind `join` at `path` through the awaited write. ⛔ A bind the
+    /// pipeline refused is `Err`, never a join round recorded that is not.
+    async fn store_join(&self, path: &str, join: &JoinData) -> Result<(), HandlerError> {
         let data = encode_join(join);
         let entity = Entity::new("system/continuation/join", data)
             .map_err(|e| HandlerError::Internal(e.to_string()))?;
@@ -2165,8 +2216,33 @@ impl ContinuationHandler {
             .content_store
             .put(entity)
             .map_err(|e| HandlerError::Internal(e.to_string()))?;
-        self.location_index.set(path, hash);
-        Ok(())
+        let cascade = self
+            .location_index
+            .set_async(path, hash, entity_store::ExecutionContext::default())
+            .await;
+        entity_handler::refused_as_store_error(&cascade, path)
+            .map_err(|e| join_storage_error(path, &e))
+    }
+
+    /// Unbind `path` through the awaited write: `Some(refusal)` when the
+    /// pipeline refused it before it unbound.
+    async fn unbind(&self, path: &str, what: &str) -> Option<HandlerResult> {
+        let (_, cascade) = self
+            .location_index
+            .remove_async(path, entity_store::ExecutionContext::default())
+            .await;
+        entity_handler::write_refusal_result(&cascade, what)
+    }
+
+    /// End `generation` without its binding. A read that fails leaves it held
+    /// (`abandon_loaded`), logged: the caller is already refusing.
+    async fn abandon(&self, generation: entity_store::BoundRetention<'_>) {
+        if let Err(e) = generation
+            .abandon_loaded(self.location_index.as_ref(), self.content_store.as_ref())
+            .await
+        {
+            tracing::error!(error = %e, "continuation: an abandoned generation stays held");
+        }
     }
 
     /// The continuation's `dispatch_capability`: `Ok(None)` when it names none
@@ -2564,15 +2640,30 @@ impl ContinuationHandler {
         // retained under this continuation's effect, and each link's
         // signature by its ENTITLED signer is kept with that signer's identity.
         // The continuation's end releases the effect.
-        if let Err(e) = entity_handler::keep_chain(
+        if let Err(e) = entity_handler::keep_chain_async(
             &auth_result.chain,
             &ctx.included,
             generation.effect(),
             self.content_store.as_ref(),
             self.location_index.as_ref(),
             &self.retentions,
-        ) {
-            generation.abandon(self.location_index.as_ref(), self.content_store.as_ref());
+        )
+        .await
+        {
+            self.abandon(generation).await;
+            if let entity_handler::KeepRefusal::Storage { .. } = e {
+                let (status, code) = e.status_code();
+                return Ok(HandlerResult::error(
+                    status,
+                    entity_handler::error_entity(
+                        code,
+                        &format!(
+                            "continuation install: keep the dispatch capability's chain: {}",
+                            e.message()
+                        ),
+                    ),
+                ));
+            }
             return Err(HandlerError::Internal(format!(
                 "continuation install: keep the dispatch capability's chain: {}",
                 e.message()
@@ -2581,12 +2672,36 @@ impl ContinuationHandler {
         let cont_hash = match self.content_store.put(install_entity) {
             Ok(h) => h,
             Err(e) => {
-                generation.abandon(self.location_index.as_ref(), self.content_store.as_ref());
+                self.abandon(generation).await;
                 return Err(HandlerError::Internal(e.to_string()));
             }
         };
-        self.location_index.set(&qualified_path, cont_hash);
-        generation.settle(self.location_index.as_ref(), self.content_store.as_ref());
+        // ⛔ A bind the pipeline refused is that refusal's answer, never an
+        // installed continuation that is not there.
+        let cascade = self
+            .location_index
+            .set_async(
+                &qualified_path,
+                cont_hash,
+                entity_store::ExecutionContext::default(),
+            )
+            .await;
+        if let Some(refused) =
+            entity_handler::write_refusal_result(&cascade, "system/continuation:install")
+        {
+            self.abandon(generation).await;
+            return Ok(refused);
+        }
+        if let Err(e) = generation
+            .settle_loaded(self.location_index.as_ref(), self.content_store.as_ref())
+            .await
+        {
+            // Bound, and its retention left held (the safe side).
+            return Ok(entity_handler::store_refusal_result(
+                &e,
+                "system/continuation:install: the installed continuation",
+            ));
+        }
 
         // STANDING-MODEL §4 O5: register a fresh deadline-carrying join for
         // the completion sweep immediately, so an installed-but-never-touched
@@ -2680,8 +2795,11 @@ impl ContinuationHandler {
         let params_entity = Entity::new("primitive/any", merged_params)
             .map_err(|e| HandlerError::Internal(e.to_string()))?;
 
-        // Delete the suspended entity
-        self.location_index.remove(&path);
+        // Delete the suspended entity. ⛔ An unbind the pipeline refused is
+        // that refusal's answer: nothing is dispatched, the body stays.
+        if let Some(refused) = self.unbind(&path, "system/continuation:resume").await {
+            return Ok(refused);
+        }
         self.content_store.remove(&hash);
         // The authority ends here: release its retention (companion item 20).
         self.retentions.release_bound_at(&path);
@@ -2773,8 +2891,11 @@ impl ContinuationHandler {
             ));
         }
 
-        // Delete from tree and store
-        self.location_index.remove(&path);
+        // Delete from tree and store. ⛔ An unbind the pipeline refused is
+        // that refusal's answer, never `abandoned`; the body stays.
+        if let Some(refused) = self.unbind(&path, "system/continuation:abandon").await {
+            return Ok(refused);
+        }
         self.content_store.remove(&hash);
         // The authority ends here: release its retention (companion item 20).
         self.retentions.release_bound_at(&path);
@@ -4410,6 +4531,11 @@ fn advancement_not_found() -> HandlerResult {
 /// `advanced`/`suspended`/`suspended_path` are retained for the resume
 /// affordance and backward compatibility; `code`/`suspended_at` are the §3.9
 /// wire shape.
+/// A join write or read the store could not do, as the handler's error.
+fn join_storage_error(path: &str, e: &entity_store::StoreError) -> HandlerError {
+    HandlerError::Internal(format!("storage_error: the join at {path}: {e}"))
+}
+
 fn suspended_result(reason: &str, suspended_path: &str) -> HandlerResult {
     let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
         (entity_ecf::text("advanced"), entity_ecf::bool_val(false)),
@@ -4456,6 +4582,7 @@ mod tests {
     // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
     #![allow(clippy::disallowed_methods)]
     use super::*;
+    use entity_store::LocationIndex;
     use entity_store::{MemoryContentStore, MemoryLocationIndex};
 
     fn test_peer_id() -> String {
@@ -6737,7 +6864,8 @@ mod tests {
             CODE_CAPABILITY_DENIED,
             ts,
             None,
-        );
+        )
+        .await;
         // Find a marker under the v1.20 path prefix.
         let prefix = format!(
             "/{}/system/runtime/chain-errors/lost/chain-xyz/req-1/capability_denied/",
@@ -6777,7 +6905,8 @@ mod tests {
                 CODE_PROTOCOL_ERROR,
                 *ts,
                 None,
-            );
+            )
+            .await;
         }
         let prefix = format!(
             "/{}/system/runtime/chain-errors/lost/chain-xyz/req-1/protocol_error/",
@@ -6808,7 +6937,8 @@ mod tests {
                 CODE_RECV_TIMEOUT,
                 ts,
                 None,
-            );
+            )
+            .await;
         }
         let prefix = format!(
             "/{}/system/runtime/chain-errors/lost/chain-xyz/req-1/recv_timeout/",
@@ -6835,7 +6965,8 @@ mod tests {
             "has/slash and space",
             1u64,
             None,
-        );
+        )
+        .await;
         let prefix = format!(
             "/{}/system/runtime/chain-errors/lost/chain-xyz/req-1/unspecified_error/",
             test_peer_id(),
@@ -6877,7 +7008,8 @@ mod tests {
             CODE_CAPABILITY_DENIED,
             1u64,
             Some(receiver_marker),
-        );
+        )
+        .await;
         let prefix = format!(
             "/{}/system/runtime/chain-errors/lost/chain-xyz/req-1/capability_denied/",
             test_peer_id(),
@@ -7145,7 +7277,8 @@ mod tests {
             "connection_failed",
             7u64,
             None,
-        );
+        )
+        .await;
 
         let seen = capture.seen.lock().unwrap();
         let (path, bind_ctx) = seen
@@ -8468,7 +8601,7 @@ mod tests {
     }
 
     /// Write the operator's v1.23 knob into this peer's own tree.
-    fn set_retention_config(h: &ContinuationHandler, retention_ms: u64) {
+    async fn set_retention_config(h: &ContinuationHandler, retention_ms: u64) {
         let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
             entity_ecf::text("retention_ms"),
             entity_ecf::integer(retention_ms as i64),
@@ -8487,15 +8620,15 @@ mod tests {
 
     /// The window is measured against the **origination** timestamp (§3.10.6),
     /// and it is an eligibility threshold: older goes, younger stays.
-    #[test]
-    fn expired_markers_are_collected_and_fresh_ones_are_kept() {
+    #[tokio::test]
+    async fn expired_markers_are_collected_and_fresh_ones_are_kept() {
         let h = make_handler();
         let now = 100 * HOUR_MS;
         let old = bind_marker_at(&h, "lost", "capability_denied", now - 25 * HOUR_MS);
         let fresh = bind_marker_at(&h, "lost", "capability_denied", now - HOUR_MS);
         assert_eq!(marker_count(&h), 2);
 
-        h.collect_markers_at(now);
+        h.collect_markers_at(now).await;
 
         assert!(
             h.location_index.get(&old).is_none(),
@@ -8511,14 +8644,14 @@ mod tests {
     /// the continuation and subscription engines, `rejected` by the dispatcher
     /// — all three into this peer's own tree, all three carrying the same
     /// entity type, so one sweep is the whole obligation.
-    #[test]
-    fn both_marker_kinds_are_collected() {
+    #[tokio::test]
+    async fn both_marker_kinds_are_collected() {
         let h = make_handler();
         let now = 100 * HOUR_MS;
         let lost = bind_marker_at(&h, "lost", "on_error_dispatch_failed", now - 30 * HOUR_MS);
         let rejected = bind_marker_at(&h, "rejected", "capability_denied", now - 30 * HOUR_MS);
 
-        h.collect_markers_at(now);
+        h.collect_markers_at(now).await;
 
         assert!(h.location_index.get(&lost).is_none(), "lost kind collected");
         assert!(
@@ -8530,8 +8663,8 @@ mod tests {
     /// A binding under the marker root that is **not** a marker is left alone.
     /// Removing a binding the sweep could not identify is how a reaper becomes
     /// a data-loss bug.
-    #[test]
-    fn a_non_marker_binding_under_the_root_is_never_removed() {
+    #[tokio::test]
+    async fn a_non_marker_binding_under_the_root_is_never_removed() {
         let h = make_handler();
         let now = 100 * HOUR_MS;
         let entity = Entity::new(
@@ -8549,7 +8682,7 @@ mod tests {
         let hash = h.content_store.put(entity).unwrap();
         h.location_index.set(&path, hash);
 
-        h.collect_markers_at(now);
+        h.collect_markers_at(now).await;
 
         assert!(
             h.location_index.get(&path).is_some(),
@@ -8560,8 +8693,8 @@ mod tests {
     /// Absent evidence is not evidence of age. A marker whose body carries no
     /// usable timestamp is never aged out — it would otherwise be collected on
     /// the first sweep, which is the opposite of the retention contract.
-    #[test]
-    fn a_marker_without_a_usable_timestamp_is_never_aged_out() {
+    #[tokio::test]
+    async fn a_marker_without_a_usable_timestamp_is_never_aged_out() {
         let h = make_handler();
         let now = 100 * HOUR_MS;
         let zero = bind_marker_at(&h, "lost", "capability_denied", 0);
@@ -8579,7 +8712,7 @@ mod tests {
         let hash = h.content_store.put(entity).unwrap();
         h.location_index.set(&missing, hash);
 
-        h.collect_markers_at(now);
+        h.collect_markers_at(now).await;
 
         assert!(h.location_index.get(&zero).is_some(), "timestamp 0 is kept");
         assert!(
@@ -8593,20 +8726,20 @@ mod tests {
     /// accident: a handler built to retain forever still collects when the tree
     /// says 1000ms, which is only possible if the sweep actually reads the tree.
     /// (Mirrors Go's `TestTreeConfigOverridesBuilderRetention`.)
-    #[test]
-    fn tree_config_overrides_the_builder_default() {
+    #[tokio::test]
+    async fn tree_config_overrides_the_builder_default() {
         let h = make_handler().with_marker_retention_ms(marker_collect::RETAIN_MARKERS_FOREVER);
         let now = 100 * HOUR_MS;
         let path = bind_marker_at(&h, "lost", "capability_denied", now - 5000);
 
-        h.collect_markers_at(now);
+        h.collect_markers_at(now).await;
         assert!(
             h.location_index.get(&path).is_some(),
             "retain-forever builder default: nothing collected yet"
         );
 
-        set_retention_config(&h, 1000);
-        h.collect_markers_at(now);
+        set_retention_config(&h, 1000).await;
+        h.collect_markers_at(now).await;
         assert!(
             h.location_index.get(&path).is_none(),
             "the tree config must override the builder default"
@@ -8617,14 +8750,14 @@ mod tests {
     /// and it must beat a bounded builder default — the same precedence rule in
     /// the other direction, which is what distinguishes "operator set 0" from
     /// "operator set nothing".
-    #[test]
-    fn an_explicit_zero_in_the_tree_turns_collection_off() {
+    #[tokio::test]
+    async fn an_explicit_zero_in_the_tree_turns_collection_off() {
         let h = make_handler().with_marker_retention_ms(1000);
         let now = 100 * HOUR_MS;
         let path = bind_marker_at(&h, "lost", "capability_denied", now - 50 * HOUR_MS);
 
-        set_retention_config(&h, marker_collect::RETAIN_MARKERS_FOREVER);
-        h.collect_markers_at(now);
+        set_retention_config(&h, marker_collect::RETAIN_MARKERS_FOREVER).await;
+        h.collect_markers_at(now).await;
 
         assert!(
             h.location_index.get(&path).is_some(),
@@ -8635,8 +8768,8 @@ mod tests {
     /// A malformed config must not turn collection off — that would silently
     /// restore the leak v1.23 closed. Unreadable config ⇒ fall back to the
     /// default, never to "keep everything".
-    #[test]
-    fn a_malformed_retention_config_falls_back_to_the_default() {
+    #[tokio::test]
+    async fn a_malformed_retention_config_falls_back_to_the_default() {
         let h = make_handler();
         let now = 100 * HOUR_MS;
         let path = bind_marker_at(&h, "lost", "capability_denied", now - 30 * HOUR_MS);
@@ -8656,7 +8789,7 @@ mod tests {
             hash,
         );
 
-        h.collect_markers_at(now);
+        h.collect_markers_at(now).await;
 
         assert!(
             h.location_index.get(&path).is_none(),
@@ -8666,11 +8799,11 @@ mod tests {
 
     /// A clock before epoch+window collects nothing. Without the guard the
     /// unsigned subtraction wraps and the cutoff swallows the whole tree.
-    #[test]
-    fn a_clock_inside_the_first_window_collects_nothing() {
+    #[tokio::test]
+    async fn a_clock_inside_the_first_window_collects_nothing() {
         let h = make_handler();
         let path = bind_marker_at(&h, "lost", "capability_denied", 1);
-        h.collect_markers_at(HOUR_MS);
+        h.collect_markers_at(HOUR_MS).await;
         assert!(h.location_index.get(&path).is_some());
     }
 
@@ -8690,7 +8823,8 @@ mod tests {
             CODE_CAPABILITY_DENIED,
             now,
             None,
-        );
+        )
+        .await;
 
         assert!(
             h.location_index.get(&old).is_none(),
@@ -8719,7 +8853,8 @@ mod tests {
             CODE_CAPABILITY_DENIED,
             now,
             None,
-        );
+        )
+        .await;
         // Placed AFTER the first sweep has already run and taken the throttle.
         let old = bind_marker_at(&h, "lost", "internal", now - 30 * HOUR_MS);
 
@@ -8730,14 +8865,15 @@ mod tests {
             "internal",
             now,
             None,
-        );
+        )
+        .await;
 
         assert!(
             h.location_index.get(&old).is_some(),
             "the second bind is inside the throttle window and must not sweep"
         );
         // ...and the sweep is not lost, only deferred: driven directly, it goes.
-        h.collect_markers_at(now);
+        h.collect_markers_at(now).await;
         assert!(h.location_index.get(&old).is_none());
     }
 
@@ -8915,5 +9051,79 @@ mod tests {
         let r = h.handle(&ctx).await.unwrap();
         assert_eq!(pair(&r), (500, Some("storage_error".into())));
         assert_eq!(h.location_index.get(&path), Some(hash), "nothing removed");
+    }
+
+    /// ⛔ **An `abandon` whose unbind the pipeline refuses answers that
+    /// refusal's pair, never `abandoned`** (step 4). Before: the synchronous
+    /// `remove` on the peer's pipeline was refused in silence, the body was
+    /// deleted from the store, and the answer said `abandoned: true` for a
+    /// continuation still bound. A path whose first segment is not a peer id
+    /// (§5.4) is refused by every pipeline write, so the suspended
+    /// continuation is seeded under the pipeline, in the index it wraps.
+    #[tokio::test]
+    async fn an_abandon_whose_unbind_is_refused_answers_the_refusal() {
+        let store = Arc::new(MemoryContentStore::new());
+        let inner = Arc::new(MemoryLocationIndex::new());
+        let pipeline = Arc::new(entity_store::NotifyingLocationIndex::new(
+            inner.clone(),
+            Arc::new(|_| {}),
+        ));
+        let h = ContinuationHandler::new(store.clone(), pipeline, test_peer_id());
+        let path = "/peerx/cont/suspended".to_string();
+        let suspended = Entity::new(
+            "system/continuation/suspended",
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![])),
+        )
+        .unwrap();
+        let hash = h.content_store.put(suspended).unwrap();
+        inner.set(&path, hash);
+        let mut ctx = make_install_ctx(
+            Hash::zero(),
+            &path,
+            make_params(entity_ecf::Value::Null),
+            HashMap::new(),
+        );
+        ctx.operation = "abandon".to_string();
+        let r = h.handle(&ctx).await.unwrap();
+        assert_eq!(
+            pair(&r),
+            (400, Some("invalid_path".into())),
+            "a refused unbind was answered as abandoned"
+        );
+        assert_eq!(inner.get(&path), Some(hash), "it stays bound");
+        assert!(store.has(&hash), "and its body stays");
+    }
+
+    /// ⛔ **A retention config bound and unreadable skips the sweep**, never
+    /// the default window over it (step 4): the operator's knob includes `0`,
+    /// keep forever, and the default over an unreadable `0` deleted what they
+    /// kept. Control: with no config at all, the same expired marker IS
+    /// collected — the sweep runs, and what it skips is the unreadable case.
+    #[tokio::test]
+    async fn an_unreadable_retention_config_skips_the_sweep() {
+        let now = 100 * HOUR_MS;
+        for unreadable in [false, true] {
+            let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+            let h = cold_handler(store.clone());
+            let path = bind_marker_at(&h, "lost", "capability_denied", now - 30 * HOUR_MS);
+            if unreadable {
+                set_retention_config(&h, marker_collect::RETAIN_MARKERS_FOREVER).await;
+                let config = h
+                    .location_index
+                    .get(&format!(
+                        "/{}/{}",
+                        test_peer_id(),
+                        marker_collect::MARKER_RETENTION_CONFIG_PATH
+                    ))
+                    .unwrap();
+                store.make_unreadable(config);
+            }
+            h.collect_markers_at(now).await;
+            assert_eq!(
+                h.location_index.get(&path).is_some(),
+                unreadable,
+                "unreadable config: {unreadable} (control: no config collects)"
+            );
+        }
     }
 }

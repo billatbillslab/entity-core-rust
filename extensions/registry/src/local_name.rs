@@ -19,7 +19,7 @@ use entity_handler::{
     STATUS_NOT_FOUND, STATUS_NOT_SUPPORTED,
 };
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex, StoreError};
+use entity_store::{ContentStore, LocationIndex, StoreError, WritePipeline};
 
 use crate::data::{
     decode_map, get_field, normalize_name, validate_name_safety, BindingData, LocalNameConfigData,
@@ -97,6 +97,10 @@ pub async fn resolve_one(
 pub struct LocalNameHandler {
     content_store: Arc<dyn ContentStore>,
     location_index: Arc<dyn LocationIndex>,
+    /// What this handler's writes go through ([`Self::with_pipeline`]); ⚠
+    /// until the peer supplies it, an [`entity_store::Unhooked`] over
+    /// `location_index` (on a peer the dispatcher's synchronous write).
+    pipeline: Arc<dyn WritePipeline>,
     peer_id: String,
     qualified_pattern: String,
 }
@@ -135,10 +139,19 @@ impl LocalNameHandler {
         let qualified_pattern = format!("/{}/system/registry/local-name", local_peer_id);
         Self {
             content_store,
+            pipeline: Arc::new(entity_store::Unhooked::new(location_index.clone())),
             location_index,
             peer_id: local_peer_id,
             qualified_pattern,
         }
+    }
+
+    /// ⭐ **The peer's write pipeline** (the same object as the index): the
+    /// handler's binds then wait, run each consumer's awaited form, and report
+    /// a bind that did not commit (PLAN-2026-11-18-a step 4).
+    pub fn with_pipeline(mut self, pipeline: Arc<dyn WritePipeline>) -> Self {
+        self.pipeline = pipeline;
+        self
     }
 
     /// The local-name-config, or the refusal a failed read answers.
@@ -246,6 +259,7 @@ impl LocalNameHandler {
             supersedes,
             config.default_pinned,
         )
+        .await
     }
 
     // -------------------------------------------------------------------
@@ -268,7 +282,18 @@ impl LocalNameHandler {
         let pointer_path = local_name_pointer_path(&self.peer_id, &key);
         // Remove the tree pointer; the binding body remains in the content tree
         // (supersedes-chain preserved per the ATTESTATION audit discipline).
-        match self.location_index.remove(&pointer_path) {
+        // ⛔ Through the awaited write: a removal that did not commit is the
+        // store's answer, never `not_found` (step 4).
+        let (removed, cascade) = self
+            .pipeline
+            .remove_async(&pointer_path, entity_store::EmitContext::default())
+            .await;
+        if let Some(refused) =
+            entity_handler::write_refusal_result(&cascade, "registry/local-name:unbind")
+        {
+            return refused;
+        }
+        match removed {
             Some(_) => status_result(vec![(text("unbound"), Value::Bool(true))]),
             None => error(STATUS_NOT_FOUND, "not_found", "no such local-name"),
         }
@@ -351,12 +376,13 @@ impl LocalNameHandler {
         let notes = notes_ref.map(|s| s.to_string());
         let target = prev.target_peer_id;
         self.write_binding(&key, target, transports, notes, Some(existing), pinned)
+            .await
     }
 
     // -------------------------------------------------------------------
     // Shared body+pointer write
     // -------------------------------------------------------------------
-    fn write_binding(
+    async fn write_binding(
         &self,
         key: &str,
         target_peer_id: String,
@@ -391,10 +417,27 @@ impl LocalNameHandler {
         if let Err(e) = self.content_store.put(entity) {
             return error(STATUS_BAD_REQUEST, "store_failed", &e.to_string());
         }
-        self.location_index
-            .set(&binding_body_path(&self.peer_id, &hash), hash);
-        self.location_index
-            .set(&local_name_pointer_path(&self.peer_id, key), hash);
+        // ⛔ Each bind through the awaited write, and one that did not commit
+        // is the store's answer (step 4): the pointer only after the body, so
+        // a pointer never names a body that did not bind.
+        for (path, what) in [
+            (binding_body_path(&self.peer_id, &hash), "the binding body"),
+            (
+                local_name_pointer_path(&self.peer_id, key),
+                "the name pointer",
+            ),
+        ] {
+            let cascade = self
+                .pipeline
+                .set_async(&path, hash, entity_store::EmitContext::default())
+                .await;
+            if let Some(refused) = entity_handler::write_refusal_result(
+                &cascade,
+                &format!("registry/local-name: {what}"),
+            ) {
+                return refused;
+            }
+        }
         hash_result("binding_hash", hash)
     }
 }

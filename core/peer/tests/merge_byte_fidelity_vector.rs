@@ -130,6 +130,8 @@
 //! Its `convergence.extractAndMerge` helper *is* cross-peer, but the harness
 //! itself re-encodes — `cbor.Unmarshal` into `interface{}` then `ecf.Encode` —
 //! so it would flatten the fixture before any peer saw it. Routed.
+// Rows build fixtures with the synchronous writes until step 5 deletes them
+#![allow(clippy::disallowed_methods)]
 
 use std::collections::HashMap;
 

@@ -154,11 +154,15 @@ pub fn test_location_index_list_all(li: &dyn LocationIndex) {
     assert_eq!(entries[1].path, "b/path");
 }
 
+// Called by the sqlite backend's rows only.
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 pub fn test_location_index_list_empty(li: &dyn LocationIndex) {
     let entries = li.list("system/");
     assert!(entries.is_empty());
 }
 
+// Called by the sqlite backend's rows only.
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 pub fn test_location_index_list_no_match(li: &dyn LocationIndex) {
     let hash = Hash::compute("t", &entity_ecf::to_ecf(&entity_ecf::text("x")));
     li.set("other/path", hash);

@@ -73,7 +73,7 @@ fn qualified(ctx: &IdentityCtx, bare: &str) -> String {
 
 /// An attestation found as any entity is found: held, or carried with the
 /// request (item 55, *"carried with the event, held, or fetched"*).
-// step 4: kept for the synchronous verification stack (`identity_verify_cert`
+// step 5: kept for the synchronous verification stack (`identity_verify_cert`
 // and the lifecycle walks the sync hooks reach); a failed read is *not
 // found*, which fails closed. The invoked road uses [`load_attestation`].
 #[allow(clippy::disallowed_methods)]
@@ -175,10 +175,11 @@ pub(crate) fn lifecycle_bindings(
 
 /// The reader's anchor as one of the identity's agents: `peer-config`'s
 /// `trusts_quorum`, the anchor `resolve_controller_for_grants` already uses.
-// step 4: read by the §6.3 phase-2 cap effects and the lifecycle walks, which
-// the arrival pass and the sync hooks run synchronously. ⚠ A `peer-config`
-// that fails to read is no anchor here: the cap effects that need one do not
-// run, so a revocation cascade waits for step 4 to refuse instead.
+// step 5: read by the §6.3 phase-2 cap effects and the lifecycle walks, which
+// stay synchronous (the verdict walks cannot wait). ⚠ A `peer-config` that
+// fails to read is no anchor here; on the awaited road the cap effects read
+// it first through `read_peer_config_on`, so a failure there is reported
+// before this runs. On the synchronous road (step 5 deletes it) it is not.
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn agent_anchor(ctx: &IdentityCtx) -> Option<Hash> {
     let pc_hash = ctx.location_index.get(&qualified(ctx, PATH_PEER_CONFIG))?;
@@ -227,6 +228,11 @@ pub(crate) fn handle_bearing(
 /// confined `mode: public` link carried in `included` and bound nowhere
 /// authorized the cert below it here and was refused at go (go
 /// `underPublic`): one statement, two verdicts, decided by storage.
+// step 5: a sync walk callback (`identity_verify_cert` step 4a, under the
+// resolver and the verifier, which cannot wait). ⚠ On a medium whose
+// synchronous index read answers *unbound* on a failure, a public binding
+// reads as unbound and the statement is placed by its `mode` instead.
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn under_public(h: &Hash, a: &AttestationData, ctx: &IdentityCtx) -> bool {
     let at = |bare: String| ctx.location_index.get(&qualified(ctx, &bare)) == Some(*h);
     if at(path_public_cert(h)) {
@@ -256,6 +262,8 @@ pub(crate) fn under_public(h: &Hash, a: &AttestationData, ctx: &IdentityCtx) -> 
 /// The cert is bound under `public/cert/`. One this reader holds at no tier
 /// path (carried with the event) is placed by its `mode`, which is where §5.3
 /// binds it.
+// step 5: as `under_public`.
+#[allow(clippy::disallowed_methods)]
 fn bound_public(h: &Hash, a: &AttestationData, ctx: &IdentityCtx) -> bool {
     let at = |bare: String| ctx.location_index.get(&qualified(ctx, &bare)) == Some(*h);
     if at(path_public_cert(h)) {
@@ -317,6 +325,12 @@ fn own_anchor(named: &Hash, ctx: &IdentityCtx) -> Option<Hash> {
 }
 
 /// The contacts entry for `handle`: the publish hash it caches.
+// step 5: a sync walk callback (§9.4's anchor, read inside the verdict). ⚠
+// On a medium whose synchronous index read answers *unbound* on a failure,
+// an entry reads as absent: a reader with no entry refuses a contact's
+// recovery (fail closed), but `seed_contacts_cache` would then seed as for a
+// first contact — gated on the handle's own signature (item 54).
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn contacts_entry(handle: &Hash, ctx: &IdentityCtx) -> Option<Hash> {
     ctx.location_index
         .get(&qualified(ctx, &path_contact_quorum_publish(handle)))

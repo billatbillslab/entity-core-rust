@@ -1765,6 +1765,8 @@ pub(crate) fn sweep_previous_sessions(
 
 #[cfg(test)]
 mod tests {
+    // Rows build fixtures with the synchronous L0 writes until step 5 deletes them (K-55).
+    #![allow(deprecated)]
     use super::*;
     use crate::sdk::PeerContextBuilder;
     use std::sync::Mutex;

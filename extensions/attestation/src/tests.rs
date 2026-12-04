@@ -7,6 +7,9 @@
 //! cross-impl conformance baseline. When local Rust impl passes, run interop
 //! against Go/Python.
 
+// Rows build fixtures with the synchronous writes until step 5 deletes them.
+#![allow(clippy::disallowed_methods)]
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -1467,4 +1470,279 @@ async fn an_unreadable_attesting_identity_is_a_storage_error_not_a_create_withou
         None,
         "nothing is bound on a failed read"
     );
+}
+
+// ---------------------------------------------------------------------------
+// PLAN-2026-11-18-a step 4: the write path can wait
+// ---------------------------------------------------------------------------
+
+fn create_ctx(local: &str, resource: &str, a: &AttestationData) -> entity_handler::HandlerContext {
+    let params = Entity::new(
+        "system/attestation/create-request",
+        entity_ecf::to_ecf(&ciborium::Value::Map(vec![
+            (
+                text("attested"),
+                ciborium::Value::Bytes(a.attested.to_bytes()),
+            ),
+            (
+                text("attesting"),
+                ciborium::Value::Bytes(a.attesting.to_bytes()),
+            ),
+            (
+                text("properties"),
+                ciborium::Value::Map(a.properties.clone()),
+            ),
+        ])),
+    )
+    .unwrap();
+    let execute = Entity::new(
+        "system/protocol/execute",
+        entity_ecf::to_ecf(&ciborium::Value::Map(vec![(
+            text("operation"),
+            text("create"),
+        )])),
+    )
+    .unwrap();
+    let _ = local;
+    entity_handler::HandlerContext::builder(execute, params)
+        .pattern("system/attestation")
+        .operation("create")
+        .resource_target(entity_capability::ResourceTarget {
+            targets: vec![resource.to_string()],
+            exclude: vec![],
+        })
+        .build()
+}
+
+/// ⛔ **A create whose bind did not commit is the store's answer, never `200`**
+/// (step 4, rule 1). The handler binds through the peer's pipeline; the
+/// pipeline cannot read the binding it would replace, so it refuses the bind
+/// (`500 storage_error`, nothing bound). The synchronous `set` had no answer
+/// to give, so the create reported the attestation created — and indexed it.
+#[tokio::test]
+async fn a_create_whose_bind_does_not_commit_is_a_storage_error_and_indexes_nothing() {
+    use entity_handler::Handler;
+    let mut h = Harness::new();
+    let (alice, bob) = (h.add_peer("alice"), h.add_peer("bob"));
+    let local = Keypair::from_seed([0x62; 32]).peer_id().to_string();
+    let unreadable: Arc<dyn LocationIndex> = Arc::new(entity_store::testing::UnreadableUnder::new(
+        format!("/{local}/app/"),
+    ));
+    let pipeline = Arc::new(entity_store::NotifyingLocationIndex::new(
+        unreadable.clone(),
+        Arc::new(|_| {}),
+    ));
+    let handler = crate::AttestationHandler::new(
+        h.content_store.clone(),
+        pipeline.clone(),
+        h.index.clone(),
+        local.clone(),
+    )
+    .with_pipeline(pipeline);
+    let a = att(alice, bob, "app-x", None);
+    let a_hash = a.to_entity().unwrap().content_hash;
+    let resource = format!("/{local}/app/attestations/one");
+    let r = handler
+        .handle(&create_ctx(&local, &resource, &a))
+        .await
+        .unwrap();
+    let code = entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c);
+    assert_eq!(
+        (r.status, code.as_deref()),
+        (500, Some("storage_error")),
+        "a bind that did not commit was answered as a created attestation"
+    );
+    assert_eq!(unreadable.get(&resource), None, "nothing is bound");
+    assert!(
+        h.index.get(&a_hash).is_none(),
+        "the index learns an attestation only once it is bound"
+    );
+}
+
+/// The dispatcher a peer builds, with ATTESTATION's index hook over `store`.
+fn index_dispatcher(
+    store: Arc<dyn ContentStore>,
+    index: Arc<AttestationIndex>,
+    local: &str,
+) -> Arc<entity_store::NotifyingLocationIndex> {
+    let d = Arc::new(entity_store::NotifyingLocationIndex::new(
+        Arc::new(MemoryLocationIndex::new()),
+        Arc::new(|_| {}),
+    ));
+    d.register_hook(Arc::new(crate::AttestationIndexHook::new(
+        index,
+        store,
+        local.to_string(),
+    )));
+    d
+}
+
+/// ⛔ **An arrival the index hook cannot read halts the write as ERRORED,
+/// naming the hook** (step 4, rule 2). A revocation bound and unreadable was
+/// skipped (`get` → `None` → `Ok`): never indexed, so its target read as live
+/// to every reader and the write reported a complete cascade. The awaited
+/// form reads with `load`: `207`-shaped — committed, `consumers_errored`
+/// naming `attestation/index-maintainer` with `(500, storage_error)`. Control:
+/// a readable attestation bound the same way is indexed and complete.
+#[tokio::test]
+async fn an_arrival_the_index_hook_cannot_read_halts_the_write_naming_it() {
+    use entity_store::WritePipeline as _;
+    let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    let mut h = Harness {
+        content_store: cold.clone(),
+        ..Harness::new()
+    };
+    let (alice, bob) = (h.add_peer("alice"), h.add_peer("bob"));
+    let local = Keypair::from_seed([0x63; 32]).peer_id().to_string();
+    let local = local.as_str();
+    let d = index_dispatcher(cold.clone(), h.index.clone(), local);
+
+    let readable = att(alice, bob, "app-x", None);
+    let readable_e = readable.to_entity().unwrap();
+    let readable_h = cold.put(readable_e).unwrap();
+    let r = d
+        .set_async(
+            &format!("/{local}/app/a"),
+            readable_h,
+            entity_store::ExecutionContext::default(),
+        )
+        .await;
+    assert!(
+        r.is_complete(),
+        "control: a readable arrival completes: {r:?}"
+    );
+    assert!(
+        h.index.get(&readable_h).is_some(),
+        "control: and is indexed"
+    );
+
+    let revocation = att(alice, readable_h, crate::KIND_REVOCATION, None);
+    let rev_h = cold.put(revocation.to_entity().unwrap()).unwrap();
+    cold.make_unreadable(rev_h);
+    let r = d
+        .set_async(
+            &format!("/{local}/app/r"),
+            rev_h,
+            entity_store::ExecutionContext::default(),
+        )
+        .await;
+    assert!(r.binding_committed, "a halt never reverses the binding");
+    let errored: Vec<_> = r
+        .consumers_errored
+        .iter()
+        .map(|c| (c.consumer_name.as_str(), c.error_code, c.wire_code.as_str()))
+        .collect();
+    assert_eq!(
+        errored,
+        vec![("attestation/index-maintainer", 500, "storage_error")],
+        "an unreadable arrival was skipped as not an attestation"
+    );
+}
+
+/// ⛔ **The boot's index rebuild refuses what it could not read** (step 4
+/// item 1; core §6.7.6 item 3). A revocation bound under
+/// `system/attestation/` and unreadable was skipped, so its target looked
+/// live for the whole run. Both forms (`load_async`, and `try_load` for the
+/// synchronous builder) index every attestation they CAN read and answer
+/// `Err` naming the one they could not — the boot fails. A hash the store
+/// does not hold is absent, not unreadable: no error (control).
+#[tokio::test]
+async fn the_boot_rebuild_refuses_an_attestation_it_cannot_read_and_indexes_the_rest() {
+    let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    let mut h = Harness {
+        content_store: cold.clone(),
+        ..Harness::new()
+    };
+    let (alice, bob) = (h.add_peer("alice"), h.add_peer("bob"));
+    let local = "peerBOOT";
+    let li = MemoryLocationIndex::new();
+    let target = att(alice, bob, "app-x", None);
+    let target_h = cold.put(target.to_entity().unwrap()).unwrap();
+    li.set(&format!("/{local}/system/attestation/t"), target_h);
+    // Control: bound and never held — absent, not an error.
+    li.set(
+        &format!("/{local}/system/attestation/gone"),
+        Hash::compute("x", b"never held"),
+    );
+
+    let fresh = AttestationIndex::new();
+    assert_eq!(
+        fresh.load_async(cold.as_ref(), &li, local).await.unwrap(),
+        1,
+        "control: every readable attestation, and an unheld hash is no error"
+    );
+
+    let revocation = att(alice, target_h, crate::KIND_REVOCATION, None);
+    let rev_h = cold.put(revocation.to_entity().unwrap()).unwrap();
+    li.set(&format!("/{local}/system/attestation/r"), rev_h);
+    cold.make_unreadable(rev_h);
+
+    for (form, result, index) in [
+        {
+            let i = AttestationIndex::new();
+            (
+                "load_async",
+                i.load_async(cold.as_ref(), &li, local).await,
+                i,
+            )
+        },
+        {
+            let i = AttestationIndex::new();
+            ("try_load", i.try_load(cold.as_ref(), &li, local), i)
+        },
+    ] {
+        let e = result.expect_err(form);
+        assert!(
+            matches!(e, entity_store::StoreError::Internal(_)) && e.to_string().contains("/r"),
+            "{form}: the error names what could not be read: {e}"
+        );
+        assert!(
+            index.get(&target_h).is_some(),
+            "{form}: the readable rest is indexed"
+        );
+        assert!(index.get(&rev_h).is_none(), "{form}");
+    }
+}
+
+/// ⛔ **A keep the store could not do refuses the create** (step 4). The
+/// attester's carried signature is kept through the awaited keep; the
+/// pointer it would be kept at cannot be read, so the keep is
+/// `KeepRefusal::Storage`. That was a candidate that did not keep, passed by
+/// in silence: the create bound the attestation without its signature and
+/// answered `200`. Now `(500, storage_error)`, nothing bound.
+#[tokio::test]
+async fn a_keep_the_store_could_not_do_refuses_the_create() {
+    use entity_handler::Handler;
+    let mut h = Harness::new();
+    let (alice, bob) = (h.add_peer("alice"), h.add_peer("bob"));
+    let alice_pid = h.keypairs["alice"].peer_id().to_string();
+    let local = Keypair::from_seed([0x64; 32]).peer_id().to_string();
+    let unreadable: Arc<dyn LocationIndex> = Arc::new(entity_store::testing::UnreadableUnder::new(
+        format!("/{alice_pid}/system/signature/"),
+    ));
+    let pipeline = Arc::new(entity_store::NotifyingLocationIndex::new(
+        unreadable.clone(),
+        Arc::new(|_| {}),
+    ));
+    let handler = crate::AttestationHandler::new(
+        h.content_store.clone(),
+        pipeline.clone(),
+        h.index.clone(),
+        local.clone(),
+    )
+    .with_pipeline(pipeline);
+    let a = att(alice, bob, "app-x", None);
+    let a_hash = a.to_entity().unwrap().content_hash;
+    let resource = format!("/{local}/app/attestations/kept");
+    let mut ctx = create_ctx(&local, &resource, &a);
+    let sig = h.signature_by("alice", a_hash);
+    ctx.included.insert(sig.content_hash, sig);
+    let r = handler.handle(&ctx).await.unwrap();
+    let code = entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c);
+    assert_eq!(
+        (r.status, code.as_deref()),
+        (500, Some("storage_error")),
+        "a keep the store could not do was passed by as a signature not kept"
+    );
+    assert_eq!(unreadable.get(&resource), None, "nothing is bound");
 }

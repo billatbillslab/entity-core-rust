@@ -38,6 +38,8 @@
 //!    `PublishedRootClient` over `HttpPollFetcher` needs is still Phase P7.
 
 #![cfg(all(feature = "http-live", not(target_arch = "wasm32")))]
+// Rows build fixtures with the synchronous writes until step 5 deletes them
+#![allow(clippy::disallowed_methods)]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

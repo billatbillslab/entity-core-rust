@@ -13,6 +13,72 @@ release. Published numbers are oracle-pinned and reproducible.
 
 Development lands on `dev`; `master` carries the last release.
 
+### Changed — every write can wait, and says what it did
+
+**Breaking: yes.** Writes now run their write-time consumers in a form that can wait for storage, and every
+write reports one of three outcomes: committed, committed with a consumer halted (`207`), or refused
+(`500 storage_error` / `507 storage_full`, nothing bound). On a healthy store the wire answers are unchanged.
+
+**If you use the SDK:**
+- `PeerContext::put` / `put_cas` and `EntitySDK::put` / `put_cas` return `(Hash, WriteOutcome)`. A `207` used to
+  be answered `Err("unexpected status 207")`, a write that landed reported as one that failed; it is now
+  `Ok((hash, WriteOutcome::Halted(cascade)))`, the cascade naming who halted and who was skipped.
+- New awaited direct (L0) writes: `StoreAccess::{put_async, put_content_async, remove_async}`,
+  `Scope::{put_async, remove_async}`, `PeerManager::put_entity_async`. They wait until the write is kept and
+  report the outcome. **Deprecated** (removed in a later release): `StoreAccess::{put, put_content, remove}`,
+  `Scope::{put, remove}`, `PeerManager::put_entity`.
+- `mint_chain_capability_async` and `mint_chain_capability_bound_async` keep the token's issuance record before
+  returning the token; a refused commit returns no token. The synchronous forms are deprecated.
+
+**If you use the kernel crates:**
+- `entity_store::WritePipeline` gains awaited writes (`set_async`, `set_carrying_async`, `keep_before_bind_async`,
+  `merge_committed_async`, `remove_async`, `compare_and_{swap,remove,create}_async`), and the three consumer traits
+  gain awaited forms (`SyncTreeHook::on_tree_change_async`, `PreBindHook::before_bind_async`,
+  `PostMergeHook::after_merge_async`) defaulting to the synchronous ones. New: `WriteOutcome`, `PipelineFuture`,
+  `is_held_async`, `is_bound_anywhere_async`, `load_for_sync_walk`.
+- `entity_tree::TreeHandler::{put_async, remove_async}`; `TreeError::Refused { status, code, message }` (new
+  variant).
+- `entity_handler::KeepRefusal::Storage { status, code, message }` (new variant: a failed read is the store's
+  pair, never `404 target_not_held`). New awaited helpers: `record_issuance_async`, `drop_issuance_record_async`,
+  `holds_issuance_record_async`, `write_revocation_marker_async`, `keep_signature_async`, `store_kept_async`,
+  `keep_with_identity_async`, `keep_ahead_async`, `keep_chain_async`, `write_refusal_result`,
+  `refused_as_store_error`.
+- `entity_peer::signature_handler::SignatureHandler::{new, new_serving_remote_callers}` take an
+  `Arc<dyn WritePipeline>`.
+- `entity_query::IndexingLocationIndex` is no longer wired by the peer; `QueryIndexHook` is the indexer, the first
+  write-time consumer.
+- Handlers gain `with_pipeline(..)` builders; a handler built without one writes through the synchronous road.
+- `entity_peer::signature_handler::TreeServeBound` is an awaited callback answering
+  `Result<Option<ServeBound>, StoreError>`.
+- `entity_tree::trie::{collect_all_bindings_async, collect_all_bindings_whole}` and `TrieWalkError`: a snapshot
+  walk that refuses instead of skipping a trie node it cannot load. `collect_all_bindings` still skips.
+- **SQLite:** a binding row whose hash does not decode now stops the process on the synchronous index reads
+  (`get`, `list`, `remove`), as a failed query already did; it was answered as unbound, or dropped from a listing.
+
+**Behaviour, on a store that fails** (each was deciding something wrong, and now refuses or halts):
+- the cascade depth was counted on one shared counter, so concurrent writes waiting on storage added to each
+  other's depth and could refuse each other `409 cascade_depth_exceeded`;
+- `tree:merge` over a target it could not read overwrote it under `no-overwrite`; it now refuses before binding;
+- a boot over an unreadable subscription or attestation skipped it (notifications dropped, a revoked target looked
+  live); the start now fails;
+- identity's revocation cascade skipped a capability it could not read, leaving it live; it now marks everything
+  it can read and halts `500` naming the rest;
+- the clock restarted from zero over an unreadable state and wrote it back; history recorded a transition with no
+  predecessor over an unreadable head; compute froze a subgraph permanently over an unreadable grant; the query
+  indexer left a path unindexed and the write answered `200`; the retention observer released every hold at a path
+  whose body it could not read; the root tracker rebuilt a root from an empty trie. Each now halts `500
+  storage_error`, and the binding stays;
+- a snapshot with an unreadable interior trie node was diffed, merged or checked out over the part that read
+  (`checkout` then unbound the head's paths and answered `200`); it is now refused, `500` when unreadable and `400
+  invalid_params` when not held;
+- a remote `keep`'s reach check ran under `system/tree`'s compiled scope when its manifest could not be read; it now
+  answers `500 storage_error`;
+- an entity-native handler and a local-files content-mode write read an unreadable body as absent or as a
+  malformed blob; both now answer `500 storage_error`;
+- about forty operations answered success for a write the pipeline refused (revocation markers, registry pointers,
+  role and identity binds, continuation abandon/resume, revision config/branch/tag, subscription unsubscribe,
+  compute uninstall, relay put, network installs); each now answers the refusal's own pair.
+
 ### Changed — every handler reads stored data in a form that can wait, and a failed read is an error
 
 **Breaking: yes.** Across the workspace, a read of stored data that fails is now answered `500 storage_error`

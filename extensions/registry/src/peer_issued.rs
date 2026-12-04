@@ -24,7 +24,7 @@ use std::sync::Arc;
 use entity_ecf::Value;
 use entity_entity::Entity;
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex, StoreError};
+use entity_store::{ContentStore, LocationIndex, StoreError, WritePipeline};
 use entity_types::SignatureData;
 
 use crate::data::{
@@ -330,6 +330,37 @@ pub async fn warm_cache(
     entry: &ResolverChainEntry,
     name: &str,
 ) -> bool {
+    let pipeline: Arc<dyn WritePipeline> =
+        Arc::new(entity_store::Unhooked::new(location_index.clone()));
+    warm_cache_through(
+        reader,
+        content_store,
+        location_index,
+        &pipeline,
+        entry,
+        name,
+    )
+    .await
+}
+
+/// [`warm_cache`], binding through `pipeline` (the peer's: PLAN-2026-11-18-a
+/// step 4) — [`warm_cache`] passes an [`entity_store::Unhooked`] over the
+/// index, its writes as they were.
+///
+/// ⛔ **The revocation is cached BEFORE the by-name pointer that makes the
+/// binding reachable, and a revocation pointer that did not bind leaves the
+/// cache cold** (step 4). In the other order a revocation bind that failed
+/// left the binding cached and reachable with its revocation missing — a
+/// silent fail-OPEN on the one check that excludes a compromised binding.
+/// Cold, the next resolve fetches again.
+pub async fn warm_cache_through(
+    reader: &dyn RegistryTreeReader,
+    content_store: &Arc<dyn ContentStore>,
+    location_index: &Arc<dyn LocationIndex>,
+    pipeline: &Arc<dyn WritePipeline>,
+    entry: &ResolverChainEntry,
+    name: &str,
+) -> bool {
     let registry = entry.backend_id.as_str();
     if registry.is_empty() {
         return false;
@@ -374,15 +405,13 @@ pub async fn warm_cache(
     cache_signature_for(
         reader,
         content_store,
-        location_index,
+        pipeline,
         &endpoint,
         registry,
         &binding_hash,
         &window,
     )
     .await;
-    location_index.set(&binding_body_path(registry, &binding_hash), binding_hash);
-    location_index.set(&by_name, binding_hash);
 
     // 4. the §6a.6 by-target revocation index. Fetched by DIRECT lookup, not by
     //    listing the revocation subtree: the index exists precisely so a
@@ -409,25 +438,45 @@ pub async fn warm_cache(
             cache_signature_for(
                 reader,
                 content_store,
-                location_index,
+                pipeline,
                 &endpoint,
                 registry,
                 &rev_hash,
                 &window,
             )
             .await;
-            location_index.set(
-                &format!("{}{}", revocation_prefix(registry), rev_hash.to_hex()),
-                rev_hash,
-            );
-            location_index.set(
-                &revocation_by_target_path(registry, &binding_hash),
-                rev_hash,
-            );
+            let own = format!("{}{}", revocation_prefix(registry), rev_hash.to_hex());
+            let by_target = revocation_by_target_path(registry, &binding_hash);
+            if !bind(pipeline, &own, rev_hash).await || !bind(pipeline, &by_target, rev_hash).await
+            {
+                tracing::warn!(
+                    registry,
+                    "warm cache: a revocation did not bind; the binding is left uncached"
+                );
+                return true;
+            }
         }
     }
 
+    if bind(
+        pipeline,
+        &binding_body_path(registry, &binding_hash),
+        binding_hash,
+    )
+    .await
+    {
+        bind(pipeline, &by_name, binding_hash).await;
+    }
+
     true
+}
+
+/// A cache bind through the awaited write: whether it committed.
+async fn bind(pipeline: &Arc<dyn WritePipeline>, path: &str, hash: Hash) -> bool {
+    pipeline
+        .set_async(path, hash, entity_store::EmitContext::default())
+        .await
+        .binding_committed
 }
 
 /// Fetch `hash` and put it in the local content store. Content is
@@ -452,7 +501,7 @@ async fn cache_entity(
 async fn cache_signature_for(
     reader: &dyn RegistryTreeReader,
     content_store: &Arc<dyn ContentStore>,
-    location_index: &Arc<dyn LocationIndex>,
+    pipeline: &Arc<dyn WritePipeline>,
     endpoint: &str,
     registry: &str,
     target: &Hash,
@@ -498,11 +547,13 @@ async fn cache_signature_for(
     // peer holds — the body is bound only AFTER this, so `window` holds it
     // for the keep (`keep_ahead`). A refusal caches nothing at the pointer,
     // and `verify_signed_by_registry` then finds nothing there.
-    let _ = entity_handler::keep_ahead(
+    let _ = entity_handler::keep_ahead_async(
         &sig_entity,
         &identity,
         content_store.as_ref(),
-        location_index.as_ref(),
+        pipeline.as_ref(),
         window,
-    );
+        entity_store::EmitContext::default(),
+    )
+    .await;
 }

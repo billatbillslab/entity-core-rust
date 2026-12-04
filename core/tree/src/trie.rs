@@ -283,7 +283,24 @@ pub fn trie_put(
     relative_key: &str,
     value_hash: Hash,
 ) -> Result<Hash, String> {
-    let root = load_or_empty(store, root_hash);
+    trie_put_onto(
+        store,
+        load_or_empty(store, root_hash),
+        relative_key,
+        value_hash,
+    )
+}
+
+/// [`trie_put`] onto a root node the caller has already read — so the root,
+/// the one node whose absence reads as *the empty trie*, can be read through a
+/// read that waits and fails ([`load_trie_node_async`]). A sub-node this walk
+/// cannot read is `Err`, never empty.
+pub fn trie_put_onto(
+    store: &dyn ContentStore,
+    root: SnapshotNodeData,
+    relative_key: &str,
+    value_hash: Hash,
+) -> Result<Hash, String> {
     let hb = key_hash(relative_key);
     let new_root = put_at_node(store, &root, &hb, 0, relative_key, value_hash)?;
     store_trie_node(store, &new_root)
@@ -296,7 +313,16 @@ pub fn trie_remove(
     root_hash: Option<Hash>,
     relative_key: &str,
 ) -> Result<Hash, String> {
-    let root = load_or_empty(store, root_hash);
+    trie_remove_onto(store, load_or_empty(store, root_hash), relative_key)
+}
+
+/// [`trie_remove`] from a root node the caller has already read (see
+/// [`trie_put_onto`]).
+pub fn trie_remove_onto(
+    store: &dyn ContentStore,
+    root: SnapshotNodeData,
+    relative_key: &str,
+) -> Result<Hash, String> {
     let hb = key_hash(relative_key);
     match remove_at_node(store, &root, &hb, 0, relative_key, /*is_root=*/ true)? {
         RemoveOutcome::Unchanged => store_trie_node(store, &root),
@@ -367,6 +393,13 @@ pub fn trie_get(store: &dyn ContentStore, root_hash: Hash, relative_key: &str) -
             }
         }
     }
+}
+
+/// The root node a put or remove starts from: no root, or a root `get` does
+/// not answer, is the empty trie ([`load_root_node_async`] is the form that
+/// tells a failed read from an absent node).
+pub fn load_root_node(store: &dyn ContentStore, root_hash: Option<Hash>) -> SnapshotNodeData {
+    load_or_empty(store, root_hash)
 }
 
 fn load_or_empty(store: &dyn ContentStore, root_hash: Option<Hash>) -> SnapshotNodeData {
@@ -554,13 +587,148 @@ pub fn store_trie_node(store: &dyn ContentStore, node: &SnapshotNodeData) -> Res
 }
 
 /// Load a trie node from the content store.
-// step 4: the trie is maintained inside the synchronous write
-// (`RootTrackerEngine` is a `SyncTreeHook`) and every trie walk reads through
-// here; it waits when the write path can (PLAN-2026-11-18-a step 4).
+// step 5: every synchronous trie walk reads through here. The awaited root
+// tracker reads the ROOT node through `load_root_node_async` (the one node
+// whose absence reads as the empty trie); the sub-nodes a put or remove
+// descends into are still read here, and a sub-node `get` cannot answer is
+// `Err("missing sub-node")` there, so the update halts rather than drops a
+// branch (fail-closed).
 #[allow(clippy::disallowed_methods)]
 pub fn load_trie_node(store: &dyn ContentStore, hash: Hash) -> Option<SnapshotNodeData> {
     let entity = store.get(&hash)?;
     SnapshotNodeData::from_cbor(&entity.data)
+}
+
+/// [`load_trie_node`] through a read that waits and fails: `Err` when the node
+/// could not be read, never *absent*; `Ok(None)` for a node not held (or not a
+/// node).
+pub async fn load_trie_node_async(
+    store: &dyn ContentStore,
+    hash: Hash,
+) -> Result<Option<SnapshotNodeData>, entity_store::StoreError> {
+    Ok(store
+        .load(&hash)
+        .await?
+        .and_then(|entity| SnapshotNodeData::from_cbor(&entity.data)))
+}
+
+/// The root node a put or remove starts from, read through
+/// [`load_trie_node_async`]: no root is the empty trie, and so is a root not
+/// held (as [`trie_put`] reads it). ⛔ **A root that could not be read is
+/// `Err`**: read as empty, the next root would hold one binding and drop every
+/// other the tracked prefix binds.
+pub async fn load_root_node_async(
+    store: &dyn ContentStore,
+    root_hash: Option<Hash>,
+) -> Result<SnapshotNodeData, entity_store::StoreError> {
+    match root_hash {
+        None => Ok(SnapshotNodeData::empty()),
+        // ⛔ A root bound and not held is not the empty trie either (K-58):
+        // built over as empty, the next root drops every other binding.
+        Some(h) => load_trie_node_async(store, h).await?.ok_or_else(|| {
+            entity_store::StoreError::Internal(format!("the trie root {h} is bound and not held"))
+        }),
+    }
+}
+
+/// Why a whole-snapshot walk refused (K-58): the two answer differently.
+#[derive(Debug)]
+pub enum TrieWalkError {
+    /// A node the store could not read: `500 storage_error` / `507`.
+    Unreadable(entity_store::StoreError),
+    /// A node the store does not hold: the snapshot is incomplete (for a
+    /// merge, the sender's envelope did not carry its closure).
+    NotHeld(Hash),
+}
+
+impl std::fmt::Display for TrieWalkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreadable(e) => write!(f, "a trie node could not be read: {e}"),
+            Self::NotHeld(h) => write!(
+                f,
+                "the trie node {h} is not held: the snapshot is incomplete"
+            ),
+        }
+    }
+}
+
+impl From<TrieWalkError> for entity_store::StoreError {
+    fn from(e: TrieWalkError) -> Self {
+        match e {
+            TrieWalkError::Unreadable(e) => e,
+            not_held => entity_store::StoreError::Internal(not_held.to_string()),
+        }
+    }
+}
+
+/// [`collect_all_bindings_async`] for a caller that cannot wait and can report
+/// (the auto-version engine's synchronous helpers): the same rule, a node that
+/// does not load — not held, or not readable — is `Err`, never a lost subtree.
+// step 5 deletes: the synchronous read, for the synchronous write road.
+#[allow(clippy::disallowed_methods)]
+pub fn collect_all_bindings_whole(
+    store: &dyn ContentStore,
+    root_hash: Hash,
+) -> Result<BTreeMap<String, Hash>, entity_store::StoreError> {
+    let mut out = BTreeMap::new();
+    let mut pending = vec![root_hash];
+    let mut seen = HashSet::new();
+    while let Some(h) = pending.pop() {
+        if !seen.insert(h) {
+            continue;
+        }
+        let node = load_trie_node(store, h).ok_or_else(|| {
+            entity_store::StoreError::Internal(format!(
+                "the trie node {h} could not be loaded: the snapshot is incomplete"
+            ))
+        })?;
+        for entry in &node.data {
+            match entry {
+                Entry::Bucket(b) => {
+                    for (k, v) in b {
+                        out.insert(k.clone(), *v);
+                    }
+                }
+                Entry::Link(sub) => pending.push(*sub),
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// ⛔ [`collect_all_bindings`] that **fails where it skipped** (K-58): a node the
+/// store holds and cannot read, or does not hold, is `Err`. The skipping walk
+/// handed `checkout`, `merge`, `diff` and the revision log a PARTIAL snapshot —
+/// one lost node is a lost subtree — and `checkout` then unbound the head's
+/// paths and answered `200`. A snapshot is whole or it is refused.
+pub async fn collect_all_bindings_async(
+    store: &dyn ContentStore,
+    root_hash: Hash,
+) -> Result<BTreeMap<String, Hash>, TrieWalkError> {
+    let mut out = BTreeMap::new();
+    let mut pending = vec![root_hash];
+    let mut seen = HashSet::new();
+    while let Some(h) = pending.pop() {
+        if !seen.insert(h) {
+            continue;
+        }
+        let node = load_trie_node_async(store, h)
+            .await
+            .map_err(TrieWalkError::Unreadable)?
+            .ok_or(TrieWalkError::NotHeld(h))?;
+        for entry in &node.data {
+            match entry {
+                Entry::Bucket(b) => {
+                    for (k, v) in b {
+                        out.insert(k.clone(), *v);
+                    }
+                }
+                Entry::Link(sub) => pending.push(*sub),
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Collect the transitive content-hash closure of a snapshot trie rooted at
@@ -609,6 +777,10 @@ fn collect_closure_into(store: &dyn ContentStore, node_hash: Hash, out: &mut Has
 /// under hash-keyed routing the trie stores full relative_key strings in
 /// leaf buckets, so the `prefix` argument is unused — preserved for API
 /// compatibility. The returned `BTreeMap` is naturally lex-sorted.
+///
+/// ⚠ **It skips a node it cannot load**, so its answer may be a partial
+/// snapshot. Production reads use [`collect_all_bindings_async`] or
+/// [`collect_all_bindings_whole`], which refuse instead (K-58).
 pub fn collect_all_bindings(
     store: &dyn ContentStore,
     node_hash: Hash,
@@ -708,7 +880,7 @@ pub fn collect_reachable_hashes(
 /// a subtree whose root hash matches the receiver's is shared verbatim and
 /// need not be transmitted; same for any value entity already in the
 /// receiver's base closure. Used by `revision:fetch-diff`.
-// step 4: a synchronous trie walk, as `load_trie_node` (and its caller in
+// step 5: a synchronous trie walk, as `load_trie_node` (and its caller in
 // `extensions/revision` is synchronous `pub` here).
 #[allow(clippy::disallowed_methods)]
 pub fn collect_trie_entities_except(

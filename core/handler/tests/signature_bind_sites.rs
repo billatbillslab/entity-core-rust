@@ -62,6 +62,14 @@ const WRITE_CALLS: &[&str] = &[
     "put_at(",
     "compare_and_swap(",
     "compare_and_create(",
+    // Step 4's awaited writes (PLAN-2026-11-18-a): each is a new carrier,
+    // and none of the shapes above matches it (`.set(` is not `.set_async(`).
+    "set_async(",
+    "set_carrying_async(",
+    "remove_async(",
+    "compare_and_swap_async(",
+    "compare_and_create_async(",
+    "compare_and_remove_async(",
 ];
 
 fn repo_root() -> PathBuf {

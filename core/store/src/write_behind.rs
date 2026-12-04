@@ -1479,6 +1479,8 @@ fn unmerge_scoped(
 impl WriteBehind {
     /// The batch holding these scopes committed: their writes become visible,
     /// in commit order, and each commit is answered.
+    // the storage layer: implements and forwards the synchronous index (step 4's lock is for its consumers)
+    #[allow(clippy::disallowed_methods)]
     fn apply_committed(&self, scoped: Vec<Committing>) {
         if scoped.is_empty() {
             return;
@@ -2097,6 +2099,8 @@ pub struct IdbLocationIndex {
 unsafe impl Send for IdbLocationIndex {}
 unsafe impl Sync for IdbLocationIndex {}
 
+// the storage layer: implements and forwards the synchronous index (step 4's lock is for its consumers)
+#[allow(clippy::disallowed_methods)]
 impl IdbLocationIndex {
     /// The scope being polled's own binding of `path`: `Some(None)` removed.
     fn scoped(&self, path: &str) -> Option<Option<Hash>> {
@@ -2133,6 +2137,8 @@ impl IdbLocationIndex {
     }
 }
 
+// the storage layer: implements and forwards the synchronous index (step 4's lock is for its consumers)
+#[allow(clippy::disallowed_methods)]
 impl LocationIndex for IdbLocationIndex {
     /// A same-hash set writes nothing: memory is what is on disk or queued for
     /// it (a failed flush keeps its records queued), so it is already there.
@@ -2308,6 +2314,8 @@ impl LocationIndex for IdbLocationIndex {
 
 #[cfg(test)]
 pub(crate) mod fake {
+    // Rows build fixtures with the synchronous writes until step 5 deletes them
+    #![allow(clippy::disallowed_methods)]
     //! A [`Backend`] that keeps "disk" in memory, commits a batch only when its
     //! commit future runs, and fails exactly the steps it is told to. The base
     //! of the design's gate 1 (`DESIGN-2026-11-16-b` §7).
@@ -2558,6 +2566,8 @@ pub(crate) mod fake {
 
 #[cfg(test)]
 mod tests {
+    // Rows build fixtures with the synchronous writes until step 5 deletes them
+    #![allow(clippy::disallowed_methods)]
     use std::rc::Rc;
 
     use super::fake::{FakeBackend, Fault, Rig};
@@ -3138,6 +3148,8 @@ mod tests {
 /// is refused or waits, and none is dropped. Without one, nothing changes.
 #[cfg(test)]
 mod unsaved_bound_tests {
+    // Rows build fixtures with the synchronous writes until step 5 deletes them
+    #![allow(clippy::disallowed_methods)]
     use std::cell::RefCell;
     use std::rc::Rc;
 

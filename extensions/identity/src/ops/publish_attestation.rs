@@ -12,6 +12,7 @@ use crate::data::{decode_map, field_hash, field_hash_opt, field_string};
 use crate::handler::{error, publish_attestation_result, IdentityHandler};
 use crate::kinds::{Function, Mode};
 use crate::paths::{canonical_cert_path, path_internal_cert, path_public_cert};
+use crate::road::Road;
 use crate::validation::read_function;
 
 impl IdentityHandler {
@@ -103,17 +104,20 @@ impl IdentityHandler {
         //   at `system/identity/events/{ts}/publish_attestation/...`.
         //   Recovery signals MUST NOT be pruned until cleared (Rev 3).
         //
-        // Note: this impl's LocationIndex set/remove are infallible
-        // (in-memory + journaled-persistence layer). The retry/emit
-        // branches activate if a future fallible primitive is wired in;
-        // we additionally emit a recovery_signal as a defense-in-depth
-        // post-condition check (orphaned old-path binding).
+        // ⛔ **Both writes wait and report** (step 4): a bind that did not
+        // commit is the store's answer (`500`/`507`) with the old binding
+        // untouched; an unbind that did not commit, after the bind did, is
+        // the `recovery_signal` branch below.
         //
-        // ⚠ **`old_path` is where the cert is bound NOW**, not where its
-        // `mode` property puts it: after one move those differ, and a move
-        // back to the declared tier read as the same path and was a no-op
-        // while the cert sat elsewhere (go `-11-04-c` §4 found it at go).
-        let old_path = self.current_cert_path(&attestation_hash);
+        let old_path = match self.current_cert_path(&attestation_hash).await {
+            Ok(p) => p,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "identity:publish_attestation: where the cert is bound now",
+                ))
+            }
+        };
 
         // ⛔ **The same mode is a no-op** (item 51): `200`, nothing bound or
         // unbound. Phase 3 as written binds the path and then unbinds it.
@@ -133,53 +137,79 @@ impl IdentityHandler {
         }
         // (1) bind new — entity itself is unchanged; only its tree
         // binding moves.
-        self.location_index.set(&new_path, attestation_hash);
+        let bound = self
+            .pipeline
+            .set_async(
+                &new_path,
+                attestation_hash,
+                entity_store::EmitContext::default(),
+            )
+            .await;
+        if let Some(refused) = entity_handler::write_refusal_result(
+            &bound,
+            "identity:publish_attestation: the new path",
+        ) {
+            return Ok(refused);
+        }
 
-        // (2) unbind old (if different). Best-effort; retry once on
-        // post-condition mismatch; emit recovery_signal on persistent
+        // (2) unbind old (if different). Best-effort; retry once on a
+        // removal that did not commit; emit recovery_signal on persistent
         // failure.
         if let Some(ref op) = old_path {
-            if op != &new_path {
-                self.location_index.remove(op);
-                // Defense-in-depth: verify the unbind landed.
-                if self.location_index.has(op) {
-                    // Retry once.
-                    self.location_index.remove(op);
-                    if self.location_index.has(op) {
-                        // Persistent failure: emit recovery_signal so the
-                        // controller can investigate / re-issue.
-                        self.emit_controller_event(
-                            "recovery_signal",
-                            "publish_attestation",
-                            &attestation_hash,
-                            cert.kind().unwrap_or(""),
-                            "orphan_old_path_binding",
-                            &format!(
-                                "publish moved cert to {} but old binding at {} persists",
-                                new_path, op
-                            ),
-                        );
-                    }
-                }
+            if op != &new_path && !self.unbound(op).await && !self.unbound(op).await {
+                // Persistent failure: emit recovery_signal so the
+                // controller can investigate / re-issue.
+                self.emit_controller_event_on(
+                    Road::Awaited,
+                    "recovery_signal",
+                    "publish_attestation",
+                    &attestation_hash,
+                    cert.kind().unwrap_or(""),
+                    "orphan_old_path_binding",
+                    &format!(
+                        "publish moved cert to {} but old binding at {} persists",
+                        new_path, op
+                    ),
+                )
+                .await;
             }
         }
         Ok(publish_attestation_result(attestation_hash, &new_path))
     }
 
+    /// Remove `path` through the awaited write: whether it is unbound now.
+    /// A removal that did not commit, or a binding that cannot be read back,
+    /// is *not unbound*.
+    async fn unbound(&self, path: &str) -> bool {
+        let (_, cascade) = self
+            .pipeline
+            .remove_async(path, entity_store::EmitContext::default())
+            .await;
+        cascade.binding_committed && matches!(self.location_index.probe(path).await, Ok(false))
+    }
+
     /// Where `h` is bound now among its tier paths — internal, public, or
     /// under any relationship — or `None` when it is bound at none of them.
-    fn current_cert_path(&self, h: &Hash) -> Option<String> {
+    /// ⛔ `Err` when a binding cannot be read: *bound nowhere* would make
+    /// the move bind the new path and leave the old one.
+    async fn current_cert_path(
+        &self,
+        h: &Hash,
+    ) -> Result<Option<String>, entity_store::StoreError> {
         for bare in [path_internal_cert(h), path_public_cert(h)] {
             let p = self.qualify(&bare);
-            if self.location_index.get(&p) == Some(*h) {
-                return Some(p);
+            if self.location_index.lookup(&p).await? == Some(*h) {
+                return Ok(Some(p));
             }
         }
         let suffix = format!("/cert/{}", entity_attestation::hex_segment(h));
-        self.location_index
-            .list(&self.qualify("system/identity/relationships/"))
-            .into_iter()
-            .find(|e| e.hash == *h && e.path.ends_with(&suffix))
-            .map(|e| e.path)
+        Ok(entity_store::scan_all(
+            self.location_index.as_ref(),
+            &self.qualify("system/identity/relationships/"),
+        )
+        .await?
+        .into_iter()
+        .find(|e| e.hash == *h && e.path.ends_with(&suffix))
+        .map(|e| e.path))
     }
 }

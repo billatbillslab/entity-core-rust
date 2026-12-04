@@ -364,7 +364,8 @@ fn eval_apply_handler(
 /// Walk the tree backward from `path` to find the longest-prefix `system/handler`
 /// entity (V7 §6.6). Returns the matched handler entity, or None if no handler
 /// exists along the path. Pure tree-only resolution — no registry consulted.
-// step 4: the evaluator is synchronous (a trampoline under `stacker`) and is reached from the engine's `SyncTreeHook`.
+// step 5: the evaluator stays synchronous (a trampoline under `stacker`; step 4 kept it,
+// it cannot wait without a redesign). ⚠ An unreadable body here reads as absent.
 #[allow(clippy::disallowed_methods)]
 fn resolve_handler_entity_in_tree(ctx: &EvalContext<'_>, path: &str) -> Option<Entity> {
     let qualified = qualify_path(path, ctx.local_peer_id);
@@ -386,7 +387,8 @@ fn resolve_handler_entity_in_tree(ctx: &EvalContext<'_>, path: &str) -> Option<E
 /// Walks: dispatch path → handler entity → interface path → interface entity →
 /// operations[op].input_type. Returns None when any step is missing — caller
 /// falls back to `primitive/map` per spec (no type-extension scenario).
-// step 4: the evaluator is synchronous (a trampoline under `stacker`) and is reached from the engine's `SyncTreeHook`.
+// step 5: the evaluator stays synchronous (a trampoline under `stacker`; step 4 kept it,
+// it cannot wait without a redesign). ⚠ An unreadable body here reads as absent.
 #[allow(clippy::disallowed_methods)]
 fn resolve_operation_input_type(
     ctx: &EvalContext<'_>,

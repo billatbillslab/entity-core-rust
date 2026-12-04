@@ -145,6 +145,8 @@ fn the_scanner_sees_every_production_location_index() {
         "ScopeProbe",
         "SqliteLocationIndex",
         "Unhooked",
+        // Step 4's double: waiting reads that fail under a prefix.
+        "UnreadableUnder",
     ];
     want.sort();
     assert_eq!(seen, want);

@@ -184,7 +184,7 @@ impl IdentityHandler {
         };
         // §6.3 phase 1 on a local create (companion DRAFT 15 item 52), then
         // phase 2 (go `-09-k` §4).
-        if let Some(refused) = self.local_create_processed(&hash, &att, ctx.author) {
+        if let Some(refused) = self.local_create_processed(&hash, &att, ctx.author).await {
             return Ok(refused);
         }
         Ok(supersede_attestation_result(hash, Some(&path)))

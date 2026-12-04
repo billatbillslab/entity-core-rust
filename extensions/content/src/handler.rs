@@ -31,7 +31,7 @@ use entity_handler::{
     Handler, HandlerContext, HandlerError, HandlerResult, STATUS_BAD_REQUEST, STATUS_NOT_SUPPORTED,
 };
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::{ContentStore, EmitContext, LocationIndex, WritePipeline};
 
 use crate::miss_hook::{MissOutcome, MissResolver};
 
@@ -71,6 +71,11 @@ pub struct SystemContentHandler {
     /// predicate find the content. Three impls (Go/Rust/Python)
     /// shipped without this; serving-mode E.4 surfaced the gap.
     location_index: Option<Arc<dyn LocationIndex>>,
+    /// The write pipeline the binding is written through
+    /// ([`Self::with_pipeline`]). With it a binding that does not land
+    /// answers its refusal's pair; with only a `location_index` the binding
+    /// is the synchronous write until step 5 deletes it.
+    pipeline: Option<Arc<dyn WritePipeline>>,
     /// Configured frame budget for `get` responses. Receiver-side MUST
     /// per CONTENT v3.6 §6.2 / §4.2 Amendment 1 — included entities
     /// accumulated until the next addition would overflow the budget;
@@ -101,6 +106,7 @@ impl SystemContentHandler {
             local_peer_id: local_peer_id.to_string(),
             content_store,
             location_index: None,
+            pipeline: None,
             get_frame_budget: DEFAULT_GET_FRAME_BUDGET,
             miss_resolver: None,
         }
@@ -111,6 +117,16 @@ impl SystemContentHandler {
     /// 1b5c125 §2.3 — the spec MUST nobody implemented.
     pub fn with_location_index(mut self, index: Arc<dyn LocationIndex>) -> Self {
         self.location_index = Some(index);
+        self
+    }
+
+    /// ⭐ Write the §6.4.2 binding through the awaited write pipeline
+    /// (PLAN-2026-11-18-a step 4): an ingest whose binding does not land
+    /// answers the refusal's own pair (`500 storage_error`, ...), never an
+    /// `ingest-result` for content `system/tree:get` cannot find.
+    pub fn with_pipeline(mut self, pipeline: Arc<dyn WritePipeline>) -> Self {
+        self.location_index = Some(pipeline.clone());
+        self.pipeline = Some(pipeline);
         self
     }
 
@@ -298,7 +314,7 @@ impl SystemContentHandler {
         }
     }
 
-    fn handle_ingest(&self, ctx: &HandlerContext) -> HandlerResult {
+    async fn handle_ingest(&self, ctx: &HandlerContext) -> HandlerResult {
         // ⛔ **NOT §6.8 row 1, and deliberately left alone when the `0.8.3.1`
         // ceiling landed.** The namespace selected here is an **entitlement**
         // subject — *may this caller ingest into this namespace at all* — and
@@ -367,8 +383,9 @@ impl SystemContentHandler {
 
         if env_present {
             self.ingest_envelope(envelope.unwrap(), &namespace_uri)
+                .await
         } else {
-            self.ingest_entity(entity_v.unwrap(), &namespace_uri)
+            self.ingest_entity(entity_v.unwrap(), &namespace_uri).await
         }
     }
 
@@ -388,15 +405,29 @@ impl SystemContentHandler {
     /// format implies (66 hex chars under `0x00`, 98 under `0x01`), and
     /// SPECIFICATION-FORMAT §8.4.5 bars pinning either. `hex_encode_hash`
     /// encodes the whole wire form, so this leaf is already width-free.
-    fn write_namespace_binding(&self, namespace_uri: &str, h: &Hash) {
-        if let Some(ref index) = self.location_index {
-            let hex_h = hex_encode_hash(h);
-            let path = format!("{}/{}", namespace_uri, hex_h);
-            index.set(&path, *h);
+    ///
+    /// `Some(refusal)` when the binding did not land (a halt answers as
+    /// before).
+    async fn write_namespace_binding(
+        &self,
+        namespace_uri: &str,
+        h: &Hash,
+    ) -> Option<HandlerResult> {
+        let path = format!("{}/{}", namespace_uri, hex_encode_hash(h));
+        if let Some(ref pipeline) = self.pipeline {
+            let cascade = pipeline.set_async(&path, *h, EmitContext::default()).await;
+            return entity_handler::write_refusal_result(
+                &cascade,
+                "content ingest: the §6.4.2 binding",
+            );
         }
+        if let Some(ref index) = self.location_index {
+            bind_unwired(index.as_ref(), &path, h);
+        }
+        None
     }
 
-    fn ingest_envelope(&self, mut envelope: Value, namespace_uri: &str) -> HandlerResult {
+    async fn ingest_envelope(&self, mut envelope: Value, namespace_uri: &str) -> HandlerResult {
         // The envelope value here is the in-params envelope shape: a map
         // with optional `root` (inline core/entity map) and optional
         // `included` (map of {content_hash → entity}). We store root +
@@ -418,7 +449,9 @@ impl SystemContentHandler {
                 Err(e) => return bad_request("store_failed", &e.to_string()),
             };
             // §6.4.2 — Hash Tree Presence binding (arch ruling §2.3).
-            self.write_namespace_binding(namespace_uri, &h);
+            if let Some(refused) = self.write_namespace_binding(namespace_uri, &h).await {
+                return refused;
+            }
             count += 1;
             h
         } else {
@@ -454,7 +487,10 @@ impl SystemContentHandler {
                     return bad_request("store_failed", &e.to_string());
                 }
                 // §6.4.2 — Hash Tree Presence binding for each included.
-                self.write_namespace_binding(namespace_uri, &key_hash);
+                if let Some(refused) = self.write_namespace_binding(namespace_uri, &key_hash).await
+                {
+                    return refused;
+                }
                 count += 1;
             }
         }
@@ -467,7 +503,7 @@ impl SystemContentHandler {
         HandlerResult::ok(result)
     }
 
-    fn ingest_entity(&self, entity_v: Value, namespace_uri: &str) -> HandlerResult {
+    async fn ingest_entity(&self, entity_v: Value, namespace_uri: &str) -> HandlerResult {
         // `invalid_entity` has zero occurrences in the spec corpus and
         // EXTENSION-CONTENT defines no error-code table for `ingest` (its one
         // named 400 is §6.2/§6.3's `path_required`). Per ENTITY-CORE-PROTOCOL
@@ -484,7 +520,12 @@ impl SystemContentHandler {
             return bad_request("store_failed", &e.to_string());
         }
         // §6.4.2 — Hash Tree Presence binding (arch ruling §2.3).
-        self.write_namespace_binding(namespace_uri, &entity_hash);
+        if let Some(refused) = self
+            .write_namespace_binding(namespace_uri, &entity_hash)
+            .await
+        {
+            return refused;
+        }
         // Entity mode: result.root is absent (no wrapper to pass through).
         let result_data = encode_ingest_result(None, &entity_hash, 1);
         let result = match Entity::new("system/content/ingest-result", result_data) {
@@ -495,13 +536,20 @@ impl SystemContentHandler {
     }
 }
 
+// step 5 deletes: a handler wired with `with_location_index` alone binds
+// through the synchronous write, which reports nothing.
+#[allow(clippy::disallowed_methods)]
+fn bind_unwired(index: &dyn LocationIndex, path: &str, h: &Hash) {
+    index.set(path, *h);
+}
+
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl Handler for SystemContentHandler {
     async fn handle(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         match ctx.operation.as_str() {
             "get" => Ok(self.handle_get(ctx).await),
-            "ingest" => Ok(self.handle_ingest(ctx)),
+            "ingest" => Ok(self.handle_ingest(ctx).await),
             other => Ok(unsupported_operation(&format!(
                 "system/content does not support {}",
                 other

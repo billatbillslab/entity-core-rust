@@ -12,6 +12,8 @@
 //! that succeeds is called (so the handshake's writes were in a scope), and a
 //! commit refused for quota is answered `507 storage_full` with no token.
 //! Unscoped, the first sees no commit and the second answers `200`.
+// Rows build fixtures with the synchronous writes until step 5 deletes them
+#![allow(clippy::disallowed_methods)]
 
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;

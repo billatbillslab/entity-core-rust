@@ -19,7 +19,9 @@ pub mod verifiers;
 mod tests;
 
 pub use data::{hex_segment, AttestationData};
-pub use handler::{persist_attestation, AttestationHandler};
+pub use handler::{
+    persist_attestation, persist_attestation_async, AttestationHandler, PersistFailure,
+};
 pub use helpers::{
     default_find_authorizing, find_attestations_by, find_attestations_targeting,
     find_attestations_with_kind, find_attestations_with_supersedes, find_authorizing_candidates,

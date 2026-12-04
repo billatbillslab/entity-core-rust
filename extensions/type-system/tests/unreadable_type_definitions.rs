@@ -6,6 +6,8 @@
 //! `type_pattern` constraint PASSED (§4.6's pass-with-warning for a
 //! resolution failure). Each is now `(500, storage_error)`, driven through
 //! the handler's `handle`.
+// Rows build fixtures with the synchronous writes until step 5 deletes them.
+#![allow(clippy::disallowed_methods)]
 
 use std::sync::Arc;
 

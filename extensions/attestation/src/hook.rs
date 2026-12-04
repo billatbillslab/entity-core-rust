@@ -13,7 +13,11 @@
 
 use std::sync::Arc;
 
-use entity_store::{CascadeHalt, ContentStore, ExecutionContext, SyncTreeHook, TreeChangeEvent};
+use entity_entity::Entity;
+use entity_hash::Hash;
+use entity_store::{
+    CascadeHalt, ContentStore, ExecutionContext, PipelineFuture, SyncTreeHook, TreeChangeEvent,
+};
 use entity_types::TYPE_ATTESTATION;
 
 use crate::data::AttestationData;
@@ -44,36 +48,78 @@ impl AttestationIndexHook {
     }
 }
 
+impl AttestationIndexHook {
+    /// The decision, for both forms: index `hash` when `entity` (its body) is
+    /// an attestation. Only writes (create/modify) — deletions don't remove
+    /// index entries (per I4 — revoked attestations stay indexed).
+    fn admit(&self, hash: Hash, entity: &Entity) {
+        if entity.entity_type != TYPE_ATTESTATION {
+            return;
+        }
+        if let Ok(att) = AttestationData::from_entity(entity) {
+            self.index.insert(hash, att);
+        }
+    }
+}
+
+/// ⛔ **A bound attestation this hook could not read is an ERRORED halt**
+/// (`500 storage_error` / `507`), never *not an attestation*: left out of the
+/// index silently, a revocation or supersede that arrived is invisible to
+/// every reader, and its target looks live. The write answers `207` naming
+/// this consumer; the binding stays.
+fn unread_halt(e: &entity_store::StoreError, path: &str) -> CascadeHalt {
+    let (status, code) = entity_handler::store_refusal(e);
+    CascadeHalt {
+        consumer_name: CONSUMER.to_string(),
+        error_code: status,
+        wire_code: code.to_string(),
+        error_message: format!("the entity bound at {path} could not be read to index it: {e}"),
+        is_error: true,
+    }
+}
+
+const CONSUMER: &str = "attestation/index-maintainer";
+
 impl SyncTreeHook for AttestationIndexHook {
-    // step 4: a `SyncTreeHook` runs inside the synchronous bind and cannot
-    // wait; the hook reads move to `load` when the write path can.
+    // step 5 deletes: the synchronous form, for the synchronous write road
+    // (a body that fails to read there is still skipped).
     #[allow(clippy::disallowed_methods)]
     fn on_tree_change(
         &self,
         event: &TreeChangeEvent,
         _ctx: &mut ExecutionContext,
     ) -> Result<(), CascadeHalt> {
-        // Only react to writes (create/modify) — deletions don't remove
-        // index entries (per I4 — revoked attestations stay indexed).
-        let new_hash = match event.new_hash {
-            Some(h) => h,
-            None => return Ok(()),
-        };
-        let entity = match self.content_store.get(&new_hash) {
-            Some(e) => e,
-            None => return Ok(()),
-        };
-        if entity.entity_type != TYPE_ATTESTATION {
+        let Some(new_hash) = event.new_hash else {
             return Ok(());
-        }
-        if let Ok(att) = AttestationData::from_entity(&entity) {
-            self.index.insert(new_hash, att);
+        };
+        if let Some(entity) = self.content_store.get(&new_hash) {
+            self.admit(new_hash, &entity);
         }
         Ok(())
     }
 
+    /// The awaited form reads through `load`: a body this peer holds and
+    /// cannot read halts the write, where the synchronous form skips it.
+    fn on_tree_change_async<'a>(
+        &'a self,
+        event: &'a TreeChangeEvent,
+        _ctx: &'a mut ExecutionContext,
+    ) -> PipelineFuture<'a, Result<(), CascadeHalt>> {
+        Box::pin(async move {
+            let Some(new_hash) = event.new_hash else {
+                return Ok(());
+            };
+            match self.content_store.load(&new_hash).await {
+                Ok(Some(entity)) => self.admit(new_hash, &entity),
+                Ok(None) => {}
+                Err(e) => return Err(unread_halt(&e, &event.path)),
+            }
+            Ok(())
+        })
+    }
+
     fn name(&self) -> &str {
-        "attestation/index-maintainer"
+        CONSUMER
     }
 
     fn handler_pattern(&self) -> &str {

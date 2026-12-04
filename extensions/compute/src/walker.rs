@@ -57,9 +57,9 @@ pub trait ExpressionVisitor {
 // Graph walker
 // ---------------------------------------------------------------------------
 
-// step 4: the engine's dependency walk (`register_subgraph_dependencies`,
-// reached from `rebuild_index` and the `SyncTreeHook`) is synchronous. A caller
-// that can wait walks through `walk_expression_graph_with` over what it loaded.
+// step 5 deletes: the synchronous walk (`register_subgraph_dependencies`,
+// `audit_subgraph`). A caller that can wait walks through
+// `walk_expression_graph_with` over what it loaded (`load_for_sync_walk`).
 #[allow(clippy::disallowed_methods)]
 pub fn walk_expression_graph(
     entity: &Entity,
@@ -423,6 +423,17 @@ pub fn walk_tree_lookups(
 ) -> Vec<String> {
     let mut collector = DependencyCollector::new();
     walk_expression_graph(entity, &mut collector, content_store, included, root_path);
+    collector.paths
+}
+
+/// [`walk_tree_lookups`] over a resolver ([`walk_expression_graph_with`]).
+pub fn walk_tree_lookups_with(
+    entity: &Entity,
+    resolve: &dyn Fn(&Hash) -> Option<Entity>,
+    root_path: Option<&str>,
+) -> Vec<String> {
+    let mut collector = DependencyCollector::new();
+    walk_expression_graph_with(entity, &mut collector, resolve, root_path);
     collector.paths
 }
 

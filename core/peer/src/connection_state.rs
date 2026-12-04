@@ -178,6 +178,11 @@ pub(crate) fn transport_label(addr: &str) -> &str {
 // distinct fact at the call site and none has a safe default — `channel`
 // least of all, which is the whole of CH-PY-3.
 #[allow(clippy::too_many_arguments)]
+// step 5: the observability writes take the index as `&dyn LocationIndex`
+// because their callers do: the dial API (`remote::get_or_connect`, `pub`)
+// and the synchronous `NetworkLink` / keepalive paths. Step 5 threads the
+// pipeline through them. A write, no read: nothing here can fail open.
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn write_connection_active(
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
@@ -229,9 +234,9 @@ pub(crate) fn write_connection_active(
 /// entity is a no-op — nothing was recorded at establish (e.g. a
 /// §6.11(b) reentry binding whose dialer is the remote), so there is no
 /// transition to record. Idempotent when already closed.
-// step 4: the read half of a synchronous read-modify-write, called from the
-// network link's synchronous writers and the liveness demotion; it waits when
-// the write path can. A record it cannot read is not rewritten (the no-op arm).
+// step 5: the read half of a synchronous read-modify-write, called from the
+// network link's synchronous writers and the liveness demotion, which stay
+// synchronous until step 5. A record it cannot read is not rewritten (the no-op arm).
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn mark_connection_closed(
     content_store: &dyn ContentStore,

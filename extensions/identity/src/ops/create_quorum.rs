@@ -118,7 +118,17 @@ impl IdentityHandler {
                 &format!("expected {}, got {}", canonical_path, resource_path),
             ));
         }
-        self.location_index.set(&resource_path, q_hash);
+        // ⛔ A bind that did not commit is the store's answer, never a
+        // created quorum (step 4).
+        let cascade = self
+            .pipeline
+            .set_async(&resource_path, q_hash, entity_store::EmitContext::default())
+            .await;
+        if let Some(refused) =
+            entity_handler::write_refusal_result(&cascade, "identity:create_quorum: the quorum")
+        {
+            return Ok(refused);
+        }
         Ok(create_quorum_result(q_hash))
     }
 }

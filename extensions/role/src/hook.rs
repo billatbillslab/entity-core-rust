@@ -26,10 +26,12 @@ use std::sync::Arc;
 
 use entity_hash::Hash;
 use entity_store::{
-    CascadeHalt, ContentStore, ExecutionContext, LocationIndex, SyncTreeHook, TreeChangeEvent,
+    CascadeHalt, ContentStore, ExecutionContext, LocationIndex, PipelineFuture, SyncTreeHook,
+    TreeChangeEvent, WritePipeline,
 };
 use entity_types::TYPE_ROLE_EXCLUSION;
 
+use crate::helpers::Road;
 use crate::paths::parse_exclusion_path;
 
 /// Sweeps role-derived tokens whenever a `system/role/exclusion` entity
@@ -43,6 +45,10 @@ use crate::paths::parse_exclusion_path;
 pub struct RoleExclusionSweepHook {
     content_store: Arc<dyn ContentStore>,
     location_index: Arc<dyn LocationIndex>,
+    /// What the awaited sweep writes through ([`Self::with_pipeline`]); ⚠
+    /// until the peer supplies it, an [`entity_store::Unhooked`] over
+    /// `location_index` (on a peer the dispatcher's synchronous write).
+    pipeline: Arc<dyn WritePipeline>,
     local_peer_id: String,
     /// This peer's identity hash — the `revoked_by` of every marker the sweep
     /// writes (rev 8 R-h: *"a marker this peer writes on its own decision …
@@ -62,6 +68,7 @@ impl RoleExclusionSweepHook {
         let qualified_pattern = format!("/{}/system/role", local_peer_id);
         Self {
             content_store,
+            pipeline: Arc::new(entity_store::Unhooked::new(location_index.clone())),
             location_index,
             local_peer_id,
             identity_hash,
@@ -70,12 +77,17 @@ impl RoleExclusionSweepHook {
     }
 }
 
-impl SyncTreeHook for RoleExclusionSweepHook {
-    fn on_tree_change(
-        &self,
-        event: &TreeChangeEvent,
-        _ctx: &mut ExecutionContext,
-    ) -> Result<(), CascadeHalt> {
+impl RoleExclusionSweepHook {
+    /// ⭐ **The peer's write pipeline** (the same object as the index): the
+    /// awaited sweep's markers and unbinds then wait, run each consumer's
+    /// awaited form, and report a write that did not commit.
+    pub fn with_pipeline(mut self, pipeline: Arc<dyn WritePipeline>) -> Self {
+        self.pipeline = pipeline;
+        self
+    }
+
+    /// The hook, once, for both forms (step 4, rule 2).
+    async fn sweep_on(&self, road: Road, event: &TreeChangeEvent) -> Result<(), CascadeHalt> {
         // Only react to writes — removing the exclusion entity does NOT
         // restore tokens (§6.4). The only signal that fires the sweep is
         // a new/updated exclusion entity binding.
@@ -109,20 +121,43 @@ impl SyncTreeHook for RoleExclusionSweepHook {
         }
         // ⛔ **N1: a MARKER per swept cap, then the unbind** — through the
         // handler's own sweep, so the two roads cannot drift again.
-        crate::helpers::sweep_role_derived_tokens(
+        crate::helpers::sweep_role_derived_tokens_on(
+            road,
             self.content_store.as_ref(),
-            self.location_index.as_ref(),
+            &self.location_index,
+            &self.pipeline,
             &self.local_peer_id,
             self.identity_hash,
             &parsed.context,
             &parsed.peer_id,
         )
-        .map_err(|token| {
-            storage_halt(format!(
-                "the revocation marker for {token} did not land; it stays bound and live"
-            ))
-        })?;
+        .await
+        .map_err(|f| storage_halt(f.to_string()))?;
         Ok(())
+    }
+}
+
+impl SyncTreeHook for RoleExclusionSweepHook {
+    // step 5 deletes: the synchronous form, for the synchronous write road.
+    fn on_tree_change(
+        &self,
+        event: &TreeChangeEvent,
+        _ctx: &mut ExecutionContext,
+    ) -> Result<(), CascadeHalt> {
+        crate::helpers::on_the_sync_road(async { Ok(self.sweep_on(Road::Sync, event).await) })
+            .map_err(|f| storage_halt(f.to_string()))?
+    }
+
+    /// ⛔ **The awaited form lists with `scan_all` and marks and unbinds
+    /// through the awaited writes**: a token set it cannot list halts the
+    /// write `500 storage_error`, where `list` answered *no tokens* and the
+    /// hook reported `Ok`.
+    fn on_tree_change_async<'a>(
+        &'a self,
+        event: &'a TreeChangeEvent,
+        _ctx: &'a mut ExecutionContext,
+    ) -> PipelineFuture<'a, Result<(), CascadeHalt>> {
+        Box::pin(self.sweep_on(Road::Awaited, event))
     }
 
     fn name(&self) -> &str {

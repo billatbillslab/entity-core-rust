@@ -3253,3 +3253,406 @@ async fn assign_over_an_unreadable_role_definition_is_a_storage_error_not_role_n
     );
     assert_eq!(li.get(&assignment), None, "nothing is assigned");
 }
+
+// ---------------------------------------------------------------------------
+// PLAN-2026-11-18-a step 4: the write path can wait, and a read that fails is
+// never an absence
+// ---------------------------------------------------------------------------
+
+// The double lives in a `#[cfg(test)]` module of its own: this file is
+// included only under `cfg(test)`, which a source scanner cannot see
+// (`every_location_index_states_its_waiting_reads.rs` reads a file's
+// production part as everything above its first `#[cfg(test)] mod`).
+#[cfg(test)]
+mod doubles_flaky {
+    use super::*;
+
+    /// An index whose WAITING reads fail under the prefixes a row arms — each
+    /// after `allow` successful reads there — while the synchronous reads and
+    /// every write answer from `inner`.
+    pub(super) struct Flaky {
+        inner: MemoryLocationIndex,
+        armed: std::sync::Mutex<Vec<(String, usize)>>,
+        /// Prefixes refused exactly once, then read as normal.
+        once: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Flaky {
+        pub(super) fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: MemoryLocationIndex::new(),
+                armed: std::sync::Mutex::new(Vec::new()),
+                once: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+        pub(super) fn arm(&self, prefix: impl Into<String>) {
+            self.arm_after(prefix, 0)
+        }
+        pub(super) fn arm_once(&self, prefix: impl Into<String>) {
+            self.once.lock().unwrap().push(prefix.into());
+        }
+        pub(super) fn arm_after(&self, prefix: impl Into<String>, allow: usize) {
+            self.armed.lock().unwrap().push((prefix.into(), allow));
+        }
+        /// Whether this read is refused (counting down an arm's allowance).
+        pub(super) fn refuses(&self, path: &str, scan: bool) -> bool {
+            let mut once = self.once.lock().unwrap();
+            if let Some(i) = once
+                .iter()
+                .position(|p| path.starts_with(p.as_str()) || (scan && p.starts_with(path)))
+            {
+                once.remove(i);
+                return true;
+            }
+            drop(once);
+            let mut armed = self.armed.lock().unwrap();
+            for (p, allow) in armed.iter_mut() {
+                let hit = path.starts_with(p.as_str()) || (scan && p.starts_with(path));
+                if hit {
+                    if *allow == 0 {
+                        return true;
+                    }
+                    *allow -= 1;
+                }
+            }
+            false
+        }
+        pub(super) fn refusal<'a, T: Send + 'a>() -> entity_store::IndexFuture<'a, T> {
+            entity_store::index_ready(Err(entity_store::StoreError::Internal(
+                "the index could not be read (a test double)".into(),
+            )))
+        }
+    }
+
+    impl LocationIndex for Flaky {
+        fn set(&self, path: &str, hash: Hash) {
+            self.inner.set(path, hash)
+        }
+        fn get(&self, path: &str) -> Option<Hash> {
+            self.inner.get(path)
+        }
+        fn has(&self, path: &str) -> bool {
+            self.inner.has(path)
+        }
+        fn remove(&self, path: &str) -> Option<Hash> {
+            self.inner.remove(path)
+        }
+        fn list(&self, prefix: &str) -> Vec<entity_store::LocationEntry> {
+            self.inner.list(prefix)
+        }
+        fn len_prefix(&self, prefix: &str) -> usize {
+            self.inner.len_prefix(prefix)
+        }
+        fn lookup<'a>(&'a self, path: &'a str) -> entity_store::IndexFuture<'a, Option<Hash>> {
+            if self.refuses(path, false) {
+                return Self::refusal();
+            }
+            self.inner.lookup(path)
+        }
+        fn probe<'a>(&'a self, path: &'a str) -> entity_store::IndexFuture<'a, bool> {
+            if self.refuses(path, false) {
+                return Self::refusal();
+            }
+            self.inner.probe(path)
+        }
+        fn scan<'a>(
+            &'a self,
+            prefix: &'a str,
+            after: Option<&'a str>,
+            limit: usize,
+        ) -> entity_store::IndexFuture<'a, entity_store::ScanPage> {
+            if self.refuses(prefix, true) {
+                return Self::refusal();
+            }
+            self.inner.scan(prefix, after, limit)
+        }
+    }
+}
+use doubles_flaky::Flaky;
+
+/// [`fixture`] over a [`Flaky`] index, the handler writing through a
+/// dispatcher over it (the peer's wiring). The returned index is the
+/// dispatcher; `flaky` is the medium under it.
+#[allow(clippy::type_complexity)]
+fn flaky_fixture() -> (
+    Arc<RoleHandler>,
+    Arc<dyn ContentStore>,
+    Arc<dyn LocationIndex>,
+    Arc<Flaky>,
+    Arc<entity_store::NotifyingLocationIndex>,
+    String,
+    Hash,
+) {
+    let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+    let flaky = Flaky::new();
+    let d = Arc::new(entity_store::NotifyingLocationIndex::new(
+        flaky.clone(),
+        Arc::new(|_| {}),
+    ));
+    let li: Arc<dyn LocationIndex> = d.clone();
+    let kp = Keypair::from_seed(TEST_SEED);
+    let pid = kp.peer_id().as_str().to_string();
+    let identity_entity = kp.peer_entity().unwrap();
+    let identity_hash = identity_entity.content_hash;
+    cs.put(identity_entity).unwrap();
+    let handler = Arc::new(
+        RoleHandler::new(
+            cs.clone(),
+            li.clone(),
+            pid.clone(),
+            identity_hash,
+            entity_crypto::IdentityKeypair::Ed25519(Keypair::from_seed(TEST_SEED)),
+        )
+        .with_pipeline(d.clone()),
+    );
+    (handler, cs, li, flaky, d, pid, identity_hash)
+}
+
+fn pair_of(r: &entity_handler::HandlerResult) -> (u32, Option<String>) {
+    (
+        r.status,
+        entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c),
+    )
+}
+
+async fn assign_alice(
+    handler: &RoleHandler,
+    cs: &Arc<dyn ContentStore>,
+    li: &Arc<dyn LocationIndex>,
+    pid: &str,
+    identity_hash: Hash,
+) -> (String, String, entity_handler::HandlerResult) {
+    put_role_definition(
+        cs,
+        li,
+        pid,
+        "admin",
+        "operator",
+        vec![shared_template_grant()],
+    );
+    let (_, alice) = make_assignee(cs, 0xC1);
+    let assignment_path = format!(
+        "/{pid}/{}",
+        path_role_assignment("admin", &alice, "operator")
+    );
+    let r = handler
+        .handle(&build_ctx(
+            "assign",
+            &assignment_path,
+            assign_params("operator"),
+            Some(wildcard_cap(identity_hash)),
+            pid,
+            identity_hash,
+        ))
+        .await
+        .unwrap();
+    (alice, assignment_path, r)
+}
+
+/// ⛔ **Step 4 — `:assign` cannot read the exclusion subtree: `500`, nothing
+/// assigned** (layer 2 refuses what it cannot establish). And ⛔ **the
+/// post-issue re-check that cannot be read rolls the mint back**: the cap is
+/// marked, the answer is `500` — *not excluded* on a failed read left a cap
+/// that may have landed after an `:exclude` swept.
+#[tokio::test]
+async fn step4_assign_refuses_an_exclusion_check_it_cannot_read_and_rolls_back_on_the_recheck() {
+    let (handler, cs, li, flaky, _, pid, identity_hash) = flaky_fixture();
+    let (_, alice) = make_assignee(&cs, 0xC1);
+    flaky.arm(format!("/{pid}/{}", path_role_exclusion("admin", &alice)));
+    let (_, assignment_path, r) = assign_alice(&handler, &cs, &li, &pid, identity_hash).await;
+    assert_eq!(
+        pair_of(&r),
+        (500, Some("storage_error".into())),
+        "pre-check"
+    );
+    assert!(li.get(&assignment_path).is_none(), "nothing assigned");
+    assert!(
+        li.list(&format!("/{pid}/{}", entity_hash::REVOCATIONS_PREFIX))
+            .is_empty(),
+        "nothing minted, so nothing rolled back"
+    );
+
+    let (handler, cs, li, flaky, _, pid, identity_hash) = flaky_fixture();
+    let (_, alice) = make_assignee(&cs, 0xC1);
+    flaky.arm_after(
+        format!("/{pid}/{}", path_role_exclusion("admin", &alice)),
+        1,
+    );
+    let (alice, _, r) = assign_alice(&handler, &cs, &li, &pid, identity_hash).await;
+    assert_eq!(pair_of(&r), (500, Some("storage_error".into())), "re-check");
+    let prefix = format!("/{pid}/{}", prefix_role_derived_peer("admin", &alice));
+    assert_eq!(
+        count_caps(&li, &cs, &prefix),
+        0,
+        "the rolled-back cap is unbound"
+    );
+    assert_eq!(
+        li.list(&format!("/{pid}/{}", entity_hash::REVOCATIONS_PREFIX))
+            .len(),
+        1,
+        "the rolled-back cap carries its marker"
+    );
+}
+
+/// ⛔ **Step 4 — a store that could not do the mint's writes is `500`, not
+/// `400 token_derivation_failed`**: the cap's bind did not commit.
+#[tokio::test]
+async fn step4_assign_whose_token_bind_does_not_commit_is_a_storage_error() {
+    let (handler, cs, li, flaky, _, pid, identity_hash) = flaky_fixture();
+    let (_, alice) = make_assignee(&cs, 0xC1);
+    flaky.arm(format!(
+        "/{pid}/{}",
+        prefix_role_derived_peer("admin", &alice)
+    ));
+    let (_, _, r) = assign_alice(&handler, &cs, &li, &pid, identity_hash).await;
+    assert_eq!(
+        pair_of(&r),
+        (500, Some("storage_error".into())),
+        "a mint the store could not do was answered as the caller's bad request"
+    );
+}
+
+/// ⛔ **Step 4 — `:define` and `:exclude` whose bind did not commit answer the
+/// store's failure; `:exclude` whose sweep cannot list the tokens is `500`.**
+/// The synchronous `set` had no answer, so `:define` re-derived over a
+/// definition never bound; and `list` answered *no tokens*, so `:exclude`
+/// swept nothing and said `200`.
+#[tokio::test]
+async fn step4_define_and_exclude_answer_a_bind_and_a_sweep_the_store_could_not_do() {
+    // :define
+    let (handler, _, li, flaky, _, pid, identity_hash) = flaky_fixture();
+    let def_path = format!("/{pid}/{}", path_role_definition("admin", "operator"));
+    // Once: the bind's read of what it replaces; the re-derive after it reads.
+    flaky.arm_once(def_path.clone());
+    let params = define_params(&[shared_template_grant()]);
+    let r = handler
+        .handle(&build_ctx(
+            "define",
+            &def_path,
+            params,
+            Some(wildcard_cap(identity_hash)),
+            &pid,
+            identity_hash,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(pair_of(&r), (500, Some("storage_error".into())), ":define");
+    assert!(li.get(&def_path).is_none());
+
+    // :exclude, the bind
+    let (handler, cs, li, flaky, _, pid, identity_hash) = flaky_fixture();
+    let (alice, _, r) = assign_alice(&handler, &cs, &li, &pid, identity_hash).await;
+    assert_eq!(r.status, STATUS_OK, "fixture: assigned");
+    let exclusion_path = format!("/{pid}/{}", path_role_exclusion("admin", &alice));
+    let exclude = |p: &str| {
+        build_ctx(
+            "exclude",
+            p,
+            empty_params(),
+            Some(wildcard_cap(identity_hash)),
+            &pid,
+            identity_hash,
+        )
+    };
+    flaky.arm(exclusion_path.clone());
+    let r = handler.handle(&exclude(&exclusion_path)).await.unwrap();
+    assert_eq!(
+        pair_of(&r),
+        (500, Some("storage_error".into())),
+        ":exclude bind"
+    );
+    assert!(li.get(&exclusion_path).is_none());
+
+    // :exclude, the sweep
+    let (handler, cs, li, flaky, _, pid, identity_hash) = flaky_fixture();
+    let (alice, _, _) = assign_alice(&handler, &cs, &li, &pid, identity_hash).await;
+    let exclusion_path = format!("/{pid}/{}", path_role_exclusion("admin", &alice));
+    let prefix = format!("/{pid}/{}", prefix_role_derived_peer("admin", &alice));
+    flaky.arm(prefix.clone());
+    let r = handler.handle(&exclude(&exclusion_path)).await.unwrap();
+    assert_eq!(
+        pair_of(&r),
+        (500, Some("storage_error".into())),
+        ":exclude — a token set the sweep could not list was swept as empty"
+    );
+    assert_eq!(
+        count_caps(&li, &cs, &prefix),
+        1,
+        "the token stays bound, for the next sweep"
+    );
+}
+
+/// ⛔ **Step 4 — the exclusion sweep hook's AWAITED form, on the real write
+/// road**: an exclusion bound by an awaited write whose token set cannot be
+/// listed halts the write `500 storage_error`, naming `role/exclusion-sweep`.
+/// Control: readable, the planted token is marked and the write completes.
+#[tokio::test]
+async fn step4_the_exclusion_hook_that_cannot_list_halts_the_write_naming_it() {
+    use entity_store::WritePipeline as _;
+    for armed in [false, true] {
+        let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let flaky = Flaky::new();
+        let d = Arc::new(entity_store::NotifyingLocationIndex::new(
+            flaky.clone(),
+            Arc::new(|_| {}),
+        ));
+        let pid = Keypair::from_seed(TEST_SEED).peer_id().as_str().to_string();
+        let li: Arc<dyn LocationIndex> = d.clone();
+        d.register_hook(Arc::new(
+            crate::RoleExclusionSweepHook::new(
+                cs.clone(),
+                li.clone(),
+                pid.clone(),
+                Hash::compute("system/peer", b"this-peer"),
+            )
+            .with_pipeline(d.clone()),
+        ));
+        let (_, alice) = make_assignee(&cs, 0xC2);
+        let token = cs
+            .put(Entity::new("system/capability/token", to_ecf(&Value::Map(vec![]))).unwrap())
+            .unwrap();
+        let prefix = format!("/{pid}/{}", prefix_role_derived_peer("admin", &alice));
+        flaky.set(&format!("{prefix}t1"), token);
+        if armed {
+            flaky.arm(prefix.clone());
+        }
+        let exclusion = cs
+            .put(
+                RoleExclusionData {
+                    excluded_by: Hash::zero(),
+                    excluded_at: 1,
+                    reason: None,
+                }
+                .to_entity()
+                .unwrap(),
+            )
+            .unwrap();
+        let r = d
+            .set_async(
+                &format!("/{pid}/{}", path_role_exclusion("admin", &alice)),
+                exclusion,
+                entity_store::ExecutionContext::default(),
+            )
+            .await;
+        assert!(r.binding_committed);
+        let errored: Vec<_> = r
+            .consumers_errored
+            .iter()
+            .map(|c| (c.consumer_name.as_str(), c.error_code, c.wire_code.as_str()))
+            .collect();
+        let marked = flaky
+            .get(&entity_hash::revocation_marker_path(&pid, &token))
+            .is_some();
+        if armed {
+            assert_eq!(
+                errored,
+                vec![("role/exclusion-sweep", 500, "storage_error")],
+                "a token set the hook could not list was swept as empty"
+            );
+            assert!(!marked);
+        } else {
+            assert!(errored.is_empty(), "control: {errored:?}");
+            assert!(marked, "control: the token is marked");
+        }
+    }
+}

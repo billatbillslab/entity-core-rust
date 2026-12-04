@@ -2244,7 +2244,7 @@ async fn renew_held_grant_unscoped(
     );
     rewrite_held_session_capability(
         shared.content_store.as_ref(),
-        shared.location_index.as_ref(),
+        shared.pipeline.as_ref(),
         &shared.peer_id.to_string(),
         peer_id,
         &cap,
@@ -2277,7 +2277,7 @@ async fn renew_held_grant_unscoped(
 /// presenting the old grant while the renew answered `Ok`.
 async fn rewrite_held_session_capability(
     content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
+    location_index: &dyn entity_store::WritePipeline,
     local_peer_id: &str,
     remote_peer_id: &str,
     cap: &Entity,
@@ -2313,7 +2313,14 @@ async fn rewrite_held_session_capability(
     };
     let _ = content_store.put(cap.clone());
     match content_store.put(prior.with_held(held, now_ms).to_entity()) {
-        Ok(hash) => location_index.set(&path, hash),
+        Ok(hash) => {
+            let cascade = location_index
+                .set_async(&path, hash, entity_store::ExecutionContext::default())
+                .await;
+            if !cascade.binding_committed {
+                tracing::warn!(path = %path, "connect:renew: session row rewrite refused");
+            }
+        }
         Err(e) => {
             tracing::warn!(path = %path, error = %e, "connect:renew: session row not rewritten")
         }
@@ -2413,6 +2420,11 @@ pub(crate) async fn write_held_session_entity(
     }
     match content_store.put(session_to_write.to_entity()) {
         Ok(session_hash) => {
+            // step 5: the dial API (`remote::get_or_connect`, `pub`) carries the
+            // index as `&dyn LocationIndex`, which cannot reach the pipeline's
+            // awaited write; step 5 threads the pipeline through it. A
+            // bookkeeping row: a failure forces the next dial to re-write.
+            #[allow(clippy::disallowed_methods)]
             location_index.set(&path, session_hash);
             tracing::debug!(
                 path = %path,
@@ -4676,6 +4688,8 @@ pub fn extract_peer_id_from_uri(uri: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    // Rows build fixtures with the synchronous writes until step 5 deletes them
+    #![allow(clippy::disallowed_methods)]
 
     /// Poll a future once: every store these rows build answers without waiting.
     fn now<F: std::future::Future>(f: F) -> F::Output {

@@ -1,3 +1,5 @@
+// Rows build fixtures with the synchronous L0 writes until step 5 deletes them (K-55).
+#![allow(deprecated)]
 //! ⭐ **`connect:renew`, dialer side (core §4.4), over two real in-process
 //! peers and the real wire.**
 //!

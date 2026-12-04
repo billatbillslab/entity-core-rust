@@ -302,10 +302,16 @@ pub unsafe extern "C" fn entity_core_tree_get(
                     return 0;
                 }
             };
-        match PEERS.with(handle, |p| p.peer.tree().get(path)) {
-            Some(Some(entity)) => ENTITIES.insert(entity),
-            Some(None) => {
+        // ⛔ A read that failed is not "not found" (step 4, A-17f-3): the
+        // waiting read, and its error is the caller's.
+        match PEERS.with(handle, |p| p.runtime.block_on(p.peer.tree().load(path))) {
+            Some(Ok(Some(entity))) => ENTITIES.insert(entity),
+            Some(Ok(None)) => {
                 set_last_error("not found");
+                0
+            }
+            Some(Err(e)) => {
+                set_last_error(&format!("storage error: {}", e));
                 0
             }
             None => {
@@ -345,7 +351,13 @@ pub unsafe extern "C" fn entity_core_tree_put(
             }
         };
 
-        match PEERS.with(peer_handle, |p| p.peer.tree().put(path, entity)) {
+        // The C ABI answers the hash; a halted write is bound, and answers it
+        // too (the ABI has no outcome to carry it in).
+        match PEERS.with(peer_handle, |p| {
+            p.runtime
+                .block_on(p.peer.tree().put_async(path, entity))
+                .map(|(hash, _outcome)| hash)
+        }) {
             Some(Ok(hash)) => EntityCoreBuffer::from_vec(hash.to_bytes().to_vec()),
             Some(Err(e)) => {
                 set_last_error(&format!("put failed: {}", e));
@@ -379,8 +391,19 @@ pub unsafe extern "C" fn entity_core_tree_list(
                 return EntityCoreBuffer::null();
             }
         };
-        match PEERS.with(handle, |p| p.peer.tree().list(prefix)) {
-            Some(entries) => {
+        // ⛔ A listing that failed partway is an error, never a short list
+        // (store DRAFT 2 §5.4).
+        match PEERS.with(handle, |p| {
+            p.runtime.block_on(entity_store::scan_all(
+                p.peer.location_index().as_ref(),
+                prefix,
+            ))
+        }) {
+            Some(Err(e)) => {
+                set_last_error(&format!("storage error: {}", e));
+                EntityCoreBuffer::null()
+            }
+            Some(Ok(entries)) => {
                 let joined = entries
                     .iter()
                     .map(|entry| entry.path.as_str())

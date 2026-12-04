@@ -54,6 +54,8 @@
 //! handler. Offered to arch/keystone in that form.
 
 #![cfg(all(feature = "query", feature = "capability-handler"))]
+// Rows build fixtures with the synchronous writes until step 5 deletes them
+#![allow(clippy::disallowed_methods)]
 
 use entity_capability::{CapabilityToken, GrantEntry, Granter, IdScope, PathScope};
 use entity_crypto::{IdentityKeypair, Keypair};

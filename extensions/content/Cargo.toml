@@ -21,3 +21,5 @@ tracing.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }
 entity-store = { workspace = true, features = ["testing"] }
+# A peer id a real write pipeline accepts as a path's first segment.
+entity-crypto.workspace = true

@@ -5719,7 +5719,15 @@ async fn s76_revoking_the_records_link_revokes_the_controller_caps_minted_from_i
     // A cap the record did not mint, at the same prefix (other grants).
     let other = h.peer("agent");
     handler
-        .issue_peer_to_controller_cap(&other, &wildcard_handler_grant(), None, None, None)
+        .issue_peer_to_controller_cap_on(
+            crate::road::Road::Awaited,
+            &other,
+            &wildcard_handler_grant(),
+            None,
+            None,
+            None,
+        )
+        .await
         .unwrap();
     assert!(h.cap_live_for(other));
 
@@ -6089,7 +6097,10 @@ async fn r79_revoking_the_controller_marks_every_cap_it_was_granted() {
     let (h, q, _, _) = d15_fixture();
     let handler = h.handler();
     let (_, k1, _, k1b) = r79_two_records(&h, &handler, q).await;
-    handler.revoke_peer_to_controller_cap(&h.peer("ctrl"));
+    handler
+        .revoke_peer_to_controller_cap_on(crate::road::Road::Awaited, &h.peer("ctrl"))
+        .await
+        .unwrap();
     assert!(r79_marked(&h, k1b), "the bound cap");
     assert!(
         r79_marked(&h, k1),
@@ -7718,5 +7729,642 @@ async fn create_attestation_over_an_unreadable_signer_identity_is_a_storage_erro
         h.location_index.get(&h.qualify(&path_internal_cert(&hash))),
         None,
         "nothing is bound on a failed read"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PLAN-2026-11-18-a step 4: the write path can wait, and a sweep that could
+// not read what it sweeps reports it
+// ---------------------------------------------------------------------------
+
+// The double lives in a `#[cfg(test)]` module of its own: this file is
+// included only under `cfg(test)`, which a source scanner cannot see
+// (`every_location_index_states_its_waiting_reads.rs` reads a file's
+// production part as everything above its first `#[cfg(test)] mod`).
+#[cfg(test)]
+mod doubles_flaky {
+    use super::*;
+
+    /// An index whose WAITING reads (`lookup`, `probe`, `scan`) fail under the
+    /// prefixes a row arms, after the fixture is built; the synchronous reads and
+    /// every write still answer from `inner`.
+    pub(super) struct Flaky {
+        inner: MemoryLocationIndex,
+        armed: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Flaky {
+        pub(super) fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: MemoryLocationIndex::new(),
+                armed: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+        pub(super) fn arm(&self, prefix: impl Into<String>) {
+            self.armed.lock().unwrap().push(prefix.into());
+        }
+        pub(super) fn refuses(&self, path: &str) -> bool {
+            self.armed
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| path.starts_with(p.as_str()))
+        }
+        pub(super) fn refuses_scan(&self, prefix: &str) -> bool {
+            self.armed
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| prefix.starts_with(p.as_str()) || p.starts_with(prefix))
+        }
+        pub(super) fn refusal<'a, T: Send + 'a>() -> entity_store::IndexFuture<'a, T> {
+            entity_store::index_ready(Err(entity_store::StoreError::Internal(
+                "the index could not be read (a test double)".into(),
+            )))
+        }
+    }
+
+    impl LocationIndex for Flaky {
+        fn set(&self, path: &str, hash: Hash) {
+            self.inner.set(path, hash)
+        }
+        fn get(&self, path: &str) -> Option<Hash> {
+            self.inner.get(path)
+        }
+        fn has(&self, path: &str) -> bool {
+            self.inner.has(path)
+        }
+        fn remove(&self, path: &str) -> Option<Hash> {
+            self.inner.remove(path)
+        }
+        fn list(&self, prefix: &str) -> Vec<entity_store::LocationEntry> {
+            self.inner.list(prefix)
+        }
+        fn len_prefix(&self, prefix: &str) -> usize {
+            self.inner.len_prefix(prefix)
+        }
+        fn lookup<'a>(&'a self, path: &'a str) -> entity_store::IndexFuture<'a, Option<Hash>> {
+            if self.refuses(path) {
+                return Self::refusal();
+            }
+            self.inner.lookup(path)
+        }
+        fn probe<'a>(&'a self, path: &'a str) -> entity_store::IndexFuture<'a, bool> {
+            if self.refuses(path) {
+                return Self::refusal();
+            }
+            self.inner.probe(path)
+        }
+        fn scan<'a>(
+            &'a self,
+            prefix: &'a str,
+            after: Option<&'a str>,
+            limit: usize,
+        ) -> entity_store::IndexFuture<'a, entity_store::ScanPage> {
+            if self.refuses_scan(prefix) {
+                return Self::refusal();
+            }
+            self.inner.scan(prefix, after, limit)
+        }
+    }
+}
+use doubles_flaky::Flaky;
+
+/// [`d15_fixture`] over a cold content store: the same peers, quorum and
+/// controller cert, with bodies a row can make unreadable.
+fn cold_d15_fixture() -> (
+    Harness,
+    Arc<entity_store::testing::ColdBodiesStore>,
+    Hash,
+    Hash,
+) {
+    let (mut h, cold) = cold_harness();
+    for (n, seed) in [("k1", 10), ("k2", 11), ("ctrl", 20), ("agent", 30)] {
+        h.add_peer(n, seed);
+    }
+    let q = h.add_quorum(&["k1", "k2"], 2);
+    h.identity_hashes.insert("quorum".into(), q);
+    h.keypairs
+        .insert("quorum".into(), Keypair::from_seed([99u8; 32]));
+    let cert = h.add_identity_cert(
+        "quorum",
+        "ctrl",
+        "controller",
+        "public",
+        &["k1", "k2"],
+        None,
+    );
+    (h, cold, q, cert)
+}
+
+/// ⛔ **Step 4 item 1 — the §6.4 cascade marks every cap it CAN read, and an
+/// unreadable one is `500 storage_error`, never a skipped cap and `200`.**
+/// Two records each mint for ctrl (K1, then K1′ over it at the slot); K1 is
+/// held and unreadable. Q's retirement of ctrl's cert, processed: the grantee
+/// walk read K1 with `get`, so K1 was *not ctrl's* — left unmarked and live —
+/// and the op answered `200`. Now K1′ is marked (the sweep went on) and the
+/// answer names what it could not read. Driven through the op, the road the
+/// cascade runs on.
+#[tokio::test]
+async fn step4_a_cap_the_cascade_cannot_read_is_reported_and_every_readable_cap_is_marked() {
+    let (mut h, cold, q, cert) = cold_d15_fixture();
+    let ctrl = h.peer("ctrl");
+    let handler = h.handler();
+    let (_, k1, _, k1b) = r79_two_records(&h, &handler, q).await;
+    assert_ne!(k1, k1b, "fixture: two caps for ctrl");
+    cold.make_unreadable(k1);
+
+    let retirement = h.bind_signed(
+        lifecycle_event(KIND_IDENTITY_RETIREMENT, q, ctrl, cert, None, 0),
+        &["k1", "k2"],
+    );
+    assert_eq!(
+        process(&h, &handler, retirement).await,
+        (500, Some("storage_error".to_string())),
+        "a cap the cascade could not read was passed by as another key's"
+    );
+    assert!(r79_marked(&h, k1b), "every cap it could read is marked");
+    assert!(
+        !r79_marked(&h, k1),
+        "fixture: the unreadable cap is the one reported, not marked"
+    );
+}
+
+/// The dispatcher a peer builds for IDENTITY's link cascade, over `index`,
+/// and the handler writing through it.
+fn link_cascade_peer(
+    h: &Harness,
+    index: Arc<dyn LocationIndex>,
+) -> (
+    Arc<entity_store::NotifyingLocationIndex>,
+    Arc<IdentityHandler>,
+) {
+    let d = Arc::new(entity_store::NotifyingLocationIndex::new(
+        index,
+        Arc::new(|_| {}),
+    ));
+    let li: Arc<dyn LocationIndex> = d.clone();
+    let handler = Arc::new(
+        IdentityHandler::new(
+            h.content_store.clone(),
+            li,
+            h.attestation_index.clone(),
+            h.resolver_registry.clone(),
+            h.signer_set_cache.clone(),
+            h.local_peer_id.clone(),
+            h.local_identity_hash,
+            entity_crypto::IdentityKeypair::Ed25519(h.local_keypair.clone_inner()),
+        )
+        .with_pipeline(d.clone()),
+    );
+    d.register_hook(Arc::new(crate::link_cascade::PeerConfigLinkCascade::new(
+        handler.clone(),
+    )));
+    (d, handler)
+}
+
+/// ⛔ **Step 4 item 1 — the §7.6 item 4 cascade's awaited form, on the real
+/// write road: an index it cannot list halts the marker's write `500
+/// storage_error`, naming the consumer**, where `list` answered *no caps* and
+/// the hook reported `Ok` over caps it never looked at. P1 configures (K1);
+/// rule 1's index then cannot be read; P1's marker is bound by an awaited
+/// write through the dispatcher. Control first: with the index readable, the
+/// same write marks K1 and completes.
+#[tokio::test]
+async fn step4_the_link_cascade_that_cannot_list_its_index_halts_the_marker_write_naming_it() {
+    for armed in [false, true] {
+        let (mut h, q, _, _) = d15_fixture();
+        let flaky = Flaky::new();
+        // The fixture's bindings, onto the double.
+        for e in h.location_index.list("") {
+            flaky.set(&e.path, e.hash);
+        }
+        h.location_index = flaky.clone();
+        let (d, handler) = link_cascade_peer(&h, flaky.clone());
+        let p1 = r79_caller(&h, 1);
+        let r = s76_configure_as_caller(&h, &handler, q, &p1).await;
+        assert_eq!(status_code(&r), (STATUS_OK, String::new()), "P1 configures");
+        let k1 = r79_slot(&h, h.peer("ctrl"));
+        if armed {
+            flaky.arm(h.qualify("system/identity/granted-controller-caps/"));
+        }
+        let p1_hash = r79_hash(&p1);
+        let marker = Entity::new(
+            entity_handler::revoke_marker::TYPE_REVOCATION,
+            to_ecf(&Value::Map(vec![(
+                text("token"),
+                Value::Bytes(p1_hash.to_bytes().to_vec()),
+            )])),
+        )
+        .unwrap();
+        let marker_hash = h.content_store.put(marker).unwrap();
+        let result = d
+            .set_async(
+                &entity_hash::revocation_marker_path(&h.local_peer_id, &p1_hash),
+                marker_hash,
+                entity_store::ExecutionContext::default(),
+            )
+            .await;
+        assert!(result.binding_committed, "the marker binds either way");
+        let errored: Vec<_> = result
+            .consumers_errored
+            .iter()
+            .map(|c| (c.consumer_name.as_str(), c.error_code, c.wire_code.as_str()))
+            .collect();
+        if armed {
+            assert_eq!(
+                errored,
+                vec![("identity/peer-config-link-cascade", 500, "storage_error")],
+                "an index the cascade could not list was read as no caps"
+            );
+        } else {
+            assert!(errored.is_empty(), "control: {errored:?}");
+            assert!(r79_marked(&h, k1), "control: P1's cap is marked");
+        }
+    }
+}
+
+/// ⛔ **Step 4 — `configure` over a quorum binding it cannot read is `500`,
+/// not `404 quorum_not_found`** (a failed read is never absence).
+#[tokio::test]
+async fn step4_configure_over_an_unreadable_quorum_binding_is_a_storage_error() {
+    let (mut h, q, _, _) = d15_fixture();
+    let flaky = Flaky::new();
+    for e in h.location_index.list("") {
+        flaky.set(&e.path, e.hash);
+    }
+    h.location_index = flaky.clone();
+    let handler = h.handler();
+    flaky.arm(h.qualify(&path_quorum(&q)));
+    let r = s76_configure_as_caller(&h, &handler, q, &r79_caller(&h, 1)).await;
+    assert_eq!(
+        status_code(&r),
+        (500, "storage_error".to_string()),
+        "an unreadable quorum binding was answered as no quorum"
+    );
+}
+
+/// ⛔ **Step 4 — a `create_quorum` whose bind did not commit is the store's
+/// answer, never a created quorum.** The pipeline cannot read the binding the
+/// quorum would replace, so it refuses the bind; the synchronous `set` had no
+/// answer and the op said `200`.
+#[tokio::test]
+async fn step4_a_create_quorum_whose_bind_does_not_commit_is_a_storage_error() {
+    let (mut h, _, _, _) = d15_fixture();
+    let flaky = Flaky::new();
+    for e in h.location_index.list("") {
+        flaky.set(&e.path, e.hash);
+    }
+    h.location_index = flaky.clone();
+    let (_, handler) = link_cascade_peer(&h, flaky.clone());
+    flaky.arm(h.qualify("system/quorum/"));
+    let q = QuorumData {
+        signers: vec![h.peer("k1")],
+        threshold: 1,
+        signer_resolution: None,
+        name: None,
+        metadata: None,
+    };
+    let q_hash = q.to_entity().unwrap().content_hash;
+    let path = h.qualify(&path_quorum(&q_hash));
+    let params = to_ecf(&Value::Map(vec![
+        (
+            text("signers"),
+            Value::Array(vec![Value::Bytes(h.peer("k1").to_bytes().to_vec())]),
+        ),
+        (text("threshold"), entity_ecf::integer(1)),
+    ]));
+    let r = handler
+        .handle(&build_ctx_as_caller(
+            &h,
+            &handler,
+            "create_quorum",
+            Some(&path),
+            params,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        status_code(&r),
+        (500, "storage_error".to_string()),
+        "a bind that did not commit was answered as a created quorum"
+    );
+    assert_eq!(flaky.get(&path), None, "nothing is bound");
+}
+
+/// A [`d15_fixture`] whose index is a [`Flaky`] holding the fixture's
+/// bindings, and the handler writing through a dispatcher over it.
+fn flaky_d15() -> (Harness, Arc<Flaky>, Arc<IdentityHandler>, Hash, Hash) {
+    let (mut h, q, _, cert) = d15_fixture();
+    let flaky = Flaky::new();
+    for e in h.location_index.list("") {
+        flaky.set(&e.path, e.hash);
+    }
+    h.location_index = flaky.clone();
+    let (_, handler) = link_cascade_peer(&h, flaky.clone());
+    (h, flaky, handler, q, cert)
+}
+
+fn own_configure_params(q: Hash) -> Vec<u8> {
+    to_ecf(&Value::Map(vec![
+        (text("controller_grants"), Value::Array(vec![])),
+        (text("trusts_quorum"), Value::Bytes(q.to_bytes().to_vec())),
+    ]))
+}
+
+/// ⛔ **Step 4 — `configure`'s record bind, and its cap mint, answer the
+/// store's failure, never `200` / `400`.** (1) The pipeline cannot read the
+/// binding `peer_config` replaces, so it refuses the bind: the synchronous
+/// `set` had no answer, and `configure` said `200` with no record bound. (2)
+/// The mint cannot list rule 1's index: a store failure inside the mint was
+/// `400 invalid_request`, the caller's fault.
+#[tokio::test]
+async fn step4_configure_answers_a_record_bind_and_a_mint_the_store_could_not_do() {
+    let pc_path = |h: &Harness| h.qualify(crate::paths::PATH_PEER_CONFIG);
+
+    let (h, flaky, handler, q, _) = flaky_d15();
+    flaky.arm(pc_path(&h));
+    let r = handler
+        .handle(&own_ctx(
+            &handler,
+            "configure",
+            Some(&pc_path(&h)),
+            own_configure_params(q),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        status_code(&r),
+        (500, "storage_error".to_string()),
+        "a record bind that did not commit was answered as configured"
+    );
+    assert_eq!(flaky.get(&pc_path(&h)), None, "nothing is bound");
+
+    let (h, flaky, handler, q, _) = flaky_d15();
+    flaky.arm(h.qualify("system/identity/granted-controller-caps/"));
+    let r = handler
+        .handle(&own_ctx(
+            &handler,
+            "configure",
+            Some(&pc_path(&h)),
+            own_configure_params(q),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        status_code(&r),
+        (500, "storage_error".to_string()),
+        "a mint the store could not do was answered as the caller's invalid request"
+    );
+}
+
+/// ⛔ **Step 4 — `publish_attestation` reads where the cert is bound with a
+/// read that fails, and binds with a write that reports.** (1) The internal
+/// binding cannot be read: *bound nowhere* would bind the public path and
+/// leave the internal one, a copy where the op is a move. (2) The public bind
+/// does not commit: `200` with the cert still only at its old tier.
+#[tokio::test]
+async fn step4_publish_answers_a_read_and_a_bind_the_store_could_not_do() {
+    let setup = || {
+        let (mut h, flaky, handler, _, _) = flaky_d15();
+        let cert = h.add_identity_cert("ctrl", "agent", "agent", "internal", &["ctrl"], None);
+        (h, flaky, handler, cert)
+    };
+    let publish = |h: &Harness, handler: &IdentityHandler, cert: Hash| {
+        let params = to_ecf(&Value::Map(vec![
+            (
+                text("attestation_hash"),
+                Value::Bytes(cert.to_bytes().to_vec()),
+            ),
+            (text("new_mode"), text("public")),
+        ]));
+        build_ctx_as_caller(h, handler, "publish_attestation", None, params)
+    };
+
+    let (h, flaky, handler, cert) = setup();
+    let internal = h.qualify(&path_internal_cert(&cert));
+    flaky.arm(internal.clone());
+    let r = handler.handle(&publish(&h, &handler, cert)).await.unwrap();
+    assert_eq!(
+        status_code(&r),
+        (500, "storage_error".to_string()),
+        "an unreadable current binding was read as bound nowhere"
+    );
+    assert_eq!(flaky.get(&h.qualify(&path_public_cert(&cert))), None);
+    assert_eq!(flaky.get(&internal), Some(cert), "nothing moved");
+
+    let (h, flaky, handler, cert) = setup();
+    let public = h.qualify(&path_public_cert(&cert));
+    flaky.arm(public.clone());
+    let r = handler.handle(&publish(&h, &handler, cert)).await.unwrap();
+    assert_eq!(
+        status_code(&r),
+        (500, "storage_error".to_string()),
+        "a bind that did not commit was answered as a move"
+    );
+    assert_eq!(flaky.get(&public), None);
+    assert_eq!(
+        flaky.get(&h.qualify(&path_internal_cert(&cert))),
+        Some(cert),
+        "the old binding is untouched when the new one did not bind"
+    );
+}
+
+/// ⛔ **Step 4 — a local create binds through the handler's pipeline, and a
+/// bind that did not commit is `500`, nothing indexed as created.**
+#[tokio::test]
+async fn step4_a_local_create_whose_bind_does_not_commit_is_a_storage_error() {
+    let (h, flaky, handler, _, _) = flaky_d15();
+    let (ctrl, agent) = (h.peer("ctrl"), h.peer("agent"));
+    let props = vec![
+        (text("function"), text("agent")),
+        (text("kind"), text(KIND_IDENTITY_CERT)),
+        (text("mode"), text("internal")),
+    ];
+    let hash = AttestationData {
+        attesting: ctrl,
+        attested: agent,
+        properties: props.clone(),
+        supersedes: None,
+        not_before: None,
+        expires_at: None,
+    }
+    .to_entity()
+    .unwrap()
+    .content_hash;
+    flaky.arm(h.qualify("system/identity/internal/"));
+    let params = to_ecf(&Value::Map(vec![
+        (text("attested"), Value::Bytes(agent.to_bytes().to_vec())),
+        (text("attesting"), Value::Bytes(ctrl.to_bytes().to_vec())),
+        (text("properties"), Value::Map(props)),
+    ]));
+    let mut ctx = build_ctx_as_caller(&h, &handler, "create_attestation", None, params);
+    ctx.included.extend(h.carried(&hash, &["ctrl"]));
+    let r = handler.handle(&ctx).await.unwrap();
+    assert_eq!(
+        status_code(&r),
+        (500, "storage_error".to_string()),
+        "a bind that did not commit was answered as a created attestation"
+    );
+    assert_eq!(flaky.get(&h.qualify(&path_internal_cert(&hash))), None);
+    assert!(h.attestation_index.get(&hash).is_none(), "not indexed");
+}
+
+/// ⛔ **Step 4 item 1 — `revoke_attestation`'s §6.4 cascade, on the op's own
+/// road: an unreadable cap is `500 storage_error`, and every readable cap is
+/// marked.** Two records mint K1 and K1′ for ctrl; K1 is unreadable; Q
+/// revokes ctrl's controller cert. The op answered `200` with K1 unmarked.
+#[tokio::test]
+async fn step4_revoke_attestation_reports_a_cap_its_cascade_could_not_read() {
+    let (h, cold, q, cert) = cold_d15_fixture();
+    let handler = h.handler();
+    let (_, k1, _, k1b) = r79_two_records(&h, &handler, q).await;
+    cold.make_unreadable(k1);
+    let params = to_ecf(&Value::Map(vec![
+        (text("reason"), text("step 4")),
+        (text("target_hash"), Value::Bytes(cert.to_bytes().to_vec())),
+    ]));
+    let mut ctx = build_ctx_as_caller(&h, &handler, "revoke_attestation", None, params);
+    ctx.included
+        .extend(h.carried(&h.revocation_hash(q, cert, "step 4"), &["k1", "k2"]));
+    let r = handler.handle(&ctx).await.unwrap();
+    assert_eq!(
+        status_code(&r),
+        (500, "storage_error".to_string()),
+        "a cascade that could not read a cap was answered as a revocation done"
+    );
+    assert!(r79_marked(&h, k1b), "every readable cap is marked");
+}
+
+/// ⛔ **Step 4 — the keeper's AWAITED form keeps what the synchronous form
+/// keeps** (rule 2: one decision, two roads). The synced cert of
+/// `item_34_a_synced_identity_cert_verifies_with_nothing_carried`, bound by an
+/// awaited carrying write (`set_carrying_async`, the road `tree:merge` takes
+/// now): afterwards it verifies with nothing carried. Control: nothing
+/// carried → not valid.
+#[tokio::test]
+async fn step4_the_keepers_awaited_form_keeps_a_synced_certs_signatures() {
+    for carry in [true, false] {
+        let mut h = Harness::new();
+        h.add_peer("k1", 10);
+        h.add_peer("k2", 11);
+        let x = h.add_peer("x", 40);
+        let q = h.add_quorum(&["k1", "k2"], 2);
+        let mut props = vec![
+            (text("function"), text("controller")),
+            (text("kind"), text(KIND_IDENTITY_CERT)),
+            (text("mode"), text("public")),
+        ];
+        props.sort_by(|a, b| a.0.as_text().unwrap_or("").cmp(b.0.as_text().unwrap_or("")));
+        let cert = AttestationData {
+            attesting: q,
+            attested: x,
+            properties: props,
+            supersedes: None,
+            not_before: None,
+            expires_at: None,
+        };
+        let entity = cert.to_entity().unwrap();
+        let c = entity.content_hash;
+        h.content_store.put(entity).unwrap();
+        let carried = if carry {
+            carried_signatures(&h, &c, &["k1", "k2"])
+        } else {
+            HashMap::new()
+        };
+        let li = sync_dispatcher(&h);
+        let r = li
+            .set_carrying_async(
+                &h.qualify(&path_public_cert(&c)),
+                c,
+                Default::default(),
+                &carried,
+                &HashSet::from([c]),
+            )
+            .await;
+        assert!(r.binding_committed);
+        assert_eq!(
+            identity_verify_cert(&c, &cert, &h.ictx()).is_ok(),
+            carry,
+            "carried = {carry}: the awaited keeper keeps the carried signatures"
+        );
+    }
+}
+
+/// ⛔ **Step 4 — the arrival pass's AWAITED form judges as the synchronous one
+/// does** (one decision, two roads): an awaited merge
+/// (`merge_committed_async`, the road `tree:merge` takes) unbinds the
+/// unverified agent cert of
+/// `an_arrival_that_does_not_verify_is_unbound_and_one_that_does_stays` and
+/// keeps the signed one.
+#[tokio::test]
+async fn step4_the_arrival_pass_awaited_form_unbinds_what_does_not_verify() {
+    let (mut h, _, _, _) = d15_fixture();
+    let handler = Arc::new(h.handler());
+    let agent_cert = |h: &mut Harness, attested: Hash| {
+        let mut props = vec![
+            (text("function"), text("agent")),
+            (text("kind"), text(KIND_IDENTITY_CERT)),
+            (text("mode"), text("public")),
+        ];
+        props.sort_by(|a, b| a.0.as_text().unwrap_or("").cmp(b.0.as_text().unwrap_or("")));
+        let ctrl = h.peer("ctrl");
+        h.bind_attestation(AttestationData {
+            attesting: ctrl,
+            attested,
+            properties: props,
+            supersedes: None,
+            not_before: None,
+            expires_at: None,
+        })
+    };
+    let (a, z) = (h.peer("agent"), h.peer("z"));
+    let unsigned = agent_cert(&mut h, a);
+    let signed = agent_cert(&mut h, z);
+    h.sign_with(&signed, &["ctrl"]);
+    let (pu, ps) = (
+        h.qualify(&path_public_cert(&unsigned)),
+        h.qualify(&path_public_cert(&signed)),
+    );
+    arrival_dispatcher(&h, &handler)
+        .merge_committed_async(&[(pu.clone(), unsigned), (ps.clone(), signed)])
+        .await;
+    assert_eq!(
+        h.location_index.get(&pu),
+        None,
+        "unverified on arrival: unbound"
+    );
+    assert_eq!(
+        h.location_index.get(&ps),
+        Some(signed),
+        "control: stays bound"
+    );
+}
+
+/// ⛔ **Step 4 — the cascade's ANCHOR is `peer-config`, and one that cannot be
+/// read is `500`, never *no anchor*.** The anchor walk (`agent_anchor`) reads
+/// synchronously, where a failed read is no anchor: phase 1 then refused Q's
+/// retirement `400 attestation_not_verified` (the wrong cause, the caller's
+/// fault) and the cascade never ran, ctrl's cap live. The awaited road reads
+/// `peer-config` first, through a read that fails.
+#[tokio::test]
+async fn step4_a_peer_config_the_cascade_cannot_read_is_a_storage_error_not_no_anchor() {
+    let (mut h, cold, q, cert) = cold_d15_fixture();
+    let ctrl = h.peer("ctrl");
+    let handler = h.handler();
+    assert_eq!(configure_grantees(&h, &handler, q).await, vec![ctrl]);
+    let pc = h
+        .location_index
+        .get(&h.qualify(crate::paths::PATH_PEER_CONFIG))
+        .expect("fixture: configured");
+    cold.make_unreadable(pc);
+    let retirement = h.bind_signed(
+        lifecycle_event(KIND_IDENTITY_RETIREMENT, q, ctrl, cert, None, 0),
+        &["k1", "k2"],
+    );
+    assert_eq!(
+        process(&h, &handler, retirement).await,
+        (500, Some("storage_error".to_string())),
+        "an unreadable peer-config was read as no anchor, and the cascade skipped"
     );
 }

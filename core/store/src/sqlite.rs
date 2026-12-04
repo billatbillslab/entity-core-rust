@@ -211,6 +211,20 @@ pub struct SqliteLocationIndex {
     conn: Arc<Mutex<Connection>>,
 }
 
+/// ⛔ **A binding row whose hash does not decode stops the process** — the
+/// synchronous reads' half of *index reads are fail-stop* (PLAN-2026-11-18-a
+/// §0). `get` answered it `None` and `list` dropped the row, so every
+/// synchronous index read left under step 4's allow — a revocation view's
+/// `locate`, role's `is_excluded`, identity's cap effects — read a corrupt
+/// marker or exclusion as ABSENT and failed open (browser-rust K-60). The
+/// waiting reads (`lookup`, `scan`) answer it `Err`; a synchronous read has
+/// no error channel, so it does not answer.
+fn fail_stop_hash(path: &str, bytes: &[u8]) -> Hash {
+    Hash::from_bytes(bytes).unwrap_or_else(|e| {
+        panic!("sqlite location index: the binding at {path} holds an undecodable hash ({e}); a corrupt index is fail-stop")
+    })
+}
+
 impl LocationIndex for SqliteLocationIndex {
     fn set(&self, path: &str, hash: Hash) {
         // §5.4 (0.8.2.21) — the boundary guard. The second of the two call
@@ -241,18 +255,21 @@ impl LocationIndex for SqliteLocationIndex {
     }
 
     fn get(&self, path: &str) -> Option<Hash> {
-        let conn = self.conn.lock().unwrap();
-        conn.query_row(
-            "SELECT hash FROM locations WHERE path = ?1",
-            params![path],
-            |row| {
-                let bytes: Vec<u8> = row.get(0)?;
-                Ok(bytes)
-            },
-        )
-        .optional()
-        .expect("sqlite location get query failed")
-        .and_then(|bytes| Hash::from_bytes(&bytes).ok())
+        let bytes = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT hash FROM locations WHERE path = ?1",
+                params![path],
+                |row| {
+                    let bytes: Vec<u8> = row.get(0)?;
+                    Ok(bytes)
+                },
+            )
+            .optional()
+            .expect("sqlite location get query failed")
+        };
+        // Decoded once the lock is released (a fail-stop panic must not poison it).
+        bytes.map(|bytes| fail_stop_hash(path, &bytes))
     }
 
     fn has(&self, path: &str) -> bool {
@@ -285,7 +302,8 @@ impl LocationIndex for SqliteLocationIndex {
         if let Some(hash_bytes) = hash {
             conn.execute("DELETE FROM locations WHERE path = ?1", params![path])
                 .expect("sqlite location remove delete failed");
-            Hash::from_bytes(&hash_bytes).ok()
+            drop(conn);
+            Some(fail_stop_hash(path, &hash_bytes))
         } else {
             None
         }
@@ -392,66 +410,54 @@ impl LocationIndex for SqliteLocationIndex {
     }
 
     fn list(&self, prefix: &str) -> Vec<LocationEntry> {
-        let conn = self.conn.lock().unwrap();
-
-        if prefix.is_empty() {
-            // List all entries
-            let mut stmt = conn
-                .prepare("SELECT path, hash FROM locations ORDER BY path")
-                .expect("sqlite list prepare failed");
-            let entries = stmt
-                .query_map([], |row| {
-                    let path: String = row.get(0)?;
-                    let hash_bytes: Vec<u8> = row.get(1)?;
-                    Ok((path, hash_bytes))
-                })
-                .expect("sqlite list query failed")
-                .filter_map(|r| {
-                    let (path, hash_bytes) = r.ok()?;
-                    let hash = Hash::from_bytes(&hash_bytes).ok()?;
-                    Some(LocationEntry { path, hash })
-                })
-                .collect();
-            return entries;
-        }
-
-        let upper = prefix_upper_bound(prefix);
-        let Some(upper_str) = upper else {
-            // Every character is `char::MAX`: nothing sorts above the range.
-            let mut stmt = conn
-                .prepare("SELECT path, hash FROM locations WHERE path >= ?1 ORDER BY path")
-                .expect("sqlite list prepare failed");
-            return stmt
-                .query_map(params![prefix], |row| {
-                    let path: String = row.get(0)?;
-                    let hash_bytes: Vec<u8> = row.get(1)?;
-                    Ok((path, hash_bytes))
-                })
-                .expect("sqlite list query failed")
-                .filter_map(|r| {
-                    let (path, hash_bytes) = r.ok()?;
-                    let hash = Hash::from_bytes(&hash_bytes).ok()?;
-                    Some(LocationEntry { path, hash })
-                })
-                .collect();
+        let read = |stmt: &mut rusqlite::Statement<'_>, args: &[&dyn rusqlite::ToSql]| {
+            stmt.query_map(args, |row| {
+                let path: String = row.get(0)?;
+                let hash_bytes: Vec<u8> = row.get(1)?;
+                Ok((path, hash_bytes))
+            })
+            .expect("sqlite list query failed")
+            .map(|r| r.expect("sqlite list row read failed"))
+            .collect::<Vec<(String, Vec<u8>)>>()
         };
-        let mut stmt = conn
-            .prepare(
-                "SELECT path, hash FROM locations WHERE path >= ?1 AND path < ?2 ORDER BY path",
-            )
-            .expect("sqlite list prepare failed");
-        stmt.query_map(params![prefix, upper_str], |row| {
-            let path: String = row.get(0)?;
-            let hash_bytes: Vec<u8> = row.get(1)?;
-            Ok((path, hash_bytes))
-        })
-        .expect("sqlite list query failed")
-        .filter_map(|r| {
-            let (path, hash_bytes) = r.ok()?;
-            let hash = Hash::from_bytes(&hash_bytes).ok()?;
-            Some(LocationEntry { path, hash })
-        })
-        .collect()
+        let rows = {
+            let conn = self.conn.lock().unwrap();
+            if prefix.is_empty() {
+                // List all entries
+                let mut stmt = conn
+                    .prepare("SELECT path, hash FROM locations ORDER BY path")
+                    .expect("sqlite list prepare failed");
+                read(&mut stmt, &[])
+            } else {
+                match prefix_upper_bound(prefix) {
+                    // Every character is `char::MAX`: nothing sorts above the range.
+                    None => {
+                        let mut stmt = conn
+                            .prepare(
+                                "SELECT path, hash FROM locations WHERE path >= ?1 ORDER BY path",
+                            )
+                            .expect("sqlite list prepare failed");
+                        read(&mut stmt, &[&prefix])
+                    }
+                    Some(upper_str) => {
+                        let mut stmt = conn
+                            .prepare(
+                                "SELECT path, hash FROM locations WHERE path >= ?1 AND path < ?2 ORDER BY path",
+                            )
+                            .expect("sqlite list prepare failed");
+                        read(&mut stmt, &[&prefix, &upper_str])
+                    }
+                }
+            }
+        };
+        // Decoded once the connection lock is released: a fail-stop panic must
+        // not poison it.
+        rows.into_iter()
+            .map(|(path, bytes)| {
+                let hash = fail_stop_hash(&path, &bytes);
+                LocationEntry { path, hash }
+            })
+            .collect()
     }
 
     /// ⛔ **A failed read or an undecodable record is `Err`** — the sync
@@ -801,7 +807,7 @@ mod tests {
     /// sync `get` answered it as unbound (absence for an error), which is why
     /// the waiting forms do not go through it.
     #[test]
-    fn an_undecodable_index_record_is_an_error_not_an_unbound_path() {
+    fn an_undecodable_index_record_is_an_error_or_a_stop_never_an_unbound_path() {
         fn now<T>(mut f: crate::IndexFuture<'_, T>) -> crate::IndexResult<T> {
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             match f.as_mut().poll(&mut cx) {
@@ -819,11 +825,15 @@ mod tests {
                 params!["a/bad", &[0u8, 1, 2][..]],
             )
             .unwrap();
-        assert_eq!(
-            li.get("a/bad"),
-            None,
-            "CONTROL: the sync read answers it as unbound"
+        // ⛔ The sync read does not answer it as unbound (K-60): it stops,
+        // and leaves the connection usable for the reads that can say `Err`.
+        let sync_get = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| li.get("a/bad")));
+        assert!(
+            sync_get.is_err(),
+            "an undecodable binding is fail-stop, never unbound"
         );
+        let sync_list = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| li.list("a/")));
+        assert!(sync_list.is_err(), "and a listing never drops it");
         assert!(now(li.lookup("a/bad")).is_err());
         assert!(now(li.probe("a/bad")).is_err());
         assert!(now(li.scan("a/", None, 10)).is_err());

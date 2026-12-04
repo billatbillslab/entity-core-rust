@@ -2529,6 +2529,20 @@ pub(crate) async fn build_connection_grant_response(
         }
         None => false,
     };
+    // -K §4.2's *its issuance record is held*, read before the reuse decision
+    // like the marker: a record that could not be read is `500`, never *not
+    // held* (which would mint fresh over a failed read).
+    let minted_cap_recorded = match minted_cap.as_ref() {
+        Some(cap_entity) => {
+            entity_handler::holds_issuance_record_async(
+                shared.peer_id.as_str(),
+                &cap_entity.content_hash,
+                shared.location_index.as_ref(),
+            )
+            .await?
+        }
+        None => false,
+    };
     let reused_cap_entity = minted_cap.and_then(|cap_entity| {
         if !cap_is_live(&cap_entity, now_ms) {
             return None;
@@ -2597,11 +2611,7 @@ pub(crate) async fn build_connection_grant_response(
         // is unexpired, unrevoked, its issuance record is held (§5.1), …"* — a
         // token minted before the record existed, or whose record was dropped,
         // is never handed back: it would be refused the moment it was used.
-        if !entity_handler::holds_issuance_record(
-            shared.peer_id.as_str(),
-            &cap_entity.content_hash,
-            shared.location_index.as_ref(),
-        ) {
+        if !minted_cap_recorded {
             tracing::debug!(
                 token = %cap_entity.content_hash,
                 "the minted token this session would reuse has no issuance record; minting fresh"
@@ -2661,13 +2671,16 @@ pub(crate) async fn build_connection_grant_response(
         // rev 10 made a named key's token non-expiring, so the step must handle
         // `None` rather than assuming the field is there (go hit this).
         for _ in 0..8 {
+            // ⛔ A marker that could not be read is `500`, never *not revoked*:
+            // handing out a token a marker may name is the defect this loop
+            // exists for.
             let revoked = shared
                 .location_index
-                .get(&entity_hash::revocation_marker_path(
+                .probe(&entity_hash::revocation_marker_path(
                     shared.peer_id.as_str(),
                     &cap_entity.content_hash,
                 ))
-                .is_some();
+                .await?;
             if !revoked {
                 break;
             }
@@ -2682,12 +2695,13 @@ pub(crate) async fn build_connection_grant_response(
         // the token in the content store too, so future session-entity hits
         // resolve. **A record that does not land fails the handshake**: no
         // token is delivered (`500 storage_error` / `507 storage_full`).
-        entity_handler::record_issuance(
+        entity_handler::record_issuance_async(
             shared.peer_id.as_str(),
             &cap_entity,
             shared.content_store.as_ref(),
-            shared.location_index.as_ref(),
-        )?;
+            shared.pipeline.as_ref(),
+        )
+        .await?;
         // Build the minted-cap reference (root cap ⇒ chain length 1).
         let minted_ref = crate::session_entity::CapabilityRef {
             hash: cap_entity.content_hash,
@@ -2707,12 +2721,23 @@ pub(crate) async fn build_connection_grant_response(
                 None,
             ),
         };
-        if let Err(e) = shared.tree.put(&session_path, session_to_write.to_entity()) {
-            tracing::warn!(
+        match shared
+            .tree
+            .put_async(&session_path, session_to_write.to_entity())
+            .await
+        {
+            Ok((_, entity_store::WriteOutcome::Committed)) => {}
+            Ok((_, entity_store::WriteOutcome::Halted(cascade))) => tracing::warn!(
+                path = %session_path,
+                halted = ?cascade.consumers_halted.iter().chain(&cascade.consumers_errored)
+                    .map(|h| h.consumer_name.as_str()).collect::<Vec<_>>(),
+                "R6: the session entity is bound, and a consumer halted"
+            ),
+            Err(e) => tracing::warn!(
                 path = %session_path,
                 error = %e,
                 "R6: tree.put(session_entity) failed; next handshake will remint"
-            );
+            ),
         }
         cap_entity
     };
@@ -2774,13 +2799,15 @@ pub(crate) async fn build_connection_grant_response(
         cap_entity.content_hash,
         cap_expiry,
     );
-    if let Err(refusal) = entity_handler::keep_with_identity(
+    if let Err(refusal) = entity_handler::keep_with_identity_async(
         &cap_sig_entity,
         &local_identity,
         shared.content_store.as_ref(),
-        shared.location_index.as_ref(),
+        shared.pipeline.as_ref(),
         &shared.retentions,
-    ) {
+    )
+    .await
+    {
         tracing::warn!(error = %refusal.message(), "connection grant signature was not kept");
     }
 
@@ -3700,8 +3727,8 @@ async fn dispatch_request_unsaved(
     // on its own.
     let sig_store = store.clone();
     let sig_index = li.clone();
-    // step 4: a synchronous callback of `entity_protocol`'s verification walk
-    // (`with_signature_lookup`); its reads wait when that walk can. A pointer
+    // step 5: a synchronous callback of `entity_protocol`'s verification walk
+    // (`with_signature_lookup`); they stay synchronous until that walk can wait. A pointer
     // it cannot read counts no signature, so M4 refuses (never admits).
     #[allow(clippy::disallowed_methods)]
     let signature_from_pointer = move |target: &entity_hash::Hash,
@@ -4234,7 +4261,8 @@ async fn dispatch_request_unsaved(
             &verified.author_hash,
             handler_path,
             "capability does not grant access to this handler",
-        );
+        )
+        .await;
     }
     let params = extract_params_entity(&envelope.root);
 
@@ -4362,7 +4390,8 @@ async fn dispatch_request_unsaved(
             &verified.author_hash,
             handler_path,
             "capability does not grant permission for this operation",
-        );
+        )
+        .await;
     }
 
     // ⛔ **STEPS 3 and 4 OF §5.2'S ORDER, here and nowhere else `[MUST]`**
@@ -5286,14 +5315,22 @@ async fn process_async_delivery(
             local_pid.as_str(),
             remote_hex
         );
-        let transport_entries = shared.location_index.list(&transport_prefix);
-        tracing::debug!(
-            request_id = %original_request_id,
-            remote_peer = %remote_peer_id,
-            transport_entries = transport_entries.len(),
-            transport_paths = ?transport_entries.iter().map(|e| &e.path).collect::<Vec<_>>(),
-            "async delivery: resolving transport address"
-        );
+        // A diagnostic only: what `get_or_connect` resolves from is its own read.
+        match entity_store::scan_all(shared.location_index.as_ref(), &transport_prefix).await {
+            Ok(transport_entries) => tracing::debug!(
+                request_id = %original_request_id,
+                remote_peer = %remote_peer_id,
+                transport_entries = transport_entries.len(),
+                transport_paths = ?transport_entries.iter().map(|e| &e.path).collect::<Vec<_>>(),
+                "async delivery: resolving transport address"
+            ),
+            Err(e) => tracing::debug!(
+                request_id = %original_request_id,
+                remote_peer = %remote_peer_id,
+                error = %e,
+                "async delivery: the transport entries could not be listed"
+            ),
+        }
 
         let conn: std::sync::Arc<dyn crate::remote::RemoteEndpoint> =
             match crate::remote::get_or_connect(
@@ -5618,7 +5655,9 @@ async fn dispatch_tree_only_handler(
         "entity-native dispatch"
     );
 
-    entity_compute::dispatch_entity_native(
+    // ⛔ The awaited form (K-59): this caller is async, and the synchronous
+    // dispatch read an unreadable expression body as absent.
+    entity_compute::dispatch_entity_native_async(
         &expression_path,
         grant,
         shared.content_store.clone(),
@@ -5627,6 +5666,7 @@ async fn dispatch_tree_only_handler(
         ctx,
         output_type.as_deref(),
     )
+    .await
 }
 
 /// Look up `operations[op].output_type` on the handler's interface entity.
@@ -5828,9 +5868,9 @@ impl GrantRefusal {
 /// code the wire boundary's `verify_request` gives for the same capability
 /// (`capability_expired`, `capability_not_yet_valid`, `capability_revoked`,
 /// else `capability_denied`) — the code selects the arming principal's remedy.
-// step 4: the chain is collected and verified by `entity_protocol`'s
+// step 5: the chain is collected and verified by `entity_protocol`'s
 // synchronous walks (`collect_authority_chain`, `verify_capability_chain`),
-// which read through the callbacks below; they wait when those walks can. A
+// which read through the callbacks below; they stay synchronous until those walks can wait. A
 // link or pointer they cannot read fails the verification (refuses).
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn standing_principal_verifies(
@@ -5936,7 +5976,7 @@ pub(crate) fn standing_principal_verifies(
 /// validation — is a bound that **cannot be read**, and the caller refuses on
 /// it; it is never "no ceiling".
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn dispatch_serve_bound(
+pub(crate) async fn dispatch_serve_bound(
     bare_pattern: &str,
     registry: &entity_handler::HandlerRegistry,
     content_store: &dyn entity_store::ContentStore,
@@ -5945,14 +5985,21 @@ pub(crate) fn dispatch_serve_bound(
     local_identity_hash: entity_hash::Hash,
     local_key_type: entity_crypto::KeyType,
     local_pubkey: &[u8],
-) -> Option<entity_capability::ServeBound> {
-    let resolved = entity_handler::resolve_handler(
+) -> Result<Option<entity_capability::ServeBound>, entity_store::StoreError> {
+    // ⛔ K-59: through the reads that fail. An unreadable manifest read as
+    // absent resolved the compiled handler alone, and the bound became its
+    // compiled `max_scope` rather than the operator's manifest.
+    let Some(resolved) = entity_handler::load_resolved_handler(
         &format!("/{local_pid}/{bare_pattern}"),
         content_store,
         location_index,
         registry,
-    )?;
-    let (grant, _, _) = read_local_handler_grant(
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let (grant, _, _) = load_local_handler_grant(
         bare_pattern,
         location_index,
         content_store,
@@ -5960,12 +6007,15 @@ pub(crate) fn dispatch_serve_bound(
         local_identity_hash,
         local_key_type,
         local_pubkey,
-    );
-    Some(entity_capability::ServeBound::from_manifest_or_declared(
-        resolved.manifest.as_ref(),
-        resolved.handler.as_ref().and_then(|h| h.max_scope()),
-        &grant?,
-    ))
+    )
+    .await?;
+    Ok(grant.map(|grant| {
+        entity_capability::ServeBound::from_manifest_or_declared(
+            resolved.manifest.as_ref(),
+            resolved.handler.as_ref().and_then(|h| h.max_scope()),
+            &grant,
+        )
+    }))
 }
 
 /// What [`judge_local_handler_grant`] decides on, read before it runs: the
@@ -6035,49 +6085,6 @@ async fn load_local_handler_grant(
         local_key_type,
         local_pubkey,
     ))
-}
-
-/// [`load_local_handler_grant`] for [`dispatch_serve_bound`], which runs in the
-/// synchronous `TreeServeBound` callback (`pub`): the same reads, the same
-/// judge.
-// step 4: `signature_handler::TreeServeBound` is a synchronous `pub` callback
-// type; its reads wait when it can. A read that fails here is *no grant*, and
-// `dispatch_serve_bound` then answers no bound (the keep is refused).
-#[allow(clippy::disallowed_methods)]
-fn read_local_handler_grant(
-    bare_pattern: &str,
-    location_index: &dyn entity_store::LocationIndex,
-    content_store: &dyn entity_store::ContentStore,
-    local_pid: &str,
-    local_identity_hash: entity_hash::Hash,
-    local_key_type: entity_crypto::KeyType,
-    local_pubkey: &[u8],
-) -> (
-    Option<entity_capability::CapabilityToken>,
-    Option<entity_hash::Hash>,
-    GrantRefusal,
-) {
-    let grant_path = handler_grant_path(local_pid, bare_pattern);
-    let mut reads = GrantReads::default();
-    if let Some(cap_hash) = location_index.get(&grant_path) {
-        reads.cap_hash = Some(cap_hash);
-        reads.cap_entity = content_store.get(&cap_hash);
-        reads.sig_hash =
-            location_index.get(&entity_hash::invariant_signature_path(local_pid, &cap_hash));
-        reads.sig_entity = reads.sig_hash.and_then(|h| content_store.get(&h));
-        reads.minted_under =
-            grant_minted_under(reads.cap_entity.as_ref()).and_then(|p| content_store.get(&p));
-    }
-    judge_local_handler_grant(
-        &grant_path,
-        reads,
-        location_index,
-        content_store,
-        local_pid,
-        local_identity_hash,
-        local_key_type,
-        local_pubkey,
-    )
 }
 
 /// §6.8's check ladder over a handler grant already read ([`GrantReads`]).
@@ -6610,8 +6617,8 @@ fn presented_credential_relaxes_peers(
     // local store — so a chain that will travel with the EXECUTE is a chain that
     // verifies here.
     //
-    // step 4: a synchronous callback of `entity_protocol::collect_chain_bundle`;
-    // its reads wait when that walk can. A link it cannot read fails the
+    // step 5: a synchronous callback of `entity_protocol::collect_chain_bundle`;
+    // they stay synchronous until that walk can wait. A link it cannot read fails the
     // bundle, so the credential relaxes nothing (the gate refuses).
     #[allow(clippy::disallowed_methods)]
     let resolve = |h: &entity_hash::Hash| -> Option<entity_entity::Entity> {
@@ -6623,6 +6630,10 @@ fn presented_credential_relaxes_peers(
             .cloned()
             .or_else(|| shared.content_store.get(h))
     };
+    // step 5: the pointer half of the same synchronous walk callback. A
+    // signature pointer it cannot read is a missing signature, so the bundle
+    // fails and the credential relaxes nothing (fail-closed).
+    #[allow(clippy::disallowed_methods)]
     let mut bundle =
         match entity_protocol::collect_chain_bundle(&cap_entity.content_hash, resolve, |p| {
             shared.location_index.get(p)
@@ -6893,9 +6904,9 @@ pub fn make_execute_fn(
                     // control that proves the fail-closed still bites
                     // (`unresolvable_granter_identity_still_fails_the_bundle`).
                     // Both refusals happen before the dial either way.
-                    // step 4: a synchronous callback of
-                    // `entity_protocol::collect_chain_bundle`; its reads wait
-                    // when that walk can. A link it cannot read is §4.3's
+                    // step 5: a synchronous callback of
+                    // `entity_protocol::collect_chain_bundle`; they stay
+                    // synchronous until that walk can wait. A link it cannot read is §4.3's
                     // `chain_unreachable` below (refused, nothing sent).
                     #[allow(clippy::disallowed_methods)]
                     let resolve_chain = |h: &entity_hash::Hash| -> Option<entity_entity::Entity> {
@@ -6909,6 +6920,10 @@ pub fn make_execute_fn(
                             .cloned()
                             .or_else(|| shared.content_store.get(h))
                     };
+                    // step 5: the pointer half of the same synchronous walk
+                    // callback; a signature pointer it cannot read fails the
+                    // bundle (`chain_unreachable`, nothing sent).
+                    #[allow(clippy::disallowed_methods)]
                     let (dispatch_cap, mut chain_bundle) = match opts.capability.as_ref() {
                         Some(cap) => match entity_protocol::collect_chain_bundle(
                             &cap.content_hash,
@@ -7216,15 +7231,17 @@ pub fn make_execute_fn(
                             entity_hash::Hash,
                             entity_entity::Entity,
                         > = resp.included.iter().map(|(h, e)| (*h, e.clone())).collect();
-                        if let Err(e) = crate::ingest::ingest_envelope_signatures(
+                        if let Err(e) = crate::ingest::ingest_envelope_signatures_async(
                             // 0.8.3.18 reaches the response carrier too — "the
                             // request's, or the response's".
                             Some(resp.root_content_hash),
                             &ingest_set,
                             shared.content_store.as_ref(),
-                            shared.location_index.as_ref(),
+                            shared.pipeline.as_ref(),
                             &shared.retentions,
-                        ) {
+                        )
+                        .await
+                        {
                             tracing::warn!(
                                 remote_peer = %remote_peer_id,
                                 error = %e,
@@ -8160,7 +8177,7 @@ pub struct DeliverySpec {
 /// variant chain-error marker on the way out when this is a chain dispatch.
 /// Returns the response envelope; the marker hash (when bound) rides on
 /// `ErrorData.rejected_marker` per v1.20 §3.10.4.
-fn build_capability_denied_response(
+async fn build_capability_denied_response(
     shared: &PeerShared,
     envelope: &Envelope,
     request_id: &str,
@@ -8169,7 +8186,7 @@ fn build_capability_denied_response(
     message: &str,
 ) -> Envelope {
     let marker_hash =
-        try_bind_rejected_marker(shared, envelope, request_id, author_hash, handler_path);
+        try_bind_rejected_marker(shared, envelope, request_id, author_hash, handler_path).await;
     entity_protocol::build_error_response_with_marker(
         request_id,
         STATUS_FORBIDDEN,
@@ -8194,7 +8211,7 @@ fn build_capability_denied_response(
 /// `network`, which is what pulls the reactive stack in, already implies
 /// `continuation`. A `--no-default-features` peer that dispatches chains and
 /// denies caps is the exposed configuration.
-pub(crate) fn maybe_collect_chain_error_markers(shared: &PeerShared) {
+pub(crate) async fn maybe_collect_chain_error_markers(shared: &PeerShared) {
     #[cfg(feature = "continuation")]
     {
         use std::sync::atomic::Ordering;
@@ -8219,19 +8236,39 @@ pub(crate) fn maybe_collect_chain_error_markers(shared: &PeerShared) {
             return; // another dispatch took this window
         }
 
-        let retention = entity_continuation::retention_from_config(
-            &shared.content_store,
-            &shared.location_index,
+        // ⛔ An unreadable retention config skips the sweep (step 4): read as
+        // absent it fell back to the 24 h default, and an operator's `0` (keep
+        // forever) was collected.
+        let retention = match entity_continuation::retention_from_config_async(
+            shared.content_store.as_ref(),
+            shared.location_index.as_ref(),
             shared.peer_id.as_str(),
         )
-        .unwrap_or(entity_continuation::DEFAULT_MARKER_RETENTION_MS);
-        let collected = entity_continuation::collect_expired_markers(
-            &shared.content_store,
-            &shared.location_index,
+        .await
+        {
+            Ok(configured) => {
+                configured.unwrap_or(entity_continuation::DEFAULT_MARKER_RETENTION_MS)
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "chain-error marker sweep skipped: its retention config could not be read");
+                return;
+            }
+        };
+        let collected = match entity_continuation::collect_expired_markers_async(
+            shared.content_store.as_ref(),
+            shared.pipeline.as_ref(),
             shared.peer_id.as_str(),
             retention,
             now_ms,
-        );
+        )
+        .await
+        {
+            Ok(collected) => collected,
+            Err(e) => {
+                tracing::error!(error = %e, "chain-error marker sweep stopped on a store failure");
+                0
+            }
+        };
         if collected > 0 {
             tracing::debug!(
                 collected,
@@ -8248,7 +8285,7 @@ pub(crate) fn maybe_collect_chain_error_markers(shared: &PeerShared) {
 /// dispatch. Returns `None` when the EXECUTE doesn't carry a `chain_id`
 /// (per §3.10.3 scope — ordinary 403s have no marker) or when the bind
 /// itself fails (logged via `tracing::warn!` per §3.10.8).
-fn try_bind_rejected_marker(
+async fn try_bind_rejected_marker(
     shared: &PeerShared,
     envelope: &Envelope,
     request_id: &str,
@@ -8269,7 +8306,7 @@ fn try_bind_rejected_marker(
     // continuation *advance*, and the peer this matters most for is one being
     // hammered with denied chain dispatches — caller-driven, unbounded, and
     // quite possibly never advancing a continuation of its own.
-    maybe_collect_chain_error_markers(shared);
+    maybe_collect_chain_error_markers(shared).await;
     // §3.10.6 timestamp-capture discipline: captured at failure-origination
     // (here — the dispatcher's cap-rejection IS the failure observation).
     let timestamp = web_time::SystemTime::now()
@@ -8341,7 +8378,16 @@ fn try_bind_rejected_marker(
     );
     match shared.content_store.put(entity) {
         Ok(h) => {
-            shared.location_index.set(&marker_path, h);
+            let cascade = shared
+                .pipeline
+                .set_async(&marker_path, h, entity_store::ExecutionContext::default())
+                .await;
+            if !cascade.binding_committed {
+                // §3.10.8 bind failure visibility: a marker that did not bind
+                // is not named in the response.
+                tracing::warn!(path = %marker_path, "WB-27: rejected-marker bind REFUSED");
+                return None;
+            }
             Some(marker_hash)
         }
         Err(e) => {
@@ -8576,8 +8622,17 @@ async fn lookup_capability_policy(
         // canonical hex form. Idempotent + self-healing — concurrent
         // handshakes race to the same end state.
         if let Some(h) = shared.location_index.lookup(&by_b58).await? {
-            shared.location_index.set(&by_hex, h);
-            shared.location_index.remove(&by_b58);
+            // Self-healing: a rebind that did not land leaves the Base58 entry
+            // in place and is retried on the next handshake, so its cascades
+            // are not this lookup's answer.
+            let _ = shared
+                .pipeline
+                .set_async(&by_hex, h, entity_store::ExecutionContext::default())
+                .await;
+            let _ = shared
+                .pipeline
+                .remove_async(&by_b58, entity_store::ExecutionContext::default())
+                .await;
             tracing::debug!(
                 from = %by_b58,
                 to = %by_hex,
@@ -9270,7 +9325,8 @@ mod marker_injection_tests {
             hostile, // request_id -> {step_index}
             &author,
             "system/capability",
-        );
+        )
+        .await;
         assert!(bound.is_some(), "a chain dispatch's 403 MUST bind a marker");
 
         let sink = format!("/{}/system/runtime/chain-errors/", local_pid);
@@ -9701,6 +9757,8 @@ mod revision_15_and_b_c9_tests {
 
 #[cfg(test)]
 mod connect_renew_tests {
+    // Rows build fixtures with the synchronous writes until step 5 deletes them
+    #![allow(clippy::disallowed_methods)]
     use super::*;
 
     /// A peer that serves, plus the authenticated session of a remote that

@@ -25,7 +25,7 @@ use entity_ecf::Value;
 use entity_handler::{
     Handler, HandlerContext, HandlerError, HandlerResult, STATUS_BAD_REQUEST, STATUS_NOT_SUPPORTED,
 };
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::{ContentStore, EmitContext, LocationIndex, WritePipeline};
 
 use crate::backend::{AnnounceParams, DiscoveryBackend, Observation};
 use crate::data::{CandidateData, ScanResult};
@@ -36,13 +36,18 @@ use crate::{candidate_path, DEFAULT_SCAN_CEILING};
 pub struct DiscoveryHandler {
     content_store: Arc<dyn ContentStore>,
     location_index: Arc<dyn LocationIndex>,
+    /// The write pipeline this handler binds through ([`Self::with_pipeline`]).
+    /// `None` only for a handler built with [`Self::new`] alone, which writes
+    /// through the synchronous write until step 5 deletes it.
+    pipeline: Option<Arc<dyn WritePipeline>>,
     peer_id: String,
     qualified_pattern: String,
     backends: HashMap<String, Arc<dyn DiscoveryBackend>>,
     scan_ceiling: usize,
     /// §3.0.1's session-local index: backend → observation key → what is
     /// bound for it. `last_seen` lives here, never in the immutable entity.
-    live: std::sync::Mutex<HashMap<String, HashMap<String, LiveCandidate>>>,
+    /// An async mutex: a scan holds it across the candidate writes it awaits.
+    live: tokio::sync::Mutex<HashMap<String, HashMap<String, LiveCandidate>>>,
     grace_window_ms: i64,
 }
 
@@ -90,11 +95,12 @@ impl DiscoveryHandler {
         Self {
             content_store,
             location_index,
+            pipeline: None,
             peer_id: local_peer_id,
             qualified_pattern,
             backends,
             scan_ceiling: DEFAULT_SCAN_CEILING,
-            live: std::sync::Mutex::new(HashMap::new()),
+            live: tokio::sync::Mutex::new(HashMap::new()),
             grace_window_ms: DEFAULT_GRACE_WINDOW_MS,
         }
     }
@@ -105,23 +111,99 @@ impl DiscoveryHandler {
         self
     }
 
+    /// ⭐ Write through the awaited write pipeline (PLAN-2026-11-18-a step 4):
+    /// a candidate whose binding does not land answers the refusal's own pair,
+    /// never a scan result naming it. The pipeline is also the index this
+    /// handler reads.
+    pub fn with_pipeline(mut self, pipeline: Arc<dyn WritePipeline>) -> Self {
+        self.location_index = pipeline.clone();
+        self.pipeline = Some(pipeline);
+        self
+    }
+
+    /// Bind `path` → `hash`: `Err(refusal)` when the write did not land. A
+    /// halt (committed, a consumer stopped the chain) answers as before.
+    async fn bind(&self, path: &str, hash: entity_hash::Hash) -> Result<(), HandlerResult> {
+        match &self.pipeline {
+            Some(pipeline) => {
+                let cascade = pipeline.set_async(path, hash, EmitContext::default()).await;
+                match entity_handler::write_refusal_result(&cascade, "discovery: the candidate") {
+                    Some(refused) => Err(refused),
+                    None => Ok(()),
+                }
+            }
+            None => {
+                self.bind_unwired(path, hash);
+                Ok(())
+            }
+        }
+    }
+
+    // step 5 deletes: a handler built without `with_pipeline` binds through
+    // the synchronous write, which reports nothing.
+    #[allow(clippy::disallowed_methods)]
+    fn bind_unwired(&self, path: &str, hash: entity_hash::Hash) {
+        self.location_index.set(path, hash);
+    }
+
+    /// Unbind `path` if it still binds `hash`. `false` when that could not be
+    /// established or the removal was refused: the caller keeps what it would
+    /// have dropped, so a later pass retries.
+    async fn unbind_if_still(&self, path: &str, hash: entity_hash::Hash) -> bool {
+        // ⛔ An index that cannot be read is not "no longer bound here".
+        match self.location_index.lookup(path).await {
+            Ok(Some(bound)) if bound == hash => {}
+            Ok(_) => return true,
+            Err(e) => {
+                tracing::warn!(path = %path, error = %e, "discovery: reap could not read the binding; kept for the next pass");
+                return false;
+            }
+        }
+        match &self.pipeline {
+            Some(pipeline) => {
+                let (_, cascade) = pipeline.remove_async(path, EmitContext::default()).await;
+                if !cascade.binding_committed {
+                    tracing::warn!(path = %path, "discovery: reap's unbind was refused; kept for the next pass");
+                }
+                cascade.binding_committed
+            }
+            None => {
+                self.unbind_unwired(path);
+                true
+            }
+        }
+    }
+
+    // step 5 deletes: as `bind_unwired`, for the reap.
+    #[allow(clippy::disallowed_methods)]
+    fn unbind_unwired(&self, path: &str) {
+        self.location_index.remove(path);
+    }
+
     /// §3.0.1 rule 2: reap every keyed candidate of `backend` not seen for
     /// longer than `grace_window` — its binding, if it still names what this
-    /// index bound there. Historical entities stay in the store (§7).
-    fn reap_aged(&self, backend: &str, now: i64) {
-        let mut live = self.live.lock().unwrap();
+    /// index bound there. Historical entities stay in the store (§7). A
+    /// candidate whose unbind could not be done stays in the session index,
+    /// so the next scan reaps it rather than leaving it bound forever.
+    async fn reap_aged(&self, backend: &str, now: i64) {
+        let mut live = self.live.lock().await;
         let Some(by_key) = live.get_mut(backend) else {
             return;
         };
-        by_key.retain(|_, c| {
-            if now - c.last_seen <= self.grace_window_ms {
-                return true;
+        let aged: Vec<String> = by_key
+            .iter()
+            .filter(|(_, c)| now - c.last_seen > self.grace_window_ms)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in aged {
+            let (path, hash) = {
+                let c = &by_key[&key];
+                (c.path.clone(), c.hash)
+            };
+            if self.unbind_if_still(&path, hash).await {
+                by_key.remove(&key);
             }
-            if self.location_index.get(&c.path) == Some(c.hash) {
-                self.location_index.remove(&c.path);
-            }
-            false
-        });
+        }
     }
 
     /// Override the §3.1 per-scan candidate-count ceiling (default
@@ -183,20 +265,14 @@ impl DiscoveryHandler {
         let now = now_ms();
         // §3.0.1 rule 3: a re-scan refreshes what it still observes; what it
         // does not ages out under rule 2.
-        self.reap_aged(&backend_name, now);
+        self.reap_aged(&backend_name, now).await;
         let mut hashes = Vec::with_capacity(kept.len());
         for obs in kept {
-            match self.write_candidate(&backend_name, obs, now) {
+            match self.write_candidate(&backend_name, obs, now).await {
                 Ok(Some(h)) => hashes.push(h),
                 // §3.1: at the session ceiling, a NEW candidate is not written.
                 Ok(None) => {}
-                Err(e) => {
-                    return error(
-                        entity_handler::STATUS_INTERNAL_ERROR,
-                        "candidate_write_failed",
-                        &e,
-                    )
-                }
+                Err(refused) => return refused,
             }
         }
 
@@ -206,6 +282,28 @@ impl DiscoveryHandler {
             ScanResult::ok(hashes)
         };
         status_result(result.to_fields())
+    }
+
+    /// Store `candidate` and bind it at `path`.
+    async fn write_candidate_at(
+        &self,
+        candidate: &CandidateData,
+        path: &str,
+    ) -> Result<entity_hash::Hash, HandlerResult> {
+        let failed = |e: String| {
+            error(
+                entity_handler::STATUS_INTERNAL_ERROR,
+                "candidate_write_failed",
+                &e,
+            )
+        };
+        let entity = candidate.to_entity().map_err(|e| failed(e.to_string()))?;
+        let hash = self
+            .content_store
+            .put(entity)
+            .map_err(|e| failed(e.to_string()))?;
+        self.bind(path, hash).await?;
+        Ok(hash)
     }
 
     /// Build, store, and tree-link one candidate (§3.0, §3.0.1).
@@ -219,12 +317,12 @@ impl DiscoveryHandler {
     /// - **Keyed, new service**: bound — unless the session holds
     ///   `scan_ceiling` candidates for this backend already (§3.1's
     ///   per-session ceiling), when it is NOT written → `Ok(None)`.
-    fn write_candidate(
+    async fn write_candidate(
         &self,
         backend: &str,
         obs: &Observation,
         observed_at: i64,
-    ) -> Result<Option<entity_hash::Hash>, String> {
+    ) -> Result<Option<entity_hash::Hash>, HandlerResult> {
         let candidate = CandidateData {
             peer_id: obs.peer_id.clone(),
             backend: backend.to_string(),
@@ -235,29 +333,30 @@ impl DiscoveryHandler {
             // Snapshot candidates are fresh observations, not successors (§2.2).
             supersedes: None,
         };
-        let bind = |path: &str| -> Result<entity_hash::Hash, String> {
-            let entity = candidate.to_entity().map_err(|e| e.to_string())?;
-            let hash = self.content_store.put(entity).map_err(|e| e.to_string())?;
-            self.location_index.set(path, hash);
-            Ok(hash)
+        let failed = |e: String| {
+            error(
+                entity_handler::STATUS_INTERNAL_ERROR,
+                "candidate_write_failed",
+                &e,
+            )
         };
         if obs.key.is_empty() {
-            let entity = candidate.to_entity().map_err(|e| e.to_string())?;
+            let entity = candidate.to_entity().map_err(|e| failed(e.to_string()))?;
             let path = candidate_path(&self.peer_id, backend, &entity.content_hash.to_hex());
-            return bind(&path).map(Some);
+            return self.write_candidate_at(&candidate, &path).await.map(Some);
         }
         let observed = CandidateData {
             observed_at: 0,
             ..candidate.clone()
         };
-        let mut live = self.live.lock().unwrap();
+        let mut live = self.live.lock().await;
         let by_key = live.entry(backend.to_string()).or_default();
         if let Some(cur) = by_key.get_mut(&obs.key) {
             cur.last_seen = observed_at;
             if cur.observed == observed {
                 return Ok(Some(cur.hash));
             }
-            cur.hash = bind(&cur.path)?;
+            cur.hash = self.write_candidate_at(&candidate, &cur.path).await?;
             cur.observed = observed;
             return Ok(Some(cur.hash));
         }
@@ -270,7 +369,7 @@ impl DiscoveryHandler {
             return Ok(None);
         }
         let path = candidate_path(&self.peer_id, backend, &candidate_key_id(backend, &obs.key));
-        let hash = bind(&path)?;
+        let hash = self.write_candidate_at(&candidate, &path).await?;
         by_key.insert(
             obs.key.clone(),
             LiveCandidate {

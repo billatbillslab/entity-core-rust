@@ -84,6 +84,8 @@
 //! "answers a listing" is the shape at one URI and not at another, and a reader
 //! checking this table against a failure message should not conclude the
 //! mutation missed.
+// Rows build fixtures with the synchronous writes until step 5 deletes them
+#![allow(clippy::disallowed_methods)]
 
 use std::collections::HashMap;
 

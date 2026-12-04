@@ -135,8 +135,8 @@ pub(crate) async fn handle_read(h: &LocalFilesHandler, ctx: &HandlerContext) -> 
         Ok(e) => e,
         Err(e) => return bad_request("internal_error", &format!("create file entity: {e}")),
     };
-    if let Err(e) = persist_file_entity(h, &tree_path, &file_entity) {
-        return bad_request("storage_error", &e);
+    if let Err(refused) = persist_file_entity(h, &tree_path, &file_entity).await {
+        return refused;
     }
     // Descriptor publication — gated per-root (§2.5) and only when the
     // media-type is known (§4.1). Publishes a `system/content/descriptor`
@@ -145,7 +145,7 @@ pub(crate) async fn handle_read(h: &LocalFilesHandler, ctx: &HandlerContext) -> 
     // read (the file entity + included blob are already persisted).
     if root.publish_descriptors {
         if let Some(media_type) = file_data.media_type.as_deref() {
-            if let Err(e) = publish_descriptor(h, blob_hash, media_type) {
+            if let Err(e) = publish_descriptor(h, blob_hash, media_type).await {
                 tracing::warn!("descriptor publish failed for {tree_path}: {e}");
             }
         }
@@ -222,11 +222,57 @@ pub(crate) async fn handle_write(h: &LocalFilesHandler, ctx: &HandlerContext) ->
     let cs = h.content_store.clone();
     let fs_path_for_blocking = fs_path.clone();
     let create_dirs = params.create_dirs;
-    let bytes = params.bytes.clone();
+    let mut bytes = params.bytes.clone();
     let content_hash = params.content;
+
+    // ⛔ K-59: a content-mode write below the streaming threshold reads its blob
+    // HERE, where a read can wait and fail, not in the blocking closure, where
+    // a held and unreadable chunk was `400 internal_error` ("decode blob"). A
+    // chunk the store holds and cannot read is `500 storage_error`. Above the
+    // threshold the blob is streamed to disk from the blocking writer (native
+    // only), which reads synchronously; every other outcome is the closure's,
+    // as before.
+    let mut preloaded = false;
+    if bytes.is_none() {
+        if let Some(bh) = content_hash {
+            let unreadable = |hash: entity_hash::Hash, why: String| {
+                entity_handler::HandlerResult::error(
+                    entity_handler::STATUS_INTERNAL_ERROR,
+                    entity_handler::error_entity(
+                        "storage_error",
+                        &format!("content {hash} is held and could not be read: {why}"),
+                    ),
+                )
+            };
+            match entity_content::blob_chunk_hashes_async(&cs, &bh).await {
+                Ok((total, _)) if total < STREAMING_THRESHOLD => {
+                    match entity_content::reassemble_async(&cs, &bh).await {
+                        Ok(raw) => {
+                            bytes = Some(raw);
+                            preloaded = true;
+                        }
+                        Err(entity_content::VerifyError::Unreadable(hash, why)) => {
+                            return unreadable(hash, why)
+                        }
+                        Err(_) => {}
+                    }
+                }
+                Err(entity_content::VerifyError::Unreadable(hash, why)) => {
+                    return unreadable(hash, why)
+                }
+                _ => {}
+            }
+        }
+    }
 
     let result = tokio::task::spawn_blocking(
         move || -> Result<(entity_hash::Hash, u64), (u32, String, String)> {
+            if let (true, Some(raw), Some(bh)) = (preloaded, bytes.as_ref(), content_hash) {
+                // Content-mode, read above: the blob is held as it is.
+                write_bytes_to_disk(&fs_path_for_blocking, raw, create_dirs)
+                    .map_err(|e| (400, "io_error".to_string(), e))?;
+                return Ok((bh, raw.len() as u64));
+            }
             if let Some(raw) = bytes {
                 // Bytes-mode: caller already materialized the payload in
                 // memory (bounded by transport frame max per spec L1, ~16
@@ -329,8 +375,8 @@ pub(crate) async fn handle_write(h: &LocalFilesHandler, ctx: &HandlerContext) ->
         Ok(e) => e,
         Err(e) => return bad_request("internal_error", &format!("create file entity: {e}")),
     };
-    if let Err(e) = persist_file_entity(h, &tree_path, &file_entity) {
-        return bad_request("storage_error", &e);
+    if let Err(refused) = persist_file_entity(h, &tree_path, &file_entity).await {
+        return refused;
     }
     // L7 cache update: record the post-write state so the watcher
     // event we're about to fire for our own write hits the cache
@@ -456,7 +502,7 @@ pub(crate) async fn handle_list(h: &LocalFilesHandler, ctx: &HandlerContext) -> 
 // delete (§4.4)
 // ---------------------------------------------------------------------------
 
-pub(crate) fn handle_delete(h: &LocalFilesHandler, ctx: &HandlerContext) -> HandlerResult {
+pub(crate) async fn handle_delete(h: &LocalFilesHandler, ctx: &HandlerContext) -> HandlerResult {
     let tree_path = match resource_bare_path(ctx, &h.local_peer_id) {
         Ok(p) => p,
         Err(r) => return r,
@@ -486,7 +532,11 @@ pub(crate) fn handle_delete(h: &LocalFilesHandler, ctx: &HandlerContext) -> Hand
         Err(e) => return bad_request("io_error", &format!("delete: {e}")),
     };
     let qualified = h.qualified(&tree_path);
-    h.location_index.remove(&qualified);
+    // ⛔ An unbind that did not land is not a delete: the file is gone from
+    // disk, its binding is not, and the answer says so with the pair.
+    if let Err(cascade) = h.writes().unbind(&qualified).await {
+        return crate::writes::refused(&cascade, "local/files delete: the unbind");
+    }
 
     let deleted = DeletedData {
         path: relative,
@@ -503,7 +553,7 @@ pub(crate) fn handle_delete(h: &LocalFilesHandler, ctx: &HandlerContext) -> Hand
 // watch (§4.5)
 // ---------------------------------------------------------------------------
 
-pub(crate) fn handle_watch(h: &LocalFilesHandler, ctx: &HandlerContext) -> HandlerResult {
+pub(crate) async fn handle_watch(h: &LocalFilesHandler, ctx: &HandlerContext) -> HandlerResult {
     let params = match WatchRequestData::from_params(&ctx.params) {
         Ok(p) => p,
         Err(e) => return bad_request("invalid_params", &format!("decode: {e}")),
@@ -550,8 +600,8 @@ pub(crate) fn handle_watch(h: &LocalFilesHandler, ctx: &HandlerContext) -> Handl
             Ok(e) => e,
             Err(e) => return bad_request("internal_error", &format!("create watcher config: {e}")),
         };
-        if let Err(e) = persist_at(h, &watcher_path, &entity) {
-            return bad_request("storage_error", &e);
+        if let Err(refused) = persist_at(h, &watcher_path, &entity).await {
+            return refused;
         }
         return HandlerResult::ok(entity);
     }
@@ -566,11 +616,11 @@ pub(crate) fn handle_watch(h: &LocalFilesHandler, ctx: &HandlerContext) -> Handl
             )
         }
     };
-    let watcher_result = crate::watcher::Watcher::start(
+    let watcher_result = crate::watcher::Watcher::start_writes(
         root,
         debounce_ms,
         h.content_store.clone(),
-        h.location_index.clone(),
+        h.writes(),
         h.local_peer_id.clone(),
         h.stat_cache.clone(),
     );
@@ -585,7 +635,7 @@ pub(crate) fn handle_watch(h: &LocalFilesHandler, ctx: &HandlerContext) -> Handl
                 error_message: Some(err_msg.clone()),
             };
             if let Ok(entity) = wc.to_entity() {
-                let _ = persist_at(h, &watcher_path, &entity);
+                let _ = persist_at(h, &watcher_path, &entity).await;
             }
             return bad_request("watcher_error", &format!("start watcher: {err_msg}"));
         }
@@ -608,8 +658,8 @@ pub(crate) fn handle_watch(h: &LocalFilesHandler, ctx: &HandlerContext) -> Handl
         Ok(e) => e,
         Err(e) => return bad_request("internal_error", &format!("create watcher config: {e}")),
     };
-    if let Err(e) = persist_at(h, &watcher_path, &entity) {
-        return bad_request("storage_error", &e);
+    if let Err(refused) = persist_at(h, &watcher_path, &entity).await {
+        return refused;
     }
     HandlerResult::ok(entity)
 }
@@ -618,18 +668,16 @@ pub(crate) fn handle_watch(h: &LocalFilesHandler, ctx: &HandlerContext) -> Handl
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn persist_file_entity(
+/// Store `entity` and bind it at the qualified `bare_tree_path`. `Err` is the
+/// answer: a store failure as before (`storage_error`), a binding that did
+/// not land as its refusal's own pair.
+async fn persist_file_entity(
     h: &LocalFilesHandler,
     bare_tree_path: &str,
     entity: &Entity,
-) -> Result<(), String> {
-    let hash = h
-        .content_store
-        .put(entity.clone())
-        .map_err(|e| format!("store file entity: {e}"))?;
+) -> Result<(), HandlerResult> {
     let qualified = h.qualified(bare_tree_path);
-    h.location_index.set(&qualified, hash);
-    Ok(())
+    persist_at(h, &qualified, entity).await
 }
 
 /// Publish a `system/content/descriptor` over `blob_hash` per CONTENT
@@ -640,7 +688,7 @@ fn persist_file_entity(
 /// is the blob hash and `D_hex` the descriptor's own content hash. The
 /// path embeds the blob hash that the body also carries — CONTENT §5.3's
 /// MUST integrity check gates the consumer side against path corruption.
-fn publish_descriptor(
+async fn publish_descriptor(
     h: &LocalFilesHandler,
     blob_hash: Hash,
     media_type: &str,
@@ -664,17 +712,26 @@ fn publish_descriptor(
         blob_hash.to_hex(),
         d_hash.to_hex()
     );
-    h.location_index.set(&path, d_hash);
-    Ok(())
+    h.writes()
+        .bind(&path, d_hash)
+        .await
+        .map_err(|_| format!("the descriptor binding at {path} did not land"))
 }
 
-fn persist_at(h: &LocalFilesHandler, qualified_path: &str, entity: &Entity) -> Result<(), String> {
+/// Store `entity` and bind it at `qualified_path` (see [`persist_file_entity`]).
+async fn persist_at(
+    h: &LocalFilesHandler,
+    qualified_path: &str,
+    entity: &Entity,
+) -> Result<(), HandlerResult> {
     let hash = h
         .content_store
         .put(entity.clone())
-        .map_err(|e| format!("store entity: {e}"))?;
-    h.location_index.set(qualified_path, hash);
-    Ok(())
+        .map_err(|e| bad_request("storage_error", &format!("store entity: {e}")))?;
+    h.writes()
+        .bind(qualified_path, hash)
+        .await
+        .map_err(|cascade| crate::writes::refused(&cascade, "local/files: the binding"))
 }
 
 fn write_bytes_to_disk(fs_path: &Path, data: &[u8], create_dirs: bool) -> Result<(), String> {

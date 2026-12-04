@@ -32,14 +32,14 @@ use entity_handler::{
     STATUS_FORBIDDEN, STATUS_NOT_FOUND, STATUS_NOT_SUPPORTED, STATUS_OK,
 };
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex, StoreError};
+use entity_store::{ContentStore, LocationIndex, StoreError, WritePipeline};
 use entity_types::{TYPE_ROLE, TYPE_ROLE_ASSIGN_RESULT, TYPE_ROLE_EXCLUDE_RESULT};
 
 use crate::data::{
     decode_grant_array_value, decode_map, field_hash, field_text, field_u64_opt, get_field,
     hex_segment, RoleAssignmentData, RoleData, RoleDerivedTokenLinkData, RoleExclusionData,
 };
-use crate::helpers::{is_excluded, resolve_grant_templates};
+use crate::helpers::{resolve_grant_templates, Road};
 use crate::paths::{
     hash_from_peer_segment, parse_assignment_path, parse_exclusion_path,
     parse_role_definition_path, path_role_assignment, path_role_definition, path_role_derived_link,
@@ -55,6 +55,11 @@ use crate::{
 pub struct RoleHandler {
     content_store: Arc<dyn ContentStore>,
     location_index: Arc<dyn LocationIndex>,
+    /// What this handler's writes go through ([`Self::with_pipeline`]); ⚠
+    /// until the peer supplies it, an [`entity_store::Unhooked`] over
+    /// `location_index` — on a peer the dispatcher, whose synchronous write
+    /// runs the consumers as every write here did before step 4.
+    pipeline: Arc<dyn WritePipeline>,
     local_peer_id: String,
     qualified_pattern: String,
     qualified_prefix: String,
@@ -79,6 +84,7 @@ impl RoleHandler {
         let qualified_prefix = format!("/{}/", local_peer_id);
         Self {
             content_store,
+            pipeline: Arc::new(entity_store::Unhooked::new(location_index.clone())),
             location_index,
             local_peer_id,
             qualified_pattern,
@@ -88,8 +94,49 @@ impl RoleHandler {
         }
     }
 
+    /// ⭐ **The peer's write pipeline** (the same object as the index): the
+    /// handler's binds, unbinds, markers and keeps then wait, run each
+    /// consumer's awaited form, and report a write that did not commit
+    /// (PLAN-2026-11-18-a step 4).
+    pub fn with_pipeline(mut self, pipeline: Arc<dyn WritePipeline>) -> Self {
+        self.pipeline = pipeline;
+        self
+    }
+
     fn qualify(&self, bare: &str) -> String {
         format!("/{}/{}", self.local_peer_id, bare)
+    }
+
+    /// Bind through the awaited write. ⛔ `Err`: the bind did not commit.
+    async fn bind(&self, path: &str, hash: Hash) -> Result<(), StoreError> {
+        let cascade = self
+            .pipeline
+            .set_async(path, hash, entity_store::EmitContext::default())
+            .await;
+        entity_handler::refused_as_store_error(&cascade, path)
+    }
+
+    /// Unbind through the awaited write: what was bound. ⛔ `Err`: the
+    /// removal did not commit.
+    async fn unbind(&self, path: &str) -> Result<Option<Hash>, StoreError> {
+        let (removed, cascade) = self
+            .pipeline
+            .remove_async(path, entity_store::EmitContext::default())
+            .await;
+        entity_handler::refused_as_store_error(&cascade, path)?;
+        Ok(removed)
+    }
+
+    /// Layer 2 (§6.2), read with a read that fails: ⛔ `Err` is never *not
+    /// excluded*.
+    async fn excluded(&self, context: &str, peer_id: &str) -> Result<bool, StoreError> {
+        crate::helpers::is_excluded_async(
+            self.location_index.as_ref(),
+            &self.qualified_prefix,
+            context,
+            peer_id,
+        )
+        .await
     }
 
     /// The single `EXECUTE.resource` target every role op reads its path from
@@ -283,12 +330,16 @@ impl RoleHandler {
             .collect();
 
         // Step 4b: layer-2 exclusion check (§4.3 step 4b, R7 layer 2)
-        if is_excluded(
-            &self.location_index,
-            &self.qualified_prefix,
-            &context,
-            &assignee,
-        ) {
+        let excluded = match self.excluded(&context, &assignee).await {
+            Ok(x) => x,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "role:assign: the exclusion check",
+                ))
+            }
+        };
+        if excluded {
             return Ok(error(
                 STATUS_FORBIDDEN,
                 "assignee_excluded",
@@ -400,22 +451,40 @@ impl RoleHandler {
             Err(e) => return Ok(error(STATUS_BAD_REQUEST, "store_failed", &e.to_string())),
         };
         let assignment_path = self.qualify(&path_role_assignment(&context, &assignee, &role_name));
-        self.location_index.set(&assignment_path, assignment_hash);
+        if let Err(e) = self.bind(&assignment_path, assignment_hash).await {
+            return Ok(entity_handler::store_refusal_result(
+                &e,
+                "role:assign: the assignment",
+            ));
+        }
 
         // Step 8: derive + persist token (§5.1) + linkage entity (SI-5).
         // PR-1: parent: None — role-derived caps are root caps.
-        let token_hash = match self.derive_and_persist_token(
-            &context,
-            &assignee,
-            &role_name,
-            grantee_hash,
-            derived_grants,
-            None,
-            cap_expires_at,
-            ctx.author,
-        ) {
+        let token_hash = match self
+            .derive_and_persist_token(
+                &context,
+                &assignee,
+                &role_name,
+                grantee_hash,
+                derived_grants,
+                None,
+                cap_expires_at,
+                ctx.author,
+            )
+            .await
+        {
             Ok(h) => h,
-            Err(e) => return Ok(error(STATUS_BAD_REQUEST, "token_derivation_failed", &e)),
+            Err(DeriveFailure::Refused(e)) => {
+                return Ok(error(STATUS_BAD_REQUEST, "token_derivation_failed", &e))
+            }
+            // ⛔ A store that could not do the mint's writes is `500`/`507`,
+            // never the caller's `400` (step 4).
+            Err(DeriveFailure::Store(e)) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "role:assign: deriving the token",
+                ))
+            }
         };
 
         // Step 9 — PR-2 (SEC-2 atomicity, §6.6): post-issue exclusion
@@ -425,18 +494,30 @@ impl RoleHandler {
         // Re-check; if excluded, undo the assignment + cap + sig + linkage
         // bindings and return 403. See PROPOSAL-ROLE-V2.0-PRODUCTION-READINESS
         // §3.
-        if is_excluded(
-            &self.location_index,
-            &self.qualified_prefix,
-            &context,
-            &assignee,
-        ) {
-            if !self.rollback_role_derived_cap(&context, &assignee, &role_name, token_hash, true) {
+        //
+        // ⛔ **A re-check that cannot be read rolls back too** (step 4): the
+        // cap may have landed after an `:exclude` swept, and *not excluded*
+        // on a failed read would leave it live. The rollback is this op's
+        // own mint; the answer is `500`, and a retry re-derives.
+        let excluded_now = self.excluded(&context, &assignee).await;
+        if !matches!(excluded_now, Ok(false)) {
+            if !self
+                .rollback_role_derived_cap(&context, &assignee, &role_name, token_hash, true)
+                .await
+            {
                 return Ok(marker_not_written(
                     "exclusion landed during :assign and the rollback's marker did not land",
                 ));
             }
-            self.location_index.remove(&assignment_path);
+            if let Err(e) = self.unbind(&assignment_path).await {
+                tracing::warn!(error = %e, "assign rollback: the assignment stays bound");
+            }
+            if let Err(e) = excluded_now {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "role:assign: the post-issue exclusion re-check (rolled back)",
+                ));
+            }
             return Ok(error(
                 STATUS_FORBIDDEN,
                 "assignee_excluded",
@@ -489,7 +570,12 @@ impl RoleHandler {
                     Err(refused) => return Ok(*refused),
                 }
                 let assignment_path = self.qualify(&path_role_assignment(&context, &assignee, rn));
-                self.location_index.remove(&assignment_path);
+                if let Err(e) = self.unbind(&assignment_path).await {
+                    return Ok(entity_handler::store_refusal_result(
+                        &e,
+                        "role:unassign: the assignment (its token is revoked)",
+                    ));
+                }
             }
             None => {
                 // Walk all linkage entities for this peer to revoke the
@@ -520,9 +606,30 @@ impl RoleHandler {
                         Err(refused) => return Ok(*refused),
                     }
                 }
+                // ⛔ The assignments, listed with a read that fails and
+                // unbound with writes that report (step 4).
                 let assn_prefix = self.qualify(&prefix_role_assignment_peer(&context, &assignee));
-                for entry in self.location_index.list(&assn_prefix) {
-                    self.location_index.remove(&entry.path);
+                let assignments = match entity_store::scan_all(
+                    self.location_index.as_ref(),
+                    &assn_prefix,
+                )
+                .await
+                {
+                    Ok(a) => a,
+                    Err(e) => {
+                        return Ok(entity_handler::store_refusal_result(
+                            &e,
+                            "role:unassign: the assignments (their tokens are revoked)",
+                        ))
+                    }
+                };
+                for entry in assignments {
+                    if let Err(e) = self.unbind(&entry.path).await {
+                        return Ok(entity_handler::store_refusal_result(
+                            &e,
+                            "role:unassign: an assignment (its token is revoked)",
+                        ));
+                    }
                 }
             }
         }
@@ -548,21 +655,22 @@ impl RoleHandler {
     /// operation **with** a caller records the caller.
     /// `false`: the store refused the marker, and nothing is revoked — so a
     /// caller that unbinds only after `true` (K-46).
-    #[must_use]
-    fn write_revocation_marker_for(&self, token: Hash, revoked_by: Option<Hash>) -> bool {
-        let expires_at = entity_handler::earliest_chain_expiry(&token, self.content_store.as_ref());
-        entity_handler::write_revocation_marker(
-            &self.local_peer_id,
-            &token,
-            revoked_by.unwrap_or(self.identity_hash),
-            expires_at,
-            web_time::SystemTime::now()
-                .duration_since(web_time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64,
+    /// `Err`: the store refused the marker, and nothing is revoked — so a
+    /// caller unbinds only after `Ok` (K-46).
+    async fn write_revocation_marker_for(
+        &self,
+        token: Hash,
+        revoked_by: Option<Hash>,
+    ) -> Result<(), StoreError> {
+        crate::helpers::write_marker_on(
+            Road::Awaited,
             self.content_store.as_ref(),
-            self.location_index.as_ref(),
+            self.pipeline.as_ref(),
+            &self.local_peer_id,
+            revoked_by.unwrap_or(self.identity_hash),
+            token,
         )
+        .await
     }
 
     /// The token the linkage for `(context, peer, role)` names, if any.
@@ -626,7 +734,9 @@ impl RoleHandler {
         let link = match RoleDerivedTokenLinkData::from_entity(&link_entity) {
             Ok(l) => l,
             Err(_) => {
-                self.location_index.remove(&link_path);
+                if let Err(e) = self.unbind(&link_path).await {
+                    return Err(Box::new(entity_handler::store_refusal_result(&e, &what)));
+                }
                 return Ok(None);
             }
         };
@@ -638,18 +748,28 @@ impl RoleHandler {
         // ⛔ **The MARKER is the revocation; the unbind is housekeeping.**
         // S-7 deletes the path-binding rule, so removing `token_path` alone
         // revokes nothing — see `write_revocation_marker_for`.
-        if !self.write_revocation_marker_for(link.token_hash, None) {
+        if let Err(e) = self
+            .write_revocation_marker_for(link.token_hash, None)
+            .await
+        {
             return Err(Box::new(marker_not_written(&format!(
-                "the revocation marker for {} did not land",
+                "the revocation marker for {} did not land: {e}",
                 link.token_hash
             ))));
         }
-        let removed = self.location_index.remove(&token_path);
+        // The token is revoked (its marker landed); the unbinds are
+        // bookkeeping, and one that did not commit is still reported.
+        let removed = self
+            .unbind(&token_path)
+            .await
+            .map_err(|e| Box::new(entity_handler::store_refusal_result(&e, &what)))?;
         // ⚠ **The signature is NOT unbound.** S-10: *a verified binding is
         // never displaced*, and S-7's `unregister` ruling settles the question
         // this site used to answer the other way — *"a signature is not
         // authority (markers are), and an orphaned signature is harmless"*.
-        self.location_index.remove(&link_path);
+        self.unbind(&link_path)
+            .await
+            .map_err(|e| Box::new(entity_handler::store_refusal_result(&e, &what)))?;
         Ok(removed)
     }
 
@@ -717,17 +837,20 @@ impl RoleHandler {
         } else {
             exclusion_path
         };
-        self.location_index.set(&exclusion_path, exclusion_hash);
+        // ⛔ A bind that did not commit is the store's answer: no exclusion,
+        // so no sweep (step 4).
+        if let Err(e) = self.bind(&exclusion_path, exclusion_hash).await {
+            return Ok(entity_handler::store_refusal_result(
+                &e,
+                "role:exclude: the exclusion",
+            ));
+        }
 
         // R7 layer 1: sweep role-derived tokens for the excluded peer. The
         // exclusion is bound, so layer 2 refuses at use whatever happens here.
-        let revoked = match self.sweep_role_derived(&context, &peer_id) {
+        let revoked = match self.sweep_role_derived(&context, &peer_id).await {
             Ok(r) => r,
-            Err(token) => {
-                return Ok(marker_not_written(&format!(
-                    "the exclusion is bound; the revocation marker for {token} did not land"
-                )))
-            }
+            Err(f) => return Ok(marker_not_written(&format!("the exclusion is bound; {f}"))),
         };
 
         Ok(exclude_result(&exclusion_path, &revoked))
@@ -751,8 +874,14 @@ impl RoleHandler {
         }
         // §6.4: removing the exclusion does NOT auto-restore role-derived
         // tokens; re-assignment is required. So this is a single tree
-        // remove.
-        self.location_index.remove(&path);
+        // remove — ⛔ through the awaited write, and one that did not commit
+        // is not an exclusion lifted (step 4).
+        if let Err(e) = self.unbind(&path).await {
+            return Ok(entity_handler::store_refusal_result(
+                &e,
+                "role:unexclude: the exclusion",
+            ));
+        }
         Ok(unexclude_result(&path))
     }
 
@@ -786,7 +915,7 @@ impl RoleHandler {
     /// *"`EXTENSION-ROLE` assign and derive"*, listed as **to read**) is the
     /// next rule that will want exactly this position.
     #[allow(clippy::too_many_arguments)] // SI-2 derivation inputs are all load-bearing
-    fn derive_and_persist_token(
+    async fn derive_and_persist_token(
         &self,
         context: &str,
         assignee_id_hex: &str,
@@ -796,7 +925,8 @@ impl RoleHandler {
         parent: Option<Hash>,
         expires_at: Option<u64>,
         author: Option<Hash>,
-    ) -> Result<Hash, String> {
+    ) -> Result<Hash, DeriveFailure> {
+        let refused = |e: String| DeriveFailure::Refused(e);
         let now_ms = web_time::SystemTime::now()
             .duration_since(web_time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -830,28 +960,29 @@ impl RoleHandler {
         // revocation would reproduce the marked bytes and be born revoked. A
         // mint whose bytes this peer already holds takes a later `created_at`.
         let mut token = token;
-        let mut cap_entity = token.to_entity().map_err(|e| e.to_string())?;
+        let mut cap_entity = token.to_entity().map_err(|e| refused(e.to_string()))?;
         while self.content_store.has(&cap_entity.content_hash) {
             token.created_at += 1;
-            cap_entity = token.to_entity().map_err(|e| e.to_string())?;
+            cap_entity = token.to_entity().map_err(|e| refused(e.to_string()))?;
         }
         // ⛔ -K §5.1 (companion: ROLE 2.9): a role-derived ROOT is presented
         // back here by its assignee, so its issuance record is written before
         // it binds where the assignee reads it. A child (`delegate`, `parent:
         // Some`) is checked at its chain's root and is only stored.
         let cap_hash = if parent.is_none() {
-            entity_handler::record_issuance(
+            entity_handler::record_issuance_async(
                 &self.local_peer_id,
                 &cap_entity,
                 self.content_store.as_ref(),
-                self.location_index.as_ref(),
+                self.pipeline.as_ref(),
             )
-            .map_err(|e| e.to_string())?;
+            .await
+            .map_err(DeriveFailure::Store)?;
             cap_entity.content_hash
         } else {
             self.content_store
                 .put(cap_entity.clone())
-                .map_err(|e| e.to_string())?
+                .map_err(DeriveFailure::Store)?
         };
 
         // Sign the cap so chain validation accepts it (V7 §5.5).
@@ -867,7 +998,8 @@ impl RoleHandler {
                 Value::Bytes(cap_entity.content_hash.to_bytes().to_vec()),
             ),
         ]));
-        let sig_entity = Entity::new(TYPE_SIGNATURE, sig_data).map_err(|e| e.to_string())?;
+        let sig_entity =
+            Entity::new(TYPE_SIGNATURE, sig_data).map_err(|e| refused(e.to_string()))?;
 
         let cap_path = self.qualify(&path_role_derived_token(
             context,
@@ -893,30 +1025,48 @@ impl RoleHandler {
         // 25): kept BEFORE the cap binds — `window` holds it until the
         // binding below does.
         let window = entity_store::Retentions::new();
-        let (kept, _effect) = entity_handler::keep_ahead(
+        let identity = self
+            .keypair
+            .peer_entity()
+            .map_err(|e| refused(e.to_string()))?;
+        let (kept, _effect) = entity_handler::keep_ahead_async(
             &sig_entity,
-            &self.keypair.peer_entity().map_err(|e| e.to_string())?,
+            &identity,
             self.content_store.as_ref(),
-            self.location_index.as_ref(),
+            self.pipeline.as_ref(),
             &window,
-        );
-        if kept.is_err() {
-            return Err("role-derived cap signature did not verify at bind (S-10)".into());
+            entity_store::EmitContext::default(),
+        )
+        .await;
+        match kept {
+            Ok(_) => {}
+            Err(r @ entity_handler::KeepRefusal::Storage { .. }) => {
+                return Err(DeriveFailure::Store(keep_store_error(&r)))
+            }
+            Err(_) => {
+                return Err(refused(
+                    "role-derived cap signature did not verify at bind (S-10)".into(),
+                ))
+            }
         }
-        self.location_index.set(&cap_path, cap_hash);
+        self.bind(&cap_path, cap_hash)
+            .await
+            .map_err(DeriveFailure::Store)?;
 
         // SI-5 v1.6: write the linkage entity at the sibling subtree.
         let link = RoleDerivedTokenLinkData {
             token_hash: cap_hash,
             issued_at: now_ms,
         };
-        let link_entity = link.to_entity().map_err(|e| e.to_string())?;
+        let link_entity = link.to_entity().map_err(|e| refused(e.to_string()))?;
         let link_hash = self
             .content_store
             .put(link_entity)
-            .map_err(|e| e.to_string())?;
+            .map_err(DeriveFailure::Store)?;
         let link_path = self.qualify(&path_role_derived_link(context, assignee_id_hex, role_name));
-        self.location_index.set(&link_path, link_hash);
+        self.bind(&link_path, link_hash)
+            .await
+            .map_err(DeriveFailure::Store)?;
 
         Ok(cap_hash)
     }
@@ -930,7 +1080,7 @@ impl RoleHandler {
     /// content-store entries become orphans (the LocationIndex no longer
     /// resolves them), matching Go's `TreeRemove`-only rollback shape.
     /// `delete_link` is false for delegate (delegate has no linkage entity).
-    fn rollback_role_derived_cap(
+    async fn rollback_role_derived_cap(
         &self,
         context: &str,
         peer_id_hex: &str,
@@ -948,14 +1098,20 @@ impl RoleHandler {
         // `:exclude` swept*, and by then it has been returned.
         // ⛔ Without its marker the cap stays BOUND (K-46): an unbind alone
         // revokes nothing, and a bound cap is one the next sweep still finds.
-        if !self.write_revocation_marker_for(cap_hash, None) {
-            tracing::warn!(cap = %cap_hash, "rollback: the revocation marker did not land; the cap stays bound");
+        if let Err(e) = self.write_revocation_marker_for(cap_hash, None).await {
+            tracing::warn!(cap = %cap_hash, error = %e, "rollback: the revocation marker did not land; the cap stays bound");
             return false;
         }
-        self.location_index.remove(&cap_path);
+        // The cap is revoked; an unbind that did not commit is bookkeeping
+        // left undone, logged.
+        if let Err(e) = self.unbind(&cap_path).await {
+            tracing::warn!(error = %e, "rollback: the revoked cap stays bound");
+        }
         if delete_link {
             let link_path = self.qualify(&path_role_derived_link(context, peer_id_hex, role_name));
-            self.location_index.remove(&link_path);
+            if let Err(e) = self.unbind(&link_path).await {
+                tracing::warn!(error = %e, "rollback: the link stays bound");
+            }
         }
         true
     }
@@ -1081,7 +1237,13 @@ impl RoleHandler {
             Err(e) => return Ok(error(STATUS_BAD_REQUEST, "store_failed", &e.to_string())),
         };
         let role_def_path = self.qualify(&path_role_definition(&context, &role_name));
-        self.location_index.set(&role_def_path, role_hash);
+        // ⛔ A definition that did not bind re-derives nothing (step 4).
+        if let Err(e) = self.bind(&role_def_path, role_hash).await {
+            return Ok(entity_handler::store_refusal_result(
+                &e,
+                "role:define: the role definition",
+            ));
+        }
 
         // Re-derive cascade per §5.5 / IA9 (issue-first ordering). The
         // caller's cap is passed for the per-assignee RL2 re-check
@@ -1291,12 +1453,16 @@ impl RoleHandler {
         let delegator_segment = peer_segment_from_hash(&delegator);
 
         // R7 layer 2: an excluded delegate cannot receive new caps.
-        if is_excluded(
-            &self.location_index,
-            &self.qualified_prefix,
-            &context,
-            &delegate_segment,
-        ) {
+        let excluded = match self.excluded(&context, &delegate_segment).await {
+            Ok(x) => x,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "role:delegate: the exclusion check",
+                ))
+            }
+        };
+        if excluded {
             return Ok(error(
                 STATUS_FORBIDDEN,
                 "delegate_excluded",
@@ -1497,24 +1663,42 @@ impl RoleHandler {
         // 25): kept BEFORE the cap binds — `window` holds it until the
         // binding below does.
         let window = entity_store::Retentions::new();
-        let (kept, _effect) = entity_handler::keep_ahead(
+        let identity = self
+            .keypair
+            .peer_entity()
+            .map_err(|e| HandlerError::Internal(e.to_string()))?;
+        let (kept, _effect) = entity_handler::keep_ahead_async(
             &sig_entity,
-            &self
-                .keypair
-                .peer_entity()
-                .map_err(|e| HandlerError::Internal(e.to_string()))?,
+            &identity,
             self.content_store.as_ref(),
-            self.location_index.as_ref(),
+            self.pipeline.as_ref(),
             &window,
-        );
-        if kept.is_err() {
-            return Ok(error(
-                STATUS_BAD_REQUEST,
-                "store_failed",
-                "delegated role-derived cap signature did not verify at bind (S-10)",
+            entity_store::EmitContext::default(),
+        )
+        .await;
+        match kept {
+            Ok(_) => {}
+            // ⛔ A keep the store could not do is the store's pair (step 4).
+            Err(r @ entity_handler::KeepRefusal::Storage { .. }) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &keep_store_error(&r),
+                    "role:delegate: keeping the cap's signature",
+                ))
+            }
+            Err(_) => {
+                return Ok(error(
+                    STATUS_BAD_REQUEST,
+                    "store_failed",
+                    "delegated role-derived cap signature did not verify at bind (S-10)",
+                ))
+            }
+        }
+        if let Err(e) = self.bind(&cap_path, cap_hash).await {
+            return Ok(entity_handler::store_refusal_result(
+                &e,
+                "role:delegate: the delegation cap",
             ));
         }
-        self.location_index.set(&cap_path, cap_hash);
 
         // PR-2 (SEC-2 atomicity, §6.6): post-issue exclusion re-check.
         // A concurrent `:exclude` against the delegate may have landed
@@ -1522,21 +1706,21 @@ impl RoleHandler {
         // Delegate has no linkage entity (delegate is the recipient, not
         // an assignee — linkage entities are only written by `:assign` and
         // re-derive cascades), so `delete_link: false`.
-        if is_excluded(
-            &self.location_index,
-            &self.qualified_prefix,
-            &context,
-            &delegate_segment,
-        ) {
-            if !self.rollback_role_derived_cap(
-                &context,
-                &delegate_segment,
-                &role_name,
-                cap_hash,
-                false,
-            ) {
+        // ⛔ A re-check that cannot be read rolls back too (as `:assign`).
+        let excluded_now = self.excluded(&context, &delegate_segment).await;
+        if !matches!(excluded_now, Ok(false)) {
+            if !self
+                .rollback_role_derived_cap(&context, &delegate_segment, &role_name, cap_hash, false)
+                .await
+            {
                 return Ok(marker_not_written(
                     "exclusion landed during :delegate and the rollback's marker did not land",
+                ));
+            }
+            if let Err(e) = excluded_now {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "role:delegate: the post-issue exclusion re-check (rolled back)",
                 ));
             }
             return Ok(error(
@@ -1656,13 +1840,14 @@ impl RoleHandler {
             }
             let assignee_hex = parsed.peer_id.clone();
 
-            // Layer-2 exclusion: skip excluded assignees (R7 L2).
-            if is_excluded(
-                &self.location_index,
-                &self.qualified_prefix,
-                context,
-                &assignee_hex,
-            ) {
+            // Layer-2 exclusion: skip excluded assignees (R7 L2). ⛔ One that
+            // cannot be read stops the cascade (step 4): *not excluded* would
+            // re-mint for an excluded peer.
+            if self
+                .excluded(context, &assignee_hex)
+                .await
+                .map_err(|e| refused(e, "the assignee's exclusion"))?
+            {
                 summary.skipped_excluded += 1;
                 continue;
             }
@@ -1736,21 +1921,25 @@ impl RoleHandler {
                 .map_err(|e| refused(e, "the assignee's role link (T_old)"))?;
 
             // PR-1: parent: None — role-derived caps are root caps.
-            let new_token_hash = match self.derive_and_persist_token(
-                context,
-                &assignee_hex,
-                role_name,
-                grantee_hash,
-                derived_grants,
-                None,
-                cap_expires_at,
-                author,
-            ) {
+            let new_token_hash = match self
+                .derive_and_persist_token(
+                    context,
+                    &assignee_hex,
+                    role_name,
+                    grantee_hash,
+                    derived_grants,
+                    None,
+                    cap_expires_at,
+                    author,
+                )
+                .await
+            {
                 Ok(h) => h,
-                Err(_) => {
-                    // Issue failed; per IA9 safety, leave T_old in place.
-                    continue;
-                }
+                // Issue refused; per IA9 safety, leave T_old in place.
+                Err(DeriveFailure::Refused(_)) => continue,
+                // ⛔ The store could not do the mint: the cascade stops, T_old
+                // in place, and the op answers it (step 4).
+                Err(DeriveFailure::Store(e)) => return Err(refused(e, "deriving a token")),
             };
 
             // PR-2 (SEC-2 atomicity, §6.6): post-issue exclusion re-check.
@@ -1761,21 +1950,26 @@ impl RoleHandler {
             // the grantee into `skipped_grantees` (consistent with SI-15
             // skip-and-continue). T_old is left in place because we never
             // got to the sweep step.
-            if is_excluded(
-                &self.location_index,
-                &self.qualified_prefix,
-                context,
-                &assignee_hex,
-            ) {
-                if !self.rollback_role_derived_cap(
-                    context,
-                    &assignee_hex,
-                    role_name,
-                    new_token_hash,
-                    true,
-                ) {
+            let excluded_now = self.excluded(context, &assignee_hex).await;
+            if !matches!(excluded_now, Ok(false)) {
+                if !self
+                    .rollback_role_derived_cap(
+                        context,
+                        &assignee_hex,
+                        role_name,
+                        new_token_hash,
+                        true,
+                    )
+                    .await
+                {
                     summary.marker_not_written = Some(new_token_hash);
                     return Ok(summary);
+                }
+                if let Err(e) = excluded_now {
+                    return Err(refused(
+                        e,
+                        "the post-issue exclusion re-check (rolled back)",
+                    ));
                 }
                 summary.skipped_grantees.push(grantee_hash);
                 continue;
@@ -1791,7 +1985,7 @@ impl RoleHandler {
             if let Some(old) = t_old.filter(|h| *h != new_token_hash) {
                 // ⛔ K-46: T_old may be WIDER, and without its marker it is live.
                 // Stop here, T_old still bound; both callers answer `500`.
-                if !self.write_revocation_marker_for(old, None) {
+                if self.write_revocation_marker_for(old, None).await.is_err() {
                     summary.marker_not_written = Some(old);
                     return Ok(summary);
                 }
@@ -1800,7 +1994,9 @@ impl RoleHandler {
                     &assignee_hex,
                     &hex_segment(&old),
                 ));
-                self.location_index.remove(&old_path);
+                self.unbind(&old_path)
+                    .await
+                    .map_err(|e| refused(e, "unbinding T_old (it is revoked)"))?;
                 summary.revoked_token_hashes.push(old);
             }
             summary.re_derived_count += 1;
@@ -1813,15 +2009,41 @@ impl RoleHandler {
     /// (context, peer_id) — [`crate::helpers::sweep_role_derived_tokens`], the
     /// one statement the sync hook shares. Returns the swept hashes, or the
     /// first token whose marker did not land.
-    fn sweep_role_derived(&self, context: &str, peer_id: &str) -> Result<Vec<Hash>, Hash> {
-        crate::helpers::sweep_role_derived_tokens(
+    async fn sweep_role_derived(
+        &self,
+        context: &str,
+        peer_id: &str,
+    ) -> Result<Vec<Hash>, crate::helpers::SweepFailure> {
+        crate::helpers::sweep_role_derived_tokens_on(
+            Road::Awaited,
             self.content_store.as_ref(),
-            self.location_index.as_ref(),
+            &self.location_index,
+            &self.pipeline,
             &self.local_peer_id,
             self.identity_hash,
             context,
             peer_id,
         )
+        .await
+    }
+}
+
+/// Why a role-derived token was not derived: the store could not do a write
+/// (`500` / `507` where an op answers it), or the mint itself was refused.
+enum DeriveFailure {
+    Store(StoreError),
+    Refused(String),
+}
+
+/// A keep the store could not do, as the store's error (its kind kept).
+fn keep_store_error(r: &entity_handler::KeepRefusal) -> StoreError {
+    match r {
+        entity_handler::KeepRefusal::Storage {
+            status, message, ..
+        } if *status == entity_handler::STATUS_INSUFFICIENT_STORAGE => {
+            StoreError::Full(message.clone())
+        }
+        other => StoreError::Internal(other.message().to_string()),
     }
 }
 

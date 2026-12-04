@@ -231,8 +231,10 @@ impl QueryIndexStore for SqliteQueryIndexes {
         .collect()
     }
 
-    // step 4: `QueryIndexes::rebuild` is a synchronous trait method, run
-    // at index construction. A body that fails to read is left unindexed.
+    // step 5: `rebuild` is a synchronous trait method with no production
+    // caller (a full re-index at construction). It fails OPEN: `get` cannot
+    // tell a failed read from an absent body, so an unreadable body is left
+    // unindexed. A caller that needs it honest reads through `scan_all` + `load`.
     #[allow(clippy::disallowed_methods)]
     fn rebuild(&self, location_index: &dyn LocationIndex, content_store: &dyn ContentStore) {
         self.clear();

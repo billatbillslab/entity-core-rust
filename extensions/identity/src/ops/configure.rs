@@ -60,13 +60,24 @@ impl IdentityHandler {
             Err(e) => return Ok(error(STATUS_BAD_REQUEST, "invalid_params", &e.to_string())),
         };
 
-        // Quorum existence (structural).
-        if !self.quorum_present(&trusts_quorum) {
-            return Ok(error(
-                STATUS_NOT_FOUND,
-                "quorum_not_found",
-                "trusts_quorum entity not in tree",
-            ));
+        // Quorum existence (structural). ⛔ A binding this peer could not
+        // READ is `500`/`507`, never *not in tree* (`404`).
+        let quorum_path = self.qualify(&path_quorum(&trusts_quorum));
+        match self.location_index.probe(&quorum_path).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return Ok(error(
+                    STATUS_NOT_FOUND,
+                    "quorum_not_found",
+                    "trusts_quorum entity not in tree",
+                ))
+            }
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "identity:configure: the trusted quorum's binding",
+                ))
+            }
         }
 
         // Per §6.1 / §10.1, register `identity-resolved` resolver against
@@ -247,16 +258,28 @@ impl IdentityHandler {
             // those, and a road with none imposes none — as well as no later
             // than the record. A handoff's road includes the cert it rotated.
             let expires_at = holders.cap_expiry(&cert.attested, record_expires_at);
-            match self.issue_peer_to_controller_cap(
-                &cert.attested,
-                &controller_grants,
-                ctx.author,
-                expires_at,
-                record_minted_under,
-            ) {
+            match self
+                .issue_peer_to_controller_cap_on(
+                    crate::road::Road::Awaited,
+                    &cert.attested,
+                    &controller_grants,
+                    ctx.author,
+                    expires_at,
+                    record_minted_under,
+                )
+                .await
+            {
                 Ok(h) => issued.push(h),
-                Err(e) => {
+                Err(crate::handler::IssueFailure::Refused(e)) => {
                     return Ok(error(STATUS_BAD_REQUEST, "invalid_request", &e));
+                }
+                // ⛔ The store could not read or write what the mint needs:
+                // `500`/`507`, never `400 invalid_request` (step 4).
+                Err(crate::handler::IssueFailure::Store(e)) => {
+                    return Ok(entity_handler::store_refusal_result(
+                        &e,
+                        "identity:configure: minting the controller cap",
+                    ));
                 }
             }
         }
@@ -330,29 +353,77 @@ impl IdentityHandler {
                 let g = self
                     .retentions
                     .begin_bound(&expected, &pc_entity.content_hash.to_string());
-                if let Err(entity_handler::KeepRefusal::Internal(e)) = entity_handler::keep_chain(
+                let kept = entity_handler::keep_chain_async(
                     &chain,
                     &ctx.included,
                     g.effect(),
                     self.content_store.as_ref(),
-                    self.location_index.as_ref(),
+                    self.pipeline.as_ref(),
                     &self.retentions,
-                ) {
-                    g.abandon(self.location_index.as_ref(), self.content_store.as_ref());
-                    return Ok(error(
+                )
+                .await;
+                let refused = match kept {
+                    Err(entity_handler::KeepRefusal::Internal(e)) => Some(error(
                         STATUS_INTERNAL_ERROR,
                         "internal_error",
                         &format!("keep peer_config's chain: {e}"),
-                    ));
+                    )),
+                    // ⛔ A keep the store could not do is the store's pair,
+                    // never a record bound with its link not kept (step 4).
+                    Err(r @ entity_handler::KeepRefusal::Storage { .. }) => {
+                        let (status, code) = r.status_code();
+                        Some(error(
+                            status,
+                            code,
+                            &format!("keep peer_config's chain: {}", r.message()),
+                        ))
+                    }
+                    _ => None,
+                };
+                if let Some(refused) = refused {
+                    if let Err(e) = g
+                        .abandon_loaded(self.location_index.as_ref(), self.content_store.as_ref())
+                        .await
+                    {
+                        tracing::warn!(error = %e, "configure: the record's retention is left held");
+                    }
+                    return Ok(refused);
                 }
                 Some(g)
             }
             None => None,
         };
-        self.location_index.set(&expected, pc_hash);
-        match generation {
-            Some(g) => g.settle(self.location_index.as_ref(), self.content_store.as_ref()),
-            None => self.retentions.settle_bound(&expected, Some(&pc_entity)),
+        // ⛔ **The record binds through the awaited write, and a bind that did
+        // not commit is the store's answer** (step 4): `200` with the record
+        // unbound left the minted caps' link unrecorded. The retention settles
+        // by what the path binds NOW, read with reads that fail (a failed
+        // read ends nothing: `settle_loaded`).
+        let cascade = self
+            .pipeline
+            .set_async(&expected, pc_hash, entity_store::EmitContext::default())
+            .await;
+        let settled = match generation {
+            Some(g) => {
+                g.settle_loaded(self.location_index.as_ref(), self.content_store.as_ref())
+                    .await
+            }
+            None => {
+                if cascade.binding_committed {
+                    self.retentions.settle_bound(&expected, Some(&pc_entity));
+                }
+                Ok(())
+            }
+        };
+        if let Some(refused) =
+            entity_handler::write_refusal_result(&cascade, "identity:configure: the peer_config")
+        {
+            return Ok(refused);
+        }
+        if let Err(e) = settled {
+            return Ok(entity_handler::store_refusal_result(
+                &e,
+                "identity:configure: settling the record's retention",
+            ));
         }
 
         Ok(configure_result(&expected, &issued))
@@ -550,10 +621,5 @@ impl IdentityHandler {
         {
             tracing::warn!("identity-resolved resolver already registered: {}", e);
         }
-    }
-
-    fn quorum_present(&self, quorum_id: &Hash) -> bool {
-        let path = self.qualify(&path_quorum(quorum_id));
-        self.location_index.get(&path).is_some()
     }
 }

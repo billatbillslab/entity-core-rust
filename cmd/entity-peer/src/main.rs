@@ -505,15 +505,18 @@ async fn main() -> anyhow::Result<()> {
                     ttl_ms,
                     storage,
                     hash_type,
-                } => commands::peer::issue_binding(
-                    &name,
-                    &bind_name,
-                    &target_peer_id,
-                    &transports,
-                    ttl_ms,
-                    storage.as_deref(),
-                    &hash_type,
-                )?,
+                } => {
+                    commands::peer::issue_binding(
+                        &name,
+                        &bind_name,
+                        &target_peer_id,
+                        &transports,
+                        ttl_ms,
+                        storage.as_deref(),
+                        &hash_type,
+                    )
+                    .await?
+                }
             }
         }
     }

@@ -19,7 +19,7 @@ use entity_handler::{
     STATUS_NOT_SUPPORTED, STATUS_OK,
 };
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::{ContentStore, LocationIndex, WritePipeline};
 
 use crate::data::{
     decode_map, field_hash, field_hash_opt, field_u64_opt, get_field, AttestationData,
@@ -36,6 +36,9 @@ use crate::{AttestationError, KIND_REVOCATION};
 /// Per spec §6 — identity / quorum / future consumers MAY call this
 /// directly (instead of dispatching through the substrate handler) when
 /// they have already constructed the kind-specific properties shape.
+// step 5 deletes: the synchronous form, kept for callers outside this crate
+// (`persist_attestation_async` is the awaited one every caller here uses).
+#[allow(clippy::disallowed_methods)]
 pub fn persist_attestation(
     content_store: &Arc<dyn ContentStore>,
     location_index: &Arc<dyn LocationIndex>,
@@ -53,10 +56,59 @@ pub fn persist_attestation(
     Ok(hash)
 }
 
+/// Why [`persist_attestation_async`] persisted nothing.
+#[derive(Debug)]
+pub enum PersistFailure {
+    /// The attestation does not encode.
+    Attestation(AttestationError),
+    /// ⛔ **The store refused the entity or the bind did not commit** — the
+    /// store's answer (`500 storage_error` / `507 storage_full`), never an
+    /// attestation the caller is told was created.
+    Store(entity_store::StoreError),
+}
+
+impl std::fmt::Display for PersistFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PersistFailure::Attestation(e) => write!(f, "{e}"),
+            PersistFailure::Store(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// [`persist_attestation`] through the awaited write (PLAN-2026-11-18-a step
+/// 4): the bind runs each consumer's awaited form, and ⛔ **a bind that did not
+/// commit is an `Err`** — the index learns the attestation only once it is
+/// bound. A content-store refusal is the store's (`507` when full), where
+/// [`persist_attestation`] reported it as an encoding failure.
+pub async fn persist_attestation_async(
+    content_store: &dyn ContentStore,
+    pipeline: &dyn WritePipeline,
+    index: &AttestationIndex,
+    storage_path: &str,
+    att: AttestationData,
+) -> Result<Hash, PersistFailure> {
+    let entity = att.to_entity().map_err(PersistFailure::Attestation)?;
+    let hash = entity.content_hash;
+    content_store.put(entity).map_err(PersistFailure::Store)?;
+    let cascade = pipeline
+        .set_async(storage_path, hash, entity_store::EmitContext::default())
+        .await;
+    entity_handler::refused_as_store_error(&cascade, storage_path)
+        .map_err(PersistFailure::Store)?;
+    index.insert(hash, att);
+    Ok(hash)
+}
+
 /// `system/attestation` handler.
 pub struct AttestationHandler {
     content_store: Arc<dyn ContentStore>,
     location_index: Arc<dyn LocationIndex>,
+    /// What this handler's writes go through ([`Self::with_pipeline`]);
+    /// ⚠ until the peer supplies it, an [`entity_store::Unhooked`] over
+    /// `location_index` — on a peer the dispatcher, whose synchronous write
+    /// runs the consumers as every write here did before step 4.
+    pipeline: Arc<dyn WritePipeline>,
     index: Arc<AttestationIndex>,
     qualified_pattern: String,
     /// Needed by `resource_path` — `effective_targets` canonicalizes against
@@ -74,11 +126,20 @@ impl AttestationHandler {
         let qualified_pattern = format!("/{}/system/attestation", local_peer_id);
         Self {
             content_store,
+            pipeline: Arc::new(entity_store::Unhooked::new(location_index.clone())),
             location_index,
             index,
             qualified_pattern,
             local_peer_id,
         }
+    }
+
+    /// ⭐ **The peer's write pipeline** (the same object as the index): the
+    /// handler's binds then wait, run each consumer's awaited form, and report
+    /// a bind that did not commit (PLAN-2026-11-18-a step 4).
+    pub fn with_pipeline(mut self, pipeline: Arc<dyn WritePipeline>) -> Self {
+        self.pipeline = pipeline;
+        self
     }
 
     pub fn index(&self) -> Arc<AttestationIndex> {
@@ -423,15 +484,26 @@ impl AttestationHandler {
                 "attestation: the attesting identity",
             ));
         }
-        match persist_attestation(
-            &self.content_store,
-            &self.location_index,
+        match persist_attestation_async(
+            self.content_store.as_ref(),
+            self.pipeline.as_ref(),
             &self.index,
             resource,
             att.clone(),
-        ) {
+        )
+        .await
+        {
             Ok(hash) => Ok(create_result(hash)),
-            Err(e) => Ok(error(STATUS_BAD_REQUEST, "store_failed", &e.to_string())),
+            Err(PersistFailure::Attestation(e)) => {
+                Ok(error(STATUS_BAD_REQUEST, "store_failed", &e.to_string()))
+            }
+            // ⛔ A bind that did not commit, or a store that refused the
+            // entity, is the store's answer — `500` / `507`, never `200` and
+            // never `400` (step 4).
+            Err(PersistFailure::Store(e)) => Ok(entity_handler::store_refusal_result(
+                &e,
+                "attestation: binding the attestation",
+            )),
         }
     }
 
@@ -476,15 +548,29 @@ impl AttestationHandler {
             },
         };
         for candidate in candidates {
-            let (kept, _effect) = entity_handler::keep_ahead(
+            let (kept, _effect) = entity_handler::keep_ahead_async(
                 candidate,
                 &identity,
                 self.content_store.as_ref(),
-                self.location_index.as_ref(),
+                self.pipeline.as_ref(),
                 window,
-            );
-            if kept.is_ok() {
-                break;
+                entity_store::EmitContext::default(),
+            )
+            .await;
+            match kept {
+                Ok(_) => break,
+                // ⛔ A keep the store could not do is not a candidate that
+                // did not verify: the next one would meet the same store.
+                Err(entity_handler::KeepRefusal::Storage {
+                    status, message, ..
+                }) => {
+                    return Err(if status == entity_handler::STATUS_INSUFFICIENT_STORAGE {
+                        entity_store::StoreError::Full(message)
+                    } else {
+                        entity_store::StoreError::Internal(message)
+                    })
+                }
+                Err(_) => {}
             }
         }
         Ok(())

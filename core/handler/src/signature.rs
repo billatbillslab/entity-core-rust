@@ -26,7 +26,9 @@
 
 use entity_entity::Entity;
 use entity_hash::{invariant_signature_path, Hash, HASH_ALGORITHM_SHA256};
-use entity_store::{ContentStore, LocationIndex, Retentions};
+use entity_store::{
+    ContentStore, EmitContext, LocationIndex, Retentions, StoreError, WritePipeline,
+};
 use entity_types::{PeerData, SignatureData, TYPE_SIGNATURE};
 
 /// The key types this peer verifies (C §2 item 7, DRAFT 6): **only those whose
@@ -309,6 +311,15 @@ pub enum KeepRefusal {
     TargetNotHeld,
     /// The store refused the write.
     Internal(String),
+    /// ⛔ **A read or write the store could not do** (step 4's awaited keep):
+    /// the store's own pair, `500 storage_error` / `507 storage_full`. A
+    /// failed *is it held* read is this, **never [`Self::TargetNotHeld`]**
+    /// (§6.7.6 item 2).
+    Storage {
+        status: u32,
+        code: &'static str,
+        message: String,
+    },
 }
 
 impl KeepRefusal {
@@ -320,6 +331,17 @@ impl KeepRefusal {
             KeepRefusal::UnsupportedKeyType(_) => (400, "unsupported_key_type"),
             KeepRefusal::TargetNotHeld => (404, "target_not_held"),
             KeepRefusal::Internal(_) => (500, "internal_error"),
+            KeepRefusal::Storage { status, code, .. } => (*status, code),
+        }
+    }
+
+    /// A store failure, with the pair [`crate::store_refusal`] gives it.
+    pub fn storage(e: &StoreError, what: &str) -> Self {
+        let (status, code) = crate::store_refusal(e);
+        KeepRefusal::Storage {
+            status,
+            code,
+            message: format!("{what}: {e}"),
         }
     }
 
@@ -329,7 +351,8 @@ impl KeepRefusal {
             KeepRefusal::InvalidParams(m)
             | KeepRefusal::SignatureUnverified(m)
             | KeepRefusal::UnsupportedKeyType(m)
-            | KeepRefusal::Internal(m) => m.clone(),
+            | KeepRefusal::Internal(m)
+            | KeepRefusal::Storage { message: m, .. } => m.clone(),
             KeepRefusal::TargetNotHeld => {
                 "this peer does not hold the entity the signature's target names".into()
             }
@@ -363,6 +386,8 @@ impl KeepRefusal {
 /// ⚠ **No keeper removes what this stores**: a kept signature lasts while its
 /// target is held. The write is the peer's own, under `keep`'s contract; no
 /// grant over a `system/signature/` path is involved, for any caller.
+// step 5 deletes: a synchronous helper kept for other crates' synchronous callers; the awaited sibling is `keep_signature_async`.
+#[allow(clippy::disallowed_methods)]
 pub fn keep_signature(
     signature: &Entity,
     identity_data: &[u8],
@@ -586,6 +611,8 @@ pub fn keep_bound_statement(
 /// binding holds it. **The binding is the event that ends the retention**:
 /// call [`Retentions::release`] on the returned effect once the statement is
 /// bound, or has failed to bind.
+// step 5 deletes: a synchronous helper kept for other crates' synchronous callers; the awaited sibling is `keep_ahead_async`.
+#[allow(clippy::disallowed_methods)]
 pub fn keep_ahead(
     signature: &Entity,
     identity: &Entity,
@@ -713,6 +740,192 @@ pub fn keep_chain(
     Ok(())
 }
 
+// -- The awaited keep (PLAN-2026-11-18-a step 4) ----------------------------
+//
+// ⛔ **The same checks in the same order** — `parse_keep_request`,
+// `verify_keep_request`, *held*, then the store — with the two reads that can
+// fail waiting and failing (`is_held_async`, `load_at_pointer`) and the
+// pointer bound through the awaited write. A failed read is
+// `KeepRefusal::Storage`, never *not held* and never *nothing verifies there*.
+
+/// [`keep_signature`], awaited. `ctx` is the bind's execution context (the
+/// published-root publisher tags its writes; everyone else passes the
+/// default), which replaces the `_via` forms' bind closure.
+pub async fn keep_signature_async(
+    signature: &Entity,
+    identity_data: &[u8],
+    content_store: &dyn ContentStore,
+    pipeline: &dyn WritePipeline,
+    retentions: &Retentions,
+    ctx: EmitContext,
+) -> Result<Kept, KeepRefusal> {
+    let request = parse_keep_request(signature, identity_data)?;
+    verify_keep_request(&request)?;
+    match entity_store::is_held_async(pipeline, retentions, request.target()).await {
+        Ok(true) => {}
+        Ok(false) => return Err(KeepRefusal::TargetNotHeld),
+        Err(e) => return Err(KeepRefusal::storage(&e, "keep: whether the target is held")),
+    }
+    store_kept_async(&request, content_store, pipeline, ctx).await
+}
+
+/// [`store_kept`], awaited.
+pub async fn store_kept_async(
+    request: &KeepRequest<'_>,
+    content_store: &dyn ContentStore,
+    pipeline: &dyn WritePipeline,
+    ctx: EmitContext,
+) -> Result<Kept, KeepRefusal> {
+    let signer_pid = request.identity.canonical_peer_id().ok_or_else(|| {
+        KeepRefusal::SignatureUnverified("`identity` derives no canonical peer_id".into())
+    })?;
+    let target = &request.sig.target;
+    let path = invariant_signature_path(&signer_pid, target);
+
+    put_if_absent(content_store, &request.identity_entity)?;
+    match load_at_pointer(pipeline, content_store, &signer_pid, target).await {
+        Ok(Some(e)) if pointer_signature_verifies(&e, target, &request.identity) => {
+            return Ok(Kept {
+                path,
+                stored: false,
+            })
+        }
+        Ok(_) => {}
+        Err(e) => return Err(KeepRefusal::storage(&e, "keep: the pointer")),
+    }
+    put_if_absent(content_store, request.signature)?;
+    let cascade = pipeline
+        .set_async(&path, request.signature.content_hash, ctx)
+        .await;
+    if let Err(e) = crate::refused_as_store_error(&cascade, &path) {
+        return Err(KeepRefusal::storage(&e, "keep: the pointer write"));
+    }
+    Ok(Kept { path, stored: true })
+}
+
+/// [`keep_with_identity`], awaited.
+pub async fn keep_with_identity_async(
+    signature: &Entity,
+    identity: &Entity,
+    content_store: &dyn ContentStore,
+    pipeline: &dyn WritePipeline,
+    retentions: &Retentions,
+) -> Result<Kept, KeepRefusal> {
+    if identity.entity_type != entity_types::TYPE_PEER {
+        return Err(KeepRefusal::InvalidParams(
+            "keep: `identity` is not a system/peer".into(),
+        ));
+    }
+    keep_signature_async(
+        signature,
+        &identity.data,
+        content_store,
+        pipeline,
+        retentions,
+        EmitContext::default(),
+    )
+    .await
+}
+
+/// [`keep_ahead`], awaited, with the bind's context (see
+/// [`keep_signature_async`]).
+pub async fn keep_ahead_async(
+    signature: &Entity,
+    identity: &Entity,
+    content_store: &dyn ContentStore,
+    pipeline: &dyn WritePipeline,
+    retentions: &Retentions,
+    ctx: EmitContext,
+) -> (Result<Kept, KeepRefusal>, String) {
+    let sig = match SignatureData::from_entity(signature) {
+        Ok(sig) => sig,
+        Err(e) => {
+            return (
+                Err(KeepRefusal::InvalidParams(format!("keep-ahead: {e}"))),
+                String::new(),
+            )
+        }
+    };
+    let effect = entity_store::effect_at("keep-ahead", &sig.target.to_hex());
+    retentions.retain(&effect, sig.target);
+    if identity.entity_type != entity_types::TYPE_PEER {
+        return (
+            Err(KeepRefusal::InvalidParams(
+                "keep: `identity` is not a system/peer".into(),
+            )),
+            effect,
+        );
+    }
+    let kept = keep_signature_async(
+        signature,
+        &identity.data,
+        content_store,
+        pipeline,
+        retentions,
+        ctx,
+    )
+    .await;
+    (kept, effect)
+}
+
+/// [`keep_chain`], awaited: a signer identity that could not be read, and a
+/// keep the store could not do, are `Err` — the chain is not kept, and the
+/// authority it backs must not be bound as if it were.
+pub async fn keep_chain_async(
+    chain: &[Entity],
+    included: &std::collections::HashMap<Hash, Entity>,
+    effect: &str,
+    content_store: &dyn ContentStore,
+    pipeline: &dyn WritePipeline,
+    retentions: &Retentions,
+) -> Result<(), KeepRefusal> {
+    for link in chain {
+        put_if_absent(content_store, link)?;
+        retentions.retain(effect, link.content_hash);
+    }
+    for link in chain {
+        let Ok(token) = entity_capability::CapabilityToken::from_entity(link) else {
+            continue;
+        };
+        let signers: Vec<Hash> = match &token.granter {
+            entity_capability::Granter::Single(h) => vec![*h],
+            entity_capability::Granter::Multi(m) => m.signers.clone(),
+        };
+        for signer in signers {
+            let identity = match included.get(&signer) {
+                Some(identity) => identity.clone(),
+                None => match content_store.load(&signer).await {
+                    Ok(Some(identity)) => identity,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        return Err(KeepRefusal::storage(&e, "keep-chain: a signer identity"))
+                    }
+                },
+            };
+            for candidate in
+                entity_entity::signatures_by_signer(included.values(), &link.content_hash, &signer)
+            {
+                match keep_with_identity_async(
+                    candidate,
+                    &identity,
+                    content_store,
+                    pipeline,
+                    retentions,
+                )
+                .await
+                {
+                    Ok(_) => break,
+                    Err(refusal @ (KeepRefusal::Internal(_) | KeepRefusal::Storage { .. })) => {
+                        return Err(refusal)
+                    }
+                    Err(_) => continue,
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn put_if_absent(content_store: &dyn ContentStore, entity: &Entity) -> Result<(), KeepRefusal> {
     if content_store.has(&entity.content_hash) {
         // Held. A store that keeps later covers it: a write scope's commit
@@ -762,6 +975,8 @@ fn identity_as_carried(data: &[u8]) -> Result<(PeerData, usize), KeepRefusal> {
 
 #[cfg(test)]
 mod tests {
+    // Rows build fixtures with the synchronous writes until step 5 deletes them
+    #![allow(clippy::disallowed_methods)]
     //! C §6's `keep` rows and the read recipe's, driven at the function every
     //! keeper and the `system/signature` handler call. The wire rows are go's
     //! (`security.signature_keep_*`); these pin the order and the predicates.
@@ -998,5 +1213,97 @@ mod tests {
         assert!(verifiable_key_type("ed448").is_some());
         assert!(verifiable_key_type("ml-dsa-65").is_none());
         assert!(verifiable_key_type("experimental-test").is_none());
+    }
+
+    // -- The awaited keep (step 4) -------------------------------------------
+
+    /// ⛔ **The awaited keep answers what the synchronous one answers on a
+    /// readable store, and a failed *is it held* read is the store's pair,
+    /// never `404 target_not_held`** (§6.7.6 item 2).
+    #[tokio::test]
+    async fn the_awaited_keep_keeps_as_keep_does_and_an_unreadable_index_is_a_storage_error() {
+        let f = f();
+        let pipeline =
+            entity_store::Unhooked::over(std::sync::Arc::new(MemoryLocationIndex::new()));
+        f.cs.put(f.target.clone()).unwrap();
+        #[allow(clippy::disallowed_methods)]
+        pipeline.set(&format!("/{}/app/t", f.pid), f.target.content_hash);
+        let sig = f.genuine();
+        let keep = || {
+            keep_signature_async(
+                &sig,
+                &f.id.data,
+                &f.cs,
+                &*pipeline,
+                &f.r,
+                EmitContext::default(),
+            )
+        };
+        let kept = keep().await.unwrap();
+        assert!(kept.stored);
+        assert_eq!(
+            pipeline
+                .lookup(&invariant_signature_path(&f.pid, &f.target.content_hash))
+                .await
+                .unwrap(),
+            Some(sig.content_hash)
+        );
+        assert!(
+            !keep().await.unwrap().stored,
+            "already there, as keep answers"
+        );
+
+        let unreadable = entity_store::Unhooked::over(std::sync::Arc::new(
+            entity_store::testing::UnreadableUnder::new(""),
+        ));
+        let refused = keep_signature_async(
+            &sig,
+            &f.id.data,
+            &f.cs,
+            &*unreadable,
+            &f.r,
+            EmitContext::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.status_code(), (500, "storage_error"));
+    }
+
+    /// ⛔ **A marker that could not be confirmed absent is not written as if
+    /// it were, and not reported as written** (S-7: a revocation with no
+    /// marker revoked nothing).
+    #[tokio::test]
+    async fn an_awaited_marker_write_over_an_unreadable_index_is_an_error_not_done() {
+        let cs = MemoryContentStore::new();
+        let token = Hash::compute("test", b"token");
+        let by = Hash::compute("test", b"by");
+        let pid = Keypair::from_seed([33u8; 32]).peer_id().to_string();
+        let readable =
+            entity_store::Unhooked::over(std::sync::Arc::new(MemoryLocationIndex::new()));
+        crate::write_revocation_marker_async(&pid, &token, by, None, 1, &cs, &*readable)
+            .await
+            .unwrap();
+        let path = entity_hash::revocation_marker_path(&pid, &token);
+        let first = readable.lookup(&path).await.unwrap();
+        assert!(first.is_some());
+        crate::write_revocation_marker_async(&pid, &token, by, None, 2, &cs, &*readable)
+            .await
+            .unwrap();
+        assert_eq!(readable.lookup(&path).await.unwrap(), first, "idempotent");
+
+        let unreadable = entity_store::Unhooked::over(std::sync::Arc::new(
+            entity_store::testing::UnreadableUnder::new(""),
+        ));
+        assert!(
+            crate::write_revocation_marker_async(&pid, &token, by, None, 1, &cs, &*unreadable)
+                .await
+                .is_err()
+        );
+        assert!(
+            crate::holds_issuance_record_async(&pid, &token, &*unreadable)
+                .await
+                .is_err(),
+            "could not say, never not held"
+        );
     }
 }

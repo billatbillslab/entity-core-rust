@@ -978,6 +978,10 @@ fn dispatch_store(
         }
     };
 
+    // step 5: the evaluator is synchronous (a trampoline under `stacker`), so
+    // `store` binds through the synchronous write. ⚠ A bind the pipeline
+    // refuses is not seen here and `store` answers `true`.
+    #[allow(clippy::disallowed_methods)]
     ctx.location_index.set(&qualified, hash);
 
     ComputeValue::Primitive(Value::Bool(true))

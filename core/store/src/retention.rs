@@ -455,9 +455,33 @@ impl RetentionEndHook {
     }
 }
 
+impl RetentionEndHook {
+    /// The one decision both forms make, over what the path binds NOW (read
+    /// by the caller): the generation naming the bound authority survives,
+    /// every other ends.
+    fn settle(&self, path: &str, now_bound: Option<&Entity>) {
+        self.retentions.settle_bound(path, now_bound);
+    }
+
+    /// ⛔ **A body that could not be read ends nothing** (§6.7.6): ending a
+    /// generation on a failed read could drop a signature the path still
+    /// binds. The binding stays; the cascade reports `500 storage_error`.
+    fn unreadable(&self, path: &str, error: &StoreError) -> CascadeHalt {
+        tracing::error!(path = %path, error = %error, "retention end: the bound body could not be read; nothing released");
+        CascadeHalt {
+            consumer_name: self.name().to_string(),
+            error_code: 500,
+            wire_code: "storage_error".to_string(),
+            error_message: format!("the entity bound at {path} could not be read: {error}"),
+            is_error: true,
+        }
+    }
+}
+
 impl SyncTreeHook for RetentionEndHook {
-    // step 4: a `SyncTreeHook` runs inside the synchronous write; its read
-    // waits when the write path can (PLAN-2026-11-18-a step 4).
+    // step 5 deletes: the synchronous form, for the synchronous write road.
+    // ⚠ Fails OPEN on that road: an unreadable bound body reads as nothing
+    // bound and every generation at the path ends. The awaited form halts.
     #[allow(clippy::disallowed_methods)]
     fn on_tree_change(
         &self,
@@ -469,8 +493,29 @@ impl SyncTreeHook for RetentionEndHook {
             return Ok(());
         }
         let now = event.new_hash.and_then(|h| self.content_store.get(&h));
-        self.retentions.settle_bound(&event.path, now.as_ref());
+        self.settle(&event.path, now.as_ref());
         Ok(())
+    }
+
+    fn on_tree_change_async<'a>(
+        &'a self,
+        event: &'a TreeChangeEvent,
+        _ctx: &'a mut ExecutionContext,
+    ) -> crate::PipelineFuture<'a, Result<(), CascadeHalt>> {
+        Box::pin(async move {
+            if !self.retentions.has_bound_at(&event.path) {
+                return Ok(());
+            }
+            let now = match event.new_hash {
+                Some(h) => match self.content_store.load(&h).await {
+                    Ok(now) => now,
+                    Err(e) => return Err(self.unreadable(&event.path, &e)),
+                },
+                None => None,
+            };
+            self.settle(&event.path, now.as_ref());
+            Ok(())
+        })
     }
 
     fn name(&self) -> &str {
@@ -493,6 +538,9 @@ pub fn effect_at(kind: &str, binding_path: &str) -> String {
 /// A scan: `keep` is the one reader and it is not a hot path. ⚠ The listing
 /// prefix is `""` — every key starts with it — so nothing a store keeps under
 /// an unusual root is skipped.
+// step 5 deletes: a synchronous `pub` helper other crates' sync callers use;
+// `is_bound_anywhere_async` is the waiting form.
+#[allow(clippy::disallowed_methods)]
 pub fn is_bound_anywhere(location_index: &dyn LocationIndex, hash: &Hash) -> bool {
     location_index.list("").iter().any(|e| e.hash == *hash)
 }
@@ -502,8 +550,44 @@ pub fn is_held(location_index: &dyn LocationIndex, retentions: &Retentions, hash
     retentions.retains(hash) || is_bound_anywhere(location_index, hash)
 }
 
+/// [`is_bound_anywhere`] through the waiting scan: `Err` when the index could
+/// not be read to the end — **never *unreferenced*** (§6.7.6 items 2, 3).
+pub async fn is_bound_anywhere_async(
+    location_index: &dyn LocationIndex,
+    hash: &Hash,
+) -> crate::IndexResult<bool> {
+    let mut after: Option<String> = None;
+    loop {
+        let page = location_index
+            .scan("", after.as_deref(), crate::SCAN_PAGE)
+            .await?;
+        if page.entries.iter().any(|e| e.hash == *hash) {
+            return Ok(true);
+        }
+        match page.next {
+            Some(next) => after = Some(next),
+            None => return Ok(false),
+        }
+    }
+}
+
+/// [`is_held`] through the waiting scan: `Err` is *could not say*, never *not
+/// held*. A retention answers without reading.
+pub async fn is_held_async(
+    location_index: &dyn LocationIndex,
+    retentions: &Retentions,
+    hash: &Hash,
+) -> crate::IndexResult<bool> {
+    if retentions.retains(hash) {
+        return Ok(true);
+    }
+    is_bound_anywhere_async(location_index, hash).await
+}
+
 #[cfg(test)]
 mod tests {
+    // Rows build fixtures with the synchronous writes until step 5 deletes them
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::MemoryLocationIndex;
 
@@ -675,6 +759,69 @@ mod tests {
         assert!(
             r.retains(&h("L")),
             "a failed read released a generation its authority still relies on"
+        );
+    }
+
+    /// ⛔ Step 4: **the commit observer's awaited form ends nothing on a body
+    /// it could not read.** Driven through a real awaited write on a
+    /// `NotifyingLocationIndex`, which is the road that reaches the hook. The
+    /// synchronous form read the replacement as *nothing bound* and ended every
+    /// generation at the path; the awaited form halts `500 storage_error`, the
+    /// binding stays, and the replaced authority holds what it held.
+    #[test]
+    fn the_retention_end_observer_halts_on_an_unreadable_replacement_and_releases_nothing() {
+        use crate::WritePipeline;
+        let peer = "testPeerAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let cs = Arc::new(crate::testing::ColdBodiesStore::new());
+        let r = Arc::new(Retentions::new());
+        r.register_authority("t", Arc::new(authority_by_data));
+        let li = crate::NotifyingLocationIndex::new(
+            Arc::new(MemoryLocationIndex::new()),
+            Arc::new(|_| {}),
+        );
+        li.register_hook(Arc::new(RetentionEndHook::new(r.clone(), cs.clone(), peer)));
+        let bind = |p: &str, tag: &str, state: &str, held: &str| {
+            let hash = cs.put(authority(tag, state)).unwrap();
+            let g = r.begin_bound(p, tag);
+            r.retain(g.effect(), h(held));
+            let res = now(li.set_async(p, hash, ExecutionContext::default()));
+            assert!(res.binding_committed);
+            g.bound();
+        };
+
+        // Control: a readable replacement by another authority ends the
+        // replaced generation, and the cascade completes.
+        let p1 = format!("/{peer}/one");
+        bind(&p1, "a", "1", "L1");
+        let c = cs.put(authority("c", "1")).unwrap();
+        let res = now(li.set_async(&p1, c, ExecutionContext::default()));
+        assert!(
+            res.consumers_errored.is_empty(),
+            "control: a readable body halts nothing"
+        );
+        assert!(
+            !r.retains(&h("L1")),
+            "control: the replaced authority's generation ends"
+        );
+
+        // The same replacement, its body unreadable.
+        let p2 = format!("/{peer}/two");
+        bind(&p2, "a", "2", "L2");
+        let d = cs.put(authority("d", "2")).unwrap();
+        cs.make_unreadable(d);
+        let res = now(li.set_async(&p2, d, ExecutionContext::default()));
+        assert!(res.binding_committed, "a halt never reverses a binding");
+        let halt = res
+            .consumers_errored
+            .first()
+            .expect("an unreadable bound body was settled as if nothing were bound");
+        assert_eq!(
+            (halt.error_code, halt.wire_code.as_str()),
+            (500, "storage_error")
+        );
+        assert!(
+            r.retains(&h("L2")),
+            "a failed read released a generation the path may still rely on"
         );
     }
 

@@ -19,6 +19,7 @@ use entity_hash::Hash;
 
 use crate::handler::IdentityHandler;
 use crate::kinds::{identity_lifecycle_kinds, KIND_IDENTITY_CERT};
+use crate::road::{on_the_sync_road, Road};
 use crate::validation::{identity_topology_for, IdentityCtx, Topology};
 
 pub(crate) fn is_identity_kind(att: &AttestationData) -> bool {
@@ -64,7 +65,7 @@ pub fn identity_entitled_signers_arriving(
     signers
 }
 
-// step 4: reads only for a hash in `binds` — a write the sync keeper
+// step 5 (a sync walk callback, which cannot wait): reads only for a hash in `binds` — a write the sync keeper
 // (`PreBindHook`) is inside, synchronously; a local create passes no `binds`
 // and reads nothing here. A quorum this write binds that fails to read is not
 // seen as one: nothing is kept for it (fail closed).
@@ -106,15 +107,69 @@ fn identity_entitled_by_topology(
     }
 }
 
+impl IdentityHandler {
+    /// ⛔ **The keeper, once, for both forms of the hook** (step 4, rule 2):
+    /// the body reads go through the road, and the keep through its pipeline.
+    /// A keeper keeps; it judges nothing and refuses nothing, so **a read
+    /// that fails keeps nothing** — the arrival pass then judges the
+    /// statement over what was kept, and it does not verify (fail closed).
+    async fn keep_arriving_on(
+        &self,
+        road: Road,
+        hash: Hash,
+        carried: &HashMap<Hash, Entity>,
+        binds: &HashSet<Hash>,
+    ) -> Option<entity_store::PreBindRelease> {
+        let entity = self.body_on(road, &hash).await.ok()??;
+        if entity.entity_type != entity_types::TYPE_ATTESTATION {
+            return None;
+        }
+        let att = AttestationData::from_entity(&entity).ok()?;
+        // What a revocation is about is selected like a keeper's set: bound,
+        // or bound by this same write (item 42), never only carried.
+        let about_identity = match self.attestation_index.get(&att.attested) {
+            Some(t) => is_identity_kind(&t),
+            None if binds.contains(&att.attested) => self
+                .body_on(road, &att.attested)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|e| AttestationData::from_entity(&e).ok())
+                .is_some_and(|t| is_identity_kind(&t)),
+            None => false,
+        };
+        let relevant = is_identity_kind(&att)
+            || (att.kind() == Some(entity_attestation::KIND_REVOCATION) && about_identity);
+        if !relevant {
+            return None;
+        }
+        let window = entity_store::Retentions::new();
+        let mut identities: Vec<(Hash, Entity)> = Vec::new();
+        for signer in self.entitled_with_carried_signatures(&hash, &att, carried, binds) {
+            let identity = match carried.get(&signer).cloned() {
+                Some(i) => i,
+                None => match self.body_on(road, &signer).await {
+                    Ok(Some(i)) => i,
+                    // Not held, or not readable: nothing is kept for it.
+                    Ok(None) | Err(_) => continue,
+                },
+            };
+            identities.push((signer, identity));
+        }
+        // A keep the store could not do keeps nothing: fail closed, as above.
+        let _ = self
+            .keep_entitled_carried_on(road, &hash, &identities, carried, &window)
+            .await;
+        Some(Box::new(move || drop(window)))
+    }
+}
+
 impl entity_store::PreBindHook for IdentityHandler {
     fn name(&self) -> &str {
         "identity/sync-keeper"
     }
 
-    // step 4: a `PreBindHook` runs inside the synchronous bind and cannot
-    // wait. A read that fails is `None`: nothing is kept, and the arrival
-    // pass then judges the statement over what was kept (fail closed).
-    #[allow(clippy::disallowed_methods)]
+    // step 5 deletes: the synchronous form, for the synchronous write road.
     fn before_bind(
         &self,
         _path: &str,
@@ -122,43 +177,26 @@ impl entity_store::PreBindHook for IdentityHandler {
         carried: &HashMap<Hash, Entity>,
         binds: &HashSet<Hash>,
     ) -> Option<entity_store::PreBindRelease> {
-        let entity = self.content_store.get(&hash)?;
-        if entity.entity_type != entity_types::TYPE_ATTESTATION {
-            return None;
-        }
-        let att = AttestationData::from_entity(&entity).ok()?;
-        // What a revocation is about is selected like a keeper's set: bound,
-        // or bound by this same write (item 42), never only carried.
-        let about_identity = || {
-            self.attestation_index
-                .get(&att.attested)
-                .or_else(|| {
-                    let e = binds
-                        .contains(&att.attested)
-                        .then(|| self.content_store.get(&att.attested))??;
-                    AttestationData::from_entity(&e).ok()
-                })
-                .is_some_and(|t| is_identity_kind(&t))
-        };
-        let relevant = is_identity_kind(&att)
-            || (att.kind() == Some(entity_attestation::KIND_REVOCATION) && about_identity());
-        if !relevant {
-            return None;
-        }
-        let window = entity_store::Retentions::new();
-        let identities: Vec<(Hash, Entity)> = self
-            .entitled_with_carried_signatures(&hash, &att, carried, binds)
-            .into_iter()
-            .filter_map(|signer| {
-                let identity = carried
-                    .get(&signer)
-                    .cloned()
-                    .or_else(|| self.content_store.get(&signer))?;
-                Some((signer, identity))
-            })
-            .collect();
-        self.keep_entitled_carried(&hash, &identities, carried, &window);
-        Some(Box::new(move || drop(window)))
+        on_the_sync_road(async {
+            Ok::<_, entity_store::StoreError>(
+                self.keep_arriving_on(Road::Sync, hash, carried, binds)
+                    .await,
+            )
+        })
+        .ok()
+        .flatten()
+    }
+
+    /// The awaited form: bodies through `load`, the keep through the awaited
+    /// keep (`keep_ahead_async`) on the peer's pipeline.
+    fn before_bind_async<'a>(
+        &'a self,
+        _path: &'a str,
+        hash: Hash,
+        carried: &'a HashMap<Hash, Entity>,
+        binds: &'a HashSet<Hash>,
+    ) -> entity_store::PipelineFuture<'a, Option<entity_store::PreBindRelease>> {
+        Box::pin(self.keep_arriving_on(Road::Awaited, hash, carried, binds))
     }
 }
 
@@ -191,27 +229,45 @@ impl IdentityHandler {
     /// The keep loop over resolved `(signer, identity)` pairs — selected by
     /// [`Self::entitled_with_carried_signatures`]; each road resolves the
     /// identities its own way (a local create waits on `load` and refuses a
-    /// failed read; the sync hook cannot wait, step 4).
-    pub(crate) fn keep_entitled_carried(
+    /// failed read; the keeper keeps nothing on one).
+    pub(crate) async fn keep_entitled_carried_on(
         &self,
+        road: Road,
         hash: &Hash,
         identities: &[(Hash, Entity)],
         carried: &HashMap<Hash, Entity>,
         window: &entity_store::Retentions,
-    ) {
+    ) -> Result<(), entity_store::StoreError> {
+        let pipeline = self.pipeline_on(road);
         for (signer, identity) in identities {
             for candidate in entity_entity::signatures_by_signer(carried.values(), hash, signer) {
-                let (kept, _effect) = entity_handler::keep_ahead(
+                let (kept, _effect) = entity_handler::keep_ahead_async(
                     candidate,
                     identity,
                     self.content_store.as_ref(),
-                    self.location_index.as_ref(),
+                    pipeline.as_ref(),
                     window,
-                );
-                if kept.is_ok() {
-                    break;
+                    entity_store::EmitContext::default(),
+                )
+                .await;
+                match kept {
+                    Ok(_) => break,
+                    // ⛔ A keep the store could not do is not a candidate
+                    // that did not verify (step 4): the caller decides — a
+                    // local create refuses, the keeper keeps nothing.
+                    Err(entity_handler::KeepRefusal::Storage {
+                        status, message, ..
+                    }) => {
+                        return Err(if status == entity_handler::STATUS_INSUFFICIENT_STORAGE {
+                            entity_store::StoreError::Full(message)
+                        } else {
+                            entity_store::StoreError::Internal(message)
+                        })
+                    }
+                    Err(_) => {}
                 }
             }
         }
+        Ok(())
     }
 }

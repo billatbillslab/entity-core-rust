@@ -117,7 +117,7 @@ pub use sdk::{
     content_remove_if_unbound, ChangeType, ContentRemoveOutcome, EntitySDK, FieldInfo, HandlerInfo,
     HistoryQueryOptions, HistoryQueryResult, HistoryTransition, InspectDispatchEvent,
     InspectWireDirection, InspectWireEvent, PeerContext, PeerContextBuilder, PeerMetadata,
-    QueryMatch, QueryResults, SdkError, TreeChangeEvent, TypeInfo,
+    QueryMatch, QueryResults, SdkError, TreeChangeEvent, TypeInfo, WriteOutcome,
 };
 pub use subscription::{
     RawSubscriptionHandle, SubscribeLimits, SubscribeOptions, SubscriptionInfo, SubscriptionOps,

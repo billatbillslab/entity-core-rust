@@ -27,7 +27,7 @@
 use std::sync::Arc;
 
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::{ContentStore, ExecutionContext, LocationIndex, StoreError, WritePipeline};
 
 /// The config entity an operator sets the retention window on (v1.23 §3.4 A.1),
 /// peer-qualified at use. The window is the `retention_ms` **field within that
@@ -77,9 +77,10 @@ pub fn marker_root(local_peer_id: &str) -> String {
 /// content-addressed and may be referenced from anywhere — a reaper that
 /// followed a path removal with a store delete would be a data-loss bug wearing
 /// a GC costume. The tree is the index this obligation is about.
-// step 4: reached from the marker-BIND path (`write_lost_error_marker_ext`,
-// sync) and from `core/peer`'s sync dispatcher collector. A marker that cannot
-// be read is kept, never removed: the reaper removes only what it identified.
+// step 5 deletes: the synchronous sweep, for `core/peer`'s synchronous
+// dispatcher collector. A marker that cannot be read is kept, never removed:
+// the reaper removes only what it identified. [`collect_expired_markers_async`]
+// is the awaited form.
 #[allow(clippy::disallowed_methods)]
 pub fn collect_expired_markers(
     content_store: &Arc<dyn ContentStore>,
@@ -88,36 +89,15 @@ pub fn collect_expired_markers(
     retention_ms: u64,
     now_ms: u64,
 ) -> usize {
-    if retention_ms == RETAIN_MARKERS_FOREVER {
+    let Some(cutoff) = cutoff(retention_ms, now_ms) else {
         return 0;
-    }
-    // Clock before epoch+window: nothing can be expired yet, and an unsigned
-    // subtraction here would wrap into a cutoff that collects everything.
-    if now_ms <= retention_ms {
-        return 0;
-    }
-    let cutoff = now_ms - retention_ms;
-
+    };
     let mut collected = 0;
     for entry in location_index.list(&marker_root(local_peer_id)) {
         let Some(entity) = content_store.get(&entry.hash) else {
             continue;
         };
-        if entity.entity_type != TYPE_CHAIN_ERROR_LOST {
-            // Not a marker — an intermediate binding, or something else's.
-            // Removing a binding we did not identify is how a reaper becomes a
-            // data-loss bug.
-            continue;
-        }
-        let Some(timestamp) = marker_timestamp_ms(&entity.data) else {
-            continue;
-        };
-        // The timestamp is captured at failure **origination** (§3.10.6), not at
-        // bind time, which is what makes it a sound age: a redelivered marker
-        // does not look younger than the failure it records. A marker with no
-        // timestamp (or `0`) is never aged out — absent evidence is not evidence
-        // of age.
-        if timestamp == 0 || timestamp > cutoff {
+        if !expired(&entity, cutoff) {
             continue;
         }
         if location_index.remove(&entry.path).is_some() {
@@ -125,6 +105,83 @@ pub fn collect_expired_markers(
         }
     }
     collected
+}
+
+/// [`collect_expired_markers`] through the reads and the unbind that wait.
+///
+/// ⛔ **A reaper removes only what it identified, and only while it is still
+/// what it identified**: a marker whose body could not be read is KEPT (a
+/// failed read is not evidence of age), and each removal is a
+/// compare-and-remove against the hash the sweep read, so a path rebound
+/// while the sweep waited is left alone. A listing that fails is `Err` and
+/// removes nothing.
+pub async fn collect_expired_markers_async(
+    content_store: &dyn ContentStore,
+    pipeline: &dyn WritePipeline,
+    local_peer_id: &str,
+    retention_ms: u64,
+    now_ms: u64,
+) -> Result<usize, StoreError> {
+    let Some(cutoff) = cutoff(retention_ms, now_ms) else {
+        return Ok(0);
+    };
+    let mut collected = 0;
+    for entry in entity_store::scan_all(pipeline, &marker_root(local_peer_id)).await? {
+        let entity = match content_store.load(&entry.hash).await {
+            Ok(Some(entity)) => entity,
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!(
+                    path = %entry.path,
+                    error = %e,
+                    "v1.23 §3.4 A.1: a marker could not be read; kept"
+                );
+                continue;
+            }
+        };
+        if !expired(&entity, cutoff) {
+            continue;
+        }
+        if pipeline
+            .compare_and_remove_async(&entry.path, entry.hash, ExecutionContext::default())
+            .await
+            .is_ok()
+        {
+            collected += 1;
+        }
+    }
+    Ok(collected)
+}
+
+/// The origination time before which a marker is collected, or `None` when
+/// nothing can be: retention `0` ([`RETAIN_MARKERS_FOREVER`]), or a clock
+/// before epoch+window (an unsigned subtraction there would wrap into a
+/// cutoff that collects everything).
+fn cutoff(retention_ms: u64, now_ms: u64) -> Option<u64> {
+    if retention_ms == RETAIN_MARKERS_FOREVER || now_ms <= retention_ms {
+        return None;
+    }
+    Some(now_ms - retention_ms)
+}
+
+/// ⛔ **ONE rule, both sweeps**: is this binding a §3.10 marker older than
+/// `cutoff`?
+fn expired(entity: &entity_entity::Entity, cutoff: u64) -> bool {
+    if entity.entity_type != TYPE_CHAIN_ERROR_LOST {
+        // Not a marker — an intermediate binding, or something else's.
+        // Removing a binding we did not identify is how a reaper becomes a
+        // data-loss bug.
+        return false;
+    }
+    let Some(timestamp) = marker_timestamp_ms(&entity.data) else {
+        return false;
+    };
+    // The timestamp is captured at failure **origination** (§3.10.6), not at
+    // bind time, which is what makes it a sound age: a redelivered marker
+    // does not look younger than the failure it records. A marker with no
+    // timestamp (or `0`) is never aged out — absent evidence is not evidence
+    // of age.
+    timestamp != 0 && timestamp <= cutoff
 }
 
 /// Read the v1.23 operator knob — `retention_ms` out of this peer's own
@@ -139,8 +196,10 @@ pub fn collect_expired_markers(
 /// `Some(0)` is meaningful and distinct from `None`: it is the operator
 /// explicitly choosing [`RETAIN_MARKERS_FOREVER`], which is why this returns an
 /// `Option` rather than folding "absent" and "zero" together.
-// step 4: the same two sync callers as `collect_expired_markers`. A config that
-// cannot be read yields the working default (advisory, never a precondition).
+// step 5 deletes: the synchronous read, for `core/peer`'s synchronous
+// dispatcher collector. ⚠ FAILS OPEN: a config that cannot be read yields the
+// working default there, so an operator's `0` (keep forever) read as unreadable
+// collects at 24 h. [`retention_from_config_async`] refuses instead.
 #[allow(clippy::disallowed_methods)]
 pub fn retention_from_config(
     content_store: &Arc<dyn ContentStore>,
@@ -151,6 +210,28 @@ pub fn retention_from_config(
     let hash: Hash = location_index.get(&path)?;
     let entity = content_store.get(&hash)?;
     decode_retention_ms(&entity.data)
+}
+
+/// [`retention_from_config`] through the reads that wait and fail.
+///
+/// ⛔ **`Err` when the config is bound and could not be read** — never the
+/// default window: the operator's knob includes `0`, *keep forever*, and a
+/// sweep run on the default over an unreadable `0` deletes what they kept. The
+/// caller skips the sweep. Unbound, not held, undecodable or without the field
+/// is `Ok(None)`, the default, as before.
+pub async fn retention_from_config_async(
+    content_store: &dyn ContentStore,
+    location_index: &dyn LocationIndex,
+    local_peer_id: &str,
+) -> Result<Option<u64>, StoreError> {
+    let path = format!("/{}/{}", local_peer_id, MARKER_RETENTION_CONFIG_PATH);
+    let Some(hash) = location_index.lookup(&path).await? else {
+        return Ok(None);
+    };
+    Ok(content_store
+        .load(&hash)
+        .await?
+        .and_then(|entity| decode_retention_ms(&entity.data)))
 }
 
 /// `retention_ms` out of a `system/config/chain-errors` body. Unknown fields are

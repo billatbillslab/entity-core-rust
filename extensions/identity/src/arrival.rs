@@ -23,6 +23,7 @@ use entity_attestation::AttestationData;
 use entity_hash::Hash;
 
 use crate::handler::IdentityHandler;
+use crate::road::{on_the_sync_road, Road, Unfinished};
 use crate::sync_keeper::is_identity_kind;
 
 /// `system/identity/{public,internal}/cert/{h}` or
@@ -48,11 +49,52 @@ impl entity_store::PostMergeHook for IdentityHandler {
         "identity/arrival"
     }
 
-    // step 4: a `PostMergeHook` runs inside the synchronous merge and cannot
-    // wait. A statement whose body fails to read is skipped by this pass.
-    #[allow(clippy::disallowed_methods)]
+    // step 5 deletes: the synchronous form, for the synchronous merge.
     fn after_merge(&self, applied: &[(String, Hash)]) {
+        if let Err(e) = on_the_sync_road(self.arrive_on(Road::Sync, applied)) {
+            arrival_unfinished(&e);
+        }
+    }
+
+    /// ⛔ **The awaited form reads through `load` / `lookup` and writes through
+    /// the awaited writes**; a statement whose body cannot be read is not
+    /// skipped as *not an attestation* (step 4).
+    fn after_merge_async<'a>(
+        &'a self,
+        applied: &'a [(String, Hash)],
+    ) -> entity_store::PipelineFuture<'a, ()> {
+        Box::pin(async move {
+            if let Err(e) = self.arrive_on(Road::Awaited, applied).await {
+                arrival_unfinished(&e);
+            }
+        })
+    }
+}
+
+/// ⚠ **A `PostMergeHook` has no channel to report on** (`after_merge` returns
+/// nothing; the merge it follows has already answered). So a pass that could
+/// not read what it judges is logged at `error`, after doing everything it
+/// could: every readable statement judged, every readable cap marked. The
+/// statement it could not read stays bound and unjudged — and its effects
+/// unapplied — until the next arrival or invoked `process_attestation`.
+fn arrival_unfinished(e: &entity_store::StoreError) {
+    tracing::error!(error = %e, "identity arrival pass did not complete");
+}
+
+impl IdentityHandler {
+    /// The arrival pass, once, for both forms of the hook (step 4, rule 2).
+    async fn arrive_on(
+        &self,
+        road: Road,
+        applied: &[(String, Hash)],
+    ) -> Result<(), entity_store::StoreError> {
         let own = self.qualify("");
+        // ⛔ **No verdict on an anchor that cannot be read** (step 4; §6.7.6
+        // item 3): the verdicts read `peer-config` synchronously, where a
+        // failed read is *no anchor* — and the pass UNBINDS what it refuses.
+        // A destructive pass whose precondition read failed does not run.
+        self.read_peer_config_on(road).await?;
+        let mut unfinished = Unfinished::default();
         let mut publishes: Vec<Hash> = Vec::new();
         let mut statements: Vec<(&str, Hash, AttestationData)> = Vec::new();
         let mut touched = false;
@@ -65,8 +107,13 @@ impl entity_store::PostMergeHook for IdentityHandler {
                 continue;
             }
             touched = true;
-            let Some(entity) = self.content_store.get(hash) else {
-                continue;
+            let entity = match self.body_on(road, hash).await {
+                Ok(Some(e)) => e,
+                Ok(None) => continue,
+                Err(e) => {
+                    unfinished.note(format!("the statement bound at {path}"), e);
+                    continue;
+                }
             };
             if entity.entity_type != entity_types::TYPE_ATTESTATION {
                 continue;
@@ -87,7 +134,11 @@ impl entity_store::PostMergeHook for IdentityHandler {
             }
         }
         for quorum_id in &publishes {
-            self.seed_contacts_cache(quorum_id);
+            unfinished.absorb(
+                self.seed_contacts_cache_on(road, quorum_id)
+                    .await
+                    .map(|_| ()),
+            );
         }
         // Judged over what was KEPT: the keeper ran before each binding, and
         // carrying persists nothing.
@@ -105,16 +156,30 @@ impl entity_store::PostMergeHook for IdentityHandler {
         // change a dependent's verdict). The cap effects, which no verdict
         // reads, run once at the end, for what is still accepted — never for
         // a statement a later pass refused.
+        //
+        // ⛔ **A statement whose binding cannot be read is not judged, and is
+        // never unbound** (step 4): *is it still bound* answered *no* on a
+        // failed read and the statement dropped out of the pass silently.
         let mut moved = vec![false; statements.len()];
         let mut verdict: Vec<Option<bool>> = vec![None; statements.len()];
+        let mut unreadable = vec![false; statements.len()];
         loop {
             // Bounded: a pass that changes nothing ends it, and each statement
             // can flip only so often; this is a backstop, not the rule.
             for _ in 0..=statements.len() + 1 {
                 let mut changed = false;
                 for (i, (path, hash, att)) in statements.iter().enumerate() {
-                    if self.location_index.get(path) != Some(*hash) {
+                    if unreadable[i] {
                         continue;
+                    }
+                    match self.binding_on(road, path).await {
+                        Ok(b) if b == Some(*hash) => {}
+                        Ok(_) => continue,
+                        Err(e) => {
+                            unreadable[i] = true;
+                            unfinished.note(format!("the binding at {path}"), e);
+                            continue;
+                        }
                     }
                     let ok = self.judge_bound(hash, att, &actx).is_ok();
                     if verdict[i] != Some(ok) {
@@ -123,7 +188,10 @@ impl entity_store::PostMergeHook for IdentityHandler {
                     }
                     if ok && !moved[i] {
                         moved[i] = true;
-                        self.follow_handle_if_rotation(hash, att, &actx);
+                        unfinished.absorb(
+                            self.follow_handle_if_rotation_on(road, hash, att, &actx)
+                                .await,
+                        );
                     }
                 }
                 if !changed {
@@ -132,10 +200,22 @@ impl entity_store::PostMergeHook for IdentityHandler {
             }
             let mut unbound = false;
             for (i, (path, hash, _)) in statements.iter().enumerate() {
-                if verdict[i] == Some(false) && self.location_index.get(path) == Some(*hash) {
-                    tracing::debug!(path, "identity arrival refused: unbound");
-                    self.location_index.remove(path);
-                    unbound = true;
+                if unreadable[i] || verdict[i] != Some(false) {
+                    continue;
+                }
+                match self.binding_on(road, path).await {
+                    Ok(b) if b == Some(*hash) => {}
+                    Ok(_) => continue,
+                    Err(e) => {
+                        unreadable[i] = true;
+                        unfinished.note(format!("the binding at {path}"), e);
+                        continue;
+                    }
+                }
+                tracing::debug!(path, "identity arrival refused: unbound");
+                match self.unbind_on(road, path).await {
+                    Ok(()) => unbound = true,
+                    Err(e) => unfinished.note(format!("unbinding the refused {path}"), e),
                 }
             }
             if !unbound {
@@ -143,15 +223,24 @@ impl entity_store::PostMergeHook for IdentityHandler {
             }
         }
         for (i, (path, hash, att)) in statements.iter().enumerate() {
-            if verdict[i] == Some(true) && self.location_index.get(path) == Some(*hash) {
-                self.apply_cap_effects(hash, att, &actx, None);
+            if unreadable[i] || verdict[i] != Some(true) {
+                continue;
+            }
+            match self.binding_on(road, path).await {
+                Ok(b) if b == Some(*hash) => unfinished.absorb(
+                    self.apply_cap_effects_on(road, hash, att, &actx, None)
+                        .await,
+                ),
+                Ok(_) => {}
+                Err(e) => unfinished.note(format!("the binding at {path}"), e),
             }
         }
         // §6.3's `(revocation, *)` arm, at this write's fixed point (repair
         // set §7.14 item 3): a revocation this merge bound, or one a quorum
         // event in it lets count, ends the caps on its road.
         if touched {
-            self.end_caps_on_revoked_roads(&actx);
+            unfinished.absorb(self.end_caps_on_revoked_roads_on(road, &actx).await);
         }
+        unfinished.finish("identity: the arrival pass")
     }
 }

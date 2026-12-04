@@ -308,7 +308,7 @@ async fn dispatch(
             request_id,
             peer_id,
             entity,
-        } => handle_content_put(state, request_id, peer_id, entity),
+        } => handle_content_put(state, request_id, peer_id, entity).await,
         Request::ContentHas {
             request_id,
             peer_id,
@@ -1286,9 +1286,24 @@ async fn handle_put(
         fut.await
     };
     match result {
-        Ok(hash) => Response::Put {
+        Ok((hash, entity_sdk::WriteOutcome::Committed)) => Response::Put {
             request_id,
             result: Ok(WireHash::from(hash)),
+        },
+        // Step 4: the SDK reports a `207` as a write that landed. The worker
+        // wire carries a hash or an error, so a halt stays an error here, as
+        // it was, saying what happened (a wire change would bump
+        // `PROTOCOL_VERSION`).
+        Ok((hash, entity_sdk::WriteOutcome::Halted(cascade))) => Response::Put {
+            request_id,
+            result: Err(WireError::from(entity_sdk::SdkError::TreeError(format!(
+                "written as {hash}, and a consumer halted: {:?}",
+                cascade
+                    .consumers_halted
+                    .iter()
+                    .map(|h| h.consumer_name.as_str())
+                    .collect::<Vec<_>>()
+            )))),
         },
         Err(e) => Response::Put {
             request_id,
@@ -1453,7 +1468,7 @@ fn handle_content_get(
     }
 }
 
-fn handle_content_put(
+async fn handle_content_put(
     state: Rc<RefCell<WorkerState>>,
     request_id: RequestId,
     peer_id: String,
@@ -1481,7 +1496,11 @@ fn handle_content_put(
             result: Err(peer_not_found(&peer_id)),
         };
     };
-    match peer_ctx.store().put_content(entity) {
+    // Kept before it is answered (K-55): the awaited content put, its owning
+    // future taken out from under the state borrow before it is awaited.
+    let fut = peer_ctx.store().put_content_async(entity);
+    drop(st);
+    match fut.await {
         Ok(h) => Response::ContentPut {
             request_id,
             result: Ok(WireHash::from(h)),

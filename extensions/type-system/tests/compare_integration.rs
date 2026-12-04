@@ -1,4 +1,6 @@
 //! End-to-end tests for `system/type:compare` and `system/type:compatible`.
+// Rows build fixtures with the synchronous writes until step 5 deletes them.
+#![allow(clippy::disallowed_methods)]
 
 use std::sync::Arc;
 

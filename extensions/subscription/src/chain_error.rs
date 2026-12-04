@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use entity_entity::Entity;
 use entity_hash::Hash;
-use entity_store::{ContentStore, ExecutionContext, LocationIndex};
+use entity_store::{ContentStore, ExecutionContext};
 
 /// Reason codes for limit-suppression cases (§4.6).
 pub(crate) const REASON_MAX_EVENTS_REACHED: &str = "max_events_reached";
@@ -131,6 +131,10 @@ pub(crate) fn capture_failure_timestamp_ms() -> u64 {
 /// retry, or any reactive behavior beyond surfacing the failure for
 /// inspect tooling and `validate-peer`'s `CAT-CHAIN-COMPLETION` check.
 #[allow(clippy::too_many_arguments)]
+// step 5 deletes: the synchronous marker bind, for the synchronous write road
+// (the notifier's synchronous form). The awaited roads bind through
+// [`write_lost_error_marker_async`].
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn write_lost_error_marker(
     content_store: &Arc<dyn ContentStore>,
     location_index: &Arc<dyn entity_store::WritePipeline>,
@@ -143,6 +147,101 @@ pub(crate) fn write_lost_error_marker(
     timestamp_ms: u64,
     attribution: &MarkerAttribution,
 ) {
+    let Some(marker) = lost_marker(
+        local_peer_id,
+        chain_id,
+        subscription_id,
+        deliver_uri,
+        reason,
+        status,
+        timestamp_ms,
+    ) else {
+        return;
+    };
+    let LostMarker {
+        path: marker_path,
+        entity,
+        chain_id: chain_id_original,
+    } = marker;
+    match content_store.put(entity) {
+        Ok(h) => {
+            let component_grant = location_index.get(&component_grant_path(local_peer_id));
+            let bind_ctx = marker_context(&chain_id_original, component_grant, attribution);
+            location_index.set_with_context(&marker_path, h, bind_ctx);
+        }
+        Err(e) => {
+            tracing::warn!(
+                path = %marker_path,
+                error = %e,
+                "subscription §4.7: lost-error marker bind FAILED"
+            );
+        }
+    }
+}
+
+/// [`write_lost_error_marker`] through the reads and the write that wait:
+/// ⛔ **`Err` when the marker did not land** — its body refused, the
+/// component grant unreadable, or the bind refused before it bound — never a
+/// marker reported written that is not there. The caller decides what a
+/// marker that did not land means (the notifier halts; the delivery worker,
+/// which has no one to answer, logs).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn write_lost_error_marker_async(
+    content_store: &dyn ContentStore,
+    location_index: &dyn entity_store::WritePipeline,
+    local_peer_id: &str,
+    chain_id: &str,
+    subscription_id: &str,
+    deliver_uri: &str,
+    reason: &str,
+    status: u32,
+    timestamp_ms: u64,
+    attribution: &MarkerAttribution,
+) -> Result<(), entity_store::StoreError> {
+    let Some(LostMarker {
+        path: marker_path,
+        entity,
+        chain_id: chain_id_original,
+    }) = lost_marker(
+        local_peer_id,
+        chain_id,
+        subscription_id,
+        deliver_uri,
+        reason,
+        status,
+        timestamp_ms,
+    )
+    else {
+        return Ok(());
+    };
+    let h = content_store.put(entity)?;
+    let component_grant = location_index
+        .lookup(&component_grant_path(local_peer_id))
+        .await?;
+    let bind_ctx = marker_context(&chain_id_original, component_grant, attribution);
+    let cascade = location_index.set_async(&marker_path, h, bind_ctx).await;
+    entity_handler::refused_as_store_error(&cascade, &marker_path)
+}
+
+/// A §4.7 `lost` marker: where it binds, the body, and the chain id its body
+/// records (the original, where the path carries the sanitized segment).
+struct LostMarker {
+    path: String,
+    entity: Entity,
+    chain_id: String,
+}
+
+/// The marker [`write_lost_error_marker`] binds, built once for both roads.
+/// `None` when the body cannot be built (logged).
+fn lost_marker(
+    local_peer_id: &str,
+    chain_id: &str,
+    subscription_id: &str,
+    deliver_uri: &str,
+    reason: &str,
+    status: u32,
+    timestamp_ms: u64,
+) -> Option<LostMarker> {
     let safe_reason = sanitize_reason_segment(reason);
     let chain_id_original = if chain_id.is_empty() {
         subscription_id
@@ -206,7 +305,7 @@ pub(crate) fn write_lost_error_marker(
                 error = %e,
                 "subscription §4.7: lost-error marker entity build FAILED"
             );
-            return;
+            return None;
         }
     };
     let marker_path = format!(
@@ -217,63 +316,59 @@ pub(crate) fn write_lost_error_marker(
         safe_reason,
         entity.content_hash.to_hex(),
     );
-    match content_store.put(entity) {
-        Ok(h) => {
-            // W6 attribution (ruling 18 — MUST). The subscription component's
-            // own grant authorizes this substrate write; the triggering
-            // caller's cap is NOTED as `caller_capability`. `set_with_context`
-            // carries the split on the emit pathway so attribution-persisting
-            // consumers (history's W6 rule) record who caused it — the binding
-            // itself is byte-identical to a plain `set`. A `None` grant (the
-            // grant not yet bootstrapped, or a foreign build) degrades to the
-            // pre-W6 unattributed bind, exactly as the continuation twin.
-            let component_grant = resolve_component_grant(location_index.as_ref(), local_peer_id);
-            let bind_ctx = ExecutionContext {
-                chain_id: Some(chain_id_original.to_string()),
-                author: attribution.author,
-                caller_capability: attribution.caller_capability,
-                request_id: attribution.request_id.clone(),
-                capability: component_grant,
-                handler_grant: component_grant,
-                handler_pattern: Some("system/subscription".to_string()),
-                operation: Some(attribution.operation.to_string()),
-                ..Default::default()
-            };
-            location_index.set_with_context(&marker_path, h, bind_ctx);
-        }
-        Err(e) => {
-            tracing::warn!(
-                path = %marker_path,
-                error = %e,
-                "subscription §4.7: lost-error marker bind FAILED"
-            );
-        }
+    Some(LostMarker {
+        path: marker_path,
+        entity,
+        chain_id: chain_id_original.to_string(),
+    })
+}
+
+/// W6 attribution (ruling 18 — MUST). The subscription component's own grant
+/// authorizes this substrate write; the triggering caller's cap is NOTED as
+/// `caller_capability`. The context carries the split on the emit pathway so
+/// attribution-persisting consumers (history's W6 rule) record who caused it —
+/// the binding itself is byte-identical to a plain `set`. A `None` grant (the
+/// grant not yet bootstrapped, or a foreign build) degrades to the pre-W6
+/// unattributed bind, exactly as the continuation twin.
+fn marker_context(
+    chain_id_original: &str,
+    component_grant: Option<Hash>,
+    attribution: &MarkerAttribution,
+) -> ExecutionContext {
+    ExecutionContext {
+        chain_id: Some(chain_id_original.to_string()),
+        author: attribution.author,
+        caller_capability: attribution.caller_capability,
+        request_id: attribution.request_id.clone(),
+        capability: component_grant,
+        handler_grant: component_grant,
+        handler_pattern: Some("system/subscription".to_string()),
+        operation: Some(attribution.operation.to_string()),
+        ..Default::default()
     }
 }
 
-/// Resolve the subscription component's self-issued handler grant, bound at
-/// `/{peer}/system/capability/grants/system/subscription` by §6.9 step 6
-/// (`create_handler_grant`). This is the authority the marker write rides —
-/// substrate authority, not a chain cap. Looked up at bind time (an exceptional
-/// failure path, not a hot path) so it is robust to bootstrap ordering: the
-/// engine is constructed before the grant is minted, but every marker bind
-/// happens long after. `None` when the grant is absent.
-fn resolve_component_grant(
-    location_index: &dyn LocationIndex,
-    local_peer_id: &str,
-) -> Option<Hash> {
-    location_index.get(&format!(
+/// Where the subscription component's self-issued handler grant is bound
+/// (§6.9 step 6, `create_handler_grant`). This is the authority the marker
+/// write rides — substrate authority, not a chain cap. Looked up at bind time
+/// (an exceptional failure path, not a hot path) so it is robust to bootstrap
+/// ordering: the engine is constructed before the grant is minted, but every
+/// marker bind happens long after. Unbound is `None`.
+fn component_grant_path(local_peer_id: &str) -> String {
+    format!(
         "/{}/system/capability/grants/system/subscription",
         local_peer_id
-    ))
+    )
 }
 
 #[cfg(test)]
 mod tests {
+    // Rows build fixtures with the synchronous writes until step 5 deletes them.
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_store::{
-        CascadeHalt, MemoryContentStore, MemoryLocationIndex, NotifyingLocationIndex, SyncTreeHook,
-        TreeChangeEvent,
+        CascadeHalt, LocationIndex, MemoryContentStore, MemoryLocationIndex,
+        NotifyingLocationIndex, SyncTreeHook, TreeChangeEvent,
     };
 
     /// §4.7 marker bind carries the W6 attribution split (ruling 18 — MUST).

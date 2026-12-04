@@ -2244,3 +2244,195 @@ async fn an_unreadable_entitled_signer_identity_is_a_storage_error_not_an_update
         "nothing is bound on a failed read"
     );
 }
+
+// ---------------------------------------------------------------------------
+// PLAN-2026-11-18-a step 4: the write path can wait
+// ---------------------------------------------------------------------------
+
+/// ⛔ **`:create` and `:update` whose bind did not commit answer the store's
+/// failure, never `200`.** The handler binds through the peer's pipeline; the
+/// pipeline cannot read the binding it would replace under
+/// `system/quorum/`, so it refuses (`500 storage_error`, nothing bound, the
+/// update not indexed). The synchronous `set` had no answer to give.
+#[tokio::test]
+async fn step4_a_create_or_update_whose_bind_does_not_commit_is_a_storage_error() {
+    use entity_handler::Handler;
+    let pid = Keypair::from_seed([0x71; 32]).peer_id().to_string();
+    let mut h = Harness::new();
+    let unreadable: Arc<dyn LocationIndex> = Arc::new(entity_store::testing::UnreadableUnder::new(
+        format!("/{pid}/system/quorum/"),
+    ));
+    h.location_index = unreadable.clone();
+    h.add_peer("f");
+    h.add_peer("n");
+    let pipeline = Arc::new(entity_store::NotifyingLocationIndex::new(
+        unreadable.clone(),
+        Arc::new(|_| {}),
+    ));
+    let handler = crate::QuorumHandler::new(
+        h.content_store.clone(),
+        pipeline.clone(),
+        h.attestation_index.clone(),
+        h.resolver_registry.clone(),
+        h.signer_set_cache.clone(),
+        pid.clone(),
+    )
+    .with_pipeline(pipeline);
+
+    // :create
+    let q = QuorumData {
+        signers: vec![h.peer("f")],
+        threshold: 1,
+        signer_resolution: None,
+        name: None,
+        metadata: None,
+    };
+    let q_entity = q.to_entity().unwrap();
+    let q_hash = q_entity.content_hash;
+    let q_path = format!("/{pid}/{}", path_quorum(&q_hash));
+    let create = quorum_op_ctx(
+        "create",
+        vec![
+            (
+                text("signers"),
+                Value::Array(vec![Value::Bytes(h.peer("f").to_bytes().to_vec())]),
+            ),
+            (text("threshold"), entity_ecf::integer(1)),
+        ],
+        Some(q_path.clone()),
+    );
+    let r = handler.handle(&create).await.unwrap();
+    assert_eq!(
+        status_code(&r),
+        (500, Some("storage_error".into())),
+        ":create — a bind that did not commit was answered as a created quorum"
+    );
+    assert_eq!(unreadable.get(&q_path), None, "nothing is bound");
+
+    // :update, over a quorum bound (and readable to the synchronous walk).
+    h.content_store.put(q_entity).unwrap();
+    unreadable.set(&q_path, q_hash);
+    let before = unreadable.list("/").len();
+    let r = handler
+        .handle(&quorum_op_ctx(
+            "update",
+            update_params(&q_hash, &h.peer("n")),
+            Some(q_path.clone()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        status_code(&r),
+        (500, Some("storage_error".into())),
+        ":update — a bind that did not commit was answered as an update"
+    );
+    assert_eq!(unreadable.list("/").len(), before, "nothing is bound");
+    assert!(
+        h.attestation_index
+            .lookup_by_kind(KIND_QUORUM_UPDATE)
+            .is_empty(),
+        "an update that did not bind is not indexed"
+    );
+}
+
+/// ⛔ **The keeper's AWAITED form keeps what the synchronous form keeps**
+/// (step 4, rule 2: one decision, two roads). G = [F]; an update of G to [N]
+/// signed by F arrives by an awaited carrying write (`set_carrying_async`, the
+/// road `tree:merge` takes now) carrying F's signature and identity →
+/// afterwards G's set is [N] with nothing carried: F's signature was kept.
+/// Control: nothing carried → nothing kept → G is still [F].
+#[tokio::test]
+async fn step4_the_keepers_awaited_form_keeps_a_synced_updates_signature() {
+    use entity_store::WritePipeline as _;
+    for carry in [true, false] {
+        let pid = Keypair::from_seed([0x72; 32]).peer_id().to_string();
+        let mut h = Harness::new();
+        h.add_peer("f");
+        h.add_peer("n");
+        let q = QuorumData {
+            signers: vec![h.peer("f")],
+            threshold: 1,
+            signer_resolution: None,
+            name: None,
+            metadata: None,
+        };
+        let q_entity = q.to_entity().unwrap();
+        let g = q_entity.content_hash;
+        h.content_store.put(q_entity).unwrap();
+        h.location_index
+            .set(&format!("/{pid}/{}", path_quorum(&g)), g);
+        let d = Arc::new(entity_store::NotifyingLocationIndex::new(
+            h.location_index.clone(),
+            Arc::new(|_| {}),
+        ));
+        d.register_hook(Arc::new(entity_attestation::AttestationIndexHook::new(
+            h.attestation_index.clone(),
+            h.content_store.clone(),
+            pid.clone(),
+        )));
+        let keeper = Arc::new(
+            crate::QuorumHandler::new(
+                h.content_store.clone(),
+                d.clone(),
+                h.attestation_index.clone(),
+                h.resolver_registry.clone(),
+                h.signer_set_cache.clone(),
+                pid.clone(),
+            )
+            .with_pipeline(d.clone()),
+        );
+        d.register_pre_bind_hook(keeper);
+        let n = h.peer("n");
+        let mut props = vec![
+            (text("kind"), text(KIND_QUORUM_UPDATE)),
+            (
+                text("new_signers"),
+                Value::Array(vec![Value::Bytes(n.to_bytes().to_vec())]),
+            ),
+            (text("new_threshold"), entity_ecf::integer(1)),
+        ];
+        props.sort_by(|a, b| a.0.as_text().unwrap_or("").cmp(b.0.as_text().unwrap_or("")));
+        let update = AttestationData {
+            attesting: g,
+            attested: g,
+            properties: props,
+            supersedes: None,
+            not_before: None,
+            expires_at: None,
+        };
+        let u_entity = update.to_entity().unwrap();
+        let u = u_entity.content_hash;
+        h.content_store.put(u_entity).unwrap();
+        let mut carried = HashMap::new();
+        if carry {
+            let kp = h.keypairs.get("f").unwrap();
+            let sig = SignatureData {
+                target: u,
+                signer: h.peer("f"),
+                signature: kp.sign(&u.to_bytes()).to_vec(),
+            }
+            .to_entity()
+            .unwrap();
+            carried.insert(sig.content_hash, sig);
+            let id = kp.peer_entity().unwrap();
+            carried.insert(id.content_hash, id);
+        }
+        let r = d
+            .set_carrying_async(
+                &format!("/{pid}/{}", path_quorum_event(&g, &u)),
+                u,
+                Default::default(),
+                &carried,
+                &std::collections::HashSet::from([u]),
+            )
+            .await;
+        assert!(r.binding_committed);
+        h.signer_set_cache.invalidate(&g);
+        let set = current_signer_set(&g, &h.ctx()).unwrap();
+        assert_eq!(
+            set.signers == vec![n],
+            carry,
+            "carried = {carry}: the awaited keeper kept F's signature, so the update took effect"
+        );
+    }
+}

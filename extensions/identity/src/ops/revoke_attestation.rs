@@ -145,6 +145,12 @@ impl IdentityHandler {
         {
             return Ok(e);
         }
+        // The anchor is `peer-config`'s, and phase 1 and the cascade read it
+        // synchronously: one that cannot be read is reported before anything binds, never *no
+        // anchor* (a refusal for the wrong reason, or a skipped cascade).
+        if let Err(e) = self.read_peer_config_on(crate::road::Road::Awaited).await {
+            return Ok(crate::ops::process_attestation::store_failure(&e));
+        }
         if let Err(refused) = self.persist_kept(ctx, &path, rev_att.clone()).await {
             return Ok(*refused);
         }
@@ -160,13 +166,32 @@ impl IdentityHandler {
         // marked `target.attested` for a controller cert alone: a key handed
         // off from it kept its cap, a key holding by a second cert lost one,
         // and revoking a handoff ended nothing.
+        //
+        // ⛔ **A cascade that could not read every cap it sweeps is `500
+        // storage_error` / `507`** (step 4; §6.7.6 item 3): it marks every
+        // cap it can read, both sweeps run, and the answer names the rest —
+        // never `200` over a cap left live because it failed to read.
         let kept_only = std::collections::HashMap::new();
         let actx = self.ctx(&kept_only);
+        let road = crate::road::Road::Awaited;
+        let mut unfinished = crate::road::Unfinished::default();
         if let Some(anchor) = crate::lifecycle::agent_anchor(&actx) {
             let holders = crate::holders::controller_holders(&anchor, &actx);
-            self.end_holders_of(&(target_hash, target.clone()), &anchor, &holders, &actx);
+            unfinished.absorb(
+                self.end_holders_of_on(
+                    road,
+                    &(target_hash, target.clone()),
+                    &anchor,
+                    &holders,
+                    &actx,
+                )
+                .await,
+            );
         }
-        self.end_caps_on_revoked_roads(&actx);
+        unfinished.absorb(self.end_caps_on_revoked_roads_on(road, &actx).await);
+        if let Err(e) = unfinished.finish("identity:revoke_attestation's §6.4 cascade") {
+            return Ok(crate::ops::process_attestation::store_failure(&e));
+        }
 
         Ok(revoke_attestation_result(rev_hash))
     }

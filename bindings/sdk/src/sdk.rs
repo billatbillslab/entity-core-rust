@@ -31,6 +31,8 @@ use entity_crypto::Keypair;
 use entity_entity::Entity;
 use entity_hash::Hash;
 use entity_peer::{DispatchEvent, Peer, PeerBuilder, PeerConfig, PeerShared, WireEvent};
+/// What a write reports (store DRAFT 2 §5.3), and the cascade a halt carries.
+pub use entity_store::{CascadeHalt, CascadeResult, WriteOutcome};
 // Re-export tree change types for subscribers.
 pub use entity_store::{ChangeType, LocationEntry, TreeChangeEvent};
 // Re-export inspectability event types so SDK consumers don't reach
@@ -2528,7 +2530,7 @@ impl EntitySDK {
         peer_id: &str,
         path: &str,
         entity: Entity,
-    ) -> impl std::future::Future<Output = Result<Hash, SdkError>> + 'static {
+    ) -> impl std::future::Future<Output = Result<(Hash, WriteOutcome), SdkError>> + 'static {
         let resolved = self
             .peer_or_err(peer_id)
             .map(|pc| pc.put(path.to_string(), entity));
@@ -2710,7 +2712,7 @@ impl EntitySDK {
         path: &str,
         entity: Entity,
         expected: Option<Hash>,
-    ) -> Result<Hash, SdkError> {
+    ) -> Result<(Hash, WriteOutcome), SdkError> {
         self.peer_or_err(peer_id)?
             .put_cas(path, entity, expected)
             .await
@@ -3205,10 +3207,12 @@ impl PeerContext {
     ///
     /// Matches Go SDK's `AppPeer.MintChainCapability` in
     /// `workbench-go/entitysdk/capability_mint.go:56`.
-    pub fn mint_chain_capability(
+    /// The chain capability and its signature, built and signed, persisted
+    /// nowhere: one statement of the token for both mint forms.
+    fn chain_capability_and_signature(
         &self,
         grants: Vec<entity_capability::GrantEntry>,
-    ) -> Result<Entity, SdkError> {
+    ) -> Result<(Entity, Entity), SdkError> {
         if grants.is_empty() {
             return Err(SdkError::HandlerError(
                 "mint_chain_capability requires at least one grant".into(),
@@ -3235,15 +3239,6 @@ impl PeerContext {
         let cap_entity = token
             .to_entity()
             .map_err(|e| SdkError::HandlerError(format!("encode chain cap: {}", e)))?;
-        // ⛔ -K §5.1: a chain capability is a root this peer signs and later
-        // presents to itself as a standing principal, so it is recorded.
-        entity_handler::record_issuance(
-            self.shared.peer_id.as_str(),
-            &cap_entity,
-            self.shared.content_store.as_ref(),
-            self.shared.location_index.as_ref(),
-        )
-        .map_err(|e| SdkError::HandlerError(format!("persist chain cap: {}", e)))?;
 
         // Sign the cap's content hash and persist the signature so
         // chain-walk validators (V7 §5.5) can resolve the sibling
@@ -3268,11 +3263,87 @@ impl PeerContext {
         ]));
         let sig_entity = Entity::new(entity_entity::TYPE_SIGNATURE, sig_data)
             .map_err(|e| SdkError::HandlerError(format!("encode chain cap signature: {}", e)))?;
+        Ok((cap_entity, sig_entity))
+    }
+
+    #[deprecated(
+        note = "use `mint_chain_capability_async`: it keeps the issuance record before the token is handed back (K-56)"
+    )]
+    pub fn mint_chain_capability(
+        &self,
+        grants: Vec<entity_capability::GrantEntry>,
+    ) -> Result<Entity, SdkError> {
+        let (cap_entity, sig_entity) = self.chain_capability_and_signature(grants)?;
+        // ⛔ -K §5.1: a chain capability is a root this peer signs and later
+        // presents to itself as a standing principal, so it is recorded.
+        entity_handler::record_issuance(
+            self.shared.peer_id.as_str(),
+            &cap_entity,
+            self.shared.content_store.as_ref(),
+            self.shared.location_index.as_ref(),
+        )
+        .map_err(|e| SdkError::HandlerError(format!("persist chain cap: {}", e)))?;
         self.shared
             .content_store
             .put(sig_entity)
             .map_err(|e| SdkError::HandlerError(format!("persist chain cap signature: {}", e)))?;
 
+        Ok(cap_entity)
+    }
+
+    /// ⭐ [`Self::mint_chain_capability`], awaited (K-56's remainder): the
+    /// issuance record and the signature are written in a write scope that
+    /// **commits before the token is handed back**, so on a store that keeps
+    /// later (IndexedDB) the app can never send a token whose record is still
+    /// queued, and lose it — refused by root trust when it is presented here
+    /// (-K: *recorded before it leaves*). `Err` with the store's pair when the
+    /// record or its commit was refused; the token is then not returned.
+    pub async fn mint_chain_capability_async(
+        &self,
+        grants: Vec<entity_capability::GrantEntry>,
+    ) -> Result<Entity, SdkError> {
+        self.mint_chain_capability_kept(grants, None).await
+    }
+
+    /// The one awaited mint, optionally binding the cap at `bound_at` in the
+    /// same scope.
+    async fn mint_chain_capability_kept(
+        &self,
+        grants: Vec<entity_capability::GrantEntry>,
+        bound_at: Option<&str>,
+    ) -> Result<Entity, SdkError> {
+        let (cap_entity, sig_entity) = self.chain_capability_and_signature(grants)?;
+        let shared = &self.shared;
+        let (written, commit) = entity_store::scope::run(async {
+            entity_handler::record_issuance_async(
+                shared.peer_id.as_str(),
+                &cap_entity,
+                shared.content_store.as_ref(),
+                shared.pipeline.as_ref(),
+            )
+            .await
+            .map_err(|e| sdk_error_of_store(&e, "persist chain cap"))?;
+            shared
+                .content_store
+                .put(sig_entity)
+                .map_err(|e| sdk_error_of_store(&e, "persist chain cap signature"))?;
+            if let Some(path) = bound_at {
+                let cascade = shared
+                    .pipeline
+                    .set_async(
+                        path,
+                        cap_entity.content_hash,
+                        entity_store::ExecutionContext::default(),
+                    )
+                    .await;
+                entity_handler::refused_as_store_error(&cascade, path)
+                    .map_err(|e| sdk_error_of_store(&e, "bind chain cap"))?;
+            }
+            Ok::<_, SdkError>(())
+        })
+        .await;
+        written?;
+        commit.map_err(|e| sdk_error_of_store(&e, "chain cap: not kept"))?;
         Ok(cap_entity)
     }
 
@@ -3288,6 +3359,7 @@ impl PeerContext {
     ///
     /// Matches Go SDK's `AppPeer.MintChainCapabilityBound` in
     /// `workbench-go/entitysdk/capability_mint.go:110`.
+    #[deprecated(note = "use `mint_chain_capability_bound_async` (K-56)")]
     pub fn mint_chain_capability_bound(
         &self,
         grants: Vec<entity_capability::GrantEntry>,
@@ -3299,11 +3371,30 @@ impl PeerContext {
                 "mint_chain_capability_bound requires a non-empty tree path".into(),
             ));
         }
+        #[allow(deprecated)]
         let cap_entity = self.mint_chain_capability(grants)?;
         self.shared
             .location_index
             .set(&tree_path, cap_entity.content_hash);
         Ok(cap_entity)
+    }
+
+    /// [`Self::mint_chain_capability_bound`], awaited: the record, the
+    /// signature and the binding at `tree_path` commit together before the
+    /// token is handed back (K-56).
+    pub async fn mint_chain_capability_bound_async(
+        &self,
+        grants: Vec<entity_capability::GrantEntry>,
+        tree_path: impl Into<String>,
+    ) -> Result<Entity, SdkError> {
+        let tree_path = tree_path.into();
+        if tree_path.is_empty() {
+            return Err(SdkError::HandlerError(
+                "mint_chain_capability_bound requires a non-empty tree path".into(),
+            ));
+        }
+        self.mint_chain_capability_kept(grants, Some(&tree_path))
+            .await
     }
 
     // -- Typed extension wrappers --
@@ -3581,12 +3672,20 @@ impl PeerContext {
     /// Returns an **owning** future so it can be spawned from sync contexts
     /// (`rt.spawn(ctx.put(...))`) as well as awaited directly. Same pattern
     /// as [`execute`](Self::execute).
+    ///
+    /// ⭐ **It answers what the write did** (store DRAFT 2 §5.3): the hash and
+    /// [`WriteOutcome::Committed`], or [`WriteOutcome::Halted`] for a `207` —
+    /// the binding landed and a consumer stopped the chain, named in the
+    /// cascade. A `207` was answered `Err("unexpected status 207")`: a write
+    /// that landed, reported as one that failed.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn put(
         &self,
         path: impl Into<String>,
         entity: Entity,
-    ) -> impl std::future::Future<Output = Result<Hash, SdkError>> + Send + 'static {
+    ) -> impl std::future::Future<Output = Result<(Hash, WriteOutcome), SdkError>> + Send + 'static
+    {
+        let entity_hash = entity.content_hash;
         let shared = self.shared.clone();
         let generation = self.generation.clone();
         let path: String = path.into();
@@ -3610,18 +3709,18 @@ impl PeerContext {
                 entity_peer::connection::DispatchCeiling::PeerRoot,
             );
             match execute_fn("system/tree".into(), "put".into(), params, opts).await {
-                Ok(result) if result.status == 200 => {
+                Ok(result) => {
+                    let outcome = write_outcome_of(&result, &format!("tree put: {path}"))?;
                     generation.fetch_add(1, Ordering::Relaxed);
-                    let hash = parse_content_hash(&result.result)?;
-                    Ok(hash)
+                    let hash = match outcome {
+                        WriteOutcome::Committed => parse_content_hash(&result.result)?,
+                        // A `207`'s body is the partial-result, not the put
+                        // result; the peer stored this entity under its own
+                        // hash (a mismatch is refused `400` before any bind).
+                        WriteOutcome::Halted(_) => entity_hash,
+                    };
+                    Ok((hash, outcome))
                 }
-                Ok(result) => Err(SdkError::from_handler_result(
-                    &result,
-                    format!("tree put: {}", path),
-                )
-                .unwrap_or_else(|| {
-                    SdkError::TreeError(format!("unexpected status {}", result.status))
-                })),
                 Err(e) => Err(SdkError::TreeError(e.to_string())),
             }
         }
@@ -3869,7 +3968,8 @@ impl PeerContext {
         &self,
         path: impl Into<String>,
         entity: Entity,
-    ) -> impl std::future::Future<Output = Result<Hash, SdkError>> + 'static {
+    ) -> impl std::future::Future<Output = Result<(Hash, WriteOutcome), SdkError>> + 'static {
+        let entity_hash = entity.content_hash;
         let shared = self.shared.clone();
         let generation = self.generation.clone();
         let path: String = path.into();
@@ -3893,18 +3993,18 @@ impl PeerContext {
                 entity_peer::connection::DispatchCeiling::PeerRoot,
             );
             match execute_fn("system/tree".into(), "put".into(), params, opts).await {
-                Ok(result) if result.status == 200 => {
+                Ok(result) => {
+                    let outcome = write_outcome_of(&result, &format!("tree put: {path}"))?;
                     generation.fetch_add(1, Ordering::Relaxed);
-                    let hash = parse_content_hash(&result.result)?;
-                    Ok(hash)
+                    let hash = match outcome {
+                        WriteOutcome::Committed => parse_content_hash(&result.result)?,
+                        // A `207`'s body is the partial-result, not the put
+                        // result; the peer stored this entity under its own
+                        // hash (a mismatch is refused `400` before any bind).
+                        WriteOutcome::Halted(_) => entity_hash,
+                    };
+                    Ok((hash, outcome))
                 }
-                Ok(result) => Err(SdkError::from_handler_result(
-                    &result,
-                    format!("tree put: {}", path),
-                )
-                .unwrap_or_else(|| {
-                    SdkError::TreeError(format!("unexpected status {}", result.status))
-                })),
                 Err(e) => Err(SdkError::TreeError(e.to_string())),
             }
         }
@@ -3942,7 +4042,7 @@ impl PeerContext {
         path: &str,
         entity: Entity,
         expected: Option<Hash>,
-    ) -> Result<Hash, SdkError> {
+    ) -> Result<(Hash, WriteOutcome), SdkError> {
         let current = self.get(path).await?.map(|e| e.content_hash);
         if current != expected {
             return Err(SdkError::Conflict {
@@ -4530,7 +4630,22 @@ impl<'a> Scope<'a> {
         self.peer_ctx.store().get(&self.resolve(relative))
     }
 
+    /// Store an entity at a relative path and wait until it is kept (L0;
+    /// [`StoreAccess::put_async`]).
+    pub async fn put_async(
+        &self,
+        relative: &str,
+        entity: Entity,
+    ) -> Result<(Hash, WriteOutcome), SdkError> {
+        self.peer_ctx
+            .store()
+            .put_async(&self.resolve(relative), entity)
+            .await
+    }
+
     /// Store an entity at a relative path (L0 — direct store access).
+    #[deprecated(note = "use `put_async` (K-55)")]
+    #[allow(deprecated)]
     pub fn put(&self, relative: &str, entity: Entity) -> Result<Hash, SdkError> {
         self.peer_ctx.store().put(&self.resolve(relative), entity)
     }
@@ -4545,7 +4660,18 @@ impl<'a> Scope<'a> {
         self.peer_ctx.store().has(&self.resolve(relative))
     }
 
+    /// Unbind a relative path and wait until the removal is kept (L0;
+    /// [`StoreAccess::remove_async`]).
+    pub async fn remove_async(&self, relative: &str) -> Result<(bool, WriteOutcome), SdkError> {
+        self.peer_ctx
+            .store()
+            .remove_async(&self.resolve(relative))
+            .await
+    }
+
     /// Remove an entity at a relative path (L0 — direct store access).
+    #[deprecated(note = "use `remove_async` (K-55)")]
+    #[allow(deprecated)]
     pub fn remove(&self, relative: &str) -> bool {
         self.peer_ctx.store().remove(&self.resolve(relative))
     }
@@ -4647,6 +4773,130 @@ pub(crate) fn build_remove_params() -> Result<Entity, SdkError> {
         entity_ecf::Value::Map(vec![(entity_ecf::text("entity"), entity_ecf::Value::Null)]);
     Entity::new("system/tree/put-request", entity_ecf::to_ecf(&params_map))
         .map_err(|e| SdkError::TreeError(format!("build remove params: {}", e)))
+}
+
+/// An L0 write the tree refused, as the SDK's error with the same pair a
+/// dispatched write answers (`SdkError::from_status`).
+fn sdk_error_of_tree(e: entity_tree::TreeError) -> SdkError {
+    match e {
+        entity_tree::TreeError::Refused {
+            status,
+            code,
+            message,
+        } => SdkError::from_status(status, Some(code), message.clone())
+            .unwrap_or(SdkError::TreeError(message)),
+        other => SdkError::TreeError(other.to_string()),
+    }
+}
+
+/// A store refusal, as the SDK's error with its pair (`507` / `500`).
+fn sdk_error_of_store(e: &entity_store::StoreError, what: &str) -> SdkError {
+    let (status, code) = entity_handler::store_refusal(e);
+    SdkError::from_status(status, Some(code.to_string()), format!("{what}: {e}"))
+        .unwrap_or_else(|| SdkError::TreeError(format!("{what}: {e}")))
+}
+
+/// ⛔ **A dispatched write's answer, read as store DRAFT 2 §5.3 says**: `200`
+/// is a full commit, `207` a commit whose chain stopped (the binding stays, and
+/// the `system/tree/partial-result` names who completed, halted and was
+/// skipped), anything else the refusal it carries. One reading for every SDK
+/// write that dispatches, so a `207` is never an error on one road and a
+/// success on another.
+pub(crate) fn write_outcome_of(
+    result: &entity_handler::HandlerResult,
+    what: &str,
+) -> Result<WriteOutcome, SdkError> {
+    match result.status {
+        200 => Ok(WriteOutcome::Committed),
+        207 => Ok(WriteOutcome::Halted(cascade_of_partial_result(
+            &result.result,
+        )?)),
+        status => Err(SdkError::from_handler_result(result, what)
+            .unwrap_or_else(|| SdkError::TreeError(format!("{what}: unexpected status {status}")))),
+    }
+}
+
+/// The cascade a `system/tree/partial-result` reports. The wire has one
+/// halted list (K7: an errored consumer is a halt on the wire too), so every
+/// halt is read into `consumers_halted`; the diagnostic is not carried.
+pub(crate) fn cascade_of_partial_result(
+    entity: &Entity,
+) -> Result<entity_store::CascadeResult, SdkError> {
+    if entity.entity_type != entity_types::TYPE_TREE_PARTIAL_RESULT {
+        return Err(SdkError::TreeError(format!(
+            "a 207 whose body is a {}, not a {}",
+            entity.entity_type,
+            entity_types::TYPE_TREE_PARTIAL_RESULT
+        )));
+    }
+    let bad = |why: &str| SdkError::TreeError(format!("partial-result: {why}"));
+    let value: ciborium::Value =
+        ciborium::from_reader(entity.data.as_slice()).map_err(|e| bad(&e.to_string()))?;
+    let map = value.as_map().ok_or_else(|| bad("not a map"))?;
+    let field = |key: &str| {
+        map.iter()
+            .find(|(k, _)| k.as_text() == Some(key))
+            .map(|(_, v)| v)
+    };
+    let names = |key: &str| -> Vec<String> {
+        field(key)
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_text().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let halted = field("consumers_halted")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| bad("no `consumers_halted`"))?
+        .iter()
+        .map(|h| {
+            let h = h
+                .as_map()
+                .ok_or_else(|| bad("a halted entry is not a map"))?;
+            let get = |m: &[(ciborium::Value, ciborium::Value)], k: &str| {
+                m.iter()
+                    .find(|(key, _)| key.as_text() == Some(k))
+                    .map(|(_, v)| v.clone())
+            };
+            let name = get(h, "name")
+                .and_then(|v| v.as_text().map(str::to_string))
+                .ok_or_else(|| bad("a halted entry has no `name`"))?;
+            let error = get(h, "error")
+                .and_then(|v| v.as_map().cloned())
+                .ok_or_else(|| bad("a halted entry has no `error`"))?;
+            let code = get(&error, "code")
+                .and_then(|v| v.as_text().map(str::to_string))
+                .ok_or_else(|| bad("a halt has no `code`"))?;
+            let status = get(&error, "status")
+                .and_then(|v| v.as_integer())
+                .and_then(|i| u32::try_from(i128::from(i)).ok())
+                .ok_or_else(|| bad("a halt has no `status`"))?;
+            Ok(entity_store::CascadeHalt {
+                consumer_name: name,
+                error_code: status,
+                wire_code: code,
+                error_message: String::new(),
+                is_error: false,
+            })
+        })
+        .collect::<Result<Vec<_>, SdkError>>()?;
+    let depth = field("cascade_depth")
+        .and_then(|v| v.as_integer())
+        .and_then(|i| u32::try_from(i128::from(i)).ok())
+        .unwrap_or(0);
+    Ok(entity_store::CascadeResult {
+        binding_committed: field("binding_committed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        consumers_completed: names("consumers_completed"),
+        consumers_halted: halted,
+        consumers_errored: Vec::new(),
+        consumers_skipped: names("consumers_skipped"),
+        cascade_depth: depth,
+    })
 }
 
 /// Parse content hash from a tree put result: `{"content_hash": <bytes>}`.
@@ -4824,7 +5074,46 @@ impl<'a> StoreAccess<'a> {
         }
     }
 
+    /// ⭐ **Store an entity at an absolute path and wait until it is kept** —
+    /// L0, awaitable (store DRAFT 2 §5.1, §5.3; K-55). The binding runs every
+    /// write-time consumer in a write scope, the scope commits, and the answer
+    /// says what happened: [`WriteOutcome::Committed`], or
+    /// [`WriteOutcome::Halted`] (the binding landed, a consumer stopped the
+    /// chain — named in the cascade), or `Err` with the refusal's pair
+    /// (`507 storage_full` / `500 storage_error`, nothing bound). Inside a
+    /// dispatch it joins that dispatch's scope.
+    ///
+    /// No dispatch and no capability check, like every method on this handle.
+    ///
+    /// Returns an **owning** future (as [`PeerContext::put`] does), so a caller
+    /// holding this handle under a borrow can drop the borrow before awaiting.
+    pub fn put_async(
+        &self,
+        path: &str,
+        entity: Entity,
+    ) -> impl std::future::Future<Output = Result<(Hash, WriteOutcome), SdkError>> + 'static {
+        let tree = self.peer_ctx.peer.tree().clone();
+        let generation = self.peer_ctx.generation.clone();
+        let path = path.to_string();
+        async move {
+            let written = tree
+                .put_async(&path, entity)
+                .await
+                .map_err(sdk_error_of_tree)?;
+            generation.fetch_add(1, Ordering::Relaxed);
+            Ok(written)
+        }
+    }
+
     /// Store an entity at an absolute path.
+    ///
+    /// ⚠ **Synchronous: it discards what the write's consumers did**, so a
+    /// halted write reports success, and on a store that commits later
+    /// (IndexedDB) the write is visible before it is kept. Use
+    /// [`Self::put_async`]; this is deleted with the synchronous write (K-55).
+    #[deprecated(
+        note = "use `put_async`: it waits until the write is kept and reports a halt (K-55)"
+    )]
     pub fn put(&self, path: &str, entity: Entity) -> Result<Hash, SdkError> {
         let hash = self
             .peer_ctx
@@ -4874,6 +5163,7 @@ impl<'a> StoreAccess<'a> {
     /// another entity's name — and shadow the real one when it arrived. With
     /// no tree binding there is no later reader to notice; the worker's
     /// `ContentPut` hands this method a hash that crossed a wire.
+    #[deprecated(note = "use `put_content_async`: it waits until the content is kept (K-55)")]
     pub fn put_content(&self, entity: Entity) -> Result<Hash, SdkError> {
         entity
             .validate()
@@ -4883,6 +5173,27 @@ impl<'a> StoreAccess<'a> {
             .content_store()
             .put(entity)
             .map_err(|e| SdkError::TreeError(format!("content store put: {e}")))
+    }
+
+    /// [`Self::put_content`], awaited: the content is stored in a write scope
+    /// and kept before this returns (K-55). `Err` with the refusal's pair when
+    /// the store refused it or its commit (`507` / `500`).
+    ///
+    /// An owning future, as [`Self::put_async`].
+    pub fn put_content_async(
+        &self,
+        entity: Entity,
+    ) -> impl std::future::Future<Output = Result<Hash, SdkError>> + 'static {
+        let store = self.peer_ctx.peer.content_store().clone();
+        async move {
+            entity
+                .validate()
+                .map_err(|e| SdkError::TreeError(format!("content store put: {e}")))?;
+            let (stored, commit) = entity_store::scope::run(async move { store.put(entity) }).await;
+            let hash = stored.map_err(|e| sdk_error_of_store(&e, "content store put"))?;
+            commit.map_err(|e| sdk_error_of_store(&e, "content store put: not kept"))?;
+            Ok(hash)
+        }
     }
 
     /// Whether the content store holds an entity for this hash.
@@ -4963,7 +5274,30 @@ impl<'a> StoreAccess<'a> {
         self.peer_ctx.peer.content_store().header(&hash)
     }
 
+    /// ⭐ **Unbind a path and wait until the removal is kept** (K-55):
+    /// [`Self::put_async`] for a removal. `false` when nothing was bound.
+    ///
+    /// An owning future, as [`Self::put_async`].
+    pub fn remove_async(
+        &self,
+        path: &str,
+    ) -> impl std::future::Future<Output = Result<(bool, WriteOutcome), SdkError>> + 'static {
+        let tree = self.peer_ctx.peer.tree().clone();
+        let generation = self.peer_ctx.generation.clone();
+        let path = path.to_string();
+        async move {
+            let (removed, outcome) = tree.remove_async(&path).await.map_err(sdk_error_of_tree)?;
+            if removed.is_some() {
+                generation.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok((removed.is_some(), outcome))
+        }
+    }
+
     /// Remove an entity at a path.
+    #[deprecated(
+        note = "use `remove_async`: it waits until the removal is kept and reports a halt (K-55)"
+    )]
     pub fn remove(&self, path: &str) -> bool {
         let removed = self.peer_ctx.peer.location_index().remove(path);
         if removed.is_some() {
@@ -5203,6 +5537,8 @@ impl<'a> StoreAccess<'a> {
 
 #[cfg(test)]
 mod tests {
+    // Rows build fixtures with the synchronous L0 writes until step 5 deletes them (K-55).
+    #![allow(deprecated)]
     use super::*;
     use entity_ecf::{text, to_ecf};
 
@@ -7900,7 +8236,7 @@ mod tests {
         let authored = entity.content_hash;
 
         let path = format!("/{}/app/test/fidelity", pid);
-        let returned = ctx
+        let (returned, _) = ctx
             .put(&path, entity)
             .await
             .expect("a put whose carried hash the peer cannot reproduce is a 400, not a store");
@@ -8043,7 +8379,7 @@ mod tests {
         let ctx = make_peer_context();
         let pid = ctx.peer_id().to_string();
         let path = format!("/{}/app/test/cas_match", pid);
-        let first_hash = ctx.put(&path, make_entity("test/t", "v1")).await.unwrap();
+        let (first_hash, _) = ctx.put(&path, make_entity("test/t", "v1")).await.unwrap();
         let result = ctx
             .put_cas(&path, make_entity("test/t", "v2"), Some(first_hash))
             .await;
@@ -8174,5 +8510,158 @@ mod tests {
         }];
         let r = ctx.mint_chain_capability_bound(grants, "");
         assert!(matches!(r, Err(SdkError::HandlerError(_))));
+    }
+    // -- Step 4: the awaited L0 writes and the awaited mint (K-55, K-56) -------
+
+    /// A content store that defers its writes to the write scope and, once
+    /// told to, refuses the scope's commit `StoreError::Full`: a medium that
+    /// cannot keep what it was given. Off while the peer boots.
+    struct RefusingWhenTold {
+        inner: entity_store::MemoryContentStore,
+        refusing: std::sync::atomic::AtomicBool,
+        me: std::sync::OnceLock<std::sync::Weak<RefusingWhenTold>>,
+    }
+
+    impl entity_store::scope::Deferred for RefusingWhenTold {
+        fn commit(
+            &self,
+            _scope: entity_store::scope::ScopeId,
+        ) -> entity_store::scope::CommitFuture {
+            let refuse = self.refusing.load(Ordering::Relaxed);
+            Box::pin(std::future::ready(if refuse {
+                Err(entity_store::StoreError::Full(
+                    "the medium is full (a test double)".into(),
+                ))
+            } else {
+                Ok(())
+            }))
+        }
+        fn discard(&self, _scope: entity_store::scope::ScopeId) {}
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    impl entity_store::ContentStore for RefusingWhenTold {
+        fn put(&self, entity: Entity) -> Result<Hash, entity_store::StoreError> {
+            if let Some(me) = self.me.get().and_then(std::sync::Weak::upgrade) {
+                let me: Arc<dyn entity_store::scope::Deferred> = me;
+                entity_store::scope::enlist(&me);
+            }
+            self.inner.put(entity)
+        }
+        fn get(&self, hash: &Hash) -> Option<Entity> {
+            self.inner.get(hash)
+        }
+        fn has(&self, hash: &Hash) -> bool {
+            self.inner.has(hash)
+        }
+        fn remove(&self, hash: &Hash) -> bool {
+            self.inner.remove(hash)
+        }
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+    }
+
+    fn peer_over_a_store_that_will_refuse() -> (PeerContext, Arc<RefusingWhenTold>) {
+        let store = Arc::new(RefusingWhenTold {
+            inner: entity_store::MemoryContentStore::new(),
+            refusing: std::sync::atomic::AtomicBool::new(false),
+            me: std::sync::OnceLock::new(),
+        });
+        let _ = store.me.set(Arc::downgrade(&store));
+        let ctx = PeerContextBuilder::new()
+            .generate_keypair()
+            .content_store(store.clone())
+            .build()
+            .expect("the peer builds while its store keeps");
+        (ctx, store)
+    }
+
+    fn refusal_pair(e: &SdkError) -> Option<(u32, Option<&str>)> {
+        match e {
+            SdkError::Internal { status, code, .. } => Some((*status, code.as_deref())),
+            _ => None,
+        }
+    }
+
+    /// ⛔ **An awaited L0 put and content put on a store whose commit is
+    /// refused answer `507 storage_full`**, never success (store DRAFT 2
+    /// §5.1: *refused*); the synchronous put answered `Ok(hash)` for the same
+    /// write. With the store keeping again, each answers committed.
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn the_awaited_l0_writes_answer_a_refused_commit_as_507() {
+        let (ctx, store) = peer_over_a_store_that_will_refuse();
+        let path = format!("/{}/app/l0/doc", ctx.peer_id());
+        store.refusing.store(true, Ordering::Relaxed);
+        let doc = make_entity("test/doc", "d");
+        let e = ctx.store().put_async(&path, doc.clone()).await.unwrap_err();
+        assert_eq!(refusal_pair(&e), Some((507, Some("storage_full"))), "{e}");
+        // A fresh entity: this double keeps the refused write's bytes (a real
+        // deferred store drops them), and the peer's content store skips a put
+        // of bytes it holds.
+        let e = ctx
+            .store()
+            .put_content_async(make_entity("test/doc", "content-only"))
+            .await
+            .unwrap_err();
+        assert_eq!(refusal_pair(&e), Some((507, Some("storage_full"))), "{e}");
+        assert!(
+            ctx.store().put(&path, doc.clone()).is_ok(),
+            "the synchronous put reports success for the same write"
+        );
+        // Not asserted here: a refused REMOVAL. This double defers content
+        // only, and a removal stores none; `remove_async` maps its commit
+        // exactly as `put_async` does (`TreeHandler::remove_async`).
+
+        store.refusing.store(false, Ordering::Relaxed);
+        let (hash, outcome) = ctx.store().put_async(&path, doc.clone()).await.unwrap();
+        assert_eq!((hash, outcome.is_committed()), (doc.content_hash, true));
+        let (removed, outcome) = ctx.store().remove_async(&path).await.unwrap();
+        assert!(removed && outcome.is_committed());
+    }
+
+    /// ⛔ **K-56's remainder: the awaited mint hands back no token whose
+    /// record was not kept.** On a store whose commit is refused the mint is
+    /// `Err` (`507`), where the synchronous mint returned the token with its
+    /// record still queued — a token root trust refuses the first time it is
+    /// presented here. Once the store keeps, the token comes back and its
+    /// record is held.
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn the_awaited_mint_returns_no_token_whose_record_was_not_kept() {
+        let (ctx, store) = peer_over_a_store_that_will_refuse();
+        let grants = vec![entity_capability::GrantEntry {
+            readable: true,
+            handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
+            resources: entity_capability::PathScope::new(vec!["app/*".into()]),
+            operations: entity_capability::IdScope::new(vec!["get".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        }];
+        store.refusing.store(true, Ordering::Relaxed);
+        let e = ctx
+            .mint_chain_capability_async(grants.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(refusal_pair(&e), Some((507, Some("storage_full"))), "{e}");
+        assert!(
+            ctx.mint_chain_capability(grants.clone()).is_ok(),
+            "the synchronous mint returns the token anyway"
+        );
+
+        store.refusing.store(false, Ordering::Relaxed);
+        let cap = ctx.mint_chain_capability_async(grants).await.unwrap();
+        assert!(
+            entity_handler::holds_issuance_record_async(
+                ctx.peer_id(),
+                &cap.content_hash,
+                ctx.peer.location_index().as_ref(),
+            )
+            .await
+            .unwrap(),
+            "the token comes back with its record held"
+        );
     }
 }

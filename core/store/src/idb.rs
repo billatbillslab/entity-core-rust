@@ -1090,6 +1090,8 @@ async fn replay_all_entities(
 }
 
 /// Every location binding into memory (`getAll` + `getAllKeys`; 33 bytes each).
+// the storage layer: implements and forwards the synchronous index (step 4's lock is for its consumers)
+#[allow(clippy::disallowed_methods)]
 async fn replay_locations(
     db: &IdbDatabase,
     locations: &MemoryLocationIndex,

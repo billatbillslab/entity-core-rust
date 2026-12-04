@@ -1093,15 +1093,22 @@ pub struct DurableRevocationView<'a> {
 }
 
 impl RevocationView for DurableRevocationView<'_> {
-    // step 4: `RevocationView::resolve` is a synchronous trait method on the
-    // revocation walk, which the write path reaches too; it waits when the
-    // write path can (PLAN-2026-11-18-a step 4). A link it cannot resolve is
+    // step 5: `RevocationView::resolve` is a synchronous trait method on the
+    // revocation walk, which the write path reaches too; it stays
+    // synchronous until step 5 (PLAN-2026-11-18-a). A link it cannot resolve is
     // reported revoked (`is_revoked`'s fail-closed arm), never live.
     #[allow(clippy::disallowed_methods)]
     fn resolve(&self, h: &Hash) -> Option<Entity> {
         self.content_store.get(h)
     }
 
+    // step 5: `RevocationView::locate` is a synchronous trait method of
+    // `entity_protocol`'s revocation walk (`is_revoked`), which cannot wait.
+    // ⚠ It reads the marker binding, so a medium whose synchronous `get`
+    // answered *unbound* on a failed read would fail OPEN here (no marker,
+    // not revoked); the in-memory media cannot fail, and SQLite's `get` stops
+    // the process rather than answer.
+    #[allow(clippy::disallowed_methods)]
     fn locate(&self, path: &str) -> Option<Hash> {
         self.location_index.get(path)
     }

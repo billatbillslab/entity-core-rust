@@ -45,6 +45,8 @@
 //! `core/peer/tests/handler_grant_vector.rs` row 4.
 
 #![cfg(not(target_arch = "wasm32"))]
+// Rows build fixtures with the synchronous writes until step 5 deletes them
+#![allow(clippy::disallowed_methods)]
 
 use entity_capability::{CapabilityToken, GrantEntry, Granter, IdScope, PathScope, ResourceTarget};
 use entity_crypto::Keypair;

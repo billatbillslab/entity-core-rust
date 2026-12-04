@@ -39,7 +39,7 @@ use entity_handler::{
     STATUS_NOT_FOUND, STATUS_NOT_SUPPORTED, STATUS_OK,
 };
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::{ContentStore, EmitContext, LocationIndex, WritePipeline};
 
 const STATUS_CONFLICT: u32 = 409;
 const STATUS_INTERNAL: u32 = 500;
@@ -48,6 +48,10 @@ const STATUS_INTERNAL: u32 = 500;
 pub struct HandlersHandler {
     content_store: Arc<dyn ContentStore>,
     location_index: Arc<dyn LocationIndex>,
+    /// The write pipeline this handler binds through ([`Self::with_pipeline`]).
+    /// `None` only for a handler built with [`Self::new`] alone, which writes
+    /// through the synchronous writes until step 5 deletes them.
+    pipeline: Option<Arc<dyn WritePipeline>>,
     local_peer_id: String,
     qualified_pattern: String,
     /// Local peer identity hash — used as granter+grantee for self-grants
@@ -84,12 +88,23 @@ impl HandlersHandler {
         Self {
             content_store,
             location_index,
+            pipeline: None,
             local_peer_id,
             qualified_pattern,
             identity_hash,
             keypair,
             retentions: Self::registered(Arc::new(entity_store::Retentions::new())),
         }
+    }
+
+    /// ⭐ Write through the awaited write pipeline (PLAN-2026-11-18-a step 4):
+    /// the binds, the keeps, the issuance record and the unbinds. A write
+    /// that does not land answers its refusal's own pair, never a
+    /// registration. The pipeline is also the index this handler reads.
+    pub fn with_pipeline(mut self, pipeline: Arc<dyn WritePipeline>) -> Self {
+        self.location_index = pipeline.clone();
+        self.pipeline = Some(pipeline);
+        self
     }
 
     /// Share the peer's declared retentions (see the field).
@@ -614,8 +629,8 @@ impl HandlersHandler {
         let interface_qualified = self.qualify(&interface_path);
         let grant_qualified = self.qualify(&format!("system/capability/grants/{}", pattern));
 
-        if let Err(e) = self.put_at(&interface_qualified, interface_entity) {
-            return Ok(HandlerResult::error(STATUS_INTERNAL, e));
+        if let Err(refused) = self.put_at(&interface_qualified, interface_entity).await {
+            return Ok(refused);
         }
         // v7.74 §3.4: the grant's signature at its §3.5 invariant pointer —
         // ⛔ **through `keep`** (post-`0.8.3.30` C §2 items 3a, 3c: the peer
@@ -627,21 +642,13 @@ impl HandlersHandler {
         // BEFORE the grant binds, the grant held until then by `window`; the
         // grant's binding below then holds it.
         let window = entity_store::Retentions::new();
-        let kept = self
-            .keypair
-            .peer_entity()
-            .map_err(|e| e.to_string())
-            .and_then(|identity| {
-                entity_handler::keep_ahead(
-                    &sig_entity,
-                    &identity,
-                    self.content_store.as_ref(),
-                    self.location_index.as_ref(),
-                    &window,
-                )
-                .0
-                .map_err(|r| r.message())
-            });
+        let kept = match self.keypair.peer_entity() {
+            Err(e) => Err(e.to_string()),
+            Ok(identity) => self
+                .keep_ahead(&sig_entity, &identity, &window)
+                .await
+                .map_err(|r| r.message()),
+        };
         if let Err(e) = kept {
             return Ok(HandlerResult::error(
                 STATUS_INTERNAL,
@@ -667,19 +674,30 @@ impl HandlersHandler {
                 &grant_authority(&grant_entity).unwrap_or_default(),
             )
         });
-        let kept = generation.as_ref().map(|g| {
-            entity_handler::keep_chain(
-                &presented_chain,
-                &ctx.included,
-                g.effect(),
-                self.content_store.as_ref(),
-                self.location_index.as_ref(),
-                &self.retentions,
-            )
-        });
+        let kept = match generation.as_ref() {
+            Some(g) => Some(
+                self.keep_chain(&presented_chain, &ctx.included, g.effect())
+                    .await,
+            ),
+            None => None,
+        };
+        if let Some(Err(entity_handler::KeepRefusal::Storage {
+            status,
+            code,
+            message,
+        })) = kept
+        {
+            if let Some(g) = generation {
+                self.abandon(g).await;
+            }
+            return Ok(HandlerResult::error(
+                status,
+                error_entity(code, &format!("keep the registration's chain: {message}")),
+            ));
+        }
         if let Some(Err(entity_handler::KeepRefusal::Internal(e))) = kept {
             if let Some(g) = generation {
-                g.abandon(self.location_index.as_ref(), self.content_store.as_ref());
+                self.abandon(g).await;
             }
             return Ok(HandlerResult::error(
                 STATUS_INTERNAL,
@@ -696,14 +714,9 @@ impl HandlersHandler {
         // `minted_under` and is refused whenever presented (B C-10), so it is
         // never honored as a root and owes no record.
         if grant_token.minted_under.is_none() {
-            if let Err(e) = entity_handler::record_issuance(
-                &self.local_peer_id,
-                &grant_entity,
-                self.content_store.as_ref(),
-                self.location_index.as_ref(),
-            ) {
+            if let Err(e) = self.note_issuance(&grant_entity).await {
                 if let Some(g) = generation {
-                    g.abandon(self.location_index.as_ref(), self.content_store.as_ref());
+                    self.abandon(g).await;
                 }
                 return Ok(entity_handler::store_refusal_result(
                     &e,
@@ -711,17 +724,25 @@ impl HandlersHandler {
                 ));
             }
         }
-        if let Err(e) = self.put_at(&grant_qualified, grant_entity.clone()) {
+        if let Err(refused) = self.put_at(&grant_qualified, grant_entity.clone()).await {
             if let Some(g) = generation {
-                g.abandon(self.location_index.as_ref(), self.content_store.as_ref());
+                self.abandon(g).await;
             }
-            return Ok(HandlerResult::error(STATUS_INTERNAL, e));
+            return Ok(refused);
         }
         if let Some(g) = generation {
-            g.settle(self.location_index.as_ref(), self.content_store.as_ref());
+            // ⛔ A failed read settles nothing: the generation stays held
+            // (storage kept until the path's own end event), never released
+            // on a read that could not establish what is bound.
+            if let Err(e) = g
+                .settle_loaded(self.location_index.as_ref(), self.content_store.as_ref())
+                .await
+            {
+                tracing::warn!(path = %grant_qualified, error = %e, "register: the retention could not be settled; it stays held");
+            }
         }
-        if let Err(e) = self.put_at(&qualified_pattern, manifest_entity) {
-            return Ok(HandlerResult::error(STATUS_INTERNAL, e));
+        if let Err(refused) = self.put_at(&qualified_pattern, manifest_entity).await {
+            return Ok(refused);
         }
 
         // Optional: install type definitions provided in the request.
@@ -745,8 +766,8 @@ impl HandlersHandler {
                             ))
                         }
                     };
-                if let Err(e) = self.put_at(&type_path, type_entity) {
-                    return Ok(HandlerResult::error(STATUS_INTERNAL, e));
+                if let Err(refused) = self.put_at(&type_path, type_entity).await {
+                    return Ok(refused);
                 }
             }
         }
@@ -889,9 +910,15 @@ impl HandlersHandler {
         // **not taken** — landed `0.8.2.13` withdrew the prefix rule on
         // purpose, and reinstating it here would be a seat acting on half a
         // finding arch declined.
-        self.location_index.remove(&qualified_pattern);
-        self.location_index.remove(&interface_qualified);
-        self.location_index.remove(&grant_qualified);
+        //
+        // ⛔ An unbind the pipeline refused is answered with its pair, and
+        // nothing after it runs: the grant's retention is released only once
+        // the grant is no longer bound.
+        for path in [&qualified_pattern, &interface_qualified, &grant_qualified] {
+            if let Err(refused) = self.unbind(path).await {
+                return Ok(refused);
+            }
+        }
         // C DRAFT 10 item 3c: the registration's authority is no longer bound,
         // so its retention ends — after the unbinding. A link another bound
         // authority relies on stays held.
@@ -915,13 +942,158 @@ impl HandlersHandler {
         }
     }
 
-    fn put_at(&self, qualified_path: &str, entity: Entity) -> Result<(), Entity> {
-        let h = self
-            .content_store
-            .put(entity)
-            .map_err(|e| error_entity("internal_error", &format!("content store put: {}", e)))?;
+    /// Store `entity` and bind it at `qualified_path`: `Err(refusal)` when
+    /// either did not land. A halt (committed, a consumer stopped the chain)
+    /// answers as before.
+    async fn put_at(&self, qualified_path: &str, entity: Entity) -> Result<(), HandlerResult> {
+        let h = self.content_store.put(entity).map_err(|e| {
+            HandlerResult::error(
+                STATUS_INTERNAL,
+                error_entity("internal_error", &format!("content store put: {}", e)),
+            )
+        })?;
+        match &self.pipeline {
+            Some(pipeline) => {
+                let cascade = pipeline
+                    .set_async(qualified_path, h, EmitContext::default())
+                    .await;
+                match entity_handler::write_refusal_result(&cascade, qualified_path) {
+                    Some(refused) => Err(refused),
+                    None => Ok(()),
+                }
+            }
+            None => {
+                self.bind_unwired(qualified_path, h);
+                Ok(())
+            }
+        }
+    }
+
+    /// Unbind `qualified_path`: `Err(refusal)` when the removal did not land.
+    async fn unbind(&self, qualified_path: &str) -> Result<(), HandlerResult> {
+        match &self.pipeline {
+            Some(pipeline) => {
+                let (_, cascade) = pipeline
+                    .remove_async(qualified_path, EmitContext::default())
+                    .await;
+                match entity_handler::write_refusal_result(&cascade, qualified_path) {
+                    Some(refused) => Err(refused),
+                    None => Ok(()),
+                }
+            }
+            None => {
+                self.unbind_unwired(qualified_path);
+                Ok(())
+            }
+        }
+    }
+
+    // step 5 deletes: a handler built without `with_pipeline` writes through
+    // the synchronous writes, which report nothing.
+    #[allow(clippy::disallowed_methods)]
+    fn bind_unwired(&self, qualified_path: &str, h: Hash) {
         self.location_index.set(qualified_path, h);
-        Ok(())
+    }
+
+    // step 5 deletes: as `bind_unwired`.
+    #[allow(clippy::disallowed_methods)]
+    fn unbind_unwired(&self, qualified_path: &str) {
+        self.location_index.remove(qualified_path);
+    }
+
+    /// `keep_ahead`, awaited when the pipeline is wired.
+    async fn keep_ahead(
+        &self,
+        signature: &Entity,
+        identity: &Entity,
+        window: &entity_store::Retentions,
+    ) -> Result<entity_handler::Kept, entity_handler::KeepRefusal> {
+        match &self.pipeline {
+            Some(pipeline) => {
+                entity_handler::keep_ahead_async(
+                    signature,
+                    identity,
+                    self.content_store.as_ref(),
+                    pipeline.as_ref(),
+                    window,
+                    EmitContext::default(),
+                )
+                .await
+                .0
+            }
+            None => {
+                entity_handler::keep_ahead(
+                    signature,
+                    identity,
+                    self.content_store.as_ref(),
+                    self.location_index.as_ref(),
+                    window,
+                )
+                .0
+            }
+        }
+    }
+
+    /// `keep_chain`, awaited when the pipeline is wired.
+    async fn keep_chain(
+        &self,
+        chain: &[Entity],
+        included: &std::collections::HashMap<Hash, Entity>,
+        effect: &str,
+    ) -> Result<(), entity_handler::KeepRefusal> {
+        match &self.pipeline {
+            Some(pipeline) => {
+                entity_handler::keep_chain_async(
+                    chain,
+                    included,
+                    effect,
+                    self.content_store.as_ref(),
+                    pipeline.as_ref(),
+                    &self.retentions,
+                )
+                .await
+            }
+            None => entity_handler::keep_chain(
+                chain,
+                included,
+                effect,
+                self.content_store.as_ref(),
+                self.location_index.as_ref(),
+                &self.retentions,
+            ),
+        }
+    }
+
+    /// The grant's issuance record (`record_issuance`), awaited when the pipeline is wired.
+    async fn note_issuance(&self, root: &Entity) -> Result<(), entity_store::StoreError> {
+        match &self.pipeline {
+            Some(pipeline) => {
+                entity_handler::record_issuance_async(
+                    &self.local_peer_id,
+                    root,
+                    self.content_store.as_ref(),
+                    pipeline.as_ref(),
+                )
+                .await
+            }
+            None => entity_handler::record_issuance(
+                &self.local_peer_id,
+                root,
+                self.content_store.as_ref(),
+                self.location_index.as_ref(),
+            ),
+        }
+    }
+
+    /// The binding did not happen: end the generation through reads that wait
+    /// and fail. A failed read ends nothing (the generation stays held).
+    async fn abandon(&self, g: entity_store::BoundRetention<'_>) {
+        if let Err(e) = g
+            .abandon_loaded(self.location_index.as_ref(), self.content_store.as_ref())
+            .await
+        {
+            tracing::warn!(error = %e, "register: the retention could not be abandoned; it stays held");
+        }
     }
 }
 
@@ -1078,7 +1250,7 @@ fn parse_handler_resource_pattern(qualified_resource: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    // Test code keeps `ContentStore::get` and the synchronous writes until step 5 deletes them.
     #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_capability::{GrantEntry, IdScope, PathScope};
@@ -2020,5 +2192,95 @@ mod tests {
         let _: Option<GrantEntry> = None;
         let _: Option<PathScope> = None;
         let _: Option<IdScope> = None;
+    }
+
+    // -------------------------------------------------------------------
+    // Step 4 (PLAN-2026-11-18-a): register and unregister through the
+    // awaited pipeline, at the handler's real entry point.
+    // -------------------------------------------------------------------
+
+    fn piped_handler(
+        inner: Arc<dyn LocationIndex>,
+    ) -> (HandlersHandler, Arc<entity_store::NotifyingLocationIndex>) {
+        let pipeline = Arc::new(entity_store::NotifyingLocationIndex::new(
+            inner,
+            Arc::new(|_| {}),
+        ));
+        let kp = entity_crypto::Keypair::from_seed([7u8; 32]);
+        let identity_hash = kp.peer_entity().unwrap().content_hash;
+        let h = HandlersHandler::new(
+            Arc::new(MemoryContentStore::new()),
+            pipeline.clone(),
+            TEST_PID.to_string(),
+            identity_hash,
+            IdentityKeypair::Ed25519(kp),
+        )
+        .with_pipeline(pipeline.clone());
+        (h, pipeline)
+    }
+
+    fn code_of(r: &HandlerResult) -> Option<String> {
+        decode_data(&r.result).and_then(|d| data_str(&d, "code"))
+    }
+
+    /// Through the pipeline a register binds what it binds today, through
+    /// the awaited keep — and an unregister unbinds it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_register_and_unregister_through_the_pipeline_bind_and_unbind() {
+        let (handler, pipeline) = piped_handler(Arc::new(MemoryLocationIndex::new()));
+        let pattern = "app/piped";
+        let req = build_register_request(pattern, true, None);
+        let result = handler
+            .handle(&ctx_with_params(req, "register", pattern))
+            .await
+            .unwrap();
+        assert_eq!(result.status, 200, "{:?}", code_of(&result));
+        let grant = format!("/{TEST_PID}/system/capability/grants/{pattern}");
+        for path in [
+            format!("/{TEST_PID}/{pattern}"),
+            format!("/{TEST_PID}/system/handler/{pattern}"),
+            grant.clone(),
+        ] {
+            assert!(
+                pipeline.lookup(&path).await.unwrap().is_some(),
+                "{path} not bound"
+            );
+        }
+        let out = handler
+            .handle(&ctx_with_params(empty_params(), "unregister", pattern))
+            .await
+            .unwrap();
+        assert_eq!(out.status, 200);
+        assert!(pipeline.lookup(&grant).await.unwrap().is_none());
+    }
+
+    /// ⛔ **A register whose bind does not land is not a registration.** The
+    /// index under the interface path cannot be read, so the pipeline refuses
+    /// the write: `(500, storage_error)`, and no manifest is published. The
+    /// synchronous `set` answered `200 register-result` for an interface that
+    /// was never bound.
+    ///
+    /// **Mutation:** in `put_at`, answer `Ok(())` whatever
+    /// `write_refusal_result` says; the register answers `200` and this goes
+    /// red.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_register_whose_bind_is_refused_answers_500_storage_error() {
+        let (handler, pipeline) = piped_handler(Arc::new(
+            entity_store::testing::UnreadableUnder::new(format!("/{TEST_PID}/system/handler/")),
+        ));
+        let pattern = "app/refused";
+        let req = build_register_request(pattern, true, None);
+        let result = handler
+            .handle(&ctx_with_params(req, "register", pattern))
+            .await
+            .unwrap();
+        assert_eq!(
+            (result.status, code_of(&result).as_deref()),
+            (500, Some("storage_error"))
+        );
+        assert!(
+            pipeline.get(&format!("/{TEST_PID}/{pattern}")).is_none(),
+            "a manifest was published over an unbound interface"
+        );
     }
 }

@@ -143,6 +143,9 @@ impl PublishRootEngine {
     }
 
     /// The current head published-root hash (what `MANIFEST_GET` serves).
+    // step 5 deletes: a synchronous `pub` read, for the synchronous publisher
+    // and its callers; `read_head_async` is the waiting form.
+    #[allow(clippy::disallowed_methods)]
     pub fn current_head_hash(&self) -> Option<Hash> {
         self.location_index.get(&self.head_path())
     }
@@ -155,8 +158,8 @@ impl PublishRootEngine {
     /// [`Self::current_head`], and ⛔ **`Err` for a head that is bound and held
     /// and cannot be READ** — not "no head": read as none, the next root was
     /// `seq 0` with no `predecessor`, a fork of the signed chain.
-    // step 4: read by `publish_at`, which runs inside `PublishedRootHook`'s
-    // synchronous write; it waits when the write path can.
+    // step 5 deletes: the synchronous form, for the synchronous publisher
+    // (`publish_at`, the synchronous write road); `read_head_async` waits.
     #[allow(clippy::disallowed_methods)]
     fn read_head(&self) -> Result<Option<(Hash, PublishedRootData)>, PublishedRootError> {
         let Some(h) = self.current_head_hash() else {
@@ -174,6 +177,20 @@ impl PublishRootEngine {
         Ok(PublishedRootData::from_entity(&e).ok().map(|d| (h, d)))
     }
 
+    /// [`Self::read_head`] through reads that wait and fail: a head binding or
+    /// body that could not be read is `Err`, never *no head*.
+    async fn read_head_async(
+        &self,
+    ) -> Result<Option<(Hash, PublishedRootData)>, PublishedRootError> {
+        let Some(h) = self.location_index.lookup(&self.head_path()).await? else {
+            return Ok(None);
+        };
+        let Some(e) = self.content_store.load(&h).await? else {
+            return Ok(None);
+        };
+        Ok(PublishedRootData::from_entity(&e).ok().map(|d| (h, d)))
+    }
+
     /// Author + sign a new published-root committing to `root_hash`. `seq`
     /// increments from the prior head (recovered on startup from the tree);
     /// `predecessor` chains to it. Re-publishing an unchanged `root_hash` is a
@@ -183,25 +200,24 @@ impl PublishRootEngine {
         self.publish_at(root_hash, now_ms())
     }
 
-    /// [`publish`](Self::publish) with the caller's `published_at` (ms since
-    /// the epoch) in place of the clock — the seam a byte-stable artifact
-    /// needs. Everything else in the signed root (`seq`, `predecessor`, the
-    /// Ed25519 signature) is already a function of its inputs, so one instant
-    /// and one key give one head.
-    ///
-    /// ⚠ `published_at` is a signed claim that this root was signed **no
-    /// earlier than** that instant (`EXTENSION-TREE` §3.3a), so pass the real
-    /// instant or an earlier one, never a later one. Unchecked here, as in
-    /// `entity-core-go`'s `publish.Opts.At`: the claim is the publisher's own.
-    pub fn publish_at(
+    /// [`Self::publish`] through reads that wait and fail and writes that
+    /// wait ([`Self::publish_at_async`]).
+    pub async fn publish_async(&self, root_hash: Hash) -> Result<Hash, PublishedRootError> {
+        self.publish_at_async(root_hash, now_ms()).await
+    }
+
+    /// What publishing `root_hash` over `prev` writes — **one decision, both
+    /// forms**: the unchanged head, or a new signed root (stored here) with
+    /// its signature and the identity that keeps it.
+    fn author(
         &self,
+        prev: Option<(Hash, PublishedRootData)>,
         root_hash: Hash,
         published_at: u64,
-    ) -> Result<Hash, PublishedRootError> {
-        let prev = self.read_head()?;
+    ) -> Result<Publication, PublishedRootError> {
         if let Some((prev_hash, prev_data)) = &prev {
             if prev_data.root_hash == root_hash {
-                return Ok(*prev_hash);
+                return Ok(Publication::Unchanged(*prev_hash));
             }
         }
         let (seq, predecessor) = match &prev {
@@ -232,14 +248,49 @@ impl PublishRootEngine {
         let sig_entity = sig
             .to_entity()
             .map_err(|e| PublishedRootError::Encode(e.to_string()))?;
-        // ⛔ **Through `keep`** (companion DRAFT 8 item 25: TREE §3.3a's
-        // publisher keeps over the published root). `keep` refuses a target
-        // that is not held and the head is bound only below, so the root is
-        // retained for the keep (`keep_ahead`); the head binding then holds it.
         let identity = self
             .keypair
             .peer_entity()
             .map_err(|e| PublishedRootError::Encode(e.to_string()))?;
+        Ok(Publication::New {
+            hash,
+            sig_entity,
+            identity,
+        })
+    }
+
+    /// [`publish`](Self::publish) with the caller's `published_at` (ms since
+    /// the epoch) in place of the clock — the seam a byte-stable artifact
+    /// needs. Everything else in the signed root (`seq`, `predecessor`, the
+    /// Ed25519 signature) is already a function of its inputs, so one instant
+    /// and one key give one head.
+    ///
+    /// ⚠ `published_at` is a signed claim that this root was signed **no
+    /// earlier than** that instant (`EXTENSION-TREE` §3.3a), so pass the real
+    /// instant or an earlier one, never a later one. Unchecked here, as in
+    /// `entity-core-go`'s `publish.Opts.At`: the claim is the publisher's own.
+    // step 5 deletes: the synchronous form, for the synchronous write road and
+    // the synchronous `Peer::publish_root*` API; `publish_at_async` waits.
+    #[allow(clippy::disallowed_methods)]
+    pub fn publish_at(
+        &self,
+        root_hash: Hash,
+        published_at: u64,
+    ) -> Result<Hash, PublishedRootError> {
+        let prev = self.read_head()?;
+        let (hash, sig_entity, identity) = match self.author(prev, root_hash, published_at)? {
+            Publication::Unchanged(head) => return Ok(head),
+            Publication::New {
+                hash,
+                sig_entity,
+                identity,
+            } => (hash, sig_entity, identity),
+        };
+        // ⛔ **Through `keep`** (companion DRAFT 8 item 25: TREE §3.3a's
+        // publisher keeps over the published root). `keep` refuses a target
+        // that is not held and the head is bound only below, so the root is
+        // retained for the keep (`keep_ahead`); the head binding then holds it.
+        //
         // The pointer write carries the publisher's context, so the root
         // tracker skips it like the head write below (else the signed root is
         // one step behind its own tree).
@@ -281,6 +332,71 @@ impl PublishRootEngine {
             .set_with_context(&self.head_path(), hash, self.write_context());
         Ok(hash)
     }
+
+    /// [`Self::publish_at`] through reads that wait and fail and the awaited
+    /// writes, in the same order (signature first, head last), each tagged
+    /// with the publisher's context so the root tracker skips them.
+    /// ⛔ **A head that could not be read, a keep the store could not do, and
+    /// a head write the pipeline refused are each `Err`** (`Store` for the
+    /// first and the last): read as no head, the next root forks the chain at
+    /// `seq 0`; written over a refused head, `MANIFEST_GET` serves the old one
+    /// while the caller is told it published.
+    pub async fn publish_at_async(
+        &self,
+        root_hash: Hash,
+        published_at: u64,
+    ) -> Result<Hash, PublishedRootError> {
+        let prev = self.read_head_async().await?;
+        let (hash, sig_entity, identity) = match self.author(prev, root_hash, published_at)? {
+            Publication::Unchanged(head) => return Ok(head),
+            Publication::New {
+                hash,
+                sig_entity,
+                identity,
+            } => (hash, sig_entity, identity),
+        };
+        let window = entity_store::Retentions::new();
+        let (kept, _effect) = entity_handler::keep_ahead_async(
+            &sig_entity,
+            &identity,
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+            &window,
+            self.write_context(),
+        )
+        .await;
+        kept.map_err(|r| match r {
+            entity_handler::KeepRefusal::Storage { .. } => {
+                PublishedRootError::Store(format!("signature not kept: {}", r.message()))
+            }
+            r => PublishedRootError::Encode(format!("signature not kept: {}", r.message())),
+        })?;
+        let head = self.head_path();
+        let cascade = self
+            .location_index
+            .set_async(&head, hash, self.write_context())
+            .await;
+        if !cascade.binding_committed {
+            return Err(PublishedRootError::Store(format!(
+                "the published-root head write at {head} was refused"
+            )));
+        }
+        Ok(hash)
+    }
+}
+
+/// What [`PublishRootEngine::author`] decided. Transient: built and matched in
+/// one call, so the variants' size difference costs nothing worth a box.
+#[allow(clippy::large_enum_variant)]
+enum Publication {
+    /// The head already commits to this root.
+    Unchanged(Hash),
+    /// A new signed root, stored, with what keeps its signature.
+    New {
+        hash: Hash,
+        sig_entity: Entity,
+        identity: Entity,
+    },
 }
 
 // ===========================================================================
@@ -341,6 +457,82 @@ impl PublishRootHook {
         Some(result)
     }
 
+    /// [`Self::guarded_publish`] through the awaited publisher. The re-entry
+    /// flag is cleared on every exit, a dropped future included.
+    async fn guarded_publish_async(
+        &self,
+        root_hash: Hash,
+    ) -> Option<Result<Hash, PublishedRootError>> {
+        struct Clear<'a>(&'a Mutex<bool>);
+        impl Drop for Clear<'_> {
+            fn drop(&mut self) {
+                *self.0.lock().unwrap() = false;
+            }
+        }
+        {
+            let mut in_flight = self.publishing.lock().unwrap();
+            if *in_flight {
+                return None;
+            }
+            *in_flight = true;
+        }
+        let _clear = Clear(&self.publishing);
+        Some(self.engine.publish_async(root_hash).await)
+    }
+
+    /// What a republish outcome does to the cascade — one rule, both forms.
+    /// Only a storage failure halts (`500 storage_error`, is_error): the head
+    /// could not be read or the publisher's writes could not land, and the
+    /// binding that moved the root stays. Anything else is logged, as before.
+    fn outcome(
+        &self,
+        root_hash: Hash,
+        published: Option<Result<Hash, PublishedRootError>>,
+    ) -> Result<(), CascadeHalt> {
+        match published {
+            Some(Ok(head)) => tracing::debug!(
+                root = %root_hash,
+                head = %head,
+                "[published-root] republished on tracked-root change"
+            ),
+            Some(Err(PublishedRootError::Store(message))) => {
+                tracing::error!(
+                    root = %root_hash,
+                    error = %message,
+                    "[published-root] republish failed: storage"
+                );
+                return Err(CascadeHalt {
+                    consumer_name: self.name().to_string(),
+                    error_code: 500,
+                    wire_code: "storage_error".to_string(),
+                    error_message: format!("published-root republish failed: {message}"),
+                    is_error: true,
+                });
+            }
+            Some(Err(e)) => tracing::error!(
+                root = %root_hash,
+                error = %e,
+                "[published-root] republish failed"
+            ),
+            None => tracing::debug!(
+                root = %root_hash,
+                "[published-root] publish already in flight; skipping re-entry"
+            ),
+        }
+        Ok(())
+    }
+
+    /// The root a change at the watched path publishes, if any. A delete at
+    /// the tracked-root path means the prefix was disabled or removed
+    /// (EXTENSION-TREE §3.4.1a hot-reload), not a new root: the last
+    /// published head stands rather than a zero root being signed.
+    fn root_of(&self, event: &TreeChangeEvent) -> Option<Hash> {
+        if event.path != self.tracked_root_path {
+            return None;
+        }
+        event.new_hash
+    }
+
     /// Publish the tracked root as it stands now. Used at startup, when the
     /// tracker already holds a root (a restart off persistent storage, or a
     /// bootstrap rebuild that ran before this hook was registered) and so no
@@ -369,33 +561,27 @@ impl SyncTreeHook for PublishRootHook {
         event: &TreeChangeEvent,
         _ctx: &mut ExecutionContext,
     ) -> Result<(), CascadeHalt> {
-        if event.path != self.tracked_root_path {
+        let Some(root_hash) = self.root_of(event) else {
             return Ok(());
-        }
-        // A delete at the tracked-root path means the prefix was disabled or
-        // removed (EXTENSION-TREE §3.4.1a hot-reload), not a new root. Leave
-        // the last published head standing rather than signing a zero root.
-        let root_hash = match event.new_hash {
-            Some(h) => h,
-            None => return Ok(()),
         };
-        match self.guarded_publish(root_hash) {
-            Some(Ok(head)) => tracing::debug!(
-                root = %root_hash,
-                head = %head,
-                "[published-root] republished on tracked-root change"
-            ),
-            Some(Err(e)) => tracing::error!(
-                root = %root_hash,
-                error = %e,
-                "[published-root] republish failed"
-            ),
-            None => tracing::debug!(
-                root = %root_hash,
-                "[published-root] publish already in flight; skipping re-entry"
-            ),
-        }
+        // The synchronous road keeps its answer: a failed republish is logged
+        // and halts nothing (step 5 deletes this form).
+        let _ = self.outcome(root_hash, self.guarded_publish(root_hash));
         Ok(())
+    }
+
+    fn on_tree_change_async<'a>(
+        &'a self,
+        event: &'a TreeChangeEvent,
+        _ctx: &'a mut ExecutionContext,
+    ) -> entity_store::PipelineFuture<'a, Result<(), CascadeHalt>> {
+        Box::pin(async move {
+            let Some(root_hash) = self.root_of(event) else {
+                return Ok(());
+            };
+            let published = self.guarded_publish_async(root_hash).await;
+            self.outcome(root_hash, published)
+        })
     }
 
     fn name(&self) -> &str {
@@ -567,7 +753,7 @@ impl ContentStore for VerifyingFetchStore<'_> {
         }
     }
     // step 5 deletes: this adapter's `has` over its own `get`; the trie walks
-    // that read through it are synchronous (step 4).
+    // that read through it are synchronous (step 5).
     #[allow(clippy::disallowed_methods)]
     fn has(&self, hash: &Hash) -> bool {
         self.get(hash).is_some()

@@ -132,7 +132,7 @@ impl<'a> PeerRevocationView<'a> {
 }
 
 impl RevocationView for PeerRevocationView<'_> {
-    // step 4: `RevocationView::resolve` is a synchronous trait method on the
+    // step 5: `RevocationView::resolve` is a synchronous trait method on the
     // revocation walk, which the write path reaches too. A link it cannot
     // resolve is reported revoked (`is_revoked`'s fail-closed arm).
     #[allow(clippy::disallowed_methods)]
@@ -145,6 +145,13 @@ impl RevocationView for PeerRevocationView<'_> {
             .or_else(|| self.included.and_then(|m| m.get_included(h)))
     }
 
+    // step 5: `RevocationView::locate` is a synchronous trait method of
+    // `entity_protocol`'s revocation walk (`is_revoked`), which cannot wait.
+    // ⚠ It reads the marker binding, so a medium whose synchronous `get`
+    // answered *unbound* on a failed read would fail OPEN here (no marker,
+    // not revoked); the in-memory media cannot fail, and SQLite's `get` stops
+    // the process rather than answer.
+    #[allow(clippy::disallowed_methods)]
     fn locate(&self, path: &str) -> Option<Hash> {
         self.location_index.get(path)
     }
@@ -178,12 +185,19 @@ pub struct OwnedRevocationView {
 }
 
 impl RevocationView for OwnedRevocationView {
-    // step 4: as `PeerRevocationView::resolve`.
+    // step 5: as `PeerRevocationView::resolve`.
     #[allow(clippy::disallowed_methods)]
     fn resolve(&self, h: &Hash) -> Option<Entity> {
         self.content_store.get(h)
     }
 
+    // step 5: `RevocationView::locate` is a synchronous trait method of
+    // `entity_protocol`'s revocation walk (`is_revoked`), which cannot wait.
+    // ⚠ It reads the marker binding, so a medium whose synchronous `get`
+    // answered *unbound* on a failed read would fail OPEN here (no marker,
+    // not revoked); the in-memory media cannot fail, and SQLite's `get` stops
+    // the process rather than answer.
+    #[allow(clippy::disallowed_methods)]
     fn locate(&self, path: &str) -> Option<Hash> {
         self.location_index.get(path)
     }

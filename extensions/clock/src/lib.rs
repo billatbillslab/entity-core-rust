@@ -133,9 +133,10 @@ fn default_config() -> ClockConfig {
     }
 }
 
-// step 4: the engine's read-through config cache (`ClockEngine::cached_config`)
-// runs inside its `SyncTreeHook`, synchronously. A config that fails to read
-// is the default config there. The handler reads through [`load_config`].
+// step 5 deletes: the engine's synchronous read-through config cache
+// (`ClockEngine::cached_config`), for its synchronous form. A config that fails
+// to read is the default config there; the awaited form and the handler read
+// through [`load_config`].
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn read_config(
     content_store: &dyn ContentStore,
@@ -152,7 +153,7 @@ pub(crate) fn read_config(
 /// [`read_config`] as a read that may wait and fail: **`Err` when the stored
 /// config could not be read**, never the default (a different mode, so a
 /// different clock answered).
-async fn load_config(
+pub(crate) async fn load_config(
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
     local_peer_id: &str,
@@ -357,7 +358,7 @@ async fn read_clock_state(
     Ok(state)
 }
 
-async fn read_logical_counter(
+pub(crate) async fn read_logical_counter(
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
     local_peer_id: &str,
@@ -372,7 +373,7 @@ async fn read_logical_counter(
     Ok(decode_counter(&entity.data).unwrap_or(0))
 }
 
-async fn read_vector_entries(
+pub(crate) async fn read_vector_entries(
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
     local_peer_id: &str,
@@ -773,6 +774,8 @@ fn error_result(status: u32, code: &str, message: &str) -> HandlerResult {
 
 #[cfg(test)]
 mod tests {
+    // Rows build fixtures with the synchronous writes until step 5 deletes them.
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_store::{MemoryContentStore, MemoryLocationIndex};
 

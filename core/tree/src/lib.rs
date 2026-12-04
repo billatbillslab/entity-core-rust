@@ -25,7 +25,8 @@ use entity_handler::{
 };
 use entity_hash::{Hash, HashError as EntityHashError};
 use entity_store::{
-    CasError, CascadeResult, ContentStore, ExecutionContext, LocationEntry, WritePipeline,
+    CasError, CascadeResult, ContentStore, ExecutionContext, LocationEntry, WriteOutcome,
+    WritePipeline,
 };
 use thiserror::Error;
 
@@ -329,14 +330,21 @@ impl TreeHandler {
     /// `/{peer}/project/`). The binding at `system/tree/root/{bare_prefix}`
     /// points directly at the trie root node's content hash
     /// (EXTENSION-TREE §3.4.1, direct-binding reading).
-    fn lookup_tracked_root(&self, qualified_prefix: &str) -> Option<Hash> {
+    ///
+    /// A read that waits and fails: `Err` is *could not say*, never *no root*.
+    async fn lookup_tracked_root(
+        &self,
+        qualified_prefix: &str,
+    ) -> entity_store::IndexResult<Option<Hash>> {
         // The tracker's own key (H-5 rule 3): the absolute prefix, so a root is
         // found for a foreign or universal prefix too, and the universal `/{local}/`
         // no longer reads `system/tree/root/` (a trailing `/` nobody writes).
-        self.location_index.get(&root_tracker::root_storage_path(
-            qualified_prefix,
-            &self.local_peer_id,
-        ))
+        self.location_index
+            .lookup(&root_tracker::root_storage_path(
+                qualified_prefix,
+                &self.local_peer_id,
+            ))
+            .await
     }
 
     /// Get an entity by hash.
@@ -362,7 +370,72 @@ impl TreeHandler {
         self.content_store.load(hash).await
     }
 
+    /// ⭐ **Put an entity at a path and wait until the write is kept** — L0,
+    /// awaitable (store DRAFT 2 §5.1, §5.3; K-55). The content is stored, the
+    /// binding runs every Phase-1 consumer through its awaited form, and the
+    /// write scope commits; then it answers what happened:
+    /// [`WriteOutcome::Committed`], [`WriteOutcome::Halted`] (`207`, the
+    /// binding stays), or `Err(TreeError::Refused)` when nothing landed.
+    ///
+    /// ⚠ **Inside a dispatch it joins that dispatch's write scope**, which
+    /// commits before the dispatch answers; outside one it commits here, so a
+    /// deferred store (IndexedDB) has kept the write before this returns.
+    pub async fn put_async(
+        &self,
+        path: &str,
+        entity: Entity,
+    ) -> Result<(Hash, WriteOutcome), TreeError> {
+        let (written, commit) = entity_store::scope::run(async {
+            let hash = self
+                .content_store
+                .put(entity)
+                .map_err(|e| TreeError::refused_by_store(&e, "the entity was not stored"))?;
+            let cascade = self
+                .location_index
+                .set_async(path, hash, ExecutionContext::default())
+                .await;
+            let outcome =
+                WriteOutcome::of(cascade).map_err(|c| TreeError::refused_before_write(&c))?;
+            Ok::<_, TreeError>((hash, outcome))
+        })
+        .await;
+        let written = written?;
+        commit.map_err(|e| TreeError::refused_by_store(&e, "the write was not kept"))?;
+        Ok(written)
+    }
+
+    /// ⭐ **Unbind a path and wait until the write is kept**: [`Self::put_async`]
+    /// for a removal. `None` when nothing was bound (nothing to keep, and
+    /// [`WriteOutcome::Committed`]). The removed binding's hash, never its
+    /// body: a caller that needs the body loads it.
+    pub async fn remove_async(
+        &self,
+        path: &str,
+    ) -> Result<(Option<Hash>, WriteOutcome), TreeError> {
+        let (written, commit) = entity_store::scope::run(async {
+            let (removed, cascade) = self
+                .location_index
+                .remove_async(path, ExecutionContext::default())
+                .await;
+            let outcome =
+                WriteOutcome::of(cascade).map_err(|c| TreeError::refused_before_write(&c))?;
+            Ok::<_, TreeError>((removed, outcome))
+        })
+        .await;
+        let written = written?;
+        commit.map_err(|e| TreeError::refused_by_store(&e, "the removal was not kept"))?;
+        Ok(written)
+    }
+
     /// Put an entity at a path. Returns the content hash.
+    ///
+    /// ⚠ **Synchronous: it runs the synchronous consumers and discards what
+    /// they did**, so a halt reads as a full commit, and on a deferred store
+    /// it is unscoped (visible before kept). [`Self::put_async`] is the form
+    /// that waits and reports; step 5 deletes this (K-55).
+    // step 5 deletes: the toolkit's synchronous write, kept for its callers in
+    // other crates; [`Self::put_async`] is the waiting form.
+    #[allow(clippy::disallowed_methods)]
     pub fn put(&self, path: &str, entity: Entity) -> Result<Hash, TreeError> {
         let hash = self
             .content_store
@@ -373,6 +446,9 @@ impl TreeHandler {
     }
 
     /// List entries under a prefix.
+    // step 5 deletes: the toolkit's synchronous listing, kept for its callers in
+    // other crates; `entity_store::scan_all` is the waiting form.
+    #[allow(clippy::disallowed_methods)]
     pub fn list(&self, prefix: &str) -> Vec<LocationEntry> {
         self.location_index.list(prefix)
     }
@@ -401,25 +477,40 @@ impl TreeHandler {
     ///
     /// The filter is per **immediate child**, on the child's own absolute path,
     /// because that is what the listing discloses: a name, and a content hash.
-    fn handle_listing_filtered(
+    ///
+    /// ⛔ The listing is read through `scan_all`: an index that could not be
+    /// read to the end is `500 storage_error`, never a shorter listing
+    /// (store DRAFT 2 §5.4).
+    async fn handle_listing_filtered(
         &self,
         ctx: &HandlerContext,
         prefix: &str,
     ) -> Result<HandlerResult, HandlerError> {
-        self.listing_inner(prefix, Some(ctx))
+        let entries = match entity_store::scan_all(self.location_index.as_ref(), prefix).await {
+            Ok(entries) => entries,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    &format!("listing {prefix}"),
+                ))
+            }
+        };
+        self.listing_of(prefix, entries, Some(ctx))
     }
 
+    // step 5 deletes: the toolkit's synchronous listing, kept for its callers
+    // in other crates; the handler's `get` lists through `scan_all`.
+    #[allow(clippy::disallowed_methods)]
     pub fn handle_listing(&self, prefix: &str) -> Result<HandlerResult, HandlerError> {
-        self.listing_inner(prefix, None)
+        self.listing_of(prefix, self.location_index.list(prefix), None)
     }
 
-    fn listing_inner(
+    fn listing_of(
         &self,
         prefix: &str,
+        entries: Vec<LocationEntry>,
         ctx: Option<&HandlerContext>,
     ) -> Result<HandlerResult, HandlerError> {
-        let entries = self.location_index.list(prefix);
-
         // Group by immediate child name (matching Go handler.go:192-227)
         struct ChildInfo {
             hash: Option<Hash>,
@@ -523,13 +614,16 @@ impl TreeHandler {
     }
 
     /// Check if a path exists.
+    // step 5 deletes: the toolkit's synchronous probe, kept for its callers in
+    // other crates; `LocationIndex::probe` is the waiting form.
+    #[allow(clippy::disallowed_methods)]
     pub fn has(&self, path: &str) -> bool {
         self.location_index.has(path)
     }
 
     /// Remove a path. Returns the removed entity if it existed.
-    // step 4: a synchronous write; its read of the removed body waits when the
-    // write path can (PLAN-2026-11-18-a step 4).
+    // step 5 deletes: the toolkit's synchronous write, kept for its callers in
+    // other crates; [`Self::remove_async`] is the waiting form.
     #[allow(clippy::disallowed_methods)]
     pub fn remove(&self, path: &str) -> Option<Entity> {
         let hash = self.location_index.remove(path)?;
@@ -949,23 +1043,38 @@ fn not_a_snapshot(which: &str, entity: &Entity) -> Option<Result<HandlerResult, 
 ///
 /// Supports the trie-based format `{root}` (I3 amendment: prefix removed),
 /// the legacy `{prefix, root}` format, and the legacy flat `{prefix, bindings}` format.
-fn decode_snapshot_bindings_with_store(
+/// ⛔ **A snapshot is whole or refused** (K-58): `Err` when a trie node could
+/// not be read or is not held, where the skipping walk handed `diff`, `merge`
+/// and `extract` a partial snapshot and they answered `200` over it.
+async fn decode_snapshot_bindings_with_store(
     data: &[u8],
     store: &dyn ContentStore,
-) -> Option<BTreeMap<String, Hash>> {
-    let value: ciborium::Value = ciborium::from_reader(data).ok()?;
-    let map = value.as_map()?;
+) -> Result<Option<BTreeMap<String, Hash>>, trie::TrieWalkError> {
+    let Some(value) = ciborium::from_reader::<ciborium::Value, _>(data).ok() else {
+        return Ok(None);
+    };
+    let Some(map) = value.as_map() else {
+        return Ok(None);
+    };
 
     // Try trie-based format: {root} (or legacy {prefix, root})
     let root_entry = map.iter().find(|(k, _)| k.as_text() == Some("root"));
     if let Some((_, root_val)) = root_entry {
         if let Some(root_bytes) = root_val.as_bytes() {
             if let Ok(root_hash) = Hash::from_bytes(root_bytes) {
-                return Some(trie::collect_all_bindings(store, root_hash, ""));
+                return trie::collect_all_bindings_async(store, root_hash)
+                    .await
+                    .map(Some);
             }
         }
     }
+    Ok(decode_flat_snapshot_bindings(map))
+}
 
+/// The legacy flat format `{prefix, bindings}`.
+fn decode_flat_snapshot_bindings(
+    map: &[(ciborium::Value, ciborium::Value)],
+) -> Option<BTreeMap<String, Hash>> {
     // Fall back to legacy flat format: {prefix, bindings}
     let bindings_entry = map.iter().find(|(k, _)| k.as_text() == Some("bindings"));
     if let Some((_, bindings_val)) = bindings_entry {
@@ -996,8 +1105,8 @@ impl Handler for TreeHandler {
     async fn handle(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         match ctx.operation.as_str() {
             "get" => self.handle_get(ctx).await,
-            "put" => self.handle_put(ctx),
-            "snapshot" => self.handle_snapshot(ctx),
+            "put" => self.handle_put(ctx).await,
+            "snapshot" => self.handle_snapshot(ctx).await,
             "diff" => self.handle_diff(ctx).await,
             "merge" => self.handle_merge(ctx).await,
             "extract" => self.handle_extract(ctx).await,
@@ -1182,12 +1291,22 @@ impl TreeHandler {
         // Trailing slash or empty path → listing
         if target_path.is_empty() || target_path.ends_with('/') {
             tracing::debug!(path = %target_path, "tree get: listing");
-            return self.handle_listing_filtered(ctx, &target_path);
+            return self.handle_listing_filtered(ctx, &target_path).await;
         }
 
         // `load`, not `get`: the body may be a large one the store keeps on
         // disk, which a synchronous read answers with `None`.
-        let loaded = match self.location_index.get(&target_path) {
+        // ⛔ The binding too: an index read that failed is not *unbound*.
+        let bound = match self.location_index.lookup(&target_path).await {
+            Ok(bound) => bound,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    &format!("the index could not be read at {target_path}"),
+                ))
+            }
+        };
+        let loaded = match bound {
             Some(hash) => match self.content_store.load(&hash).await {
                 Ok(loaded) => loaded,
                 // ⛔ K-41: bound, held, and unreadable is not unbound.
@@ -1216,7 +1335,7 @@ impl TreeHandler {
         }
     }
 
-    fn handle_put(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_put(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         // §3.3 + §5.2's subject rule (0.8.2.20). `targets.first()` here was the
         // WRITE half of `F68`/`CP-12a` and the most expensive instance of it:
         // `targets:[P] exclude:[P]` reaches `ALLOW` with the resource dimension
@@ -1305,7 +1424,16 @@ impl TreeHandler {
             // `-26-c` §1) and every D row passes under either order.
             if let Some(expected) = expected_hash {
                 if expected.is_zero() {
-                    match self.location_index.get(&path) {
+                    let bound = match self.location_index.lookup(&path).await {
+                        Ok(bound) => bound,
+                        Err(e) => {
+                            return Ok(entity_handler::store_refusal_result(
+                                &e,
+                                &format!("the binding at {path} could not be read"),
+                            ))
+                        }
+                    };
+                    match bound {
                         None => {
                             return error_result(
                                 STATUS_NOT_FOUND,
@@ -1326,13 +1454,10 @@ impl TreeHandler {
             let outcome: Result<(Option<Hash>, CascadeResult), CasError> = match expected_hash {
                 Some(expected) => self
                     .location_index
-                    .compare_and_remove_with_context(&path, expected, emit_ctx)
+                    .compare_and_remove_async(&path, expected, emit_ctx)
+                    .await
                     .map(|(h, c)| (Some(h), c)),
-                None => {
-                    let (removed, cascade) =
-                        self.location_index.remove_with_context(&path, emit_ctx);
-                    Ok((removed, cascade))
-                }
+                None => Ok(self.location_index.remove_async(&path, emit_ctx).await),
             };
 
             match outcome {
@@ -1527,30 +1652,24 @@ impl TreeHandler {
             // every road: set, CAS-create and CAS-swap.
             let put_binds: HashSet<Hash> = [stored_hash].into_iter().collect();
             // A guard: a refused CAS returns early, and the windows end then too.
-            let releases = ReleaseOnDrop(self.location_index.keep_before_bind(
-                &path,
-                stored_hash,
-                &ctx.included,
-                &put_binds,
-            ));
+            let releases = ReleaseOnDrop(
+                self.location_index
+                    .keep_before_bind_async(&path, stored_hash, &ctx.included, &put_binds)
+                    .await,
+            );
 
             let cascade = if let Some(expected) = expected_hash {
                 // V7 §3.9 v7.50: zero expected_hash means CAS-create — succeed
                 // only if the path is currently unbound; non-zero retains the
                 // existing compare-and-swap semantics.
                 let cas_result = if expected.is_zero() {
-                    self.location_index.compare_and_create_with_context(
-                        &path,
-                        stored_hash,
-                        emit_ctx,
-                    )
+                    self.location_index
+                        .compare_and_create_async(&path, stored_hash, emit_ctx)
+                        .await
                 } else {
-                    self.location_index.compare_and_swap_with_context(
-                        &path,
-                        expected,
-                        stored_hash,
-                        emit_ctx,
-                    )
+                    self.location_index
+                        .compare_and_swap_async(&path, expected, stored_hash, emit_ctx)
+                        .await
                 };
                 match cas_result {
                     Ok(c) => c,
@@ -1571,7 +1690,8 @@ impl TreeHandler {
                 }
             } else {
                 self.location_index
-                    .set_with_context(&path, stored_hash, emit_ctx)
+                    .set_async(&path, stored_hash, emit_ctx)
+                    .await
             };
 
             // Bound: the keepers' retention windows end.
@@ -1593,7 +1713,8 @@ impl TreeHandler {
             // unjudged — a bypass of the road that is judged. Its one binding
             // is judged as a one-binding write, after it commits.
             self.location_index
-                .merge_committed(&[(path.clone(), stored_hash)]);
+                .merge_committed_async(&[(path.clone(), stored_hash)])
+                .await;
 
             // ⛔ **Carrying persists nothing — no exception** (post-`0.8.3.30` C
             // §2 item 3). S-10 rev 9 bound the verified signatures `included`
@@ -1612,7 +1733,7 @@ impl TreeHandler {
         }
     }
 
-    fn handle_snapshot(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_snapshot(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         let params = decode_params(ctx);
 
         // V7 §3.2: prefer resource_target (dispatch-layer auth covers it).
@@ -1718,7 +1839,19 @@ impl TreeHandler {
         // exists. That is the worst available failure mode, because the surviving
         // test would pass on an untracked fixture.
         if !cap_scoped {
-            if let Some(tracked) = self.lookup_tracked_root(&prefix) {
+            // ⛔ A tracked root the index could not read is `500`, never a
+            // rebuild: the two answers commit to the same set only while the
+            // read succeeds, and *could not say* is not *not tracked*.
+            let tracked = match self.lookup_tracked_root(&prefix).await {
+                Ok(tracked) => tracked,
+                Err(e) => {
+                    return Ok(entity_handler::store_refusal_result(
+                        &e,
+                        &format!("tracked root for {prefix}"),
+                    ))
+                }
+            };
+            if let Some(tracked) = tracked {
                 tracing::debug!(prefix = %prefix, root = %tracked, "tree snapshot: tracked root");
                 let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
                     entity_ecf::text("root"),
@@ -1736,7 +1869,17 @@ impl TreeHandler {
         // `authorize_path` for why the unmapped name is a fail-open — and the
         // filter runs on the entry's own ABSOLUTE path, which is the frame
         // `check_path_permission` canonicalizes in.
-        let entries = self.location_index.list(&prefix);
+        // ⛔ A listing that failed partway is an error (store DRAFT 2 §5.4),
+        // never a trie over the part that was read.
+        let entries = match entity_store::scan_all(self.location_index.as_ref(), &prefix).await {
+            Ok(entries) => entries,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    &format!("snapshot of {prefix}"),
+                ))
+            }
+        };
         let mut bindings = BTreeMap::new();
         for entry in &entries {
             if cap_scoped && !self.path_allowed(ctx, "get", &entry.path) {
@@ -1824,16 +1967,46 @@ impl TreeHandler {
                 return refusal;
             }
         }
-        let base_bindings =
-            decode_snapshot_bindings_with_store(&base_entity.data, self.content_store.as_ref())
-                .ok_or_else(|| {
-                    HandlerError::InvalidParams("failed to decode base snapshot bindings".into())
-                })?;
-        let target_bindings =
-            decode_snapshot_bindings_with_store(&target_entity.data, self.content_store.as_ref())
-                .ok_or_else(|| {
-                HandlerError::InvalidParams("failed to decode target snapshot bindings".into())
-            })?;
+        let base_bindings = match decode_snapshot_bindings_with_store(
+            &base_entity.data,
+            self.content_store.as_ref(),
+        )
+        .await
+        {
+            Err(trie::TrieWalkError::Unreadable(e)) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "base snapshot: a trie node",
+                ))
+            }
+            Err(not_held) => Err(HandlerError::InvalidParams(format!(
+                "base snapshot: {not_held}"
+            ))),
+            Ok(decoded) => Ok(decoded),
+        }?
+        .ok_or_else(|| {
+            HandlerError::InvalidParams("failed to decode base snapshot bindings".into())
+        })?;
+        let target_bindings = match decode_snapshot_bindings_with_store(
+            &target_entity.data,
+            self.content_store.as_ref(),
+        )
+        .await
+        {
+            Err(trie::TrieWalkError::Unreadable(e)) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "target snapshot: a trie node",
+                ))
+            }
+            Err(not_held) => Err(HandlerError::InvalidParams(format!(
+                "target snapshot: {not_held}"
+            ))),
+            Ok(decoded) => Ok(decoded),
+        }?
+        .ok_or_else(|| {
+            HandlerError::InvalidParams("failed to decode target snapshot bindings".into())
+        })?;
 
         // Compare
         let mut added: BTreeMap<String, Hash> = BTreeMap::new();
@@ -2208,11 +2381,24 @@ impl TreeHandler {
         if let Some(refusal) = not_a_snapshot("source", &source_entity) {
             return refusal;
         }
-        let source_bindings =
-            decode_snapshot_bindings_with_store(&source_entity.data, self.content_store.as_ref())
-                .ok_or_else(|| {
-                HandlerError::InvalidParams("failed to decode source snapshot".into())
-            })?;
+        let source_bindings = match decode_snapshot_bindings_with_store(
+            &source_entity.data,
+            self.content_store.as_ref(),
+        )
+        .await
+        {
+            Err(trie::TrieWalkError::Unreadable(e)) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "source snapshot: a trie node",
+                ))
+            }
+            Err(not_held) => Err(HandlerError::InvalidParams(format!(
+                "source snapshot: {not_held}"
+            ))),
+            Ok(decoded) => Ok(decoded),
+        }?
+        .ok_or_else(|| HandlerError::InvalidParams("failed to decode source snapshot".into()))?;
 
         // I3 amendment: prefix removed from snapshot entity.
         // Use source_prefix/target_prefix from merge params to compute target path.
@@ -2345,38 +2531,66 @@ impl TreeHandler {
         // keeper nothing to select by; one that binds it does, in either
         // order. The arms mirror the loop below: an unbound path, or a
         // differing binding under `source-wins`.
-        let binds: HashSet<Hash> = if dry_run {
-            HashSet::new()
-        } else {
-            source_bindings
-                .iter()
-                .filter(|(rel_path, source_h)| {
-                    match self.location_index.get(&target_of(rel_path)) {
-                        None => true,
-                        Some(existing_h) => {
-                            existing_h != **source_h && strategy.as_str() == "source-wins"
-                        }
+        //
+        // ⛔ A target whose binding cannot be read refuses the merge here,
+        // before anything binds (§6.7.6 item 3): read as unbound, it would be
+        // overwritten under `no-overwrite`.
+        let mut binds: HashSet<Hash> = HashSet::new();
+        if !dry_run {
+            for (rel_path, source_h) in &source_bindings {
+                let target_path = target_of(rel_path);
+                let existing = match self.location_index.lookup(&target_path).await {
+                    Ok(existing) => existing,
+                    Err(e) => {
+                        return Ok(entity_handler::store_refusal_result(
+                            &e,
+                            &format!("merge: the binding at {target_path} could not be read"),
+                        ))
                     }
-                })
-                .map(|(_, source_h)| *source_h)
-                .collect()
-        };
+                };
+                let rebinds = match existing {
+                    None => true,
+                    Some(existing_h) => {
+                        existing_h != *source_h && strategy.as_str() == "source-wins"
+                    }
+                };
+                if rebinds {
+                    binds.insert(*source_h);
+                }
+            }
+        }
 
         for (rel_path, source_h) in &source_bindings {
             let target_path = target_of(rel_path);
 
-            let existing = self.location_index.get(&target_path);
+            let existing = match self.location_index.lookup(&target_path).await {
+                Ok(existing) => existing,
+                Err(e) => {
+                    // What already bound stays bound and is judged; the rest
+                    // is not attempted, and the merge answers the failure.
+                    if !bound.is_empty() {
+                        self.location_index.merge_committed_async(&bound).await;
+                    }
+                    return Ok(entity_handler::store_refusal_result(
+                        &e,
+                        &format!("merge: the binding at {target_path} could not be read"),
+                    ));
+                }
+            };
 
             match existing {
                 None => {
                     if !dry_run {
-                        let _cascade = self.location_index.set_with_context_carrying(
-                            &target_path,
-                            *source_h,
-                            merge_emit_ctx.clone(),
-                            &carried,
-                            &binds,
-                        );
+                        let _cascade = self
+                            .location_index
+                            .set_carrying_async(
+                                &target_path,
+                                *source_h,
+                                merge_emit_ctx.clone(),
+                                &carried,
+                                &binds,
+                            )
+                            .await;
                         bound.push((target_path.clone(), *source_h));
                     }
                     applied += 1;
@@ -2388,13 +2602,16 @@ impl TreeHandler {
                     match strategy.as_str() {
                         "source-wins" => {
                             if !dry_run {
-                                let _cascade = self.location_index.set_with_context_carrying(
-                                    &target_path,
-                                    *source_h,
-                                    merge_emit_ctx.clone(),
-                                    &carried,
-                                    &binds,
-                                );
+                                let _cascade = self
+                                    .location_index
+                                    .set_carrying_async(
+                                        &target_path,
+                                        *source_h,
+                                        merge_emit_ctx.clone(),
+                                        &carried,
+                                        &binds,
+                                    )
+                                    .await;
                                 bound.push((target_path.clone(), *source_h));
                             }
                             conflicts.insert(
@@ -2428,7 +2645,7 @@ impl TreeHandler {
         // binds in path order, so a pass judging each binding as it landed
         // would judge a cert before the quorum it names was reachable.
         if !bound.is_empty() {
-            self.location_index.merge_committed(&bound);
+            self.location_index.merge_committed_async(&bound).await;
         }
 
         // Build merge result
@@ -2591,14 +2808,34 @@ impl TreeHandler {
             let mut map = BTreeMap::new();
             for rel_path in paths {
                 let full_path = format!("{}{}", prefix, rel_path);
-                if let Some(hash) = self.location_index.get(&full_path) {
-                    map.insert(rel_path.clone(), hash);
+                // ⛔ A binding the index could not read is `500`, never left
+                // out of the extract as if unbound.
+                match self.location_index.lookup(&full_path).await {
+                    Ok(Some(hash)) => {
+                        map.insert(rel_path.clone(), hash);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        return Ok(entity_handler::store_refusal_result(
+                            &e,
+                            &format!("extract at {full_path}"),
+                        ))
+                    }
                 }
             }
             map
         } else {
-            // List all under prefix
-            let entries = self.location_index.list(&prefix);
+            // List all under prefix — to the end, or `500` (§5.4).
+            let entries = match entity_store::scan_all(self.location_index.as_ref(), &prefix).await
+            {
+                Ok(entries) => entries,
+                Err(e) => {
+                    return Ok(entity_handler::store_refusal_result(
+                        &e,
+                        &format!("extract of {prefix}"),
+                    ))
+                }
+            };
             entries
                 .iter()
                 .map(|e| {
@@ -2707,10 +2944,54 @@ impl TreeHandler {
 pub enum TreeError {
     #[error("store error: {0}")]
     StoreError(String),
+    /// ⛔ **The write did not land** (store DRAFT 2 §5.3), with the pair a
+    /// dispatched write would answer: `500 storage_error` / `507 storage_full`
+    /// from the store or its commit, or a pre-write refusal's own (`409
+    /// cascade_depth_exceeded`, `400 invalid_path`). Nothing was bound; the
+    /// content may remain, unbound (§6.7.6 item 1).
+    #[error("{code} ({status}): {message}")]
+    Refused {
+        status: u32,
+        code: String,
+        message: String,
+    },
+}
+
+impl TreeError {
+    fn refused_by_store(e: &entity_store::StoreError, what: &str) -> Self {
+        let (status, code) = entity_handler::store_refusal(e);
+        Self::Refused {
+            status,
+            code: code.to_string(),
+            message: format!("{what}: {e}"),
+        }
+    }
+
+    fn refused_before_write(cascade: &CascadeResult) -> Self {
+        match cascade
+            .consumers_halted
+            .first()
+            .or(cascade.consumers_errored.first())
+        {
+            Some(halt) => Self::Refused {
+                status: halt.error_code,
+                code: halt.wire_code.clone(),
+                message: halt.error_message.clone(),
+            },
+            None => Self::Refused {
+                status: entity_handler::STATUS_INTERNAL_ERROR,
+                code: "storage_error".to_string(),
+                message: "the write was refused and named no reason".to_string(),
+            },
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    // Rows build fixtures with the synchronous writes until step 5 deletes
+    // them (PLAN-2026-11-18-a step 4); the step-4 rows drive the awaited ones.
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_capability::ResourceTarget;
     use entity_handler::STATUS_OK;
@@ -5049,7 +5330,7 @@ mod tests {
         );
         // The fixture is only meaningful if the fast path would actually fire.
         assert_eq!(
-            tree.lookup_tracked_root(&qp("app/")),
+            tree.lookup_tracked_root(&qp("app/")).await.unwrap(),
             Some(tracked_root),
             "fixture: the tracked root must be reachable, or row 1 passes vacuously"
         );
@@ -5740,6 +6021,108 @@ mod tests {
             (result.status, code.as_deref()),
             (500, Some("storage_error")),
             "a held snapshot this peer could not read was answered as not held"
+        );
+    }
+
+    /// ⛔ **K-58: a snapshot whose interior TRIE NODE cannot be read is refused,
+    /// never diffed over the part that read.** The skipping walk dropped the
+    /// node's whole subtree and `diff` answered `200` over it. Unreadable is the
+    /// store's pair; not held is the snapshot's own incompleteness (`400`).
+    #[tokio::test]
+    async fn a_snapshot_with_an_unreadable_interior_trie_node_is_refused_not_partial() {
+        async fn snapshot_over_a_split_trie() -> (
+            TreeHandler,
+            Arc<entity_store::testing::ColdBodiesStore>,
+            Hash,
+            Hash,
+        ) {
+            let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+            let tree = TreeHandler::new(
+                store.clone(),
+                Arc::new(entity_store::Unhooked::new(Arc::new(
+                    MemoryLocationIndex::new(),
+                ))),
+                test_peer_id(),
+            );
+            for i in 0..48 {
+                tree.put(
+                    &qp(&format!("data/{i}")),
+                    make_entity("test", &format!("v{i}")),
+                )
+                .unwrap();
+            }
+            let snap = tree
+                .handle(&make_handler_context(
+                    "snapshot",
+                    None,
+                    Some(vec![qp("data/")]),
+                ))
+                .await
+                .unwrap();
+            let snap_hash = tree.content_store.put(snap.result.clone()).unwrap();
+            let root: ciborium::Value = ciborium::from_reader(snap.result.data.as_slice()).unwrap();
+            let root = root
+                .as_map()
+                .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("root")))
+                .and_then(|(_, v)| v.as_bytes())
+                .map(|b| Hash::from_bytes(b).unwrap())
+                .expect("a trie snapshot names its root");
+            let interior = trie::load_trie_node(store.as_ref(), root)
+                .unwrap()
+                .data
+                .iter()
+                .find_map(|e| match e {
+                    trie::Entry::Link(h) => Some(*h),
+                    trie::Entry::Bucket(_) => None,
+                })
+                .expect("48 bindings in buckets of 3 split into sub-nodes");
+            (tree, store, snap_hash, interior)
+        }
+        fn diff(h: Hash) -> entity_ecf::Value {
+            entity_ecf::Value::Map(vec![
+                (
+                    entity_ecf::text("base"),
+                    entity_ecf::Value::Bytes(h.to_bytes().to_vec()),
+                ),
+                (
+                    entity_ecf::text("target"),
+                    entity_ecf::Value::Bytes(h.to_bytes().to_vec()),
+                ),
+            ])
+        }
+        async fn diff_pair(tree: &TreeHandler, snap: Hash) -> (u32, Option<String>) {
+            match tree
+                .handle(&make_handler_context("diff", Some(diff(snap)), None))
+                .await
+            {
+                Ok(r) => (
+                    r.status,
+                    entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c),
+                ),
+                // The dispatcher answers this `400 invalid_params`.
+                Err(HandlerError::InvalidParams(_)) => (400, Some("invalid_params".to_string())),
+                Err(e) => panic!("{e}"),
+            }
+        }
+
+        let (tree, store, snap, interior) = snapshot_over_a_split_trie().await;
+        assert_eq!(
+            diff_pair(&tree, snap).await.0,
+            STATUS_OK,
+            "control: the whole trie reads"
+        );
+        store.make_unreadable(interior);
+        assert_eq!(
+            diff_pair(&tree, snap).await,
+            (500, Some("storage_error".to_string()))
+        );
+
+        let (tree, store, snap, interior) = snapshot_over_a_split_trie().await;
+        store.remove(&interior);
+        assert_eq!(
+            diff_pair(&tree, snap).await,
+            (400, Some("invalid_params".to_string())),
+            "not held: the snapshot is incomplete"
         );
     }
 
@@ -7285,6 +7668,401 @@ mod tests {
         assert!(
             tree.get(&qp("forged/fmt")).is_none(),
             "nothing may be bound"
+        );
+    }
+
+    // -- Step 4: the write path can wait (PLAN-2026-11-18-a) ------------------
+
+    /// The `put` params for `doc`, as the dispatcher hands them over.
+    fn put_params_for(doc: &Entity) -> entity_ecf::Value {
+        let doc_data: ciborium::Value = ciborium::from_reader(doc.data.as_slice()).unwrap();
+        entity_ecf::Value::Map(vec![(
+            entity_ecf::text("entity"),
+            entity_ecf::Value::Map(vec![
+                (
+                    entity_ecf::text("content_hash"),
+                    entity_ecf::Value::Bytes(doc.content_hash.to_bytes()),
+                ),
+                (entity_ecf::text("data"), doc_data),
+                (entity_ecf::text("type"), entity_ecf::text(&doc.entity_type)),
+            ]),
+        )])
+    }
+
+    type Ran = Arc<std::sync::Mutex<Vec<&'static str>>>;
+
+    /// A consumer of all three kinds whose SYNCHRONOUS forms panic: a write
+    /// that reaches them through the synchronous road fails the row.
+    struct OnlyAwaited(Ran);
+
+    impl entity_store::SyncTreeHook for OnlyAwaited {
+        fn on_tree_change(
+            &self,
+            _event: &entity_store::TreeChangeEvent,
+            _ctx: &mut entity_store::ExecutionContext,
+        ) -> Result<(), entity_store::CascadeHalt> {
+            panic!("a dispatched put runs the awaited consumer")
+        }
+        fn on_tree_change_async<'a>(
+            &'a self,
+            _event: &'a entity_store::TreeChangeEvent,
+            _ctx: &'a mut entity_store::ExecutionContext,
+        ) -> entity_store::PipelineFuture<'a, Result<(), entity_store::CascadeHalt>> {
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                self.0.lock().unwrap().push("consumer");
+                Ok(())
+            })
+        }
+        fn name(&self) -> &str {
+            "probe/awaited"
+        }
+        fn handler_pattern(&self) -> &str {
+            ""
+        }
+    }
+
+    impl entity_store::PreBindHook for OnlyAwaited {
+        fn name(&self) -> &str {
+            "probe/awaited"
+        }
+        fn before_bind(
+            &self,
+            _path: &str,
+            _hash: Hash,
+            _carried: &HashMap<Hash, Entity>,
+            _binds: &HashSet<Hash>,
+        ) -> Option<entity_store::PreBindRelease> {
+            panic!("a dispatched put runs the awaited keeper")
+        }
+        fn before_bind_async<'a>(
+            &'a self,
+            _path: &'a str,
+            _hash: Hash,
+            _carried: &'a HashMap<Hash, Entity>,
+            _binds: &'a HashSet<Hash>,
+        ) -> entity_store::PipelineFuture<'a, Option<entity_store::PreBindRelease>> {
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                self.0.lock().unwrap().push("keeper");
+                None
+            })
+        }
+    }
+
+    impl entity_store::PostMergeHook for OnlyAwaited {
+        fn name(&self) -> &str {
+            "probe/awaited"
+        }
+        fn after_merge(&self, _applied: &[(String, Hash)]) {
+            panic!("a dispatched put runs the awaited arrival pass")
+        }
+        fn after_merge_async<'a>(
+            &'a self,
+            _applied: &'a [(String, Hash)],
+        ) -> entity_store::PipelineFuture<'a, ()> {
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                self.0.lock().unwrap().push("arrival");
+            })
+        }
+    }
+
+    fn tree_with(
+        inner: Arc<dyn LocationIndex>,
+        content: Arc<dyn ContentStore>,
+    ) -> (TreeHandler, Arc<entity_store::NotifyingLocationIndex>) {
+        let notifying = Arc::new(entity_store::NotifyingLocationIndex::new(
+            inner,
+            Arc::new(|_| {}),
+        ));
+        (
+            TreeHandler::new(content, notifying.clone(), test_peer_id()),
+            notifying,
+        )
+    }
+
+    /// ⛔ **A dispatched `put` runs every Phase-1 kind through its awaited
+    /// form**, in order: keeper, consumer, arrival pass. Driven through the
+    /// handler, so the row witnesses the call sites; a pipeline row calling
+    /// `set_async` itself stays green if `put` binds through the synchronous
+    /// write.
+    #[tokio::test]
+    async fn a_dispatched_put_runs_its_keepers_consumers_and_arrival_passes_awaited() {
+        let (tree, notifying) = tree_with(
+            Arc::new(MemoryLocationIndex::new()),
+            Arc::new(MemoryContentStore::new()),
+        );
+        let ran: Ran = Arc::default();
+        let probe = Arc::new(OnlyAwaited(ran.clone()));
+        notifying.register_hook(probe.clone());
+        notifying.register_pre_bind_hook(probe.clone());
+        notifying.register_post_merge_hook(probe);
+        let doc = make_entity("test/doc", "d");
+        let carried = make_entity("test/carried", "c");
+        let mut ctx =
+            make_handler_context("put", Some(put_params_for(&doc)), Some(vec![qp("docs/a")]));
+        ctx.included.insert(carried.content_hash, carried);
+        let res = tree.handle(&ctx).await.unwrap();
+        assert_eq!(res.status, STATUS_OK);
+        assert_eq!(*ran.lock().unwrap(), ["keeper", "consumer", "arrival"]);
+    }
+
+    /// ⛔ **A merge over a target whose binding cannot be read refuses before it
+    /// binds anything** (§6.7.6 item 3). Read as unbound, the target would be
+    /// overwritten under `no-overwrite`, the default.
+    #[tokio::test]
+    async fn a_merge_over_an_unreadable_target_refuses_before_it_binds() {
+        // Two targets, the SECOND unreadable: only a refusal made before any
+        // write leaves the first unbound.
+        let source = make_tree();
+        source
+            .put(&qp("src/a"), make_entity("test/synced", "a"))
+            .unwrap();
+        source
+            .put(&qp("src/b"), make_entity("test/synced", "b"))
+            .unwrap();
+        let ex = source
+            .handle(&make_handler_context(
+                "extract",
+                None,
+                Some(vec![qp("src/")]),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ex.status, STATUS_OK);
+
+        let inner = Arc::new(entity_store::testing::UnreadableUnder::new(qp("dest/b")));
+        let (target, _) = tree_with(inner.clone(), Arc::new(MemoryContentStore::new()));
+        let res = target
+            .handle(&make_handler_context_raw_params(
+                "merge",
+                merge_params_raw(&ex.result, "src/", "dest/"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            (res.status, error_code(&res)),
+            (
+                entity_handler::STATUS_INTERNAL_ERROR,
+                "storage_error".to_string()
+            )
+        );
+        assert!(
+            inner.get(&qp("dest/a")).is_none(),
+            "nothing bound, not even the readable target before it"
+        );
+    }
+
+    /// ⛔ **A `put` with `expected_hash: zero` over an unreadable binding is
+    /// `500 storage_error`**, never the `404 not_found` an unbound path answers.
+    #[tokio::test]
+    async fn a_removal_expecting_absence_over_an_unreadable_binding_is_a_storage_error() {
+        let inner = Arc::new(entity_store::testing::UnreadableUnder::new(qp("docs/")));
+        let (tree, _) = tree_with(inner, Arc::new(MemoryContentStore::new()));
+        let params = entity_ecf::Value::Map(vec![
+            (entity_ecf::text("entity"), entity_ecf::Value::Null),
+            (
+                entity_ecf::text("expected_hash"),
+                entity_ecf::Value::Bytes(Hash::zero().to_bytes()),
+            ),
+        ]);
+        let res = tree
+            .handle(&make_handler_context(
+                "put",
+                Some(params),
+                Some(vec![qp("docs/a")]),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            (res.status, error_code(&res)),
+            (
+                entity_handler::STATUS_INTERNAL_ERROR,
+                "storage_error".to_string()
+            )
+        );
+    }
+
+    struct Halts;
+
+    impl entity_store::SyncTreeHook for Halts {
+        fn on_tree_change(
+            &self,
+            _event: &entity_store::TreeChangeEvent,
+            _ctx: &mut entity_store::ExecutionContext,
+        ) -> Result<(), entity_store::CascadeHalt> {
+            Err(entity_store::CascadeHalt {
+                consumer_name: "probe/halts".into(),
+                error_code: 500,
+                wire_code: "storage_error".into(),
+                error_message: "the body could not be read".into(),
+                is_error: true,
+            })
+        }
+        fn name(&self) -> &str {
+            "probe/halts"
+        }
+        fn handler_pattern(&self) -> &str {
+            ""
+        }
+    }
+
+    /// ⛔ **An awaited L0 put says what happened, three ways apart** (store
+    /// DRAFT 2 §5.1, §5.3): committed; committed with a halt, naming the
+    /// consumer, the binding kept; refused, with the pair a dispatched write
+    /// answers. The synchronous put answers `Ok(hash)` for the first two.
+    #[tokio::test]
+    async fn an_awaited_l0_put_reports_committed_halted_and_refused_apart() {
+        let doc = make_entity("test/doc", "d");
+
+        let (tree, _) = tree_with(
+            Arc::new(MemoryLocationIndex::new()),
+            Arc::new(MemoryContentStore::new()),
+        );
+        let (hash, outcome) = tree.put_async(&qp("docs/a"), doc.clone()).await.unwrap();
+        assert_eq!(hash, doc.content_hash);
+        assert!(outcome.is_committed());
+
+        let (tree, notifying) = tree_with(
+            Arc::new(MemoryLocationIndex::new()),
+            Arc::new(MemoryContentStore::new()),
+        );
+        notifying.register_hook(Arc::new(Halts));
+        let (_, outcome) = tree.put_async(&qp("docs/a"), doc.clone()).await.unwrap();
+        match outcome {
+            WriteOutcome::Halted(cascade) => {
+                let halt = &cascade.consumers_errored[0];
+                assert_eq!(
+                    (
+                        halt.consumer_name.as_str(),
+                        halt.error_code,
+                        halt.wire_code.as_str()
+                    ),
+                    ("probe/halts", 500, "storage_error")
+                );
+            }
+            WriteOutcome::Committed => panic!("a halt reported as a full commit"),
+        }
+        assert_eq!(
+            tree.location_index.get(&qp("docs/a")),
+            Some(doc.content_hash),
+            "a halt never reverses a binding"
+        );
+
+        let full = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        full.set_full(true);
+        let (tree, _) = tree_with(Arc::new(MemoryLocationIndex::new()), full);
+        match tree.put_async(&qp("docs/a"), doc.clone()).await {
+            Err(TreeError::Refused { status, code, .. }) => {
+                assert_eq!((status, code.as_str()), (507, "storage_full"))
+            }
+            other => panic!("a full store refuses: {other:?}"),
+        }
+        assert!(tree.location_index.get(&qp("docs/a")).is_none());
+    }
+
+    /// ⛔ **A commit the store refuses is a refused write**, not a success
+    /// (§6.7.6 item 1): an awaited L0 put on a store that defers its writes and
+    /// then cannot keep them answers the commit's `507`, though the put itself
+    /// and the bind both returned.
+    #[tokio::test]
+    async fn an_awaited_l0_put_whose_commit_is_refused_answers_the_refusal() {
+        let store = entity_store::testing::RefusesCommit::new();
+        let (tree, _) = tree_with(Arc::new(MemoryLocationIndex::new()), store.clone());
+        let res = tree
+            .put_async(&qp("docs/a"), make_entity("test/doc", "d"))
+            .await;
+        assert_eq!(store.commits(), 1, "the write's scope committed once");
+        match res {
+            Err(TreeError::Refused { status, code, .. }) => {
+                assert_eq!((status, code.as_str()), (507, "storage_full"))
+            }
+            other => panic!("a refused commit is a refused write: {other:?}"),
+        }
+    }
+    /// The `(status, code)` a dispatched tree operation answers (`code` empty
+    /// on a success).
+    async fn answer_of(
+        tree: &TreeHandler,
+        operation: &str,
+        params: Option<entity_ecf::Value>,
+        target: String,
+    ) -> (u32, String) {
+        let res = tree
+            .handle(&make_handler_context(operation, params, Some(vec![target])))
+            .await
+            .unwrap();
+        let code = if res.status == STATUS_OK {
+            String::new()
+        } else {
+            error_code(&res)
+        };
+        (res.status, code)
+    }
+
+    /// ⛔ Step 4 (A-17f-3): **every read a dispatched `get`, `snapshot` and
+    /// `extract` makes of the index waits and fails, and a failure is `500
+    /// storage_error`**, never the absence the synchronous read answered: a
+    /// `404` for a bound path, a shorter listing, a trie over the part read,
+    /// an extract missing a binding (store DRAFT 2 §5.4, §6.7.6). Each arm has
+    /// a control on a readable prefix of the same index, so a handler that
+    /// refuses everything does not pass.
+    #[tokio::test]
+    async fn every_index_read_a_tree_read_makes_waits_and_fails_as_a_storage_error() {
+        let refused = (
+            entity_handler::STATUS_INTERNAL_ERROR,
+            "storage_error".to_string(),
+        );
+        let ok = (STATUS_OK, String::new());
+        let inner = Arc::new(entity_store::testing::UnreadableUnder::new(qp("docs/")));
+        let content = Arc::new(MemoryContentStore::new());
+        for dir in ["docs", "pub"] {
+            let h = content.put(make_entity("test/doc", dir)).unwrap();
+            inner.set(&qp(&format!("{dir}/a")), h);
+        }
+        let (tree, _) = tree_with(inner, content);
+        let paths = || {
+            Some(entity_ecf::Value::Map(vec![(
+                entity_ecf::text("paths"),
+                entity_ecf::array(vec![entity_ecf::text("a")]),
+            )]))
+        };
+        for (arm, operation, params, target) in [
+            ("get, an entity", "get", None, "a"),
+            ("get, a listing", "get", None, ""),
+            ("snapshot", "snapshot", None, ""),
+            ("extract, the prefix", "extract", None, ""),
+            ("extract, named paths", "extract", paths(), ""),
+        ] {
+            assert_eq!(
+                answer_of(
+                    &tree,
+                    operation,
+                    params.clone(),
+                    qp(&format!("pub/{target}"))
+                )
+                .await,
+                ok,
+                "control: {arm} over a readable prefix"
+            );
+            assert_eq!(
+                answer_of(&tree, operation, params, qp(&format!("docs/{target}"))).await,
+                refused,
+                "{arm}: an index read that failed was answered as absence"
+            );
+        }
+
+        // The snapshot's fast path: a tracked root the index cannot read is
+        // `500`, never a rebuild that commits to the same set by luck.
+        let inner = Arc::new(entity_store::testing::UnreadableUnder::new(qp(
+            "system/tree/root",
+        )));
+        let (tree, _) = tree_with(inner, Arc::new(MemoryContentStore::new()));
+        assert_eq!(
+            answer_of(&tree, "snapshot", None, qp("pub/")).await,
+            refused,
+            "snapshot: a tracked root that could not be read was answered as untracked"
         );
     }
 }

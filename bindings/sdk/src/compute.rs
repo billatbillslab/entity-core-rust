@@ -656,6 +656,8 @@ pub fn decode_subgraph_entity(path: &str, entity: &Entity) -> Option<InstalledSu
 
 #[cfg(test)]
 mod tests {
+    // Rows build fixtures with the synchronous L0 writes until step 5 deletes them (K-55).
+    #![allow(deprecated)]
     use super::*;
     use crate::sdk::PeerContextBuilder;
 

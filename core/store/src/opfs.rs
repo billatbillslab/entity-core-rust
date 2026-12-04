@@ -787,6 +787,8 @@ impl OpfsLocationIndex {
 
     /// The path is bound to `hash` in memory and on disk, so a set of it is a
     /// no-op. (The kernel re-binds every core type at every boot.)
+    // the storage layer: implements and forwards the synchronous index (step 4's lock is for its consumers)
+    #[allow(clippy::disallowed_methods)]
     fn already_set(&self, path: &str, hash: &Hash) -> bool {
         self.memory.get(path).as_ref() == Some(hash)
             && !self
@@ -856,6 +858,8 @@ fn log_swallowed_journal_failure(op: &str, path: &str, e: &OpfsError) {
     );
 }
 
+// the storage layer: implements and forwards the synchronous index (step 4's lock is for its consumers)
+#[allow(clippy::disallowed_methods)]
 impl LocationIndex for OpfsLocationIndex {
     fn set(&self, path: &str, hash: Hash) {
         if self.already_set(path, &hash) {

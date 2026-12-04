@@ -251,14 +251,18 @@ impl SubscriptionHandler {
         if let Some(author) = ctx.author {
             // ⛔ A link this peer could not READ is `500`/`507`, never
             // `chain_unreachable` or *not in the chain* (`404`/`403`).
-            let walked = walk_with_loads(self.content_store.as_ref(), &ctx.included, |resolve| {
-                entity_protocol::check_creator_authority(
-                    &sub_req.deliver_token,
-                    &author,
-                    &ctx.included,
-                    |h: &Hash| resolve(h),
-                )
-            })
+            let walked = entity_store::load_for_sync_walk(
+                self.content_store.as_ref(),
+                &ctx.included,
+                |resolve| {
+                    entity_protocol::check_creator_authority(
+                        &sub_req.deliver_token,
+                        &author,
+                        &ctx.included,
+                        |h: &Hash| resolve(h),
+                    )
+                },
+            )
             .await;
             let walked = match walked {
                 Ok(w) => w,
@@ -356,25 +360,28 @@ impl SubscriptionHandler {
             // ⛔ A link this peer could not READ is `500`/`507`, never
             // `403 sensitive_path`.
             let carried_none = std::collections::HashMap::new();
-            let operator_class =
-                match walk_with_loads(self.content_store.as_ref(), &carried_none, |resolve| {
+            let operator_class = match entity_store::load_for_sync_walk(
+                self.content_store.as_ref(),
+                &carried_none,
+                |resolve| {
                     entity_protocol::is_operator_class_for(
                         &cap_hash,
                         &pattern,
                         &self.identity_hash,
                         |h: &Hash| resolve(h),
                     )
-                })
-                .await
-                {
-                    Ok(o) => o,
-                    Err(e) => {
-                        return Ok(entity_handler::store_refusal_result(
-                            &e,
-                            "subscription:subscribe: the capability's chain",
-                        ))
-                    }
-                };
+                },
+            )
+            .await
+            {
+                Ok(o) => o,
+                Err(e) => {
+                    return Ok(entity_handler::store_refusal_result(
+                        &e,
+                        "subscription:subscribe: the capability's chain",
+                    ))
+                }
+            };
             if !operator_class {
                 tracing::warn!(
                     request_id = %ctx.request_id,
@@ -541,31 +548,20 @@ impl SubscriptionHandler {
         );
         let mut chain = vec![token_entity.clone()];
         chain.extend(auth_chain);
-        if let Err(entity_handler::KeepRefusal::Internal(e)) = entity_handler::keep_chain(
-            &chain,
-            &ctx.included,
-            generation.effect(),
-            self.content_store.as_ref(),
-            self.location_index.as_ref(),
-            &retentions,
-        ) {
-            generation.abandon(self.location_index.as_ref(), self.content_store.as_ref());
-            return Err(HandlerError::Internal(format!(
-                "subscribe: keep the deliver_token's chain: {e}"
-            )));
+        if let Some(refused) = self
+            .bind_subscription(
+                &chain,
+                &ctx.included,
+                generation,
+                &sub_path,
+                sub_entity,
+                sub_data,
+                "subscribe",
+            )
+            .await?
+        {
+            return Ok(refused);
         }
-        let hash = match self.content_store.put(sub_entity) {
-            Ok(h) => h,
-            Err(e) => {
-                generation.abandon(self.location_index.as_ref(), self.content_store.as_ref());
-                return Err(HandlerError::Internal(e.to_string()));
-            }
-        };
-        self.location_index.set(&sub_path, hash);
-        generation.settle(self.location_index.as_ref(), self.content_store.as_ref());
-
-        // Register in engine
-        self.engine.register(sub_data);
 
         tracing::debug!(
             subscription_id = %subscription_id,
@@ -804,16 +800,17 @@ impl SubscriptionHandler {
             .map_err(|e| HandlerError::Internal(e.to_string()))?;
         // ⛔ A link this peer could not READ is `500`/`507`, never a chain cut
         // short at it (kept short, the renewed subscription's deliveries fail).
-        let walked = walk_with_loads(self.content_store.as_ref(), included, |resolve| {
-            entity_protocol::collect_authority_chain(&token_entity.content_hash, |h: &Hash| {
-                resolve(h)
+        let walked =
+            entity_store::load_for_sync_walk(self.content_store.as_ref(), included, |resolve| {
+                entity_protocol::collect_authority_chain(&token_entity.content_hash, |h: &Hash| {
+                    resolve(h)
+                })
             })
-        })
-        .await;
+            .await;
         let walked = match walked {
             Ok(w) => w,
             Err(e) => {
-                generation.abandon(self.location_index.as_ref(), self.content_store.as_ref());
+                self.abandon(generation).await;
                 return Ok(entity_handler::store_refusal_result(
                     &e,
                     "subscription:subscribe: the renewed deliver_token's chain",
@@ -823,31 +820,20 @@ impl SubscriptionHandler {
         let renewed_chain: Vec<Entity> = walked
             .map(|c| c.into_iter().map(|(e, _)| e).collect())
             .unwrap_or_else(|_| vec![token_entity.clone()]);
-        if let Err(entity_handler::KeepRefusal::Internal(e)) = entity_handler::keep_chain(
-            &renewed_chain,
-            included,
-            generation.effect(),
-            self.content_store.as_ref(),
-            self.location_index.as_ref(),
-            &retentions,
-        ) {
-            generation.abandon(self.location_index.as_ref(), self.content_store.as_ref());
-            return Err(HandlerError::Internal(format!(
-                "renew: keep the deliver_token's chain: {e}"
-            )));
+        if let Some(refused) = self
+            .bind_subscription(
+                &renewed_chain,
+                included,
+                generation,
+                &sub_path,
+                sub_entity,
+                sub_data,
+                "renew",
+            )
+            .await?
+        {
+            return Ok(refused);
         }
-        let hash = match self.content_store.put(sub_entity) {
-            Ok(h) => h,
-            Err(e) => {
-                generation.abandon(self.location_index.as_ref(), self.content_store.as_ref());
-                return Err(HandlerError::Internal(e.to_string()));
-            }
-        };
-        self.location_index.set(&sub_path, hash);
-        generation.settle(self.location_index.as_ref(), self.content_store.as_ref());
-
-        // Re-register in engine
-        self.engine.register(sub_data);
 
         let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
             (
@@ -868,6 +854,108 @@ impl SubscriptionHandler {
             result,
             included: std::collections::HashMap::new(),
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Binding a subscription: retain, keep, bind, release
+// ---------------------------------------------------------------------------
+
+impl SubscriptionHandler {
+    /// ⛔ **Retain, keep, bind, release — through the awaited writes**, for
+    /// `subscribe` and its renewal alike (companion DRAFT 9 item 6): keep the
+    /// deliver_token's chain under `generation`, bind the subscription, settle
+    /// the generation, register it in the engine.
+    ///
+    /// `Ok(Some(answer))` is a refusal to answer with: a keep the store could
+    /// not do (`500`/`507`), a bind the pipeline refused before it bound (that
+    /// refusal's own pair — never `200` for a subscription that is not
+    /// there), or a settle whose read failed (`500`: the subscription IS
+    /// bound and registered, and its retention stays held, the safe side of
+    /// `settle_loaded`). A keep refusal of the caller's material (an
+    /// unverifiable carried signature) leaves that link unkept, as before.
+    #[allow(clippy::too_many_arguments)]
+    async fn bind_subscription(
+        &self,
+        chain: &[Entity],
+        included: &std::collections::HashMap<Hash, Entity>,
+        generation: entity_store::BoundRetention<'_>,
+        sub_path: &str,
+        sub_entity: Entity,
+        sub_data: SubscriptionData,
+        op: &str,
+    ) -> Result<Option<HandlerResult>, HandlerError> {
+        let pipeline = self.engine.pipeline();
+        let retentions = self.engine.retentions();
+        match entity_handler::keep_chain_async(
+            chain,
+            included,
+            generation.effect(),
+            self.content_store.as_ref(),
+            pipeline.as_ref(),
+            retentions,
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(entity_handler::KeepRefusal::Internal(e)) => {
+                self.abandon(generation).await;
+                return Err(HandlerError::Internal(format!(
+                    "{op}: keep the deliver_token's chain: {e}"
+                )));
+            }
+            Err(refusal @ entity_handler::KeepRefusal::Storage { .. }) => {
+                self.abandon(generation).await;
+                let (status, code) = refusal.status_code();
+                return Ok(Some(HandlerResult::error(
+                    status,
+                    entity_handler::error_entity(
+                        code,
+                        &format!("subscription:{op}: keep the deliver_token's chain: {refusal:?}"),
+                    ),
+                )));
+            }
+            Err(_) => {}
+        }
+        let hash = match self.content_store.put(sub_entity) {
+            Ok(h) => h,
+            Err(e) => {
+                self.abandon(generation).await;
+                return Err(HandlerError::Internal(e.to_string()));
+            }
+        };
+        let cascade = pipeline
+            .set_async(sub_path, hash, entity_store::ExecutionContext::default())
+            .await;
+        if let Some(refused) =
+            entity_handler::write_refusal_result(&cascade, &format!("subscription:{op}"))
+        {
+            self.abandon(generation).await;
+            return Ok(Some(refused));
+        }
+        let settled = generation
+            .settle_loaded(self.location_index.as_ref(), self.content_store.as_ref())
+            .await;
+        // The binding committed: the engine's routing index follows the tree.
+        self.engine.register(sub_data);
+        if let Err(e) = settled {
+            return Ok(Some(entity_handler::store_refusal_result(
+                &e,
+                &format!("subscription:{op}: the bound subscription"),
+            )));
+        }
+        Ok(None)
+    }
+
+    /// End `generation` without its binding. A read that fails leaves it held
+    /// (`abandon_loaded`), logged: the caller is already refusing.
+    async fn abandon(&self, generation: entity_store::BoundRetention<'_>) {
+        if let Err(e) = generation
+            .abandon_loaded(self.location_index.as_ref(), self.content_store.as_ref())
+            .await
+        {
+            tracing::error!(error = %e, "subscription: an abandoned generation stays held");
+        }
     }
 }
 
@@ -934,8 +1022,20 @@ impl SubscriptionHandler {
             }
         }
 
-        // Remove from location index and engine
-        self.location_index.remove(&sub_path);
+        // Remove from location index and engine. ⛔ An unbind the pipeline
+        // refused before it unbound is that refusal's answer, never `removed:
+        // true`: the subscription is still bound, so it stays registered and
+        // its chain stays retained.
+        let (_, cascade) = self
+            .engine
+            .pipeline()
+            .remove_async(&sub_path, entity_store::ExecutionContext::default())
+            .await;
+        if let Some(refused) =
+            entity_handler::write_refusal_result(&cascade, "subscription:unsubscribe")
+        {
+            return Ok(refused);
+        }
         self.engine.remove(&subscription_id);
         // `unsubscribe` ends the subscription's authority: release its chain's
         // retention (companion item 20), after the unbinding. A link another
@@ -970,48 +1070,6 @@ struct SubscribeRequest {
     /// server to bundle the changed entity into the delivery envelope's
     /// `included` map. Default false.
     include_payload: bool,
-}
-
-// ---------------------------------------------------------------------------
-// A synchronous walk over a store that may wait
-// ---------------------------------------------------------------------------
-
-/// Run `walk` — a synchronous chain walk that resolves through a callback —
-/// with `carried` then the store behind its resolver, reading each entity it
-/// misses with `load` and walking again, until a pass reads nothing new: the
-/// answer the walk gives over `carried`-then-`get`, on a healthy store.
-/// ⛔ **`Err` when a read failed**, never *not found* (PLAN-2026-11-18-a
-/// step 3): the walks' own *unreachable* verdicts are refusals of a
-/// different cause.
-async fn walk_with_loads<T>(
-    content_store: &dyn ContentStore,
-    carried: &std::collections::HashMap<Hash, Entity>,
-    walk: impl Fn(&dyn Fn(&Hash) -> Option<Entity>) -> T,
-) -> Result<T, StoreError> {
-    let mut held: std::collections::HashMap<Hash, Entity> = std::collections::HashMap::new();
-    loop {
-        let missed = std::cell::RefCell::new(Vec::new());
-        let out = walk(&|h: &Hash| {
-            let found = carried.get(h).or_else(|| held.get(h)).cloned();
-            if found.is_none() {
-                missed.borrow_mut().push(*h);
-            }
-            found
-        });
-        let mut grew = false;
-        for h in missed.into_inner() {
-            if held.contains_key(&h) {
-                continue;
-            }
-            if let Some(e) = content_store.load(&h).await? {
-                held.insert(h, e);
-                grew = true;
-            }
-        }
-        if !grew {
-            return Ok(out);
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1401,6 +1459,8 @@ fn error_result(status: u32, code: &str, message: &str) -> HandlerResult {
 
 #[cfg(test)]
 mod tests {
+    // Rows build fixtures with the synchronous writes until step 5 deletes them.
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_store::{MemoryContentStore, MemoryLocationIndex};
 
@@ -2726,5 +2786,96 @@ mod tests {
             "an unreadable subscription skipped the ownership check"
         );
         assert_eq!(index.get(&sub_path), Some(sub_hash), "it stays bound");
+    }
+
+    /// ⛔ **An unsubscribe whose unbind the pipeline refuses answers that
+    /// refusal's pair, never `200 removed`** (step 4). Before: the synchronous
+    /// `remove` on the peer's pipeline was refused in silence and the handler
+    /// answered `removed: true` for a subscription still bound, and dropped it
+    /// from the engine. A local peer id the pipeline cannot accept as a path's
+    /// first segment refuses every write `(400, invalid_path)`, so the
+    /// subscription is seeded under the pipeline, in the index it wraps.
+    #[tokio::test]
+    async fn an_unsubscribe_whose_unbind_is_refused_answers_the_refusal_not_removed() {
+        let peer = "peerx";
+        let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let inner = Arc::new(MemoryLocationIndex::new());
+        let pipeline = Arc::new(entity_store::NotifyingLocationIndex::new(
+            inner.clone(),
+            Arc::new(|_| {}),
+        ));
+        let engine = Arc::new(Engine::new(
+            store.clone(),
+            pipeline.clone(),
+            peer.to_string(),
+        ));
+        let handler = SubscriptionHandler::new(
+            engine.clone(),
+            store.clone(),
+            pipeline.clone(),
+            peer.to_string(),
+            Hash::zero(),
+        );
+        let owner = Hash::compute("system/peer", b"owner-a");
+        let sub = SubscriptionData {
+            subscription_id: "sub-a".to_string(),
+            pattern: "app/*".to_string(),
+            events: vec!["created".into()],
+            deliver_uri: "user/inbox".to_string(),
+            deliver_operation: "receive".to_string(),
+            subscriber_identity: owner,
+            deliver_token: Hash::zero(),
+            created_at: 12345,
+            limits: None,
+            include_payload: false,
+        };
+        let sub_hash = store
+            .put(encode_subscription_entity(&sub).unwrap())
+            .unwrap();
+        let sub_path = format!("/{peer}/system/subscription/sub-a");
+        inner.set(&sub_path, sub_hash);
+        engine.register(sub);
+        let cancel = HandlerContext {
+            handler_grant: None,
+            caller_capability: None,
+            principal_capability: None,
+            serve_bound: None,
+            peer_root: false,
+            execute: make_execute(),
+            params: make_params(
+                "system/subscription/cancel-params",
+                entity_ecf::Value::Map(vec![(
+                    entity_ecf::text("subscription_id"),
+                    entity_ecf::text("sub-a"),
+                )]),
+            ),
+            pattern: format!("/{peer}/system/subscription"),
+            suffix: String::new(),
+            resource_target: None,
+            author: Some(owner),
+            session_peer_id: None,
+            request_id: "r1".to_string(),
+            operation: "unsubscribe".to_string(),
+            execute_fn: None,
+            included: std::collections::HashMap::new(),
+            matching_grant: None,
+            capability_hash: None,
+            handler_grant_hash: None,
+            bounds: None,
+            is_external: false,
+            reactive_trigger: false,
+        };
+        let r = handler.handle(&cancel).await.unwrap();
+        let code = entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c);
+        assert_eq!(
+            (r.status, code.as_deref()),
+            (400, Some("invalid_path")),
+            "a refused unbind was answered as removed"
+        );
+        assert_eq!(inner.get(&sub_path), Some(sub_hash), "it stays bound");
+        assert!(
+            engine.find_renewal(owner, "app/*", "user/inbox").is_some(),
+            "a subscription still bound was dropped from the engine"
+        );
     }
 }

@@ -8,8 +8,8 @@ use std::sync::{Arc, RwLock};
 use entity_entity::Entity;
 use entity_hash::Hash;
 use entity_store::{
-    ChangeType, ClockState, ContentStore, ExecutionContext, LocationIndex, SyncTreeHook,
-    TreeChangeEvent,
+    ChangeType, ClockState, ContentStore, ExecutionContext, LocationIndex, PipelineFuture,
+    SyncTreeHook, TreeChangeEvent,
 };
 
 // ---------------------------------------------------------------------------
@@ -55,10 +55,10 @@ impl HistoryEngine {
     }
 
     /// Load+decode every history config from the location index.
-    // step 4: reached from `SyncTreeHook::on_tree_change` (and the sync
-    // `process_event`), which cannot wait until the write path can. An
-    // unreadable config is skipped here, and skipping can change which
-    // config wins: the step-4 form must propagate it.
+    // step 5 deletes: the synchronous read, for the synchronous write road
+    // (`on_tree_change`, the legacy `process_event`). ⚠ An unreadable config
+    // is skipped on that road, and skipping can change which config wins;
+    // the awaited form ([`Self::loaded_configs`]) halts instead.
     #[allow(clippy::disallowed_methods)]
     fn load_all_configs(&self) -> Vec<HistoryConfig> {
         let entries = self.location_index.list(&self.config_path_prefix);
@@ -80,6 +80,29 @@ impl HistoryEngine {
         let loaded = self.load_all_configs();
         *self.cached_configs.write().unwrap() = Some(loaded.clone());
         loaded
+    }
+
+    /// [`Self::cached_configs`] through the reads that wait and fail: `Err`
+    /// when the config listing or a config body could not be read — never a
+    /// config set missing one, which could select a less specific config or
+    /// none. A config bound and not held, or not decoding, is skipped, as
+    /// before.
+    async fn loaded_configs(&self) -> Result<Vec<HistoryConfig>, entity_store::StoreError> {
+        if let Some(ref cached) = *self.cached_configs.read().unwrap() {
+            return Ok(cached.clone());
+        }
+        let entries =
+            entity_store::scan_all(self.location_index.as_ref(), &self.config_path_prefix).await?;
+        let mut loaded = Vec::with_capacity(entries.len());
+        for e in entries {
+            if let Some(entity) = self.content_store.load(&e.hash).await? {
+                if let Some(config) = decode_history_config(&entity, config_name_of(&e.path)) {
+                    loaded.push(config);
+                }
+            }
+        }
+        *self.cached_configs.write().unwrap() = Some(loaded.clone());
+        Ok(loaded)
     }
 
     fn invalidate_cache(&self) {
@@ -142,20 +165,71 @@ impl SyncTreeHook for HistoryEngine {
         event: &TreeChangeEvent,
         ctx: &mut ExecutionContext,
     ) -> Result<(), entity_store::CascadeHalt> {
-        if event.path.starts_with(&self.history_path_prefix) {
+        if !self.records_on(event) {
             return Ok(());
-        }
-        // Invalidate cache when a history config changes; we still want to
-        // record a transition for the config write itself, so fall through.
-        if event.path.starts_with(&self.config_path_prefix) {
-            self.invalidate_cache();
         }
         self.process_event_with_context(event, ctx);
         Ok(())
     }
 
+    /// ⛔ **A config or a head pointer this peer could not READ halts the
+    /// recorder `500 storage_error`** — never a transition recorded under the
+    /// wrong config, or none, or one whose `previous` is cut off (a chain
+    /// broken at its head, the history after it unreachable from the one
+    /// before). A transition that could not be kept, or a head the pipeline
+    /// refused to bind, halts too: the chain did not grow. The binding that
+    /// fired it stays.
+    fn on_tree_change_async<'a>(
+        &'a self,
+        event: &'a TreeChangeEvent,
+        ctx: &'a mut ExecutionContext,
+    ) -> PipelineFuture<'a, Result<(), entity_store::CascadeHalt>> {
+        Box::pin(async move {
+            if !self.records_on(event) {
+                return Ok(());
+            }
+            let configs = self
+                .loaded_configs()
+                .await
+                .map_err(|e| storage_halt(&e, "the history configs could not be read"))?;
+            let Some((event_name, head_pointer_path)) = self.recordable(event, &configs) else {
+                return Ok(());
+            };
+            let previous = self
+                .location_index
+                .lookup(&head_pointer_path)
+                .await
+                .map_err(|e| {
+                    storage_halt(
+                        &e,
+                        &format!("the head at {head_pointer_path} could not be read"),
+                    )
+                })?;
+            let transition = self.transition(event, event_name, Some(ctx), previous);
+            let transition_hash = self.content_store.put(transition).map_err(|e| {
+                storage_halt(
+                    &e,
+                    &format!("the transition of {} could not be stored", event.path),
+                )
+            })?;
+            let cascade = self
+                .location_index
+                .set_async(&head_pointer_path, transition_hash, ctx.clone())
+                .await;
+            entity_handler::refused_as_store_error(&cascade, &head_pointer_path)
+                .map_err(|e| storage_halt(&e, "the history head did not bind"))?;
+            tracing::trace!(
+                path = %event.path,
+                event = event_name,
+                transition_hash = %transition_hash,
+                "history: recorded transition"
+            );
+            Ok(())
+        })
+    }
+
     fn name(&self) -> &str {
-        "history/transition-recorder"
+        RECORDER
     }
 
     fn handler_pattern(&self) -> &str {
@@ -163,7 +237,35 @@ impl SyncTreeHook for HistoryEngine {
     }
 }
 
+/// The recorder's consumer name (§4.4), on every halt it reports.
+const RECORDER: &str = "history/transition-recorder";
+
+/// A store failure inside the recorder: an ERRORED halt, so the write that
+/// fired it answers `207` naming this consumer, never `Ok`.
+fn storage_halt(e: &entity_store::StoreError, what: &str) -> entity_store::CascadeHalt {
+    let (status, code) = entity_handler::store_refusal(e);
+    entity_store::CascadeHalt {
+        consumer_name: RECORDER.to_string(),
+        error_code: status,
+        wire_code: code.to_string(),
+        error_message: format!("{what}: {e}"),
+        is_error: true,
+    }
+}
+
 impl HistoryEngine {
+    /// The hook's own guards: a write to a history head records nothing; a
+    /// config write invalidates the cache and is still recorded.
+    fn records_on(&self, event: &TreeChangeEvent) -> bool {
+        if event.path.starts_with(&self.history_path_prefix) {
+            return false;
+        }
+        if event.path.starts_with(&self.config_path_prefix) {
+            self.invalidate_cache();
+        }
+        true
+    }
+
     /// Process a tree change event with cascade context preserved.
     /// The ctx carries inherited cascade fields (chain_id, author, etc.)
     /// and per-write fields set by the dispatcher to history's values.
@@ -176,47 +278,54 @@ impl HistoryEngine {
         self.process_event_inner(event, None);
     }
 
-    fn process_event_inner(&self, event: &TreeChangeEvent, cascade_ctx: Option<&ExecutionContext>) {
+    /// ⛔ **ONE recorder decision, both roads** — whether `event` is recorded
+    /// and where its head is, from the configs. `None` when it is not.
+    fn recordable(
+        &self,
+        event: &TreeChangeEvent,
+        configs: &[HistoryConfig],
+    ) -> Option<(&'static str, String)> {
         // §3.2 — recursion prevention: skip local system/history/ paths
         if is_local_history_path(&event.path, &self.local_peer_id_str) {
-            return;
+            return None;
         }
-
         // Fast path: nothing to do if no history configs are registered.
-        let configs = self.cached_configs();
         if configs.is_empty() {
-            return;
+            return None;
         }
-
         // Find matching history config (most-specific pattern wins).
-        let config = match select_matching_config(&configs, &event.path, &self.local_peer_id_str) {
-            Some(c) => c,
-            None => return,
-        };
-
+        let config = select_matching_config(configs, &event.path, &self.local_peer_id_str)?;
         if !config.enabled {
-            return;
+            return None;
         }
-
         // Map change type to event string
         let event_name = match event.change_type {
             ChangeType::Created => "created",
             ChangeType::Modified => "updated",
             ChangeType::Deleted => "deleted",
         };
-
         // Check if this event type is in the configured events list
         if !config.events.iter().any(|e| e == event_name) {
-            return;
+            return None;
         }
+        Some((
+            event_name,
+            format!(
+                "/{}/system/history/head{}",
+                self.local_peer_id_str, event.path
+            ),
+        ))
+    }
 
-        // Build and store transition
-        let head_pointer_path = format!(
-            "/{}/system/history/head{}",
-            self.local_peer_id_str, event.path
-        );
-        let previous_transition_hash = self.location_index.get(&head_pointer_path);
-
+    /// ⛔ **ONE transition, both roads**: the entity recorded for `event`,
+    /// linked to `previous` (the head before it).
+    fn transition(
+        &self,
+        event: &TreeChangeEvent,
+        event_name: &str,
+        cascade_ctx: Option<&ExecutionContext>,
+        previous: Option<Hash>,
+    ) -> Entity {
         // Immutable cascade fields come from the event snapshot (set before hooks).
         // Extension-contributed fields (clock) come from cascade_ctx (the live
         // mutable context updated by earlier hooks — clock at position 2).
@@ -227,7 +336,7 @@ impl HistoryEngine {
             (Some(c), Some(cc)) if c != cc => Some(cc),
             _ => None,
         };
-        let transition = build_transition_entity(&TransitionFields {
+        build_transition_entity(&TransitionFields {
             path: &event.path,
             event: event_name,
             hash: event.new_hash,
@@ -242,8 +351,21 @@ impl HistoryEngine {
             chain_id: ectx.and_then(|c| c.chain_id.as_deref()),
             parent_chain_id: ectx.and_then(|c| c.parent_chain_id.as_deref()),
             clock: cascade_ctx.and_then(|c| c.clock.as_ref()),
-            previous: previous_transition_hash,
-        });
+            previous,
+        })
+    }
+
+    // step 5 deletes: the synchronous recorder, for the synchronous write
+    // road. ⚠ A head that fails to read starts a new chain there (`previous`
+    // absent); the awaited form halts.
+    #[allow(clippy::disallowed_methods)]
+    fn process_event_inner(&self, event: &TreeChangeEvent, cascade_ctx: Option<&ExecutionContext>) {
+        let configs = self.cached_configs();
+        let Some((event_name, head_pointer_path)) = self.recordable(event, &configs) else {
+            return;
+        };
+        let previous_transition_hash = self.location_index.get(&head_pointer_path);
+        let transition = self.transition(event, event_name, cascade_ctx, previous_transition_hash);
 
         match self.content_store.put(transition) {
             Ok(transition_hash) => {
@@ -1307,5 +1429,166 @@ mod tests {
             .as_text()
             .unwrap();
         assert_eq!(op_val, "put");
+    }
+
+    /// A peer's pipeline over `inner` with the recorder registered: the road
+    /// a real write reaches the consumer by.
+    fn recorder_over(
+        store: Arc<dyn ContentStore>,
+        inner: Arc<dyn LocationIndex>,
+    ) -> Arc<entity_store::NotifyingLocationIndex> {
+        let index = Arc::new(entity_store::NotifyingLocationIndex::new(
+            inner,
+            Arc::new(|_| {}),
+        ));
+        index.register_hook(Arc::new(HistoryEngine::new(
+            store,
+            index.clone(),
+            test_peer_id(),
+            test_identity_hash(),
+        )));
+        index
+    }
+
+    fn errored(cascade: &entity_store::CascadeResult) -> Vec<(String, u32, String)> {
+        cascade
+            .consumers_errored
+            .iter()
+            .map(|h| (h.consumer_name.clone(), h.error_code, h.wire_code.clone()))
+            .collect()
+    }
+
+    /// An index whose FIRST waiting read of `path` fails, as a medium that
+    /// cannot answer once does; every other read answers. The recorder's head
+    /// read is that first read — the head write's own read, after it, answers,
+    /// so the write is not refused for the recorder's sake.
+    struct FailsFirstLookup {
+        inner: MemoryLocationIndex,
+        path: String,
+        failed: std::sync::atomic::AtomicBool,
+    }
+
+    impl LocationIndex for FailsFirstLookup {
+        fn set(&self, path: &str, hash: Hash) {
+            self.inner.set(path, hash)
+        }
+        fn get(&self, path: &str) -> Option<Hash> {
+            self.inner.get(path)
+        }
+        fn has(&self, path: &str) -> bool {
+            self.inner.has(path)
+        }
+        fn remove(&self, path: &str) -> Option<Hash> {
+            self.inner.remove(path)
+        }
+        fn list(&self, prefix: &str) -> Vec<entity_store::LocationEntry> {
+            self.inner.list(prefix)
+        }
+        fn len_prefix(&self, prefix: &str) -> usize {
+            self.inner.len_prefix(prefix)
+        }
+        fn lookup<'a>(&'a self, path: &'a str) -> entity_store::IndexFuture<'a, Option<Hash>> {
+            if path == self.path && !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return entity_store::index_ready(Err(entity_store::StoreError::Internal(
+                    "the head could not be read (a test double)".into(),
+                )));
+            }
+            self.inner.lookup(path)
+        }
+        fn probe<'a>(&'a self, path: &'a str) -> entity_store::IndexFuture<'a, bool> {
+            self.inner.probe(path)
+        }
+        fn scan<'a>(
+            &'a self,
+            prefix: &'a str,
+            after: Option<&'a str>,
+            limit: usize,
+        ) -> entity_store::IndexFuture<'a, entity_store::ScanPage> {
+            self.inner.scan(prefix, after, limit)
+        }
+    }
+
+    /// ⛔ **An awaited write whose history head cannot be READ halts the
+    /// recorder `(500, storage_error)` and leaves the head where it was**
+    /// (step 4). Before: the failed read was *no head*, and the next
+    /// transition was bound with no `previous` over the existing head — the
+    /// history before it cut off. Control: the same write over a readable
+    /// index records a transition linked to the prior head.
+    #[tokio::test]
+    async fn an_unreadable_history_head_halts_and_keeps_the_chain() {
+        use entity_store::WritePipeline;
+        let pid = test_peer_id();
+        let path = format!("/{pid}/docs/readme");
+        let head = format!("/{pid}/system/history/head{path}");
+        let prior = Hash::compute("t", b"the prior transition");
+        for unreadable in [false, true] {
+            let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+            let inner: Arc<dyn LocationIndex> = Arc::new(FailsFirstLookup {
+                inner: MemoryLocationIndex::new(),
+                path: head.clone(),
+                failed: std::sync::atomic::AtomicBool::new(!unreadable),
+            });
+            store_config(&*store, &*inner, "all", "docs/*", true);
+            inner.set(&head, prior);
+            let index = recorder_over(store.clone(), inner.clone());
+            let cascade = index
+                .set_async(&path, Hash::compute("t", b"x"), ExecutionContext::default())
+                .await;
+            assert!(
+                cascade.binding_committed,
+                "a halt never reverses the binding"
+            );
+            if !unreadable {
+                assert!(cascade.is_complete(), "control: {cascade:?}");
+                let now = inner.get(&head).unwrap();
+                assert_ne!(now, prior, "control: a transition was recorded");
+                let t = store.get(&now).unwrap();
+                let val: ciborium::Value = ciborium::from_reader(t.data.as_slice()).unwrap();
+                let previous = val
+                    .as_map()
+                    .unwrap()
+                    .iter()
+                    .find(|(k, _)| k.as_text() == Some("previous"))
+                    .map(|(_, v)| v.as_bytes().unwrap().to_vec());
+                assert_eq!(previous, Some(prior.to_bytes().to_vec()), "control: linked");
+                continue;
+            }
+            assert_eq!(
+                errored(&cascade),
+                vec![(RECORDER.to_string(), 500, "storage_error".to_string())],
+                "an unreadable head must halt, not start a new chain"
+            );
+            assert_eq!(inner.get(&head), Some(prior), "the head was rebound");
+        }
+    }
+
+    /// ⛔ **A history config this peer could not READ halts the recorder**,
+    /// never a config set missing one (step 4): read as absent, the write was
+    /// recorded under a less specific config, or — the only one — not at all.
+    #[tokio::test]
+    async fn an_unreadable_history_config_halts_the_recorder() {
+        use entity_store::WritePipeline;
+        let pid = test_peer_id();
+        let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let store: Arc<dyn ContentStore> = cold.clone();
+        let inner: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        store_config(&*store, &*inner, "all", "docs/*", true);
+        let config = inner
+            .get(&format!("/{pid}/system/history/config/all"))
+            .unwrap();
+        cold.make_unreadable(config);
+        let index = recorder_over(store, inner.clone());
+        let path = format!("/{pid}/docs/readme");
+        let cascade = index
+            .set_async(&path, Hash::compute("t", b"x"), ExecutionContext::default())
+            .await;
+        assert_eq!(
+            errored(&cascade),
+            vec![(RECORDER.to_string(), 500, "storage_error".to_string())],
+            "an unreadable config was read as no config"
+        );
+        assert!(inner
+            .get(&format!("/{pid}/system/history/head{path}"))
+            .is_none());
     }
 }

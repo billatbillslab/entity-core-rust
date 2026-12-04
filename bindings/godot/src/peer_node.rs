@@ -1909,6 +1909,9 @@ impl EntityPeer {
     /// Put an entity into the tree. Returns the content hash as PackedByteArray.
     /// L0 — sync, peer-owner authority, bypasses dispatch.
     #[func]
+    // K-55: a synchronous engine-facing call over the deprecated L0 write; moves to the
+    // awaited write with browser-rust's step-5 work (`StoreAccess::put_async`).
+    #[allow(deprecated)]
     fn tree_put(
         &self,
         path: GString,
@@ -1954,6 +1957,9 @@ impl EntityPeer {
     /// Remove an entity at a path. Returns true if removed, false if no-op.
     /// L0 sync; bumps the generation counter on success.
     #[func]
+    // K-55: a synchronous engine-facing call over the deprecated L0 write; moves to the
+    // awaited write with browser-rust's step-5 work (`StoreAccess::put_async`).
+    #[allow(deprecated)]
     fn tree_remove(&self, path: GString) -> bool {
         let Some(ctx) = &self.ctx else {
             godot_error!("EntityPeer: not started");
@@ -2549,7 +2555,18 @@ impl EntityPeer {
         };
         rt.spawn(async move {
             let raw = match ctx.put(path_owned, entity).await {
-                Ok(hash) => OpResultRaw::Hash(hash),
+                Ok((hash, entity_sdk::WriteOutcome::Committed)) => OpResultRaw::Hash(hash),
+                // Step 4: the SDK now reports a `207` as a write that landed.
+                // This API has no outcome to carry it in, so it stays a
+                // failure here, as before, saying what happened.
+                Ok((hash, entity_sdk::WriteOutcome::Halted(cascade))) => OpResultRaw::Err(format!(
+                    "written as {hash}, and a consumer halted: {:?}",
+                    cascade
+                        .consumers_halted
+                        .iter()
+                        .map(|h| h.consumer_name.as_str())
+                        .collect::<Vec<_>>()
+                )),
                 Err(e) => OpResultRaw::Err(e.to_string()),
             };
             if let Ok(mut s) = slot.lock() {
@@ -4263,7 +4280,18 @@ impl EntityPeer {
         let rt = self.runtime.handle()?;
         rt.spawn(async move {
             let raw = match ctx.put(path, entity).await {
-                Ok(hash) => OpResultRaw::Hash(hash),
+                Ok((hash, entity_sdk::WriteOutcome::Committed)) => OpResultRaw::Hash(hash),
+                // Step 4: the SDK now reports a `207` as a write that landed.
+                // This API has no outcome to carry it in, so it stays a
+                // failure here, as before, saying what happened.
+                Ok((hash, entity_sdk::WriteOutcome::Halted(cascade))) => OpResultRaw::Err(format!(
+                    "written as {hash}, and a consumer halted: {:?}",
+                    cascade
+                        .consumers_halted
+                        .iter()
+                        .map(|h| h.consumer_name.as_str())
+                        .collect::<Vec<_>>()
+                )),
                 Err(e) => OpResultRaw::Err(e.to_string()),
             };
             if let Ok(mut s) = slot.lock() {

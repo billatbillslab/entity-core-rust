@@ -38,8 +38,9 @@ const SITES: &[(&str, usize, &str)] = &[
     ),
     (
         "bindings/sdk/src/sdk.rs",
-        2,
-        "the owner self-cap (a standing principal) and `mint_chain_capability`",
+        3,
+        "the owner self-cap (a standing principal), and `mint_chain_capability` in its \
+         synchronous and awaited forms (K-56)",
     ),
     (
         "bindings/sdk/src/subscription.rs",
@@ -48,8 +49,8 @@ const SITES: &[(&str, usize, &str)] = &[
     ),
     (
         "core/handler/src/issuance_record.rs",
-        1,
-        "the definition's own doc reference",
+        2,
+        "the definition's own doc reference, and the awaited twin's definition",
     ),
     (
         "core/peer/src/connection.rs",
@@ -79,8 +80,9 @@ const SITES: &[(&str, usize, &str)] = &[
     ),
     (
         "extensions/handler-ops/src/lib.rs",
-        1,
-        "the peer's own `register` grant (no `minted_under`)",
+        2,
+        "the peer's own `register` grant (no `minted_under`), on the awaited and the \
+         synchronous road",
     ),
     (
         "extensions/identity/src/handler.rs",
@@ -101,7 +103,10 @@ const SITES: &[(&str, usize, &str)] = &[
 
 #[test]
 fn every_issuance_record_site_is_listed() {
-    let found = count("record_issuance(");
+    // ⛔ Both spellings (PLAN-2026-11-18-a step 4): a site that moves to the
+    // awaited twin still records, and must not read as a vanished site; a
+    // needle for one spelling would count it gone.
+    let found = count_any(&["record_issuance(", "record_issuance_async("]);
     let pinned: BTreeMap<String, usize> = SITES
         .iter()
         .map(|(f, n, _)| ((*f).to_string(), *n))
@@ -162,6 +167,16 @@ fn workspace_root() -> PathBuf {
 /// Occurrences of `needle` per non-test source file: `tests/` directories,
 /// `tests.rs` modules and everything after a file's first `#[cfg(test)]` are
 /// excluded.
+fn count_any(needles: &[&str]) -> BTreeMap<String, usize> {
+    let mut out = BTreeMap::new();
+    for needle in needles {
+        for (file, n) in count(needle) {
+            *out.entry(file).or_insert(0) += n;
+        }
+    }
+    out
+}
+
 fn count(needle: &str) -> BTreeMap<String, usize> {
     let root = workspace_root();
     let mut files = Vec::new();

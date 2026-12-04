@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use entity_capability::{GrantEntry, IdScope, PathScope};
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::{ContentStore, LocationEntry, LocationIndex, StoreError, WritePipeline};
 
 use crate::paths::{path_role_exclusion, prefix_role_derived_peer, resolve_template_str};
 
@@ -21,52 +21,159 @@ use crate::paths::{path_role_exclusion, prefix_role_derived_peer, resolve_templa
 ///
 /// Caller passes the qualified path prefix (`/{local_peer_id}/`); supplying
 /// an empty prefix yields a bare-path lookup (unit-test convenience).
+// step 5: the synchronous form, for the sync walk callbacks
+// (`policy.rs`, under `GrantResolver`) and the synchronous startup pass.
+// ⚠ On a medium whose synchronous read answers *unbound* on a failure, an
+// exclusion reads as absent there: layer 2 then admits an excluded peer.
+// The handler reads through [`is_excluded_async`].
+#[allow(clippy::disallowed_methods)]
 pub fn is_excluded(
     location_index: &Arc<dyn LocationIndex>,
     qualified_prefix: &str,
     context: &str,
     peer_id: &str,
 ) -> bool {
-    let path = format!(
+    location_index
+        .get(&exclusion_path(qualified_prefix, context, peer_id))
+        .is_some()
+}
+
+/// [`is_excluded`] through the read that waits and fails. ⛔ **`Err` is not
+/// *not excluded***: layer 2 refuses what it cannot establish (§6.7.6).
+pub async fn is_excluded_async(
+    location_index: &dyn LocationIndex,
+    qualified_prefix: &str,
+    context: &str,
+    peer_id: &str,
+) -> Result<bool, StoreError> {
+    location_index
+        .probe(&exclusion_path(qualified_prefix, context, peer_id))
+        .await
+}
+
+fn exclusion_path(qualified_prefix: &str, context: &str, peer_id: &str) -> String {
+    format!(
         "{}{}",
         qualified_prefix,
         path_role_exclusion(context, peer_id)
-    );
-    location_index.get(&path).is_some()
+    )
+}
+
+/// Which write road a sweep runs on (PLAN-2026-11-18-a step 4, rule 2): the
+/// sweep is written once, and the road decides only how the token set is
+/// listed and which pipeline the marker and the unbind go through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Road {
+    /// Inside a synchronous write (step 5 deletes it): `list`, and the
+    /// synchronous writes through `Unhooked` over the index.
+    Sync,
+    /// A handler, or an awaited write's consumer: `scan_all`, `load`, and
+    /// the pipeline's awaited writes.
+    Awaited,
+}
+
+/// Complete a [`Road::Sync`] future: every read and write on that road is
+/// synchronous, so it is ready at its first poll; one that is not is a store
+/// error, never blocked on.
+pub(crate) fn on_the_sync_road<T>(
+    f: impl std::future::Future<Output = Result<T, SweepFailure>>,
+) -> Result<T, SweepFailure> {
+    let mut f = std::pin::pin!(f);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match f.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(out) => out,
+        std::task::Poll::Pending => Err(SweepFailure {
+            token: None,
+            error: StoreError::Internal(
+                "role: a read on the synchronous write road would wait; it was not made".into(),
+            ),
+        }),
+    }
+}
+
+/// Why a sweep stopped: the store could not list the tokens (`token: None`),
+/// or `token`'s marker or unbind did not land. ⛔ **Nothing past it was
+/// unbound without its marker**: an unbind alone revokes nothing (S-7).
+#[derive(Debug)]
+pub(crate) struct SweepFailure {
+    pub(crate) token: Option<Hash>,
+    pub(crate) error: StoreError,
+}
+
+impl std::fmt::Display for SweepFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.token {
+            Some(t) => write!(
+                f,
+                "the revocation marker for {t} did not land; it stays bound and live: {}",
+                self.error
+            ),
+            None => write!(
+                f,
+                "the role-derived tokens could not be listed: {}",
+                self.error
+            ),
+        }
+    }
+}
+
+/// The pipeline a write on `road` goes through.
+pub(crate) fn pipeline_on(
+    road: Road,
+    location_index: &Arc<dyn LocationIndex>,
+    pipeline: &Arc<dyn WritePipeline>,
+) -> Arc<dyn WritePipeline> {
+    match road {
+        Road::Awaited => pipeline.clone(),
+        Road::Sync => Arc::new(entity_store::Unhooked::new(location_index.clone())),
+    }
 }
 
 /// ⛔ **Layer 1's sweep — the ONE statement of it** (§6.5, S-7): every
 /// role-derived token at `role-derived/{context}/{peer_id}/` gets a revocation
 /// **marker** naming this peer (rev 8 R-h), then its path is unbound as
-/// bookkeeping. Returns the swept token hashes, or **`Err(token)`: the first
-/// token whose marker did not land**, still bound.
+/// bookkeeping. Returns the swept token hashes, or **the failure: the store
+/// could not list them, or the first token whose marker did not land**, still
+/// bound.
 ///
 /// ⛔ **K-46: a store failure is never an answer of absence** (-K K8;
 /// arch `-17-f` §3). An entry whose header cannot be read is swept as a token —
 /// a marker over a hash that is not one is harmless, a missing one over a
 /// token is a live revoked cap — and a marker that did not land leaves its
-/// binding where it is, since an unbind alone revokes nothing (S-7).
+/// binding where it is, since an unbind alone revokes nothing (S-7). ⛔ **And
+/// on the awaited road a listing that fails is an `Err`**, where `list`
+/// answered *no tokens* and the sweep reported done (step 4).
 ///
 /// Both roads in call this: the handler's `exclude` and the
 /// `RoleExclusionSweepHook` an exclusion arriving by sync fires. The hook used
 /// to keep its own copy that only unbound — **N1**, a sync-arrived exclusion
 /// that revoked nothing, since markers are the sole revocation authority —
 /// while every handler row stayed green (go `-11-d` §1, arch `-11-d` §1).
-pub(crate) fn sweep_role_derived_tokens(
+#[allow(clippy::too_many_arguments)] // the sweep's inputs, and its road
+pub(crate) async fn sweep_role_derived_tokens_on(
+    road: Road,
     content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
+    location_index: &Arc<dyn LocationIndex>,
+    pipeline: &Arc<dyn WritePipeline>,
     local_peer_id: &str,
     identity_hash: Hash,
     context: &str,
     peer_id: &str,
-) -> Result<Vec<Hash>, Hash> {
+) -> Result<Vec<Hash>, SweepFailure> {
     let prefix = format!(
         "/{}/{}",
         local_peer_id,
         prefix_role_derived_peer(context, peer_id)
     );
+    let entries = match road {
+        Road::Awaited => entity_store::scan_all(location_index.as_ref(), &prefix)
+            .await
+            .map_err(|error| SweepFailure { token: None, error })?,
+        Road::Sync => sync_listing(location_index.as_ref(), &prefix),
+    };
+    let pipeline = pipeline_on(road, location_index, pipeline);
     let mut revoked = Vec::new();
-    for entry in location_index.list(&prefix) {
+    for entry in entries {
         // Each swept cap's signature stays bound: *"a signature is not
         // authority (markers are), and an orphaned signature is harmless"*.
         // `header`, not `get`: a body a store keeps off the heap reads `None`
@@ -74,37 +181,60 @@ pub(crate) fn sweep_role_derived_tokens(
         let is_cap = content_store
             .header(&entry.hash)
             .is_none_or(|h| h.entity_type == "system/capability/token");
-        if is_cap
-            && !write_marker(
+        let failed = |error| SweepFailure {
+            token: Some(entry.hash),
+            error,
+        };
+        if is_cap {
+            write_marker_on(
+                road,
                 content_store,
-                location_index,
+                pipeline.as_ref(),
                 local_peer_id,
                 identity_hash,
                 entry.hash,
             )
-        {
-            return Err(entry.hash);
+            .await
+            .map_err(failed)?;
         }
-        if location_index.remove(&entry.path).is_some() && is_cap {
+        let (removed, cascade) = pipeline
+            .remove_async(&entry.path, entity_store::EmitContext::default())
+            .await;
+        entity_handler::refused_as_store_error(&cascade, &entry.path).map_err(failed)?;
+        if removed.is_some() && is_cap {
             revoked.push(entry.hash);
         }
     }
     Ok(revoked)
 }
 
-/// Write `token`'s revocation marker, `revoked_by` this peer, expiring with the
-/// token's chain. Idempotent (`entity_handler::write_revocation_marker`).
-/// `false`: the store refused it, and nothing is revoked.
-#[must_use]
-pub(crate) fn write_marker(
+// step 5 deletes: the synchronous road's listing.
+#[allow(clippy::disallowed_methods)]
+fn sync_listing(location_index: &dyn LocationIndex, prefix: &str) -> Vec<LocationEntry> {
+    location_index.list(prefix)
+}
+
+/// Write `token`'s revocation marker, `revoked_by` this peer (or the caller),
+/// expiring with the token's chain. Idempotent
+/// (`entity_handler::write_revocation_marker_async`). ⛔ **`Err`: the store
+/// refused it, and nothing is revoked.** ⚠ A chain link that cannot be read
+/// gives no `expires_at` — a PERMANENT marker, the direction
+/// `write_revocation_marker` documents as safe.
+pub(crate) async fn write_marker_on(
+    road: Road,
     content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
+    pipeline: &dyn WritePipeline,
     local_peer_id: &str,
     revoked_by: Hash,
     token: Hash,
-) -> bool {
-    let expires_at = entity_handler::earliest_chain_expiry(&token, content_store);
-    entity_handler::write_revocation_marker(
+) -> Result<(), StoreError> {
+    let expires_at = match road {
+        Road::Awaited => entity_handler::load_earliest_chain_expiry(&token, content_store)
+            .await
+            .unwrap_or(None),
+        Road::Sync => entity_handler::earliest_chain_expiry(&token, content_store),
+    };
+    entity_handler::write_revocation_marker_async(
         local_peer_id,
         &token,
         revoked_by,
@@ -114,8 +244,9 @@ pub(crate) fn write_marker(
             .unwrap_or_default()
             .as_millis() as u64,
         content_store,
-        location_index,
+        pipeline,
     )
+    .await
 }
 
 /// Resolve `{context}` and `{peer_id}` template variables in every path
@@ -185,6 +316,9 @@ fn resolve_id_scope(scope: &IdScope, context: &str, peer_id: &str) -> IdScope {
 /// of the path — so this lists `system/role/` once and parses each assignment
 /// path it finds. A peer with many contexts should keep a reverse index; the
 /// listing is the shape available at this layer, as S-9's grants scan is.
+// step 5 deletes: a synchronous `pub` predicate with no caller left in this
+// crate (S-9's registry, its caller, was withdrawn by rev 12).
+#[allow(clippy::disallowed_methods)]
 pub fn role_assignment_names_party(
     location_index: &dyn entity_store::LocationIndex,
     peer: &entity_hash::Hash,
@@ -204,6 +338,8 @@ pub fn role_assignment_names_party(
 
 #[cfg(test)]
 mod tests {
+    // Rows build fixtures with the synchronous writes until step 5 deletes them.
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_hash::Hash;
     use entity_store::MemoryLocationIndex;

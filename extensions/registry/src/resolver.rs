@@ -27,7 +27,7 @@ use entity_handler::{
     STATUS_NOT_FOUND, STATUS_NOT_SUPPORTED,
 };
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex, StoreError};
+use entity_store::{ContentStore, LocationIndex, StoreError, WritePipeline};
 
 use crate::data::{
     decode_map, get_field, BindingData, ResolutionResult, ResolverConfigData, RevocationData,
@@ -46,6 +46,10 @@ use crate::{
 pub struct RegistryHandler {
     content_store: Arc<dyn ContentStore>,
     location_index: Arc<dyn LocationIndex>,
+    /// What this handler's writes go through ([`Self::with_pipeline`]); ⚠
+    /// until the peer supplies it, an [`entity_store::Unhooked`] over
+    /// `location_index` (on a peer the dispatcher's synchronous write).
+    pipeline: Arc<dyn WritePipeline>,
     peer_id: String,
     qualified_pattern: String,
     log: Arc<ResolutionLog>,
@@ -75,6 +79,7 @@ impl RegistryHandler {
         let qualified_pattern = format!("/{}/system/registry", local_peer_id);
         Self {
             content_store,
+            pipeline: Arc::new(entity_store::Unhooked::new(location_index.clone())),
             location_index,
             peer_id: local_peer_id,
             qualified_pattern,
@@ -99,6 +104,14 @@ impl RegistryHandler {
             .ok()?
             .clone()
             .filter(|(_, violations)| !violations.is_empty())
+    }
+
+    /// ⭐ **The peer's write pipeline** (the same object as the index): the
+    /// handler's binds then wait, run each consumer's awaited form, and report
+    /// a bind that did not commit (PLAN-2026-11-18-a step 4).
+    pub fn with_pipeline(mut self, pipeline: Arc<dyn WritePipeline>) -> Self {
+        self.pipeline = pipeline;
+        self
     }
 
     /// Wire the live remote-read transport for `peer-issued` backends.
@@ -136,10 +149,11 @@ impl RegistryHandler {
             if entry.backend_kind != BACKEND_KIND_PEER_ISSUED {
                 continue;
             }
-            crate::peer_issued::warm_cache(
+            crate::peer_issued::warm_cache_through(
                 reader.as_ref(),
                 &self.content_store,
                 &self.location_index,
+                &self.pipeline,
                 entry,
                 name,
             )
@@ -575,14 +589,16 @@ impl RegistryHandler {
         // §11.2: one log entry per top-level meta_resolve; transport-fallback
         // re-resolves are NOT written (avoid hot-path write amplification).
         if !is_fallback {
-            self.log.record(
-                &name,
-                &result.status,
-                result.backend_id.clone(),
-                None,
-                result.binding,
-                false,
-            );
+            self.log
+                .record_async(
+                    &name,
+                    &result.status,
+                    result.backend_id.clone(),
+                    None,
+                    result.binding,
+                    false,
+                )
+                .await;
         }
         // §2.1 Ruling-3: return the bare `system/registry/resolution-result`
         // entity with flat data — NOT wrapped under `system/protocol/status`.
@@ -802,8 +818,22 @@ impl RegistryHandler {
         if let Err(e) = self.content_store.put(config_entity.clone()) {
             return error(STATUS_BAD_REQUEST, "store_failed", &e.to_string());
         }
-        self.location_index
-            .set(&resolver_config_path(&self.peer_id), hash);
+        // ⛔ A config that did not bind is not in force: the store's answer,
+        // never the config echoed back as stored (step 4).
+        let cascade = self
+            .pipeline
+            .set_async(
+                &resolver_config_path(&self.peer_id),
+                hash,
+                entity_store::EmitContext::default(),
+            )
+            .await;
+        if let Some(refused) = entity_handler::write_refusal_result(
+            &cascade,
+            "registry:set-resolver-config: the config",
+        ) {
+            return refused;
+        }
         entity_result(config_entity)
     }
 

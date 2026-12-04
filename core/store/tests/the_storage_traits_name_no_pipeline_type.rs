@@ -172,10 +172,42 @@ fn in_production_only_the_dispatcher_and_unhooked_implement_the_pipeline() {
     );
 }
 
+/// ⚠ **Step 4's transitional exception, closed** (PLAN-2026-11-18-a; step 5
+/// deletes it with the synchronous write). These handlers write the
+/// synchronous road through an `Unhooked` over **their own index**, and default
+/// their pipeline to one until the peer wires its own (`with_pipeline`). On a
+/// peer that index IS the dispatcher, so an `Unhooked` over it runs the
+/// synchronous consumers, exactly as the plain `set` it replaced did — the
+/// hazard this gate exists for (a bare index, every consumer skipped) is not
+/// what they build. The cost is quieter: an unwired construction takes the
+/// synchronous road. `PeerBuilder::build` wires every one.
+const OWN_INDEX_ROAD: &[&str] = &[
+    "extensions/attestation/src/handler.rs",
+    "extensions/capability/src/lib.rs",
+    "extensions/identity/src/handler.rs",
+    "extensions/identity/src/road.rs",
+    "extensions/quorum/src/handler.rs",
+    "extensions/registry/src/local_name.rs",
+    "extensions/registry/src/log.rs",
+    "extensions/registry/src/peer_issued.rs",
+    "extensions/registry/src/registration.rs",
+    "extensions/registry/src/resolver.rs",
+    "extensions/role/src/handler.rs",
+    "extensions/role/src/helpers.rs",
+    "extensions/role/src/hook.rs",
+];
+
+/// The only argument an `OWN_INDEX_ROAD` construction may take.
+const OWN_INDEX: &[&str] = &[
+    "Unhooked::new(location_index.clone())",
+    "Unhooked::new(self.location_index.clone())",
+];
+
 #[test]
 fn no_production_code_builds_an_unhooked_index() {
     let mut in_tests = 0usize;
     let mut built = Vec::new();
+    let mut own_index_road: Vec<&str> = Vec::new();
     for (f, src, test_file) in sources() {
         let path = f.display().to_string();
         let defining = path.ends_with("core/store/src/lib.rs");
@@ -185,12 +217,28 @@ fn no_production_code_builds_an_unhooked_index() {
             let prod = production_part(&src);
             (prod, &src[prod.len()..])
         };
+        let listed = OWN_INDEX_ROAD.iter().find(|l| path.ends_with(*l));
         for ctor in ["Unhooked::new(", "Unhooked::over("] {
             in_tests += test.matches(ctor).count();
-            if !defining && prod.contains(ctor) {
-                built.push(path.clone());
+            if defining {
+                continue;
+            }
+            let all = prod.matches(ctor).count();
+            let own: usize = OWN_INDEX.iter().map(|o| prod.matches(o).count()).sum();
+            let own = if ctor == "Unhooked::new(" { own } else { 0 };
+            match listed {
+                Some(l) if all > 0 && all == own => own_index_road.push(l),
+                _ if all > 0 => built.push(path.clone()),
+                _ => {}
             }
         }
+    }
+    for l in OWN_INDEX_ROAD {
+        assert!(
+            own_index_road.contains(l),
+            "{l} is listed as building an `Unhooked` over its own index and no longer \
+             does: drop it from OWN_INDEX_ROAD (a stale entry is room for a new one)"
+        );
     }
     assert!(
         in_tests >= 10,

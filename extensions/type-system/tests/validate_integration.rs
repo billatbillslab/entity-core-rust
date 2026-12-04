@@ -2,6 +2,8 @@
 //! location index, registers a `system/type` definition at the
 //! conventional path, wires the standard constraint handler under a
 //! mock ExecuteFn, and runs the type handler.
+// Rows build fixtures with the synchronous writes until step 5 deletes them.
+#![allow(clippy::disallowed_methods)]
 
 use std::sync::Arc;
 

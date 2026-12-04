@@ -61,7 +61,7 @@ fn read_function(att: &AttestationData) -> Option<&str> {
 /// Read `peer-config.trusts_quorum` from the local tree. Returns `None`
 /// when peer-config is unbound or decode fails — recognition is
 /// impossible in that case.
-// step 4: read inside the connect handler's GrantResolver, a synchronous
+// step 5 (a sync walk callback, which cannot wait): read inside the connect handler's GrantResolver, a synchronous
 // `Fn` callback (`Peer::set_grant_resolver`) that cannot wait. A read that
 // fails answers as absent here, which fails closed: no policy is
 // `anonymous-deny`, no role definition issues no grants, no trusted quorum
@@ -89,7 +89,7 @@ fn read_trusted_quorum(
 
 /// Read the policy entity. Defaults to `anonymous-deny` when absent or
 /// when decode fails (HANDOFF §3 / §6 fall-closed default).
-// step 4: read inside the connect handler's GrantResolver, a synchronous
+// step 5 (a sync walk callback, which cannot wait): read inside the connect handler's GrantResolver, a synchronous
 // `Fn` callback (`Peer::set_grant_resolver`) that cannot wait. A read that
 // fails answers as absent here, which fails closed: no policy is
 // `anonymous-deny`, no role definition issues no grants, no trusted quorum
@@ -113,7 +113,7 @@ fn read_policy(
 /// Read a role definition's grant list. Returns `None` when the
 /// role-definition entity is unbound or unparseable (fail-closed —
 /// don't issue a phantom cap with empty grants per HANDOFF §6).
-// step 4: read inside the connect handler's GrantResolver, a synchronous
+// step 5 (a sync walk callback, which cannot wait): read inside the connect handler's GrantResolver, a synchronous
 // `Fn` callback (`Peer::set_grant_resolver`) that cannot wait. A read that
 // fails answers as absent here, which fails closed: no policy is
 // `anonymous-deny`, no role definition issues no grants, no trusted quorum

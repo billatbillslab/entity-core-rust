@@ -107,6 +107,11 @@ struct PolicyEntry {
 pub struct CapabilityHandler {
     content_store: Arc<dyn ContentStore>,
     location_index: Arc<dyn LocationIndex>,
+    /// What this handler's writes go through ([`Self::with_pipeline`]); ⚠
+    /// until the peer supplies it, an [`entity_store::Unhooked`] over
+    /// `location_index` — on a peer the dispatcher, whose synchronous write
+    /// runs the consumers as every write here did before step 4.
+    pipeline: Arc<dyn entity_store::WritePipeline>,
     local_peer_id: String,
     qualified_pattern: String,
     /// Hash of the local peer's `system/peer` identity entity. The
@@ -144,6 +149,7 @@ impl CapabilityHandler {
         let qualified_pattern = format!("/{}/system/capability", local_peer_id);
         Self {
             content_store,
+            pipeline: Arc::new(entity_store::Unhooked::new(location_index.clone())),
             location_index,
             local_peer_id,
             qualified_pattern,
@@ -152,6 +158,14 @@ impl CapabilityHandler {
             keypair,
             retentions: Self::registered(Arc::new(entity_store::Retentions::new())),
         }
+    }
+
+    /// ⭐ **The peer's write pipeline** (the same object as the index): the
+    /// handler's binds then wait, run each consumer's awaited form, and report
+    /// a bind that did not commit (PLAN-2026-11-18-a step 4).
+    pub fn with_pipeline(mut self, pipeline: Arc<dyn entity_store::WritePipeline>) -> Self {
+        self.pipeline = pipeline;
+        self
     }
 
     /// Share the peer's declared retentions (see the field).
@@ -481,7 +495,7 @@ impl CapabilityHandler {
                 // known (this codepath only fires post-resolve); rebind the
                 // policy entry under the canonical hex form and clear the
                 // Base58 entry. Idempotent + self-healing.
-                self.canonicalize_policy_entry(&by_b58, &by_hex);
+                self.canonicalize_policy_entry(&by_b58, &by_hex).await;
                 return Ok(Some((entry, PolicyMatchForm::Base58)));
             }
         }
@@ -520,19 +534,41 @@ impl CapabilityHandler {
     /// operations: copy entity from Base58 path to hex path, then delete
     /// Base58 path. Errors are logged + tolerated — the next match-and-
     /// canonicalize cycle re-runs the delete; the system converges.
-    fn canonicalize_policy_entry(&self, b58_path: &str, hex_path: &str) {
-        let h = match self.location_index.get(b58_path) {
-            Some(h) => h,
-            None => return, // raced — already gone, nothing to canonicalize
+    ///
+    /// Through the awaited writes (step 4): ⛔ **the Base58 entry is deleted
+    /// only once the hex one has bound** — a delete after a hex bind that did
+    /// not commit would lose the entry. A read or write that fails is logged
+    /// and the next cycle retries, as before.
+    async fn canonicalize_policy_entry(&self, b58_path: &str, hex_path: &str) {
+        let h = match self.location_index.lookup(b58_path).await {
+            Ok(Some(h)) => h,
+            Ok(None) => return, // raced — already gone, nothing to canonicalize
+            Err(e) => {
+                tracing::warn!(error = %e, "policy canonicalization: the Base58 entry could not be read");
+                return;
+            }
         };
         // C DRAFT 10 item 3c: the entry's retention moves with it — the same
         // authority, now bound at the hex key — before either write, so
         // neither commit ends it.
         self.retentions.move_bound(b58_path, hex_path);
         // Write hex (idempotent — overwriting with same bytes is a no-op).
-        self.location_index.set(hex_path, h);
+        let bound = self
+            .pipeline
+            .set_async(hex_path, h, entity_store::EmitContext::default())
+            .await;
+        if let Err(e) = entity_handler::refused_as_store_error(&bound, hex_path) {
+            tracing::warn!(error = %e, "policy canonicalization: the hex entry did not bind; the Base58 entry stays");
+            return;
+        }
         // Delete Base58 (idempotent — absent is a no-op).
-        self.location_index.remove(b58_path);
+        let (_, removed) = self
+            .pipeline
+            .remove_async(b58_path, entity_store::EmitContext::default())
+            .await;
+        if let Err(e) = entity_handler::refused_as_store_error(&removed, b58_path) {
+            tracing::warn!(error = %e, "policy canonicalization: the Base58 entry stays bound");
+        }
         tracing::debug!(
             from = %b58_path,
             to = %hex_path,
@@ -1120,31 +1156,78 @@ impl CapabilityHandler {
                 &policy_entry_authority(&stored_entry).unwrap_or_default(),
             )
         });
-        let kept = generation.as_ref().map(|g| {
-            entity_handler::keep_chain(
-                &presented_chain,
-                &ctx.included,
-                g.effect(),
-                self.content_store.as_ref(),
-                self.location_index.as_ref(),
-                &self.retentions,
-            )
-        });
-        if let Some(Err(entity_handler::KeepRefusal::Internal(e))) = kept {
-            if let Some(g) = generation {
-                g.abandon(self.location_index.as_ref(), self.content_store.as_ref());
-            }
-            return Ok(HandlerResult::error(
+        let kept = match generation.as_ref() {
+            Some(g) => Some(
+                entity_handler::keep_chain_async(
+                    &presented_chain,
+                    &ctx.included,
+                    g.effect(),
+                    self.content_store.as_ref(),
+                    self.pipeline.as_ref(),
+                    &self.retentions,
+                )
+                .await,
+            ),
+            None => None,
+        };
+        let refused = match kept {
+            Some(Err(entity_handler::KeepRefusal::Internal(e))) => Some(HandlerResult::error(
                 STATUS_INTERNAL,
                 error_entity("internal_error", &format!("keep the entry's chain: {e}")),
-            ));
+            )),
+            // ⛔ A keep the store could not do is the store's pair, never an
+            // entry bound with its chain not kept (step 4).
+            Some(Err(r @ entity_handler::KeepRefusal::Storage { .. })) => {
+                let (status, code) = r.status_code();
+                Some(HandlerResult::error(
+                    status,
+                    error_entity(code, &format!("keep the entry's chain: {}", r.message())),
+                ))
+            }
+            _ => None,
+        };
+        if let Some(refused) = refused {
+            if let Some(g) = generation {
+                if let Err(e) = g
+                    .abandon_loaded(self.location_index.as_ref(), self.content_store.as_ref())
+                    .await
+                {
+                    tracing::warn!(error = %e, "configure: the entry's retention is left held");
+                }
+            }
+            return Ok(refused);
         }
-        self.location_index.set(&path, entry_hash);
-        match generation {
-            Some(g) => g.settle(self.location_index.as_ref(), self.content_store.as_ref()),
+        // ⛔ **The entry binds through the awaited write, and one that did not
+        // commit is the store's answer** (step 4): `200` with no entry bound
+        // told the operator a policy was in force that is not.
+        let cascade = self
+            .pipeline
+            .set_async(&path, entry_hash, entity_store::EmitContext::default())
+            .await;
+        let settled = match generation {
+            Some(g) => {
+                g.settle_loaded(self.location_index.as_ref(), self.content_store.as_ref())
+                    .await
+            }
             // The peer's own entry presents no chain: it replaces whatever a
             // caller's entry at this key retained.
-            None => self.retentions.settle_bound(&path, Some(&stored_entry)),
+            None => {
+                if cascade.binding_committed {
+                    self.retentions.settle_bound(&path, Some(&stored_entry));
+                }
+                Ok(())
+            }
+        };
+        if let Some(refused) =
+            entity_handler::write_refusal_result(&cascade, "capability:configure: the policy entry")
+        {
+            return Ok(refused);
+        }
+        if let Err(e) = settled {
+            return Ok(entity_handler::store_refusal_result(
+                &e,
+                "capability:configure: settling the entry's retention",
+            ));
         }
 
         Ok(HandlerResult::ok(stored_entry))
@@ -1324,7 +1407,18 @@ impl CapabilityHandler {
                 ));
             }
         };
-        self.location_index.set(&rev_path, rev_hash);
+        // ⛔ **A marker that did not bind revoked nothing** (S-7; step 4): the
+        // synchronous `set` had no answer, so a refused bind was a `200` over
+        // a token still live. The awaited write reports it.
+        let cascade = self
+            .pipeline
+            .set_async(&rev_path, rev_hash, entity_store::EmitContext::default())
+            .await;
+        if let Some(refused) =
+            entity_handler::write_refusal_result(&cascade, "capability:revoke: the marker")
+        {
+            return Ok(refused);
+        }
 
         Ok(revoke_answers_the_marker(&rev_hash, rev_entity))
     }
@@ -1440,12 +1534,13 @@ impl CapabilityHandler {
         // record write holds the token in the content store too; a failure
         // returns nothing (`500 storage_error` / `507 storage_full`).
         let stored = if parent.is_none() {
-            entity_handler::record_issuance(
+            entity_handler::record_issuance_async(
                 &self.local_peer_id,
                 &cap_entity,
                 self.content_store.as_ref(),
-                self.location_index.as_ref(),
+                self.pipeline.as_ref(),
             )
+            .await
         } else {
             self.content_store.put(cap_entity.clone()).map(|_| ())
         };

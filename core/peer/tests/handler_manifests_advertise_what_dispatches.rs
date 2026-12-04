@@ -10,6 +10,8 @@
 //!
 //! This walks the registry rather than a list of names, so a handler added
 //! later is covered without anyone remembering to add it here.
+// Rows build fixtures with the synchronous writes until step 5 deletes them
+#![allow(clippy::disallowed_methods)]
 
 use std::collections::BTreeSet;
 

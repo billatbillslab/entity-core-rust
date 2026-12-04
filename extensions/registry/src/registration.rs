@@ -65,7 +65,7 @@ use entity_handler::{
     STATUS_BAD_REQUEST, STATUS_CONFLICT, STATUS_FORBIDDEN, STATUS_NOT_FOUND, STATUS_NOT_SUPPORTED,
 };
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex, StoreError};
+use entity_store::{ContentStore, LocationIndex, StoreError, WritePipeline};
 use entity_types::{SignatureData, TYPE_REGISTRY_BINDING};
 
 use crate::data::{
@@ -97,6 +97,10 @@ const REGISTER_FUTURE_SKEW_MS: u64 = 120_000; // 2 min
 pub struct RegisterRequestHandler {
     content_store: Arc<dyn ContentStore>,
     location_index: Arc<dyn LocationIndex>,
+    /// What this handler's writes go through ([`Self::with_pipeline`]); ⚠
+    /// until the peer supplies it, an [`entity_store::Unhooked`] over
+    /// `location_index` (on a peer the dispatcher's synchronous write).
+    pipeline: Arc<dyn WritePipeline>,
     peer_id: String,
     signer: IdentityKeypair,
     qualified_pattern: String,
@@ -124,12 +128,45 @@ impl RegisterRequestHandler {
         let qualified_pattern = format!("/{}/system/registry/peer-issued", local_peer_id);
         Self {
             content_store,
+            pipeline: Arc::new(entity_store::Unhooked::new(location_index.clone())),
             location_index,
             peer_id: local_peer_id,
             signer,
             qualified_pattern,
             pending_retention_ms: DEFAULT_PENDING_RETENTION_MS,
         }
+    }
+
+    /// ⭐ **The peer's write pipeline** (the same object as the index): the
+    /// handler's binds then wait, run each consumer's awaited form, and report
+    /// a bind that did not commit (PLAN-2026-11-18-a step 4).
+    pub fn with_pipeline(mut self, pipeline: Arc<dyn WritePipeline>) -> Self {
+        self.pipeline = pipeline;
+        self
+    }
+
+    /// Bind through the awaited write. ⛔ A bind that did not commit is the
+    /// store's answer (`500`/`507`), returned as the refusal to forward.
+    #[allow(clippy::result_large_err)]
+    async fn bind(&self, path: &str, hash: Hash, what: &str) -> Result<(), HandlerResult> {
+        let cascade = self
+            .pipeline
+            .set_async(path, hash, entity_store::EmitContext::default())
+            .await;
+        match entity_handler::write_refusal_result(&cascade, what) {
+            Some(refused) => Err(refused),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether `path` is bound, read with a read that fails. ⛔ `Err` is the
+    /// refusal (`500`/`507`), never *unbound*.
+    #[allow(clippy::result_large_err)]
+    async fn bound(&self, path: &str, what: &str) -> Result<bool, HandlerResult> {
+        self.location_index
+            .probe(path)
+            .await
+            .map_err(|e| refused(&e, "register", what))
     }
 
     /// Override the §6a.9.3 retention window (ms). `0` disables collection.
@@ -187,7 +224,15 @@ impl RegisterRequestHandler {
             if now < pending.queued_at || now - pending.queued_at < self.pending_retention_ms {
                 continue;
             }
-            self.location_index.remove(&entry.path);
+            // Best-effort, as the listing is: a removal that did not commit
+            // is retried by the next pass.
+            let (_, cascade) = self
+                .pipeline
+                .remove_async(&entry.path, entity_store::EmitContext::default())
+                .await;
+            if !cascade.binding_committed {
+                tracing::debug!(path = %entry.path, "pending-binding GC: removal did not commit");
+            }
         }
     }
 
@@ -256,7 +301,7 @@ impl Handler for RegisterRequestHandler {
             "renew-request" => Ok(self.handle_renew(ctx).await),
             "approve-request" => Ok(self.handle_approve(ctx).await),
             "deny-request" => Ok(self.handle_deny(ctx).await),
-            "set-issuer-policy" => Ok(self.handle_set_issuer_policy(ctx)),
+            "set-issuer-policy" => Ok(self.handle_set_issuer_policy(ctx).await),
             "get-issuer-policy" => Ok(self.handle_get_issuer_policy().await),
             other => Ok(error(
                 STATUS_NOT_SUPPORTED,
@@ -327,7 +372,10 @@ impl RegisterRequestHandler {
 
         // Replay defense — freshness window + per-requester seen-nonce
         // (REG-REGISTER-REPLAY-1).
-        if let Some(rejection) = self.check_replay(&req.target_peer_id, &req.nonce, req.issued_at) {
+        if let Some(rejection) = self
+            .check_replay(&req.target_peer_id, &req.nonce, req.issued_at)
+            .await
+        {
             return rejection;
         }
         let nonce_path = register_nonce_path(&self.peer_id, &req.target_peer_id, &req.nonce);
@@ -391,12 +439,19 @@ impl RegisterRequestHandler {
         match policy.mode.as_str() {
             MODE_OPEN => {
                 // First-come-first-serve: only the name-taken check gates.
-                if self
-                    .location_index
-                    .get(&by_name_pointer_path(&self.peer_id, &norm))
-                    .is_some()
+                // ⛔ A by-name pointer this peer could not READ is `500`,
+                // never *free* (step 4): read as free, the name was issued
+                // over a binding that may hold it.
+                match self
+                    .bound(
+                        &by_name_pointer_path(&self.peer_id, &norm),
+                        "the by-name pointer",
+                    )
+                    .await
                 {
-                    return error(STATUS_CONFLICT, "name_taken", "name already bound");
+                    Ok(false) => {}
+                    Ok(true) => return error(STATUS_CONFLICT, "name_taken", "name already bound"),
+                    Err(refused) => return refused,
                 }
             }
             MODE_ALLOWLIST => {
@@ -412,19 +467,31 @@ impl RegisterRequestHandler {
                         "target_peer_id not in the registry allowlist",
                     );
                 }
-                if self
-                    .location_index
-                    .get(&by_name_pointer_path(&self.peer_id, &norm))
-                    .is_some()
+                // ⛔ A by-name pointer this peer could not READ is `500`,
+                // never *free* (step 4): read as free, the name was issued
+                // over a binding that may hold it.
+                match self
+                    .bound(
+                        &by_name_pointer_path(&self.peer_id, &norm),
+                        "the by-name pointer",
+                    )
+                    .await
                 {
-                    return error(STATUS_CONFLICT, "name_taken", "name already bound");
+                    Ok(false) => {}
+                    Ok(true) => return error(STATUS_CONFLICT, "name_taken", "name already bound"),
+                    Err(refused) => return refused,
                 }
             }
             MODE_MANUAL => {
                 // Queue for out-of-band operator approval. Record the nonce so a
                 // resubmission of the *same* request can't double-queue; the
                 // pending request body is content-addressable for review.
-                self.location_index.set(&nonce_path, request_hash);
+                if let Err(refused) = self
+                    .bind(&nonce_path, request_hash, "registry:register: the nonce")
+                    .await
+                {
+                    return refused;
+                }
                 // §6a.9.3 — store the queued request as a `pending-binding` and
                 // return a handle that names IT, never the request. A hash the
                 // client computed before it dispatched is not a handle.
@@ -436,14 +503,20 @@ impl RegisterRequestHandler {
                 // stays at its own content-addressed path — only the pointer
                 // moves.
                 let pending = PendingBindingData::queued(&req, &norm, now_ms());
-                let pending_hash = match self.store_pending(&pending) {
+                let pending_hash = match self.store_pending(&pending).await {
                     Ok(h) => h,
                     Err(result) => return result,
                 };
-                self.location_index.set(
-                    &pending_by_request_path(&self.peer_id, &req.target_peer_id, &norm),
-                    pending_hash,
-                );
+                if let Err(refused) = self
+                    .bind(
+                        &pending_by_request_path(&self.peer_id, &req.target_peer_id, &norm),
+                        pending_hash,
+                        "registry:register: the pending-binding head",
+                    )
+                    .await
+                {
+                    return refused;
+                }
                 self.gc_decided_pending().await;
                 // 202 in `system/registry/register-result` — §6a.9 `[RULED
                 // 2026-08-12]`. The status is a result FIELD on a success shape,
@@ -502,10 +575,18 @@ impl RegisterRequestHandler {
         }
 
         // Approved — record the nonce, then sign + publish (the §6a.8 act).
-        self.location_index.set(&nonce_path, request_hash);
+        if let Err(refused) = self
+            .bind(&nonce_path, request_hash, "registry:register: the nonce")
+            .await
+        {
+            return refused;
+        }
         // Non-null by the D12 guard above.
         let ttl = resolved_ttl;
-        match self.issue_binding(&norm, &req.target_peer_id, req.transports, ttl, None) {
+        match self
+            .issue_binding(&norm, &req.target_peer_id, req.transports, ttl, None)
+            .await
+        {
             // §6a.9 step 3 `[RULED 2026-08-12]`: `{status: "bound", binding_hash}`
             // in register-request's own result type. Previously a bare
             // `{binding_hash}` under `system/protocol/status`, which left the
@@ -586,19 +667,32 @@ impl RegisterRequestHandler {
         }
         // Registry-signed (peer-issued revocations MUST verify against K_registry,
         // §2.3 / §6a.6) at the invariant-pointer over the revocation's own hash.
-        if let Err(result) = self.sign_and_publish(&rev_hash) {
+        if let Err(result) = self.sign_and_publish(&rev_hash).await {
             return result;
         }
         // Own-hash-keyed pointer (the resolve-side scan reads this) + the §6a.6
-        // by-target index.
-        self.location_index.set(
-            &format!("{}{}", revocation_prefix(&self.peer_id), rev_hash.to_hex()),
-            rev_hash,
-        );
-        self.location_index.set(
-            &revocation_by_target_path(&self.peer_id, &binding_hash),
-            rev_hash,
-        );
+        // by-target index. ⛔ A pointer that did not bind is a revocation no
+        // reader finds: the store's answer, never `revoked: true` (step 4).
+        if let Err(refused) = self
+            .bind(
+                &format!("{}{}", revocation_prefix(&self.peer_id), rev_hash.to_hex()),
+                rev_hash,
+                "registry:revoke: the revocation",
+            )
+            .await
+        {
+            return refused;
+        }
+        if let Err(refused) = self
+            .bind(
+                &revocation_by_target_path(&self.peer_id, &binding_hash),
+                rev_hash,
+                "registry:revoke: the by-target index",
+            )
+            .await
+        {
+            return refused;
+        }
         status_result(vec![
             (text("revoked"), Value::Bool(true)),
             (
@@ -664,7 +758,10 @@ impl RegisterRequestHandler {
         ) {
             return rejection;
         }
-        if let Some(rejection) = self.check_replay(&prev.target_peer_id, &nonce, issued_at) {
+        if let Some(rejection) = self
+            .check_replay(&prev.target_peer_id, &nonce, issued_at)
+            .await
+        {
             return rejection;
         }
         // §6a.9.1 `[MUST, v1.9/v1.10/v1.11]` — renew resolves its `ttl`
@@ -738,19 +835,28 @@ impl RegisterRequestHandler {
         // nonce on a refusal is a publication in the only sense that matters
         // to them: the retry that would succeed after the operator fixes the
         // policy comes back as a replay instead.
-        self.location_index.set(
-            &register_nonce_path(&self.peer_id, &prev.target_peer_id, &nonce),
-            ctx.params.content_hash,
-        );
+        if let Err(refused) = self
+            .bind(
+                &register_nonce_path(&self.peer_id, &prev.target_peer_id, &nonce),
+                ctx.params.content_hash,
+                "registry:renew: the nonce",
+            )
+            .await
+        {
+            return refused;
+        }
 
         let norm = normalize_name(&prev.name, "none");
-        match self.issue_binding(
-            &norm,
-            &prev.target_peer_id,
-            prev.transports,
-            renew_ttl,
-            Some(binding_hash),
-        ) {
+        match self
+            .issue_binding(
+                &norm,
+                &prev.target_peer_id,
+                prev.transports,
+                renew_ttl,
+                Some(binding_hash),
+            )
+            .await
+        {
             Ok(h) => hash_result("binding_hash", h),
             Err(result) => result,
         }
@@ -843,19 +949,23 @@ impl RegisterRequestHandler {
             );
         }
 
-        let binding_hash = match self.issue_binding(
-            &pending.name,
-            &pending.target_peer_id,
-            pending.transports.clone(),
-            approve_ttl,
-            None,
-        ) {
+        let binding_hash = match self
+            .issue_binding(
+                &pending.name,
+                &pending.target_peer_id,
+                pending.transports.clone(),
+                approve_ttl,
+                None,
+            )
+            .await
+        {
             Ok(h) => h,
             Err(result) => return result,
         };
 
-        if let Err(result) =
-            self.record_decision(&pending, PENDING_STATUS_APPROVED, Some(binding_hash), None)
+        if let Err(result) = self
+            .record_decision(&pending, PENDING_STATUS_APPROVED, Some(binding_hash), None)
+            .await
         {
             return result;
         }
@@ -890,7 +1000,10 @@ impl RegisterRequestHandler {
             .ok()
             .and_then(|m| get_field(&m, "reason").and_then(|v| v.as_text().map(str::to_string)));
 
-        if let Err(result) = self.record_decision(&pending, PENDING_STATUS_DENIED, None, reason) {
+        if let Err(result) = self
+            .record_decision(&pending, PENDING_STATUS_DENIED, None, reason)
+            .await
+        {
             return result;
         }
 
@@ -987,7 +1100,7 @@ impl RegisterRequestHandler {
     /// body stays at its own content-addressed path, so the queue's history
     /// remains auditable independently of the pointer.
     #[allow(clippy::result_large_err)]
-    fn record_decision(
+    async fn record_decision(
         &self,
         pending: &PendingBindingData,
         status: &str,
@@ -995,17 +1108,19 @@ impl RegisterRequestHandler {
         reason: Option<String>,
     ) -> Result<Hash, HandlerResult> {
         let decided = pending.decided(status, binding_hash, reason);
-        let decided_hash = self.store_pending(&decided)?;
-        self.location_index.set(
+        let decided_hash = self.store_pending(&decided).await?;
+        self.bind(
             &pending_by_request_path(&self.peer_id, &pending.target_peer_id, &pending.name),
             decided_hash,
-        );
+            "registry: the decided pending-binding head",
+        )
+        .await?;
         Ok(decided_hash)
     }
 
     /// Store a pending-binding body at its content-addressed §6a.9.3 path.
     #[allow(clippy::result_large_err)]
-    fn store_pending(&self, pending: &PendingBindingData) -> Result<Hash, HandlerResult> {
+    async fn store_pending(&self, pending: &PendingBindingData) -> Result<Hash, HandlerResult> {
         let entity = pending
             .to_entity()
             .map_err(|e| error(STATUS_BAD_REQUEST, "encode_failed", &e.to_string()))?;
@@ -1013,8 +1128,12 @@ impl RegisterRequestHandler {
         self.content_store
             .put(entity)
             .map_err(|e| error(STATUS_BAD_REQUEST, "store_failed", &e.to_string()))?;
-        self.location_index
-            .set(&pending_body_path(&self.peer_id, &hash), hash);
+        self.bind(
+            &pending_body_path(&self.peer_id, &hash),
+            hash,
+            "registry: the pending-binding body",
+        )
+        .await?;
         Ok(hash)
     }
 
@@ -1027,7 +1146,7 @@ impl RegisterRequestHandler {
     /// which two peers cannot reconstruct." Implemented by storing the
     /// submitted entity verbatim, which is also what makes the response
     /// "the stored policy, as written" byte-for-byte.
-    fn handle_set_issuer_policy(&self, ctx: &HandlerContext) -> HandlerResult {
+    async fn handle_set_issuer_policy(&self, ctx: &HandlerContext) -> HandlerResult {
         if ctx.params.entity_type != entity_types::TYPE_REGISTRY_ISSUER_POLICY {
             return error(
                 STATUS_BAD_REQUEST,
@@ -1176,8 +1295,18 @@ impl RegisterRequestHandler {
         if let Err(e) = self.content_store.put(stored) {
             return error(STATUS_BAD_REQUEST, "store_failed", &e.to_string());
         }
-        self.location_index
-            .set(&issuer_policy_path(&self.peer_id), hash);
+        // ⛔ A policy that did not bind is not in force: the store's answer,
+        // never the policy echoed back as stored (step 4).
+        if let Err(refused) = self
+            .bind(
+                &issuer_policy_path(&self.peer_id),
+                hash,
+                "registry:set-issuer-policy: the policy",
+            )
+            .await
+        {
+            return refused;
+        }
         entity_result(ctx.params.clone())
     }
 
@@ -1284,7 +1413,7 @@ impl RegisterRequestHandler {
     /// non-idempotent state effect), **not** to `revoke`, which is monotonic on
     /// a content-addressed target. Replay defense is not authorization — it is
     /// layered on top of [`Self::require_layer1`], never instead of it.
-    fn check_replay(
+    async fn check_replay(
         &self,
         requester_peer_id: &str,
         nonce: &[u8],
@@ -1317,15 +1446,19 @@ impl RegisterRequestHandler {
                 None,
             ));
         }
-        if self
-            .location_index
-            .get(&register_nonce_path(
-                &self.peer_id,
-                requester_peer_id,
-                nonce,
-            ))
-            .is_some()
+        // ⛔ A nonce record this peer could not READ is `500`, never *not
+        // seen* (step 4): read as unseen, a replay was honoured.
+        let seen = match self
+            .bound(
+                &register_nonce_path(&self.peer_id, requester_peer_id, nonce),
+                "the nonce record",
+            )
+            .await
         {
+            Ok(s) => s,
+            Err(refused) => return Some(refused),
+        };
+        if seen {
             // **`replay_detected`, not `replay`** (R-1). Every `code` we emit
             // owes a definition in a specification (§3.3's Default-code
             // force); `replay` is in none.
@@ -1368,7 +1501,7 @@ impl RegisterRequestHandler {
     /// `Err` carries a `HandlerResult` by design — it's the rejection entity the
     /// caller forwards untouched, not a hot-path value.)
     #[allow(clippy::result_large_err)]
-    fn issue_binding(
+    async fn issue_binding(
         &self,
         name_norm: &str,
         target_peer_id: &str,
@@ -1394,16 +1527,22 @@ impl RegisterRequestHandler {
         self.content_store
             .put(entity)
             .map_err(|e| error(STATUS_BAD_REQUEST, "store_failed", &e.to_string()))?;
-        self.sign_and_publish(&binding_hash)?;
-        // §3 universal body path + §6a.3 by-name index.
-        self.location_index.set(
+        self.sign_and_publish(&binding_hash).await?;
+        // §3 universal body path + §6a.3 by-name index — ⛔ each a bind that
+        // reports (step 4): a binding whose pointer did not bind resolves
+        // nowhere, and is not issued.
+        self.bind(
             &binding_body_path(&self.peer_id, &binding_hash),
             binding_hash,
-        );
-        self.location_index.set(
+            "registry: the binding body",
+        )
+        .await?;
+        self.bind(
             &by_name_pointer_path(&self.peer_id, name_norm),
             binding_hash,
-        );
+            "registry: the by-name pointer",
+        )
+        .await?;
         Ok(binding_hash)
     }
 
@@ -1411,7 +1550,7 @@ impl RegisterRequestHandler {
     /// invariant-pointer `system/signature/{hex(target)}`, plus the registry's
     /// own `system/peer` entity so verifiers can resolve `sig.signer`.
     #[allow(clippy::result_large_err)]
-    fn sign_and_publish(&self, target: &Hash) -> Result<(), HandlerResult> {
+    async fn sign_and_publish(&self, target: &Hash) -> Result<(), HandlerResult> {
         let peer_entity = self
             .signer
             .peer_entity()
@@ -1433,19 +1572,27 @@ impl RegisterRequestHandler {
         // held, so it is retained for the keep (`keep_ahead`); the window ends
         // with this call, and the caller's binding then holds it.
         let window = entity_store::Retentions::new();
-        let (kept, _effect) = entity_handler::keep_ahead(
+        let (kept, _effect) = entity_handler::keep_ahead_async(
             &sig_entity,
             &peer_entity,
             self.content_store.as_ref(),
-            self.location_index.as_ref(),
+            self.pipeline.as_ref(),
             &window,
-        );
-        kept.map(|_| ()).map_err(|r| {
-            error(
+            entity_store::EmitContext::default(),
+        )
+        .await;
+        kept.map(|_| ()).map_err(|r| match r {
+            // A keep the store could not do is the store's pair (step 4).
+            entity_handler::KeepRefusal::Storage { status, code, .. } => error(
+                status,
+                code,
+                &format!("registry signature was not kept: {}", r.message()),
+            ),
+            _ => error(
                 entity_handler::STATUS_INTERNAL_ERROR,
                 "store_failed",
                 &format!("registry signature was not kept: {}", r.message()),
-            )
+            ),
         })
     }
 }

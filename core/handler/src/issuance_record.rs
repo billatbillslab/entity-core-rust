@@ -28,7 +28,9 @@
 
 use entity_entity::Entity;
 use entity_hash::{issuance_record_path, Hash};
-use entity_store::{ContentStore, LocationIndex, StoreError};
+use entity_store::{
+    CascadeResult, ContentStore, EmitContext, LocationIndex, StoreError, WritePipeline,
+};
 
 /// Write `root`'s issuance record: the token held in the content store and
 /// `/{local_peer_id}/system/capability/issued/{hex(h)}` bound to it.
@@ -40,6 +42,8 @@ use entity_store::{ContentStore, LocationIndex, StoreError};
 /// ⚠ `LocationIndex::set` has no error channel yet (P5), so the bind is read
 /// back: a binding the index dropped is reported as a failure here rather than
 /// as a record nobody holds.
+// step 5 deletes: a synchronous helper kept for other crates' synchronous callers; the awaited sibling is `record_issuance_async`.
+#[allow(clippy::disallowed_methods)]
 pub fn record_issuance(
     local_peer_id: &str,
     root: &Entity,
@@ -72,11 +76,113 @@ pub fn record_issuance(
 /// `capability_denied` instead of `capability_revoked`. Call it where the
 /// authority is no longer installed (a handler closed, a subscription
 /// dropped), not where it is revoked.
+// step 5 deletes: a synchronous helper kept for other crates' synchronous callers; the awaited sibling is `drop_issuance_record_async`.
+#[allow(clippy::disallowed_methods)]
 pub fn drop_issuance_record(local_peer_id: &str, root: &Hash, location_index: &dyn LocationIndex) {
     let path = issuance_record_path(local_peer_id, root);
     if location_index.get(&path) == Some(*root) {
         location_index.remove(&path);
     }
+}
+
+/// [`record_issuance`] through the awaited write (PLAN-2026-11-18-a step 4):
+/// the record binds with every Phase-1 consumer awaited, and a binding the
+/// pipeline refused is `Err` — no read-back, the refusal is reported.
+///
+/// ⚠ **A consumer halt is not a failure here**: the record is bound, and a
+/// halt never reverses a binding. Only a write that did not land is.
+pub async fn record_issuance_async(
+    local_peer_id: &str,
+    root: &Entity,
+    content_store: &dyn ContentStore,
+    pipeline: &dyn WritePipeline,
+) -> Result<(), StoreError> {
+    let hash = content_store.put(root.clone())?;
+    if hash != root.content_hash {
+        return Err(StoreError::Internal(format!(
+            "issuance record: the store filed the root under {hash}, not {}",
+            root.content_hash
+        )));
+    }
+    let path = issuance_record_path(local_peer_id, &hash);
+    let cascade = pipeline
+        .set_async(&path, hash, EmitContext::default())
+        .await;
+    refused_as_store_error(&cascade, &path)
+}
+
+/// [`drop_issuance_record`] through the awaited write. `Err` when the record
+/// could not be read or the removal was refused: the caller then knows the
+/// record may still be held.
+pub async fn drop_issuance_record_async(
+    local_peer_id: &str,
+    root: &Hash,
+    pipeline: &dyn WritePipeline,
+) -> Result<(), StoreError> {
+    let path = issuance_record_path(local_peer_id, root);
+    if pipeline.lookup(&path).await? != Some(*root) {
+        return Ok(());
+    }
+    match pipeline
+        .compare_and_remove_async(&path, *root, EmitContext::default())
+        .await
+    {
+        Ok((_, cascade)) => refused_as_store_error(&cascade, &path),
+        // Rebound by someone else since the read: not this root's record.
+        Err(_) => Ok(()),
+    }
+}
+
+/// [`holds_issuance_record`] through a read that waits and fails: `Err` is
+/// *could not say*, never *not held*.
+pub async fn holds_issuance_record_async(
+    local_peer_id: &str,
+    root: &Hash,
+    location_index: &dyn LocationIndex,
+) -> Result<bool, StoreError> {
+    Ok(location_index
+        .lookup(&issuance_record_path(local_peer_id, root))
+        .await?
+        == Some(*root))
+}
+
+/// A pipeline write that did not land, as the store error its caller answers
+/// (`500 storage_error` through [`store_refusal`]).
+pub fn refused_as_store_error(cascade: &CascadeResult, path: &str) -> Result<(), StoreError> {
+    if cascade.binding_committed {
+        return Ok(());
+    }
+    let why = cascade
+        .consumers_halted
+        .first()
+        .or(cascade.consumers_errored.first())
+        .map(|h| format!("{} ({})", h.error_message, h.wire_code))
+        .unwrap_or_else(|| "refused".to_string());
+    Err(StoreError::Internal(format!("{path} did not bind: {why}")))
+}
+
+/// ⛔ **A pipeline write that did not land, as a handler's answer** — with the
+/// refusal's own pair (`409 cascade_depth_exceeded`, `400 invalid_path`, `500
+/// storage_error`), or `None` when the binding committed. For a handler that
+/// writes through the awaited pipeline and must not answer success for a
+/// write that never happened. A **halt** (committed, chain stopped) is not
+/// this: the caller decides whether it answers `207`.
+pub fn write_refusal_result(cascade: &CascadeResult, what: &str) -> Option<crate::HandlerResult> {
+    if cascade.binding_committed {
+        return None;
+    }
+    let (status, code, why) = match cascade
+        .consumers_halted
+        .first()
+        .or(cascade.consumers_errored.first())
+    {
+        Some(h) => (h.error_code, h.wire_code.as_str(), h.error_message.as_str()),
+        None => (crate::STATUS_INTERNAL_ERROR, "storage_error", "refused"),
+    };
+    Some(crate::HandlerResult::error(
+        status,
+        crate::error_entity(code, &format!("{what}: {why}")),
+    ))
 }
 
 /// Core §3.3: `507` Insufficient storage, default code `storage_full`.
@@ -100,6 +206,8 @@ pub fn store_refusal_result(e: &StoreError, what: &str) -> crate::HandlerResult 
 
 /// Does this peer hold its issuance record of `root`? -K §5.5's
 /// `holds_issuance_record`: bound, and bound to `root` itself.
+// step 5 deletes: a synchronous helper kept for other crates' synchronous callers; the awaited sibling is `holds_issuance_record_async`.
+#[allow(clippy::disallowed_methods)]
 pub fn holds_issuance_record(
     local_peer_id: &str,
     root: &Hash,

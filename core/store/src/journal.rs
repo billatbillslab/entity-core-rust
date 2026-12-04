@@ -846,6 +846,8 @@ fn location_len(op: &LocationOp) -> usize {
     }
 }
 
+// the storage layer: implements and forwards the synchronous index (step 4's lock is for its consumers)
+#[allow(clippy::disallowed_methods)]
 impl Kind for LocationMirror<'_> {
     const FILE: &'static str = "locations.log";
     /// `None`: a version this build does not know, skipped.

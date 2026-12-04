@@ -16,6 +16,8 @@
     feature = "registry",
     not(target_arch = "wasm32")
 ))]
+// Rows build fixtures with the synchronous writes until step 5 deletes them
+#![allow(clippy::disallowed_methods)]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
