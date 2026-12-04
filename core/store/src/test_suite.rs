@@ -1,13 +1,25 @@
-//! Shared test functions for ContentStore and LocationIndex implementations.
+//! Shared test functions for ContentStore and LocationIndex implementations:
+//! **the definition of a backend** (`PLAN-2026-11-18-a` §0 — a backend is done
+//! when it passes this suite).
 //!
 //! Each function takes a trait object so the same test logic runs against
-//! Memory, SQLite, and any future backend.
+//! Memory, SQLite, the browser core over its fake medium, and — under
+//! `wasm-bindgen-test` in `make test-browser` — IndexedDB and OPFS (step 5
+//! (e)). The content rows are `async`: a browser store's `load` waits for its
+//! medium. [`run_content_cases`] and [`run_index_cases`] are the closed lists
+//! every backend runs; ⛔ **a case not in them runs on no browser store**.
+//! Behind the `testing` feature for the browser test binaries; never in a
+//! shipped build.
 
 // The index rows drive the index's synchronous storage primitives (`get`, `set`,
 // `list`, …), which step 5 keeps; the content rows read through `load`.
 #![allow(clippy::disallowed_methods)]
 
-use crate::{CasError, ContentStore, Header, LoadFuture, LoadResult, LocationIndex};
+use std::future::Future;
+
+use crate::{CasError, ContentStore, Header, LocationIndex};
+#[cfg(test)]
+use crate::{LoadFuture, LoadResult};
 use entity_entity::Entity;
 use entity_hash::Hash;
 
@@ -16,14 +28,15 @@ pub fn make_entity(type_str: &str, data_str: &str) -> Entity {
     Entity::new(type_str, data).unwrap()
 }
 
-/// A body over every store's large-body line, so a store with one answers it
-/// from its cold path.
+/// A 100 KiB body. No store has a size line (step 5 (e)), so the suite asks
+/// the same of it as of a small one; it is here because some once did.
 pub fn make_large_entity() -> Entity {
     Entity::new("test/large", vec![7; 100 * 1024]).unwrap()
 }
 
 /// Drives a `load` whose future is ready on its first poll — a store that
 /// answers from memory or from a synchronous medium. Panics if it is not.
+#[cfg(test)]
 pub fn ready_now(f: LoadFuture<'_>) -> LoadResult {
     let mut f = f;
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -35,15 +48,15 @@ pub fn ready_now(f: LoadFuture<'_>) -> LoadResult {
 
 // --- ContentStore tests ---
 
-pub fn test_content_store_put_get(cs: &dyn ContentStore) {
+pub async fn test_content_store_put_get(cs: &dyn ContentStore) {
     let entity = make_entity("test/type", "hello");
     let hash = cs.put(entity.clone()).unwrap();
-    let retrieved = ready_now(cs.load(&hash)).unwrap().unwrap();
+    let retrieved = cs.load(&hash).await.unwrap().unwrap();
     assert_eq!(retrieved.content_hash, entity.content_hash);
     assert_eq!(retrieved.entity_type, "test/type");
 }
 
-pub fn test_content_store_has(cs: &dyn ContentStore) {
+pub async fn test_content_store_has(cs: &dyn ContentStore) {
     let entity = make_entity("test/type", "hello");
     let hash = entity.content_hash;
     assert!(!cs.has(&hash));
@@ -51,7 +64,7 @@ pub fn test_content_store_has(cs: &dyn ContentStore) {
     assert!(cs.has(&hash));
 }
 
-pub fn test_content_store_remove(cs: &dyn ContentStore) {
+pub async fn test_content_store_remove(cs: &dyn ContentStore) {
     let entity = make_entity("test/type", "hello");
     let hash = entity.content_hash;
     cs.put(entity).unwrap();
@@ -60,7 +73,7 @@ pub fn test_content_store_remove(cs: &dyn ContentStore) {
     assert!(!cs.remove(&hash));
 }
 
-pub fn test_content_store_len(cs: &dyn ContentStore) {
+pub async fn test_content_store_len(cs: &dyn ContentStore) {
     assert_eq!(cs.len(), 0);
     assert!(cs.is_empty());
     cs.put(make_entity("test/a", "aaa")).unwrap();
@@ -69,18 +82,18 @@ pub fn test_content_store_len(cs: &dyn ContentStore) {
     assert!(!cs.is_empty());
 }
 
-pub fn test_content_store_get_missing(cs: &dyn ContentStore) {
-    assert!(ready_now(cs.load(&Hash::zero())).unwrap().is_none());
+pub async fn test_content_store_get_missing(cs: &dyn ContentStore) {
+    assert!(cs.load(&Hash::zero()).await.unwrap().is_none());
 }
 
-pub fn test_content_store_put_overwrite(cs: &dyn ContentStore) {
+pub async fn test_content_store_put_overwrite(cs: &dyn ContentStore) {
     let entity = make_entity("test/type", "hello");
     cs.put(entity.clone()).unwrap();
     cs.put(entity.clone()).unwrap();
     assert_eq!(cs.len(), 1);
 }
 
-pub fn test_content_store_multiple_entities(cs: &dyn ContentStore) {
+pub async fn test_content_store_multiple_entities(cs: &dyn ContentStore) {
     let e1 = make_entity("test/a", "alpha");
     let e2 = make_entity("test/b", "beta");
     let e3 = make_entity("test/c", "gamma");
@@ -88,9 +101,9 @@ pub fn test_content_store_multiple_entities(cs: &dyn ContentStore) {
     let h2 = cs.put(e2).unwrap();
     let h3 = cs.put(e3).unwrap();
     assert_eq!(cs.len(), 3);
-    assert!(ready_now(cs.load(&h1)).unwrap().is_some());
-    assert!(ready_now(cs.load(&h2)).unwrap().is_some());
-    assert!(ready_now(cs.load(&h3)).unwrap().is_some());
+    assert!(cs.load(&h1).await.unwrap().is_some());
+    assert!(cs.load(&h2).await.unwrap().is_some());
+    assert!(cs.load(&h3).await.unwrap().is_some());
 }
 
 // --- LocationIndex tests ---
@@ -363,24 +376,27 @@ pub fn test_cas_remove_missing_returns_not_found(li: &dyn LocationIndex) {
 // without one. Run on every implementation, each with its own executor. ---
 
 /// `load` answers exactly what was put, small or large, and `Ok(None)` for what
-/// is not held — never `Err` for absence.
-pub fn test_content_store_load_answers_what_was_put(
-    cs: &dyn ContentStore,
-    drive: &dyn Fn(LoadFuture<'_>) -> LoadResult,
-) {
+/// is not held — never `Err` for absence. **And the same once it is kept**
+/// (`scope::commit_now`): a browser store's body is then on its medium, and
+/// with nothing cached a `load` reads it back from there (§2, *short of
+/// memory*: a cold read answers what a warm one did).
+pub async fn test_content_store_load_answers_what_was_put(cs: &dyn ContentStore) {
     let small = make_entity("test/type", "small");
     let large = make_large_entity();
     let hs = cs.put(small.clone()).unwrap();
     let hl = cs.put(large.clone()).unwrap();
-    assert_eq!(drive(cs.load(&hs)).unwrap(), Some(small));
-    assert_eq!(drive(cs.load(&hl)).unwrap(), Some(large));
+    assert_eq!(cs.load(&hs).await.unwrap(), Some(small.clone()));
+    assert_eq!(cs.load(&hl).await.unwrap(), Some(large.clone()));
+    crate::scope::commit_now().await.expect("kept");
+    assert_eq!(cs.load(&hs).await.unwrap(), Some(small), "once kept");
+    assert_eq!(cs.load(&hl).await.unwrap(), Some(large), "once kept");
     let missing = make_entity("test/type", "never-put").content_hash;
-    assert_eq!(drive(cs.load(&missing)).unwrap(), None);
+    assert_eq!(cs.load(&missing).await.unwrap(), None);
 }
 
 /// `header` is the body's type and size, for every held body, and `None` for
 /// what is not held.
-pub fn test_content_store_header_answers_for_every_held_body(cs: &dyn ContentStore) {
+pub async fn test_content_store_header_answers_for_every_held_body(cs: &dyn ContentStore) {
     let small = make_entity("test/type", "small");
     let large = make_large_entity();
     let hs = cs.put(small.clone()).unwrap();
@@ -389,4 +405,92 @@ pub fn test_content_store_header_answers_for_every_held_body(cs: &dyn ContentSto
     assert_eq!(cs.header(&hl), Some(Header::of(&large)));
     let missing = make_entity("test/type", "never-put").content_hash;
     assert_eq!(cs.header(&missing), None);
+}
+
+// --- The closed lists: what every backend runs ---
+
+/// Every content case, each on a store `fresh` makes for it (they assume an
+/// empty one). ⛔ A content case added to this file and not here runs on no
+/// browser store.
+pub async fn run_content_cases<C, F, Fut>(fresh: F)
+where
+    C: ContentStore,
+    F: Fn() -> Fut,
+    Fut: Future<Output = C>,
+{
+    test_content_store_put_get(&fresh().await).await;
+    test_content_store_has(&fresh().await).await;
+    test_content_store_remove(&fresh().await).await;
+    test_content_store_len(&fresh().await).await;
+    test_content_store_get_missing(&fresh().await).await;
+    test_content_store_put_overwrite(&fresh().await).await;
+    test_content_store_multiple_entities(&fresh().await).await;
+    test_content_store_load_answers_what_was_put(&fresh().await).await;
+    test_content_store_header_answers_for_every_held_body(&fresh().await).await;
+}
+
+/// Every index case, each on an index `fresh` makes for it. ⛔ As
+/// [`run_content_cases`]: a case not here runs on no browser store.
+pub async fn run_index_cases<L, F, Fut>(fresh: F)
+where
+    L: LocationIndex,
+    F: Fn() -> Fut,
+    Fut: Future<Output = L>,
+{
+    let cases: [fn(&dyn LocationIndex); 18] = [
+        test_location_index_set_get,
+        test_location_index_has,
+        test_location_index_remove,
+        test_location_index_get_missing,
+        test_location_index_overwrite,
+        test_location_index_list_prefix,
+        test_location_index_list_all,
+        test_location_index_list_empty,
+        test_location_index_list_no_match,
+        test_location_index_len_prefix,
+        test_location_index_prefix_at_character_boundaries,
+        test_location_index_waiting_reads_agree_with_the_sync_reads,
+        test_cas_swap_match_succeeds,
+        test_cas_swap_mismatch_returns_actual,
+        test_cas_swap_missing_returns_not_found,
+        test_cas_remove_match_succeeds,
+        test_cas_remove_mismatch_returns_actual,
+        test_cas_remove_missing_returns_not_found,
+    ];
+    for case in cases {
+        case(&fresh().await);
+    }
+}
+
+#[cfg(test)]
+mod the_lists_are_closed {
+    /// ⛔ Every `test_*` case in this file is in one of the two lists: a case
+    /// left out of them runs on Memory and SQLite, which call it by name, and on
+    /// no browser store — the gate is only as wide as the shapes in it.
+    #[test]
+    fn every_case_is_in_a_list_every_backend_runs() {
+        let src = include_str!("test_suite.rs");
+        let lists = &src[src
+            .find("pub async fn run_content_cases")
+            .expect("the lists")..];
+        let mut missing = Vec::new();
+        for line in src.lines() {
+            let line = line.trim_start();
+            let Some(rest) = line
+                .strip_prefix("pub async fn test_")
+                .or_else(|| line.strip_prefix("pub fn test_"))
+            else {
+                continue;
+            };
+            let name = format!("test_{}", &rest[..rest.find('(').expect("a signature")]);
+            let called = lists.contains(&format!("{name}(")) || lists.contains(&format!("{name},"));
+            if !called {
+                missing.push(name);
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "cases no browser store runs: {missing:?}"
+        );
+    }
 }

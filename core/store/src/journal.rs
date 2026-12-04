@@ -41,7 +41,8 @@
 //! - **A body is hashed only when something is already wrong**: during a resync,
 //!   or for a record whose length does not land on a frame — and always for the
 //!   last whole record, at the end of the file or before a torn tail. A clean
-//!   boot hashes that one record and reads no other large body.
+//!   boot hashes that one record and reads no other body, of any size (step 5
+//!   (e): a body is verified by the read that serves it, `write_behind::read_cold`).
 //!
 //! What it found is counted ([`JournalDamage`]) and logged as damage, never as a
 //! torn tail.
@@ -51,7 +52,7 @@ use std::collections::HashMap;
 use entity_entity::Entity;
 use entity_hash::{ContentHasher, Hash};
 
-use crate::{ContentStore, Header, LocationIndex, MemoryContentStore, MemoryLocationIndex};
+use crate::{Header, LocationIndex, MemoryLocationIndex};
 
 /// The put record (entities) and the location op record (locations). Bumped on
 /// a payload schema change; older records replay against their version.
@@ -62,7 +63,7 @@ pub(crate) const RECORD_VERSION: u8 = 1;
 /// only rollback-safe choice, since version 1 is the put every build reads.
 pub(crate) const RECORD_VERSION_ENTITY_REMOVE: u8 = 2;
 
-/// The replay's read window. Boot holds this plus the small bodies.
+/// The replay's read window. Boot holds this, and the index, and no body.
 pub(crate) const REPLAY_WINDOW: usize = 1024 * 1024;
 
 /// Location op codes.
@@ -131,11 +132,6 @@ pub struct JournalDamage {
     /// Records whose frame was sound and whose payload did not decode, skipped
     /// by their own length.
     pub undecodable_records: u64,
-    /// Small put records whose body does not hash to their key (W-B6): not
-    /// held, so a fetch of the true bytes is not deduplicated away. Each replay
-    /// hashes every small body it reads, as the IndexedDB store's boot does.
-    /// **Should be 0.**
-    pub bodies_not_matching: u64,
 }
 
 /// How a replay ended.
@@ -175,20 +171,32 @@ fn checked_u16(len: usize, what: &str) -> Result<u16, JournalError> {
         .map_err(|_| JournalError::Decode(format!("{what} of {len} bytes does not fit a u16")))
 }
 
-/// An `entities.log` put record. The size is checked before the payload is
-/// built, so a refused entity is never copied.
-pub(crate) fn encode_entity_record(hash: &Hash, entity: &Entity) -> Result<Vec<u8>, JournalError> {
+/// An `entities.log` put record's bytes before its body: the frame, the hash
+/// and the type. **The body follows it in the file and is written from where
+/// it is**, never copied into a record beside it (`B-153` P3, *encode once*).
+/// The size is checked first, so a refused entity costs nothing.
+pub(crate) fn encode_entity_record_head(
+    hash: &Hash,
+    entity: &Entity,
+) -> Result<Vec<u8>, JournalError> {
     let hash_bytes = hash.to_bytes();
     let type_bytes = entity.entity_type.as_bytes();
     let payload_len = hash_bytes.len() + 2 + type_bytes.len() + entity.data.len();
     let len = checked_record_len(payload_len)?;
     let type_len = checked_u16(type_bytes.len(), "entity_type")?;
-    let mut out = Vec::with_capacity(FRAME_HEADER as usize + payload_len);
+    let mut out = Vec::with_capacity(FRAME_HEADER as usize + payload_len - entity.data.len());
     out.push(RECORD_VERSION);
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(&hash_bytes);
     out.extend_from_slice(&type_len.to_be_bytes());
     out.extend_from_slice(type_bytes);
+    Ok(out)
+}
+
+/// A whole `entities.log` put record: [`encode_entity_record_head`] and the body.
+#[cfg(test)]
+pub(crate) fn encode_entity_record(hash: &Hash, entity: &Entity) -> Result<Vec<u8>, JournalError> {
+    let mut out = encode_entity_record_head(hash, entity)?;
     out.extend_from_slice(&entity.data);
     Ok(out)
 }
@@ -541,22 +549,18 @@ fn resync<S: JournalSource + ?Sized, K: Kind>(
 // entities.log
 // ---------------------------------------------------------------------------
 
-/// Where a large body sits in `entities.log`, and what it is. The body itself
-/// is not in memory; `get` reads it from `at`.
-pub(crate) struct LargeEntry {
+/// Where a body sits in `entities.log`, and what it is. The body itself is not
+/// in memory; a `load` reads it from `at`, and re-hashes it.
+pub(crate) struct BodyAt {
     pub header: Header,
     /// File offset of the body's first byte.
     pub at: u64,
 }
 
-/// What `entities.log` replays into.
+/// What `entities.log` replays into: every held entity, as a header and an
+/// offset (step 5 (e): no body is replayed into memory, whatever its size).
 pub(crate) struct EntityMirror<'a> {
-    pub small: &'a MemoryContentStore,
-    pub large: &'a mut HashMap<Hash, LargeEntry>,
-    pub resident_bytes: &'a mut u64,
-    pub large_body_bytes: usize,
-    /// Small bodies replay read that do not hash to their key: not held.
-    pub bodies_not_matching: u64,
+    pub bodies: &'a mut HashMap<Hash, BodyAt>,
 }
 
 /// A put record's fixed fields.
@@ -607,33 +611,26 @@ fn decode_entity_remove(payload: &[u8]) -> Result<Hash, JournalError> {
     Hash::from_bytes(payload).map_err(|e| JournalError::Decode(format!("hash: {e}")))
 }
 
-/// Does `data`, as an entity of `entity_type`, hash to `hash`?
-pub(crate) fn hashes_to(entity_type: &str, data: &[u8], hash: &Hash) -> bool {
-    let Ok(mut hasher) = ContentHasher::new(entity_type, hash.algorithm) else {
-        return false;
-    };
-    hasher.update(data);
-    hasher.finish() == *hash
-}
-
 /// A decoded `entities.log` record.
 pub(crate) enum EntityRecord {
-    Small(Entity),
-    Large(Hash, LargeEntry),
+    Put(Hash, BodyAt),
     Remove(Hash),
-    /// A small body that does not hash to its key: not held (W-B6).
-    NotItsHash(Hash),
-    /// A held hash again, or a version this build does not know.
+    /// A version this build does not know.
     Skip,
 }
 
 impl EntityMirror<'_> {
     fn holds(&self, hash: &Hash) -> bool {
-        self.small.has(hash) || self.large.contains_key(hash)
+        self.bodies.contains_key(hash)
     }
 
-    /// One put record. The prefix (hash, type) is always read; the body only
-    /// if it is small. ⛔ Never reads a large body.
+    /// One put record. The prefix (hash, type) is read; ⛔ the body never is.
+    ///
+    /// ⛔ A later put of a held hash replaces it (W-B6). A store only writes a
+    /// held hash again once the copy it held was quarantined (its bytes did not
+    /// re-hash on a read) or removed, so the later record is the repair;
+    /// keeping the first served the damaged copy again at every boot, and a
+    /// repair could never stick.
     fn decode_put<S: JournalSource + ?Sized>(
         &self,
         r: &mut ChunkReader<'_, S>,
@@ -641,39 +638,16 @@ impl EntityMirror<'_> {
         len: u64,
     ) -> Result<EntityRecord, JournalError> {
         let head = read_put_head(r, payload_start, len)?;
-        let data_len = len - head.body_offset;
-        let large = data_len as usize > self.large_body_bytes;
-        // ⛔ A later put of a held LARGE hash replaces it (W-B6). A store only
-        // writes a held hash again once the copy it held was quarantined (its
-        // bytes did not re-hash on a read) or removed, so the later record is
-        // the repair; keeping the first served the damaged copy again at every
-        // boot, and a repair could never stick.
-        if self.holds(&head.hash) && !(large && self.large.contains_key(&head.hash)) {
-            return Ok(EntityRecord::Skip);
-        }
-        if large {
-            return Ok(EntityRecord::Large(
-                head.hash,
-                LargeEntry {
-                    header: Header {
-                        entity_type: head.entity_type,
-                        size: data_len,
-                    },
-                    at: payload_start + head.body_offset,
+        Ok(EntityRecord::Put(
+            head.hash,
+            BodyAt {
+                header: Header {
+                    entity_type: head.entity_type,
+                    size: len - head.body_offset,
                 },
-            ));
-        }
-        let data = r
-            .bytes(payload_start + head.body_offset, data_len as usize)?
-            .to_vec();
-        if !hashes_to(&head.entity_type, &data, &head.hash) {
-            return Ok(EntityRecord::NotItsHash(head.hash));
-        }
-        Ok(EntityRecord::Small(Entity {
-            entity_type: head.entity_type,
-            data,
-            content_hash: head.hash,
-        }))
+                at: payload_start + head.body_offset,
+            },
+        ))
     }
 }
 
@@ -707,24 +681,11 @@ impl Kind for EntityMirror<'_> {
 
     fn commit(&mut self, record: EntityRecord) {
         match record {
-            EntityRecord::Small(entity) => {
-                *self.resident_bytes += entity.data.len() as u64;
-                let _ = self.small.put(entity);
-            }
-            EntityRecord::Large(hash, entry) => {
-                self.large.insert(hash, entry);
+            EntityRecord::Put(hash, at) => {
+                self.bodies.insert(hash, at);
             }
             EntityRecord::Remove(hash) => {
-                if let Some(h) = self.small.header(&hash) {
-                    self.small.remove(&hash);
-                    *self.resident_bytes -= h.size;
-                } else {
-                    self.large.remove(&hash);
-                }
-            }
-            EntityRecord::NotItsHash(hash) => {
-                self.bodies_not_matching += 1;
-                tracing::error!(hash = %hash, "entities.log: a small body does not hash to its key — not held");
+                self.bodies.remove(&hash);
             }
             EntityRecord::Skip => {}
         }
@@ -773,14 +734,15 @@ impl Kind for EntityMirror<'_> {
     }
 }
 
-/// Walk `entities.log`, building the small-body mirror and the large-body
-/// index. The caller truncates to [`ReplayEnd::truncate_to`] when it is set.
+/// Walk `entities.log`, building the index of what it holds: each entity's
+/// header and its body's offset. The caller truncates to
+/// [`ReplayEnd::truncate_to`] when it is set.
 ///
-/// ⛔ **Never reads a large body** on a clean journal: the file is read through
-/// a bounded window ([`ChunkReader`]); a large record's header is read and its
-/// body skipped, so what a boot holds is the small bodies plus one window,
+/// ⛔ **Never reads a body** on a clean journal, of any size: the file is read
+/// through a bounded window ([`ChunkReader`]); a record's header is read and
+/// its body skipped, so what a boot holds is the index plus one window,
 /// whatever the journal's size (`B-153`). A body is hashed — in windows — only
-/// to validate a record when the journal is damaged.
+/// to validate a record when the journal is damaged, and for the last record.
 ///
 /// Record versions: 1 = entity put, 2 = entity remove. A build from before
 /// remove records skips version 2 as an unknown version, so a rollback reads a
@@ -789,9 +751,7 @@ pub(crate) fn replay_entities<S: JournalSource + ?Sized>(
     source: &S,
     mirror: &mut EntityMirror<'_>,
 ) -> Result<ReplayEnd, JournalError> {
-    let mut end = replay(source, mirror)?;
-    end.damage.bodies_not_matching = mirror.bodies_not_matching;
-    Ok(end)
+    replay(source, mirror)
 }
 
 // ---------------------------------------------------------------------------
@@ -931,47 +891,36 @@ mod tests {
         Entity::new("test/type", entity_ecf::to_ecf(&entity_ecf::text(label))).unwrap()
     }
 
-    /// A body over `line`.
+    /// A body `len` bytes longer than `entity`'s.
     fn large(label: &str, len: usize) -> Entity {
         entity(&format!("{label}{}", "x".repeat(len)))
     }
 
+    /// The size the rows' "large" bodies are built from. No line: replay holds
+    /// a 4-byte body as it holds a 4 KiB one.
     const LINE: usize = 1024;
 
     struct Replayed {
-        small: MemoryContentStore,
-        large: HashMap<Hash, LargeEntry>,
-        resident: u64,
+        bodies: HashMap<Hash, BodyAt>,
         end: ReplayEnd,
     }
 
     impl Replayed {
         fn holds(&self, e: &Entity) -> bool {
-            self.small.has(&e.content_hash) || self.large.contains_key(&e.content_hash)
+            self.bodies.contains_key(&e.content_hash)
         }
     }
 
     fn replay_bytes(bytes: &[u8]) -> Replayed {
-        let small = MemoryContentStore::new();
-        let mut large = HashMap::new();
-        let mut resident = 0u64;
+        let mut bodies = HashMap::new();
         let end = replay_entities(
             bytes,
             &mut EntityMirror {
-                small: &small,
-                large: &mut large,
-                resident_bytes: &mut resident,
-                large_body_bytes: LINE,
-                bodies_not_matching: 0,
+                bodies: &mut bodies,
             },
         )
         .unwrap();
-        Replayed {
-            small,
-            large,
-            resident,
-            end,
-        }
+        Replayed { bodies, end }
     }
 
     fn put(e: &Entity) -> Vec<u8> {
@@ -993,21 +942,74 @@ mod tests {
         ]);
         let r = replay_bytes(&bytes);
         assert!(!r.holds(&a) && r.holds(&b) && r.holds(&big));
-        assert_eq!(
-            r.resident,
-            b.data.len() as u64,
-            "the large body is not resident"
-        );
-        let entry = &r.large[&big.content_hash];
-        assert_eq!(entry.header.size, big.data.len() as u64);
-        let at = entry.at as usize;
-        assert_eq!(
-            &bytes[at..at + big.data.len()],
-            big.data.as_slice(),
-            "its offset is its body"
-        );
+        for e in [&b, &big] {
+            let entry = &r.bodies[&e.content_hash];
+            assert_eq!(entry.header, Header::of(e));
+            let at = entry.at as usize;
+            assert_eq!(
+                &bytes[at..at + e.data.len()],
+                e.data.as_slice(),
+                "its offset is its body, small or large"
+            );
+        }
         assert_eq!(r.end.truncate_to, None);
         assert_eq!(r.end.damage, JournalDamage::default());
+    }
+
+    /// A put record framed by hand from the documented format, never by this
+    /// build's encoder: what every build before step 5 (e) wrote.
+    fn framed_put(e: &Entity) -> Vec<u8> {
+        let hash = e.content_hash.to_bytes();
+        let ty = e.entity_type.as_bytes();
+        let mut out = vec![1u8];
+        out.extend_from_slice(&((hash.len() + 2 + ty.len() + e.data.len()) as u32).to_be_bytes());
+        out.extend_from_slice(&hash);
+        out.extend_from_slice(&(ty.len() as u16).to_be_bytes());
+        out.extend_from_slice(ty);
+        out.extend_from_slice(&e.data);
+        out
+    }
+
+    /// ⛔ **On-disk compatibility** (step 5 (e)): this build writes exactly the
+    /// bytes the build before did — a put's head and its body, written apart so
+    /// the body is never copied, are the hand-framed record — and replays a
+    /// journal framed by hand, small bodies (which that build kept in memory)
+    /// and one over its 64 KiB line alike, as an index of headers and offsets.
+    #[test]
+    fn an_earlier_builds_journal_replays_whole_and_this_build_writes_the_same_bytes() {
+        let (a, b, gone) = (entity("a"), entity("b"), entity("gone"));
+        let big = large("big", 64 * 1024 + 1);
+        for e in [&a, &big] {
+            let mut written = encode_entity_record_head(&e.content_hash, e).unwrap();
+            written.extend_from_slice(&e.data);
+            assert_eq!(written, framed_put(e), "the put record's bytes changed");
+        }
+        let mut remove = vec![2u8];
+        remove.extend_from_slice(&33u32.to_be_bytes());
+        remove.extend_from_slice(&gone.content_hash.to_bytes());
+        assert_eq!(encode_entity_remove(&gone.content_hash), remove);
+
+        let bytes = journal(&[
+            framed_put(&a),
+            framed_put(&gone),
+            framed_put(&big),
+            remove,
+            framed_put(&b),
+        ]);
+        let r = replay_bytes(&bytes);
+        assert_eq!(r.end.damage, JournalDamage::default());
+        assert_eq!(r.end.truncate_to, None);
+        assert!(!r.holds(&gone), "a remove was lost");
+        assert_eq!(r.bodies.len(), 3);
+        for e in [&a, &big, &b] {
+            assert_eq!(
+                served(&r, &bytes, e).as_deref(),
+                Some(e.data.as_slice()),
+                "{} does not read back",
+                e.content_hash
+            );
+            assert_eq!(r.bodies[&e.content_hash].header, Header::of(e));
+        }
     }
 
     /// ⛔ `B-153` H1: one damaged length mid-file loses that record and nothing
@@ -1071,11 +1073,8 @@ mod tests {
         bytes[at + 1..at + 5].copy_from_slice(&(real + 7).to_be_bytes());
         let r = replay_bytes(&bytes);
         assert!(r.holds(&a) && r.holds(&c) && r.holds(&d));
-        assert!(!r.holds(&b));
         assert!(
-            crate::test_suite::ready_now(r.small.load(&b.content_hash))
-                .unwrap()
-                .is_none(),
+            !r.holds(&b),
             "a record with a wrong length was stored under its hash with the wrong body"
         );
         assert_eq!(r.end.truncate_to, None);
@@ -1234,21 +1233,9 @@ mod tests {
         let small = entity("small-after");
         let bytes = journal(&[put(&big), put(&small)]);
         let src = Counting(&bytes, std::cell::Cell::new(0));
-        let s = MemoryContentStore::new();
         let mut l = HashMap::new();
-        let mut res = 0;
-        replay_entities(
-            &src,
-            &mut EntityMirror {
-                small: &s,
-                large: &mut l,
-                resident_bytes: &mut res,
-                large_body_bytes: LINE,
-                bodies_not_matching: 0,
-            },
-        )
-        .unwrap();
-        assert!(s.has(&small.content_hash) && l.contains_key(&big.content_hash));
+        replay_entities(&src, &mut EntityMirror { bodies: &mut l }).unwrap();
+        assert!(l.contains_key(&small.content_hash) && l.contains_key(&big.content_hash));
         assert!(
             src.1.get() <= 2 * REPLAY_WINDOW as u64,
             "replay read {} bytes of a {}-byte journal",
@@ -1270,23 +1257,14 @@ mod tests {
         for b in &mut bytes[n - 8..] {
             *b = 0;
         }
-        let s = MemoryContentStore::new();
         let mut l = HashMap::new();
-        let mut res = 0;
-        replay_entities(
-            &bytes[..],
-            &mut EntityMirror {
-                small: &s,
-                large: &mut l,
-                resident_bytes: &mut res,
-                large_body_bytes: LINE,
-                bodies_not_matching: 0,
-            },
-        )
-        .unwrap();
-        assert!(s.has(&good.content_hash), "the record before is kept");
+        replay_entities(&bytes[..], &mut EntityMirror { bodies: &mut l }).unwrap();
         assert!(
-            !s.has(&victim.content_hash),
+            l.contains_key(&good.content_hash),
+            "the record before is kept"
+        );
+        assert!(
+            !l.contains_key(&victim.content_hash),
             "a body that did not land is never held under the real hash"
         );
     }
@@ -1306,12 +1284,9 @@ mod tests {
         (first, second)
     }
 
-    /// The body `get` would serve for `e` after a replay of `file`.
+    /// The body a `load` would read for `e` after a replay of `file`.
     fn served(r: &Replayed, file: &[u8], e: &Entity) -> Option<Vec<u8>> {
-        if let Some(held) = crate::test_suite::ready_now(r.small.load(&e.content_hash)).unwrap() {
-            return Some(held.data);
-        }
-        r.large.get(&e.content_hash).map(|entry| {
+        r.bodies.get(&e.content_hash).map(|entry| {
             let at = entry.at as usize;
             file[at..at + entry.header.size as usize].to_vec()
         })

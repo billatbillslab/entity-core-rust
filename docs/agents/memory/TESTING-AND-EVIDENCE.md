@@ -28,6 +28,7 @@ lives here). Each is a gate that **passed** while the defect it exists for was l
 | a bare `(status, code)` **match-arm tuple**, and a local `refused(status, code, …)` | `keep`'s two new codes, and a pre-existing `500 ingest_io_error` defined nowhere — `status_code_vocabulary.rs`'s seventh carrier, 2026-10-29 |
 | a `CODE_*` constant **defined in more than one crate**, resolved tree-wide **by name, first match** | QUORUM's own `CODE_INVALID_REQUEST` respelled `"invalid_quorum"` and every gate stayed green, reading relay's `"invalid_request"` instead. Found only by mutating the new per-crate slot gate (companion DRAFT 14 item 47, 2026-11-04); a file's own constant now wins in `codes_at_sites` |
 | a **build lane** that names the crates it compiles, and a crate whose cross-target half no lane named | `entity-local-files`' vocabulary became wasm32-portable (K-12, 2026-11-05) and `make wasm` never built it: a native import planted in `types.rs` left the old lane green. The lane now names the crate; mutation-checked both ways |
+| the store contract suite **called by name**, case by case, in each backend's own test module | a case added to `test_suite.rs` ran on whichever backends someone remembered, and the browser stores ran **none** of it until step 5 (e) (2026-11-19). Now two closed lists every backend runs (`run_content_cases`, `run_index_cases`) and a gate over the file's own `test_*` names: `every_case_is_in_a_list_every_backend_runs`, mutation-checked |
 | a sibling's wire row that drives only a **literal** `deliver_to` | CONTINUATION §3.6a's pattern (`*` in path or operation) live at our seat while go's `deliver_token_names_one_handler_path_operation` PASSED on our parent; the pattern arms are in-process at go, so no wire row measured it at any seat (2026-11-09, G-09a-1; asked of go) |
 
 ⚠ **A widening can silently narrow.** Bounding `rsplit("::")` to the whole remainder rather than
@@ -1051,6 +1052,13 @@ grep the log. **Any instrument you read through a pipe is reporting on the pipe.
 **Provenance:** 2026-10-10, mid-session, while gating the seam-mint fix — the three
 unformatted hunks were already on `dev` and `make lint` had been exiting 1 for them.
 
+**Second shape, 2026-11-19 (step 5 (e)): a mutation harness.** It ran `cargo test … | tail` and scored the
+exit status, and printed *GREEN (row did not see it)* for three rows whose output said `test result: FAILED`.
+Read as written, that is three vacuous rows, and the next step would have been to "fix" correct rows. The browser
+runner adds a third spelling: `wasm-bindgen-test-runner` ends with *"some tests failed"*, not cargo's line.
+**Score a mutation by the result line in the captured output** (`test result: FAILED`, `panicked at`, `some
+tests failed`), and report a compile error as a compile error, never as either colour.
+
 ---
 
 ## A test that can hang is worse than one that fails
@@ -1663,3 +1671,21 @@ behaviour, and rewrite *"[X] through …"* to stand alone. Grep after: ``rg '\[`
 `set_armed`*, so a row that disarmed it to build a control read failed its control the moment the code under test
 listed `"/"` (QUORUM's quorum lookup). Fixed in the double: the parent-prefix arm obeys `set_armed`. **Rule:** every
 failure arm of a double reads the same switch; a control arm that fails is a fixture defect until shown otherwise.
+
+
+## A mutation that makes the old code SPIN cannot be timed out from inside the row (2026-11-19, CAS refusal)
+
+**Symptom:** a row wrapped in `tokio::time::timeout` hangs forever under its mutation instead of failing, because the
+mutated loop never yields (every future it awaits is ready) and the timer never gets polled. **Rule:** score such a
+mutation with an OUTER `timeout N cargo test …` and read exit `124` as the red; build first (`--no-run`) so the
+timeout measures the row, not the compile. ⚠ And read the exit of the command, not of a `| tail` behind it.
+
+## A CONTROL that fails is the fixture, not the fix (2026-11-19, CAS refusal)
+
+**Symptom:** a row driving a chain at the cross-peer depth bound had its control (the put without `expected_hash`,
+which must be refused) answer `200`. **Cause:** `prepare_event` overwrites a context's `cascade_depth` with
+`depth_here() + 1`, so a chain's depth is spent by `CASCADE_DEPTH_LIMIT` writes on it, never by one write carrying a
+large depth. **Rule:** when a control fails, fix the fixture before reading the row; a row with a failed control
+measured nothing. Instance: `core/tree`'s
+`a_put_with_expected_hash_refused_before_the_write_answers_the_refusals_pair`, whose subject is a SAME-STATUS split
+(`409 hash_mismatch` vs `409 cascade_depth_exceeded`) that only the pair sees.

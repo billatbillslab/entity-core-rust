@@ -147,6 +147,8 @@ fn the_scanner_sees_every_production_location_index() {
         "Unhooked",
         // Step 4's double: waiting reads that fail under a prefix.
         "UnreadableUnder",
+        // -K DRAFT 2 §11.1's double: a listing whose second page fails.
+        "FailsPartway",
     ];
     want.sort();
     assert_eq!(seen, want);

@@ -306,8 +306,9 @@ fn ingest_envelope_rejects_both_entity_and_envelope() {
 #[test]
 fn get_serves_a_cold_large_body_and_does_not_read_one_that_will_not_fit() {
     let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    cold.make_all_cold();
     let store: Arc<dyn ContentStore> = cold.clone();
-    let big = entity_store::LARGE_BODY_BYTES * 2;
+    let big = 128 * 1024;
     let handler =
         SystemContentHandler::new(PEER_ID, store.clone()).with_frame_budget(big as u64 + 1024);
     let first = store

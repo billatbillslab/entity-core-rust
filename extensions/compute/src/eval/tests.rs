@@ -3601,7 +3601,16 @@ async fn test_apply_to_store_builtin_alias_roundtrip() {
         &[("path", path_lit), ("value", value_lit)],
     );
 
-    let result = eval_entity(&cs, &li, &apply);
+    // §6.3: `store` refuses an evaluation with no capability.
+    let (included, pid) = test_ctx();
+    let cap = wildcard_test_cap();
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid).with_capability(Some(&cap));
+    let result = evaluate(
+        &apply,
+        &Scope::new(),
+        &mut Budget::default_budget(),
+        &mut ctx,
+    );
     assert!(
         result.is_truthy(),
         "store should return truthy result, got {:?}",

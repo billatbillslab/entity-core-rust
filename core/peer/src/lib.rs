@@ -353,6 +353,31 @@ impl MintedGrantLedger {
     }
 }
 
+/// How often a serving peer sweeps its issuance records (-K DRAFT 2 §3.2).
+const ISSUANCE_SWEEP_INTERVAL_MS: u64 = 10 * 60 * 1000;
+
+/// One -K §3.2 sweep of `shared`'s issuance records; a listing that fails
+/// drops nothing and is retried at the next interval.
+async fn sweep_issuance_records(shared: &PeerShared) {
+    match entity_handler::sweep_expired_issuance_records_async(
+        shared.peer_id.as_str(),
+        shared.content_store.as_ref(),
+        shared.pipeline.as_ref(),
+        &entity_capability::Clocks::now(),
+    )
+    .await
+    {
+        Ok(swept) if swept.dropped > 0 || swept.left > 0 => tracing::info!(
+            dropped = swept.dropped,
+            kept = swept.kept,
+            left = swept.left,
+            "issuance records swept"
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "issuance sweep: the listing failed; nothing dropped"),
+    }
+}
+
 /// Shared state passed to connection tasks (Arc'd).
 pub struct PeerShared {
     pub keypair: IdentityKeypair,
@@ -597,7 +622,8 @@ impl Peer {
 
     /// The IndexedDB write-behind checkpoint handle, present only when the peer
     /// was built with `PeerBuilder::idb()`. Returns `None` for every other
-    /// backend (memory, SQLite, OPFS — those are flush-on-write or ephemeral).
+    /// backend (memory and SQLite are flush-on-write or ephemeral; OPFS is
+    /// write-behind on the same core, and its handle is `OpfsStore::checkpoint`).
     ///
     /// Read `handle.health()` for memory and disk errors; its save waits
     /// (`checkpoint`, `durable_through`) still answer for a write taken outside
@@ -971,8 +997,19 @@ impl Peer {
             self.network_handler.bind(link);
         }
 
-        // Suppress unused variable warning when subscription feature is disabled
-        let _ = shared;
+        // -K DRAFT 2 §3.2: drop the issuance records of roots expired past
+        // `expires_at + S` — at start, then every ten minutes while the peer
+        // serves. The task holds the peer weakly: a dropped peer ends it.
+        {
+            let weak = Arc::downgrade(shared);
+            crate::runtime::spawn(async move {
+                while let Some(shared) = weak.upgrade() {
+                    sweep_issuance_records(&shared).await;
+                    drop(shared);
+                    crate::runtime::sleep_ms(ISSUANCE_SWEEP_INTERVAL_MS).await;
+                }
+            });
+        }
     }
 
     /// Execute a local handler dispatch without going through the wire protocol.
@@ -1726,8 +1763,10 @@ impl PeerBuilder {
     /// Configure OPFS as the storage backend (WASM worker context only).
     ///
     /// Sets content store and location index to OPFS-backed implementations
-    /// that durably journal writes to `entities.log` and `locations.log`
-    /// under the OPFS subdirectory `root`. See `core/store/src/opfs.rs`.
+    /// that journal writes to `entities.log` and `locations.log` under the
+    /// OPFS subdirectory `root`, write-behind on the same core as IndexedDB: a
+    /// dispatched write is kept before it answers, any other once its batch
+    /// lands (`entity_store::scope::commit_now`). See `core/store/src/opfs.rs`.
     ///
     /// `root` is a slash-separated path under the OPFS root; intermediate
     /// directories are created on demand. Use an empty string for the root
@@ -1754,8 +1793,8 @@ impl PeerBuilder {
     ///
     /// Sets content store and location index to IDB-backed implementations: a
     /// sync in-memory mirror (every read) over a **write-behind** durable IDB
-    /// journal. Unlike OPFS (synchronous flush-on-write), IDB writes are batched
-    /// and committed asynchronously, so a write is durable only once its batch
+    /// journal. IDB writes (as OPFS's, on the same core) are batched and
+    /// committed asynchronously, so a write is durable only once its batch
     /// commits. Identity/destructive ops that cannot tolerate the loss of the
     /// last unflushed window MUST `await` the checkpoint handle
     /// ([`Peer::idb_checkpoint`]) before acknowledging. See

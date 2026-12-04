@@ -1,28 +1,45 @@
 //! OPFS-backed ContentStore and LocationIndex for WASM workers.
 //!
-//! Feature-gated behind `wasm-persist`. Mirrors `persist.rs` structurally:
-//! append-only journals on disk, in-memory `BTreeMap` mirrors for reads,
-//! replay on open. The I/O layer is OPFS `FileSystemSyncAccessHandle`
-//! instead of `std::fs::File`.
+//! Feature-gated behind `wasm-persist`. **A medium beneath the shared
+//! write-behind core** ([`write_behind`](crate::write_behind)), as IndexedDB is
+//! (`PLAN-2026-11-18-a` step 5 (e)): the core holds the index, the queue, the
+//! one bounded body cache and every counter; this file holds two append-only
+//! journals and where each body sits in them. The I/O layer is OPFS
+//! `FileSystemSyncAccessHandle`.
 //!
-//! # Why journal + memory mirror — for SMALL bodies
+//! # What is in memory
 //!
-//! - Phase 0c measured 4,800 reads/frame at peak — per-read OPFS I/O is
-//!   unacceptable. Those reads are of small entities, and small bodies (at
-//!   or under [`OpfsOptions::large_body_bytes`], 64 KiB by default) are read
-//!   from memory.
-//! - ⛔ **A large body is not in memory** (`B-153`: the tab held every byte
-//!   ever stored). The store keeps its header and offset; `get` reads it from
-//!   the journal with a positioned synchronous read, so a worker has no cold
-//!   miss and no reader has to change. Boot replays headers only, through a
-//!   bounded window, and never reads a large body.
-//! - SyncAccessHandle's strongest operation is sync append + flush; that
-//!   matches the journal pattern exactly.
+//! The index — every entity's header and its body's offset, every location —
+//! and no body but what the core queues for write or its cache keeps. A `load`
+//! of any other body is one positioned synchronous read of `entities.log`,
+//! re-hashed by the core. Boot replays headers only, through a bounded window,
+//! and reads no body. Until step 5 (e) this store kept every body of 64 KiB or
+//! less in memory (`OpfsOptions::large_body_bytes`), beside a cache and
+//! counters of its own; there is one cache now, and no line.
+//!
+//! # Writes
+//!
+//! Write-behind, as on IndexedDB: a write lands in memory, is queued, and the
+//! core commits what is queued as one batch ([`write_behind::Backend`]). **A
+//! write is saved once [`WriteBehind::durable_through`] says so** — a dispatched
+//! write before it answers (its scope's commit), any other one when the batch
+//! holding it lands (`checkpoint`, `entity_store::scope::commit_now`).
+//!
+//! ⛔ **A batch is atomic against a failure, and prefix-safe against a crash.**
+//! Its records are appended as three runs, each flushed before the next —
+//! entity puts, then location records, then entity removes — and any failure
+//! truncates both journals back to where the batch began, so the core retries
+//! it whole. A crash between two runs leaves a prefix: bodies without the
+//! bindings that name them (harmless: content-addressed), or a remove not yet
+//! written (the entity is still held at the next boot). Never a binding to a
+//! body that is not there. One file per log is the existing format; a commit
+//! marker across both would be a format change, and is not made.
+//!
 //! - Single-writer per file is enforced by OPFS (a second
 //!   `createSyncAccessHandle` on the same file throws). Single-threaded
 //!   WASM workers satisfy this trivially.
 //!
-//! # Record framing
+//! # Record framing (unchanged: every profile written before reads as it is)
 //!
 //! Each record is `[version:u8] [length:u32 big-endian] [payload]`. The
 //! version byte is forward-compat: if we ever change the payload schema,
@@ -36,7 +53,8 @@
 //! whose body hashes to its key) and **truncates nothing**, so one damaged
 //! length no longer deletes every record after it. Counted in
 //! [`OpfsHealth::journal_damage`]. ⛔ And a writer refuses a record over the
-//! record limit rather than framing one replay would reject (H2).
+//! record limit rather than framing one replay would reject (H2): the core asks
+//! before it queues the put (`Backend::refuse`).
 //!
 //! Custom binary, NOT CBOR. CBOR framing adds parse cost for zero benefit
 //! when the writer controls both sides of the wire.
@@ -57,11 +75,11 @@
 //! ```
 //!
 //! Entities are immutable in content-addressed storage, so a `put` of a held
-//! hash writes nothing. `OpfsContentStore::remove` appends a remove record, so
-//! a removed entity stays removed after a restart; its bytes stay in the file
-//! until compaction (not built: `B-153` P4). A build from before remove records
-//! skips version 2 as unknown, so after a rollback a removed entity reads as
-//! held again — which is what a remove meant in that build.
+//! hash writes nothing. A remove appends a remove record, so a removed entity
+//! stays removed after a restart; its bytes stay in the file until compaction
+//! (not built: `B-153` P4). A build from before remove records skips version 2
+//! as unknown, so after a rollback a removed entity reads as held again —
+//! which is what a remove meant in that build.
 //!
 //! ## locations.log payload (record version 1)
 //! ```text
@@ -91,8 +109,8 @@
 #![cfg(all(target_arch = "wasm32", feature = "wasm-persist"))]
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::rc::Rc;
 
 use entity_entity::Entity;
 use entity_hash::Hash;
@@ -106,15 +124,22 @@ use web_sys::{
 
 pub use crate::journal::JournalDamage;
 use crate::journal::{
-    encode_entity_record, encode_entity_remove, encode_location_remove, encode_location_set,
-    hashes_to, replay_entities, replay_locations, EntityMirror, JournalError, JournalSource,
-    LargeEntry,
+    encode_entity_record_head, encode_entity_remove, encode_location_remove, encode_location_set,
+    replay_entities, replay_locations, BodyAt, EntityMirror, JournalError, JournalSource,
 };
 use crate::js_error::js_failure;
-use crate::{
-    CasError, ContentStore, Header, LoadFuture, LocationEntry, LocationIndex, MemoryContentStore,
-    MemoryLocationIndex, StoreError, LARGE_BODY_BYTES,
+use crate::write_behind::{
+    store_parts, BatchView, Bodies, DiskBody, IdbContentStore, IdbError, IdbLocationIndex,
+    LocalFuture, Op, WasmExec,
 };
+pub use crate::write_behind::{FlushHealth, WriteBehind, DEFAULT_CACHE_BYTES};
+use crate::{
+    CasError, ContentStore, Header, LoadFuture, LoadResult, LocationEntry, LocationIndex,
+    MemoryLocationIndex, StoreError,
+};
+
+/// The checkpoint handle of an OPFS store: the shared core's, as on IndexedDB.
+pub type OpfsCheckpoint = WriteBehind;
 
 const FILENAME_ENTITIES: &str = "entities.log";
 const FILENAME_LOCATIONS: &str = "locations.log";
@@ -259,8 +284,10 @@ impl JournalHandle {
         Ok(buf)
     }
 
-    /// Append `bytes` at the current cursor and flush. Updates `self.size`.
-    fn append_and_flush(&mut self, bytes: &[u8]) -> Result<(), OpfsError> {
+    /// Append `bytes` at the current cursor, unflushed. Updates `self.size`.
+    /// A batch appends its records, then [`Self::flush`]es once; a failure
+    /// anywhere is undone by the caller's truncate to where the batch began.
+    fn append(&mut self, bytes: &[u8]) -> Result<(), OpfsError> {
         #[cfg(feature = "testing")]
         testing::append_fault()?;
         let opts = FileSystemReadWriteOptions::new();
@@ -277,25 +304,18 @@ impl JournalHandle {
                 written
             )));
         }
-        let before = self.size;
         self.size += written;
-        // ⛔ A write that did not flush is UNDONE, so a caller that is told it
-        // failed is told the truth (W-B6): a remove answered `false` whose
-        // record was in the file made the entity vanish at the next boot.
-        let flushed = flush_fault().and_then(|()| {
-            self.handle
-                .flush()
-                .map_err(|e| OpfsError::Io(format!("flush: {}", js_failure(&e))))
-        });
-        if let Err(e) = flushed {
-            return match self.truncate(before) {
-                Ok(()) => Err(OpfsError::Io(format!("{e} (the write was undone)"))),
-                Err(undo) => Err(OpfsError::Io(format!(
-                    "{e}, and the write could not be undone ({undo}): it may be found at the next boot"
-                ))),
-            };
-        }
         Ok(())
+    }
+
+    /// Make what was appended durable. ⛔ A batch whose flush failed is UNDONE
+    /// by its caller (W-B6: a write reported failed whose record was in the
+    /// file took effect at the next boot).
+    fn flush(&mut self) -> Result<(), OpfsError> {
+        flush_fault()?;
+        self.handle
+            .flush()
+            .map_err(|e| OpfsError::Io(format!("flush: {}", js_failure(&e))))
     }
 
     /// Fill `buf` from `at`, or fail: a short read is an error, never a
@@ -353,30 +373,37 @@ impl Drop for JournalHandle {
 }
 
 // ---------------------------------------------------------------------------
-// OpfsStore — factory holding both handles
+// OpfsStore — factory holding both halves over one core
 // ---------------------------------------------------------------------------
 
-/// How an [`OpfsStore`] is opened.
+/// How an [`OpfsStore`] is opened: the shared core's two bounds, as
+/// IndexedDB's [`IdbOptions`](crate::idb) has them. There is no size line.
 #[derive(Debug, Clone)]
 pub struct OpfsOptions {
-    /// A body over this many bytes is not held in memory: it is read from the
-    /// journal when asked for. Defaults to [`LARGE_BODY_BYTES`], as on IndexedDB.
-    pub large_body_bytes: usize,
+    /// The body cache's bound, in bytes of `data`: what of the bodies on disk
+    /// stays in memory, of any size. 0 caches nothing.
+    pub cache_bytes: u64,
+    /// The bound on bytes held in memory waiting for the disk
+    /// ([`WriteBehind::set_unsaved_limit`]). `None`, the default: unbounded.
+    pub unsaved_limit_bytes: Option<u64>,
 }
 
 impl Default for OpfsOptions {
     fn default() -> Self {
         Self {
-            large_body_bytes: LARGE_BODY_BYTES,
+            cache_bytes: DEFAULT_CACHE_BYTES,
+            unsaved_limit_bytes: None,
         }
     }
 }
 
-/// Factory that opens both OPFS journal files and exposes the two backing
-/// stores. Mirrors `SqliteStore`'s shape.
+/// Factory that opens both OPFS journal files, replays them, and exposes the
+/// two stores over the shared core plus its checkpoint handle. Mirrors
+/// `IdbStore`'s shape.
 pub struct OpfsStore {
     content_store: OpfsContentStore,
     location_index: OpfsLocationIndex,
+    checkpoint: OpfsCheckpoint,
 }
 
 impl OpfsStore {
@@ -387,29 +414,83 @@ impl OpfsStore {
     /// directories are created if they don't exist.
     ///
     /// Acquires exclusive `SyncAccessHandle`s for both journal files and
-    /// replays them into in-memory mirrors. Async because OPFS handle
-    /// acquisition uses Promises; per-op reads/writes after open are sync.
+    /// replays them into the index. Async because OPFS handle acquisition uses
+    /// Promises; reads and writes after open are sync.
     ///
     /// Multiple `OpfsStore` instances in the same origin must use distinct
     /// `root` paths — `createSyncAccessHandle` is exclusive per file, so two
     /// stores rooted at the same directory will collide on `entities.log`.
+    /// ⚠ The files are released when the store, every checkpoint handle and
+    /// every drain it spawned are gone: checkpoint, and drop the handles,
+    /// before reopening the same root in one worker.
     pub async fn open(root: &str) -> Result<Self, OpfsError> {
         Self::open_with(root, OpfsOptions::default()).await
     }
 
-    /// [`Self::open`] with options (tests set a low large-body line).
+    /// [`Self::open`] with options.
     pub async fn open_with(root: &str, options: OpfsOptions) -> Result<Self, OpfsError> {
         let dir = resolve_directory(root).await?;
-        let entities_handle = JournalHandle::open_in(&dir, FILENAME_ENTITIES).await?;
-        let locations_handle = JournalHandle::open_in(&dir, FILENAME_LOCATIONS).await?;
+        let mut entities = JournalHandle::open_in(&dir, FILENAME_ENTITIES).await?;
+        let mut locations = JournalHandle::open_in(&dir, FILENAME_LOCATIONS).await?;
 
-        let content_store = OpfsContentStore::new(entities_handle, options.large_body_bytes)?;
-        let location_index = OpfsLocationIndex::new(locations_handle)?;
+        let mut found: HashMap<Hash, BodyAt> = HashMap::new();
+        let end = replay_entities(&entities, &mut EntityMirror { bodies: &mut found })?;
+        // ⛔ Only a torn TAIL is cut (`journal.rs`); damage is kept in the file.
+        if let Some(at) = end.truncate_to {
+            entities.truncate(at)?;
+        }
+        let entity_damage = end.damage;
 
+        let memory = MemoryLocationIndex::new();
+        let bytes = locations.read_all()?;
+        let end = replay_locations(bytes.as_slice(), &memory)?;
+        drop(bytes);
+        if let Some(at) = end.truncate_to {
+            locations.truncate(at)?;
+        }
+        let location_damage = end.damage;
+
+        // The index is the core's, the offsets the medium's.
+        let mut bodies = Bodies::new(options.cache_bytes);
+        let mut offsets = HashMap::with_capacity(found.len());
+        for (hash, BodyAt { header, at }) in found {
+            bodies.hold(hash, header);
+            offsets.insert(hash, at);
+        }
+        tracing::info!(
+            held = bodies.headers.len(),
+            held_bytes = bodies.held_bytes,
+            ?entity_damage,
+            ?location_damage,
+            "opfs open"
+        );
+        let backend = Rc::new(OpfsBackend {
+            journals: RefCell::new(Journals {
+                entities,
+                locations,
+                offsets,
+            }),
+        });
+        let checkpoint = WriteBehind::new(backend.clone(), Rc::new(WasmExec), bodies);
+        checkpoint.set_unsaved_limit(options.unsaved_limit_bytes);
+        let (content, index) = store_parts(checkpoint.clone(), memory);
         Ok(Self {
-            content_store,
-            location_index,
+            content_store: OpfsContentStore {
+                inner: content,
+                backend,
+                damage: entity_damage,
+            },
+            location_index: OpfsLocationIndex {
+                inner: index,
+                damage: location_damage,
+            },
+            checkpoint,
         })
+    }
+
+    /// The shared checkpoint handle. Grab this **before** `into_parts()`.
+    pub fn checkpoint(&self) -> OpfsCheckpoint {
+        self.checkpoint.clone()
     }
 
     pub fn content_store(self) -> OpfsContentStore {
@@ -428,39 +509,185 @@ impl OpfsStore {
 }
 
 // ---------------------------------------------------------------------------
-// OpfsContentStore
+// The medium: two journals and where each body sits
 // ---------------------------------------------------------------------------
 
-struct ContentInner {
-    journal: JournalHandle,
-    large: HashMap<Hash, LargeEntry>,
-    /// Bytes of the small bodies held in memory (`entity.data`).
-    resident_bytes: u64,
-    held_large_bytes: u64,
-    disk_reads: u64,
-    disk_read_errors: u64,
-    damage: JournalDamage,
-    records_refused: u64,
-    remove_write_failures: u64,
-    /// Large bodies a read found not to hash to their key: never served, not
-    /// claimed by `has`, removable, and replaced by a put of the true bytes.
-    quarantined: HashSet<Hash>,
+struct Journals {
+    entities: JournalHandle,
+    locations: JournalHandle,
+    /// Where each held body's first byte is in `entities.log`: the medium's
+    /// half of the index (the header is the core's).
+    offsets: HashMap<Hash, u64>,
 }
 
-/// What [`OpfsContentStore`] holds, and where. The Worker arm's half of the
-/// idb store's `FlushHealth` memory fields.
+/// The OPFS journals as the shared core's [`Backend`](crate::write_behind::Backend).
+pub(crate) struct OpfsBackend {
+    journals: RefCell<Journals>,
+}
+
+/// A journal failure as the core reports it: the cause, which names a full
+/// disk (`QuotaExceededError`) when it was one, so a scope's commit is `507`.
+fn medium_error(e: OpfsError) -> IdbError {
+    IdbError::Io(format!("opfs: {e}"))
+}
+
+/// Append `batch` to the journals: puts, then locations, then removes, each run
+/// flushed before the next (module doc). `placed` and `removed` collect what
+/// the offsets gain and lose once the whole batch has landed.
+fn append_batch(
+    j: &mut Journals,
+    batch: &BatchView<'_>,
+    placed: &mut Vec<(Hash, u64)>,
+    removed: &mut Vec<Hash>,
+) -> Result<(), OpfsError> {
+    for (key, op) in batch.entities {
+        let Op::PutBody = op else { continue };
+        let Some(entity) = Hash::from_bytes(key).ok().and_then(|h| batch.body(&h)) else {
+            // Forgotten since it was queued, and a forget queues its delete
+            // over this put; so this is not reached. Never a record without
+            // its body.
+            tracing::warn!("opfs flush: a queued body is gone; not written");
+            continue;
+        };
+        let head = match encode_entity_record_head(&entity.content_hash, entity) {
+            Ok(head) => head,
+            // `Backend::refuse` turned it away before it was queued.
+            Err(e) => {
+                tracing::error!(hash = %entity.content_hash, error = %e, "opfs flush: a queued body has no record; not written");
+                continue;
+            }
+        };
+        j.entities.append(&head)?;
+        placed.push((entity.content_hash, j.entities.size));
+        j.entities.append(&entity.data)?;
+    }
+    if !placed.is_empty() {
+        j.entities.flush()?;
+    }
+
+    let mut bound = false;
+    for (path, op) in batch.locations {
+        let record = match op {
+            Op::Put(hash) => Hash::from_bytes(hash)
+                .map_err(|e| JournalError::Decode(format!("hash: {e}")))
+                .and_then(|h| encode_location_set(path, &h)),
+            Op::Delete => encode_location_remove(path),
+            Op::PutBody => continue,
+        };
+        match record {
+            Ok(record) => {
+                j.locations.append(&record)?;
+                bound = true;
+            }
+            // A path over the journal's u16: the binding stands in memory and
+            // is not journaled. Failing the batch would fail every retry.
+            Err(e) => {
+                tracing::error!(%path, error = %e, "opfs flush: a binding cannot be journaled — it is lost at the next boot");
+            }
+        }
+    }
+    if bound {
+        j.locations.flush()?;
+    }
+
+    // The entity's header record is derived from its put record at replay:
+    // `batch.headers` has nothing to add here.
+    for (key, op) in batch.entities {
+        if !matches!(op, Op::Delete) {
+            continue;
+        }
+        let Ok(hash) = Hash::from_bytes(key) else {
+            continue;
+        };
+        j.entities.append(&encode_entity_remove(&hash))?;
+        removed.push(hash);
+    }
+    if !removed.is_empty() {
+        j.entities.flush()?;
+    }
+    Ok(())
+}
+
+impl crate::write_behind::Backend for OpfsBackend {
+    /// Written whole, synchronously, before this returns: the commit it hands
+    /// back is ready. On a failure both journals are cut back to where the
+    /// batch began — nothing of it is on disk — and the core retries it.
+    fn begin_batch(
+        &self,
+        batch: &BatchView<'_>,
+    ) -> Result<LocalFuture<Result<(), IdbError>>, IdbError> {
+        let mut j = self.journals.borrow_mut();
+        let (entities_at, locations_at) = (j.entities.size, j.locations.size);
+        let (mut placed, mut removed) = (Vec::new(), Vec::new());
+        if let Err(e) = append_batch(&mut j, batch, &mut placed, &mut removed) {
+            let undone = j
+                .entities
+                .truncate(entities_at)
+                .and_then(|()| j.locations.truncate(locations_at));
+            return Err(medium_error(match undone {
+                Ok(()) => OpfsError::Io(format!("{e} (the batch was undone)")),
+                Err(undo) => OpfsError::Io(format!(
+                    "{e}, and the batch could not be undone ({undo}): part of it may be found at the next boot"
+                )),
+            }));
+        }
+        for (hash, at) in placed {
+            j.offsets.insert(hash, at);
+        }
+        for hash in removed {
+            j.offsets.remove(&hash);
+        }
+        Ok(Box::pin(std::future::ready(Ok(()))))
+    }
+
+    /// One positioned synchronous read: ready at once. Re-hashed by the core.
+    fn read(&self, hash: &Hash, header: &Header) -> LocalFuture<Result<DiskBody, IdbError>> {
+        let j = self.journals.borrow();
+        let result = match j.offsets.get(hash) {
+            None => Ok(DiskBody::Absent),
+            Some(&at) => {
+                let mut data = vec![0u8; header.size as usize];
+                match j.entities.read_exact_at(at, &mut data) {
+                    Ok(()) => Ok(DiskBody::Found(Entity {
+                        entity_type: header.entity_type.clone(),
+                        data,
+                        content_hash: *hash,
+                    })),
+                    Err(e) => Err(medium_error(OpfsError::Io(format!(
+                        "{hash} could not be read from entities.log at {at}: {e}"
+                    )))),
+                }
+            }
+        };
+        Box::pin(std::future::ready(result))
+    }
+
+    /// ⛔ `B-153` H2: a record replay would reject is refused, never written —
+    /// over the record limit it was framed with a wrapped length and lost at
+    /// the next boot.
+    /// Each held body's offset, under its hash.
+    fn index_bytes(&self) -> u64 {
+        self.journals.borrow().offsets.len() as u64 * (crate::HASH_WIRE_BYTES + 8)
+    }
+
+    fn refuse(&self, entity: &Entity) -> Option<String> {
+        encode_entity_record_head(&entity.content_hash, entity)
+            .err()
+            .map(|e| format!("opfs entities.log: {e}"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OpfsContentStore / OpfsLocationIndex — the core's two halves, and the journals' figures
+// ---------------------------------------------------------------------------
+
+/// What an OPFS store holds and how its journals are: the shared core's
+/// [`FlushHealth`], field for field what the IndexedDB store reports, and the
+/// journals' own.
 #[derive(Debug, Clone, Default)]
 pub struct OpfsHealth {
-    /// Bytes of entity bodies held in memory: the small ones, every one of them.
-    pub resident_bytes: u64,
-    /// Large entities held, and their bytes: on disk, not in memory.
-    pub held_large_count: usize,
-    pub held_large_bytes: u64,
-    /// Reads of a large body from the journal (each `get` of one is a read).
-    pub disk_reads: u64,
-    /// Of those, the ones that failed: a body the store says it holds and could
-    /// not read. Should be 0; anything else is a damaged journal.
-    pub disk_read_errors: u64,
+    /// The core's figures: what is held, cached, queued, read, refused.
+    pub store: FlushHealth,
     /// Size of `entities.log`, including what has been removed (nothing
     /// compacts it yet).
     pub journal_bytes: u64,
@@ -468,279 +695,70 @@ pub struct OpfsHealth {
     /// stepped over and kept, never truncated (`B-153` H1). **Should be all 0
     /// but `torn_tail_bytes`.**
     pub journal_damage: JournalDamage,
-    /// Puts refused because the record would be over the journal's record limit
-    /// (`B-153` H2): an `Err` to the caller, nothing written. Should be 0.
-    pub records_refused: u64,
-    /// Removes whose remove record could not be written: the entity is kept and
-    /// the remove reported `false` (`B-153` M4). Should be 0.
-    pub remove_write_failures: u64,
-    /// Large bodies quarantined because their bytes did not re-hash on a read
-    /// (W-B6). Should be 0.
-    pub quarantined: usize,
 }
 
+/// `ContentStore` over the shared core, its bodies in `entities.log`.
 pub struct OpfsContentStore {
-    small: MemoryContentStore,
-    inner: Mutex<ContentInner>,
-    large_body_bytes: usize,
+    inner: IdbContentStore,
+    backend: Rc<OpfsBackend>,
+    damage: JournalDamage,
 }
 
 // SAFETY: WASM is single-threaded. The `JsValue` inside `FileSystemSyncAccessHandle`
-// is `!Send + !Sync` to prevent cross-thread access in mixed-target code,
-// but on wasm32-unknown-unknown there is no other thread. The `Mutex` is
-// kept for the trait Send + Sync bound and the API contract (no aliased
-// mutable access); on the single thread, lock contention is impossible.
+// is `!Send + !Sync` to prevent cross-thread access in mixed-target code, but on
+// wasm32-unknown-unknown there is no other thread. As for `IdbContentStore`.
 unsafe impl Send for OpfsContentStore {}
 unsafe impl Sync for OpfsContentStore {}
 
 impl OpfsContentStore {
-    fn new(mut journal: JournalHandle, large_body_bytes: usize) -> Result<Self, OpfsError> {
-        let small = MemoryContentStore::new();
-        let mut large = HashMap::new();
-        let mut resident_bytes = 0u64;
-        let end = replay_entities(
-            &journal,
-            &mut EntityMirror {
-                small: &small,
-                large: &mut large,
-                resident_bytes: &mut resident_bytes,
-                large_body_bytes,
-                bodies_not_matching: 0,
-            },
-        )?;
-        // ⛔ Only a torn TAIL is cut (`journal.rs`); damage is kept in the file.
-        if let Some(at) = end.truncate_to {
-            journal.truncate(at)?;
-        }
-        let held_large_bytes = large.values().map(|e: &LargeEntry| e.header.size).sum();
-        Ok(Self {
-            small,
-            inner: Mutex::new(ContentInner {
-                journal,
-                large,
-                resident_bytes,
-                held_large_bytes,
-                disk_reads: 0,
-                disk_read_errors: 0,
-                damage: end.damage,
-                records_refused: 0,
-                remove_write_failures: 0,
-                quarantined: HashSet::new(),
-            }),
-            large_body_bytes,
-        })
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, ContentInner> {
-        // Single-threaded: a poisoned lock means a panic mid-operation, and the
-        // maps are still consistent with the journal (each op mutates them
-        // only after its append succeeded).
-        self.inner.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
     pub fn health(&self) -> OpfsHealth {
-        let inner = self.lock();
         OpfsHealth {
-            resident_bytes: inner.resident_bytes,
-            held_large_count: inner.large.len(),
-            held_large_bytes: inner.held_large_bytes,
-            disk_reads: inner.disk_reads,
-            disk_read_errors: inner.disk_read_errors,
-            journal_bytes: inner.journal.size,
-            journal_damage: inner.damage.clone(),
-            records_refused: inner.records_refused,
-            remove_write_failures: inner.remove_write_failures,
-            quarantined: inner.quarantined.len(),
+            store: self.inner.flusher.health(),
+            journal_bytes: self.backend.journals.borrow().entities.size,
+            journal_damage: self.damage.clone(),
         }
     }
 
-    /// A held large body, read from the journal and re-hashed. `Ok(None)`: not
-    /// held. **`Err`: held, and could not be produced** — a read that failed, or
-    /// bytes that do not hash to the key, which are quarantined, never deleted
-    /// (W-B6; the IndexedDB store's `read_large`).
-    fn read_large(&self, hash: &Hash) -> Result<Option<Entity>, StoreError> {
-        let mut inner = self.lock();
-        if inner.quarantined.contains(hash) {
-            return Err(not_its_hash(hash));
-        }
-        let Some(entry) = inner.large.get(hash) else {
-            return Ok(None);
-        };
-        let (at, header) = (entry.at, entry.header.clone());
-        let mut data = vec![0u8; header.size as usize];
-        inner.disk_reads += 1;
-        if let Err(e) = inner.journal.read_exact_at(at, &mut data) {
-            inner.disk_read_errors += 1;
-            tracing::error!(
-                hash = %hash,
-                at,
-                size = header.size,
-                error = %e,
-                "opfs: a large body this store holds could not be read from entities.log"
-            );
-            return Err(StoreError::Internal(format!(
-                "storage_error: {hash} could not be read from entities.log: {e}"
-            )));
-        }
-        if !hashes_to(&header.entity_type, &data, hash) {
-            inner.large.remove(hash);
-            inner.held_large_bytes -= header.size;
-            inner.quarantined.insert(*hash);
-            tracing::error!(
-                hash = %hash,
-                at,
-                "opfs: a large body does not hash to its key — quarantined, not deleted; a put of the true bytes replaces it"
-            );
-            return Err(not_its_hash(hash));
-        }
-        Ok(Some(Entity {
-            entity_type: header.entity_type,
-            data,
-            content_hash: *hash,
-        }))
-    }
-}
-
-fn not_its_hash(hash: &Hash) -> StoreError {
-    StoreError::Internal(format!(
-        "storage_error: the stored bytes of {hash} do not match its hash (quarantined; fetching it again replaces them)"
-    ))
-}
-
-/// A journal write that failed, as the store reports it: a full disk is
-/// [`StoreError::Full`] (nothing was written), anything else `Internal`.
-fn write_error(what: &str, e: impl std::fmt::Display) -> StoreError {
-    let message = format!("{what}: {e}");
-    if crate::flush_policy::is_quota_error(&message) {
-        StoreError::Full(message)
-    } else {
-        StoreError::Internal(message)
+    /// The shared checkpoint handle, as [`OpfsStore::checkpoint`].
+    pub fn checkpoint(&self) -> OpfsCheckpoint {
+        self.inner.flusher.clone()
     }
 }
 
 impl ContentStore for OpfsContentStore {
     fn put(&self, entity: Entity) -> Result<Hash, StoreError> {
-        let hash = entity.content_hash;
-        if self.has(&hash) {
-            // Content-addressed: the same hash is the same bytes, already in the
-            // journal. Writing it again would only grow the file (the kernel
-            // re-seeds every core type at every boot).
-            return Ok(hash);
-        }
-        // ⛔ A record replay would reject is refused, never written (`B-153` H2):
-        // over the record limit it was framed with a wrapped length and lost at
-        // the next boot.
-        let record = match encode_entity_record(&hash, &entity) {
-            Ok(r) => r,
-            Err(e) => {
-                self.lock().records_refused += 1;
-                tracing::error!(hash = %hash, size = entity.data.len(), error = %e, "opfs entities.log: put refused");
-                return Err(StoreError::Internal(format!("opfs entities.log: {e}")));
-            }
-        };
-        let mut inner = self.lock();
-        let record_start = inner.journal.size;
-        // The maps move only once the bytes are on disk, so a failed append
-        // leaves nothing in memory that the next boot would not find.
-        inner
-            .journal
-            .append_and_flush(&record)
-            .map_err(|e| write_error("opfs entities.log", e))?;
-        // The true bytes of a quarantined body: the record just written is the
-        // one the next boot holds (a later put of a held large hash wins).
-        inner.quarantined.remove(&hash);
-        let size = entity.data.len() as u64;
-        if entity.data.len() > self.large_body_bytes {
-            let at = record_start + (record.len() - entity.data.len()) as u64;
-            inner.held_large_bytes += size;
-            inner.large.insert(
-                hash,
-                LargeEntry {
-                    header: Header::of(&entity),
-                    at,
-                },
-            );
-        } else {
-            inner.resident_bytes += size;
-            drop(inner);
-            self.small.put(entity)?;
-        }
-        Ok(hash)
-    }
-
-    /// A small body from memory; a large one read from the journal,
-    /// synchronously (OPFS reads are synchronous in a worker), and re-hashed.
-    /// ⛔ `Err` is held-and-unreadable, never absence (W-B6).
-    // The in-memory tier is a `MemoryContentStore`, whose `get_now` is a map
-    // read that neither waits nor fails; a body off memory is read below.
-    fn load<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a> {
-        let result = match self.small.get_now(hash) {
-            Some(e) => Ok(Some(e)),
-            None => self.read_large(hash),
-        };
-        Box::pin(std::future::ready(result))
+        self.inner.put(entity)
     }
 
     fn has(&self, hash: &Hash) -> bool {
-        self.small.has(hash) || self.lock().large.contains_key(hash)
+        self.inner.has(hash)
     }
 
     fn header(&self, hash: &Hash) -> Option<Header> {
-        self.small
-            .header(hash)
-            .or_else(|| self.lock().large.get(hash).map(|e| e.header.clone()))
+        self.inner.header(hash)
     }
 
-    /// Removes the entity and appends a remove record, so it stays removed after
-    /// a restart. The bytes stay in `entities.log` until it is compacted (P4).
-    ///
-    /// ⛔ **A remove whose record did not land removes nothing** (`B-153` M4):
-    /// the entity stays, in memory as on disk, the remove returns `false`, and it
-    /// is counted (`remove_write_failures`). It used to leave memory and return
-    /// `true`, and the entity came back at the next boot — a deleted file
-    /// reappearing.
+    fn load<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a> {
+        self.inner.load(hash)
+    }
+
+    fn load_now(&self, hash: &Hash) -> Option<LoadResult> {
+        self.inner.load_now(hash)
+    }
+
     fn remove(&self, hash: &Hash) -> bool {
-        let mut inner = self.lock();
-        let size = if let Some(h) = self.small.header(hash) {
-            h.size
-        } else if let Some(e) = inner.large.get(hash) {
-            e.header.size
-        } else if inner.quarantined.contains(hash) {
-            0
-        } else {
-            return false;
-        };
-        if let Err(e) = inner.journal.append_and_flush(&encode_entity_remove(hash)) {
-            inner.remove_write_failures += 1;
-            tracing::error!(hash = %hash, error = %e, "opfs entities.log: remove record not written; the entity is kept");
-            return false;
-        }
-        if self.small.remove(hash) {
-            inner.resident_bytes -= size;
-        } else if inner.large.remove(hash).is_some() {
-            inner.held_large_bytes -= size;
-        } else {
-            inner.quarantined.remove(hash);
-        }
-        true
+        self.inner.remove(hash)
     }
 
     fn len(&self) -> usize {
-        self.small.len() + self.lock().large.len()
+        self.inner.len()
     }
 }
 
-// ---------------------------------------------------------------------------
-// OpfsLocationIndex
-// ---------------------------------------------------------------------------
-
+/// `LocationIndex` over the shared core, its bindings in `locations.log`.
 pub struct OpfsLocationIndex {
-    memory: MemoryLocationIndex,
+    inner: IdbLocationIndex,
     damage: JournalDamage,
-    journal: Mutex<RefCell<JournalHandle>>,
-    /// Paths whose last journal write failed, so memory is ahead of disk. A
-    /// same-hash `set` of one of these is written, not skipped: it is the retry.
-    unsynced: Mutex<HashSet<String>>,
 }
 
 // SAFETY: see OpfsContentStore.
@@ -748,168 +766,58 @@ unsafe impl Send for OpfsLocationIndex {}
 unsafe impl Sync for OpfsLocationIndex {}
 
 impl OpfsLocationIndex {
-    fn new(mut journal: JournalHandle) -> Result<Self, OpfsError> {
-        let memory = MemoryLocationIndex::new();
-        let bytes = journal.read_all()?;
-        let end = replay_locations(bytes.as_slice(), &memory)?;
-        drop(bytes);
-        // ⛔ Only a torn TAIL is cut (`journal.rs`); damage is kept in the file.
-        if let Some(at) = end.truncate_to {
-            journal.truncate(at)?;
-        }
-        Ok(Self {
-            memory,
-            damage: end.damage,
-            journal: Mutex::new(RefCell::new(journal)),
-            unsynced: Mutex::new(HashSet::new()),
-        })
-    }
-
     /// What this open's replay of `locations.log` found wrong with it (`B-153`
     /// H1). Damage is stepped over and kept, never truncated.
     pub fn journal_damage(&self) -> JournalDamage {
         self.damage.clone()
     }
-
-    /// The path is bound to `hash` in memory and on disk, so a set of it is a
-    /// no-op. (The kernel re-binds every core type at every boot.)
-    // the storage layer: implements and forwards the synchronous index (step 4's lock is for its consumers)
-    #[allow(clippy::disallowed_methods)]
-    fn already_set(&self, path: &str, hash: &Hash) -> bool {
-        self.memory.get(path).as_ref() == Some(hash)
-            && !self
-                .unsynced
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .contains(path)
-    }
-
-    /// Record whether a journal write for `path` reached the disk.
-    fn note_journal(&self, op: &str, path: &str, result: Result<(), OpfsError>) {
-        let mut unsynced = self.unsynced.lock().unwrap_or_else(|p| p.into_inner());
-        match result {
-            Ok(()) => {
-                unsynced.remove(path);
-            }
-            Err(e) => {
-                unsynced.insert(path.to_string());
-                log_swallowed_journal_failure(op, path, &e);
-            }
-        }
-    }
-
-    fn append_set(&self, path: &str, hash: &Hash) -> Result<(), OpfsError> {
-        let bytes = encode_location_set(path, hash)?;
-        let guard = self
-            .journal
-            .lock()
-            .map_err(|e| OpfsError::Io(format!("locations.log poisoned: {e}")))?;
-        let result = guard.borrow_mut().append_and_flush(&bytes);
-        result
-    }
-
-    fn append_remove(&self, path: &str) -> Result<(), OpfsError> {
-        let bytes = encode_location_remove(path)?;
-        let guard = self
-            .journal
-            .lock()
-            .map_err(|e| OpfsError::Io(format!("locations.log poisoned: {e}")))?;
-        let result = guard.borrow_mut().append_and_flush(&bytes);
-        result
-    }
-}
-
-/// Record a swallowed durable `locations.log` write failure.
-///
-/// The `LocationIndex` trait's `set`/`remove` return `()`/`Option` and
-/// `compare_and_swap`/`compare_and_remove` return `CasError` (closed enum,
-/// spec-pinned to 409 `hash_mismatch` — no I/O variant). None of them can
-/// surface a durable-store write failure as the spec-compliant error
-/// *response* the protocol expects (cf. `ContentStore::put` → `StoreError`).
-/// So the only thing this layer can do is log loudly and continue with the
-/// in-memory mirror ahead of the journal — the binding is lost on restart.
-/// This is a known Rust-side trait-shape gap, not a chosen policy: see
-/// `docs/SPEC-AMBIGUITIES.md` "OPFS LocationIndex durable-write failure is
-/// unreportable". A spec-compliant fix needs a fallible `LocationIndex`
-/// write signature (cross-cutting, cross-impl — Go/Python share the trait).
-fn log_swallowed_journal_failure(op: &str, path: &str, e: &OpfsError) {
-    tracing::error!(
-        op,
-        path = %path,
-        error = %e,
-        "opfs locations.log durable write failed; in-memory index is now \
-         ahead of the journal — this binding will be lost on restart \
-         (LocationIndex write trait cannot return this error; see \
-         docs/SPEC-AMBIGUITIES.md)"
-    );
 }
 
 // the storage layer: implements and forwards the synchronous index (step 4's lock is for its consumers)
 #[allow(clippy::disallowed_methods)]
 impl LocationIndex for OpfsLocationIndex {
     fn set(&self, path: &str, hash: Hash) {
-        if self.already_set(path, &hash) {
-            return;
-        }
-        self.memory.set(path, hash);
-        self.note_journal("set", path, self.append_set(path, &hash));
+        self.inner.set(path, hash)
     }
 
     fn get(&self, path: &str) -> Option<Hash> {
-        self.memory.get(path)
+        self.inner.get(path)
     }
 
     fn has(&self, path: &str) -> bool {
-        self.memory.has(path)
+        self.inner.has(path)
     }
 
     fn remove(&self, path: &str) -> Option<Hash> {
-        let removed = self.memory.remove(path);
-        if removed.is_some() {
-            self.note_journal("remove", path, self.append_remove(path));
-        }
-        removed
+        self.inner.remove(path)
     }
 
     fn list(&self, prefix: &str) -> Vec<LocationEntry> {
-        self.memory.list(prefix)
+        self.inner.list(prefix)
     }
 
     fn len_prefix(&self, prefix: &str) -> usize {
-        self.memory.len_prefix(prefix)
+        self.inner.len_prefix(prefix)
     }
 
     fn compare_and_swap(&self, path: &str, expected: Hash, new_hash: Hash) -> Result<(), CasError> {
-        // Memory CAS first — single-threaded worker means no race window
-        // between check and journal append.
-        let unchanged = expected == new_hash && self.already_set(path, &new_hash);
-        self.memory.compare_and_swap(path, expected, new_hash)?;
-        if !unchanged {
-            self.note_journal("compare_and_swap", path, self.append_set(path, &new_hash));
-        }
-        Ok(())
+        self.inner.compare_and_swap(path, expected, new_hash)
     }
 
     fn compare_and_remove(&self, path: &str, expected: Hash) -> Result<Hash, CasError> {
-        let removed = self.memory.compare_and_remove(path, expected)?;
-        self.note_journal("compare_and_remove", path, self.append_remove(path));
-        Ok(removed)
+        self.inner.compare_and_remove(path, expected)
     }
 
     fn compare_and_create(&self, path: &str, new_hash: Hash) -> Result<(), CasError> {
-        // V7 §3.9 v7.50 CAS-create. Single-threaded worker model — memory
-        // check serializes the create decision; journal append mirrors.
-        self.memory.compare_and_create(path, new_hash)?;
-        self.note_journal("compare_and_create", path, self.append_set(path, &new_hash));
-        Ok(())
+        self.inner.compare_and_create(path, new_hash)
     }
 
     fn lookup<'a>(&'a self, path: &'a str) -> crate::IndexFuture<'a, Option<Hash>> {
-        self.memory.lookup(path)
+        self.inner.lookup(path)
     }
 
     fn probe<'a>(&'a self, path: &'a str) -> crate::IndexFuture<'a, bool> {
-        self.memory.probe(path)
+        self.inner.probe(path)
     }
 
     fn scan<'a>(
@@ -918,7 +826,7 @@ impl LocationIndex for OpfsLocationIndex {
         after: Option<&'a str>,
         limit: usize,
     ) -> crate::IndexFuture<'a, crate::ScanPage> {
-        self.memory.scan(prefix, after, limit)
+        self.inner.scan(prefix, after, limit)
     }
 }
 
@@ -930,6 +838,14 @@ pub mod testing {
     thread_local! {
         static FAIL_APPENDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static FAIL_FLUSHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static FAIL_APPEND_AT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Make the `n`th journal append from now fail, once (`n` ≥ 1; 0 is off):
+    /// a batch that fails partway, after another journal has already taken
+    /// its run.
+    pub fn fail_nth_append(n: u32) {
+        FAIL_APPEND_AT.with(|f| f.set(n));
     }
 
     /// Make every journal flush fail AFTER its write landed, until set back.
@@ -953,7 +869,14 @@ pub mod testing {
     }
 
     pub(super) fn append_fault() -> Result<(), OpfsError> {
-        if FAIL_APPENDS.with(|f| f.get()) {
+        let nth = FAIL_APPEND_AT.with(|f| {
+            let n = f.get();
+            if n > 0 {
+                f.set(n - 1);
+            }
+            n == 1
+        });
+        if nth || FAIL_APPENDS.with(|f| f.get()) {
             return Err(OpfsError::Io(
                 "QuotaExceededError: injected by a test".into(),
             ));

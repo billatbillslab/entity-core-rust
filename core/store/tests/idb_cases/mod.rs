@@ -277,12 +277,15 @@ async fn burst_coalesces_to_last_write() {
 }
 
 // ---------------------------------------------------------------------------
-// Large bodies on disk (`DESIGN-2026-11-15-b`; B-153 P2c-2)
+// Every body on disk, one bounded cache (`DESIGN-2026-11-15-b`; B-153 P2c-2;
+// step 5 (e): no size line)
 // ---------------------------------------------------------------------------
 
 use entity_store::idb::{testing, IdbOptions};
 
-/// A body well over the 64 KiB line, distinct per `fill`.
+/// A 100 KiB body, distinct per `fill`: over the line the build before step
+/// 5 (e) had, so a fixture of what that build wrote holds it without an
+/// inline copy.
 fn large(fill: u8) -> Entity {
     Entity::new(
         "test/large",
@@ -291,11 +294,10 @@ fn large(fill: u8) -> Entity {
     .unwrap()
 }
 
-async fn open_with(name: &str, cache_bytes: u64, line: usize) -> IdbStore {
+async fn open_with(name: &str, cache_bytes: u64) -> IdbStore {
     IdbStore::open_with(
         name,
         IdbOptions {
-            large_body_bytes: line,
             cache_bytes,
             unsaved_limit_bytes: None,
         },
@@ -304,18 +306,21 @@ async fn open_with(name: &str, cache_bytes: u64, line: usize) -> IdbStore {
     .expect("open")
 }
 
-const LINE: usize = entity_store::LARGE_BODY_BYTES;
+/// The line the build before step 5 (e) wrote inline bodies under: what its
+/// profiles carry, for the fixtures that write one. No build has it since.
+const EARLIER_LINE: usize = 64 * 1024;
 const MIB: u64 = 1024 * 1024;
 
-/// After a reopen a large body is held and NOT in memory: `has`/`header`
-/// answer, a sync `get` is counted (and `None` with nothing cached), `load`
-/// reads it from disk, and the next `load` is a cache hit.
+/// ⛔ Step 5 (e): after a reopen **no body is in memory, small or large**:
+/// `has`/`header` answer from the index, `load` reads each from disk, and the
+/// next `load` is a cache hit. A small one was resident from boot, for good,
+/// under the 64 KiB line.
 #[wasm_bindgen_test]
-async fn a_large_body_is_held_on_disk_and_loaded() {
+async fn every_body_is_held_on_disk_and_loaded() {
     let name = db_name("large-held");
     let (s, l) = (entity("small-one"), large(1));
     {
-        let store = open_with(&name, 32 * MIB, LINE).await;
+        let store = open_with(&name, 32 * MIB).await;
         let cp = store.checkpoint();
         let (cs, _li) = store.into_parts();
         cs.put(s.clone()).unwrap();
@@ -323,7 +328,7 @@ async fn a_large_body_is_held_on_disk_and_loaded() {
         cp.checkpoint().await.expect("checkpoint");
     }
 
-    let store = open_with(&name, 32 * MIB, LINE).await;
+    let store = open_with(&name, 32 * MIB).await;
     let report = store.boot_report();
     assert_eq!(
         (report.headers_read, report.headers_built),
@@ -334,45 +339,56 @@ async fn a_large_body_is_held_on_disk_and_loaded() {
     let (cs, _li) = store.into_parts();
 
     let h = cp.health();
-    assert_eq!(h.held_large_count, 1);
-    assert_eq!(
-        h.resident_large_bytes, 0,
-        "no large body in memory after a boot"
-    );
-    assert!(cs.has(&l.content_hash));
+    assert_eq!(h.held_count, 2);
+    assert_eq!(h.resident_bytes, 0, "no body in memory after a boot: {h:?}");
+    assert!(cs.has(&s.content_hash) && cs.has(&l.content_hash));
     assert_eq!(
         cs.header(&l.content_hash).unwrap().size,
         l.data.len() as u64
     );
     assert_eq!(
+        cs.header(&s.content_hash).unwrap().size,
+        s.data.len() as u64
+    );
+    assert_eq!(cp.health().disk_reads, 0, "a header is not a read");
+    assert_eq!(
         cs.load(&s.content_hash).await.unwrap().unwrap().data,
-        s.data,
-        "small: always resident"
+        s.data
+    );
+    assert_eq!(
+        cp.health().disk_reads,
+        1,
+        "the small body was resident from boot"
     );
 
     assert_eq!(
         cs.load(&l.content_hash).await.unwrap().unwrap().data,
         l.data
     );
-    assert_eq!(cp.health().disk_reads, 1);
+    assert_eq!(cp.health().disk_reads, 2);
     assert_eq!(
         cs.load(&l.content_hash).await.unwrap().unwrap().data,
         l.data
+    );
+    assert_eq!(
+        cs.load(&s.content_hash).await.unwrap().unwrap().data,
+        s.data
     );
     let h = cp.health();
     assert_eq!(
         (h.disk_reads, h.cache_hits),
-        (1, 1),
-        "the second load is cached"
+        (2, 2),
+        "the second loads are cached"
     );
 }
 
-/// Until its write is on disk, a large body is the only copy, served from
-/// memory. After the checkpoint it leaves memory (cache 0) and `load` reads it.
+/// Until its write is on disk, a body is the only copy, served from memory.
+/// After the checkpoint it leaves memory (cache 0) and `load` reads it — the
+/// small one as the large one.
 #[wasm_bindgen_test]
-async fn a_queued_large_body_is_served_until_it_is_on_disk() {
+async fn a_queued_body_is_served_until_it_is_on_disk() {
     let name = db_name("large-queued");
-    let store = open_with(&name, 0, LINE).await;
+    let store = open_with(&name, 0).await;
     let cp = store.checkpoint();
     let (cs, _li) = store.into_parts();
     let l = large(2);
@@ -381,10 +397,10 @@ async fn a_queued_large_body_is_served_until_it_is_on_disk() {
         matches!(cs.load(&l.content_hash).await, Ok(Some(_))),
         "queued: the only copy, served"
     );
-    assert!(cp.health().resident_large_bytes > 0);
+    assert!(cp.health().resident_bytes > 0);
     // Pending once: the queued body is the write (it is encoded into the
     // transaction when the batch is written, never held encoded beside it),
-    // plus its header record — type and size, no body, for a large one.
+    // plus its header record — type and size, no body.
     let pending = cp.health().pending_bytes;
     let body = l.data.len() as u64;
     assert!(
@@ -392,17 +408,26 @@ async fn a_queued_large_body_is_served_until_it_is_on_disk() {
         "{pending} pending for a {body}-byte body: a second copy?"
     );
 
+    let s = entity("queued-small");
+    cs.put(s.clone()).unwrap();
+    assert_eq!(
+        cs.load(&s.content_hash).await.unwrap().unwrap().data,
+        s.data,
+        "queued: the only copy, served"
+    );
+
     cp.checkpoint().await.expect("checkpoint");
     assert_eq!(cp.health().pending_bytes, 0);
-    assert_eq!(
-        cp.health().resident_large_bytes,
-        0,
-        "on disk: out of memory"
-    );
+    assert_eq!(cp.health().resident_bytes, 0, "on disk: out of memory");
     assert_eq!(
         cs.load(&l.content_hash).await.unwrap().unwrap().data,
         l.data
     );
+    assert_eq!(
+        cs.load(&s.content_hash).await.unwrap().unwrap().data,
+        s.data
+    );
+    assert_eq!(cp.health().disk_reads, 2, "both read back from disk");
 }
 
 /// Every header gone (damage): the next boot rebuilds them once, and not again.
@@ -411,7 +436,7 @@ async fn an_existing_profile_is_indexed_once() {
     let name = db_name("cutover");
     let (s, l) = (entity("small-cut"), large(3));
     {
-        let store = open_with(&name, 32 * MIB, LINE).await;
+        let store = open_with(&name, 32 * MIB).await;
         let cp = store.checkpoint();
         let (cs, _li) = store.into_parts();
         cs.put(s.clone()).unwrap();
@@ -420,7 +445,7 @@ async fn an_existing_profile_is_indexed_once() {
     }
     testing::clear_index(&name).await.expect("clear index");
 
-    let store = open_with(&name, 32 * MIB, LINE).await;
+    let store = open_with(&name, 32 * MIB).await;
     let report = store.boot_report();
     assert_eq!(
         (report.headers_read, report.headers_built),
@@ -437,7 +462,7 @@ async fn an_existing_profile_is_indexed_once() {
         l.data
     );
 
-    let report = open_with(&name, 32 * MIB, LINE).await.boot_report();
+    let report = open_with(&name, 32 * MIB).await.boot_report();
     assert_eq!(
         (report.headers_read, report.headers_built),
         (2, 0),
@@ -452,7 +477,7 @@ async fn writes_by_a_build_without_the_index_are_reconciled() {
     let name = db_name("rollback-window");
     let (gone, kept, added) = (entity("small-gone"), large(4), large(5));
     {
-        let store = open_with(&name, 32 * MIB, LINE).await;
+        let store = open_with(&name, 32 * MIB).await;
         let cp = store.checkpoint();
         let (cs, _li) = store.into_parts();
         cs.put(gone.clone()).unwrap();
@@ -466,7 +491,7 @@ async fn writes_by_a_build_without_the_index_are_reconciled() {
         .await
         .expect("old delete");
 
-    let store = open_with(&name, 32 * MIB, LINE).await;
+    let store = open_with(&name, 32 * MIB).await;
     let report = store.boot_report();
     assert_eq!(
         (
@@ -490,13 +515,13 @@ async fn writes_by_a_build_without_the_index_are_reconciled() {
     assert_eq!(cs.len(), 2);
 }
 
-/// A removed large body is removed from disk and from the index.
+/// A removed body is removed from disk and from the index.
 #[wasm_bindgen_test]
 async fn a_removed_large_body_stays_removed() {
     let name = db_name("large-removed");
     let l = large(6);
     {
-        let store = open_with(&name, 32 * MIB, LINE).await;
+        let store = open_with(&name, 32 * MIB).await;
         let cp = store.checkpoint();
         let (cs, _li) = store.into_parts();
         cs.put(l.clone()).unwrap();
@@ -505,7 +530,7 @@ async fn a_removed_large_body_stays_removed() {
         assert!(!cs.has(&l.content_hash));
         cp.checkpoint().await.expect("checkpoint");
     }
-    let store = open_with(&name, 32 * MIB, LINE).await;
+    let store = open_with(&name, 32 * MIB).await;
     let report = store.boot_report();
     assert_eq!(
         (report.headers_read, report.orphans_removed),
@@ -517,12 +542,13 @@ async fn a_removed_large_body_stays_removed() {
     assert!(cs.load(&l.content_hash).await.unwrap().is_none());
 }
 
-/// The cache holds no more than its bound, evicting the least recently used.
+/// The cache holds no more than its bound, evicting the least recently used —
+/// the one bound on bodies in memory once they are on disk.
 #[wasm_bindgen_test]
 async fn the_cache_is_bounded() {
     let name = db_name("cache-bound");
     let limit = 150 * 1024;
-    let store = open_with(&name, limit, LINE).await;
+    let store = open_with(&name, limit).await;
     let cp = store.checkpoint();
     let (cs, _li) = store.into_parts();
     let (a, b) = (large(7), large(8));
@@ -546,7 +572,7 @@ async fn the_cache_is_bounded() {
     );
     let h = cp.health();
     assert!(h.cache_bytes <= limit, "{h:?}");
-    assert!(h.resident_large_bytes <= limit, "{h:?}");
+    assert!(h.resident_bytes <= limit, "{h:?}");
 }
 
 /// Gate 5 on the real engine: with a bound on bytes not yet on disk, a put
@@ -559,7 +585,6 @@ async fn the_unsaved_bound_refuses_past_it_and_room_waits_for_the_disk() {
     let store = IdbStore::open_with(
         &name,
         IdbOptions {
-            large_body_bytes: LINE,
             cache_bytes: 0,
             unsaved_limit_bytes: Some(limit),
         },
@@ -601,38 +626,86 @@ async fn the_unsaved_bound_refuses_past_it_and_room_waits_for_the_disk() {
         .expect("room again: a retry writes it");
 }
 
-/// The line is configuration and can move between boots: a body indexed as
-/// large is rebuilt as small (resident, inline) when the line rises over it.
+/// ⛔ **On-disk compatibility** (step 5 (e)): a profile as the build before
+/// wrote it — every small body's header record carrying the body INLINE —
+/// opens with every header read and none rebuilt, and every body reads back,
+/// **from `entities`, never from the inline copy**: a byte flipped in one is
+/// not what `load` answers, and the record is not rewritten (no migration).
 #[wasm_bindgen_test]
-async fn moving_the_line_rebuilds_what_it_moved_over() {
-    let name = db_name("line-moved");
+async fn a_profile_written_with_inline_headers_opens_and_every_body_reads_back() {
+    let name = db_name("inline-headers-profile");
+    let small: Vec<Entity> = (0..3).map(|i| entity(&format!("inline-{i}"))).collect();
     let l = large(9);
+    let all: Vec<Entity> = small.iter().chain([&l]).cloned().collect();
     {
-        let store = open_with(&name, 32 * MIB, LINE).await;
+        let store = open_with(&name, 32 * MIB).await;
         let cp = store.checkpoint();
-        let (cs, _li) = store.into_parts();
-        cs.put(l.clone()).unwrap();
+        let (cs, li) = store.into_parts();
+        for (i, e) in all.iter().enumerate() {
+            cs.put(e.clone()).unwrap();
+            li.set(&path(&format!("inline/{i}")), e.content_hash);
+        }
         cp.checkpoint().await.expect("checkpoint");
     }
-    let store = open_with(&name, 32 * MIB, 4 * LINE).await;
+    for e in &all {
+        assert_eq!(
+            testing::raw_header(&name, &e.content_hash).await.unwrap(),
+            Some(testing::earlier_header_record(e, 0)),
+            "this build writes no inline body"
+        );
+        testing::write_inline_header(&name, e, EARLIER_LINE)
+            .await
+            .unwrap();
+    }
+    testing::flip_header_byte(&name, &small[0].content_hash)
+        .await
+        .unwrap();
+    let rewritten = testing::raw_header(&name, &small[1].content_hash)
+        .await
+        .unwrap();
+    assert_eq!(
+        rewritten,
+        Some(testing::earlier_header_record(&small[1], EARLIER_LINE)),
+        "fixture: the record carries the body inline"
+    );
+
+    let store = open_with(&name, 0).await;
     let report = store.boot_report();
     assert_eq!(
-        (report.headers_read, report.headers_built),
-        (0, 1),
-        "{report:?}"
+        (
+            report.headers_read,
+            report.headers_built,
+            report.orphans_removed
+        ),
+        (4, 0, 0),
+        "every earlier record is usable as it is: {report:?}"
     );
     let cp = store.checkpoint();
-    let (cs, _li) = store.into_parts();
-    let reads = cp.health().disk_reads;
-    assert_eq!(
-        cs.load(&l.content_hash).await.unwrap().unwrap().data,
-        l.data,
-        "small now: resident"
-    );
+    let (cs, li) = store.into_parts();
+    assert_eq!(cp.health().resident_bytes, 0, "no inline body was kept");
+    for (i, e) in all.iter().enumerate() {
+        assert_eq!(li.get(&path(&format!("inline/{i}"))), Some(e.content_hash));
+        assert_eq!(
+            cs.header(&e.content_hash),
+            Some(entity_store::Header::of(e))
+        );
+        assert_eq!(
+            cs.load(&e.content_hash).await.unwrap().as_ref(),
+            Some(e),
+            "body {i} reads back whole"
+        );
+    }
     assert_eq!(
         cp.health().disk_reads,
-        reads,
-        "served from memory, not read from disk"
+        all.len() as u64,
+        "every body was read from `entities`, none from its inline copy"
+    );
+    assert_eq!(
+        testing::raw_header(&name, &small[1].content_hash)
+            .await
+            .unwrap(),
+        rewritten,
+        "nothing migrated the record"
     );
 }
 
@@ -673,7 +746,6 @@ async fn a_failing_repair_write_at_boot_does_not_fail_the_open() {
         let store = IdbStore::open_with(
             &name,
             IdbOptions {
-                large_body_bytes: LINE,
                 cache_bytes: 0,
                 unsaved_limit_bytes: None,
             },
@@ -687,9 +759,9 @@ async fn a_failing_repair_write_at_boot_does_not_fail_the_open() {
         let cp = store.checkpoint();
         let (cs, _li) = store.into_parts();
         assert_eq!(
-            cp.health().held_large_count,
-            1,
-            "the large body stays on disk"
+            (cp.health().held_count, cp.health().resident_bytes),
+            (2, 0),
+            "both bodies stay on disk"
         );
         assert_eq!(
             cs.load(&s.content_hash).await.unwrap().unwrap().data,
@@ -702,7 +774,7 @@ async fn a_failing_repair_write_at_boot_does_not_fail_the_open() {
         cs.put(after.clone()).unwrap();
         cp.checkpoint().await.expect("the session still saves");
     }
-    let store = open_with(&name, 0, LINE).await;
+    let store = open_with(&name, 0).await;
     let report = store.boot_report();
     assert!(!report.repair_failed, "{report:?}");
     assert_eq!(
@@ -734,16 +806,16 @@ impl Drop for HeadersReadFails {
     }
 }
 
-/// ⛔ `B-153` H4: a boot that cannot read the headers still keeps large bodies
-/// on disk — every entity read a batch at a time, a large one held as a header
-/// only — and still writes a header with every entity, so the next boot reads
-/// them all. It used to `getAll` every body into memory.
+/// ⛔ `B-153` H4: a boot that cannot read the headers still keeps the bodies
+/// on disk — every entity read a batch at a time, held as a header only — and
+/// still writes a header with every entity, so the next boot reads them all.
+/// It used to `getAll` every body into memory.
 #[wasm_bindgen_test]
 async fn a_boot_that_cannot_read_the_headers_keeps_large_bodies_on_disk() {
     let name = db_name("headers-unreadable");
     let (s, l) = (entity("no-headers-small"), large(10));
     {
-        let store = open_with(&name, 0, LINE).await;
+        let store = open_with(&name, 0).await;
         let cp = store.checkpoint();
         let (cs, _li) = store.into_parts();
         cs.put(s.clone()).unwrap();
@@ -753,18 +825,15 @@ async fn a_boot_that_cannot_read_the_headers_keeps_large_bodies_on_disk() {
     let after = entity("written-without-reading-the-headers");
     {
         let fail = HeadersReadFails::on();
-        let store = open_with(&name, 0, LINE).await;
+        let store = open_with(&name, 0).await;
         drop(fail);
         assert!(store.boot_report().index_unavailable);
         let cp = store.checkpoint();
         let (cs, _li) = store.into_parts();
         let h = cp.health();
         assert!(h.index_unavailable, "{h:?}");
-        assert_eq!(h.held_large_count, 1, "the large body stays on disk: {h:?}");
-        assert_eq!(
-            h.resident_large_bytes, 0,
-            "a large body was read into memory: {h:?}"
-        );
+        assert_eq!(h.held_count, 2, "{h:?}");
+        assert_eq!(h.resident_bytes, 0, "a body was read into memory: {h:?}");
         assert_eq!(
             cs.load(&l.content_hash).await.unwrap().unwrap().data,
             l.data
@@ -776,7 +845,7 @@ async fn a_boot_that_cannot_read_the_headers_keeps_large_bodies_on_disk() {
         cs.put(after.clone()).unwrap();
         cp.checkpoint().await.expect("the session still saves");
     }
-    let report = open_with(&name, 0, LINE).await.boot_report();
+    let report = open_with(&name, 0).await.boot_report();
     assert!(!report.index_unavailable, "{report:?}");
     assert_eq!(
         (report.headers_read, report.headers_built),
@@ -802,12 +871,12 @@ async fn a_v1_profile_upgrades_to_one_database_and_everything_reads_back() {
         .enumerate()
         .map(|(i, e)| (path(&format!("v1/{i}")), e.content_hash))
         .collect();
-    testing::write_v1_profile(&name, &all, &indexed, &locations, LINE)
+    testing::write_v1_profile(&name, &all, &indexed, &locations, EARLIER_LINE)
         .await
         .expect("a v1 profile");
     assert_eq!(stored_version(&name).await.unwrap(), Some(1));
 
-    let store = open_with(&name, 0, LINE).await;
+    let store = open_with(&name, 0).await;
     let report = store.boot_report();
     assert_eq!(report.carried_from_v1, 4, "{report:?}");
     assert_eq!(
@@ -821,7 +890,11 @@ async fn a_v1_profile_upgrades_to_one_database_and_everything_reads_back() {
     );
     let cp = store.checkpoint();
     let (cs, li) = store.into_parts();
-    assert_eq!(cp.health().held_large_count, 3);
+    assert_eq!(
+        (cp.health().held_count, cp.health().resident_bytes),
+        (6, 0),
+        "every v1 body on disk, the inline ones too"
+    );
     for (e, (p, h)) in all.iter().zip(&locations) {
         assert_eq!(li.get(p), Some(*h));
         assert_eq!(
@@ -837,7 +910,7 @@ async fn a_v1_profile_upgrades_to_one_database_and_everything_reads_back() {
     );
     drop((cs, li, cp));
 
-    let report = open_with(&name, 0, LINE).await.boot_report();
+    let report = open_with(&name, 0).await.boot_report();
     assert_eq!(
         (
             report.headers_read,
@@ -863,7 +936,7 @@ async fn an_upgrade_that_cannot_carry_the_v1_headers_upgrades_without_them() {
         .enumerate()
         .map(|(i, e)| (path(&format!("nc/{i}")), e.content_hash))
         .collect();
-    testing::write_v1_profile(&name, &all, &all, &locations, LINE)
+    testing::write_v1_profile(&name, &all, &all, &locations, EARLIER_LINE)
         .await
         .expect("a v1 profile");
     // Reset before anything can panic: a wasm panic does not unwind, so a
@@ -872,7 +945,6 @@ async fn an_upgrade_that_cannot_carry_the_v1_headers_upgrades_without_them() {
     let opened = IdbStore::open_with(
         &name,
         IdbOptions {
-            large_body_bytes: LINE,
             cache_bytes: 0,
             unsaved_limit_bytes: None,
         },
@@ -1002,7 +1074,7 @@ async fn a_200_mib_v1_profile_upgrades_with_bounded_memory_and_every_file_reads_
             .enumerate()
             .map(|(j, e)| (path(&format!("v1-200/{}", start + j)), e.content_hash))
             .collect();
-        testing::write_v1_profile(&name, &batch, &indexed, &locations, LINE)
+        testing::write_v1_profile(&name, &batch, &indexed, &locations, EARLIER_LINE)
             .await
             .expect("a v1 batch");
         hashes.extend(batch.iter().map(|e| e.content_hash));
@@ -1011,7 +1083,7 @@ async fn a_200_mib_v1_profile_upgrades_with_bounded_memory_and_every_file_reads_
 
     let start = live_heap::in_use();
     live_heap::reset_peak();
-    let store = open_with(&name, 0, LINE).await;
+    let store = open_with(&name, 0).await;
     let upgrade_peak = live_heap::peak() - start;
     let report = store.boot_report();
     assert_eq!(report.carried_from_v1, UNINDEXED_FROM, "{report:?}");
@@ -1019,9 +1091,9 @@ async fn a_200_mib_v1_profile_upgrades_with_bounded_memory_and_every_file_reads_
     let cp = store.checkpoint();
     let (cs, li) = store.into_parts();
     let h = cp.health();
-    assert_eq!(h.held_large_count, FILES, "{h:?}");
+    assert_eq!(h.held_count, FILES, "{h:?}");
     assert_eq!(
-        h.resident_large_bytes, 0,
+        h.resident_bytes, 0,
         "no body in memory after the upgrade: {h:?}"
     );
     let read_start = live_heap::in_use();
@@ -1066,12 +1138,12 @@ async fn an_old_tab_holding_the_v1_database_steps_aside_for_the_upgrade() {
         std::slice::from_ref(&e),
         std::slice::from_ref(&e),
         &[],
-        LINE,
+        EARLIER_LINE,
     )
     .await
     .expect("a v1 profile");
     let held = testing::hold_v1_connection(&name).await.expect("old tab");
-    let store = open_with(&name, 0, LINE).await;
+    let store = open_with(&name, 0).await;
     let (cs, _li) = store.into_parts();
     assert_eq!(
         cs.load(&e.content_hash).await.unwrap().unwrap().data,
@@ -1080,39 +1152,41 @@ async fn an_old_tab_holding_the_v1_database_steps_aside_for_the_upgrade() {
     drop(held);
 }
 
-/// Gate 4's inline half (§11 R2): a flipped byte in a small body's inline copy
-/// is never served under its hash — the boot sees it does not re-hash, serves
-/// the body from `entities`, and rewrites the header.
+/// Gate 4's inline half (§11 R2), re-taken for step 5 (e): a flipped byte in
+/// an inline copy an earlier build wrote is never served under its hash — the
+/// copy is not read at all; the body comes from `entities`, re-hashed.
 #[wasm_bindgen_test]
 async fn an_inline_copy_that_does_not_rehash_is_never_served() {
     let name = db_name("inline-flipped");
     let s = entity("inline-flipped-small");
     {
-        let store = open_with(&name, 0, LINE).await;
+        let store = open_with(&name, 0).await;
         let cp = store.checkpoint();
         let (cs, _li) = store.into_parts();
         cs.put(s.clone()).unwrap();
         cp.checkpoint().await.expect("checkpoint");
     }
+    testing::write_inline_header(&name, &s, EARLIER_LINE)
+        .await
+        .expect("an earlier build's record");
     testing::flip_header_byte(&name, &s.content_hash)
         .await
         .expect("flip");
-    let store = open_with(&name, 0, LINE).await;
+    let store = open_with(&name, 0).await;
     let report = store.boot_report();
     assert_eq!(
-        (report.inline_mismatches, report.headers_built),
-        (1, 1),
+        (report.headers_read, report.headers_built),
+        (1, 0),
         "{report:?}"
     );
+    let cp = store.checkpoint();
     let (cs, _li) = store.into_parts();
     assert_eq!(
         cs.load(&s.content_hash).await.unwrap().unwrap().data,
         s.data,
         "the true bytes"
     );
-    drop(cs);
-    let report = open_with(&name, 0, LINE).await.boot_report();
-    assert_eq!(report.inline_mismatches, 0, "repaired: {report:?}");
+    assert_eq!(cp.health().disk_reads, 1, "read from `entities`");
 }
 
 /// ⛔ A large body the store holds and cannot find on disk is counted, and
@@ -1122,7 +1196,7 @@ async fn an_inline_copy_that_does_not_rehash_is_never_served() {
 async fn a_large_body_missing_from_disk_is_counted_forgotten_and_repaired_by_a_put() {
     let name = db_name("large-missing");
     let l = large(9);
-    let store = open_with(&name, 0, LINE).await;
+    let store = open_with(&name, 0).await;
     let cp = store.checkpoint();
     let (cs, _li) = store.into_parts();
     cs.put(l.clone()).unwrap();
@@ -1153,7 +1227,7 @@ async fn a_record_that_does_not_decode_is_quarantined_and_remove_deletes_it() {
     let name = db_name("undecodable");
     let s = entity("undecodable-small");
     {
-        let store = open_with(&name, 0, LINE).await;
+        let store = open_with(&name, 0).await;
         let cp = store.checkpoint();
         let (cs, _li) = store.into_parts();
         cs.put(s.clone()).unwrap();
@@ -1164,7 +1238,7 @@ async fn a_record_that_does_not_decode_is_quarantined_and_remove_deletes_it() {
         .unwrap();
     testing::clear_index(&name).await.unwrap(); // read from `entities` at boot
 
-    let store = open_with(&name, 0, LINE).await;
+    let store = open_with(&name, 0).await;
     let cp = store.checkpoint();
     let (cs, _li) = store.into_parts();
     assert!(!cs.has(&s.content_hash), "not claimed");
@@ -1193,16 +1267,16 @@ async fn a_record_that_does_not_decode_is_quarantined_and_remove_deletes_it() {
     );
 }
 
-/// Gate 4 on the real engine (`DESIGN-2026-11-16-b` §1): a large body whose
-/// bytes on disk do not re-hash is quarantined — `load` is `Err`, the bytes
-/// stay, `has` is false — and a `put` of the true bytes repairs it. A small one
-/// found so at boot (no header to serve it from) is quarantined the same way.
+/// Gate 4 on the real engine (`DESIGN-2026-11-16-b` §1): a body whose bytes on
+/// disk do not re-hash is quarantined — `load` is `Err`, the bytes stay, `has`
+/// is false — and a `put` of the true bytes repairs it. Since step 5 (e) a
+/// small one is judged the same way, when it is read: a boot reads no body.
 #[wasm_bindgen_test]
 async fn bytes_that_do_not_rehash_are_quarantined_not_deleted_and_a_put_repairs_them() {
     let name = db_name("quarantine");
     let (s, l) = (entity("quarantined-small"), large(30));
     {
-        let store = open_with(&name, 0, LINE).await;
+        let store = open_with(&name, 0).await;
         let cp = store.checkpoint();
         let (cs, _li) = store.into_parts();
         cs.put(s.clone()).unwrap();
@@ -1218,20 +1292,14 @@ async fn bytes_that_do_not_rehash_are_quarantined_not_deleted_and_a_put_repairs_
     testing::clear_index(&name).await.unwrap(); // the small one is read from `entities`
     let bad_large = testing::raw_entity(&name, &l.content_hash).await.unwrap();
 
-    let store = open_with(&name, 0, LINE).await;
+    let store = open_with(&name, 0).await;
     let cp = store.checkpoint();
     let (cs, _li) = store.into_parts();
-    assert!(
-        !cs.has(&s.content_hash),
-        "a small body that does not re-hash is not claimed"
-    );
-    assert!(!matches!(cs.load(&s.content_hash).await, Ok(Some(_))));
-    assert!(
-        cs.has(&l.content_hash),
-        "a large one is not judged until it is read"
-    );
-    assert!(cs.load(&l.content_hash).await.is_err(), "Err, not absence");
-    assert!(!cs.has(&l.content_hash));
+    for e in [&s, &l] {
+        assert!(cs.has(&e.content_hash), "not judged until it is read");
+        assert!(cs.load(&e.content_hash).await.is_err(), "Err, not absence");
+        assert!(!cs.has(&e.content_hash), "quarantined: not claimed");
+    }
     assert_eq!(cp.health().quarantined, 2);
     assert_eq!(
         testing::raw_entity(&name, &l.content_hash).await.unwrap(),
@@ -1252,7 +1320,7 @@ async fn bytes_that_do_not_rehash_are_quarantined_not_deleted_and_a_put_repairs_
         l.data
     );
     drop((cs, cp));
-    let (cs, _li) = open_with(&name, 0, LINE).await.into_parts();
+    let (cs, _li) = open_with(&name, 0).await.into_parts();
     assert_eq!(
         cs.load(&s.content_hash).await.unwrap().unwrap().data,
         s.data,
@@ -1271,7 +1339,7 @@ async fn bytes_that_do_not_rehash_are_quarantined_not_deleted_and_a_put_repairs_
 async fn an_unchanged_write_is_not_queued() {
     let name = db_name("unchanged-write");
     let (s, t) = (entity("unchanged"), entity("changed"));
-    let store = open_with(&name, 0, LINE).await;
+    let store = open_with(&name, 0).await;
     let cp = store.checkpoint();
     let (cs, li) = store.into_parts();
     cs.put(s.clone()).unwrap();
@@ -1294,6 +1362,64 @@ async fn an_unchanged_write_is_not_queued() {
         "a changed write must be queued"
     );
     cp.checkpoint().await.expect("checkpoint");
+}
+
+/// ⭐ Step 6 on IndexedDB: `health().index_bytes` is the index — each
+/// header's hash, size and type, each binding's path and hash — and a boot
+/// that reads the same headers and bindings reports the same number.
+#[wasm_bindgen_test]
+async fn the_index_bytes_are_the_headers_and_bindings_and_a_boot_reports_the_same() {
+    let name = db_name("index-bytes");
+    let (a, b) = (entity("indexed-a"), large(41));
+    let header = |e: &Entity| 33 + 8 + e.entity_type.len() as u64;
+    let want = header(&a) + header(&b) + path("a").len() as u64 + 33;
+    {
+        let store = open_with(&name, 0).await;
+        let cp = store.checkpoint();
+        let (cs, li) = store.into_parts();
+        cs.put(a.clone()).unwrap();
+        cs.put(b.clone()).unwrap();
+        li.set(&path("a"), a.content_hash);
+        cp.checkpoint().await.expect("checkpoint");
+        assert_eq!(cp.health().index_bytes, want);
+    }
+    let store = open_with(&name, 0).await;
+    assert_eq!(
+        store.checkpoint().health().index_bytes,
+        want,
+        "the boot's index"
+    );
+}
+
+/// A database no other case has used: the suite's cases each assume an empty store.
+fn fresh_name() -> String {
+    thread_local! {
+        static NEXT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    let n = NEXT.with(|c| {
+        c.set(c.get() + 1);
+        c.get()
+    });
+    db_name(&format!("suite-{}-{n}", js_sys::Date::now() as u64))
+}
+
+/// ⛔ **The contract suite on IndexedDB** (`PLAN-2026-11-18-a` §0, step 5
+/// (e)): every case of `entity_store::test_suite`'s closed lists, each on a
+/// fresh database — with nothing cached, so a kept body's every read is
+/// IndexedDB's, and with the default cache. A backend is done when it passes
+/// this; until step 5 (e) only Memory and SQLite ran it.
+#[wasm_bindgen_test]
+async fn the_shared_suite_runs_on_indexeddb() {
+    for cache in [0, 32 * MIB] {
+        entity_store::test_suite::run_content_cases(|| async move {
+            open_with(&fresh_name(), cache).await.into_parts().0
+        })
+        .await;
+        entity_store::test_suite::run_index_cases(|| async move {
+            open_with(&fresh_name(), cache).await.into_parts().1
+        })
+        .await;
+    }
 }
 
 /// Open `name` at `version` with the raw factory — what a NEWER build's store

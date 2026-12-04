@@ -1437,6 +1437,8 @@ impl TreeHandler {
                     "hash_mismatch",
                     &format!("expected_hash mismatch at {}: actual {}", path, actual),
                 ),
+                // The pre-write refusal the unconditional remove answers.
+                Err(CasError::Refused(cascade)) => Ok(build_partial_result(*cascade)),
             }
         } else {
             // Store entity
@@ -1613,6 +1615,11 @@ impl TreeHandler {
                             "hash_mismatch",
                             &format!("expected_hash mismatch at {}: actual {}", path, actual),
                         );
+                    }
+                    // ⛔ One refusal, one code: the pre-write refusal the
+                    // write without `expected_hash` answers (not a `409`).
+                    Err(CasError::Refused(cascade)) => {
+                        return Ok(build_partial_result(*cascade));
                     }
                 }
             } else {
@@ -7887,6 +7894,86 @@ mod tests {
         )
     }
 
+    /// ⛔ **One refusal, one code**: a `put` with `expected_hash` refused
+    /// before the write answers the pair the `put` without it answers, `409
+    /// cascade_depth_exceeded`. It answered `409 hash_mismatch` — the same
+    /// status, so only the PAIR sees it. Driven by a chain already at the
+    /// cross-peer bound.
+    #[tokio::test]
+    async fn a_put_with_expected_hash_refused_before_the_write_answers_the_refusals_pair() {
+        let (tree, notifying) = tree_with(
+            Arc::new(MemoryLocationIndex::new()),
+            Arc::new(MemoryContentStore::new()),
+        );
+        let e1 = make_entity("test", "v1");
+        let h1 = tree.put_async(&qp("cas/deep"), e1).await.unwrap().0;
+        // Each write on a chain adds one to its depth: spend the bound.
+        for n in 0..entity_store::CASCADE_DEPTH_LIMIT {
+            let cr = notifying
+                .set_async(
+                    &qp(&format!("cas/spent/{n}")),
+                    h1,
+                    ExecutionContext {
+                        chain_id: Some("spent-chain".into()),
+                        ..ExecutionContext::default()
+                    },
+                )
+                .await;
+            assert!(
+                cr.binding_committed,
+                "control: write {n} on the chain is under the bound"
+            );
+        }
+        let on_chain = |params| {
+            let mut ctx = make_handler_context("put", Some(params), Some(vec![qp("cas/deep")]));
+            ctx.bounds = Some(entity_handler::Bounds {
+                chain_id: Some("spent-chain".into()),
+                ..Default::default()
+            });
+            ctx
+        };
+        let pair = |r: &HandlerResult| {
+            (
+                r.status,
+                entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c),
+            )
+        };
+        let e2 = make_entity("test", "v2");
+        let unconditional = tree
+            .handle(&on_chain(put_params_with_expected(Some(&e2), None)))
+            .await
+            .unwrap();
+        let expected = (
+            409,
+            Some(entity_store::CODE_CASCADE_DEPTH_EXCEEDED.to_string()),
+        );
+        assert_eq!(
+            pair(&unconditional),
+            expected,
+            "control: the unconditional put's refusal"
+        );
+        for (form, entity) in [("put", Some(&e2)), ("remove", None)] {
+            let cas = tree
+                .handle(&on_chain(put_params_with_expected(entity, Some(h1))))
+                .await
+                .unwrap();
+            assert_eq!(
+                pair(&cas),
+                expected,
+                "{form} with expected_hash: not the refusal's pair"
+            );
+        }
+        assert_eq!(
+            tree.load(&qp("cas/deep"))
+                .await
+                .unwrap()
+                .unwrap()
+                .content_hash,
+            h1,
+            "a refused put wrote"
+        );
+    }
+
     /// ⛔ **A dispatched `put` runs every Phase-1 kind through its awaited
     /// form**, in order: keeper, consumer, arrival pass. Driven through the
     /// handler, so the row witnesses the call sites; a pipeline row calling
@@ -8108,6 +8195,44 @@ mod tests {
             error_code(&res)
         };
         (res.status, code)
+    }
+
+    /// ⛔ **A listing whose read fails PARTWAY is `500 storage_error`, never a
+    /// shorter `200`** (-K DRAFT 2 §11.1, §8's listing row). The index answers
+    /// the first page and refuses the second, so a handler that kept the
+    /// entries it had read answers `200` with one child. The control is the
+    /// same index holding one entry: one page, no second read, `200`.
+    #[tokio::test]
+    async fn a_listing_whose_read_fails_partway_is_a_storage_error_not_a_shorter_listing() {
+        for (entries, want) in [
+            (1, (STATUS_OK, String::new())),
+            (
+                2,
+                (
+                    entity_handler::STATUS_INTERNAL_ERROR,
+                    "storage_error".to_string(),
+                ),
+            ),
+        ] {
+            let inner = Arc::new(entity_store::testing::FailsPartway::new());
+            let content = Arc::new(MemoryContentStore::new());
+            for name in ["a", "b"].iter().take(entries) {
+                let h = content.put(make_entity("test/doc", name)).unwrap();
+                inner.set(&qp(&format!("docs/{name}")), h);
+            }
+            let (tree, _) = tree_with(inner, content);
+            for (arm, operation) in [
+                ("get, a listing", "get"),
+                ("snapshot", "snapshot"),
+                ("extract, the prefix", "extract"),
+            ] {
+                assert_eq!(
+                    answer_of(&tree, operation, None, qp("docs/")).await,
+                    want,
+                    "{arm} over {entries} entries"
+                );
+            }
+        }
     }
 
     /// ⛔ Step 4 (A-17f-3): **every read a dispatched `get`, `snapshot` and

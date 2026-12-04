@@ -1,22 +1,37 @@
 //! The store's write-behind core, apart from the database it writes to.
 //!
 //! `DESIGN-2026-11-16-b` §12 step 0: the queue, the sequence numbers, the
-//! checkpoint waiters, the drain pump and its retries, and the large-body
-//! bookkeeping are ordinary Rust over two small traits — [`Backend`] (where a
-//! batch goes, and where a cold body is read from) and [`Exec`] (how a drain is
-//! spawned and a delay is waited out). IndexedDB implements them in
-//! [`idb`](crate::idb); a fault-injecting fake implements them under test, so
-//! every step of a workload can fail natively (the design's gate 1, SQLite's
-//! method) instead of only in a browser.
+//! checkpoint waiters, the drain pump and its retries, the index of what is
+//! held and the one bounded body cache are ordinary Rust over two small traits
+//! — [`Backend`] (where a batch goes, and where a cold body is read from) and
+//! [`Exec`] (how a drain is spawned and a delay is waited out). Two media
+//! implement [`Backend`] — IndexedDB in `idb`, the OPFS journals in `opfs`
+//! (step 5 (e)) — and a fault-injecting fake implements both traits under
+//! test, so every step of a workload can fail natively (the design's gate 1,
+//! SQLite's method) instead of only in a browser.
 //!
 //! ⛔ **No behaviour lives in a backend.** A backend issues what it is given in
 //! one atomic transaction, reports the commit, and reads one body. Coalescing,
 //! ordering, retry, give-up and every counter stay here, so the fake tests the
 //! code a browser runs.
+//!
+//! ⛔ **No size or type line** (`PLAN-2026-11-18-a` step 5 (e), §2 *short of
+//! memory*). Every body is held the same way: its header in the index, its
+//! bytes on the medium, in memory only while queued for write (the only copy)
+//! or while the bounded cache keeps it. A body the cache evicts is read again,
+//! re-hashed, with the same answer. There was a 64 KiB line under which bodies
+//! stayed resident, so that a synchronous `get` could answer them; `get` is
+//! deleted, and with it every reason for the line.
 
-#![cfg(any(all(target_arch = "wasm32", feature = "wasm-idb-persist"), test))]
+#![cfg(any(
+    all(
+        target_arch = "wasm32",
+        any(feature = "wasm-idb-persist", feature = "wasm-persist")
+    ),
+    test
+))]
 // Natively this module is compiled only for its own tests, which do not call
-// the surface `idb.rs` re-exports.
+// the surface `idb.rs` and `opfs.rs` re-export.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 use std::cell::RefCell;
@@ -34,7 +49,7 @@ use thiserror::Error;
 use crate::scope::{self, CommitFuture, Deferred, ScopeId};
 use crate::{
     CasError, ContentStore, Header, LoadFuture, LoadResult, LocationEntry, LocationIndex,
-    MemoryContentStore, MemoryLocationIndex, StoreError, LARGE_BODY_BYTES,
+    MemoryLocationIndex, StoreError,
 };
 
 // ⛔ No debounce (`DESIGN-2026-11-16-b` §1b, §12 step 1). It was 250 ms of
@@ -46,26 +61,29 @@ use crate::{
 /// A future the flusher awaits: single-threaded, so not `Send`.
 pub(crate) type LocalFuture<T> = Pin<Box<dyn Future<Output = T>>>;
 
-/// One batch, as the backend is handed it. [`Self::large_body`] resolves an
-/// [`Op::PutLarge`]: the queued entity, encoded by the backend straight into
+/// One batch, as the backend is handed it. [`Self::body`] resolves an
+/// [`Op::PutBody`]: the queued entity, encoded by the backend straight into
 /// its own buffer.
 pub(crate) struct BatchView<'a> {
     pub entities: &'a BTreeMap<Vec<u8>, Op>,
     pub locations: &'a BTreeMap<String, Op>,
     /// Each entity's header record, keyed as `entities` is: a header is on disk
     /// iff its entity is, because they commit together (`DESIGN-2026-11-16-b` §2).
+    /// A medium that derives the header from the entity's own record (the OPFS
+    /// journal) has nothing to write for it.
+    #[cfg_attr(not(any(test, feature = "wasm-idb-persist")), allow(dead_code))]
     pub headers: &'a BTreeMap<Vec<u8>, Op>,
-    pub large: &'a BTreeMap<Hash, Entity>,
-    /// The scopes this batch commits. A large body one of them put is read
-    /// from its writes where they are, never copied into `large` for the
-    /// batch: that was a second whole copy until the commit (K-51).
+    pub queued: &'a BTreeMap<Hash, Entity>,
+    /// The scopes this batch commits. A body one of them put is read from its
+    /// writes where they are, never copied into `queued` for the batch: that
+    /// was a second whole copy until the commit (K-51).
     pub(crate) scoped: &'a [Committing],
 }
 
 impl BatchView<'_> {
-    /// The body an [`Op::PutLarge`] for `hash` writes.
-    pub(crate) fn large_body(&self, hash: &Hash) -> Option<&Entity> {
-        self.large.get(hash).or_else(|| {
+    /// The body an [`Op::PutBody`] for `hash` writes.
+    pub(crate) fn body(&self, hash: &Hash) -> Option<&Entity> {
+        self.queued.get(hash).or_else(|| {
             self.scoped
                 .iter()
                 .rev()
@@ -85,8 +103,21 @@ pub(crate) trait Backend {
         &self,
         batch: &BatchView<'_>,
     ) -> Result<LocalFuture<Result<(), IdbError>>, IdbError>;
-    /// Read one body.
-    fn read(&self, hash: &Hash) -> LocalFuture<Result<DiskBody, IdbError>>;
+    /// Read one body: `header` is the index's for it (a medium that stores a
+    /// body without its type, as the OPFS journal's offset does, reads it there).
+    fn read(&self, hash: &Hash, header: &Header) -> LocalFuture<Result<DiskBody, IdbError>>;
+    /// Why this medium cannot hold `entity` at all, if it cannot — a record
+    /// over the OPFS journal's limit (`B-153` H2). Asked before a put is
+    /// queued: a batch that could never be written would fail every retry,
+    /// and every write queued behind it.
+    fn refuse(&self, _entity: &Entity) -> Option<String> {
+        None
+    }
+    /// The bytes of the medium's own half of the index, if it keeps one in
+    /// memory (OPFS: each body's offset in its journal).
+    fn index_bytes(&self) -> u64 {
+        0
+    }
 }
 
 /// How the write-behind core runs: a spawned drain, and a delay.
@@ -95,12 +126,20 @@ pub(crate) trait Exec {
     fn sleep(&self, ms: u32) -> LocalFuture<()>;
 }
 
-/// ⚠ **Never called since step 5 (d2)**: it fired on a synchronous `get` of a
-/// large body, and `ContentStore::get` is deleted — the compiler is the gate
-/// now. Kept so a caller that installs one still compiles; the size line
-/// (step 5 (e)) deletes it with `FlushHealth::sync_large_gets`.
-pub fn set_sync_large_get_hook(hook: impl Fn(&Header) + 'static) {
-    drop(hook);
+/// `spawn_local` and gloo's global `setTimeout`: a window or a worker. What
+/// both browser media run on.
+#[cfg(target_arch = "wasm32")]
+pub(crate) struct WasmExec;
+
+#[cfg(target_arch = "wasm32")]
+impl Exec for WasmExec {
+    fn spawn(&self, f: LocalFuture<()>) {
+        wasm_bindgen_futures::spawn_local(f);
+    }
+
+    fn sleep(&self, ms: u32) -> LocalFuture<()> {
+        Box::pin(gloo_timers::future::TimeoutFuture::new(ms))
+    }
 }
 
 /// `load`'s future. On wasm `LoadFuture` is not `Send` and this is a box.
@@ -145,6 +184,7 @@ pub enum IdbError {
     Decode(String),
 }
 
+#[cfg(any(test, feature = "wasm-idb-persist"))]
 pub(crate) fn io(e: impl std::fmt::Debug) -> IdbError {
     IdbError::Io(format!("{e:?}"))
 }
@@ -172,38 +212,31 @@ pub struct FlushHealth {
     pub consecutive_failures: u32,
     /// The last failure was the storage quota (`flush_policy::is_quota_error`).
     pub quota_exceeded: bool,
-    /// Bytes of entity bodies this store holds in memory: small bodies, large
-    /// ones still queued for write, and the cold-body cache.
+    /// Bytes of entity bodies this store holds in memory: the ones queued for
+    /// write (the only copy until it is on disk) and the cache. **Every other
+    /// body is on disk only** (step 5 (e): there is no size line under which a
+    /// body stays resident).
     pub resident_bytes: u64,
-    /// Of those, the bytes in large bodies (queued + cached). Before the store
-    /// kept large bodies on disk this was every one of them (`B-153`), and it was
-    /// again whenever the header index was unavailable (until H4).
-    pub resident_large_bytes: u64,
-    /// Large entities held, and their bytes: what is on disk and NOT in memory,
-    /// apart from what the cache and the queue hold.
-    pub held_large_count: usize,
-    pub held_large_bytes: u64,
-    /// The cold-body cache: bytes, bound, and how it is doing.
+    /// Entities held, and their bytes: on disk, and in memory only as far as
+    /// the queue and the cache hold them. (They were `held_large_*`, the ones
+    /// over the size line, until step 5 (e) made that every entity.)
+    pub held_count: usize,
+    pub held_bytes: u64,
+    /// The body cache: bytes, bound, and how it is doing. The one bound on
+    /// bodies in memory once they are on disk.
     pub cache_bytes: u64,
     pub cache_limit_bytes: u64,
     pub cache_hits: u64,
     pub cache_evictions: u64,
-    /// `load`s of a large body that went to IndexedDB.
+    /// `load`s that went to the medium: a body neither queued nor cached.
     pub disk_reads: u64,
-    /// ⚠ **Always 0 since step 5 (d2)**: it counted synchronous `get`s of a
-    /// large body, and `ContentStore::get` is deleted. Kept for its readers;
-    /// the size line (step 5 (e)) deletes it.
-    pub sync_large_gets: u64,
-    /// ⚠ Always 0, as [`Self::sync_large_gets`].
-    pub cold_misses: u64,
     /// The headers could not be read at this boot, so every entity was read a
-    /// batch at a time instead. Large bodies are still kept on disk (`B-153`
-    /// H4); headers are still written with every entity, and the next boot
-    /// reads them again.
+    /// batch at a time instead, as a header only (`B-153` H4); headers are
+    /// still written with every entity, and the next boot reads them again.
     pub index_unavailable: bool,
-    /// `load`s of a large body that found it missing, unreadable or corrupt on
-    /// disk. Should be 0. A missing one is forgotten; a corrupt one is
-    /// quarantined (`quarantined`); a failed read is tried again next time.
+    /// `load`s that found a held body missing, unreadable or corrupt on disk.
+    /// Should be 0. A missing one is forgotten; a corrupt one is quarantined
+    /// (`quarantined`); a failed read is tried again next time.
     pub disk_read_errors: u64,
     /// Bodies whose bytes on disk do not re-hash to their key. **Kept, never
     /// deleted** — the bytes may be the only copy — and no longer claimed
@@ -221,10 +254,27 @@ pub struct FlushHealth {
     /// Puts refused at the bound (`storage_full`). Each was an error to its
     /// writer, never a silent drop.
     pub unsaved_refused: u64,
+    /// Puts refused because the medium cannot hold the entity at all (OPFS: a
+    /// record over the journal's limit, `B-153` H2): an `Err` to the caller,
+    /// nothing queued. Should be 0.
+    pub records_refused: u64,
+    /// ⭐ **The bytes the index holds in memory**: every held entity's header
+    /// (its 33-byte hash, its 8-byte size and its type), every binding (its
+    /// path and 33-byte hash), and what the medium keeps beside them (OPFS:
+    /// each body's 8-byte offset under its hash). What is held, not what the
+    /// maps cost the allocator around it. With [`Self::resident_bytes`] (bounded
+    /// by the cache) and [`Self::unsaved_bytes`] (bounded by its limit), the
+    /// third of a browser store's memory — the one that grows with the profile
+    /// and has no bound but this number (`PLAN-2026-11-18-a` step 6, §2 *a very
+    /// large tree*).
+    pub index_bytes: u64,
 }
 
 /// `entities` value: `[type_len:u16 BE][type utf-8][data]`. The key *is* the
-/// 33-byte content hash, so the hash is not repeated in the value.
+/// 33-byte content hash, so the hash is not repeated in the value. A shipped
+/// build encodes straight into the medium's buffer (`entity_value_prefix`);
+/// this whole copy is for the fixtures.
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn encode_entity_value(entity: &Entity) -> Vec<u8> {
     let mut v = entity_value_prefix(entity, entity.data.len());
     v.extend_from_slice(&entity.data);
@@ -232,6 +282,7 @@ pub(crate) fn encode_entity_value(entity: &Entity) -> Vec<u8> {
 }
 
 /// `[type_len:u16 BE][type utf-8]`, with room for `body` more bytes.
+#[cfg(any(test, feature = "wasm-idb-persist"))]
 pub(crate) fn entity_value_prefix(entity: &Entity, body: usize) -> Vec<u8> {
     let type_bytes = entity.entity_type.as_bytes();
     let mut v = Vec::with_capacity(2 + type_bytes.len() + body);
@@ -241,6 +292,7 @@ pub(crate) fn entity_value_prefix(entity: &Entity, body: usize) -> Vec<u8> {
 }
 
 /// The inverse of [`encode_entity_value`], keyed by the hash it was stored under.
+#[cfg(any(test, feature = "wasm-idb-persist"))]
 pub(crate) fn decode_entity(key: &[u8], value: &[u8]) -> Result<Entity, IdbError> {
     let content_hash = Hash::from_bytes(key).map_err(|e| IdbError::Decode(format!("hash: {e}")))?;
     if value.len() < 2 {
@@ -265,19 +317,25 @@ pub(crate) fn decode_entity(key: &[u8], value: &[u8]) -> Result<Entity, IdbError
 
 /// `headers` value, version 1 (the same record the v1 `-index` database held):
 /// `[ver=1:u8][flags:u8][size:u64 BE][type_len:u16 BE][type][body if INLINE]`.
-/// `size` is `data.len()`; `FLAG_INLINE` says the body follows, which it does
-/// exactly when the entity is small, so a boot reads no small body from
-/// `entities`. An unknown version is rebuilt from the entity, never trusted.
+/// `size` is `data.len()`. An unknown version is rebuilt from the entity, never
+/// trusted.
+///
+/// ⛔ **This build writes no `FLAG_INLINE` record** (step 5 (e)): the inline
+/// copy existed so a boot could make small bodies resident, and none is. It
+/// still READS one — every profile written before carries them — and takes its
+/// header, never its body (`idb::reconcile`). A build from before that reads
+/// a record of a small entity with no inline body rebuilds it from `entities`
+/// at its next boot, as it does any record stale for its line.
 pub(crate) const INDEX_RECORD_V1: u8 = 1;
 pub(crate) const FLAG_INLINE: u8 = 1;
 
-pub(crate) fn encode_index_record(entity: &Entity, inline: bool) -> Vec<u8> {
-    let header = Header::of(entity);
-    encode_index_header(&header, inline.then_some(entity.data.as_slice()))
+/// What this build writes for `entity`: its header, never an inline body.
+pub(crate) fn encode_index_record(entity: &Entity) -> Vec<u8> {
+    encode_index_header(&Header::of(entity), None)
 }
 
-/// [`encode_index_record`] from a header, for a large entity whose body was
-/// never read into memory.
+/// An index record from a header, `body` inline when given. Only the fixtures
+/// that write what an earlier build left pass a body.
 pub(crate) fn encode_index_header(header: &Header, body: Option<&[u8]>) -> Vec<u8> {
     let type_bytes = header.entity_type.as_bytes();
     let inline = body.is_some();
@@ -293,10 +351,14 @@ pub(crate) fn encode_index_header(header: &Header, body: Option<&[u8]>) -> Vec<u
 }
 
 // ---------------------------------------------------------------------------
-// Large bodies — on disk, read on demand, a bounded cache
+// Bodies — on disk, read on demand, one bounded cache
 // ---------------------------------------------------------------------------
 
-/// A byte-bounded least-recently-used cache of large bodies.
+/// The body cache's default bound (`DESIGN-2026-11-15-b` §4, a starting value):
+/// what of the bodies on disk stays in memory, of every size.
+pub const DEFAULT_CACHE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// A byte-bounded least-recently-used cache of bodies.
 pub(crate) struct ByteLru {
     pub(crate) limit: u64,
     pub(crate) bytes: u64,
@@ -358,56 +420,57 @@ impl ByteLru {
     }
 }
 
-/// Everything the store knows about its large bodies. In `Inner`, because the
-/// flush that makes a queued body durable is what lets it leave memory.
-pub(crate) struct LargeBodies {
-    /// Above this many bytes of `data` an entity is large — with or without the
-    /// header index (`B-153` H4).
-    pub(crate) line: usize,
-    /// The header of every held large entity.
+/// What one entry of the header index holds: its hash, its size and its type.
+pub(crate) fn header_bytes(header: &Header) -> u64 {
+    HASH_BYTES + 8 + header.entity_type.len() as u64
+}
+
+/// Everything the store knows about the bodies it holds: the index of their
+/// headers, the ones queued for write, and the one bounded cache. In `Inner`,
+/// because the flush that makes a queued body durable is what lets it leave
+/// memory.
+pub(crate) struct Bodies {
+    /// The header of every held entity: the index, and what `has`, `header`
+    /// and `len` answer from without reading a body.
     pub(crate) headers: BTreeMap<Hash, Header>,
     pub(crate) held_bytes: u64,
+    /// What `headers` holds, in bytes ([`header_bytes`]): kept as headers
+    /// come and go, so `health()` costs nothing to ask.
+    pub(crate) header_bytes: u64,
     /// Written, not yet durable: **the only copy**, so it stays until flushed.
     pub(crate) queued: BTreeMap<Hash, Entity>,
     pub(crate) queued_bytes: u64,
     pub(crate) cache: ByteLru,
     pub(crate) cache_hits: u64,
     pub(crate) disk_reads: u64,
-    pub(crate) sync_large_gets: u64,
-    pub(crate) cold_misses: u64,
     pub(crate) disk_read_errors: u64,
     /// Held entities whose stored bytes do not re-hash: not claimed, not
     /// served, not deleted, until a `put` of the true bytes replaces them.
     pub(crate) quarantined: BTreeSet<Hash>,
 }
 
-impl LargeBodies {
-    pub(crate) fn new(line: usize, cache_bytes: u64) -> Self {
+impl Bodies {
+    pub(crate) fn new(cache_bytes: u64) -> Self {
         Self {
-            line,
             headers: BTreeMap::new(),
             held_bytes: 0,
+            header_bytes: 0,
             queued: BTreeMap::new(),
             queued_bytes: 0,
             cache: ByteLru::new(cache_bytes),
             cache_hits: 0,
             disk_reads: 0,
-            sync_large_gets: 0,
-            cold_misses: 0,
             disk_read_errors: 0,
             quarantined: BTreeSet::new(),
         }
     }
 
-    pub(crate) fn is_large(&self, data_len: usize) -> bool {
-        data_len > self.line
-    }
-
-    /// `hash`'s stored bytes do not re-hash: stop claiming it. Its header goes
-    /// (a large one), its bytes stay on disk.
+    /// `hash`'s stored bytes do not re-hash: stop claiming it. Its header goes,
+    /// its bytes stay on disk.
     pub(crate) fn quarantine(&mut self, hash: Hash) {
         if let Some(header) = self.headers.remove(&hash) {
             self.held_bytes -= header.size;
+            self.header_bytes -= header_bytes(&header);
         }
         self.cache.remove(&hash);
         self.quarantined.insert(hash);
@@ -415,8 +478,18 @@ impl LargeBodies {
 
     pub(crate) fn hold(&mut self, hash: Hash, header: Header) {
         self.held_bytes += header.size;
+        self.header_bytes += header_bytes(&header);
         if let Some(old) = self.headers.insert(hash, header) {
             self.held_bytes -= old.size;
+            self.header_bytes -= header_bytes(&old);
+        }
+    }
+
+    /// Keep `entity` queued for write: the only copy until its batch commits.
+    pub(crate) fn queue(&mut self, entity: Entity) {
+        self.queued_bytes += entity.data.len() as u64;
+        if let Some(old) = self.queued.insert(entity.content_hash, entity) {
+            self.queued_bytes -= old.data.len() as u64;
         }
     }
 
@@ -426,6 +499,7 @@ impl LargeBodies {
             return false;
         };
         self.held_bytes -= header.size;
+        self.header_bytes -= header_bytes(&header);
         if let Some(e) = self.queued.remove(hash) {
             self.queued_bytes -= e.data.len() as u64;
         }
@@ -454,12 +528,14 @@ impl LargeBodies {
 /// A pending mutation for a single key: either a put (with the encoded value)
 /// or a delete. Coalesced last-write-wins per key.
 pub(crate) enum Op {
+    /// A location's or a header's put: its encoded value.
     Put(Vec<u8>),
-    /// A large body's put. Its bytes are the entity in `LargeBodies::queued`,
-    /// encoded straight into the transaction's buffer when the batch is written:
-    /// an encoded copy beside the queued one was a second whole copy of every
-    /// large body until its flush (`B-153` P3, *encode once*).
-    PutLarge,
+    /// An entity's put. Its bytes are the entity in `Bodies::queued` (or in the
+    /// scope that wrote it), encoded straight into the transaction's buffer
+    /// when the batch is written: an encoded copy beside the queued one was a
+    /// second whole copy of every body until its flush (`B-153` P3, *encode
+    /// once*).
+    PutBody,
     Delete,
 }
 
@@ -481,7 +557,7 @@ pub(crate) struct Pending {
 }
 
 /// What one pending entry costs in memory, beyond its key's own bytes.
-const HASH_BYTES: u64 = 33;
+const HASH_BYTES: u64 = crate::HASH_WIRE_BYTES;
 
 impl Pending {
     fn is_empty(&self) -> bool {
@@ -553,8 +629,8 @@ pub(crate) struct Inner {
     /// Coalesced dirty header records, keyed by hash bytes: one per queued
     /// entity op, taken and committed with it.
     pub(crate) headers: BTreeMap<Vec<u8>, Op>,
-    /// Large bodies: headers, the queued ones, the cache, the counters.
-    pub(crate) large: LargeBodies,
+    /// What is held: the headers, the queued bodies, the cache, the counters.
+    pub(crate) bodies: Bodies,
     /// Coalesced dirty entities, keyed by hash bytes.
     pub(crate) entities: BTreeMap<Vec<u8>, Op>,
     /// Coalesced dirty locations, keyed by path.
@@ -591,24 +667,22 @@ pub(crate) struct Inner {
     /// other retry. (A reopen-on-failure was built and REMOVED the same day: with
     /// it neutered, `make save-full-probe` still recovered.)
     pub(crate) quota_seen: bool,
-    /// Bytes of SMALL entity bodies held in memory (large ones: `large`). Kept
-    /// here because this is the one handle the app already holds
-    /// (`idb_checkpoint`).
-    pub(crate) resident_bytes: u64,
-    /// Of those, in bodies over [`LARGE_BODY_BYTES`]. 0 since `B-153` H4: no
-    /// boot keeps a large body resident any more, with or without the index.
-    pub(crate) resident_large_bytes: u64,
     /// The bound on bytes not yet on disk ([`WriteBehind::set_unsaved_limit`]).
     /// `None`, the default: no bound — memory grows while a disk refuses.
     pub(crate) unsaved_limit: Option<u64>,
     /// Bytes of the batch being committed that are no longer in the queue: the
-    /// small bodies, headers and locations it took. Still in memory until it
-    /// commits (a large body stays in `large.queued` until then, and is counted there).
+    /// headers and locations it took, and its bodies. Still in memory until it
+    /// commits (a body stays in `bodies.queued` until then).
     pub(crate) in_flight_bytes: u64,
+    /// Of those, the bodies': counted in `bodies.queued_bytes` too, so the
+    /// queue's own bytes ([`Self::pending_bytes`]) leave them out.
+    pub(crate) in_flight_body_bytes: u64,
     /// Asynchronous writers waiting for the unsaved bytes to fall under half the bound.
     pub(crate) room_waiters: Vec<oneshot::Sender<Result<(), String>>>,
     /// Puts refused because they would have taken the unsaved bytes past the bound.
     pub(crate) unsaved_refused: u64,
+    /// Puts the medium refused outright ([`Backend::refuse`]).
+    pub(crate) records_refused: u64,
     /// ⛔ **Each open write scope's writes, seen by it alone** (`crate::scope`).
     pub(crate) scoped: HashMap<ScopeId, Pending>,
     /// Scopes whose commit is waiting for the next batch: group commit.
@@ -621,13 +695,13 @@ pub(crate) struct Inner {
     pub(crate) in_flight_entities: BTreeSet<Vec<u8>>,
     /// Bytes of scopes taken for a batch and not yet answered (K-51).
     pub(crate) in_flight_scoped_bytes: u64,
-    /// The memory a committed scope's writes are applied to: the content
-    /// store's small bodies and the location index's map ([`idb_parts`]).
-    pub(crate) mirrors: Option<(Rc<MemoryContentStore>, Rc<MemoryLocationIndex>)>,
+    /// The memory a committed scope's bindings are applied to: the location
+    /// index's map ([`store_parts`]). Its bodies go to `bodies`.
+    pub(crate) mirror: Option<Rc<MemoryLocationIndex>>,
 }
 
 /// The bytes the encoded records in a queue (or a batch taken from it) hold.
-/// A large body's bytes are in `LargeBodies::queued`, counted there.
+/// A body's bytes are in `Bodies::queued`, counted there.
 fn queued_bytes(
     entities: &BTreeMap<Vec<u8>, Op>,
     locations: &BTreeMap<String, Op>,
@@ -635,7 +709,7 @@ fn queued_bytes(
 ) -> u64 {
     let op = |o: &Op| match o {
         Op::Put(v) => v.len() as u64,
-        Op::PutLarge | Op::Delete => 0,
+        Op::PutBody | Op::Delete => 0,
     };
     entities.values().map(op).sum::<u64>()
         + locations.values().map(op).sum::<u64>()
@@ -665,8 +739,13 @@ impl Inner {
         }
     }
 
+    /// The queue's bytes: its records, and the bodies not in the batch in flight.
     fn pending_bytes(&self) -> u64 {
-        queued_bytes(&self.entities, &self.locations, &self.headers) + self.large.queued_bytes
+        queued_bytes(&self.entities, &self.locations, &self.headers)
+            + self
+                .bodies
+                .queued_bytes
+                .saturating_sub(self.in_flight_body_bytes)
     }
 
     /// What is in memory and not yet on disk: the queue, the batch in flight,
@@ -797,6 +876,7 @@ pub struct WriteBehind(pub(crate) Rc<RefCell<Inner>>);
 
 // Re-exported public alias: the checkpoint *handle* callers reach for. Same
 // type as `WriteBehind`; the alias names its role at the SDK/app boundary.
+#[cfg(any(test, feature = "wasm-idb-persist"))]
 pub type IdbCheckpoint = WriteBehind;
 
 // SAFETY: WASM is single-threaded. `Rc`/`RefCell`/`JsValue` are `!Send + !Sync`
@@ -806,13 +886,13 @@ unsafe impl Send for WriteBehind {}
 unsafe impl Sync for WriteBehind {}
 
 impl WriteBehind {
-    pub(crate) fn new(backend: Rc<dyn Backend>, exec: Rc<dyn Exec>, large: LargeBodies) -> Self {
+    pub(crate) fn new(backend: Rc<dyn Backend>, exec: Rc<dyn Exec>, bodies: Bodies) -> Self {
         Self(Rc::new(RefCell::new(Inner {
             backend,
             exec,
             index_unavailable: false,
             headers: BTreeMap::new(),
-            large,
+            bodies,
             entities: BTreeMap::new(),
             locations: BTreeMap::new(),
             location_seq: HashMap::new(),
@@ -825,18 +905,18 @@ impl WriteBehind {
             waiters: Vec::new(),
             consecutive_failures: 0,
             quota_seen: false,
-            resident_bytes: 0,
-            resident_large_bytes: 0,
             unsaved_limit: None,
             in_flight_bytes: 0,
+            in_flight_body_bytes: 0,
             room_waiters: Vec::new(),
             unsaved_refused: 0,
+            records_refused: 0,
             scoped: HashMap::new(),
             committing: Vec::new(),
             in_flight_locations: BTreeMap::new(),
             in_flight_entities: BTreeSet::new(),
             in_flight_scoped_bytes: 0,
-            mirrors: None,
+            mirror: None,
         })))
     }
 
@@ -892,24 +972,25 @@ impl WriteBehind {
             pending_bytes: inner.pending_bytes(),
             consecutive_failures: inner.consecutive_failures,
             quota_exceeded: inner.quota_seen,
-            resident_bytes: inner.resident_bytes + inner.large.in_memory_bytes(),
-            resident_large_bytes: inner.resident_large_bytes + inner.large.in_memory_bytes(),
-            held_large_count: inner.large.headers.len(),
-            held_large_bytes: inner.large.held_bytes,
-            cache_bytes: inner.large.cache.bytes,
-            cache_limit_bytes: inner.large.cache.limit,
-            cache_hits: inner.large.cache_hits,
-            cache_evictions: inner.large.cache.evictions,
-            disk_reads: inner.large.disk_reads,
-            sync_large_gets: inner.large.sync_large_gets,
-            cold_misses: inner.large.cold_misses,
+            resident_bytes: inner.bodies.in_memory_bytes(),
+            held_count: inner.bodies.headers.len(),
+            held_bytes: inner.bodies.held_bytes,
+            cache_bytes: inner.bodies.cache.bytes,
+            cache_limit_bytes: inner.bodies.cache.limit,
+            cache_hits: inner.bodies.cache_hits,
+            cache_evictions: inner.bodies.cache.evictions,
+            disk_reads: inner.bodies.disk_reads,
             index_unavailable: inner.index_unavailable,
-            disk_read_errors: inner.large.disk_read_errors,
-            quarantined: inner.large.quarantined.len(),
+            disk_read_errors: inner.bodies.disk_read_errors,
+            quarantined: inner.bodies.quarantined.len(),
             unsaved_bytes: inner.unsaved_bytes(),
             scoped_bytes: inner.scoped_bytes(),
             unsaved_limit_bytes: inner.unsaved_limit,
             unsaved_refused: inner.unsaved_refused,
+            records_refused: inner.records_refused,
+            index_bytes: inner.bodies.header_bytes
+                + inner.mirror.as_ref().map_or(0, |m| m.index_bytes())
+                + inner.backend.index_bytes(),
         }
     }
 
@@ -982,25 +1063,15 @@ impl WriteBehind {
         }
     }
 
-    /// The content mirror gained (`added`) or lost a body of `size` bytes.
-    fn note_resident(&self, size: usize, added: bool) {
-        let mut inner = self.0.borrow_mut();
-        let delta = if added { size as i64 } else { -(size as i64) };
-        inner.resident_bytes = inner.resident_bytes.saturating_add_signed(delta);
-        if size > LARGE_BODY_BYTES {
-            inner.resident_large_bytes = inner.resident_large_bytes.saturating_add_signed(delta);
-        }
-    }
-
     // --- enqueue side (called from the sync trait impls) ---
 
-    /// `record` is the entity's header record. `op` is [`Op::Put`] or [`Op::PutLarge`].
-    fn enqueue_entity_put(&self, key: Vec<u8>, op: Op, record: Vec<u8>) {
+    /// `record` is the entity's header record; its body is in `Bodies::queued`.
+    fn enqueue_entity_put(&self, key: Vec<u8>, record: Vec<u8>) {
         {
             let mut inner = self.0.borrow_mut();
             inner.seq += 1;
             inner.headers.insert(key.clone(), Op::Put(record));
-            inner.entities.insert(key, op);
+            inner.entities.insert(key, Op::PutBody);
         }
         self.kick_drain();
     }
@@ -1122,7 +1193,17 @@ impl WriteBehind {
                     let locations = std::mem::take(&mut inner.locations);
                     let headers = std::mem::take(&mut inner.headers);
                     let covered = inner.seq;
-                    inner.in_flight_bytes = queued_bytes(&entities, &locations, &headers);
+                    // Its bodies leave the queue's bytes for the batch's.
+                    let bodies = &inner.bodies.queued;
+                    let body_bytes: u64 = entities
+                        .iter()
+                        .filter(|(_, op)| matches!(op, Op::PutBody))
+                        .filter_map(|(k, _)| Hash::from_bytes(k).ok())
+                        .filter_map(|h| bodies.get(&h).map(|e| e.data.len() as u64))
+                        .sum();
+                    inner.in_flight_body_bytes = body_bytes;
+                    inner.in_flight_bytes =
+                        queued_bytes(&entities, &locations, &headers) + body_bytes;
                     inner.in_flight_entities = entities.keys().cloned().collect();
                     inner.in_flight_locations = in_flight_locations(&scoped);
                     Ok((entities, locations, headers, covered, scoped))
@@ -1139,7 +1220,6 @@ impl WriteBehind {
             let shadow = {
                 let inner = self.0.borrow();
                 merge_scoped(
-                    &inner.large,
                     &inner.location_seq,
                     &scoped,
                     &mut entities,
@@ -1163,19 +1243,18 @@ impl WriteBehind {
                         let mut inner = self.0.borrow_mut();
                         // Every scope still to commit stamps a `seq` past these.
                         inner.location_seq.retain(|_, s| *s > covered);
-                        // A large body written in this batch is on disk now, and may
+                        // A body written in this batch is on disk now, and may
                         // leave memory — unless it was written AGAIN during the
                         // transaction, which queued it again: then it waits for that.
                         for (key, op) in &entities {
-                            if matches!(op, Op::Put(_) | Op::PutLarge)
-                                && !inner.entities.contains_key(key)
-                            {
+                            if matches!(op, Op::PutBody) && !inner.entities.contains_key(key) {
                                 if let Ok(hash) = Hash::from_bytes(key) {
-                                    inner.large.flushed(&hash);
+                                    inner.bodies.flushed(&hash);
                                 }
                             }
                         }
                         inner.in_flight_bytes = 0;
+                        inner.in_flight_body_bytes = 0;
                         inner.flushed_seq = inner.flushed_seq.max(covered);
                         inner.note_recovered();
                         inner.resolve_durable();
@@ -1193,6 +1272,7 @@ impl WriteBehind {
                         // Restore taken records, but never clobber a newer write that
                         // landed for the same key during the failed transaction.
                         inner.in_flight_bytes = 0;
+                        inner.in_flight_body_bytes = 0;
                         restore(&mut inner.entities, entities);
                         restore(&mut inner.locations, locations);
                         restore(&mut inner.headers, headers);
@@ -1281,7 +1361,6 @@ impl WriteBehind {
             inner.in_flight_locations = reserved;
             let inner = &*inner;
             merge_scoped(
-                &inner.large,
                 &inner.location_seq,
                 scoped,
                 &mut entities,
@@ -1315,7 +1394,7 @@ impl WriteBehind {
                     if inner.entities.remove(&key).is_some() {
                         inner.headers.remove(&key);
                         if op.is_some() {
-                            inner.large.flushed(hash);
+                            inner.bodies.flushed(hash);
                         }
                     }
                 }
@@ -1348,8 +1427,8 @@ impl WriteBehind {
     }
 
     /// One batch, atomic across entities, locations and headers: issued while the store's
-    /// borrow is held (a large body is encoded straight from the queue or the
-    /// scope that holds it, never copied out), then awaited without it.
+    /// borrow is held (a body is encoded straight from the queue or the scope
+    /// that holds it, never copied out), then awaited without it.
     async fn write_batch(
         &self,
         entities: &BTreeMap<Vec<u8>, Op>,
@@ -1363,7 +1442,7 @@ impl WriteBehind {
                 entities,
                 locations,
                 headers,
-                large: &inner.large.queued,
+                queued: &inner.bodies.queued,
                 scoped,
             })?
         };
@@ -1396,10 +1475,9 @@ fn in_flight_locations(scoped: &[Committing]) -> BTreeMap<String, Option<Hash>> 
 }
 
 /// Put the scopes' writes into a batch's maps, in commit order, recording what
-/// each displaced so [`unmerge_scoped`] can undo it. A large body stays in the
-/// scope's writes; the backend reads it there ([`BatchView::large_body`]).
+/// each displaced so [`unmerge_scoped`] can undo it. A body stays in the
+/// scope's writes; the backend reads it there ([`BatchView::body`]).
 fn merge_scoped(
-    large: &LargeBodies,
     location_seq: &HashMap<String, u64>,
     scoped: &[Committing],
     entities: &mut BTreeMap<Vec<u8>, Op>,
@@ -1411,13 +1489,7 @@ fn merge_scoped(
         for (hash, op) in &c.pending.entities {
             let key = hash.to_bytes().to_vec();
             let (entity_op, header_op) = match op {
-                Some(e) if large.is_large(e.data.len()) => {
-                    (Op::PutLarge, Op::Put(encode_index_record(e, false)))
-                }
-                Some(e) => (
-                    Op::Put(encode_entity_value(e)),
-                    Op::Put(encode_index_record(e, true)),
-                ),
+                Some(e) => (Op::PutBody, Op::Put(encode_index_record(e))),
                 None => (Op::Delete, Op::Delete),
             };
             shadow
@@ -1479,7 +1551,7 @@ impl WriteBehind {
         if scoped.is_empty() {
             return;
         }
-        let Some((small, memory)) = self.0.borrow().mirrors.clone() else {
+        let Some(memory) = self.0.borrow().mirror.clone() else {
             return self.scopes_refused(scoped, "the store has no memory to apply to");
         };
         for c in scoped {
@@ -1489,38 +1561,17 @@ impl WriteBehind {
                     inner.in_flight_scoped_bytes.saturating_sub(c.pending.bytes);
             }
             for (hash, op) in c.pending.entities {
+                let mut inner = self.0.borrow_mut();
                 match op {
                     Some(e) => {
-                        let mut inner = self.0.borrow_mut();
-                        inner.large.quarantined.remove(&hash);
-                        if inner.large.is_large(e.data.len()) {
-                            // On disk now: held, and the scope's copy is the
-                            // cache's — the only one in memory.
-                            inner.large.hold(hash, Header::of(&e));
-                            inner.large.cache.insert(e);
-                        } else {
-                            drop(inner);
-                            let size = e.data.len();
-                            let before = small.len();
-                            // On disk already: a mirror that refuses it is
-                            // a read miss until reload, said (K-53 d).
-                            if let Err(err) = small.put(e) {
-                                tracing::error!(%hash, %err, "idb: a committed write is on disk and not in the memory mirror");
-                            }
-                            if small.len() > before {
-                                self.note_resident(size, true);
-                            }
-                        }
+                        // On disk now: held, and the scope's copy is the
+                        // cache's — the only one in memory, if it keeps it.
+                        inner.bodies.quarantined.remove(&hash);
+                        inner.bodies.hold(hash, Header::of(&e));
+                        inner.bodies.cache.insert(e);
                     }
                     None => {
-                        let size = small.body_len(&hash);
-                        if small.remove(&hash) {
-                            if let Some(n) = size {
-                                self.note_resident(n, false);
-                            }
-                        } else {
-                            self.0.borrow_mut().large.forget(&hash);
-                        }
+                        inner.bodies.forget(&hash);
                     }
                 }
             }
@@ -1679,21 +1730,18 @@ impl<F: Future> Future for SendOnWasm<F> {
     }
 }
 
-/// The two halves of an IndexedDB store over one flusher, its memory shared
-/// with the flusher so a committed scope's writes land in it.
-pub(crate) fn idb_parts(
+/// The two halves of a store over one flusher, the index's memory shared with
+/// the flusher so a committed scope's bindings land in it.
+pub(crate) fn store_parts(
     flusher: WriteBehind,
-    small: MemoryContentStore,
     memory: MemoryLocationIndex,
 ) -> (IdbContentStore, IdbLocationIndex) {
-    let small = Rc::new(small);
     let memory = Rc::new(memory);
-    flusher.0.borrow_mut().mirrors = Some((small.clone(), memory.clone()));
+    flusher.0.borrow_mut().mirror = Some(memory.clone());
     let deferred: Arc<dyn Deferred> = Arc::new(flusher.clone());
     scope::register(&deferred);
     (
         IdbContentStore {
-            small,
             flusher: flusher.clone(),
             deferred: deferred.clone(),
         },
@@ -1718,6 +1766,9 @@ pub(crate) fn restore<K: Ord>(current: &mut BTreeMap<K, Op>, taken: BTreeMap<K, 
 pub(crate) enum DiskBody {
     Found(Entity),
     Absent,
+    /// A record that does not decode (IndexedDB's value format; the journal
+    /// stores a body at an offset, with nothing to decode).
+    #[cfg_attr(not(any(test, feature = "wasm-idb-persist")), allow(dead_code))]
     Corrupt(IdbError),
 }
 
@@ -1725,15 +1776,13 @@ pub(crate) enum DiskBody {
 // IdbContentStore
 // ---------------------------------------------------------------------------
 
-/// `ContentStore` whose small bodies are resident, whose large bodies are read
-/// on demand (`load`), and whose writes go to memory then the shared
-/// write-behind flusher.
+/// `ContentStore` whose index (every header) is in memory, whose bodies are on
+/// the medium and read on demand (`load`) through one bounded cache, and whose
+/// writes are queued for the shared write-behind flusher.
 pub struct IdbContentStore {
-    /// Small bodies, every one: a synchronous `get` of one is always answered.
-    pub(crate) small: Rc<MemoryContentStore>,
-    /// The flusher, which also holds the large bodies' state (`Inner::large`).
+    /// The flusher, which also holds the bodies' state (`Inner::bodies`).
     pub(crate) flusher: WriteBehind,
-    /// The flusher as a scope's participant ([`idb_parts`]).
+    /// The flusher as a scope's participant ([`store_parts`]).
     pub(crate) deferred: Arc<dyn Deferred>,
 }
 
@@ -1744,7 +1793,7 @@ unsafe impl Sync for IdbContentStore {}
 impl IdbContentStore {
     /// Held in COMMITTED state: what every scope but a writing one sees.
     fn held_committed(&self, hash: &Hash) -> bool {
-        self.small.has(hash) || self.flusher.0.borrow().large.headers.contains_key(hash)
+        self.flusher.0.borrow().bodies.headers.contains_key(hash)
     }
 
     /// A held body only the unscoped queue holds, not on disk yet: the `seq`
@@ -1767,6 +1816,16 @@ impl IdbContentStore {
 impl ContentStore for IdbContentStore {
     fn put(&self, entity: Entity) -> Result<Hash, StoreError> {
         let hash = entity.content_hash;
+        // ⛔ What the medium cannot hold is refused here, before anything is
+        // queued: queued, its batch would fail every retry (`B-153` H2).
+        if !self.held_committed(&hash) {
+            let mut inner = self.flusher.0.borrow_mut();
+            if let Some(why) = inner.backend.refuse(&entity) {
+                inner.records_refused += 1;
+                tracing::error!(%hash, size = entity.data.len(), %why, "store: put refused by the medium");
+                return Err(StoreError::Internal(why));
+            }
+        }
         // ⛔ In a scope a write is pending, kept when the scope commits and
         // seen by nobody else before (`crate::scope`).
         if scope::current().is_some() {
@@ -1801,16 +1860,9 @@ impl ContentStore for IdbContentStore {
             return Ok(hash);
         }
         scope::note_unscoped_write();
-        let key = hash.to_bytes();
-        let large = {
+        {
             let mut inner = self.flusher.0.borrow_mut();
-            let large = inner.large.is_large(entity.data.len());
-            let held = if large {
-                inner.large.headers.contains_key(&hash)
-            } else {
-                self.small.has(&hash)
-            };
-            if held {
+            if inner.bodies.headers.contains_key(&hash) {
                 // Content-addressed: the same hash is the same bytes, already
                 // queued or on disk. (The kernel re-seeds every core type at
                 // every boot: ~750 identical writes queued per load.) Nothing
@@ -1818,16 +1870,13 @@ impl ContentStore for IdbContentStore {
                 inner.touch();
                 return Ok(hash);
             }
-            large
-        };
-        let record = encode_index_record(&entity, !large);
-        let value = (!large).then(|| encode_entity_value(&entity));
+        }
+        let record = encode_index_record(&entity);
         {
             let mut inner = self.flusher.0.borrow_mut();
             // The bound (gate 5): refused, never dropped, and refused before
             // anything changes — a refused put leaves the store as it was.
-            let bytes =
-                record.len() as u64 + value.as_ref().map_or(entity.data.len(), Vec::len) as u64;
+            let bytes = record.len() as u64 + entity.data.len() as u64;
             if !inner.admits(bytes) {
                 inner.unsaved_refused += 1;
                 let why = inner.full_message();
@@ -1838,28 +1887,11 @@ impl ContentStore for IdbContentStore {
             }
             // The true bytes of a quarantined entity: written over the bad ones
             // (`EXTENSION-CONTENT` §6.6 — a verified copy replaces them).
-            inner.large.quarantined.remove(&hash);
-            if large {
-                inner.large.hold(hash, Header::of(&entity));
-            }
+            inner.bodies.quarantined.remove(&hash);
+            inner.bodies.hold(hash, Header::of(&entity));
+            inner.bodies.queue(entity);
         }
-        let op = match value {
-            None => {
-                let mut inner = self.flusher.0.borrow_mut();
-                inner.large.queued_bytes += entity.data.len() as u64;
-                inner.large.queued.insert(hash, entity);
-                Op::PutLarge
-            }
-            Some(value) => {
-                let before = self.small.len();
-                self.small.put(entity)?;
-                if self.small.len() > before {
-                    self.flusher.note_resident(value.len(), true);
-                }
-                Op::Put(value)
-            }
-        };
-        self.flusher.enqueue_entity_put(key, op, record);
+        self.flusher.enqueue_entity_put(hash.to_bytes(), record);
         Ok(hash)
     }
 
@@ -1886,41 +1918,49 @@ impl ContentStore for IdbContentStore {
         if let Some(mine) = self.scoped(hash) {
             return mine.as_ref().map(Header::of);
         }
-        self.small
-            .header(hash)
-            .or_else(|| self.flusher.0.borrow().large.headers.get(hash).cloned())
+        self.flusher.0.borrow().bodies.headers.get(hash).cloned()
     }
 
-    // The in-memory tier is a `MemoryContentStore`, whose `get_now` is a map
-    // read that neither waits nor fails; a body off memory is read below.
+    /// Queued (the only copy), cached, or read from the medium and re-hashed:
+    /// **the same answer from each** (§2, *short of memory*).
     fn load<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a> {
-        if let Some(mine) = self.scoped(hash) {
-            return Box::pin(std::future::ready(Ok(mine)));
-        }
-        if let Some(e) = self.small.get_now(hash) {
-            return Box::pin(std::future::ready(Ok(Some(e))));
+        if let Some(now) = self.load_now(hash) {
+            return Box::pin(std::future::ready(now));
         }
         let read = {
             let mut inner = self.flusher.0.borrow_mut();
-            let large = &mut inner.large;
-            if large.quarantined.contains(hash) {
-                return Box::pin(std::future::ready(Err(quarantined(hash))));
-            }
-            if !large.headers.contains_key(hash) {
-                return Box::pin(std::future::ready(Ok(None)));
-            }
-            if let Some(e) = large.queued.get(hash) {
-                return Box::pin(std::future::ready(Ok(Some(e.clone()))));
-            }
-            if let Some(e) = large.cache.get(hash) {
-                large.cache_hits += 1;
-                return Box::pin(std::future::ready(Ok(Some(e))));
-            }
-            large.disk_reads += 1;
-            inner.backend.read(hash)
+            let bodies = &mut inner.bodies;
+            bodies.disk_reads += 1;
+            let header = bodies.headers[hash].clone();
+            inner.backend.read(hash, &header)
         };
         let flusher = self.flusher.clone();
-        load_future(read_large(read, *hash, flusher))
+        load_future(read_cold(read, *hash, flusher))
+    }
+
+    /// Every answer `load` gives from memory, and `None` for a body only the
+    /// medium holds: ⛔ **never a read started here**, or a pass that cannot
+    /// wait for it would issue it and the next pass issue it again.
+    fn load_now(&self, hash: &Hash) -> Option<LoadResult> {
+        if let Some(mine) = self.scoped(hash) {
+            return Some(Ok(mine));
+        }
+        let mut inner = self.flusher.0.borrow_mut();
+        let bodies = &mut inner.bodies;
+        if bodies.quarantined.contains(hash) {
+            return Some(Err(quarantined(hash)));
+        }
+        if !bodies.headers.contains_key(hash) {
+            return Some(Ok(None));
+        }
+        if let Some(e) = bodies.queued.get(hash) {
+            return Some(Ok(Some(e.clone())));
+        }
+        if let Some(e) = bodies.cache.get(hash) {
+            bodies.cache_hits += 1;
+            return Some(Ok(Some(e)));
+        }
+        None
     }
 
     fn remove(&self, hash: &Hash) -> bool {
@@ -1937,17 +1977,11 @@ impl ContentStore for IdbContentStore {
             });
             return existed;
         }
-        let size = self.small.body_len(hash);
-        let existed = if self.small.remove(hash) {
-            if let Some(n) = size {
-                self.flusher.note_resident(n, false);
-            }
-            true
-        } else {
+        let existed = {
             let mut inner = self.flusher.0.borrow_mut();
             // A quarantined entity is not claimed, but its bytes are on disk, and
             // a remove is the one thing that may delete them.
-            inner.large.forget(hash) || inner.large.quarantined.remove(hash)
+            inner.bodies.forget(hash) || inner.bodies.quarantined.remove(hash)
         };
         if existed {
             scope::note_unscoped_write();
@@ -1957,7 +1991,7 @@ impl ContentStore for IdbContentStore {
     }
 
     fn len(&self) -> usize {
-        self.small.len() + self.flusher.0.borrow().large.headers.len()
+        self.flusher.0.borrow().bodies.headers.len()
     }
 }
 
@@ -1970,7 +2004,7 @@ fn quarantined(hash: &Hash) -> StoreError {
 
 pub(crate) use crate::rehashes;
 
-/// The cold half of `load`: one read from `entities`, **re-hashed**, into the
+/// The cold half of `load`: one read from the medium, **re-hashed**, into the
 /// cache if the entity is still held when it lands.
 ///
 /// ⛔ A body this store says it holds and cannot produce is COUNTED
@@ -1980,7 +2014,7 @@ pub(crate) use crate::rehashes;
 /// entity, so fetching it again replaces them. A header with no body on disk
 /// is forgotten (there are no bytes to keep). A read that failed is neither:
 /// the body may be fine, and the next `load` tries again.
-pub(crate) async fn read_large(
+pub(crate) async fn read_cold(
     read: LocalFuture<Result<DiskBody, IdbError>>,
     hash: Hash,
     flusher: WriteBehind,
@@ -1989,39 +2023,39 @@ pub(crate) async fn read_large(
     let mut inner = flusher.0.borrow_mut();
     // Written again while this read was in flight: the queued copy is the answer
     // (and is not ours to cache or to judge).
-    if let Some(e) = inner.large.queued.get(&hash) {
+    if let Some(e) = inner.bodies.queued.get(&hash) {
         return Ok(Some(e.clone()));
     }
-    let held = inner.large.headers.contains_key(&hash);
+    let held = inner.bodies.headers.contains_key(&hash);
     match read {
         Ok(DiskBody::Found(entity)) if rehashes(&entity) => {
             if held {
-                inner.large.cache.insert(entity.clone());
+                inner.bodies.cache.insert(entity.clone());
             }
             Ok(Some(entity))
         }
         Ok(_) | Err(_) if !held => Ok(None), // removed while the read was in flight
         Ok(body @ (DiskBody::Found(_) | DiskBody::Corrupt(_))) => {
-            inner.large.disk_read_errors += 1;
+            inner.bodies.disk_read_errors += 1;
             let why = match body {
                 DiskBody::Corrupt(e) => e.to_string(),
                 _ => "they do not re-hash to its key".into(),
             };
-            tracing::error!(%hash, %why, "idb: a large body's bytes on disk are not it — quarantined: kept, not served, replaced by a fetch");
-            inner.large.quarantine(hash);
+            tracing::error!(%hash, %why, "store: a body's bytes on disk are not it — quarantined: kept, not served, replaced by a fetch");
+            inner.bodies.quarantine(hash);
             Err(quarantined(&hash))
         }
         Ok(DiskBody::Absent) => {
-            inner.large.disk_read_errors += 1;
-            tracing::error!(%hash, "idb: a large entity has a header and no body on disk — forgotten, so fetching it again repairs it");
-            inner.large.forget(&hash);
+            inner.bodies.disk_read_errors += 1;
+            tracing::error!(%hash, "store: an entity has a header and no body on disk — forgotten, so fetching it again repairs it");
+            inner.bodies.forget(&hash);
             drop(inner);
             flusher.enqueue_entity_delete(hash.to_bytes());
             Ok(None)
         }
         Err(e) => {
-            inner.large.disk_read_errors += 1;
-            tracing::error!(%hash, error = %e, "idb: reading a large body failed");
+            inner.bodies.disk_read_errors += 1;
+            tracing::error!(%hash, error = %e, "store: reading a body failed");
             Err(StoreError::Internal(format!("storage_error: {e}")))
         }
     }
@@ -2038,7 +2072,7 @@ pub(crate) async fn read_large(
 pub struct IdbLocationIndex {
     pub(crate) memory: Rc<MemoryLocationIndex>,
     pub(crate) flusher: WriteBehind,
-    /// The flusher as a scope's participant ([`idb_parts`]).
+    /// The flusher as a scope's participant ([`store_parts`]).
     pub(crate) deferred: Arc<dyn Deferred>,
 }
 
@@ -2308,11 +2342,11 @@ pub(crate) mod fake {
 
     type Owned = Vec<(u8, Vec<u8>, Option<Vec<u8>>)>;
 
-    fn owned_ops(out: &mut Owned, tag: u8, key: Vec<u8>, op: &Op, large: Option<&Entity>) {
+    fn owned_ops(out: &mut Owned, tag: u8, key: Vec<u8>, op: &Op, body: Option<&Entity>) {
         match op {
             Op::Put(v) => out.push((tag, key, Some(v.clone()))),
-            Op::PutLarge => {
-                if let Some(e) = large {
+            Op::PutBody => {
+                if let Some(e) = body {
                     out.push((tag, key, Some(encode_entity_value(e))));
                 }
             }
@@ -2370,8 +2404,8 @@ pub(crate) mod fake {
             }
             let mut ops = Owned::new();
             for (k, op) in batch.entities {
-                let large = Hash::from_bytes(k).ok().and_then(|h| batch.large_body(&h));
-                owned_ops(&mut ops, 0, k.clone(), op, large);
+                let body = Hash::from_bytes(k).ok().and_then(|h| batch.body(&h));
+                owned_ops(&mut ops, 0, k.clone(), op, body);
             }
             for (p, op) in batch.locations {
                 owned_ops(&mut ops, 1, p.as_bytes().to_vec(), op, None);
@@ -2388,7 +2422,7 @@ pub(crate) mod fake {
             ))
         }
 
-        fn read(&self, hash: &Hash) -> LocalFuture<Result<DiskBody, IdbError>> {
+        fn read(&self, hash: &Hash, _header: &Header) -> LocalFuture<Result<DiskBody, IdbError>> {
             self.reads.set(self.reads.get() + 1);
             let key = hash.to_bytes();
             let value = self.disk.borrow().entities.get(key.as_slice()).cloned();
@@ -2402,6 +2436,25 @@ pub(crate) mod fake {
                 })
             })
         }
+    }
+
+    /// A fresh store over an empty fake medium, its drains spawned on
+    /// `spawner`: for a driver that runs many stores on one pool.
+    pub fn store_on(
+        spawner: LocalSpawner,
+        cache_bytes: u64,
+    ) -> (IdbContentStore, IdbLocationIndex) {
+        let exec = Rc::new(TestExec {
+            spawner,
+            sleeps: RefCell::new(Vec::new()),
+            armed: RefCell::new(Vec::new()),
+        });
+        let flusher = WriteBehind::new(
+            Rc::new(FakeBackend::default()),
+            exec,
+            Bodies::new(cache_bytes),
+        );
+        store_parts(flusher, MemoryLocationIndex::new())
     }
 
     /// Spawns on a `LocalPool`; a delay is a manual clock — recorded, and
@@ -2428,8 +2481,8 @@ pub(crate) mod fake {
         }
     }
 
-    /// A store over `backend`, booted from what its disk holds — every entity
-    /// small or large by `line`, every location — as a reopen does.
+    /// A store over `backend`, booted from what its disk holds — every
+    /// entity's header, every location — as a reopen does.
     pub struct Rig {
         pub pool: LocalPool,
         pub backend: Rc<FakeBackend>,
@@ -2440,32 +2493,27 @@ pub(crate) mod fake {
     }
 
     impl Rig {
-        pub fn open(backend: Rc<FakeBackend>, line: usize, cache_bytes: u64) -> Self {
+        pub fn open(backend: Rc<FakeBackend>, cache_bytes: u64) -> Self {
             let pool = LocalPool::new();
             let exec = Rc::new(TestExec {
                 spawner: pool.spawner(),
                 sleeps: RefCell::new(Vec::new()),
                 armed: RefCell::new(Vec::new()),
             });
-            let small = MemoryContentStore::new();
             let memory = MemoryLocationIndex::new();
-            let mut large = LargeBodies::new(line, cache_bytes);
+            let mut bodies = Bodies::new(cache_bytes);
             {
                 let disk = backend.disk.borrow();
                 for (k, v) in &disk.entities {
                     let e = decode_entity(k, v).expect("the fake holds what it was given");
-                    if large.is_large(e.data.len()) {
-                        large.hold(e.content_hash, Header::of(&e));
-                    } else {
-                        small.put(e).unwrap();
-                    }
+                    bodies.hold(e.content_hash, Header::of(&e));
                 }
                 for (p, h) in &disk.locations {
                     memory.set(p, Hash::from_bytes(h).unwrap());
                 }
             }
-            let flusher = WriteBehind::new(backend.clone(), exec.clone(), large);
-            let (content, locations) = idb_parts(flusher.clone(), small, memory);
+            let flusher = WriteBehind::new(backend.clone(), exec.clone(), bodies);
+            let (content, locations) = store_parts(flusher.clone(), memory);
             Self {
                 pool,
                 content: std::sync::Arc::new(content),
@@ -2504,9 +2552,8 @@ pub(crate) mod fake {
         }
 
         pub fn reopen(self) -> Self {
-            let line = self.flusher.0.borrow().large.line;
-            let cache = self.flusher.0.borrow().large.cache.limit;
-            Rig::open(self.backend.clone(), line, cache)
+            let cache = self.flusher.0.borrow().bodies.cache.limit;
+            Rig::open(self.backend.clone(), cache)
         }
     }
 }
@@ -2529,24 +2576,59 @@ mod tests {
     }
 
     fn rig() -> Rig {
-        Rig::open(Rc::new(FakeBackend::default()), 1024, 1 << 20)
+        Rig::open(Rc::new(FakeBackend::default()), 1 << 20)
     }
 
     // --- The shared read contract, on the core (K-54 (d)) ---
 
+    /// ⭐ Step 6: `health().index_bytes` is what the index holds — each
+    /// header's hash, size and type, each binding's path and hash — kept
+    /// exactly as entities and bindings come and go, and a reopen that builds
+    /// the same index reports the same number.
     #[test]
-    fn the_shared_suite_load_answers_what_was_put() {
-        let r = Rig::open(Rc::new(FakeBackend::default()), 1024, 0);
-        let pool = std::cell::RefCell::new(r.pool);
-        crate::test_suite::test_content_store_load_answers_what_was_put(&*r.content, &|f| {
-            pool.borrow_mut().run_until(f)
-        });
+    fn the_index_bytes_are_every_header_and_binding_and_a_reopen_counts_the_same() {
+        let mut r = rig();
+        let header = |e: &Entity| 33 + 8 + e.entity_type.len() as u64;
+        let binding = |p: &str| p.len() as u64 + 33;
+        assert_eq!(r.flusher.health().index_bytes, 0);
+        let (a, b) = (small(1), big(2));
+        r.content.put(a.clone()).unwrap();
+        r.content.put(b.clone()).unwrap();
+        r.locations.set("/p/a", a.content_hash);
+        r.locations.set("/p/bb", b.content_hash);
+        r.locations.set("/p/a", b.content_hash); // a re-bind holds no more
+        let all = header(&a) + header(&b) + binding("/p/a") + binding("/p/bb");
+        assert_eq!(r.flusher.health().index_bytes, all);
+        r.checkpoint().unwrap();
+        assert_eq!(
+            r.flusher.health().index_bytes,
+            all,
+            "a body leaving memory is not the index"
+        );
+        let r = r.reopen();
+        assert_eq!(r.flusher.health().index_bytes, all, "the boot's index");
+        assert!(r.content.remove(&a.content_hash));
+        r.locations.remove("/p/bb");
+        assert_eq!(r.flusher.health().index_bytes, header(&b) + binding("/p/a"));
     }
 
+    /// The whole suite on the core, over its fake medium — with nothing
+    /// cached, so every read of a kept body is the medium's, and with a cache —
+    /// each case on a fresh store whose drains run on the pool that drives it.
     #[test]
-    fn the_shared_suite_header_answers_for_every_held_body() {
-        let r = Rig::open(Rc::new(FakeBackend::default()), 1024, 0);
-        crate::test_suite::test_content_store_header_answers_for_every_held_body(&*r.content);
+    fn the_whole_suite_runs_on_the_core() {
+        for cache in [0, 1 << 20] {
+            let mut pool = futures::executor::LocalPool::new();
+            let spawner = pool.spawner();
+            pool.run_until(crate::test_suite::run_content_cases(|| {
+                let store = fake::store_on(spawner.clone(), cache).0;
+                async move { store }
+            }));
+            pool.run_until(crate::test_suite::run_index_cases(|| {
+                let index = fake::store_on(spawner.clone(), cache).1;
+                async move { index }
+            }));
+        }
     }
 
     #[test]
@@ -2645,25 +2727,94 @@ mod tests {
         assert!(r.backend.disk.borrow().locations.contains_key("/p/a"));
     }
 
+    /// ⛔ Step 5 (e), §2 *short of memory*: **no size line**. A body of any
+    /// size is in memory only while it is queued (the only copy); once on disk
+    /// a 0-byte cache keeps none of it, and a `load` reads it back from the
+    /// medium with exactly the answer it gave from memory. An 8-byte body
+    /// stayed resident for good under the 64 KiB line, whatever the bound.
     #[test]
-    fn a_large_body_leaves_memory_once_on_disk_and_is_read_back() {
+    fn a_body_of_any_size_leaves_memory_once_on_disk_and_is_read_back_the_same() {
+        for (e, size) in [(small(7), 8), (big(7), 4096)] {
+            let backend = Rc::new(FakeBackend::default());
+            let mut r = Rig::open(backend, 0);
+            let h = r.content.put(e.clone()).unwrap();
+            assert_eq!(
+                r.flusher.health().resident_bytes,
+                size,
+                "queued: the only copy"
+            );
+            let warm = r.pool.run_until(r.content.load(&h)).unwrap();
+            assert_eq!(r.backend.reads.get(), 0, "queued: answered from memory");
+            r.checkpoint().unwrap();
+            assert_eq!(
+                r.flusher.health().resident_bytes,
+                0,
+                "a {size}-byte body stayed in memory on disk, past a 0-byte cache"
+            );
+            let cold = r.pool.run_until(r.content.load(&h)).unwrap();
+            assert_eq!(r.backend.reads.get(), 1, "read back from the medium");
+            assert_eq!(cold, warm, "a cold read answers what a warm one did");
+            assert_eq!(cold, Some(e));
+        }
+    }
+
+    /// §2, *short of memory*: the cache is the one bound on bodies once they
+    /// are on disk, for bodies of every size. One it evicts is read again with
+    /// the same answer, and the bound holds throughout.
+    #[test]
+    fn an_evicted_body_of_any_size_is_reloaded_with_the_same_answer() {
         let backend = Rc::new(FakeBackend::default());
-        let mut r = Rig::open(backend, 1024, 0);
-        let h = r.content.put(big(7)).unwrap();
+        let mut r = Rig::open(backend, 20);
+        let all: Vec<Entity> = (0..4).map(small).collect();
+        for e in &all {
+            r.content.put(e.clone()).unwrap();
+        }
+        r.checkpoint().unwrap();
+        for round in 0..3 {
+            for e in &all {
+                let got = r.pool.run_until(r.content.load(&e.content_hash)).unwrap();
+                assert_eq!(got.as_ref(), Some(e), "round {round}");
+                let h = r.flusher.health();
+                assert!(h.cache_bytes <= 20, "over the bound: {h:?}");
+            }
+        }
+        let h = r.flusher.health();
+        assert!(h.cache_evictions > 0, "two 8-byte bodies fit: {h:?}");
+        assert_eq!(h.disk_reads, r.backend.reads.get() as u64);
+        assert!(h.disk_reads > 4, "evicted bodies were read again: {h:?}");
+    }
+
+    /// ⛔ K-66: **`load_now` answers what memory holds and starts no read.** A
+    /// cached body answers; a body only the medium holds is `None` with no
+    /// disk read issued, so a read-ahead pass that cannot wait for it does not
+    /// read it twice. The awaited `load` then reads it once.
+    #[test]
+    fn load_now_answers_from_memory_and_never_starts_a_read() {
+        let backend = Rc::new(FakeBackend::default());
+        let mut r = Rig::open(backend, 0);
+        let e = small(7);
+        let h = r.content.put(e.clone()).unwrap();
         assert_eq!(
-            r.flusher.health().resident_large_bytes,
-            4096,
-            "queued: the only copy"
+            r.content.load_now(&h).unwrap().unwrap(),
+            Some(e.clone()),
+            "queued"
         );
         r.checkpoint().unwrap();
-        assert_eq!(
-            r.flusher.health().resident_large_bytes,
-            0,
-            "a 0-byte cache keeps nothing"
+        assert!(
+            r.content.load_now(&h).is_none(),
+            "a cold body answered at once"
         );
-        let got = r.pool.run_until(r.content.load(&h)).unwrap().unwrap();
-        assert_eq!(got.data, vec![7; 4096]);
-        assert_eq!(r.backend.reads.get(), 1);
+        assert_eq!(r.backend.reads.get(), 0, "load_now started a read");
+        assert_eq!(r.flusher.health().disk_reads, 0);
+        let absent = small(8).content_hash;
+        assert_eq!(
+            r.content.load_now(&absent).unwrap().unwrap(),
+            None,
+            "not held"
+        );
+        let got = r.pool.run_until(r.content.load(&h)).unwrap();
+        assert_eq!(got, Some(e));
+        assert_eq!(r.backend.reads.get(), 1, "the awaited load read it once");
     }
 
     #[test]
@@ -2950,7 +3101,7 @@ mod tests {
     #[test]
     fn gate4_a_large_body_that_does_not_rehash_is_quarantined_not_deleted() {
         let backend = Rc::new(FakeBackend::default());
-        let mut r = Rig::open(backend.clone(), 1024, 0);
+        let mut r = Rig::open(backend.clone(), 0);
         let e = big(9);
         let h = r.content.put(e.clone()).unwrap();
         r.checkpoint().unwrap();
@@ -2998,7 +3149,7 @@ mod tests {
     #[test]
     fn a_large_header_with_no_body_on_disk_is_absent_not_an_error() {
         let backend = Rc::new(FakeBackend::default());
-        let mut r = Rig::open(backend.clone(), 1024, 0);
+        let mut r = Rig::open(backend.clone(), 0);
         let h = r.content.put(big(4)).unwrap();
         r.checkpoint().unwrap();
         backend
@@ -3056,7 +3207,7 @@ mod tests {
                         Fault::Abort("UnknownError: x".into())
                     }));
                 }
-                let mut r = Rig::open(backend, 1024, 0);
+                let mut r = Rig::open(backend, 0);
                 let mut acked = Vec::new();
                 for i in 0..OPS {
                     let e = if i % 3 == 2 { big(i) } else { small(i) };
@@ -3139,7 +3290,7 @@ mod unsaved_bound_tests {
 
     #[test]
     fn with_no_bound_a_refusing_disk_holds_every_write_in_memory() {
-        let mut r = Rig::open(refusing_disk(100), 1024, 0);
+        let mut r = Rig::open(refusing_disk(100), 0);
         for n in 0..20 {
             r.content.put(big(n)).expect("no bound: nothing is refused");
             r.pool.run_until_stalled();
@@ -3152,7 +3303,7 @@ mod unsaved_bound_tests {
 
     #[test]
     fn a_refusing_disk_holds_memory_under_the_bound_and_refuses_the_rest() {
-        let mut r = Rig::open(refusing_disk(100), 1024, 0);
+        let mut r = Rig::open(refusing_disk(100), 0);
         r.flusher.set_unsaved_limit(Some(LIMIT));
         let (mut admitted, mut refused) = (Vec::new(), Vec::new());
         for n in 0..20 {
@@ -3195,7 +3346,7 @@ mod unsaved_bound_tests {
 
     #[test]
     fn a_body_bigger_than_the_bound_is_written_when_nothing_else_waits() {
-        let mut r = Rig::open(Rc::new(FakeBackend::default()), 1024, 0);
+        let mut r = Rig::open(Rc::new(FakeBackend::default()), 0);
         r.flusher.set_unsaved_limit(Some(1024));
         let h = r
             .content
@@ -3214,7 +3365,7 @@ mod unsaved_bound_tests {
 
     #[test]
     fn an_async_writer_waits_for_room_and_goes_once_the_disk_takes_it() {
-        let mut r = Rig::open(Rc::new(FakeBackend::default()), 1024, 0);
+        let mut r = Rig::open(Rc::new(FakeBackend::default()), 0);
         r.flusher.set_unsaved_limit(Some(LIMIT));
         let (release, stall) = oneshot::channel();
         *r.backend.stall.borrow_mut() = Some(stall);
@@ -3240,7 +3391,7 @@ mod unsaved_bound_tests {
 
     #[test]
     fn an_async_writer_is_refused_not_hung_while_the_disk_refuses() {
-        let mut r = Rig::open(refusing_disk(100), 1024, 0);
+        let mut r = Rig::open(refusing_disk(100), 0);
         r.flusher.set_unsaved_limit(Some(LIMIT));
         let (release, stall) = oneshot::channel();
         *r.backend.stall.borrow_mut() = Some(stall);
@@ -3265,7 +3416,7 @@ mod unsaved_bound_tests {
 
     #[test]
     fn the_batch_in_flight_counts_until_it_commits() {
-        let mut r = Rig::open(Rc::new(FakeBackend::default()), 1024, 0);
+        let mut r = Rig::open(Rc::new(FakeBackend::default()), 0);
         r.flusher.set_unsaved_limit(Some(LIMIT));
         let (release, stall) = oneshot::channel();
         *r.backend.stall.borrow_mut() = Some(stall);
@@ -3307,7 +3458,7 @@ mod scope_tests {
     }
 
     fn rig() -> Rig {
-        Rig::open(Rc::new(FakeBackend::default()), 1024, 1 << 20)
+        Rig::open(Rc::new(FakeBackend::default()), 1 << 20)
     }
 
     type Slot = Rc<RefCell<Option<Result<(), StoreError>>>>;
@@ -3494,7 +3645,7 @@ mod scope_tests {
             .entities
             .contains_key(h.to_bytes().as_slice()));
         assert_eq!(
-            r.flusher.0.borrow().large.queued_bytes,
+            r.flusher.0.borrow().bodies.queued_bytes,
             0,
             "not held in the queue once on disk"
         );
@@ -3881,7 +4032,7 @@ mod scope_tests {
         let slot = spawn_put(&r, e);
         r.pool.run_until_stalled();
         assert_eq!(
-            r.flusher.0.borrow().large.queued_bytes,
+            r.flusher.0.borrow().bodies.queued_bytes,
             0,
             "a second whole copy of the body while its batch is in flight"
         );

@@ -619,7 +619,13 @@ refuses the cohort form rather than reporting six green checks that measured not
 cohort bundle puts all six vectors on one name, so each resolves the previous one's
 leftovers).
 
-## ⛔ `validate-complete.sh rust` IS CURRENTLY THE WRONG INSTRUMENT FOR US, AND IT FAILS QUIETLY
+## ✅ RETIRED 2026-11-19: `validate-complete.sh rust` no longer forces plaintext on us
+
+go's script at `ae9ee74f` has no `--temporary-plaintext` branch, and a full run measured all three bindings
+(passes 1, 6 plain, 8 tls13). The section below is the history, kept for the general lesson in its last
+paragraph (a harness that silently substitutes a mode); its "wrong instrument" claim is void.
+
+### (history) `validate-complete.sh rust` WAS THE WRONG INSTRUMENT FOR US, AND IT FAILED QUIETLY
 
 `scripts/validate-complete.sh` hard-codes the plaintext flag for every non-go target:
 

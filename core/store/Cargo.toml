@@ -6,23 +6,24 @@ description = "ContentStore + LocationIndex traits and memory implementation"
 
 [features]
 default = []
-# Test doubles for other crates' tests (`testing::ColdBodiesStore`). Never in a
-# shipped build.
-testing = []
+# Test doubles for other crates' tests (`testing::ColdBodiesStore`), and the
+# contract suite the browser stores run (`test_suite`). Never in a shipped build.
+testing = ["dep:entity-ecf"]
 sqlite = ["dep:rusqlite"]
-# OPFS-backed ContentStore + LocationIndex for WASM (worker context).
-# An append-only journal + in-memory mirror, replayed on open. Sync I/O via FileSystemSyncAccessHandle.
+# OPFS-backed ContentStore + LocationIndex for WASM (worker context): two
+# append-only journals (sync I/O via FileSystemSyncAccessHandle) as a medium
+# beneath the shared write-behind core, as IndexedDB is (step 5 (e)).
 wasm-persist = [
     "dep:ciborium",
     "dep:wasm-bindgen",
     "dep:wasm-bindgen-futures",
     "dep:js-sys",
     "dep:web-sys",
+    "dep:gloo-timers",
+    "dep:futures-channel",
 ]
 # IndexedDB-backed ContentStore + LocationIndex for WASM (main thread or
-# worker). Same sync in-memory mirror as OPFS, but the durable substrate is
-# an async, write-behind IDB journal instead of a synchronous OPFS append.
-# Off by default → default builds and the OPFS path stay byte-identical.
+# worker), beneath the same shared write-behind core as OPFS. Off by default.
 # See `core/store/src/idb.rs`.
 wasm-idb-persist = [
     "dep:wasm-bindgen",
@@ -39,6 +40,8 @@ entity-hash.workspace = true
 entity-entity.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+# The contract suite's fixtures (`testing`).
+entity-ecf = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 ciborium = { workspace = true, optional = true }
 

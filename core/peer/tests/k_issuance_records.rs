@@ -11,7 +11,10 @@
 //!   refused, revoked or not;
 //! - a dropped record: refused, and that is not revocation;
 //! - a record cannot un-revoke;
-//! - an `authenticate` whose record write fails delivers no token.
+//! - an `authenticate` whose record write fails delivers no token;
+//! - DRAFT 2: a marked root with its record dropped answers
+//!   `capability_revoked`, and the boot sweep drops only records of roots
+//!   expired past `expires_at + S`.
 
 // Test code keeps the index's synchronous reads and writes, which step 5 keeps.
 #![allow(clippy::disallowed_methods)]
@@ -316,6 +319,79 @@ async fn k_a_record_cannot_unrevoke() {
     server.task.abort();
 }
 
+/// ⛔ **A marked root whose record was DROPPED answers `capability_revoked`**
+/// (-K DRAFT 2 §3.3, §8 row 5; go's `authz_revoked_record_dropped_still_revoked`).
+/// The root fails two steps — root trust (no record) and revocation (a marker)
+/// — and the record check runs first, so without the pin this was
+/// `capability_denied`. The control is the same drop with no marker:
+/// `capability_denied`, so the code here is the marker's and not the drop's.
+#[tokio::test]
+async fn k_a_marked_root_with_its_record_dropped_answers_revoked() {
+    let server = start(None).await;
+    let marked_link = connect(&server).await.expect("handshake");
+    let (marked, marked_carried) = token_of(&marked_link);
+    entity_handler::write_revocation_marker_async(
+        &server.pid,
+        &marked.content_hash,
+        server.shared.identity_hash,
+        None,
+        entity_capability::wall_clock_ms(),
+        server.shared.content_store.as_ref(),
+        server.shared.pipeline.as_ref(),
+    )
+    .await
+    .expect("the marker is written");
+    // The next handshake mints a fresh token (a revoked one is never reused).
+    let plain_link = connect(&server).await.expect("second handshake");
+    let (plain, plain_carried) = token_of(&plain_link);
+    assert_ne!(plain.content_hash, marked.content_hash);
+    for root in [&marked, &plain] {
+        entity_handler::drop_issuance_record_async(
+            &server.pid,
+            &root.content_hash,
+            server.shared.pipeline.as_ref(),
+        )
+        .await
+        .expect("the record is dropped");
+        assert!(
+            !entity_handler::holds_issuance_record_async(
+                &server.pid,
+                &root.content_hash,
+                server.shared.location_index.as_ref()
+            )
+            .await
+            .unwrap(),
+            "the drop landed, or this row measures nothing"
+        );
+    }
+    assert_eq!(
+        get_under(
+            &server,
+            &marked_link,
+            &marked,
+            &marked_carried,
+            "k-marked-dropped"
+        )
+        .await,
+        (403, Some("capability_revoked".to_string())),
+        "-K DRAFT 2 §3.3: a root with a held marker answers capability_revoked whether \
+         or not its record is held"
+    );
+    assert_eq!(
+        get_under(
+            &server,
+            &plain_link,
+            &plain,
+            &plain_carried,
+            "k-unmarked-dropped"
+        )
+        .await,
+        denied(),
+        "control: the same drop with no marker is capability_denied"
+    );
+    server.task.abort();
+}
+
 /// ⛔ **An `authenticate` whose record write fails delivers no token** (-K
 /// §5.1: *"If the write fails, the operation fails (`500 storage_error`, `507
 /// storage_full`) and delivers nothing."*), against an injected full store.
@@ -358,4 +434,96 @@ async fn k_an_authenticate_whose_record_write_fails_delivers_no_token() {
         "control: the same peer, room again, admits it"
     );
     server.task.abort();
+}
+
+/// A root this peer would record, expiring at `expires_at`; `created_at`
+/// steps so each is its own token (DRAFT 2 §3.2: equal fields are one record).
+fn root_expiring(shared: &PeerShared, created_at: u64, expires_at: Option<u64>) -> Entity {
+    entity_capability::CapabilityToken {
+        grants: wildcard().remove(0).1,
+        granter: entity_capability::Granter::Single(shared.identity_hash),
+        grantee: shared.identity_hash,
+        parent: None,
+        minted_under: None,
+        created_at,
+        expires_at,
+        not_before: None,
+        delegation_caveats: None,
+    }
+    .to_entity()
+    .unwrap()
+}
+
+/// ⛔ **The peer drops the record of a root expired past `expires_at + S`, at
+/// start, and keeps every other** (-K DRAFT 2 §3.2: *"After `expires_at + S` a
+/// record decides nothing, and a peer SHOULD drop it. A root with no
+/// `expires_at` keeps its record"*). Driven through `start_engines`, the road
+/// a peer boots by, so the row fails if the sweep is not started there. Arms:
+/// expired past S (dropped); expired, but within S (kept); unexpired (kept);
+/// no `expires_at` (kept); a record whose body is not held (left — the sweep
+/// acts on nothing it could not read).
+#[tokio::test]
+async fn k_draft_2_the_boot_sweep_drops_only_records_expired_past_s() {
+    let peer = PeerBuilder::new()
+        .keypair(Keypair::from_seed([SERVER_SEED; 32]))
+        .with_seed_policy(wildcard())
+        .build()
+        .unwrap();
+    let shared = peer.shared();
+    let pid = peer.peer_id().to_string();
+    let now = entity_capability::wall_clock_ms();
+    let s = entity_capability::validity::RECOMMENDED_SKEW_MS;
+    let past_s = root_expiring(&shared, 1, Some(now - s - 60_000));
+    let within_s = root_expiring(&shared, 2, Some(now - s / 2));
+    let unexpired = root_expiring(&shared, 3, Some(now + 3_600_000));
+    let forever = root_expiring(&shared, 4, None);
+    for root in [&past_s, &within_s, &unexpired, &forever] {
+        entity_handler::record_issuance_async(
+            &pid,
+            root,
+            shared.content_store.as_ref(),
+            shared.pipeline.as_ref(),
+        )
+        .await
+        .unwrap();
+    }
+    // A record bound to a root whose body this peer does not hold.
+    let unheld = root_expiring(&shared, 5, Some(1));
+    shared.location_index.set(
+        &entity_hash::issuance_record_path(&pid, &unheld.content_hash),
+        unheld.content_hash,
+    );
+    let held = |root: &Entity| {
+        let li = shared.location_index.clone();
+        let (pid, h) = (pid.clone(), root.content_hash);
+        async move {
+            entity_handler::holds_issuance_record_async(&pid, &h, li.as_ref())
+                .await
+                .unwrap()
+        }
+    };
+    assert!(held(&past_s).await, "control: recorded before the boot");
+
+    peer.start_engines(&shared);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while held(&past_s).await {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "-K DRAFT 2 §3.2: the boot sweep never dropped a record expired past S"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        held(&within_s).await,
+        "expired within S: the record still decides"
+    );
+    assert!(held(&unexpired).await, "an unexpired root keeps its record");
+    assert!(
+        held(&forever).await,
+        "a root with no expires_at keeps its record"
+    );
+    assert!(
+        held(&unheld).await,
+        "a record whose root the sweep could not read is left"
+    );
 }

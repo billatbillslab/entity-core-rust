@@ -349,8 +349,8 @@ mod tests {
     /// ⛔ **K-46, the size road: an exclusion whose body a store keeps off the
     /// heap still sweeps, with a marker.** The hook read the body with `get`,
     /// which is `None` for a cold body, and returned `Ok` having revoked
-    /// nothing. `ColdBodiesStore` answers `get` with `None` past 64 KiB, as the
-    /// browser stores do.
+    /// nothing. The body is made cold (`ColdBodiesStore::make_cold`), as a
+    /// browser store's is once its cache lets it go.
     #[tokio::test]
     async fn a_large_exclusion_still_sweeps_and_marks() {
         let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
@@ -367,9 +367,10 @@ mod tests {
         let exclusion = RoleExclusionData {
             excluded_by: Hash::zero(),
             excluded_at: 1,
-            reason: Some("x".repeat(entity_store::LARGE_BODY_BYTES + 1)),
+            reason: Some("x".repeat(128 * 1024)),
         };
         let exclusion_hash = cs.put(exclusion.to_entity().unwrap()).unwrap();
+        cold.make_cold(exclusion_hash);
         cs.load(&exclusion_hash).await.unwrap().expect("held");
         assert_eq!(cold.loads(), 1, "fixture: the body is cold");
         let event = TreeChangeEvent {

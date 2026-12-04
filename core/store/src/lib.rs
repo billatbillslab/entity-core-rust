@@ -286,7 +286,7 @@ pub const CASCADE_DEPTH_EXCEEDED_STATUS: u32 = 409;
 /// Non-200 from a Phase 1 consumer means intentional halt. Consumer-internal
 /// errors that should not halt MUST NOT be returned as CascadeHalt; handle
 /// them inside the consumer.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CascadeHalt {
     pub consumer_name: String,
     /// The §3.3 **status** the halt answers with.
@@ -322,7 +322,7 @@ pub struct CascadeHalt {
 /// Returned by [`WritePipeline::set_async`] and the other pipeline writes.
 /// When `is_complete()` is false, the TreeHandler translates this into
 /// a 207 Multi-Status response.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CascadeResult {
     /// Whether the binding update committed. False only for pre-write
     /// rejections (cascade-depth exceeded, invalid path).
@@ -906,8 +906,8 @@ impl NotifyingLocationIndex {
         new_hash: Hash,
         context: ExecutionContext,
     ) -> Result<CascadeResult, CasError> {
-        if self.refused_before_write(path, Some(&context)).is_some() {
-            return Err(CasError::Mismatch(expected));
+        if let Some(refused) = self.refused_before_write(path, Some(&context)) {
+            return Err(CasError::Refused(Box::new(refused)));
         }
         self.inner.compare_and_swap(path, expected, new_hash)?;
         if expected == new_hash {
@@ -931,8 +931,8 @@ impl NotifyingLocationIndex {
         expected: Hash,
         context: ExecutionContext,
     ) -> Result<(Hash, CascadeResult), CasError> {
-        if self.refused_before_write(path, Some(&context)).is_some() {
-            return Err(CasError::Mismatch(expected));
+        if let Some(refused) = self.refused_before_write(path, Some(&context)) {
+            return Err(CasError::Refused(Box::new(refused)));
         }
         let removed = self.inner.compare_and_remove(path, expected)?;
         let cascade = self
@@ -954,8 +954,8 @@ impl NotifyingLocationIndex {
         new_hash: Hash,
         context: ExecutionContext,
     ) -> Result<CascadeResult, CasError> {
-        if self.refused_before_write(path, Some(&context)).is_some() {
-            return Err(CasError::Mismatch(Hash::zero()));
+        if let Some(refused) = self.refused_before_write(path, Some(&context)) {
+            return Err(CasError::Refused(Box::new(refused)));
         }
         self.inner.compare_and_create(path, new_hash)?;
         Ok(self
@@ -1438,6 +1438,10 @@ impl ContentStore for NotifyingContentStore {
         self.inner.load(hash)
     }
 
+    fn load_now(&self, hash: &Hash) -> Option<LoadResult> {
+        self.inner.load_now(hash)
+    }
+
     fn remove(&self, hash: &Hash) -> bool {
         self.inner.remove(hash)
     }
@@ -1479,7 +1483,10 @@ pub type LoadResult = Result<Option<Entity>, StoreError>;
 #[cfg(any(
     test,
     feature = "sqlite",
-    all(target_arch = "wasm32", feature = "wasm-idb-persist")
+    all(
+        target_arch = "wasm32",
+        any(feature = "wasm-idb-persist", feature = "wasm-persist")
+    )
 ))]
 pub(crate) fn rehashes(entity: &Entity) -> bool {
     Hash::compute_format(
@@ -1617,6 +1624,26 @@ pub trait ContentStore: Send + Sync {
     /// this defaulted to): an in-memory store reads its own map.
     fn load<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a>;
 
+    /// [`load`](Self::load)'s answer **if this store can give it without
+    /// waiting**, else `None`: what a synchronous computation run under
+    /// [`read_ahead`] reads inside its pass, so only a read that waits costs
+    /// another pass (K-66: a pass per dependency level made compute ~27×
+    /// slower on a memory store).
+    ///
+    /// The default polls `load` once and drops it if it would wait, which is
+    /// right for a store whose `load` starts nothing until polled. ⚠ **A store
+    /// whose `load` starts a read when CALLED states its own**, answering from
+    /// memory only (the browser stores' shared core), or every cold read is
+    /// issued twice; and a wrapper forwards it.
+    fn load_now(&self, hash: &Hash) -> Option<LoadResult> {
+        let mut read = self.load(hash);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match read.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(answer) => Some(answer),
+            std::task::Poll::Pending => None,
+        }
+    }
+
     /// Remove an entity. Returns true if it was present.
     fn remove(&self, hash: &Hash) -> bool;
 
@@ -1639,6 +1666,12 @@ pub enum CasError {
     Mismatch(Hash),
     /// No binding exists at the path.
     NotFound,
+    /// ⛔ **Refused before the write** (the cascade depth, an invalid path):
+    /// nothing was compared and nothing written. The rejection is the one the
+    /// write without `expected` answers, so one refusal has one code; it was
+    /// reported as [`CasError::Mismatch`] — `409 hash_mismatch` for a
+    /// `cascade_depth_exceeded`, and a retry loop that never ends.
+    Refused(Box<CascadeResult>),
 }
 
 /// A path → hash index for the entity tree.
@@ -2188,6 +2221,10 @@ impl ContentStore for MemoryContentStore {
         Box::pin(std::future::ready(Ok(self.get_now(hash))))
     }
 
+    fn load_now(&self, hash: &Hash) -> Option<LoadResult> {
+        Some(Ok(self.get_now(hash)))
+    }
+
     fn remove(&self, hash: &Hash) -> bool {
         self.entities.write().unwrap().remove(hash).is_some()
     }
@@ -2200,15 +2237,44 @@ impl ContentStore for MemoryContentStore {
 /// In-memory location index backed by a `BTreeMap`.
 pub struct MemoryLocationIndex {
     paths: RwLock<BTreeMap<String, Hash>>,
+    /// The bytes of every bound path, kept as paths come and go so that
+    /// [`Self::index_bytes`] costs nothing to ask (step 6).
+    path_bytes: std::sync::atomic::AtomicU64,
 }
 
 impl MemoryLocationIndex {
     pub fn new() -> Self {
         Self {
             paths: RwLock::new(BTreeMap::new()),
+            path_bytes: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// The bytes this index holds: every bound path and its 33-byte hash
+    /// (`system/hash`'s wire form). What it holds, not what the map costs the
+    /// allocator around it. On a browser store this is the half of the memory
+    /// bound the bindings are (`PLAN-2026-11-18-a` step 6).
+    pub fn index_bytes(&self) -> u64 {
+        let paths = self.paths.read().unwrap().len() as u64;
+        self.path_bytes.load(std::sync::atomic::Ordering::Relaxed) + paths * HASH_WIRE_BYTES
+    }
+
+    /// A path joined (`true`) or left the map. Called with the map's write
+    /// lock held, so the count never runs ahead of it.
+    fn note_path(&self, path: &str, joined: bool) {
+        let n = path.len() as u64;
+        if joined {
+            self.path_bytes
+                .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.path_bytes
+                .fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
+
+/// A `system/hash` in its wire form: what the index counts a hash as.
+pub(crate) const HASH_WIRE_BYTES: u64 = 33;
 
 impl Default for MemoryLocationIndex {
     fn default() -> Self {
@@ -2241,7 +2307,11 @@ impl LocationIndex for MemoryLocationIndex {
             );
             return;
         }
-        self.paths.write().unwrap().insert(path.to_string(), hash);
+        // The count moves under the map's lock, with the map.
+        let mut paths = self.paths.write().unwrap();
+        if paths.insert(path.to_string(), hash).is_none() {
+            self.note_path(path, true);
+        }
     }
 
     fn get(&self, path: &str) -> Option<Hash> {
@@ -2253,7 +2323,12 @@ impl LocationIndex for MemoryLocationIndex {
     }
 
     fn remove(&self, path: &str) -> Option<Hash> {
-        self.paths.write().unwrap().remove(path)
+        let mut paths = self.paths.write().unwrap();
+        let removed = paths.remove(path);
+        if removed.is_some() {
+            self.note_path(path, false);
+        }
+        removed
     }
 
     fn list(&self, prefix: &str) -> Vec<LocationEntry> {
@@ -2331,7 +2406,11 @@ impl LocationIndex for MemoryLocationIndex {
     fn compare_and_remove(&self, path: &str, expected: Hash) -> Result<Hash, CasError> {
         let mut paths = self.paths.write().unwrap();
         match paths.get(path) {
-            Some(current) if *current == expected => Ok(paths.remove(path).unwrap()),
+            Some(current) if *current == expected => {
+                let removed = paths.remove(path).unwrap();
+                self.note_path(path, false);
+                Ok(removed)
+            }
             Some(other) => Err(CasError::Mismatch(*other)),
             None => Err(CasError::NotFound),
         }
@@ -2343,17 +2422,12 @@ impl LocationIndex for MemoryLocationIndex {
             Some(current) => Err(CasError::Mismatch(*current)),
             None => {
                 paths.insert(path.to_string(), new_hash);
+                self.note_path(path, true);
                 Ok(())
             }
         }
     }
 }
-
-/// A body over this many bytes is *large*: what a cold-body store keeps on disk
-/// rather than in memory (`DESIGN-2026-11-15-b` §1). Everything else — headers,
-/// small bodies, locations — stays resident, so a synchronous `get` of it is
-/// always answered.
-pub const LARGE_BODY_BYTES: usize = 64 * 1024;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
@@ -2391,11 +2465,21 @@ pub mod opfs;
 #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
 pub mod idb;
 
-#[cfg(any(all(target_arch = "wasm32", feature = "wasm-idb-persist"), test))]
+/// The browser media's one core (step 5 (e)): IndexedDB and OPFS are each a
+/// `write_behind::Backend` beneath it.
+#[cfg(any(
+    all(
+        target_arch = "wasm32",
+        any(feature = "wasm-idb-persist", feature = "wasm-persist")
+    ),
+    test
+))]
 mod write_behind;
 
-#[cfg(test)]
-pub(crate) mod test_suite;
+/// The contract suite every backend runs (`PLAN-2026-11-18-a` §0), public to
+/// the browser test binaries behind `testing`.
+#[cfg(any(test, feature = "testing"))]
+pub mod test_suite;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -2416,46 +2500,97 @@ mod tests {
 
     // --- ContentStore tests (via shared suite) ---
 
+    /// Step 6: the memory index's bytes follow every write that adds or drops
+    /// a path — a set, a CAS create, a remove, a CAS remove — and no write that
+    /// rebinds one.
+    #[test]
+    fn the_memory_index_counts_its_bytes_through_every_write() {
+        let li = MemoryLocationIndex::new();
+        let h = |s: &str| Hash::compute("t", s.as_bytes());
+        let bytes = |paths: &[&str]| paths.iter().map(|p| p.len() as u64 + 33).sum::<u64>();
+        li.set("a/1", h("1"));
+        li.set("a/1", h("2"));
+        li.set("a/22", h("3"));
+        assert_eq!(li.index_bytes(), bytes(&["a/1", "a/22"]));
+        li.compare_and_swap("a/1", h("2"), h("4")).unwrap();
+        li.compare_and_create("b/333", h("5")).unwrap();
+        assert!(li.compare_and_create("b/333", h("6")).is_err());
+        assert_eq!(li.index_bytes(), bytes(&["a/1", "a/22", "b/333"]));
+        li.compare_and_remove("a/22", h("3")).unwrap();
+        assert!(li.remove("a/1").is_some());
+        assert!(li.remove("a/1").is_none());
+        assert_eq!(li.index_bytes(), bytes(&["b/333"]));
+        li.set("x\u{0}", h("7")); // refused (§5.4): not held, not counted
+        assert_eq!(li.index_bytes(), bytes(&["b/333"]));
+    }
+
     #[test]
     fn test_content_store_put_get() {
-        test_suite::test_content_store_put_get(&MemoryContentStore::new());
+        futures::executor::block_on(test_suite::test_content_store_put_get(
+            &MemoryContentStore::new(),
+        ));
     }
     #[test]
     fn test_content_store_load_answers_what_was_put() {
-        test_suite::test_content_store_load_answers_what_was_put(
+        futures::executor::block_on(test_suite::test_content_store_load_answers_what_was_put(
             &MemoryContentStore::new(),
-            &test_suite::ready_now,
-        );
+        ));
+    }
+
+    /// The closed lists, as a browser store runs them: every case on a fresh
+    /// store.
+    #[test]
+    fn the_whole_suite_runs_on_memory() {
+        futures::executor::block_on(test_suite::run_content_cases(|| async {
+            MemoryContentStore::new()
+        }));
+        futures::executor::block_on(test_suite::run_index_cases(|| async {
+            MemoryLocationIndex::new()
+        }));
     }
     #[test]
     fn test_content_store_header_answers_for_every_held_body() {
-        test_suite::test_content_store_header_answers_for_every_held_body(
-            &MemoryContentStore::new(),
+        futures::executor::block_on(
+            test_suite::test_content_store_header_answers_for_every_held_body(
+                &MemoryContentStore::new(),
+            ),
         );
     }
     #[test]
     fn test_content_store_has() {
-        test_suite::test_content_store_has(&MemoryContentStore::new());
+        futures::executor::block_on(test_suite::test_content_store_has(
+            &MemoryContentStore::new(),
+        ));
     }
     #[test]
     fn test_content_store_remove() {
-        test_suite::test_content_store_remove(&MemoryContentStore::new());
+        futures::executor::block_on(test_suite::test_content_store_remove(
+            &MemoryContentStore::new(),
+        ));
     }
     #[test]
     fn test_content_store_len() {
-        test_suite::test_content_store_len(&MemoryContentStore::new());
+        futures::executor::block_on(test_suite::test_content_store_len(
+            &MemoryContentStore::new(),
+        ));
     }
     #[test]
     fn test_content_store_get_missing() {
-        test_suite::test_content_store_get_missing(&MemoryContentStore::new());
+        futures::executor::block_on(test_suite::test_content_store_get_missing(
+            &MemoryContentStore::new(),
+        ));
     }
     #[test]
     fn test_content_store_put_overwrite() {
-        test_suite::test_content_store_put_overwrite(&MemoryContentStore::new());
+        futures::executor::block_on(test_suite::test_content_store_put_overwrite(
+            &MemoryContentStore::new(),
+        ));
     }
     #[test]
     fn test_content_store_multiple_entities() {
-        test_suite::test_content_store_multiple_entities(&MemoryContentStore::new());
+        futures::executor::block_on(test_suite::test_content_store_multiple_entities(
+            &MemoryContentStore::new(),
+        ));
     }
 
     // --- LocationIndex tests (via shared suite) ---
@@ -2965,6 +3100,48 @@ mod tests {
         assert!(
             index.get(&path).is_none(),
             "write should not have committed"
+        );
+    }
+
+    /// ⛔ **A compare-and-swap refused before the write says so**, with the
+    /// refusal the write without `expected` gives: `CasError::Refused`
+    /// carrying `409 cascade_depth_exceeded`. All three forms answered it
+    /// `CasError::Mismatch`, so `tree:put` with `expected_hash` answered `409
+    /// hash_mismatch` for it, and a loop retrying a mismatch never ended.
+    #[test]
+    fn a_compare_and_swap_refused_before_the_write_is_refused_not_a_mismatch() {
+        let (index, _events) = notifying_index();
+        let [a, b] =
+            ["a", "b"].map(|v| Hash::compute("t", &entity_ecf::to_ecf(&entity_ecf::text(v))));
+        let path = format!("/{}/test/cas", TEST_PEER);
+        index.inner.set(&path, a);
+        let _at_limit = cascade_depth::enter(index.id(), CASCADE_DEPTH_LIMIT);
+        let unconditional = now(index.set_async(&path, b, ExecutionContext::default()));
+        let refusals = [
+            now(index.compare_and_swap_async(&path, a, b, ExecutionContext::default())).err(),
+            now(index.compare_and_remove_async(&path, a, ExecutionContext::default())).err(),
+            now(index.compare_and_create_async(
+                &format!("{path}-new"),
+                b,
+                ExecutionContext::default(),
+            ))
+            .err(),
+        ];
+        for (form, refused) in ["swap", "remove", "create"].iter().zip(refusals) {
+            match refused {
+                Some(CasError::Refused(cr)) => {
+                    assert_eq!(
+                        *cr, unconditional,
+                        "{form}: not the unconditional write's refusal"
+                    )
+                }
+                other => panic!("{form}: a pre-write refusal answered {other:?}"),
+            }
+        }
+        assert_eq!(
+            index.get(&path),
+            Some(a),
+            "a refused compare-and-swap wrote"
         );
     }
 

@@ -12,17 +12,19 @@ use std::sync::Mutex;
 use entity_entity::Entity;
 use entity_hash::Hash;
 
-use crate::{ContentStore, Header, LoadFuture, MemoryContentStore, StoreError, LARGE_BODY_BYTES};
+use crate::{ContentStore, Header, LoadFuture, LoadResult, MemoryContentStore, StoreError};
 
-/// A content store whose large bodies are **cold**: held, but not in memory.
+/// A content store whose bodies a test makes **cold**: held, but not in memory.
 ///
 /// What a cold-body store does (`DESIGN-2026-11-15-b` §2), without IndexedDB:
-/// a body over [`LARGE_BODY_BYTES`] is held, so `has` is true and `header`
-/// answers, and `load` reads it (counted in [`loads`](Self::loads)), as a
-/// cold-body store's do. Small bodies answer as they do everywhere else.
+/// a body made cold ([`make_cold`](Self::make_cold)) is held, so `has` is true
+/// and `header` answers, and `load` reads it (counted in
+/// [`loads`](Self::loads)), as the browser stores' do for every body their
+/// cache does not hold. Every other body answers from memory.
 ///
-/// A body is also cold when a test says so ([`make_cold`](Self::make_cold)),
-/// whatever its size: the knob that outlives the size line (K-64). With
+/// ⛔ **No size makes a body cold** (step 5 (e), K-64): a body over 64 KiB
+/// used to be cold by itself, mirroring the size line the browser stores had,
+/// and they have none. A row that needs a cold body says which. With
 /// [`set_loads_wait_once`](Self::set_loads_wait_once) on, a cold body's `load`
 /// **pends once** before it answers, as IndexedDB's does, so a native row can
 /// see a caller that does not wait.
@@ -33,6 +35,7 @@ pub struct ColdBodiesStore {
     waited: AtomicUsize,
     unreadable: Mutex<HashSet<Hash>>,
     cold: Mutex<HashSet<Hash>>,
+    all_cold: std::sync::atomic::AtomicBool,
     full: std::sync::atomic::AtomicBool,
     loads_wait_once: std::sync::atomic::AtomicBool,
 }
@@ -42,16 +45,7 @@ impl ColdBodiesStore {
         Self::default()
     }
 
-    /// Always 0: it counted synchronous `get`s of a cold body, and step 5
-    /// deleted `ContentStore::get`, so the compiler is the gate now.
-    #[deprecated(
-        note = "always 0: there is no synchronous `get` to count (step 5); delete the assertion"
-    )]
-    pub fn cold_misses(&self) -> usize {
-        0
-    }
-
-    /// `load`s of a held large body: the reads a cold-body store does from disk.
+    /// `load`s of a body made cold: the reads a cold-body store does from disk.
     pub fn loads(&self) -> usize {
         self.loads.load(Ordering::Relaxed)
     }
@@ -68,6 +62,13 @@ impl ColdBodiesStore {
     /// (counted, and waiting once if [`set_loads_wait_once`](Self::set_loads_wait_once)).
     pub fn make_cold(&self, hash: Hash) {
         self.cold.lock().unwrap().insert(hash);
+    }
+
+    /// Make **every** body cold, held now or put later: a browser store whose
+    /// cache holds none of them. For a row whose bodies it does not name (the
+    /// chunks of a blob it builds through a writer).
+    pub fn make_all_cold(&self) {
+        self.all_cold.store(true, Ordering::Relaxed);
     }
 
     /// While on, a `load` of a cold body returns `Pending` once (waking its
@@ -93,7 +94,7 @@ impl ColdBodiesStore {
     }
 
     fn is_cold(&self, entity: &Entity) -> bool {
-        entity.data.len() > LARGE_BODY_BYTES
+        self.all_cold.load(Ordering::Relaxed)
             || self.cold.lock().unwrap().contains(&entity.content_hash)
     }
 }
@@ -155,6 +156,28 @@ impl ContentStore for ColdBodiesStore {
             }
         }
         Box::pin(std::future::ready(Ok(entity)))
+    }
+
+    /// What `load` answers at once; ⛔ a cold body whose load waits is `None`,
+    /// read and counted only by the `load` the next pass awaits — as the
+    /// browser stores answer from memory and start no read here.
+    fn load_now(&self, hash: &Hash) -> Option<LoadResult> {
+        let waits = self.loads_wait_once.load(Ordering::Relaxed)
+            && !self.is_unreadable(hash)
+            && self
+                .inner
+                .get_now(hash)
+                .as_ref()
+                .is_some_and(|e| self.is_cold(e));
+        if waits {
+            return None;
+        }
+        let mut read = self.load(hash);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match read.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(answer) => Some(answer),
+            std::task::Poll::Pending => None,
+        }
     }
 
     fn remove(&self, hash: &Hash) -> bool {
@@ -340,6 +363,68 @@ impl crate::LocationIndex for UnreadableUnder {
     }
 }
 
+/// A location index whose listing **fails partway** (-K DRAFT 2 §11.1): `scan`
+/// pages by one entry and refuses every page after the first, so a caller
+/// that kept what it had read would answer a shorter listing. Every other read
+/// answers from memory.
+pub struct FailsPartway {
+    inner: crate::MemoryLocationIndex,
+}
+
+impl FailsPartway {
+    pub fn new() -> Self {
+        Self {
+            inner: crate::MemoryLocationIndex::new(),
+        }
+    }
+}
+
+impl Default for FailsPartway {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl crate::LocationIndex for FailsPartway {
+    fn set(&self, path: &str, hash: Hash) {
+        self.inner.set(path, hash);
+    }
+    fn get(&self, path: &str) -> Option<Hash> {
+        self.inner.get(path)
+    }
+    fn has(&self, path: &str) -> bool {
+        self.inner.has(path)
+    }
+    fn remove(&self, path: &str) -> Option<Hash> {
+        self.inner.remove(path)
+    }
+    fn list(&self, prefix: &str) -> Vec<crate::LocationEntry> {
+        self.inner.list(prefix)
+    }
+    fn len_prefix(&self, prefix: &str) -> usize {
+        self.inner.len_prefix(prefix)
+    }
+    fn lookup<'a>(&'a self, path: &'a str) -> crate::IndexFuture<'a, Option<Hash>> {
+        self.inner.lookup(path)
+    }
+    fn probe<'a>(&'a self, path: &'a str) -> crate::IndexFuture<'a, bool> {
+        self.inner.probe(path)
+    }
+    fn scan<'a>(
+        &'a self,
+        prefix: &'a str,
+        after: Option<&'a str>,
+        _limit: usize,
+    ) -> crate::IndexFuture<'a, crate::ScanPage> {
+        if after.is_some() {
+            return crate::index_ready(Err(StoreError::Internal(
+                "the listing's second page could not be read (a test double)".into(),
+            )));
+        }
+        self.inner.scan(prefix, after, 1)
+    }
+}
+
 /// A content store whose writes are **deferred and then refused**: each `put`
 /// lands in memory and enlists the write scope it was made in, and that
 /// scope's commit fails `StoreError::Full`. A store that holds a scope's writes
@@ -398,6 +483,9 @@ impl ContentStore for RefusesCommit {
     fn load<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a> {
         Box::pin(std::future::ready(Ok(self.inner.get_now(hash))))
     }
+    fn load_now(&self, hash: &Hash) -> Option<LoadResult> {
+        Some(Ok(self.inner.get_now(hash)))
+    }
     fn remove(&self, hash: &Hash) -> bool {
         self.inner.remove(hash)
     }
@@ -424,24 +512,28 @@ mod tests {
         Entity::new("test/body", vec![7u8; len]).expect("entity")
     }
 
+    /// Step 5 (e): a body is cold because a row made it so, never because of
+    /// its size — a 1 MiB body nobody made cold answers from memory, and a
+    /// 16-byte one made cold is held, headed, and read.
     #[test]
-    fn a_large_body_is_held_but_not_in_memory() {
+    fn a_body_is_cold_when_made_cold_and_never_for_its_size() {
         let store = ColdBodiesStore::new();
-        let small = store.put(entity(16)).unwrap();
-        let large = store.put(entity(LARGE_BODY_BYTES + 1)).unwrap();
+        let big = store.put(entity(1024 * 1024)).unwrap();
+        let cold = store.put(entity(16)).unwrap();
+        store.make_cold(cold);
 
-        assert!(futures_lite_block_on(store.load(&small)).unwrap().is_some());
-        assert_eq!(store.loads(), 0, "a small body is not a cold read");
+        assert!(futures_lite_block_on(store.load(&big)).unwrap().is_some());
+        assert_eq!(store.loads(), 0, "a size made a body cold");
 
-        assert!(store.has(&large), "held");
-        let header = store.header(&large).expect("a header without the body");
-        assert_eq!(header.size, (LARGE_BODY_BYTES + 1) as u64);
+        assert!(store.has(&cold), "held");
+        let header = store.header(&cold).expect("a header without the body");
+        assert_eq!(header.size, 16);
         assert_eq!(store.loads(), 0, "a header is not a read");
 
-        let loaded = futures_lite_block_on(store.load(&large))
+        let loaded = futures_lite_block_on(store.load(&cold))
             .expect("the read succeeds")
             .expect("load reads a cold body");
-        assert_eq!(loaded.data.len(), LARGE_BODY_BYTES + 1);
+        assert_eq!(loaded.data.len(), 16);
         assert_eq!(store.loads(), 1);
     }
 

@@ -129,6 +129,11 @@ pub struct LocalPeer<'a> {
 /// `root content hash → does this peer hold its issuance record`.
 pub type IssuanceLookup<'a> = dyn Fn(&Hash) -> bool + Send + Sync + 'a;
 
+/// `link content hash → does this peer hold a revocation marker for it` —
+/// §5.1 `marker_exists`, supplied as [`RevocationView::marker_exists`] so the
+/// marker read keeps its one statement.
+pub type MarkerLookup<'a> = dyn Fn(&Hash) -> bool + Send + Sync + 'a;
+
 /// ⛔ **Whose issuance record a chain's root is checked against** (-K §5.5).
 ///
 /// > *"…and the local peer holds its issuance record of the root (§5.1). With
@@ -138,9 +143,19 @@ pub type IssuanceLookup<'a> = dyn Fn(&Hash) -> bool + Send + Sync + 'a;
 /// > against the issuer."*
 #[derive(Clone, Copy)]
 pub enum Issuance<'a> {
-    /// The frame peer IS this peer: a root it signed verifies only while this
-    /// lookup answers `true` for the root's content hash.
-    Records(&'a IssuanceLookup<'a>),
+    /// The frame peer IS this peer: a root it signed verifies only while
+    /// `held` answers `true` for the root's content hash.
+    ///
+    /// ⛔ **`marked` is how a missing record yields to a marker** (-K DRAFT 2
+    /// §3.3): *"A root with a marker answers `capability_revoked`, whether or
+    /// not its record is held."* The record check sits in the chain step,
+    /// which §6.5 runs before revocation, so without it a revoked root whose
+    /// record was dropped answers `capability_denied`. Measured by go's
+    /// `authz.authz_revoked_record_dropped_still_revoked`.
+    Records {
+        held: &'a IssuanceLookup<'a>,
+        marked: &'a MarkerLookup<'a>,
+    },
     /// The frame peer is ANOTHER peer — the presented-authority arm (§1.4
     /// PD-2, narrowed by `-I`), which verifies a credential the target minted
     /// in the target's frame. The record is the target's, and the target
@@ -149,10 +164,26 @@ pub enum Issuance<'a> {
 }
 
 impl Issuance<'_> {
-    fn admits(&self, root: &Hash) -> bool {
+    /// -K §5.5's record step of root trust, over the whole presented `chain`
+    /// (leaf to root) — ⭐ **the one statement of the DRAFT 2 pin**: no
+    /// record is `NoIssuanceRecord` (`403 capability_denied`) **unless a link
+    /// of the chain carries a held marker**, which is `CapabilityRevoked`
+    /// (`403 capability_revoked`).
+    fn root_trust(
+        &self,
+        root: &Hash,
+        chain: &[(Entity, CapabilityChainFields)],
+    ) -> Result<(), ProtocolError> {
         match self {
-            Issuance::Records(held) => held(root),
-            Issuance::TheFramePeers => true,
+            Issuance::TheFramePeers => Ok(()),
+            Issuance::Records { held, .. } if held(root) => Ok(()),
+            Issuance::Records { marked, .. } => {
+                if chain.iter().any(|(link, _)| marked(&link.content_hash)) {
+                    Err(ProtocolError::CapabilityRevoked)
+                } else {
+                    Err(ProtocolError::NoIssuanceRecord)
+                }
+            }
         }
     }
 }
@@ -174,7 +205,7 @@ impl std::fmt::Debug for LocalPeer<'_> {
             .field(
                 "issued",
                 &match self.issued {
-                    Issuance::Records(_) => "records",
+                    Issuance::Records { .. } => "records",
                     Issuance::TheFramePeers => "the frame peer's",
                 },
             )
@@ -1907,10 +1938,9 @@ pub fn verify_capability_chain_structure(
                     if granter_peer_id != local_peer_id {
                         return Err(ProtocolError::NotLocalPeer);
                     }
-                    // -K §5.5: and the local peer holds its issuance record.
-                    if !local.issued.admits(&current_hash) {
-                        return Err(ProtocolError::NoIssuanceRecord);
-                    }
+                    // -K §5.5: and the local peer holds its issuance record
+                    // (or, lacking it, a marker answers — DRAFT 2 §3.3).
+                    local.issued.root_trust(&current_hash, &chain)?;
                 }
             }
 
@@ -2081,9 +2111,7 @@ pub fn verify_capability_chain_structure(
                 }
                 // -K §5.5: *"For a multi-sig root, the local peer holds its
                 // record of having signed it."*
-                if !local.issued.admits(&current_hash) {
-                    return Err(ProtocolError::NoIssuanceRecord);
-                }
+                local.issued.root_trust(&current_hash, &chain)?;
                 // Multi-sig is root-only (M3) — no chain-linkage check at this
                 // position.
             }

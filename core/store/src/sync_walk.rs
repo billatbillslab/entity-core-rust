@@ -4,9 +4,10 @@
 //! `check_creator_authority`, the compute expression walker) resolve each hash
 //! through a synchronous callback. A store whose reads may wait cannot answer
 //! one from inside it. [`load_for_sync_walk`] runs such a walk over what it has
-//! — the carried entities, then what it has loaded — notes every hash the walk
-//! asked for and did not get, reads those with [`ContentStore::load`], and runs
-//! the walk again until it asks for nothing it has not already tried.
+//! — the carried entities, what it has loaded, and what the store answers
+//! without waiting — notes every hash the walk asked for that would have
+//! waited, reads those with [`ContentStore::load`], and runs the walk again
+//! until it misses nothing.
 //!
 //! ⭐ **One rule, one statement.** This was three copies — subscription's
 //! `walk_with_loads`, continuation's and compute's `load_for_sync_walk` — and a
@@ -21,62 +22,93 @@ use entity_hash::Hash;
 use crate::{ContentStore, LocationEntry, LocationIndex, StoreError};
 
 /// What a synchronous computation run under [`read_ahead`] reads through: the
-/// carried entities, then what has been loaded, then nothing. Every miss is
-/// noted, so the next pass has it. `Sync`, so it fits a callback that must be
-/// `Send + Sync` (`entity_protocol`'s pointer and issuance lookups).
+/// carried entities, then what has been read, then **the store, if it can
+/// answer now** ([`ContentStore::load_now`], an index read polled once). Only
+/// a read that would wait is noted, so the next pass has it. `Sync`, so it
+/// fits a callback that must be `Send + Sync` (`entity_protocol`'s pointer
+/// and issuance lookups).
+///
+/// ⛔ **A read the store can answer now answers inside the pass** (K-66). Each
+/// pass runs the whole computation, so a pass per dependency level costs
+/// depth × the computation — ~27× on compute over a memory store, where every
+/// read answers at once. Only a read that waits (a cold body in a browser
+/// store) costs a pass.
 pub struct ReadAhead<'c> {
     carried: &'c HashMap<Hash, Entity>,
-    bodies: HashMap<Hash, Entity>,
-    paths: HashMap<String, Option<Hash>>,
-    listings: HashMap<String, Vec<LocationEntry>>,
+    store: &'c dyn ContentStore,
+    index: &'c dyn LocationIndex,
+    bodies: Mutex<HashMap<Hash, Entity>>,
+    paths: Mutex<HashMap<String, Option<Hash>>>,
+    listings: Mutex<HashMap<String, Vec<LocationEntry>>>,
     missed_bodies: Mutex<Vec<Hash>>,
     missed_paths: Mutex<Vec<String>>,
     missed_listings: Mutex<Vec<String>>,
-    tried: HashSet<Hash>,
+    tried: Mutex<HashSet<Hash>>,
 }
 
 impl ReadAhead<'_> {
-    /// A body: carried, else loaded, else `None` (and noted, if not tried).
+    /// A body: carried, else read, else the store's answer now, else `None`
+    /// (and noted, if not tried).
     pub fn entity(&self, h: &Hash) -> Option<Entity> {
-        if let Some(e) = self.carried.get(h).or_else(|| self.bodies.get(h)) {
+        if let Some(e) = self.carried.get(h) {
             return Some(e.clone());
         }
-        if !self.tried.contains(h) {
-            lock(&self.missed_bodies).push(*h);
+        if let Some(e) = lock(&self.bodies).get(h) {
+            return Some(e.clone());
         }
+        if lock(&self.tried).contains(h) {
+            return None;
+        }
+        // ⚠ A failed read is noted, not answered: the awaited read between
+        // passes reads it again and is `read_ahead`'s `Err` — one road for
+        // every failure.
+        if let Some(Ok(held)) = self.store.load_now(h) {
+            lock(&self.tried).insert(*h);
+            if let Some(e) = &held {
+                lock(&self.bodies).insert(*h, e.clone());
+            }
+            return held;
+        }
+        lock(&self.missed_bodies).push(*h);
         None
     }
 
-    /// An index binding: looked up, else `None` (and noted, if not looked up).
+    /// An index binding: looked up, else the index's answer now, else `None`
+    /// (and noted, if not looked up).
     pub fn locate(&self, path: &str) -> Option<Hash> {
-        match self.paths.get(path) {
-            Some(bound) => *bound,
-            None => {
-                lock(&self.missed_paths).push(path.to_string());
-                None
-            }
+        if let Some(bound) = lock(&self.paths).get(path) {
+            return *bound;
         }
+        if let Some(Ok(bound)) = now(self.index.lookup(path)) {
+            lock(&self.paths).insert(path.to_string(), bound);
+            return bound;
+        }
+        lock(&self.missed_paths).push(path.to_string());
+        None
     }
 
-    /// Every binding under `prefix`, in path order: listed, else empty (and
-    /// noted, if not listed). Listed with [`crate::scan_all`], so ⛔ **a
-    /// listing that fails is [`read_ahead`]'s `Err`**, never an empty one.
+    /// Every binding under `prefix`, in path order: listed, else the index's
+    /// listing now, else empty (and noted, if not listed). Listed with
+    /// [`crate::scan_all`], so ⛔ **a listing that fails is [`read_ahead`]'s
+    /// `Err`**, never an empty one.
     pub fn list(&self, prefix: &str) -> Vec<LocationEntry> {
-        match self.listings.get(prefix) {
-            Some(entries) => entries.clone(),
-            None => {
-                lock(&self.missed_listings).push(prefix.to_string());
-                Vec::new()
-            }
+        if let Some(entries) = lock(&self.listings).get(prefix) {
+            return entries.clone();
         }
+        if let Some(Ok(entries)) = now(Box::pin(crate::scan_all(self.index, prefix))) {
+            lock(&self.listings).insert(prefix.to_string(), entries.clone());
+            return entries;
+        }
+        lock(&self.missed_listings).push(prefix.to_string());
+        Vec::new()
     }
 
-    /// Whether this pass has asked for a body or a binding it does not have
-    /// yet — so [`read_ahead`] will run it again, and what it computed from
-    /// here on may not be what the last pass computes. ⛔ **A computation
-    /// with a side effect makes none in such a pass** (compute's dispatch):
-    /// a pass that has read everything it asked for so far is the last pass's
-    /// prefix.
+    /// Whether this pass has asked for a body or a binding it could not read
+    /// without waiting — so [`read_ahead`] will run it again, and what it
+    /// computed from here on may not be what the last pass computes. ⛔ **A
+    /// computation with a side effect makes none in such a pass** (compute's
+    /// dispatch): a pass that has read everything it asked for so far is the
+    /// last pass's prefix.
     pub fn incomplete(&self) -> bool {
         !lock(&self.missed_bodies).is_empty()
             || !lock(&self.missed_paths).is_empty()
@@ -93,14 +125,26 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `read`, polled once: its answer if it did not wait. One that would is
+/// dropped; the awaited read between passes reads it.
+fn now<F: std::future::Future + Unpin>(mut read: F) -> Option<F::Output> {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match std::pin::Pin::new(&mut read).poll(&mut cx) {
+        std::task::Poll::Ready(answer) => Some(answer),
+        std::task::Poll::Pending => None,
+    }
+}
+
 /// Run `compute` — synchronous, and **free of side effects**, since it runs
 /// once per pass — over a [`ReadAhead`] of `carried`, `store` and `index`.
 ///
-/// Each pass notes every body, binding and listing it asked for and did not
-/// have; they are read with [`ContentStore::load`], [`LocationIndex::lookup`]
-/// and [`crate::scan_all`], and the computation runs again, until a pass asks
-/// for nothing new. Each hash, path and prefix is read at most once. The answer is the one `compute` gives over
-/// `carried`-then-`get` on a healthy store.
+/// A read the store answers at once answers inside the pass. Each pass notes
+/// every body, binding and listing it asked for that would have waited; they
+/// are read with [`ContentStore::load`], [`LocationIndex::lookup`] and
+/// [`crate::scan_all`], and the computation runs again, until a pass misses
+/// nothing. **On a store that never waits that is one pass.** Each hash, path
+/// and prefix is read at most once. The answer is the one `compute` gives
+/// over `carried`-then-the-store on a healthy store.
 ///
 /// ⛔ **A read that fails is `Err`**, never a body or a binding the computation
 /// could not reach (K-41, §6.7.6): a computation's own *unreachable* verdicts
@@ -111,15 +155,17 @@ pub async fn read_ahead<R>(
     carried: &HashMap<Hash, Entity>,
     compute: impl Fn(&ReadAhead<'_>) -> R,
 ) -> Result<R, StoreError> {
-    let mut ra = ReadAhead {
+    let ra = ReadAhead {
         carried,
-        bodies: HashMap::new(),
-        paths: HashMap::new(),
-        listings: HashMap::new(),
+        store,
+        index,
+        bodies: Mutex::new(HashMap::new()),
+        paths: Mutex::new(HashMap::new()),
+        listings: Mutex::new(HashMap::new()),
         missed_bodies: Mutex::new(Vec::new()),
         missed_paths: Mutex::new(Vec::new()),
         missed_listings: Mutex::new(Vec::new()),
-        tried: HashSet::new(),
+        tried: Mutex::new(HashSet::new()),
     };
     loop {
         let result = compute(&ra);
@@ -130,26 +176,26 @@ pub async fn read_ahead<R>(
             return Ok(result);
         }
         for h in bodies {
-            if !ra.tried.insert(h) {
+            if !lock(&ra.tried).insert(h) {
                 continue;
             }
             if let Some(e) = store.load(&h).await? {
-                ra.bodies.insert(h, e);
+                lock(&ra.bodies).insert(h, e);
             }
         }
         for p in paths {
-            if ra.paths.contains_key(&p) {
+            if lock(&ra.paths).contains_key(&p) {
                 continue;
             }
             let bound = index.lookup(&p).await?;
-            ra.paths.insert(p, bound);
+            lock(&ra.paths).insert(p, bound);
         }
         for prefix in listings {
-            if ra.listings.contains_key(&prefix) {
+            if lock(&ra.listings).contains_key(&prefix) {
                 continue;
             }
             let entries = crate::scan_all(index, &prefix).await?;
-            ra.listings.insert(prefix, entries);
+            lock(&ra.listings).insert(prefix, entries);
         }
     }
 }
@@ -326,6 +372,8 @@ mod tests {
     fn a_pass_is_incomplete_from_its_first_miss_and_the_last_pass_never_is() {
         let store = ColdBodiesStore::new();
         let (a, b, _) = chain(&store);
+        store.make_cold(a.content_hash);
+        store.set_loads_wait_once(true);
         let index = crate::MemoryLocationIndex::new();
         let passes = Mutex::new(Vec::new());
         futures::executor::block_on(read_ahead(&store, &index, &HashMap::new(), |ra| {
@@ -337,6 +385,105 @@ mod tests {
         let passes = passes.into_inner().unwrap();
         assert_eq!(passes.first(), Some(&(false, true, false)), "{passes:?}");
         assert_eq!(passes.last(), Some(&(false, false, true)), "{passes:?}");
+    }
+
+    /// A chain of `n` links, each body naming the next, every body put.
+    fn long_chain(store: &dyn ContentStore, n: u8) -> Vec<Hash> {
+        let mut next = None;
+        let mut hashes = vec![];
+        for i in (0..n).rev() {
+            let e = link(i, next);
+            next = Some(e.content_hash);
+            hashes.push(store.put(e).unwrap());
+        }
+        hashes.reverse();
+        hashes
+    }
+
+    /// Runs `follow` from `start` under `read_ahead`, counting its passes.
+    fn passes_to_follow(
+        store: &dyn ContentStore,
+        index: &dyn LocationIndex,
+        start: Hash,
+    ) -> (Vec<Hash>, usize) {
+        let passes = Mutex::new(0usize);
+        let out = futures::executor::block_on(read_ahead(store, index, &HashMap::new(), |ra| {
+            *lock(&passes) += 1;
+            follow(start)(&|h: &Hash| ra.entity(h))
+        }))
+        .unwrap();
+        (out, passes.into_inner().unwrap())
+    }
+
+    /// ⛔ K-66: **on a store that never waits, a dependent chain is ONE pass**,
+    /// not one per link. Each pass runs the whole computation, so a pass per
+    /// level made compute ~27× slower over a memory store. A count, not a
+    /// time: `n` links, one pass, through the body reads and the binding.
+    #[test]
+    fn a_dependent_chain_over_a_store_that_never_waits_is_one_pass() {
+        let store = crate::MemoryContentStore::new();
+        let chain = long_chain(&store, 40);
+        let index = crate::MemoryLocationIndex::new();
+        let (out, passes) = passes_to_follow(&store, &index, chain[0]);
+        assert_eq!(out, chain, "control: the walk reached every link");
+        assert_eq!(passes, 1, "a read the store answered at once cost a pass");
+
+        // The index half: a binding and a listing the index answers at once.
+        index.set("/p/head", chain[0]);
+        let passes = Mutex::new(0usize);
+        let out = futures::executor::block_on(read_ahead(&store, &index, &HashMap::new(), |ra| {
+            *lock(&passes) += 1;
+            let listed = ra.list("/p/").len();
+            let head = ra.locate("/p/head").expect("bound");
+            (listed, follow(head)(&|h: &Hash| ra.entity(h)).len())
+        }))
+        .unwrap();
+        assert_eq!(out, (1, 40));
+        assert_eq!(passes.into_inner().unwrap(), 1, "an index read cost a pass");
+    }
+
+    /// ⛔ **Only a read that waits costs a pass, and it is read once**: a
+    /// chain whose every third body is cold and waits takes one pass per cold
+    /// link plus the last, and each cold body is loaded once — the in-pass
+    /// read starts no read of its own (`ContentStore::load_now`).
+    #[test]
+    fn only_a_read_that_waits_costs_a_pass_and_it_is_read_once() {
+        let store = ColdBodiesStore::new();
+        let chain = long_chain(&store, 30);
+        let cold: Vec<Hash> = chain.iter().copied().step_by(3).collect();
+        for h in &cold {
+            store.make_cold(*h);
+        }
+        store.set_loads_wait_once(true);
+        let (out, passes) = passes_to_follow(&store, &crate::MemoryLocationIndex::new(), chain[0]);
+        assert_eq!(out, chain);
+        assert_eq!(
+            passes,
+            cold.len() + 1,
+            "passes are the waiting reads, plus the last"
+        );
+        assert_eq!(
+            store.loads(),
+            cold.len(),
+            "a waiting body was read more than once"
+        );
+        assert_eq!(store.waited(), cold.len());
+    }
+
+    /// ⛔ A body the store answers at once and **cannot read** is still `Err`,
+    /// through the awaited read: the in-pass read never answers a failure as
+    /// absence.
+    #[test]
+    fn a_body_that_fails_at_once_is_an_error_not_an_absence() {
+        let store = ColdBodiesStore::new();
+        let chain = long_chain(&store, 5);
+        store.make_unreadable(chain[3]);
+        let out = futures::executor::block_on(load_for_sync_walk(
+            &store,
+            &HashMap::new(),
+            follow(chain[0]),
+        ));
+        assert!(out.is_err(), "an unreadable link read as the end: {out:?}");
     }
 
     /// The reader is `Sync`: it can stand behind a `Send + Sync` callback.

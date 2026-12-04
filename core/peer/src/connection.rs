@@ -2757,12 +2757,13 @@ pub(crate) async fn build_connection_grant_response(
     // writes are dialer-side).
     crate::liveness::write_connected_status(
         shared.content_store.as_ref(),
-        shared.location_index.as_ref(),
+        shared.pipeline.as_ref(),
         shared.peer_id.as_str(),
         remote_peer_id.as_str(),
         &grantee_hash,
         None,
-    );
+    )
+    .await;
 
     let cap_sig_bytes = shared.keypair.sign(&cap_entity.content_hash.to_bytes());
     let cap_sig_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
@@ -3764,15 +3765,25 @@ async fn dispatch_request_unsaved(
             let h = ra.locate(&entity_hash::invariant_signature_path(&signer_pid, target))?;
             ra.entity(&h)
         };
-        // -K §5.5: root trust reads this peer's issuance records.
+        // -K §5.5: root trust reads this peer's issuance records, and a
+        // missing one yields to a held marker (DRAFT 2 §3.3).
         let holds_record = |root: &entity_hash::Hash| {
             entity_handler::holds_issuance_record_via(&pid_string, root, |p| ra.locate(p))
+        };
+        let marked = |link: &entity_hash::Hash| {
+            entity_protocol::RevocationView::marker_exists(
+                &crate::revocation::PeerRevocationView::new(&pid_string, ra),
+                link,
+            )
         };
         let verify_ctx = entity_protocol::VerifyContext::new(
             entity_protocol::LocalPeer::new(
                 &pid_string,
                 shared.identity_hash,
-                entity_protocol::Issuance::Records(&holds_record),
+                entity_protocol::Issuance::Records {
+                    held: &holds_record,
+                    marked: &marked,
+                },
             )
             .with_signature_lookup(&signature_from_pointer),
         )
@@ -5727,7 +5738,7 @@ async fn dispatch_tree_only_handler(
         &expression_path,
         grant,
         shared.content_store.clone(),
-        shared.location_index.clone(),
+        shared.pipeline.clone(),
         shared.keypair.peer_id().as_str(),
         ctx,
         output_type.as_deref(),
@@ -6009,9 +6020,16 @@ fn standing_principal_pass(
             let h = ra.locate(&entity_hash::invariant_signature_path(&signer_pid, target))?;
             ra.entity(&h)
         };
-    // -K §5.5: a standing principal rooted here needs this peer's record.
+    // -K §5.5: a standing principal rooted here needs this peer's record,
+    // and a missing one yields to a held marker (DRAFT 2 §3.3).
     let holds_record = |root: &entity_hash::Hash| {
         entity_handler::holds_issuance_record_via(pid, root, |p| ra.locate(p))
+    };
+    let marked = |link: &entity_hash::Hash| {
+        entity_protocol::RevocationView::marker_exists(
+            &crate::revocation::PeerRevocationView::new(pid, ra),
+            link,
+        )
     };
     entity_protocol::verify_capability_chain(
         &cap.content_hash,
@@ -6019,7 +6037,10 @@ fn standing_principal_pass(
         &entity_protocol::LocalPeer::new(
             pid,
             shared.identity_hash,
-            entity_protocol::Issuance::Records(&holds_record),
+            entity_protocol::Issuance::Records {
+                held: &holds_record,
+                marked: &marked,
+            },
         )
         .with_signature_lookup(&signature_from_pointer),
     )

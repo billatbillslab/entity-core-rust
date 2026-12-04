@@ -1781,9 +1781,19 @@ and only when the subscription's grant landed in the bootstrap's millisecond).
 - **Drop a record only once no other path still binds the token.** `RegisteredHandler::close`
   lists `system/capability/grants/` first. ROLE and IDENTITY step `created_at` until the bytes are
   unique, which is the other way out (*"a millisecond does not make a mint unique"*, above).
-- ⛔ **Never drop a record as part of a revocation.** Root trust runs before the revocation step, so
-  a revoked root whose record is gone answers `capability_denied`, not `capability_revoked` (go's
-  R3). `drop_issuance_record`'s doc says so.
+- ⛔ **Never drop a record as part of a revocation** — DRAFT 2 deleted revoke's optional unbind; a
+  revocation is a marker. (The code no longer depends on it: see the DRAFT 2 pin below.)
+
+**DRAFT 2 pinned the code, and our DRAFT 1 rows could not have seen why** (2026-11-19, an instance of
+`AGENTS.md`'s ratified *an order row must fail two steps*). Root trust's record check runs in the chain
+step, before revocation, so a marked root whose record was dropped answered `capability_denied`. Our
+DRAFT 1 rows each failed ONE step (a dropped record; a marked root with its record held) and stayed
+green; only go's `authz_revoked_record_dropped_still_revoked`, which fails both, was red. The fix is
+one statement: `Issuance::Records { held, marked }` and `Issuance::root_trust` (`verify.rs`) — no
+record is `NoIssuanceRecord` **unless a link of the chain is marked**, then `CapabilityRevoked`.
+`marked` is `RevocationView::marker_exists`, never a restated path read. **§3.2's sweep** drops records
+of roots `Expired` under §5.5's predicate (`sweep_expired_issuance_records_async`, started from
+`start_engines`), and owes the discard record `R` nothing: a record is positive, dropping one narrows.
 
 **The second half is the subject rule, and a relay got our tree wrong.** go's relay read *"no road
 where rust presents a handler grant"*. NETWORK's standing continuations carry the handler grant as
@@ -1793,8 +1803,13 @@ presented", and find the presentation roads by grepping the CONSUMERS (`opts.cap
 `dispatch_capability`), never the mint sites.**
 
 **Enforcement:** `issuance_record_sites.rs` (a closed per-file set of `record_issuance(` sites;
-`Issuance::TheFramePeers` has one production use; no `Records(&|_| true)` outside tests), and
-`k_issuance_records.rs` (restart, dropped record, no un-revoke, a failed write delivers nothing).
+`Issuance::TheFramePeers` has one production use; no `held: &|_| true` or `marked: &|_| false`
+outside tests), `k_issuance_records.rs` (restart, dropped record, no un-revoke, a failed write
+delivers nothing, **a marked root with its record dropped answers `capability_revoked`, the boot
+sweep**), `multisig.rs`'s `k_draft_2_a_missing_record_yields_to_a_marker_on_any_link` (both root
+branches, a marker on the child only), and `core/tree`'s
+`a_listing_whose_read_fails_partway_is_a_storage_error_not_a_shorter_listing` (§11.1). All
+mutation-checked red.
 ⚠ **What no gate sees:** a NEW mint site that records nothing. `mint_site_authority.rs` lists every
 `CapabilityToken {` construction, so a presentable root added there owes a `SITES` line in the
 record gate in the same edit.

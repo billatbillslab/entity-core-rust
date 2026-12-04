@@ -1118,12 +1118,13 @@ pub struct WireMemoryStats {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireStoreMemory {
     pub peer_id: String,
-    /// Bytes of entity bodies in memory: the small ones.
+    /// Bytes of entity bodies in memory: queued for write, and cached.
     pub resident_bytes: u64,
-    /// Large bodies held on disk and not in memory.
+    /// Bodies held on disk: every one since step 5 (e) (the names are the
+    /// wire's, from when only those over the size line were).
     pub held_large_count: u64,
     pub held_large_bytes: u64,
-    /// Reads of a large body from disk, and the ones that failed (should be 0).
+    /// Reads of a body from disk, and the ones that failed (should be 0).
     pub disk_reads: u64,
     pub disk_read_errors: u64,
     /// The journal's size on disk, removed entities included (nothing compacts it).

@@ -375,16 +375,12 @@ fn eval_apply_handler(
 /// Walk the tree backward from `path` to find the longest-prefix `system/handler`
 /// entity (V7 §6.6). Returns the matched handler entity, or None if no handler
 /// exists along the path. Pure tree-only resolution — no registry consulted.
-// The evaluator stays synchronous (a trampoline under `stacker`): the tree read
-// is the index's synchronous `get` (a storage primitive the lock names; it
-// stays), the body read is `ctx.read_body` (the caller's resolver).
-#[allow(clippy::disallowed_methods)]
 fn resolve_handler_entity_in_tree(ctx: &EvalContext<'_>, path: &str) -> Option<Entity> {
     let qualified = qualify_path(path, ctx.local_peer_id);
     let segments: Vec<&str> = qualified.split('/').filter(|s| !s.is_empty()).collect();
     for i in (1..=segments.len()).rev() {
         let prefix = format!("/{}", segments[..i].join("/"));
-        let hash = ctx.location_index.get(&prefix)?;
+        let hash = ctx.tree_get(&prefix)?;
         if let Some(entity) = ctx.read_body(&hash) {
             if entity.entity_type == "system/handler" {
                 return Some(entity);
@@ -399,10 +395,6 @@ fn resolve_handler_entity_in_tree(ctx: &EvalContext<'_>, path: &str) -> Option<E
 /// Walks: dispatch path → handler entity → interface path → interface entity →
 /// operations[op].input_type. Returns None when any step is missing — caller
 /// falls back to `primitive/map` per spec (no type-extension scenario).
-// The evaluator stays synchronous (a trampoline under `stacker`): the tree read
-// is the index's synchronous `get` (a storage primitive the lock names; it
-// stays), the body read is `ctx.read_body` (the caller's resolver).
-#[allow(clippy::disallowed_methods)]
 fn resolve_operation_input_type(
     ctx: &EvalContext<'_>,
     path: &str,
@@ -412,7 +404,7 @@ fn resolve_operation_input_type(
     let handler_data = decode_data(&handler_entity)?;
     let interface_path = data_str(&handler_data, "interface")?;
     let qualified_interface = qualify_path(&interface_path, ctx.local_peer_id);
-    let iface_hash = ctx.location_index.get(&qualified_interface)?;
+    let iface_hash = ctx.tree_get(&qualified_interface)?;
     let iface_entity = ctx.read_body(&iface_hash)?;
     let iface_data = decode_data(&iface_entity)?;
     let operations = iface_data.get("operations")?;

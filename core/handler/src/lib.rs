@@ -28,7 +28,8 @@ pub mod issuance_record;
 pub use issuance_record::{
     drop_issuance_record_async, holds_issuance_record_async, holds_issuance_record_via,
     record_issuance_async, refused_as_store_error, store_refusal, store_refusal_result,
-    write_refusal_result, STATUS_INSUFFICIENT_STORAGE,
+    sweep_expired_issuance_records_async, write_refusal_result, IssuanceSweep,
+    STATUS_INSUFFICIENT_STORAGE,
 };
 // ⛔ **`seam_mint` is DELETED — revision 11 withdrew the seam rule**
 // (`entity-core-protocol` `42ee763`). What bounds a mint now is S-15: the

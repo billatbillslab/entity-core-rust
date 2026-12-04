@@ -210,7 +210,15 @@ fake), and that is all `make test` sees of them.
 
 - **`make test-browser`** runs `idb_browser`, `idb_worker_browser`, `opfs_browser` and the SDK's
   `idb_barrier_browser` in headless Firefox (`BROWSER_TEST_CRATES` / `BROWSER_TEST_SDK`). Its image
-  apt-installs Firefox and fetches geckodriver, so it needs the network. It is in `make check`.
+  apt-installs Firefox and fetches geckodriver, so it needs the network. It is in `make check`. Since
+  step 5 (e) it runs **the store contract suite** on IndexedDB (page and worker) and OPFS
+  (`the_shared_suite_runs_on_*`), and both stores are one core (`write_behind.rs`) over two media.
+- ⚠ **An OPFS store's journals stay locked while ANY clone of its core lives** — a checkpoint handle
+  (`OpfsStore::checkpoint`), a drain in flight, a retry backed off after a failed batch. A reopen of the
+  same root in that worker then fails `createSyncAccessHandle: NoModificationAllowedError`, which reads
+  like a leaked `JournalHandle`, not like a held handle in the row's own scope (2026-11-19: one row's
+  `cp` outlived its store). Checkpoint, drop every handle, then reopen. Enforcement: the doc on
+  `OpfsStore::open`, and `a_full_disk_is_storage_full_and_loses_nothing`, which drops its handle.
 - **`make lint`** clippies `entity-store` for wasm32 three times: all three features unified with
   the browser tests, then `wasm-idb-persist` alone and `wasm-persist` alone (`--lib`). The unified
   lane cannot see a helper gated for one store that the other does not build (`js_error`).
@@ -289,3 +297,32 @@ crate that fails to compile hides every crate downstream of it. ⚠ `--all-targe
 feature off, never built the file, and dropped a file-level allow it still needed. `make lint` (workspace feature
 unification) caught it at the merge. Brief an agent to run `--features` its crate's feature-gated test files need,
 and run the workspace lint on the merge, never only the agents' green runs.
+
+
+## ⛔ A wasm32-only crate is linted by no lane unless a lane names it — and clippy cannot see `drop(guard)` (2026-11-19)
+
+**Symptom:** the worker host carried `#![allow(clippy::await_holding_refcell_ref)]` as "known debt" while four of its
+handlers held `state.borrow()` across an await (a concurrent `borrow_mut` panicked the worker), and nothing in the
+gate would have said so had the allow been deleted: `bindings/wasm-worker-host` is `#![cfg(target_arch = "wasm32")]`,
+so the native clippy compiles an empty crate, and `make lint`'s wasm lane linted only `entity-store`.
+
+**Rule:** a wasm32-only crate is in a wasm clippy lane by name, or its lints are unenforced (`make lint` now lints
+`entity-wasm-worker-host`). ⚠ **`await_holding_refcell_ref` does not recognise an explicit `drop(st)` before the
+await** (the four handlers that already dropped it were flagged too): scope the borrow in a block that YIELDS the
+owning future, and await outside it. **Enforcement:** the `make lint` lane. ⚠ Not yet in a lane: the worker proxy and
+protocol crates, which fail wasm clippy today on two `entity-sdk` warnings they pull in (`lib.rs`'s needless `mut`,
+`follow.rs`'s never-built `Continuation` variant) — a cleanup, owed.
+
+## os error 13 from ANOTHER SEAT: a container mounting the parent directory (2026-11-19)
+
+**Symptom:** `could not parse/generate dep info … Permission denied (os error 13)`, or `could not find Cargo.toml in
+/work`, recurring on re-run, with no container of ours running in parallel. **Cause:** another seat's container
+mounting a parent directory that contains this tree relabels `/work` under ours; seen with an
+`entity-workbench-go` `golang` container running `make test-each-native`. **Check:** `podman ps`, then
+`podman inspect <id> --format '{{range .Mounts}}{{.Source}} {{end}}'` for a mount of the parent directory; wait for it
+to exit, then re-run. ⚠ **A seat that starts a fresh container every minute or two never "exits"** (2026-11-19: a
+stream of `golang:1.25` runs, seen in `podman events --since 45m --filter event=start`, which also shows the `--rm`
+ones `podman ps -a` has already forgotten). Then run our lanes **unlabelled**, the same verbs:
+`make <verb> CAP_CPUS="4 --security-opt label=disable"` — podman neither relabels our volumes (so we stop
+disturbing theirs) nor is blocked by their labels. A local choice for one gate run, not a Makefile default. ⚠ Also check for a HUNG container of our own image from an earlier session (one sat 38 h idle
+in `cargo test`, holding `/work` and both caches): process killing is denied, so name it to the operator.

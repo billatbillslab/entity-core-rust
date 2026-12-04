@@ -1,19 +1,11 @@
 #![cfg(target_arch = "wasm32")]
-// KNOWN DEBT — `clippy::await_holding_refcell_ref` fires on the eight
-// dispatched `handle_*` ops (get/put/list/has/remove/execute/query/count).
-// Each holds `state.borrow()` across its `.await` because the SDK op is a
-// `pub async fn(&self, ..)` on a borrowed accessor, so the future borrows the
-// `PeerContext` — and `PeerContext` is not `Clone`, so the borrow cannot be
-// released before the await without the detached-`'static`-future rework
-// tracked in `docs/BACKLOG.md` (AGENTS.md, "SDK 'static futures").
-//
-// This is NOT proven benign: `run_worker`'s onmessage `spawn_local`s every
-// request independently, so a concurrent `borrow_mut()` op (Init/CreatePeer/
-// SetMetadata) landing while one of these is parked at its await panics the
-// worker with `BorrowMutError`. Allowed here to keep the gate honest about
-// what it does check; removing this allow is the acceptance test for that
-// backlog item.
-#![allow(clippy::await_holding_refcell_ref)]
+// ⛔ **No `state.borrow()` is held across an `.await`.** `run_worker`'s
+// onmessage `spawn_local`s every request independently, so a concurrent
+// `borrow_mut()` (Init/CreatePeer/SetMetadata/Subscribe/RegisterBackendPeer)
+// landing while a borrowing op was parked on a cold read panicked the worker.
+// Every dispatched op takes an owning SDK future, drops the borrow, then
+// awaits; `clippy::await_holding_refcell_ref` (denied by `make lint`'s wasm
+// lane) is the enforcement point.
 //! Library that hosts an entity-core peer SDK inside a dedicated Web Worker.
 //!
 //! # Usage
@@ -303,7 +295,7 @@ async fn dispatch(
             request_id,
             peer_id,
             hash,
-        } => handle_content_get(state, request_id, peer_id, hash),
+        } => handle_content_get(state, request_id, peer_id, hash).await,
         Request::ContentPut {
             request_id,
             peer_id,
@@ -1204,7 +1196,7 @@ async fn handle_get(
     peer_id: String,
     path: String,
 ) -> Response {
-    let result = {
+    let fut = {
         let st = state.borrow();
         let sdk = match st.sdk.as_ref() {
             Some(s) => s,
@@ -1224,12 +1216,11 @@ async fn handle_get(
                 }
             }
         };
-        // SDK's get is `pub async fn get(&self, path: &str)` — the
-        // returned future borrows the PeerContext. We must await before
-        // dropping the borrow. spawn_local doesn't need Send, so this is
-        // safe; we just can't yield to another borrow_mut while we await.
-        peer_ctx.get(&path).await
+        // An owning future: the borrow is dropped before the await, so a
+        // concurrent `borrow_mut` (Init, CreatePeer, …) does not panic.
+        peer_ctx.get(&path)
     };
+    let result = fut.await;
     match result {
         Ok(opt) => Response::Get {
             request_id,
@@ -1260,7 +1251,7 @@ async fn handle_put(
         }
     };
 
-    let result = {
+    let fut = {
         let st = state.borrow();
         let sdk = match st.sdk.as_ref() {
             Some(s) => s,
@@ -1281,10 +1272,9 @@ async fn handle_put(
             }
         };
         // SDK's put returns `impl Future + 'static`. We can extract and drop the borrow.
-        let fut = peer_ctx.put(path, sdk_entity);
-        drop(st);
-        fut.await
+        peer_ctx.put(path, sdk_entity)
     };
+    let result = fut.await;
     match result {
         Ok((hash, entity_sdk::WriteOutcome::Committed)) => Response::Put {
             request_id,
@@ -1318,7 +1308,7 @@ async fn handle_list(
     peer_id: String,
     prefix: String,
 ) -> Response {
-    let result = {
+    let fut = {
         let st = state.borrow();
         let sdk = match st.sdk.as_ref() {
             Some(s) => s,
@@ -1338,8 +1328,9 @@ async fn handle_list(
                 }
             }
         };
-        peer_ctx.list(&prefix).await
+        peer_ctx.list(&prefix)
     };
+    let result = fut.await;
     match result {
         Ok(entries) => Response::List {
             request_id,
@@ -1379,7 +1370,7 @@ async fn handle_has(
     peer_id: String,
     path: String,
 ) -> Response {
-    let result = {
+    let fut = {
         let st = state.borrow();
         let sdk = match st.sdk.as_ref() {
             Some(s) => s,
@@ -1399,8 +1390,9 @@ async fn handle_has(
                 }
             }
         };
-        peer_ctx.has(&path).await
+        peer_ctx.has(&path)
     };
+    let result = fut.await;
     match result {
         Ok(b) => Response::Has {
             request_id,
@@ -1434,7 +1426,12 @@ fn content_hash_arg(hash: &WireHash) -> Result<entity_hash::Hash, WireError> {
     entity_hash::Hash::try_from(hash).map_err(|e| conversion_error("hash", &e))
 }
 
-fn handle_content_get(
+/// ⛔ Awaited (entity-browser-rust `B-72`): `get_by_hash` is the synchronous
+/// read, which answers `None` for a held body still on disk, and since the
+/// store keeps every body cold after a boot that `None` reached the consumer as
+/// *the store does not hold it* for bytes it holds. `load` reads it; `Err` is
+/// a held entity that could not be read, never absence.
+async fn handle_content_get(
     state: Rc<RefCell<WorkerState>>,
     request_id: RequestId,
     peer_id: String,
@@ -1449,22 +1446,36 @@ fn handle_content_get(
             }
         }
     };
-    let st = state.borrow();
-    let Some(sdk) = st.sdk.as_ref() else {
-        return Response::ContentGet {
-            request_id,
-            result: Err(sdk_not_initialized()),
+    let lookup = {
+        let st = state.borrow();
+        let Some(sdk) = st.sdk.as_ref() else {
+            return Response::ContentGet {
+                request_id,
+                result: Err(sdk_not_initialized()),
+            };
         };
-    };
-    let Some(peer_ctx) = sdk.peer(&peer_id) else {
-        return Response::ContentGet {
-            request_id,
-            result: Err(peer_not_found(&peer_id)),
+        let Some(peer_ctx) = sdk.peer(&peer_id) else {
+            return Response::ContentGet {
+                request_id,
+                result: Err(peer_not_found(&peer_id)),
+            };
         };
+        // Owned: the borrow is dropped before the await, as in `handle_get`.
+        peer_ctx.store().content_lookup()
     };
-    Response::ContentGet {
-        request_id,
-        result: Ok(peer_ctx.store().get_by_hash(&hash).map(WireEntity::from)),
+    match lookup.load(&hash).await {
+        Ok(found) => Response::ContentGet {
+            request_id,
+            result: Ok(found.map(WireEntity::from)),
+        },
+        Err(e) => Response::ContentGet {
+            request_id,
+            result: Err(WireError {
+                kind: WireErrorKind::Unknown,
+                message: format!("the content entity is held and could not be read: {e}"),
+                detail: None,
+            }),
+        },
     }
 }
 
@@ -1483,23 +1494,24 @@ async fn handle_content_put(
             }
         }
     };
-    let st = state.borrow();
-    let Some(sdk) = st.sdk.as_ref() else {
-        return Response::ContentPut {
-            request_id,
-            result: Err(sdk_not_initialized()),
+    let fut = {
+        let st = state.borrow();
+        let Some(sdk) = st.sdk.as_ref() else {
+            return Response::ContentPut {
+                request_id,
+                result: Err(sdk_not_initialized()),
+            };
         };
-    };
-    let Some(peer_ctx) = sdk.peer(&peer_id) else {
-        return Response::ContentPut {
-            request_id,
-            result: Err(peer_not_found(&peer_id)),
+        let Some(peer_ctx) = sdk.peer(&peer_id) else {
+            return Response::ContentPut {
+                request_id,
+                result: Err(peer_not_found(&peer_id)),
+            };
         };
+        // Kept before it is answered (K-55): the awaited content put, its owning
+        // future taken out from under the state borrow before it is awaited.
+        peer_ctx.store().put_content_async(entity)
     };
-    // Kept before it is answered (K-55): the awaited content put, its owning
-    // future taken out from under the state borrow before it is awaited.
-    let fut = peer_ctx.store().put_content_async(entity);
-    drop(st);
     match fut.await {
         Ok(h) => Response::ContentPut {
             request_id,
@@ -1552,7 +1564,7 @@ async fn handle_remove(
     peer_id: String,
     path: String,
 ) -> Response {
-    let result = {
+    let fut = {
         let st = state.borrow();
         let sdk = match st.sdk.as_ref() {
             Some(s) => s,
@@ -1572,8 +1584,9 @@ async fn handle_remove(
                 }
             }
         };
-        peer_ctx.remove(&path).await
+        peer_ctx.remove(&path)
     };
+    let result = fut.await;
     match result {
         Ok(b) => Response::Remove {
             request_id,
@@ -1611,7 +1624,7 @@ async fn handle_execute(
     };
     let sdk_opts = entity_handler::ExecuteOptions::from(opts);
 
-    let result = {
+    let fut = {
         let st = state.borrow();
         let sdk = match st.sdk.as_ref() {
             Some(s) => s,
@@ -1633,10 +1646,9 @@ async fn handle_execute(
         };
         // PeerContext::execute returns an owning future; extract and drop the
         // borrow before awaiting (matches handle_put's pattern).
-        let fut = peer_ctx.execute(handler, operation, sdk_params, sdk_opts);
-        drop(st);
-        fut.await
+        peer_ctx.execute(handler, operation, sdk_params, sdk_opts)
     };
+    let result = fut.await;
     match result {
         Ok(hr) => Response::Execute {
             request_id,
@@ -1664,7 +1676,7 @@ async fn handle_query(
             };
         }
     };
-    let result = {
+    let fut = {
         let st = state.borrow();
         let sdk = match st.sdk.as_ref() {
             Some(s) => s,
@@ -1684,10 +1696,9 @@ async fn handle_query(
                 }
             }
         };
-        let fut = peer_ctx.query(sdk_expression);
-        drop(st);
-        fut.await
+        peer_ctx.query(sdk_expression)
     };
+    let result = fut.await;
     match result {
         Ok(q) => Response::Query {
             request_id,
@@ -1715,7 +1726,7 @@ async fn handle_count(
             };
         }
     };
-    let result = {
+    let fut = {
         let st = state.borrow();
         let sdk = match st.sdk.as_ref() {
             Some(s) => s,
@@ -1735,10 +1746,9 @@ async fn handle_count(
                 }
             }
         };
-        let fut = peer_ctx.count(sdk_expression);
-        drop(st);
-        fut.await
+        peer_ctx.count(sdk_expression)
     };
+    let result = fut.await;
     match result {
         Ok(n) => Response::Count {
             request_id,
@@ -1756,36 +1766,37 @@ async fn handle_discover_handlers(
     request_id: RequestId,
     peer_id: String,
 ) -> Response {
-    let st = state.borrow();
-    let sdk = match st.sdk.as_ref() {
-        Some(s) => s,
-        None => {
-            return Response::DiscoverHandlers {
-                request_id,
-                result: Err(sdk_not_initialized()),
+    let read = {
+        let st = state.borrow();
+        let sdk = match st.sdk.as_ref() {
+            Some(s) => s,
+            None => {
+                return Response::DiscoverHandlers {
+                    request_id,
+                    result: Err(sdk_not_initialized()),
+                }
             }
-        }
-    };
-    let peer_ctx = match sdk.peer(&peer_id) {
-        Some(p) => p,
-        None => {
-            return Response::DiscoverHandlers {
-                request_id,
-                result: Err(peer_not_found(&peer_id)),
+        };
+        let peer_ctx = match sdk.peer(&peer_id) {
+            Some(p) => p,
+            None => {
+                return Response::DiscoverHandlers {
+                    request_id,
+                    result: Err(peer_not_found(&peer_id)),
+                }
             }
-        }
+        };
+        // ⭐ `discover_handler_bindings`, NOT `discover_handlers` — the latter is a
+        // projection that drops the binding path, and the binding is the key a
+        // dispatch resolves through (core §6.6). Filling the wire from the
+        // projection is what made the Worker arm unable to answer *is X installed*
+        // while the Direct arm could (`K-29`, `entity-browser-rust`). The sort order
+        // is the SDK's: by binding.
+        // An owning future: the state borrow ends before the read waits. A
+        // manifest that cannot be read is an error on the wire, never a handler
+        // missing from it (K-57).
+        peer_ctx.discover_handler_bindings()
     };
-    // ⭐ `discover_handler_bindings`, NOT `discover_handlers` — the latter is a
-    // projection that drops the binding path, and the binding is the key a
-    // dispatch resolves through (core §6.6). Filling the wire from the
-    // projection is what made the Worker arm unable to answer *is X installed*
-    // while the Direct arm could (`K-29`, `entity-browser-rust`). The sort order
-    // is the SDK's: by binding.
-    // An owning future: the state borrow ends before the read waits. A
-    // manifest that cannot be read is an error on the wire, never a handler
-    // missing from it (K-57).
-    let read = peer_ctx.discover_handler_bindings();
-    drop(st);
     Response::DiscoverHandlers {
         request_id,
         result: read
@@ -1800,27 +1811,28 @@ async fn handle_discover_types(
     request_id: RequestId,
     peer_id: String,
 ) -> Response {
-    let st = state.borrow();
-    let sdk = match st.sdk.as_ref() {
-        Some(s) => s,
-        None => {
-            return Response::DiscoverTypes {
-                request_id,
-                result: Err(sdk_not_initialized()),
+    let read = {
+        let st = state.borrow();
+        let sdk = match st.sdk.as_ref() {
+            Some(s) => s,
+            None => {
+                return Response::DiscoverTypes {
+                    request_id,
+                    result: Err(sdk_not_initialized()),
+                }
             }
-        }
-    };
-    let peer_ctx = match sdk.peer(&peer_id) {
-        Some(p) => p,
-        None => {
-            return Response::DiscoverTypes {
-                request_id,
-                result: Err(peer_not_found(&peer_id)),
+        };
+        let peer_ctx = match sdk.peer(&peer_id) {
+            Some(p) => p,
+            None => {
+                return Response::DiscoverTypes {
+                    request_id,
+                    result: Err(peer_not_found(&peer_id)),
+                }
             }
-        }
+        };
+        peer_ctx.discover_types()
     };
-    let read = peer_ctx.discover_types();
-    drop(st);
     Response::DiscoverTypes {
         request_id,
         result: read
@@ -2296,13 +2308,16 @@ fn handle_memory_stats(state: Rc<RefCell<WorkerState>>, request_id: RequestId) -
                 .into_iter()
                 .filter_map(|id| {
                     let h = sdk.peer(id)?.opfs_health()?;
+                    // The wire keeps its names (no shape change): since step
+                    // 5 (e) every body is held on disk, so `held_large_*`
+                    // carries the store's `held_*`.
                     Some(WireStoreMemory {
                         peer_id: id.to_string(),
-                        resident_bytes: h.resident_bytes,
-                        held_large_count: h.held_large_count as u64,
-                        held_large_bytes: h.held_large_bytes,
-                        disk_reads: h.disk_reads,
-                        disk_read_errors: h.disk_read_errors,
+                        resident_bytes: h.store.resident_bytes,
+                        held_large_count: h.store.held_count as u64,
+                        held_large_bytes: h.store.held_bytes,
+                        disk_reads: h.store.disk_reads,
+                        disk_read_errors: h.store.disk_read_errors,
                         journal_bytes: h.journal_bytes,
                     })
                 })

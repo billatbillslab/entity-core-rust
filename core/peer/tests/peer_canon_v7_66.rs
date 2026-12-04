@@ -431,7 +431,10 @@ fn format_code_interpretation_1_unsupported_format_returns_error() {
         &entity_protocol::LocalPeer::new(
             "local-peer",
             entity_hash::Hash::zero(),
-            entity_protocol::Issuance::Records(&|_| true),
+            entity_protocol::Issuance::Records {
+                held: &|_| true,
+                marked: &|_| false,
+            },
         ),
     )
     .expect_err("unallocated format rejected");
@@ -539,7 +542,10 @@ fn cap_freeze_1_cross_format_chain_refused() {
         &entity_protocol::LocalPeer::new(
             "local-peer",
             entity_hash::Hash::zero(),
-            entity_protocol::Issuance::Records(&|_| true),
+            entity_protocol::Issuance::Records {
+                held: &|_| true,
+                marked: &|_| false,
+            },
         ),
     )
     .expect_err("cross-format chain rejected");

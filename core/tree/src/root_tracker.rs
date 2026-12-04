@@ -481,6 +481,10 @@ impl RootTrackerEngine {
                 }
                 Err(entity_store::CasError::Mismatch(_))
                 | Err(entity_store::CasError::NotFound) => continue,
+                // Refused before the write: retrying cannot change it.
+                Err(entity_store::CasError::Refused(cascade)) => {
+                    return TrackError::unless_committed(*cascade)
+                }
             }
         }
         Err(TrackError::Lost(lost_races(&path)))

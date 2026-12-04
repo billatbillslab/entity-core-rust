@@ -116,6 +116,22 @@ pub trait PeerBinding {
         None
     }
 
+    /// [`Self::get_entity`] through a read that may wait: what `cat` awaits
+    /// when the synchronous read misses and [`Self::entity_header`] says an
+    /// entity is bound there. A store that keeps bodies on disk answers a
+    /// synchronous read of a cold one with `None` (since core step 5 (e),
+    /// every body after a boot, small ones too). `Err` is *bound and could
+    /// not be read*, never *absent*. Default: the synchronous read, so a
+    /// binding whose `get_entity` reads everything it holds needs nothing here.
+    fn load_entity(
+        &self,
+        peer_id: &str,
+        path: &str,
+    ) -> crate::runtime::BoxFuture<'static, Result<Option<EntityRead>, String>> {
+        let read = self.get_entity(peer_id, path);
+        Box::pin(async move { Ok(read) })
+    }
+
     /// Read the entity with `hash_hex` content hash from `peer_id`'s
     /// store, or `None` when no such entity is reachable. Used by
     /// `inspect dump`. Default returns `None` so bindings without
@@ -185,10 +201,44 @@ pub trait PeerBinding {
         Err("put: not supported by this binding".into())
     }
 
-    /// Remove the entity at `path` within `peer_id`'s tree. Used by
-    /// `rm`. Embeddings without write capability can leave the
-    /// default (no-op); successful removal is acked synchronously.
+    /// [`Self::put_entity`], **waited for and reported** (entity-browser-rust
+    /// `B-176`, the `put` half of `B-170`). `Ok(true)`: the binding waited and
+    /// the write is kept. `Ok(false)`: dispatched, outcome not reported (this
+    /// default, over [`Self::put_entity`]). `Err`: refused or failed. `put`
+    /// goes through this, so a binding that reports turns `put: <path>` into
+    /// `put: kept <path>` or the failure.
+    fn put_entity_awaited(
+        &self,
+        peer_id: &str,
+        path: &str,
+        entity_type: &str,
+        params_text: Option<String>,
+    ) -> crate::runtime::BoxFuture<'static, Result<bool, String>> {
+        let dispatched = self
+            .put_entity(peer_id, path, entity_type, params_text)
+            .map(|()| false);
+        Box::pin(async move { dispatched })
+    }
+
+    /// Remove the entity at `path` within `peer_id`'s tree, without waiting
+    /// for the outcome. Embeddings without write capability can leave the
+    /// default (no-op). `rm` goes through [`Self::remove_entity_awaited`],
+    /// whose default calls this.
     fn remove_entity(&self, _peer_id: &str, _path: &str) {}
+
+    /// [`Self::remove_entity`], awaited: what `rm` reports. `Ok(Some(true))`
+    /// is *removed*, `Ok(Some(false))` is *nothing was there*, and `Err` is
+    /// *the remove failed*. `Ok(None)` is *dispatched, outcome not reported*:
+    /// the default, which calls the fire-and-forget [`Self::remove_entity`],
+    /// so every binding (Godot's included) compiles and behaves unchanged.
+    fn remove_entity_awaited(
+        &self,
+        peer_id: &str,
+        path: &str,
+    ) -> crate::runtime::BoxFuture<'static, Result<Option<bool>, String>> {
+        self.remove_entity(peer_id, path);
+        Box::pin(async move { Ok(None) })
+    }
 
     /// Query for entities matching `type_filter` (empty = no type
     /// filter) within `peer_id`'s tree, capped at `limit`. Used by

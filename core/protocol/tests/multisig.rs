@@ -56,7 +56,10 @@ fn frame(id: &Identity) -> entity_protocol::LocalPeer<'_> {
     entity_protocol::LocalPeer::new(
         &id.peer_id,
         id.hash,
-        entity_protocol::Issuance::Records(&|_| true),
+        entity_protocol::Issuance::Records {
+            held: &|_| true,
+            marked: &|_| false,
+        },
     )
 }
 
@@ -1465,7 +1468,24 @@ fn frame_holding<'a>(
     entity_protocol::LocalPeer::new(
         &id.peer_id,
         id.hash,
-        entity_protocol::Issuance::Records(held),
+        entity_protocol::Issuance::Records {
+            held,
+            marked: &|_| false,
+        },
+    )
+}
+
+/// The frame with a record lookup holding exactly `held` and a marker lookup
+/// marking exactly `marked`.
+fn frame_marking<'a>(
+    id: &'a Identity,
+    held: &'a entity_protocol::IssuanceLookup<'a>,
+    marked: &'a entity_protocol::MarkerLookup<'a>,
+) -> entity_protocol::LocalPeer<'a> {
+    entity_protocol::LocalPeer::new(
+        &id.peer_id,
+        id.hash,
+        entity_protocol::Issuance::Records { held, marked },
     )
 }
 
@@ -1571,6 +1591,93 @@ fn k_a_multisig_root_and_its_child_are_checked_at_the_root_record() {
         assert!(
             matches!(refused, ProtocolError::NoIssuanceRecord),
             "{refused:?}"
+        );
+    }
+}
+
+/// ⛔ **A missing record yields to a marker on ANY link** (-K DRAFT 2 §3.3,
+/// §7 §5.5: *"unless a link of the chain carries a held revocation marker"*),
+/// in both root branches. Each chain is a root and a delegated child; the
+/// root's record is not held. A marker on the child alone, presented at the
+/// child, is `CapabilityRevoked`; at the root (which the child's marker does
+/// not reach) it stays `NoIssuanceRecord`. With the record held the marker is
+/// not this step's business — revocation runs later — so the chain verifies.
+#[test]
+fn k_draft_2_a_missing_record_yields_to_a_marker_on_any_link() {
+    let alice = make_identity_from_seed(1);
+    let carol = make_identity_from_seed(3);
+    let cold = make_identity_from_seed(4);
+    let token = |granter, grantee, parent| CapabilityToken {
+        minted_under: None,
+        grants: ms_grants(),
+        granter,
+        grantee,
+        parent,
+        created_at: 0,
+        expires_at: None,
+        not_before: None,
+        delegation_caveats: None,
+    };
+    // Single-sig root alice → alice, child alice → carol (one frame, so the
+    // child attenuates).
+    let single = make_cap_entity(&token(Granter::Single(alice.hash), alice.hash, None));
+    let single_child = make_cap_entity(&token(
+        Granter::Single(alice.hash),
+        carol.hash,
+        Some(single.content_hash),
+    ));
+    // Multi-sig root {alice, cold} 2-of-2 → alice, child alice → carol.
+    let multi = make_cap_entity(&token(
+        Granter::Multi(MultiGranter {
+            signers: vec![alice.hash, cold.hash],
+            threshold: 2,
+            audience: Some(alice.hash),
+        }),
+        alice.hash,
+        None,
+    ));
+    let multi_child = make_cap_entity(&token(
+        Granter::Single(alice.hash),
+        carol.hash,
+        Some(multi.content_hash),
+    ));
+    let included = included_btree(vec![
+        alice.entity.clone(),
+        carol.entity.clone(),
+        cold.entity.clone(),
+        sign_entity(&alice.keypair, alice.hash, single.content_hash),
+        sign_entity(&alice.keypair, alice.hash, single_child.content_hash),
+        sign_entity(&alice.keypair, alice.hash, multi.content_hash),
+        sign_entity(&cold.keypair, cold.hash, multi.content_hash),
+        sign_entity(&alice.keypair, alice.hash, multi_child.content_hash),
+        single.clone(),
+        single_child.clone(),
+        multi.clone(),
+        multi_child.clone(),
+    ]);
+    for (root, child) in [(&single, &single_child), (&multi, &multi_child)] {
+        let (r, c) = (root.content_hash, child.content_hash);
+        let no_record = |_: &Hash| false;
+        let root_held = move |h: &Hash| *h == r;
+        let child_marked = move |h: &Hash| *h == c;
+        let frame = |held| frame_marking(&alice, held, &child_marked);
+        let at_child = verify_capability_chain(&c, &included, &frame(&no_record))
+            .expect_err("no record: refused");
+        assert!(
+            matches!(at_child, ProtocolError::CapabilityRevoked),
+            "a marker on the leaf answers for the unrecorded root: {at_child:?}"
+        );
+        assert_eq!(at_child.wire_status_code(), 403);
+        assert_eq!(at_child.wire_error_code_or_default(), "capability_revoked");
+        let at_root = verify_capability_chain(&r, &included, &frame(&no_record))
+            .expect_err("no record: refused");
+        assert!(
+            matches!(at_root, ProtocolError::NoIssuanceRecord),
+            "the child's marker is not on the root's chain: {at_root:?}"
+        );
+        assert!(
+            verify_capability_chain(&c, &included, &frame(&root_held)).is_ok(),
+            "with the record held, the marker is revocation's step, not root trust's"
         );
     }
 }

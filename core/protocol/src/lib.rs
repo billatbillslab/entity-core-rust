@@ -58,8 +58,9 @@ pub use verify::{
     revocation_marker_path, stored_authority_live_async, verify_capability_chain,
     verify_capability_chain_structure, verify_request, verify_request_staged,
     verify_request_with_ctx, ChainWalkError, CreatorAuthorityResult, DurableRevocationView,
-    ExecuteFields, Issuance, IssuanceLookup, LocalPeer, PendingChecks, ReadAheadRevocationView,
-    RevocationView, VerifiedRequest, VerifyContext, MAX_CHAIN_DEPTH, REVOCATIONS_PREFIX,
+    ExecuteFields, Issuance, IssuanceLookup, LocalPeer, MarkerLookup, PendingChecks,
+    ReadAheadRevocationView, RevocationView, VerifiedRequest, VerifyContext, MAX_CHAIN_DEPTH,
+    REVOCATIONS_PREFIX,
 };
 
 #[derive(Debug, Error)]
@@ -121,7 +122,9 @@ pub enum ProtocolError {
     /// -K §5.5 (post-`0.8.3.33` DRAFT 1): a root this peer signed, presented
     /// here with no issuance record (§5.1) — never recorded, dropped, or lost
     /// with the tree across a restart. `403 capability_denied`; the holder
-    /// re-establishes. **Not revocation**, which is `CapabilityRevoked`.
+    /// re-establishes. **Not revocation**, which is `CapabilityRevoked` — and
+    /// never returned when a link of the chain carries a held marker (DRAFT 2
+    /// §3.3: the marker answers, `capability_revoked`).
     #[error("no issuance record of the root capability at this peer")]
     NoIssuanceRecord,
 
@@ -680,7 +683,10 @@ mod tests {
             &LocalPeer::new(
                 local_peer_id.as_str(),
                 local_kp.peer_entity().unwrap().content_hash,
-                crate::Issuance::Records(&|_| true),
+                crate::Issuance::Records {
+                    held: &|_| true,
+                    marked: &|_| false,
+                },
             ),
         );
         assert!(result.is_ok(), "verify_request failed: {:?}", result.err());
@@ -709,7 +715,10 @@ mod tests {
                 &LocalPeer::new(
                     local_peer_id.as_str(),
                     local_kp.peer_entity().unwrap().content_hash,
-                    crate::Issuance::Records(&|_| true),
+                    crate::Issuance::Records {
+                        held: &|_| true,
+                        marked: &|_| false,
+                    },
                 ),
             )
             .unwrap();
@@ -723,7 +732,10 @@ mod tests {
                 &LocalPeer::new(
                     local_peer_id.as_str(),
                     local_kp.peer_entity().unwrap().content_hash,
-                    crate::Issuance::Records(&|_| true),
+                    crate::Issuance::Records {
+                        held: &|_| true,
+                        marked: &|_| false,
+                    },
                 ),
             )
             .unwrap();
@@ -751,7 +763,10 @@ mod tests {
             &LocalPeer::new(
                 local_peer_id.as_str(),
                 local_kp.peer_entity().unwrap().content_hash,
-                crate::Issuance::Records(&|_| true)
+                crate::Issuance::Records {
+                    held: &|_| true,
+                    marked: &|_| false
+                }
             ),
         )
         .is_err());
@@ -822,7 +837,10 @@ mod tests {
             &LocalPeer::new(
                 local_peer_id.as_str(),
                 local_kp.peer_entity().unwrap().content_hash,
-                crate::Issuance::Records(&|_| true),
+                crate::Issuance::Records {
+                    held: &|_| true,
+                    marked: &|_| false,
+                },
             ),
         )
         .unwrap_err();
@@ -2162,7 +2180,10 @@ mod tests {
             &LocalPeer::new(
                 local_peer_id.as_str(),
                 local_kp.peer_entity().unwrap().content_hash,
-                crate::Issuance::Records(&|_| true),
+                crate::Issuance::Records {
+                    held: &|_| true,
+                    marked: &|_| false,
+                },
             ),
         )
         .unwrap_err();
@@ -2189,7 +2210,10 @@ mod tests {
             &LocalPeer::new(
                 local_peer_id.as_str(),
                 local_kp.peer_entity().unwrap().content_hash,
-                crate::Issuance::Records(&|_| true),
+                crate::Issuance::Records {
+                    held: &|_| true,
+                    marked: &|_| false,
+                },
             ),
         )
         .unwrap_err();
@@ -2223,7 +2247,10 @@ mod tests {
             &LocalPeer::new(
                 local_peer_id.as_str(),
                 local_kp.peer_entity().unwrap().content_hash,
-                crate::Issuance::Records(&|_| true),
+                crate::Issuance::Records {
+                    held: &|_| true,
+                    marked: &|_| false,
+                },
             ),
         )
         .unwrap_err();
@@ -2337,7 +2364,10 @@ mod tests {
             &LocalPeer::new(
                 local_peer_id.as_str(),
                 local_kp.peer_entity().unwrap().content_hash,
-                crate::Issuance::Records(&|_| true),
+                crate::Issuance::Records {
+                    held: &|_| true,
+                    marked: &|_| false,
+                },
             ),
         )
         .unwrap_err();
@@ -2361,7 +2391,10 @@ mod tests {
                 &LocalPeer::new(
                     local_peer_id.as_str(),
                     local_kp.peer_entity().unwrap().content_hash,
-                    crate::Issuance::Records(&|_| true)
+                    crate::Issuance::Records {
+                        held: &|_| true,
+                        marked: &|_| false
+                    }
                 ),
             )
             .is_ok(),
@@ -2398,7 +2431,10 @@ mod tests {
         let ctx = VerifyContext::new(LocalPeer::new(
             local_peer_id.as_str(),
             local_kp.peer_entity().unwrap().content_hash,
-            crate::Issuance::Records(&|_| true),
+            crate::Issuance::Records {
+                held: &|_| true,
+                marked: &|_| false,
+            },
         ));
 
         // Control: no marker ⇒ admitted.

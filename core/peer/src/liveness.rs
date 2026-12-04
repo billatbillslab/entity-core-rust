@@ -52,14 +52,11 @@ use crate::PeerShared;
 /// mask the transport/handshake outcome the caller is about to return.
 /// Errors are logged and swallowed — same contract as the R6 session
 /// writes at the same seams.
-// step 5: the observability writes take the index as `&dyn LocationIndex`
-// because their callers do: the dial API (`remote::get_or_connect`, `pub`)
-// and the synchronous `NetworkLink` / keepalive paths. Step 5 threads the
-// pipeline through them. A write, no read: nothing here can fail open.
-#[allow(clippy::disallowed_methods)]
-pub(crate) fn write_peer_status(
+// ⛔ Through the awaited pipeline: a bind refused is logged, never reported
+// written.
+pub(crate) async fn write_peer_status(
     content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
+    pipeline: &dyn entity_store::WritePipeline,
     local_peer_id: &str,
     remote_identity_hash: &Hash,
     data: &PeerStatusData,
@@ -77,7 +74,13 @@ pub(crate) fn write_peer_status(
     );
     match content_store.put(data.to_entity()) {
         Ok(hash) => {
-            location_index.set(&path, hash);
+            let cascade = pipeline
+                .set_async(&path, hash, entity_store::ExecutionContext::default())
+                .await;
+            if let Err(e) = entity_handler::refused_as_store_error(&cascade, &path) {
+                tracing::warn!(path = %path, status = %data.status, error = %e, "peer-status write refused");
+                return;
+            }
             tracing::debug!(
                 path = %path,
                 status = %data.status,
@@ -230,18 +233,19 @@ pub(crate) async fn demote_peer_on_transport_error(
     .await;
     write_peer_status(
         shared.content_store.as_ref(),
-        shared.location_index.as_ref(),
+        shared.pipeline.as_ref(),
         shared.peer_id.as_str(),
         &failed.remote_identity_hash(),
         &data,
-    );
+    )
+    .await;
     // §3.13 close/failure transition (ruling C): the demoted connection
     // was evicted above, so its system/connection record flips to
     // `closed`. No-op when establish never recorded one (reentry
     // bindings — the remote dialed).
     crate::connection_state::mark_connection_closed(
         shared.content_store.as_ref(),
-        shared.location_index.as_ref(),
+        shared.pipeline.as_ref(),
         shared.peer_id.as_str(),
         &failed.remote_identity_hash(),
     )
@@ -262,7 +266,7 @@ pub(crate) async fn demote_peer_on_transport_error(
 pub(crate) async fn demote_peer_on_keepalive_miss(
     remote: &crate::remote::RemoteState,
     content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
+    pipeline: &dyn entity_store::WritePipeline,
     local_peer_id: &str,
     peer_id: &str,
     failed: &Arc<dyn RemoteEndpoint>,
@@ -278,23 +282,24 @@ pub(crate) async fn demote_peer_on_keepalive_miss(
     data.last_seen = crate::keepalive::last_seen_snapshot(failed.as_ref());
     data.failing_since = episode_failing_since(
         content_store,
-        location_index,
+        pipeline,
         local_peer_id,
         &failed.remote_identity_hash(),
     )
     .await;
     write_peer_status(
         content_store,
-        location_index,
+        pipeline,
         local_peer_id,
         &failed.remote_identity_hash(),
         &data,
-    );
+    )
+    .await;
     // §3.13 close/failure transition (ruling C) — same discipline as
     // the transport-error demotion above.
     crate::connection_state::mark_connection_closed(
         content_store,
-        location_index,
+        pipeline,
         local_peer_id,
         &failed.remote_identity_hash(),
     )
@@ -310,9 +315,9 @@ pub(crate) async fn demote_peer_on_keepalive_miss(
 /// `system/connection/{peer}` entity — `Some` on the dialer side (which
 /// wrote that record), `None` on the responder side (which holds no
 /// dialable address for the remote and records none; ruling C).
-pub(crate) fn write_connected_status(
+pub(crate) async fn write_connected_status(
     content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
+    pipeline: &dyn entity_store::WritePipeline,
     local_peer_id: &str,
     remote_peer_id: &str,
     remote_identity_hash: &Hash,
@@ -323,11 +328,12 @@ pub(crate) fn write_connected_status(
     data.connection = connection;
     write_peer_status(
         content_store,
-        location_index,
+        pipeline,
         local_peer_id,
         remote_identity_hash,
         &data,
-    );
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -415,14 +421,15 @@ mod tests {
         PeerStatusData::from_entity(&e).ok()
     }
 
-    fn seed_connected(shared: &PeerShared, remote_pid: &str, remote_hash: &Hash) {
+    async fn seed_connected(shared: &PeerShared, remote_pid: &str, remote_hash: &Hash) {
         write_peer_status(
             shared.content_store.as_ref(),
-            shared.location_index.as_ref(),
+            shared.pipeline.as_ref(),
             shared.peer_id.as_str(),
             remote_hash,
             &PeerStatusData::bare(remote_pid, PEER_STATUS_CONNECTED),
-        );
+        )
+        .await;
     }
 
     /// §A1 no-clobber MUST: a stale failed connection must NOT demote
@@ -444,7 +451,7 @@ mod tests {
 
         // A live re-establishment is the current binding and wrote connected.
         shared.remote.insert_endpoint(&remote_pid, live.clone());
-        seed_connected(&shared, &remote_pid, &remote_hash);
+        seed_connected(&shared, &remote_pid, &remote_hash).await;
 
         // The stale conn fails and tries to demote. Guard must skip.
         demote_peer_on_transport_error(&shared, &remote_pid, &stale, "stale write failed").await;
@@ -480,7 +487,7 @@ mod tests {
         let failed: Arc<dyn RemoteEndpoint> =
             Arc::new(FakeEndpoint::for_remote(&remote_kp, remote_hash));
         shared.remote.insert_endpoint(&remote_pid, failed.clone());
-        seed_connected(&shared, &remote_pid, &remote_hash);
+        seed_connected(&shared, &remote_pid, &remote_hash).await;
 
         let mut handles = Vec::new();
         for _ in 0..16 {
@@ -531,7 +538,7 @@ mod tests {
         let reentry: Arc<dyn RemoteEndpoint> =
             Arc::new(FakeEndpoint::for_remote(&remote_kp, remote_hash));
         shared.remote.register_inbound(&remote_pid, reentry.clone());
-        seed_connected(&shared, &remote_pid, &remote_hash);
+        seed_connected(&shared, &remote_pid, &remote_hash).await;
 
         demote_peer_on_transport_error(&shared, &remote_pid, &reentry, "reentry send failed").await;
 
@@ -563,7 +570,7 @@ mod tests {
         shared
             .remote
             .insert_endpoint(&remote_pid, first_conn.clone());
-        seed_connected(&shared, &remote_pid, &remote_hash);
+        seed_connected(&shared, &remote_pid, &remote_hash).await;
 
         demote_peer_on_transport_error(&shared, &remote_pid, &first_conn, "first failure").await;
         let opened = status_of(&shared, &remote_hash)
@@ -612,7 +619,7 @@ mod tests {
         let conn: Arc<dyn RemoteEndpoint> =
             Arc::new(FakeEndpoint::for_remote(&remote_kp, remote_hash));
         shared.remote.insert_endpoint(&remote_pid, conn.clone());
-        seed_connected(&shared, &remote_pid, &remote_hash);
+        seed_connected(&shared, &remote_pid, &remote_hash).await;
         demote_peer_on_transport_error(&shared, &remote_pid, &conn, "failed").await;
         assert!(
             status_of(&shared, &remote_hash)
@@ -624,12 +631,13 @@ mod tests {
 
         write_connected_status(
             shared.content_store.as_ref(),
-            shared.location_index.as_ref(),
+            shared.pipeline.as_ref(),
             shared.peer_id.as_str(),
             &remote_pid,
             &remote_hash,
             None,
-        );
+        )
+        .await;
 
         let recovered = status_of(&shared, &remote_hash)
             .await
@@ -650,11 +658,12 @@ mod tests {
         let self_hash = shared.identity_hash;
         write_peer_status(
             shared.content_store.as_ref(),
-            shared.location_index.as_ref(),
+            shared.pipeline.as_ref(),
             shared.peer_id.as_str(),
             &self_hash,
             &PeerStatusData::bare(shared.peer_id.as_str(), PEER_STATUS_CONNECTED),
-        );
+        )
+        .await;
         assert!(
             status_of(&shared, &self_hash).await.is_none(),
             "self-status must not be written"

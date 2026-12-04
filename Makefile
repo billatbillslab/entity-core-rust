@@ -134,8 +134,15 @@ lint: toolchain
 	$(call RUN_TOOLCHAIN,cargo clippy --all-targets -- -D warnings && cargo fmt --check \
 	  && cargo clippy --target wasm32-unknown-unknown $(WASM_STORE_CLIPPY) -- -D warnings \
 	  && cargo clippy --target wasm32-unknown-unknown -p entity-store --features wasm-idb-persist --lib -- -D warnings \
-	  && cargo clippy --target wasm32-unknown-unknown -p entity-store --features wasm-persist --lib -- -D warnings)
+	  && cargo clippy --target wasm32-unknown-unknown -p entity-store --features wasm-persist --lib -- -D warnings \
+	  && cargo clippy --target wasm32-unknown-unknown -p entity-wasm-worker-host -- -D warnings)
 
+# The worker host is wasm32-only, so the native clippy sees an empty crate: this
+# lane is what denies `await_holding_refcell_ref` there (a `state.borrow()` held
+# across an await panicked the worker on a concurrent `borrow_mut`). ⚠ The lint
+# does not see an explicit `drop(st)`: scope the borrow in a block that yields
+# the owning future, and await outside it.
+#
 # The browser store backends (`core/store/src/idb.rs`, `opfs.rs`) are
 # `cfg(target_arch = "wasm32")` behind features nothing native turns on, so the
 # native clippy above compiles neither and `make wasm` builds them without

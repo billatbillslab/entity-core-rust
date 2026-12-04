@@ -36,10 +36,6 @@ pub(super) fn eval_lookup_scope(data: &Value, scope: &Scope) -> ComputeValue {
     }
 }
 
-// The evaluator stays synchronous (a trampoline under `stacker`): the tree read
-// is the index's synchronous `get` (a storage primitive the lock names; it
-// stays), the body read is `ctx.read_body` (the caller's resolver).
-#[allow(clippy::disallowed_methods)]
 pub(super) fn eval_lookup_tree(
     data: &Value,
     scope: &Scope,
@@ -124,7 +120,7 @@ pub(super) fn eval_lookup_tree(
 
     let qualified = qualify_path(&resolved_path, ctx.local_peer_id);
 
-    let hash = match ctx.location_index.get(&qualified) {
+    let hash = match ctx.tree_get(&qualified) {
         Some(h) => h,
         None => {
             return EvalResult::Value(

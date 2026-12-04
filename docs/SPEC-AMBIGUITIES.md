@@ -1303,6 +1303,16 @@ spec-compliant error response. Affects every backend
 lock-step with the Go/Python `LocationIndex` equivalents. Not undertaken
 unilaterally.
 
+**Status (step 5 (e), 2026-11-19): the OPFS half is closed without a
+trait change.** OPFS is now a medium beneath the shared write-behind core
+(`core/store/src/write_behind.rs`), as IndexedDB is. A binding is queued and
+committed in a batch. A dispatched write's batch that fails is that write's
+error (its scope's commit: `507` / `500`, nothing lands). Any other write's
+failed batch is kept in memory and retried, and the failure is reported by
+`checkpoint()` and `health()`. A binding is never silently dropped.
+`log_swallowed_journal_failure` is deleted. What is left is the trait shape
+itself (an infallible `set` outside a scope), shared with every backend.
+
 ## Rust-side implementation gap: worker snapshot/live mirror-population asymmetry
 
 **Type:** Rust worker-host design inconsistency (not a spec issue).
@@ -7516,3 +7526,20 @@ capability and not *what bounds it*.
 sub-dispatch is still bounded by the revision handler's own grant. On a default peer it is refused
 `403 capability_denied` and the path stays a conflict entity: fail closed, never widened. Measured through a real
 peer; the row waits on the ruling.
+
+## `A-P4-1` — the `compute/error` code for a `store` whose tree write is refused
+
+**Spec:** `EXTENSION-COMPUTE` §3.5 SA-10 (*"implementations dispatch the write via `system/tree:put` … a direct
+capability-checked `emit` is equally compliant"*); §9.1 (compute's error-value registry: no storage or cascade code);
+§3.2 / v3.19c (an impure-op denial during eval is a `200` value).
+**Status:** found 2026-11-19 building the `store` bind through the pipeline (handoff `-19-c` item 4); not yet routed.
+
+**Ambiguity.** A `store` whose write the tree layer refuses before it binds (`409 cascade_depth_exceeded`,
+`400 invalid_path`, `500 storage_error`) must evaluate to a `compute/error`, but no §9.1 code names it, and §9.1 says a
+wire code is never this table's. go's `builtinStore` dispatches `tree:put` and turns a `≥400` response into
+`permission_denied` (or the response's own code when it is a `compute/error`). So go and we disagree on the code. Both
+values are materialized wherever the error is written (§2.4 is code-only), so the disagreement reaches a stored hash.
+
+**Interim choice.** The value a refused `system/tree:put` dispatch evaluates to here: `invalid_expression`, with the
+refusal's wire code and message in `message` (`tree_effects::answered` → `unwrap_handler_result`). We don't mint an
+undefined code. `permission_denied` would claim a capability failure that didn't happen.

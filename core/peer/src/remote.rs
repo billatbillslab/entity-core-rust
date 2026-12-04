@@ -1393,7 +1393,7 @@ async fn connect_and_pool_unscoped(
     // R6 §9: write dialer-side held_capability before pooling.
     write_held_session_entity(
         shared.content_store.as_ref(),
-        shared.location_index.as_ref(),
+        shared.pipeline.as_ref(),
         shared.peer_id.as_str(),
         &remote,
     )
@@ -1402,7 +1402,7 @@ async fn connect_and_pool_unscoped(
     // (§6.2, dialer side) carrying the `connection` path ref.
     let conn_path = crate::connection_state::write_connection_active(
         shared.content_store.as_ref(),
-        shared.location_index.as_ref(),
+        shared.pipeline.as_ref(),
         shared.peer_id.as_str(),
         &remote.remote_peer_id,
         &remote.remote_identity_hash,
@@ -1411,15 +1411,17 @@ async fn connect_and_pool_unscoped(
         // CH-PY-3: the binding this session ran over, recorded and never
         // defaulted.
         Some(remote.channel()),
-    );
+    )
+    .await;
     crate::liveness::write_connected_status(
         shared.content_store.as_ref(),
-        shared.location_index.as_ref(),
+        shared.pipeline.as_ref(),
         shared.peer_id.as_str(),
         &remote.remote_peer_id,
         &remote.remote_identity_hash,
         conn_path,
-    );
+    )
+    .await;
     let endpoint: Arc<dyn RemoteEndpoint> = Arc::new(remote);
     shared
         .remote
@@ -1604,7 +1606,7 @@ async fn get_or_connect_unscoped(
             // `connection` path ref.
             let conn_path = crate::connection_state::write_connection_active(
                 content_store,
-                location_index,
+                pipeline,
                 local_peer_id,
                 http.remote_peer_id(),
                 &http.remote_identity_hash(),
@@ -1615,15 +1617,17 @@ async fn get_or_connect_unscoped(
                 // inventing `"ecs"` would be a record of something that did not
                 // happen. Filed as `A-R15-1`.
                 None,
-            );
+            )
+            .await;
             crate::liveness::write_connected_status(
                 content_store,
-                location_index,
+                pipeline,
                 local_peer_id,
                 http.remote_peer_id(),
                 &http.remote_identity_hash(),
                 conn_path,
-            );
+            )
+            .await;
             let endpoint: Arc<dyn RemoteEndpoint> = Arc::new(http);
             let won = pool.insert_endpoint(peer_id, endpoint.clone());
             if Arc::ptr_eq(&won, &endpoint) {
@@ -1734,7 +1738,6 @@ async fn adopt_transport_connection(
     // The dispatch context is threaded to the reader (reentry) AND to the
     // §5 keepalive spawn below — clone the Arc before the move.
     let keepalive_shared = reentry.clone();
-    let location_index: &dyn LocationIndex = pipeline;
     // §4.0a: whichever binding this address names. A traversed path carries no
     // scheme, so it is `ecs` — the floor, and the only binding a browser leg
     // can complete (channel §5).
@@ -1763,29 +1766,31 @@ async fn adopt_transport_connection(
     // {remote_peer_id}`. Preserves any pre-existing
     // `minted_capability` from a prior inbound dial from this peer
     // (§9.1 R6-a — one entity per peer, two cap fields).
-    write_held_session_entity(content_store, location_index, local_peer_id, &conn).await;
+    write_held_session_entity(content_store, pipeline, local_peer_id, &conn).await;
 
     // §3.13 establish transition (ruling C, full-conformance surface):
     // record how we are attached, then the Amendment 12 §A3 `connected`
     // write (§6.2, dialer side) carrying the `connection` path ref.
     let conn_path = crate::connection_state::write_connection_active(
         content_store,
-        location_index,
+        pipeline,
         local_peer_id,
         &conn.remote_peer_id,
         &conn.remote_identity_hash,
         crate::connection_state::transport_label(addr),
         addr,
         Some(conn.channel()),
-    );
+    )
+    .await;
     crate::liveness::write_connected_status(
         content_store,
-        location_index,
+        pipeline,
         local_peer_id,
         &conn.remote_peer_id,
         &conn.remote_identity_hash,
         conn_path,
-    );
+    )
+    .await;
 
     // Insert into pool (handles race if another task connected
     // simultaneously). §5 keepalive runs per pooled outbound connection:
@@ -6336,11 +6341,12 @@ mod tests {
         shared.remote.insert_endpoint(&remote_pid, endpoint.clone());
         crate::liveness::write_peer_status(
             shared.content_store.as_ref(),
-            shared.location_index.as_ref(),
+            shared.pipeline.as_ref(),
             shared.peer_id.as_str(),
             &remote_hash,
             &PeerStatusData::bare(&remote_pid, PEER_STATUS_CONNECTED),
-        );
+        )
+        .await;
 
         drop(server_stream);
         await_reader_end(&conn).await;

@@ -34,6 +34,10 @@ pub use marker_collect::{
 
 /// An `on_error` deliver-target dispatch failed (transient or permanent).
 /// Per v1.9 §3.4 A.1. Maps to `status` 500 on emitted errors.
+/// How many compare-and-swap races the `remaining_executions` decrement may
+/// lose before it answers instead of retrying.
+const MAX_DECREMENT_CAS_RETRIES: usize = 64;
+
 pub const CODE_ON_ERROR_DISPATCH_FAILED: &str = "on_error_dispatch_failed";
 /// `result_merge: true` met a non-map post-transform value at chain assembly.
 /// Per v1.16 §3.4. Maps to `status` 400.
@@ -2129,7 +2133,8 @@ impl ContinuationHandler {
         &self,
         path: &str,
     ) -> Result<Option<HandlerResult>, HandlerError> {
-        loop {
+        // ⛔ Bounded: a race lost this many times is answered, never spun on.
+        for _ in 0..MAX_DECREMENT_CAS_RETRIES {
             let current_hash = match self.location_index.lookup(path).await {
                 Ok(Some(h)) => h,
                 Ok(None) => return Ok(None), // Already deleted concurrently.
@@ -2171,6 +2176,13 @@ impl ContinuationHandler {
                         }
                         Err(CasError::NotFound) => return Ok(None),
                         Err(CasError::Mismatch(_)) => continue,
+                        // Refused before the write: a retry is refused again.
+                        Err(CasError::Refused(cascade)) => {
+                            return Ok(entity_handler::write_refusal_result(
+                                &cascade,
+                                "system/continuation:advance: remaining_executions",
+                            ))
+                        }
                     }
                 }
                 Some(n) => {
@@ -2198,11 +2210,22 @@ impl ContinuationHandler {
                         Ok(_) => return Ok(None),
                         Err(CasError::NotFound) => return Ok(None),
                         Err(CasError::Mismatch(_)) => continue,
+                        // Refused before the write: a retry is refused again.
+                        Err(CasError::Refused(cascade)) => {
+                            return Ok(entity_handler::write_refusal_result(
+                                &cascade,
+                                "system/continuation:advance: remaining_executions",
+                            ))
+                        }
                     }
                 }
                 None => return Ok(None),
             }
         }
+        Err(HandlerError::Internal(format!(
+            "system/continuation:advance: remaining_executions at {path} lost \
+             {MAX_DECREMENT_CAS_RETRIES} compare-and-swap races in a row"
+        )))
     }
 
     /// Bind `join` at `path` through the awaited write. ⛔ A bind the
@@ -4597,6 +4620,253 @@ mod tests {
             entity_store::Unhooked::over(Arc::new(MemoryLocationIndex::new())),
             test_peer_id(),
         )
+    }
+
+    /// A write pipeline whose **compare-and-swap forms all answer one fixed
+    /// [`entity_store::CasError`]**, every other read and write delegated to an [`Unhooked`]
+    /// pipeline over `inner`: for a row about what a caller does with a refused or
+    /// a lost compare-and-swap (`Refused` must end a retry loop; `Mismatch`
+    /// forever must not spin it).
+    ///
+    /// [`Unhooked`]: entity_store::Unhooked
+    struct CasAnswers {
+        inner: entity_store::Unhooked,
+        answer: entity_store::CasError,
+        tries: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CasAnswers {
+        fn new(
+            inner: std::sync::Arc<dyn entity_store::LocationIndex>,
+            answer: entity_store::CasError,
+        ) -> Self {
+            Self {
+                inner: entity_store::Unhooked::new(inner),
+                answer,
+                tries: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        /// Compare-and-swaps asked, of every form.
+        fn tries(&self) -> usize {
+            self.tries.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn refuse<T>(&self) -> Result<T, entity_store::CasError> {
+            self.tries
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(self.answer.clone())
+        }
+    }
+
+    impl entity_store::LocationIndex for CasAnswers {
+        fn set(&self, path: &str, hash: Hash) {
+            self.inner.set(path, hash)
+        }
+        fn get(&self, path: &str) -> Option<Hash> {
+            self.inner.get(path)
+        }
+        fn has(&self, path: &str) -> bool {
+            self.inner.has(path)
+        }
+        fn remove(&self, path: &str) -> Option<Hash> {
+            self.inner.remove(path)
+        }
+        fn list(&self, prefix: &str) -> Vec<entity_store::LocationEntry> {
+            self.inner.list(prefix)
+        }
+        fn len_prefix(&self, prefix: &str) -> usize {
+            self.inner.len_prefix(prefix)
+        }
+        fn lookup<'a>(&'a self, path: &'a str) -> entity_store::IndexFuture<'a, Option<Hash>> {
+            self.inner.lookup(path)
+        }
+        fn probe<'a>(&'a self, path: &'a str) -> entity_store::IndexFuture<'a, bool> {
+            self.inner.probe(path)
+        }
+        fn scan<'a>(
+            &'a self,
+            prefix: &'a str,
+            after: Option<&'a str>,
+            limit: usize,
+        ) -> entity_store::IndexFuture<'a, entity_store::ScanPage> {
+            self.inner.scan(prefix, after, limit)
+        }
+        fn compare_and_swap(
+            &self,
+            _: &str,
+            _: Hash,
+            _: Hash,
+        ) -> Result<(), entity_store::CasError> {
+            self.refuse()
+        }
+        fn compare_and_remove(&self, _: &str, _: Hash) -> Result<Hash, entity_store::CasError> {
+            self.refuse()
+        }
+        fn compare_and_create(&self, _: &str, _: Hash) -> Result<(), entity_store::CasError> {
+            self.refuse()
+        }
+    }
+
+    impl entity_store::WritePipeline for CasAnswers {
+        fn set_async<'a>(
+            &'a self,
+            path: &'a str,
+            hash: Hash,
+            ctx: entity_store::EmitContext,
+        ) -> entity_store::PipelineFuture<'a, entity_store::CascadeResult> {
+            self.inner.set_async(path, hash, ctx)
+        }
+        fn set_carrying_async<'a>(
+            &'a self,
+            path: &'a str,
+            hash: Hash,
+            ctx: entity_store::EmitContext,
+            carried: &'a std::collections::HashMap<Hash, Entity>,
+            binds: &'a std::collections::HashSet<Hash>,
+        ) -> entity_store::PipelineFuture<'a, entity_store::CascadeResult> {
+            self.inner
+                .set_carrying_async(path, hash, ctx, carried, binds)
+        }
+        fn keep_before_bind_async<'a>(
+            &'a self,
+            path: &'a str,
+            hash: Hash,
+            carried: &'a std::collections::HashMap<Hash, Entity>,
+            binds: &'a std::collections::HashSet<Hash>,
+        ) -> entity_store::PipelineFuture<'a, Vec<entity_store::PreBindRelease>> {
+            self.inner
+                .keep_before_bind_async(path, hash, carried, binds)
+        }
+        fn merge_committed_async<'a>(
+            &'a self,
+            applied: &'a [(String, Hash)],
+        ) -> entity_store::PipelineFuture<'a, ()> {
+            self.inner.merge_committed_async(applied)
+        }
+        fn remove_async<'a>(
+            &'a self,
+            path: &'a str,
+            ctx: entity_store::EmitContext,
+        ) -> entity_store::PipelineFuture<'a, (Option<Hash>, entity_store::CascadeResult)> {
+            self.inner.remove_async(path, ctx)
+        }
+        fn compare_and_swap_async<'a>(
+            &'a self,
+            _: &'a str,
+            _: Hash,
+            _: Hash,
+            _: entity_store::EmitContext,
+        ) -> entity_store::PipelineFuture<
+            'a,
+            Result<entity_store::CascadeResult, entity_store::CasError>,
+        > {
+            let answer = self.refuse();
+            Box::pin(std::future::ready(answer))
+        }
+        fn compare_and_remove_async<'a>(
+            &'a self,
+            _: &'a str,
+            _: Hash,
+            _: entity_store::EmitContext,
+        ) -> entity_store::PipelineFuture<
+            'a,
+            Result<(Hash, entity_store::CascadeResult), entity_store::CasError>,
+        > {
+            let answer = self.refuse();
+            Box::pin(std::future::ready(answer))
+        }
+        fn compare_and_create_async<'a>(
+            &'a self,
+            _: &'a str,
+            _: Hash,
+            _: entity_store::EmitContext,
+        ) -> entity_store::PipelineFuture<
+            'a,
+            Result<entity_store::CascadeResult, entity_store::CasError>,
+        > {
+            let answer = self.refuse();
+            Box::pin(std::future::ready(answer))
+        }
+    }
+
+    /// A continuation with `remaining_executions: Some(3)`, bound at `path`
+    /// under a pipeline whose every compare-and-swap answers `answer`.
+    fn handler_whose_cas_answers(
+        answer: entity_store::CasError,
+    ) -> (ContinuationHandler, Arc<CasAnswers>, String) {
+        let cs = Arc::new(MemoryContentStore::new());
+        let inner = Arc::new(MemoryLocationIndex::new());
+        let pipeline = Arc::new(CasAnswers::new(inner.clone(), answer));
+        let cont = ContinuationData {
+            target: "/x/app/target".into(),
+            operation: "run".into(),
+            resource: None,
+            params: None,
+            result_field: None,
+            result_merge: false,
+            result_transform: None,
+            on_error: None,
+            deliver_to: None,
+            remaining_executions: Some(3),
+            dispatch_capability: None,
+        };
+        let e = Entity::new("system/continuation", encode_continuation(&cont)).unwrap();
+        let path = format!("/{}/system/continuation/c1", test_peer_id());
+        inner.set(&path, cs.put(e).unwrap());
+        let h = ContinuationHandler::new(cs, pipeline.clone(), test_peer_id());
+        (h, pipeline, path)
+    }
+
+    /// ⛔ **A decrement refused before the write answers the refusal, once**:
+    /// it was a `Mismatch` to this loop, retried with no bound and no yield,
+    /// so a continuation advanced at the cascade depth bound spun forever.
+    #[tokio::test]
+    async fn a_refused_decrement_answers_the_refusal_and_does_not_retry() {
+        let halt = entity_store::CascadeHalt {
+            consumer_name: "system".into(),
+            error_code: 409,
+            wire_code: entity_store::CODE_CASCADE_DEPTH_EXCEEDED.into(),
+            error_message: "cascade depth limit 32 reached".into(),
+            is_error: false,
+        };
+        let (h, pipeline, path) = handler_whose_cas_answers(entity_store::CasError::Refused(
+            Box::new(entity_store::CascadeResult::rejected(halt, 32)),
+        ));
+        let refusal = h
+            .handle_remaining_executions(&path)
+            .await
+            .unwrap()
+            .expect("a refused decrement was answered as done");
+        assert_eq!(
+            (
+                refusal.status,
+                entity_handler::decode_error_entity(&refusal.result).and_then(|(c, _)| c)
+            ),
+            (
+                409,
+                Some(entity_store::CODE_CASCADE_DEPTH_EXCEEDED.to_string())
+            )
+        );
+        assert_eq!(pipeline.tries(), 1, "a refusal was retried");
+    }
+
+    /// ⛔ **A decrement that loses every race is answered, not spun on**.
+    #[tokio::test]
+    async fn a_decrement_that_loses_every_race_is_bounded() {
+        let (h, pipeline, path) =
+            handler_whose_cas_answers(entity_store::CasError::Mismatch(Hash::zero()));
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            h.handle_remaining_executions(&path),
+        )
+        .await
+        .expect("the decrement loop did not end");
+        assert!(
+            out.is_err(),
+            "a decrement that never landed was answered as done"
+        );
+        assert_eq!(pipeline.tries(), MAX_DECREMENT_CAS_RETRIES);
     }
 
     #[test]

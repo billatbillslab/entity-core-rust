@@ -90,7 +90,8 @@ pub fn parse(line: &str) -> Option<(&str, Vec<&str>)> {
 ///   support can pass `&()` (the no-op default impl); affected
 ///   verbs degrade gracefully.
 /// - `spawn` — `FnOnce` closure called by async verbs (`connect`,
-///   `exec`, `query`, `count`) with the producer task. Sync verbs
+///   `exec`, `query`, `count`, `rm`, and `cat` reading a body on disk) with the
+///   producer task. Sync verbs
 ///   ignore (drop) the closure.
 ///
 /// Returns `Some` when the line's verb is in `VERBS`; `None`
@@ -117,7 +118,7 @@ where
             dispatch_with_path_arg("ls", &args, &[0], binding, |a| verbs::ls(shell, a, binding))
         }
         "cat" => dispatch_with_path_arg("cat", &args, &[0], binding, |a| {
-            verbs::cat(shell, a, binding)
+            verbs::cat(shell, a, binding, spawn)
         }),
         "tree" => verbs::tree(shell, &args, binding), // flag-style args; alias resolution stays in verb-parser pending parametric dispatch
         "info" => verbs::info(shell, &args, binding), // no path args
@@ -129,11 +130,11 @@ where
             verbs::exec(shell, a, binding, spawn)
         }),
         "put" => dispatch_with_path_arg("put", &args, &[0], binding, |a| {
-            verbs::put(shell, a, binding)
+            verbs::put(shell, a, binding, spawn)
         }),
-        "rm" | "remove" => {
-            dispatch_with_path_arg("rm", &args, &[0], binding, |a| verbs::rm(shell, a, binding))
-        }
+        "rm" | "remove" => dispatch_with_path_arg("rm", &args, &[0], binding, |a| {
+            verbs::rm(shell, a, binding, spawn)
+        }),
         "query" => verbs::query(&args, binding, spawn), // type-filter arg, no path → no dispatcher-tier alias expansion
         "count" => verbs::count(&args, binding, spawn), // type-filter arg, no path → no dispatcher-tier alias expansion
         "peer" | "peers" => verbs::peer(&args, binding, action_sink),

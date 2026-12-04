@@ -223,9 +223,10 @@ async fn ensure_closure_does_not_refetch_held_cold_chunks() {
     // pass over a complete closure dispatches nothing.
     let remote: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
     let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    cold.make_all_cold();
     let local: Arc<dyn ContentStore> = cold.clone();
 
-    // 3 MiB of uniform bytes → chunks well over the 64 KiB line.
+    // 3 MiB of uniform bytes: three chunks, all cold.
     let payload = vec![0x5Au8; 3 * 1024 * 1024];
     let blob_hash = build_remote_blob_and_return_hash(&remote, &payload);
 
@@ -434,6 +435,7 @@ async fn ensure_closure_503_response_redrives_at_next_iteration() {
 #[tokio::test]
 async fn reassemble_async_reads_chunks_the_store_keeps_on_disk() {
     let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    cold.make_all_cold();
     let local: Arc<dyn ContentStore> = cold.clone();
     let payload: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
     let blob_hash = build_remote_blob_and_return_hash(&local, &payload);
@@ -451,6 +453,7 @@ async fn reassemble_async_reads_chunks_the_store_keeps_on_disk() {
 #[tokio::test]
 async fn reassemble_async_says_unreadable_not_missing_for_a_held_chunk_it_cannot_read() {
     let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    cold.make_all_cold();
     let local: Arc<dyn ContentStore> = cold.clone();
     let payload: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
     let blob_hash = build_remote_blob_and_return_hash(&local, &payload);
@@ -469,21 +472,16 @@ async fn reassemble_async_says_unreadable_not_missing_for_a_held_chunk_it_cannot
     }
 }
 
-/// A blob whose MANIFEST is over the large-body line: 2,100 chunks × ~35 bytes
-/// of manifest each. The chunks are tiny (32 bytes of payload) so the test stays
-/// cheap; only the manifest's size matters. A real file reaches this at ~1,870
-/// chunks of the default 1 MiB target — about 1.8 GiB.
+/// A blob with a large MANIFEST: 2,100 chunks × ~35 bytes of manifest each.
+/// The chunks are tiny (32 bytes of payload) so the test stays cheap. Its rows
+/// run over a store with every body cold (`make_all_cold`): since step 5 (e) no
+/// size makes a body cold, and on a browser store any body may be.
 fn blob_with_a_cold_manifest(store: &Arc<dyn ContentStore>) -> (Hash, Vec<u8>) {
     const CHUNKS: usize = 2_100;
     const CHUNK: usize = 32;
     let payload: Vec<u8> = (0..CHUNKS * CHUNK).map(|i| (i % 251) as u8).collect();
     let blob_hash = create_blob_fixed(store, &payload, CHUNK).unwrap();
-    let manifest = store.header(&blob_hash).expect("the manifest is held");
-    assert!(
-        manifest.size as usize > entity_store::LARGE_BODY_BYTES,
-        "fixture: the manifest ({} bytes) must be over the large-body line",
-        manifest.size
-    );
+    assert!(store.has(&blob_hash), "the manifest is held");
     (blob_hash, payload)
 }
 
@@ -492,6 +490,7 @@ fn blob_with_a_cold_manifest(store: &Arc<dyn ContentStore>) -> (Hash, Vec<u8>) {
 #[tokio::test]
 async fn reassemble_async_reads_a_manifest_the_store_keeps_on_disk() {
     let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    cold.make_all_cold();
     let local: Arc<dyn ContentStore> = cold.clone();
     let (blob_hash, payload) = blob_with_a_cold_manifest(&local);
     let bytes = entity_content::reassemble_async(&local, &blob_hash)
@@ -509,6 +508,7 @@ async fn reassemble_async_reads_a_manifest_the_store_keeps_on_disk() {
 #[tokio::test]
 async fn ensure_closure_over_a_held_cold_manifest_is_complete() {
     let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    cold.make_all_cold();
     let local: Arc<dyn ContentStore> = cold.clone();
     let (blob_hash, _payload) = blob_with_a_cold_manifest(&local);
     let nobody = RemoteStoreDispatcher::new(Arc::new(MemoryContentStore::new()));
@@ -526,6 +526,7 @@ async fn ensure_closure_fetches_a_file_whose_manifest_goes_cold() {
     let remote: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
     let (blob_hash, payload) = blob_with_a_cold_manifest(&remote);
     let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    cold.make_all_cold();
     let local: Arc<dyn ContentStore> = cold.clone();
     let dispatcher = RemoteStoreDispatcher::new(remote);
     ensure_closure(&dispatcher, &local, blob_hash, NAMESPACE)

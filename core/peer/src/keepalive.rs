@@ -71,7 +71,7 @@
 use std::sync::{Arc, Weak};
 
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::ContentStore;
 
 use crate::liveness::{
     demote_peer_on_keepalive_miss, episode_failing_since, now_ms, read_peer_status,
@@ -243,7 +243,7 @@ struct KeepaliveCtx {
     pool: Weak<RemoteState>,
     endpoint: Weak<dyn RemoteEndpoint>,
     content_store: Arc<dyn ContentStore>,
-    location_index: Arc<dyn LocationIndex>,
+    pipeline: Arc<dyn entity_store::WritePipeline>,
     local_peer_id: String,
     peer_id: String,
     /// The remote's `system/peer` content hash — the positional key of
@@ -304,7 +304,7 @@ pub(crate) fn spawn_keepalive(
         pool: Arc::downgrade(&shared.remote),
         endpoint: Arc::downgrade(endpoint),
         content_store: shared.content_store.clone(),
-        location_index: shared.location_index.clone(),
+        pipeline: shared.pipeline.clone(),
         local_peer_id: shared.peer_id.as_str().to_string(),
         peer_id,
         remote_identity_hash: endpoint.remote_identity_hash(),
@@ -457,18 +457,19 @@ async fn keepalive_loop(ctx: KeepaliveCtx) {
         data.last_seen = last_seen_snapshot(endpoint.as_ref());
         data.failing_since = episode_failing_since(
             ctx.content_store.as_ref(),
-            ctx.location_index.as_ref(),
+            ctx.pipeline.as_ref(),
             &ctx.local_peer_id,
             &endpoint.remote_identity_hash(),
         )
         .await;
         write_peer_status(
             ctx.content_store.as_ref(),
-            ctx.location_index.as_ref(),
+            ctx.pipeline.as_ref(),
             &ctx.local_peer_id,
             &endpoint.remote_identity_hash(),
             &data,
-        );
+        )
+        .await;
 
         let grace_start = now_ms();
         sleep_ms(cfg.timeout_ms).await;
@@ -498,7 +499,7 @@ async fn keepalive_loop(ctx: KeepaliveCtx) {
         demote_peer_on_keepalive_miss(
             pool.as_ref(),
             ctx.content_store.as_ref(),
-            ctx.location_index.as_ref(),
+            ctx.pipeline.as_ref(),
             &ctx.local_peer_id,
             &ctx.peer_id,
             &endpoint,
@@ -569,7 +570,7 @@ async fn escalate_unbound_suspect(ctx: &KeepaliveCtx) -> bool {
     // may close.
     let prev = match read_peer_status(
         ctx.content_store.as_ref(),
-        ctx.location_index.as_ref(),
+        ctx.pipeline.as_ref(),
         &ctx.local_peer_id,
         &ctx.remote_identity_hash,
     )
@@ -601,18 +602,19 @@ async fn escalate_unbound_suspect(ctx: &KeepaliveCtx) -> bool {
     data.last_seen = prev.last_seen;
     data.failing_since = episode_failing_since(
         ctx.content_store.as_ref(),
-        ctx.location_index.as_ref(),
+        ctx.pipeline.as_ref(),
         &ctx.local_peer_id,
         &ctx.remote_identity_hash,
     )
     .await;
     write_peer_status(
         ctx.content_store.as_ref(),
-        ctx.location_index.as_ref(),
+        ctx.pipeline.as_ref(),
         &ctx.local_peer_id,
         &ctx.remote_identity_hash,
         &data,
-    );
+    )
+    .await;
     // No `mark_connection_closed` here, unlike the two demotion seams:
     // whoever evicted the binding was a demotion path (that is what the
     // `suspect` guard just established) and it already flipped the §3.13
@@ -746,7 +748,7 @@ async fn recover_connected(ctx: &KeepaliveCtx, endpoint: &Arc<dyn RemoteEndpoint
         ctx.local_peer_id,
         PeerStatusData::relative_path(&remote_hash)
     );
-    let read = match ctx.location_index.lookup(&path).await {
+    let read = match ctx.pipeline.lookup(&path).await {
         Ok(Some(h)) => ctx.content_store.load(&h).await,
         Ok(None) => Ok(None),
         Err(e) => Err(e),
@@ -775,11 +777,12 @@ async fn recover_connected(ctx: &KeepaliveCtx, endpoint: &Arc<dyn RemoteEndpoint
     data.last_seen = Some(seen_ms);
     write_peer_status(
         ctx.content_store.as_ref(),
-        ctx.location_index.as_ref(),
+        ctx.pipeline.as_ref(),
         &ctx.local_peer_id,
         &remote_hash,
         &data,
-    );
+    )
+    .await;
 }
 
 /// §A4 `last_seen` transition snapshot: the endpoint's impl-internal
@@ -951,7 +954,9 @@ mod tests {
             pool: Weak::new(),
             endpoint: Arc::downgrade(&endpoint),
             content_store: Arc::new(entity_store::MemoryContentStore::new()),
-            location_index: Arc::new(entity_store::MemoryLocationIndex::new()),
+            pipeline: entity_store::Unhooked::over(Arc::new(
+                entity_store::MemoryLocationIndex::new(),
+            )),
             local_peer_id: "local".into(),
             peer_id: "probe".into(),
             remote_identity_hash: Hash::zero(),

@@ -12,25 +12,25 @@
 //!   next one (group commit). **Nothing is "saved" until
 //!   [`WriteBehind::durable_through`] says so** (`DESIGN-2026-11-16-b` §1b).
 //!
-//! # What is in memory — `DESIGN-2026-11-15-b`
+//! # What is in memory — `PLAN-2026-11-18-a` step 5 (e)
 //!
-//! **A body over the large-body line ([`LARGE_BODY_BYTES`] by default) is not
-//! kept in memory.** Its header (type and size) is; the body is read from
-//! IndexedDB by [`ContentStore::load`], into a byte-bounded cache. A
-//! synchronous `get` of a large body is answered while it is still queued for
-//! write (it is the only copy, so it stays until it is on disk) and otherwise
-//! **counted** as a `sync_large_gets` — served from the cache when it happens to
-//! be there, and a `cold_misses` (`None`) when not. Gates assert the first is 0,
-//! because whether the second fires depends on the cache, and a gate must not.
-//! Everything else stays resident: small bodies, every header, every location.
+//! **The index, and no body but what the queue and the one bounded cache
+//! hold** ([`write_behind`](crate::write_behind)). Every header and every
+//! location is resident; a body is read from IndexedDB by
+//! [`ContentStore::load`](crate::ContentStore::load) into the cache ([`IdbOptions::cache_bytes`]), which
+//! may evict it, and then reads it again with the same answer. There is no size
+//! line: until step 5 (e) every body under 64 KiB stayed resident, so that a
+//! synchronous `get` could answer it, and `get` is deleted.
 //!
 //! # Storage shape — version 2 (`DESIGN-2026-11-16-b` §2)
 //!
 //! One database, `{name}`, at [`IDB_VERSION`]:
 //! - `entities` — key = 33-byte hash, value = `[type_len:u16 BE][type][data]`.
 //! - `locations` — key = path string, value = 33-byte hash.
-//! - `headers` — key = hash, value = [`encode_index_record`]: type, size, and
-//!   the body itself when it is small. Boot reads this instead of `entities`.
+//! - `headers` — key = hash, value = `write_behind::encode_index_record`: type and size.
+//!   Boot reads this instead of `entities`. A record an earlier build wrote
+//!   may carry a small body inline; this build reads its header and never
+//!   that copy (the body is read from `entities`, re-hashed), and writes none.
 //!
 //! **Every batch is one transaction over all three**, so a header is on disk
 //! iff its entity is. Version 1 kept `headers` in a second database
@@ -41,10 +41,9 @@
 //! where a scan of every entity is 1.1–40.6 s) — then deletes the v1 database.
 //!
 //! **At every boot the headers are checked against a keys-only scan of
-//! `entities`**: a missing or unusable header is rebuilt from its body, an
-//! orphan is dropped, and a small body's inline copy that does not re-hash to
-//! its key is never served — its header is rebuilt from `entities` (§11 R2,
-//! §8 q8: ~45 ms per 20 MiB). That covers the entities a v1 profile had no
+//! `entities`**: a missing or unusable header is rebuilt from its entity's
+//! record (its type and length, never its body copied into wasm memory), and an
+//! orphan is dropped (§8 q8). That covers the entities a v1 profile had no
 //! header record for, and damage.
 //!
 //! ⛔ A build that reads only version 1 cannot open this (`VersionError`). The
@@ -77,21 +76,20 @@ use futures_channel::oneshot;
 use gloo_timers::future::TimeoutFuture;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
-use wasm_bindgen_futures::spawn_local;
 use web_sys::{
     IdbDatabase, IdbFactory, IdbObjectStore, IdbOpenDbRequest, IdbRequest, IdbTransaction,
     IdbTransactionMode,
 };
 
-use crate::{ContentStore, Header, LocationIndex, MemoryContentStore, MemoryLocationIndex};
+use crate::{Header, LocationIndex, MemoryLocationIndex};
 
 use crate::write_behind::{
-    decode_entity, encode_index_header, encode_index_record, entity_value_prefix, io, rehashes,
-    BatchView, DiskBody, LargeBodies, LocalFuture, Op, FLAG_INLINE, INDEX_RECORD_V1,
+    decode_entity, encode_index_header, entity_value_prefix, io, BatchView, Bodies, DiskBody,
+    LocalFuture, Op, WasmExec, FLAG_INLINE, INDEX_RECORD_V1,
 };
 pub use crate::write_behind::{
-    set_sync_large_get_hook, FlushHealth, IdbCheckpoint, IdbContentStore, IdbError,
-    IdbLocationIndex, WriteBehind,
+    FlushHealth, IdbCheckpoint, IdbContentStore, IdbError, IdbLocationIndex, WriteBehind,
+    DEFAULT_CACHE_BYTES,
 };
 
 // ---------------------------------------------------------------------------
@@ -107,17 +105,15 @@ const STORE_HEADERS: &str = "headers";
 /// Every store of a version-2 database.
 const STORES: [&str; 3] = [STORE_ENTITIES, STORE_LOCATIONS, STORE_HEADERS];
 
-/// Bodies read per transaction while rebuilding missing headers at boot. The
-/// memory a step costs is this many bodies, at most 2 MiB each for a chunk.
+/// Entity records read per transaction while rebuilding missing headers at
+/// boot. The memory a step costs is this many records in the JS heap, at most
+/// 2 MiB each for a chunk; none is copied into wasm memory.
 const REBUILD_BATCH: usize = 16;
 
 /// How long an upgrade waits for the v1 header database to be deleted. A tab of
 /// an older build that holds it open blocks the delete; it then happens when
 /// that tab closes, and nothing reads the database meanwhile.
 const V1_INDEX_DELETE_WAIT_MS: u32 = 2_000;
-
-/// The cold-body cache's default bound (`DESIGN-2026-11-15-b` §4, a starting value).
-pub const DEFAULT_CACHE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// The **version 1** database that held `name`'s headers. Version 2 reads it
 /// once, in the upgrade, and deletes it; a profile deleted by name should
@@ -130,9 +126,8 @@ pub fn index_db_name(name: &str) -> String {
 /// configuration until measurements settle them (the operator, 2026-11-15).
 #[derive(Debug, Clone)]
 pub struct IdbOptions {
-    /// A body whose `data` is longer than this is kept on disk, not in memory.
-    pub large_body_bytes: usize,
-    /// The cold-body cache's bound, in bytes of `data`. 0 caches nothing.
+    /// The body cache's bound, in bytes of `data`: what of the bodies on disk
+    /// stays in memory, of any size. 0 caches nothing.
     pub cache_bytes: u64,
     /// The bound on bytes held in memory waiting for the disk
     /// ([`WriteBehind::set_unsaved_limit`]). `None`, the default: unbounded.
@@ -142,7 +137,6 @@ pub struct IdbOptions {
 impl Default for IdbOptions {
     fn default() -> Self {
         Self {
-            large_body_bytes: LARGE_BODY_BYTES,
             cache_bytes: DEFAULT_CACHE_BYTES,
             unsaved_limit_bytes: None,
         }
@@ -188,8 +182,6 @@ use crate::js_error::js_failure;
 fn js_io(e: JsValue) -> IdbError {
     IdbError::Io(js_failure(&e))
 }
-
-pub use crate::LARGE_BODY_BYTES;
 
 // ---------------------------------------------------------------------------
 // Promise / event bridging helpers
@@ -590,20 +582,10 @@ fn entity_value_js(entity: &Entity) -> js_sys::Uint8Array {
     out
 }
 
-/// An `entities` value as boot needs it: the whole entity when it is small, the
-/// header only when it is large — **read from the JS value without copying the
-/// body into wasm memory** (`B-153` H4). The value is still in the JS heap, for
-/// the batch that read it.
-enum Scanned {
-    Small(Entity),
-    Large(Hash, Header),
-}
-
-fn scan_entity_value(
-    key: &[u8],
-    value: &js_sys::Uint8Array,
-    large: &LargeBodies,
-) -> Result<Scanned, IdbError> {
+/// An `entities` value as boot needs it: its header — **read from the JS
+/// value without copying the body into wasm memory** (`B-153` H4), whatever
+/// its size. The value is still in the JS heap, for the batch that read it.
+fn scan_entity_value(key: &[u8], value: &js_sys::Uint8Array) -> Result<(Hash, Header), IdbError> {
     let total = value.length() as usize;
     if total < 2 {
         return Err(IdbError::Decode("entity value too short".into()));
@@ -614,13 +596,10 @@ fn scan_entity_value(
     if body_start > total {
         return Err(IdbError::Decode("entity_type truncated".into()));
     }
-    if !large.is_large(total - body_start) {
-        return decode_entity(key, &value.to_vec()).map(Scanned::Small);
-    }
     let hash = Hash::from_bytes(key).map_err(|e| IdbError::Decode(format!("hash: {e}")))?;
     let entity_type = String::from_utf8(value.subarray(2, body_start as u32).to_vec())
         .map_err(|e| IdbError::Decode(format!("entity_type utf-8: {e}")))?;
-    Ok(Scanned::Large(
+    Ok((
         hash,
         Header {
             entity_type,
@@ -628,13 +607,10 @@ fn scan_entity_value(
         },
     ))
 }
-/// A decoded header-index record: the header, and the body when it was inline.
-struct IndexRecord {
-    header: Header,
-    body: Option<Vec<u8>>,
-}
 
-fn decode_index_record(value: &[u8]) -> Result<IndexRecord, IdbError> {
+/// A decoded header-index record's header. A body an earlier build wrote
+/// inline is checked for its length, as the record's structure, and not kept.
+fn decode_index_record(value: &[u8]) -> Result<Header, IdbError> {
     let short = || IdbError::Decode("index record truncated".into());
     if value.first() != Some(&INDEX_RECORD_V1) {
         return Err(IdbError::Decode(format!(
@@ -650,19 +626,10 @@ fn decode_index_record(value: &[u8]) -> Result<IndexRecord, IdbError> {
     let entity_type = std::str::from_utf8(value.get(12..type_end).ok_or_else(short)?)
         .map_err(|e| IdbError::Decode(format!("index entity_type utf-8: {e}")))?
         .to_string();
-    let body = if flags & FLAG_INLINE != 0 {
-        let body = value[type_end..].to_vec();
-        if body.len() as u64 != size {
-            return Err(IdbError::Decode("index inline body length".into()));
-        }
-        Some(body)
-    } else {
-        None
-    };
-    Ok(IndexRecord {
-        header: Header { entity_type, size },
-        body,
-    })
+    if flags & FLAG_INLINE != 0 && (value.len() - type_end) as u64 != size {
+        return Err(IdbError::Decode("index inline body length".into()));
+    }
+    Ok(Header { entity_type, size })
 }
 
 // ---------------------------------------------------------------------------
@@ -680,13 +647,10 @@ pub struct BootReport {
     pub headers_built: usize,
     /// Headers whose entity was gone, dropped.
     pub orphans_removed: usize,
-    /// Small bodies whose inline copy did not re-hash to its key: never
-    /// served, and the header rebuilt from `entities` (§11 R2). Should be 0.
-    pub inline_mismatches: usize,
     /// v1 header records carried into `headers` by this boot's upgrade.
     pub carried_from_v1: usize,
     /// The headers could not be read, so every entity was read a batch at a
-    /// time instead: small bodies kept, large ones as a header only (`B-153` H4).
+    /// time instead, as a header only (`B-153` H4).
     pub index_unavailable: bool,
     /// Writing a repaired header failed at boot (a full disk): what was read is
     /// used, and the next boot repairs it again.
@@ -725,49 +689,38 @@ impl IdbStore {
         // failed open boots the profile empty and unsaved. A failure READING them
         // reads every entity a batch at a time instead; a failure WRITING a
         // repair (a full disk) keeps what was read (`reconcile`).
-        let mut small = MemoryContentStore::new();
         let location_memory = MemoryLocationIndex::new();
         let mut report = BootReport::default();
-        let mut large = LargeBodies::new(options.large_body_bytes, options.cache_bytes);
-        let resident = match reconcile(&db, &small, &mut large, &mut report).await {
-            Ok(resident) => resident,
-            Err(e) => {
-                tracing::error!(
-                    error = %e,
-                    "idb: the headers could not be read — every entity is read at boot, a \
-                     batch at a time; large bodies stay on disk"
-                );
-                small = MemoryContentStore::new();
-                large = LargeBodies::new(options.large_body_bytes, options.cache_bytes);
-                report = BootReport {
-                    index_unavailable: true,
-                    ..BootReport::default()
-                };
-                replay_all_entities(&db, &small, &mut large).await?
-            }
-        };
+        let mut bodies = Bodies::new(options.cache_bytes);
+        if let Err(e) = reconcile(&db, &mut bodies, &mut report).await {
+            tracing::error!(
+                error = %e,
+                "idb: the headers could not be read — every entity is read at boot, a \
+                 batch at a time, as a header only"
+            );
+            bodies = Bodies::new(options.cache_bytes);
+            report = BootReport {
+                index_unavailable: true,
+                ..BootReport::default()
+            };
+            replay_all_entities(&db, &mut bodies).await?;
+        }
         report.carried_from_v1 = carried;
         replay_locations(&db, &location_memory).await?;
         tracing::info!(
             ?report,
-            small = small.len(),
-            large = large.headers.len(),
-            large_bytes = large.held_bytes,
+            held = bodies.headers.len(),
+            held_bytes = bodies.held_bytes,
             "idb open"
         );
 
         let index_unavailable = report.index_unavailable;
         let backend = Rc::new(IdbBackend { db });
-        let checkpoint = WriteBehind::new(backend, Rc::new(WasmExec), large);
+        let checkpoint = WriteBehind::new(backend, Rc::new(WasmExec), bodies);
         checkpoint.set_unsaved_limit(options.unsaved_limit_bytes);
-        {
-            let mut inner = checkpoint.0.borrow_mut();
-            inner.index_unavailable = index_unavailable;
-            inner.resident_bytes = resident.0;
-            inner.resident_large_bytes = resident.1;
-        }
+        checkpoint.0.borrow_mut().index_unavailable = index_unavailable;
         let (content_store, location_index) =
-            crate::write_behind::idb_parts(checkpoint.clone(), small, location_memory);
+            crate::write_behind::store_parts(checkpoint.clone(), location_memory);
 
         Ok(Self {
             content_store,
@@ -795,25 +748,18 @@ impl IdbStore {
     }
 }
 
-/// The bytes a resident body counts for: `2 + type + data`, the stored value.
-fn stored_len(entity: &Entity) -> u64 {
-    (2 + entity.entity_type.len() + entity.data.len()) as u64
-}
-
 /// Read the headers, check them against the keys of `entities`, rebuild what
-/// is missing and drop what is orphaned. Small bodies come back resident
-/// (inline in their header, **re-hashed first**); large ones as a header only.
-/// Returns the resident bytes `(all, large)`. **Reads no large body except to
-/// rebuild its header.**
+/// is missing and drop what is orphaned. **Reads no body**: a header is taken
+/// from its record (an inline copy an earlier build wrote is not read into the
+/// store), and a missing one from its entity's record without copying the body
+/// into wasm memory.
 async fn reconcile(
     db: &IdbDatabase,
-    small: &MemoryContentStore,
-    large: &mut LargeBodies,
+    bodies: &mut Bodies,
     report: &mut BootReport,
-) -> Result<(u64, u64), IdbError> {
+) -> Result<(), IdbError> {
     #[cfg(feature = "testing")]
     testing::headers_read_fault()?;
-    let mut resident = 0u64;
     // A failed repair WRITE is not a failed boot: what was read stays correct in
     // memory, and the next boot redoes what did not land. After one, stop trying.
     let mut writes_failed = false;
@@ -845,45 +791,22 @@ async fn reconcile(
             orphans.push(key);
             continue;
         }
-        let record = decode_index_record(&js_sys::Uint8Array::new(&ivalues.get(i)).to_vec());
         let Ok(hash) = Hash::from_bytes(&key) else {
             orphans.push(key);
             continue;
         };
-        match record {
-            // A record is usable when it carries its body exactly when the
-            // entity is small under THIS line — the line is configuration and
-            // can move between boots.
-            Ok(IndexRecord { header, body })
-                if body.is_some() != large.is_large(header.size as usize) =>
-            {
-                match body {
-                    Some(data) => {
-                        // ⛔ The inline copy is a second copy of the body: one
-                        // that does not re-hash is never served (§11 R2).
-                        let again =
-                            Hash::compute_format(&header.entity_type, &data, hash.format_code());
-                        if again.ok() != Some(hash) {
-                            tracing::error!(%hash, "idb: a small body's inline copy does not match its hash — rebuilding its header from the entity");
-                            report.inline_mismatches += 1;
-                            unindexed.insert(key);
-                            continue;
-                        }
-                        let entity = Entity {
-                            entity_type: header.entity_type,
-                            data,
-                            content_hash: hash,
-                        };
-                        resident += stored_len(&entity);
-                        let _ = small.put(entity);
-                    }
-                    None => large.hold(hash, header),
-                }
+        // ⛔ Every version-1 record is usable, inline or not: there is no line
+        // for it to be stale against (step 5 (e)). An inline copy is a second
+        // copy of the body, and is never served: the body is read from
+        // `entities` and re-hashed there (`write_behind::read_cold`).
+        match decode_index_record(&js_sys::Uint8Array::new(&ivalues.get(i)).to_vec()) {
+            Ok(header) => {
+                bodies.hold(hash, header);
                 report.headers_read += 1;
             }
-            // Stale for this line, undecodable, or a version we do not know:
-            // rebuilt from the entity, never trusted.
-            _ => {
+            // Undecodable, or a version we do not know: rebuilt from the
+            // entity, never trusted.
+            Err(_) => {
                 unindexed.insert(key);
             }
         }
@@ -895,30 +818,19 @@ async fn reconcile(
         report.orphans_removed = orphans.len();
     }
 
-    // Rebuild every missing header from its body, a batch at a time.
+    // Rebuild every missing header from its entity, a batch at a time.
     let missing: Vec<Vec<u8>> = unindexed.into_iter().collect();
     if !missing.is_empty() {
         tracing::info!(total = missing.len(), "idb: building missing headers");
     }
-    let built = scan_entities(db, &missing, small, large, true, &mut writes_failed).await?;
-    resident += built.resident;
-    report.headers_built += built.read;
+    report.headers_built += scan_entities(db, &missing, bodies, true, &mut writes_failed).await?;
     report.repair_failed = writes_failed;
-
-    Ok((resident, 0))
+    Ok(())
 }
 
-/// What [`scan_entities`] read.
-struct Scan {
-    /// Entities read (each one indexed, when there is an index to write).
-    read: usize,
-    /// Bytes of the small bodies it kept resident.
-    resident: u64,
-}
-
-/// Read the entities at `keys` a batch at a time: small bodies into `small`,
-/// large ones held as a header only — **never copied into wasm memory** — and,
-/// when `write_headers`, a header record for each written to `headers`.
+/// Read the entities at `keys` a batch at a time, each held as a header only
+/// — **its body never copied into wasm memory** — and, when `write_headers`, a
+/// header record for each written to `headers`. Returns how many it read.
 ///
 /// The memory a step costs is [`REBUILD_BATCH`] values in the JS heap, however
 /// large the profile. Shared by the header rebuild and by the boot that has no
@@ -926,16 +838,12 @@ struct Scan {
 async fn scan_entities(
     db: &IdbDatabase,
     keys: &[Vec<u8>],
-    small: &MemoryContentStore,
-    large: &mut LargeBodies,
+    bodies: &mut Bodies,
     write_headers: bool,
     writes_failed: &mut bool,
-) -> Result<Scan, IdbError> {
+) -> Result<usize, IdbError> {
     let total = keys.len();
-    let mut scan = Scan {
-        read: 0,
-        resident: 0,
-    };
+    let mut read = 0;
     // Progress is the header rebuild's: the fallback read reports none.
     let progress = |done: usize| {
         if write_headers && total > 0 {
@@ -957,8 +865,8 @@ async fn scan_entities(
             if value.is_undefined() {
                 continue; // removed since the key scan: nothing to index
             }
-            let scanned = match scan_entity_value(key, &js_sys::Uint8Array::new(&value), large) {
-                Ok(e) => e,
+            let (hash, header) = match scan_entity_value(key, &js_sys::Uint8Array::new(&value)) {
+                Ok(scanned) => scanned,
                 // ⛔ A record that does not decode is quarantined like one that
                 // does not re-hash (§1): kept, never served, and — the reason
                 // it is not skipped — `remove` deletes it and a fetch replaces
@@ -967,7 +875,7 @@ async fn scan_entities(
                 Err(e) => match Hash::from_bytes(key) {
                     Ok(hash) => {
                         tracing::error!(%hash, error = %e, "idb: an entities record does not decode — quarantined");
-                        large.quarantine(hash);
+                        bodies.quarantine(hash);
                         continue;
                     }
                     Err(_) => {
@@ -976,30 +884,13 @@ async fn scan_entities(
                     }
                 },
             };
-            let indexing = write_headers && !*writes_failed;
-            match scanned {
-                // ⛔ Bytes that do not re-hash are never served, and never
-                // deleted: quarantined, so a fetch replaces them (§1).
-                Scanned::Small(entity) if !rehashes(&entity) => {
-                    tracing::error!(hash = %entity.content_hash, "idb: a small body's bytes on disk do not match its hash — quarantined");
-                    large.quarantine(entity.content_hash);
-                    continue;
-                }
-                Scanned::Small(entity) => {
-                    if indexing {
-                        records.push((key.as_slice(), Some(encode_index_record(&entity, true))));
-                    }
-                    scan.resident += stored_len(&entity);
-                    let _ = small.put(entity);
-                }
-                Scanned::Large(hash, header) => {
-                    if indexing {
-                        records.push((key.as_slice(), Some(encode_index_header(&header, None))));
-                    }
-                    large.hold(hash, header);
-                }
+            // Bytes that do not re-hash are found by the read that would serve
+            // them, and quarantined there: never at boot, which reads no body.
+            if write_headers && !*writes_failed {
+                records.push((key.as_slice(), Some(encode_index_header(&header, None))));
             }
-            scan.read += 1;
+            bodies.hold(hash, header);
+            read += 1;
         }
         if write_headers && !records.is_empty() {
             let result = write_index_ops(db, records.into_iter()).await;
@@ -1007,7 +898,7 @@ async fn scan_entities(
         }
         progress(((n + 1) * REBUILD_BATCH).min(total));
     }
-    Ok(scan)
+    Ok(read)
 }
 
 /// A failed header WRITE at boot is not a failed boot: what was read stays correct
@@ -1067,26 +958,21 @@ async fn write_index_ops<'k>(
     await_txn(&txn).await
 }
 
-/// The boot that could not read the headers: every key, then every entity a batch at a
-/// time — small bodies resident, large ones as a header only. Returns resident
-/// bytes `(all, large)`; the second is 0, since no large body is kept.
+/// The boot that could not read the headers: every key, then every entity a
+/// batch at a time, each as a header only.
 ///
 /// ⛔ **Never `getAll` the entities** (`B-153` H4): this used to read every body
 /// into memory at once, on every boot, because nothing rebuilt the index after
 /// it — once a profile can exceed memory, an unbootable one.
-async fn replay_all_entities(
-    db: &IdbDatabase,
-    small: &MemoryContentStore,
-    large: &mut LargeBodies,
-) -> Result<(u64, u64), IdbError> {
+async fn replay_all_entities(db: &IdbDatabase, bodies: &mut Bodies) -> Result<(), IdbError> {
     let txn = db.transaction_with_str(STORE_ENTITIES).map_err(io)?;
     let es = txn.object_store(STORE_ENTITIES).map_err(io)?;
     let keys = js_sys::Array::from(&await_request(&es.get_all_keys().map_err(io)?).await?);
     let keys: Vec<Vec<u8>> = (0..keys.length())
         .map(|i| js_sys::Uint8Array::new(&keys.get(i)).to_vec())
         .collect();
-    let scan = scan_entities(db, &keys, small, large, false, &mut false).await?;
-    Ok((scan.resident, 0))
+    scan_entities(db, &keys, bodies, false, &mut false).await?;
+    Ok(())
 }
 
 /// Every location binding into memory (`getAll` + `getAllKeys`; 33 bytes each).
@@ -1151,39 +1037,26 @@ struct IdbBackend {
     db: IdbDatabase,
 }
 
-/// `spawn_local` and gloo's global `setTimeout`: a window or a worker.
-struct WasmExec;
-
-impl crate::write_behind::Exec for WasmExec {
-    fn spawn(&self, f: LocalFuture<()>) {
-        spawn_local(f);
-    }
-
-    fn sleep(&self, ms: u32) -> LocalFuture<()> {
-        Box::pin(TimeoutFuture::new(ms))
-    }
-}
-
 /// One op's key and value as JS, for `put_with_key` / `delete`.
 fn issue_op(
     store: &IdbObjectStore,
     key_js: &JsValue,
     op: &Op,
-    large: impl FnOnce() -> Option<js_sys::Uint8Array>,
+    body: impl FnOnce() -> Option<js_sys::Uint8Array>,
 ) -> Result<(), IdbError> {
     match op {
         Op::Put(value) => {
             let val_js: JsValue = js_sys::Uint8Array::from(value.as_slice()).into();
             store.put_with_key(&val_js, key_js).map_err(js_io)?;
         }
-        Op::PutLarge => match large() {
+        Op::PutBody => match body() {
             Some(value) => {
                 store.put_with_key(&value, key_js).map_err(js_io)?;
             }
             // Forgotten since it was queued, and a forget queues its delete over
             // this put; so this is not reached. Never write a record without its
             // body.
-            None => tracing::warn!("idb flush: a queued large body is gone; not written"),
+            None => tracing::warn!("idb flush: a queued body is gone; not written"),
         },
         Op::Delete => {
             store.delete(key_js).map_err(js_io)?;
@@ -1220,12 +1093,12 @@ impl crate::write_behind::Backend for IdbBackend {
                 issue_op(&es, &key_js, op, || {
                     Hash::from_bytes(key)
                         .ok()
-                        .and_then(|h| batch.large_body(&h))
+                        .and_then(|h| batch.body(&h))
                         .map(entity_value_js)
                 })?;
             }
             for (path, op) in batch.locations {
-                // Only entities are put large.
+                // Only an entity's put carries a body.
                 issue_op(&ls, &JsValue::from_str(path), op, || None)?;
             }
             for (key, op) in batch.headers {
@@ -1243,13 +1116,13 @@ impl crate::write_behind::Backend for IdbBackend {
         Ok(Box::pin(await_txn(&txn)))
     }
 
-    fn read(&self, hash: &Hash) -> LocalFuture<Result<DiskBody, IdbError>> {
+    fn read(&self, hash: &Hash, _header: &Header) -> LocalFuture<Result<DiskBody, IdbError>> {
         let (db, hash) = (self.db.clone(), *hash);
         Box::pin(async move { read_entity(&db, &hash).await })
     }
 }
 
-/// One large body from `entities`.
+/// One body from `entities`.
 async fn read_entity(db: &IdbDatabase, hash: &Hash) -> Result<DiskBody, IdbError> {
     let key = hash.to_bytes();
     let txn = db.transaction_with_str(STORE_ENTITIES).map_err(js_io)?;
@@ -1374,8 +1247,9 @@ pub mod testing {
         on_store(name, STORE_HEADERS, |hs| hs.clear().map(drop)).await
     }
 
-    /// Damage: flip the last byte of `hash`'s header record — for a small body,
-    /// a byte of its inline copy.
+    /// Damage: flip the last byte of `hash`'s header record — for a record an
+    /// earlier build wrote inline ([`write_inline_header`]), a byte of the
+    /// inline copy.
     pub async fn flip_header_byte(name: &str, hash: &Hash) -> Result<(), IdbError> {
         let (db, _) = open_db(name).await?;
         let txn = db
@@ -1453,16 +1327,54 @@ pub mod testing {
         )
     }
 
+    /// The header record a build before step 5 (e) wrote: `entity`'s body
+    /// inline when it was at or under `inline_under` (that build's 64 KiB
+    /// line), else the header alone. What every profile in use carries.
+    pub fn earlier_header_record(entity: &Entity, inline_under: usize) -> Vec<u8> {
+        let inline = entity.data.len() <= inline_under;
+        encode_index_header(
+            &Header::of(entity),
+            inline.then_some(entity.data.as_slice()),
+        )
+    }
+
+    /// Replace `entity`'s header in a version 2 profile with the one a build
+    /// before step 5 (e) wrote ([`earlier_header_record`]).
+    pub async fn write_inline_header(
+        name: &str,
+        entity: &Entity,
+        inline_under: usize,
+    ) -> Result<(), IdbError> {
+        let value: JsValue =
+            js_sys::Uint8Array::from(earlier_header_record(entity, inline_under).as_slice()).into();
+        let key = key_js(&entity.content_hash);
+        on_store(name, STORE_HEADERS, |hs| {
+            hs.put_with_key(&value, &key).map(drop)
+        })
+        .await
+    }
+
+    /// The bytes `headers` holds for `hash`, read raw.
+    pub async fn raw_header(name: &str, hash: &Hash) -> Result<Option<Vec<u8>>, IdbError> {
+        let (db, _) = open_db(name).await?;
+        let txn = db.transaction_with_str(STORE_HEADERS).map_err(js_io)?;
+        let hs = txn.object_store(STORE_HEADERS).map_err(js_io)?;
+        let value = await_request(&hs.get(&key_js(hash)).map_err(js_io)?).await?;
+        db.close();
+        Ok((!value.is_undefined()).then(|| js_sys::Uint8Array::new(&value).to_vec()))
+    }
+
     /// A profile exactly as a version 1 build left it: `{name}` at version 1
     /// with `entities` and `locations`, and `{name}-index` at version 1 with a
-    /// header for each of `indexed` (small bodies inline under `line`). An
-    /// entity in `entities` and not in `indexed` is one the v1 index lacked.
+    /// header for each of `indexed` (small bodies inline under `inline_under`,
+    /// as that build wrote them: [`earlier_header_record`]). An entity in
+    /// `entities` and not in `indexed` is one the v1 index lacked.
     pub async fn write_v1_profile(
         name: &str,
         entities: &[Entity],
         indexed: &[Entity],
         locations: &[(String, Hash)],
-        line: usize,
+        inline_under: usize,
     ) -> Result<(), IdbError> {
         let (db, _) = open_at(name, 1, &[STORE_ENTITIES, STORE_LOCATIONS], Vec::new()).await?;
         let txn = db
@@ -1490,7 +1402,7 @@ pub mod testing {
             .map_err(js_io)?;
         let hs = txn.object_store(STORE_HEADERS).map_err(js_io)?;
         for e in indexed {
-            let record = encode_index_record(e, e.data.len() <= line);
+            let record = earlier_header_record(e, inline_under);
             hs.put_with_key(
                 &js_sys::Uint8Array::from(record.as_slice()).into(),
                 &key_js(&e.content_hash),

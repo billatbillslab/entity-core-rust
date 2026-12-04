@@ -78,6 +78,28 @@ pub type DispatchExecuteFn<'a> = Box<
         + 'a,
 >;
 
+/// ⛔ **The evaluator's tree: every index read and every `store` bind, in
+/// program order.** An awaited caller runs the synchronous evaluator once per
+/// read-ahead pass, so a tree read must answer every pass what it answered
+/// the first, and a bind is made once — or a read ahead of a `store` sees the
+/// store's own write in the next pass, and the store then writes again with a
+/// different value. The roads that evaluate supply [`crate::tree_effects`]'s.
+pub trait TreeAccess {
+    /// The hash bound at `path` (qualified). `recordable` is whether the pass
+    /// has read everything it asked for so far, so the answer is the last
+    /// pass's (`EvalContext::may_effect`).
+    fn get(&self, path: &str, recordable: bool) -> Option<Hash>;
+
+    /// Bind `path → hash` through the write pipeline (SA-10): `true` once
+    /// the binding has committed, else the refusal as a `compute/error`
+    /// value. Called only when the pass may make an effect.
+    fn bind(&self, path: &str, hash: Hash) -> ComputeValue;
+
+    /// Whether a bind this pass made is still waiting: the pass makes no
+    /// further effect, and runs again once it lands.
+    fn waiting(&self) -> bool;
+}
+
 /// A synchronous read of a body by hash: `None` when it is not there (or, under
 /// `entity_store::load_for_sync_walk`, not loaded yet).
 pub type BodyResolver<'a> = &'a dyn Fn(&Hash) -> Option<Entity>;
@@ -132,6 +154,10 @@ pub struct EvalContext<'a> {
     /// will run again, so it makes no effect ([`Self::may_effect`]). `None`
     /// for an evaluation that runs once.
     pub incomplete: Option<&'a (dyn Fn() -> bool + 'a)>,
+    /// The tree the evaluation reads and `store` writes ([`TreeAccess`]).
+    /// `None` reads the index directly and refuses every `store`: there is
+    /// no write pipeline to bind through.
+    pub tree: Option<&'a dyn TreeAccess>,
 }
 
 impl<'a> EvalContext<'a> {
@@ -156,6 +182,7 @@ impl<'a> EvalContext<'a> {
             dispatch_execute: None,
             bodies: None,
             incomplete: None,
+            tree: None,
         }
     }
 
@@ -179,7 +206,10 @@ impl<'a> EvalContext<'a> {
             }
         };
         let bodies: BodyResolver<'a> = Box::leak(Box::new(read));
-        Self::new(content_store, location_index, included, local_peer_id).with_bodies(Some(bodies))
+        let tree: &'a dyn TreeAccess = Box::leak(Box::new(RowTree(location_index)));
+        Self::new(content_store, location_index, included, local_peer_id)
+            .with_bodies(Some(bodies))
+            .with_tree(Some(tree))
     }
 
     pub fn with_capability(mut self, cap: Option<&'a entity_capability::CapabilityToken>) -> Self {
@@ -222,6 +252,12 @@ impl<'a> EvalContext<'a> {
         self
     }
 
+    /// Read and write the tree through `tree` (see [`Self::tree`]).
+    pub fn with_tree(mut self, tree: Option<&'a dyn TreeAccess>) -> Self {
+        self.tree = tree;
+        self
+    }
+
     /// ⛔ **Whether the evaluation may make an effect now** (a dispatch, a
     /// `store` bind). Under a read-ahead a pass that has missed a body runs
     /// again, and what it computed past the miss — a dispatch's params, a
@@ -229,6 +265,19 @@ impl<'a> EvalContext<'a> {
     /// no effect, and its answer is discarded with it.
     pub fn may_effect(&self) -> bool {
         !self.incomplete.is_some_and(|incomplete| incomplete())
+            && !self.tree.is_some_and(|tree| tree.waiting())
+    }
+
+    /// ⛔ **The evaluator's one read of the index**: through [`Self::tree`],
+    /// so a pass answers what the first pass answered.
+    // The evaluator stays synchronous (a trampoline under `stacker`): without
+    // a tree the read is the index's synchronous `get`.
+    #[allow(clippy::disallowed_methods)]
+    pub fn tree_get(&self, qualified: &str) -> Option<Hash> {
+        match self.tree {
+            Some(tree) => tree.get(qualified, self.may_effect()),
+            None => self.location_index.get(qualified),
+        }
     }
 
     /// ⛔ **The evaluator's one read of a body by hash**: through
@@ -259,6 +308,28 @@ impl<'a> EvalContext<'a> {
             &self.authorized_data_hashes,
             label,
         )
+    }
+}
+
+/// A row's tree: the index read and bound directly — a fixture index never
+/// waits, and a row runs once.
+#[cfg(test)]
+struct RowTree<'a>(&'a dyn LocationIndex);
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+impl TreeAccess for RowTree<'_> {
+    fn get(&self, path: &str, _recordable: bool) -> Option<Hash> {
+        self.0.get(path)
+    }
+
+    fn bind(&self, path: &str, hash: Hash) -> ComputeValue {
+        self.0.set(path, hash);
+        ComputeValue::Primitive(Value::Bool(true))
+    }
+
+    fn waiting(&self) -> bool {
+        false
     }
 }
 

@@ -394,3 +394,63 @@ before `inner.set` ran. Latent (every production `lookup` is `index_ready` today
 side effect lands before its first await (`bind_after_lookup`). Its log text says what the code guarantees, and a
 row drives an index whose pre-effect read waits. Gate: `the_write_path_waits.rs`'s
 `a_synchronous_set_whose_lookup_would_wait_still_binds` (red under the one-future form).
+
+
+## ⛔ A computation re-run per pass costs depth × itself unless a ready read answers INSIDE the pass (2026-11-19, K-66)
+
+**Symptom:** compute about 27× slower on a plain memory store (browser-rust's oracle rows 4.5 s → 120 s; one browser
+tick 0.70 s → 5.15 s) after compute moved onto `read_ahead`, with every row still green. The cost was invisible to
+every functional row because the answer is the same, only reached N+1 times.
+
+**Mechanism:** `read_ahead` runs a synchronous computation, notes the reads it missed, loads them, and runs it again.
+It answered only from what earlier passes loaded, never from the store, so a dependent chain (each read naming the
+next) discovered one level per pass on every store, including memory and SQLite where every read answers at once.
+
+**Rule:** a pass-structured computation answers **inside the pass** every read the store can give without waiting
+(`ContentStore::load_now`; an index read polled once); only a read that would wait costs a pass. ⚠ **A store whose
+`load` starts a read when CALLED must state its own `load_now` from memory only**, or every cold read is issued twice
+(the default polls `load` once and drops it); a wrapper forwards it. **Row it as a COUNT, never a time**: passes, and
+awaited loads. **Enforcement:** `sync_walk.rs`'s `a_dependent_chain_over_a_store_that_never_waits_is_one_pass` and
+`only_a_read_that_waits_costs_a_pass_and_it_is_read_once`; compute's
+`eval_over_a_store_that_never_waits_reads_each_body_once_in_one_pass` (41 awaited loads → 1); `write_behind.rs`'s
+`load_now_answers_from_memory_and_never_starts_a_read`; gate `core/store/tests/every_content_store_states_load_now.rs`
+(closed set). ⚠ Not fixed by this: a chain of reads that really WAIT (cold bodies in a browser store) still costs a
+pass each, and each pass runs the whole computation.
+
+## ⛔ A computation re-run per pass replays its TREE READS, not only its effects (2026-11-19, P0 item 4)
+
+**Symptom:** none, on any row: every store row ran on a memory index, where an evaluation is one pass. The cases
+are the browser (cold bodies, so more than one pass) and a pipeline write that waits.
+
+**Mechanism:** the memo that makes a dispatch happen once (`DispatchMemo`) covered effects. It did not cover the
+*reads* those effects depend on. `lookup/tree` read the index live, so pass 2 read pass 1's `store`. A read placed
+before the store then answered the store's write, the store's value changed, and it was bound a second time. A
+`store` also bound through the synchronous `set`, which drops a refusal and drops a write that waits.
+
+**Rule:** a synchronous computation run under `read_ahead` answers **every impure step by its place in the program**:
+the n-th read of a path, the n-th bind of `(path, hash)`, the n-th dispatch with a key. Record an answer **only while
+the pass is still the last pass's prefix** (`may_effect`). A read past a miss, or past a waiting bind, is not kept. A
+write that waits is kept and awaited between passes, never dropped (`TreeEffects::settle`, called after every pass,
+a failed one too). **Enforcement:** gate `extensions/compute/tests/the_evaluator_reads_and_writes_the_tree_through_one_road.rs`;
+rows `a_read_ahead_of_a_store_answers_the_same_on_every_pass` (red under live reads; ⚠ its first version stayed
+green under the mutation because the re-run hit a type error and ended the `let` before the store, so assert the
+read's own answer), `a_store_whose_bind_waits_lands_before_the_lookup_after_it`,
+`a_store_the_pipeline_refuses_is_an_error_value_not_true`.
+
+## ⛔ On SQLite a write scope is one transaction; what is written through `connection()` is outside it (2026-11-19, storage audit D1/D2)
+
+**Symptom (before):** a `tree:put` SQLite refused answered `(200, None)`: `SqliteLocationIndex::set` logged the
+failure and the dispatch reported it kept; a dispatch failing partway kept what it had written so far; one `.expect`
+under the connection guard poisoned the shared `Mutex<Connection>` and every later operation on the peer panicked.
+
+**Now:** one core (`sqlite.rs`'s `Core`) is the `scope::Deferred` for both SQLite stores: a scope's writes are pending,
+read back by that scope only, and kept in ONE transaction at its commit; a failed statement rolls all back and refuses
+the commit (`507` for a full disk, else `500`). A CAS in a scope compares against another open scope's pending write
+first and records what it relied on, re-checked inside the commit. ⚠ **Writes through `SqliteStore::connection()` are
+outside every scope** (the SQLite query indexes): a dispatch whose commit fails can leave index entries for writes
+not kept, as the in-memory query indexes can. ⚠ **Lock order is scope-map then connection**, everywhere (`commit`,
+`cas_scoped`); a reader takes the scope map and releases it before the connection. **Enforcement:** `sqlite.rs`'s
+`a_scoped_write_is_seen_by_its_scope_and_by_nobody_else_until_it_commits`, `a_commit_that_fails_lands_nothing_the_scope_wrote`,
+`a_compare_and_swap_in_a_scope_is_never_a_lost_update`, `a_failed_sync_read_leaves_the_store_usable`, and the full
+stack `core/peer/tests/sqlite_a_refused_commit_lands_nothing.rs`, each red on the old implementation. A fault is
+injected with a SQLite `TRIGGER … RAISE(ABORT)` on one path, which fails the commit at exactly that statement.

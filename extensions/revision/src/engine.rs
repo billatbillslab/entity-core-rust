@@ -2628,10 +2628,11 @@ mod tests {
         let note = entity_ecf::to_ecf(&entity_ecf::text("keep"));
         let keep = store.put(Entity::new("app/note", note).unwrap()).unwrap();
         li.set(&format!("/{peer_id}/project/a"), keep);
-        let large = vec![0u8; entity_store::LARGE_BODY_BYTES + 1];
+        let large = vec![0u8; 128 * 1024];
         let dropped = store
             .put(Entity::new("app/note-draft", large).unwrap())
             .unwrap();
+        cold.make_cold(dropped);
         li.set(&format!("/{peer_id}/project/b"), dropped);
         let loads = cold.loads();
         assert!(store.load(&dropped).await.unwrap().is_some());

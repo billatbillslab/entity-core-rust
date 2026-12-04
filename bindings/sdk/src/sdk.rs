@@ -3736,35 +3736,63 @@ impl PeerContext {
         })
     }
 
+    /// `system/tree` `operation` over `target`, dispatched as the peer
+    /// itself — what `Peer::execute_with_options` dispatches — as an
+    /// **owning** future: it holds no borrow of `self`, so a caller can
+    /// release whatever it reached `self` through before awaiting it (the
+    /// worker host's `RefCell`, which a concurrent `borrow_mut` panicked on).
+    fn tree_dispatch(
+        &self,
+        operation: &'static str,
+        params: Entity,
+        target: String,
+    ) -> SdkFuture<entity_handler::HandlerResult> {
+        let shared = self.shared.clone();
+        Box::pin(async move {
+            let opts = entity_handler::ExecuteOptions {
+                resource: Some(entity_capability::ResourceTarget {
+                    targets: vec![target],
+                    exclude: vec![],
+                }),
+                ..Default::default()
+            };
+            let local_identity = shared.identity_hash;
+            let execute_fn = entity_peer::connection::make_execute_fn(
+                shared,
+                Some(local_identity),
+                std::collections::HashMap::new(),
+                None,
+                None,
+                // The peer dispatching as itself, not as a deputy (§5.2 D1).
+                entity_peer::connection::DispatchCeiling::PeerRoot,
+            );
+            execute_fn("system/tree".into(), operation.into(), params, opts)
+                .await
+                .map_err(|e| SdkError::TreeError(e.to_string()))
+        })
+    }
+
     /// Get entity at path — dispatched through system/tree handler.
     ///
     /// Returns `Ok(None)` if the path has no binding (404).
     /// Returns `Err` for capability violations (403) or system errors.
-    pub async fn get(&self, path: &str) -> Result<Option<Entity>, SdkError> {
-        let opts = entity_handler::ExecuteOptions {
-            resource: Some(entity_capability::ResourceTarget {
-                targets: vec![path.into()],
-                exclude: vec![],
-            }),
-            ..Default::default()
-        };
-        let params = empty_params();
-        match self
-            .peer
-            .execute_with_options("system/tree", "get", params, opts)
-            .await
-        {
-            Ok(result) if result.status == 200 => Ok(Some(result.result)),
-            Ok(result) if result.status == 404 => Ok(None),
-            Ok(result) => Err(SdkError::from_handler_result(
-                &result,
-                format!("tree get: {}", path),
-            )
-            .unwrap_or_else(|| {
-                SdkError::TreeError(format!("unexpected status {}", result.status))
-            })),
-            Err(e) => Err(SdkError::TreeError(e.to_string())),
-        }
+    ///
+    /// An **owning** future, as [`put`](Self::put) is: it borrows nothing.
+    pub fn get(&self, path: &str) -> SdkFuture<Option<Entity>> {
+        let path = path.to_string();
+        let dispatched = self.tree_dispatch("get", empty_params(), path.clone());
+        Box::pin(async move {
+            let result = dispatched.await?;
+            match result.status {
+                200 => Ok(Some(result.result)),
+                404 => Ok(None),
+                status => Err(SdkError::from_handler_result(
+                    &result,
+                    format!("tree get: {}", path),
+                )
+                .unwrap_or_else(|| SdkError::TreeError(format!("unexpected status {status}")))),
+            }
+        })
     }
 
     /// Store entity at path — dispatched through system/tree handler.
@@ -4158,74 +4186,63 @@ impl PeerContext {
 
     /// List children under prefix — dispatched through system/tree handler.
     ///
-    /// Returns entries for immediate children at the prefix level.
-    pub async fn list(&self, prefix: &str) -> Result<Vec<ListingEntry>, SdkError> {
+    /// Returns entries for immediate children at the prefix level. An
+    /// **owning** future ([`get`](Self::get)).
+    pub fn list(&self, prefix: &str) -> SdkFuture<Vec<ListingEntry>> {
         let listing_path = if prefix.ends_with('/') || prefix.is_empty() {
             prefix.to_string()
         } else {
             format!("{}/", prefix)
         };
-        let opts = entity_handler::ExecuteOptions {
-            resource: Some(entity_capability::ResourceTarget {
-                targets: vec![listing_path],
-                exclude: vec![],
-            }),
-            ..Default::default()
-        };
-        let params = empty_params();
-        match self
-            .peer
-            .execute_with_options("system/tree", "get", params, opts)
-            .await
-        {
-            Ok(result) if result.status == 200 => parse_listing_result(&result.result),
-            Ok(result) => Err(SdkError::from_handler_result(
-                &result,
-                format!("tree list: {}", prefix),
-            )
-            .unwrap_or_else(|| {
-                SdkError::TreeError(format!("unexpected status {}", result.status))
-            })),
-            Err(e) => Err(SdkError::TreeError(e.to_string())),
-        }
+        let prefix = prefix.to_string();
+        let dispatched = self.tree_dispatch("get", empty_params(), listing_path);
+        Box::pin(async move {
+            let result = dispatched.await?;
+            match result.status {
+                200 => parse_listing_result(&result.result),
+                status => Err(SdkError::from_handler_result(
+                    &result,
+                    format!("tree list: {}", prefix),
+                )
+                .unwrap_or_else(|| SdkError::TreeError(format!("unexpected status {status}")))),
+            }
+        })
     }
 
     /// Remove binding at path — dispatched through system/tree handler.
     ///
-    /// Returns `Ok(true)` if something was removed, `Ok(false)` if path wasn't bound.
-    pub async fn remove(&self, path: &str) -> Result<bool, SdkError> {
-        let opts = entity_handler::ExecuteOptions {
-            resource: Some(entity_capability::ResourceTarget {
-                targets: vec![path.into()],
-                exclude: vec![],
-            }),
-            ..Default::default()
+    /// Returns `Ok(true)` if something was removed, `Ok(false)` if path wasn't
+    /// bound. An **owning** future ([`get`](Self::get)).
+    pub fn remove(&self, path: &str) -> SdkFuture<bool> {
+        let params = match build_remove_params() {
+            Ok(p) => p,
+            Err(e) => return Box::pin(std::future::ready(Err(e))),
         };
-        let params = build_remove_params()?;
-        match self
-            .peer
-            .execute_with_options("system/tree", "put", params, opts)
-            .await
-        {
-            Ok(result) if result.status == 200 => {
-                self.generation.fetch_add(1, Ordering::Relaxed);
-                Ok(true)
+        let path = path.to_string();
+        let generation = self.generation.clone();
+        let dispatched = self.tree_dispatch("put", params, path.clone());
+        Box::pin(async move {
+            let result = dispatched.await?;
+            match result.status {
+                200 => {
+                    generation.fetch_add(1, Ordering::Relaxed);
+                    Ok(true)
+                }
+                404 => Ok(false),
+                status => Err(SdkError::from_handler_result(
+                    &result,
+                    format!("tree remove: {}", path),
+                )
+                .unwrap_or_else(|| SdkError::TreeError(format!("unexpected status {status}")))),
             }
-            Ok(result) if result.status == 404 => Ok(false),
-            Ok(result) => Err(SdkError::from_handler_result(
-                &result,
-                format!("tree remove: {}", path),
-            )
-            .unwrap_or_else(|| {
-                SdkError::TreeError(format!("unexpected status {}", result.status))
-            })),
-            Err(e) => Err(SdkError::TreeError(e.to_string())),
-        }
+        })
     }
 
     /// Check if path has a binding — dispatched through system/tree handler.
-    pub async fn has(&self, path: &str) -> Result<bool, SdkError> {
-        Ok(self.get(path).await?.is_some())
+    /// An **owning** future ([`get`](Self::get)).
+    pub fn has(&self, path: &str) -> SdkFuture<bool> {
+        let get = self.get(path);
+        Box::pin(async move { Ok(get.await?.is_some()) })
     }
 
     // -- L0: Direct store access (sync, escape hatch) --
@@ -7873,8 +7890,8 @@ mod tests {
         );
     }
 
-    /// `has` asks *is it held*, never *is it in memory*: a large body a store
-    /// keeps on disk (`ColdBodiesStore`) is still at its path, and asking
+    /// `has` asks *is it held*, never *is it in memory*: a body a store keeps
+    /// on disk (`ColdBodiesStore::make_cold`) is still at its path, and asking
     /// costs no body read.
     #[tokio::test(flavor = "current_thread")]
     async fn has_is_true_for_a_held_body_that_is_not_in_memory() {
@@ -7885,22 +7902,23 @@ mod tests {
             .build()
             .expect("build");
         let path = format!("/{}/data/large", ctx.peer_id());
-        let large = Entity::new("app/blob", vec![1u8; entity_store::LARGE_BODY_BYTES + 1]).unwrap();
+        let large = Entity::new("app/blob", vec![1u8; 4096]).unwrap();
         let hash = ctx.store().put_async(&path, large).await.unwrap().0;
-        let misses = cold.cold_misses();
+        cold.make_cold(hash);
+        let loads = cold.loads();
 
         assert!(ctx.store().has(&path), "held at its path");
         assert!(ctx.store().content_lookup().has(&hash), "held by hash");
         assert!(ctx.store().has_content(&hash));
         let header = ctx.store().header(&path).expect("a header at its path");
-        assert_eq!(header.size, (entity_store::LARGE_BODY_BYTES + 1) as u64);
+        assert_eq!(header.size, 4096);
         assert_eq!(ctx.store().content_lookup().header(&hash), Some(header));
         assert_eq!(
             ctx.store().hash_at(&path),
             Some(hash),
             "the hash at its path"
         );
-        assert_eq!(cold.cold_misses(), misses, "no body was read to answer");
+        assert_eq!(cold.loads(), loads, "no body was read to answer");
         assert!(!ctx.store().has(&format!("/{}/data/absent", ctx.peer_id())));
         assert_eq!(
             ctx.store()

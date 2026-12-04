@@ -185,7 +185,10 @@ fn an_identity_filed_under_a_foreign_hash_cannot_sign_as_that_identity() {
         &entity_protocol::LocalPeer::new(
             victim_pid.as_str(),
             v_hash,
-            entity_protocol::Issuance::Records(&|_| true),
+            entity_protocol::Issuance::Records {
+                held: &|_| true,
+                marked: &|_| false,
+            },
         ),
     );
     result.expect_err(
@@ -240,7 +243,10 @@ fn a_correctly_filed_delegation_chain_still_verifies() {
         &entity_protocol::LocalPeer::new(
             victim_pid.as_str(),
             v_hash,
-            entity_protocol::Issuance::Records(&|_| true),
+            entity_protocol::Issuance::Records {
+                held: &|_| true,
+                marked: &|_| false,
+            },
         ),
     )
     .expect(

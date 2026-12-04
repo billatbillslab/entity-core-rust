@@ -872,7 +872,13 @@ fn dispatch_fold(
 ///   so capability/history/cascade are uniform. The spec explicitly allows
 ///   "a direct capability-checked emit" as equally compliant; this impl
 ///   takes that path — the §6.2 capability check is performed inline before
-///   the content-store + location-index write.
+///   the content-store write and the bind through the write pipeline
+///   ([`EvalContext::tree`]).
+/// - ⛔ **The store completes before the next binding begins** (§3.5
+///   *Sequencing side effects*): the bind has committed — its cascade run —
+///   or been refused before `store` answers, so a later `compute/lookup/tree`
+///   of the path in the same evaluation reads what was stored. A refused
+///   bind is a `compute/error` value, never `true`.
 /// - §6.2 capability gate: `store` MUST check the caller's capability covers
 ///   `system/tree:put` for the target path before writing.
 fn dispatch_store(
@@ -888,24 +894,31 @@ fn dispatch_store(
 
     // §6.2 capability check (must precede write — see §3.5 SA-11: only `store`
     // is install-time auth-gated; here we enforce the runtime gate).
-    if let Some(cap) = ctx.capability {
-        if !entity_capability::check_permission(
-            "put",
-            &format!("/{}/system/tree", ctx.local_peer_id),
-            ctx.local_peer_id,
-            Some(&entity_capability::ResourceTarget {
-                targets: vec![path.clone()],
-                exclude: vec![],
-            }),
-            cap,
-            ctx.local_peer_id,
-        ) {
-            return ComputeError::PermissionDenied(format!(
-                "Capability does not cover write: {}",
-                path
-            ))
-            .to_value();
-        }
+    // ⛔ No capability covers nothing (§6.3: the handler MUST verify one), as
+    // `compute/lookup/tree` refuses a read without one.
+    let Some(cap) = ctx.capability else {
+        return ComputeError::PermissionDenied(format!(
+            "No capability available for tree write: {}",
+            path
+        ))
+        .to_value();
+    };
+    if !entity_capability::check_permission(
+        "put",
+        &format!("/{}/system/tree", ctx.local_peer_id),
+        ctx.local_peer_id,
+        Some(&entity_capability::ResourceTarget {
+            targets: vec![path.clone()],
+            exclude: vec![],
+        }),
+        cap,
+        ctx.local_peer_id,
+    ) {
+        return ComputeError::PermissionDenied(format!(
+            "Capability does not cover write: {}",
+            path
+        ))
+        .to_value();
     }
 
     let value_hash = match data_hash(data, "value") {
@@ -980,6 +993,13 @@ fn dispatch_store(
         .to_value();
     }
 
+    let Some(tree) = ctx.tree else {
+        return ComputeError::InvalidExpression(
+            "store: this evaluation has no write pipeline to bind through".into(),
+        )
+        .to_value();
+    };
+
     let hash = match ctx.content_store.put(to_store) {
         Ok(h) => h,
         Err(_) => {
@@ -988,13 +1008,7 @@ fn dispatch_store(
         }
     };
 
-    // step 5: the evaluator is synchronous (a trampoline under `stacker`), so
-    // `store` binds through the synchronous write. ⚠ A bind the pipeline
-    // refuses is not seen here and `store` answers `true`.
-    #[allow(clippy::disallowed_methods)]
-    ctx.location_index.set(&qualified, hash);
-
-    ComputeValue::Primitive(Value::Bool(true))
+    tree.bind(&qualified, hash)
 }
 
 // ---------------------------------------------------------------------------
@@ -1123,6 +1137,21 @@ mod tests {
     use super::*;
     use entity_store::{ContentStore, LocationIndex, MemoryContentStore, MemoryLocationIndex};
     use std::collections::HashMap;
+
+    /// Every authority, for a row that is not about authorization.
+    fn wildcard_cap() -> entity_capability::CapabilityToken {
+        entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: entity_capability::wildcard_handler_grant(),
+            granter: entity_capability::Granter::Single(Hash::compute("test", b"granter")),
+            grantee: Hash::compute("test", b"grantee"),
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+        }
+    }
 
     // ⚠ **MUST decode as a peer-id, not merely look Base58** — 0.8.2.29 /
     // 0.8.3.20 canonicalize both operands of the `peers` match (§3.6 rule 4), and
@@ -1255,8 +1284,11 @@ mod tests {
         .unwrap();
 
         let mut budget = Budget::default_budget();
-        let mut ctx =
-            EvalContext::for_rows(&cs, &li, &included, TEST_PID).with_authorized_hashes(authorized);
+        // §6.3: `store` refuses an evaluation with no capability.
+        let cap = wildcard_cap();
+        let mut ctx = EvalContext::for_rows(&cs, &li, &included, TEST_PID)
+            .with_authorized_hashes(authorized)
+            .with_capability(Some(&cap));
         let result = dispatch_builtin(
             BUILTIN_STORE,
             "eval",
@@ -1296,8 +1328,12 @@ mod tests {
         )
         .unwrap();
 
+        // §6.3: `store` refuses an evaluation with no capability.
         let mut budget = Budget::default_budget();
-        let mut ctx = EvalContext::for_rows(&cs, &li, &included, TEST_PID);
+        // §6.3: `store` refuses an evaluation with no capability.
+        let cap = wildcard_cap();
+        let mut ctx =
+            EvalContext::for_rows(&cs, &li, &included, TEST_PID).with_capability(Some(&cap));
         let result = dispatch_builtin(
             BUILTIN_STORE,
             "eval",
@@ -1399,9 +1435,13 @@ mod tests {
         let div = Entity::new(TYPE_ARITHMETIC, entity_ecf::to_ecf(&div_data)).unwrap();
         let div_hash = cs.put(div).unwrap();
 
+        // §6.3: `store` refuses an evaluation with no capability.
         let params = make_store_args("app/error/minted", div_hash);
         let mut budget = Budget::default_budget();
-        let mut ctx = EvalContext::for_rows(&cs, &li, &included, TEST_PID);
+        // §6.3: `store` refuses an evaluation with no capability.
+        let cap = wildcard_cap();
+        let mut ctx =
+            EvalContext::for_rows(&cs, &li, &included, TEST_PID).with_capability(Some(&cap));
         let result = dispatch_builtin(
             BUILTIN_STORE,
             "eval",
@@ -1454,11 +1494,15 @@ mod tests {
         };
         let authored =
             Entity::new(TYPE_ERROR, entity_ecf::to_ecf(&authored_data)).expect("error entity");
+
         let authored_hash = cs.put(authored).unwrap();
 
         let params = make_store_args("app/error/value-form", authored_hash);
         let mut budget = Budget::default_budget();
-        let mut ctx = EvalContext::for_rows(&cs, &li, &included, TEST_PID);
+        // §6.3: `store` refuses an evaluation with no capability.
+        let cap = wildcard_cap();
+        let mut ctx =
+            EvalContext::for_rows(&cs, &li, &included, TEST_PID).with_capability(Some(&cap));
         let result = dispatch_builtin(
             BUILTIN_STORE,
             "eval",

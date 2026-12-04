@@ -863,3 +863,17 @@ the index is in memory, and residency is the store's private cache (`PLAN-2026-1
 time). Only the first can overturn a design. **And no store answer may depend on an entity's size or type.**
 **Enforcement:** `ContentStore::get` is `#[deprecated]`, and each crate migrated off it carries
 `#![deny(deprecated)]` (PLAN-2026-11-17-c stage 1). It is deleted at stage 3.
+
+## "No production callers" is a negative about EVERY consumer's tree, not ours (2026-11-19, `publish_root*`)
+
+**Symptom:** a handoff or packet ranks a defect as latent because "nothing in production calls it".
+
+**Mechanism.** Handoff `-18-k` ranked the synchronous `Peer::publish_root*` finding (the head is bound, then failure
+is reported) as having no production callers. That was true of our tree. browser-rust's
+`src/content_site/signed_root.rs` calls it in production, and our own plan (§4, step 5 (c)) recorded that the forms
+were *kept for* that caller. The release audit caught it; the review that wrote the sentence grepped one tree.
+**The rule:** a "no callers" claim about a `pub` item names the trees it searched, at which tips, and includes every
+consumer seat that pins us (browser-rust at minimum: `git -C ../entity-browser-rust grep <symbol> origin/dev`).
+An item kept "for outside callers" is never latent.
+**Enforcement:** none yet beyond this entry (candidate, bit once). The natural check is a step in the packet
+checklist; it becomes a gate only if it bites again.

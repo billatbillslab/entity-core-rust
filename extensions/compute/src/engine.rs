@@ -242,22 +242,33 @@ impl ComputeEngine {
             return Ok(());
         };
         let qualified_result = qualify_path(&installed.result_path, &self.local_peer_id);
-        let evaluated = entity_store::read_ahead(
-            self.content_store.as_ref(),
-            &entity_store::MemoryLocationIndex::new(),
-            &HashMap::new(),
-            |ra| {
-                let bodies = ra.resolver();
-                let incomplete = || ra.incomplete();
-                self.evaluate_with(
-                    &expression,
-                    &installed,
-                    grant_token.as_ref(),
-                    (&bodies, &incomplete),
-                )
-            },
-        )
-        .await
+        // ⛔ Every tree read and `store` bind is made once across the passes,
+        // the bind through the pipeline in this cascade's context (§7.2: a
+        // store in a re-evaluation is a write of the cascade, at its depth).
+        let tree = crate::tree_effects::TreeEffects::new(self.location_index.as_ref(), ctx.clone());
+        let evaluated = loop {
+            let pass = entity_store::read_ahead(
+                self.content_store.as_ref(),
+                &entity_store::MemoryLocationIndex::new(),
+                &HashMap::new(),
+                |ra| {
+                    let bodies = ra.resolver();
+                    let incomplete = || ra.incomplete();
+                    let tree = tree.pass();
+                    self.evaluate_with(
+                        &expression,
+                        &installed,
+                        grant_token.as_ref(),
+                        (&bodies, &incomplete, &tree),
+                    )
+                },
+            )
+            .await;
+            let again = tree.settle().await;
+            if pass.is_err() || !again {
+                break pass;
+            }
+        }
         .map_err(|e| storage_halt(&e, "a body the expression reads could not be read"))?;
         let to_write = match evaluated {
             Evaluated::Error(error_entity) => error_entity,
@@ -285,7 +296,11 @@ impl ComputeEngine {
         expression: &Entity,
         installed: &Installed,
         grant_token: Option<&entity_capability::CapabilityToken>,
-        read_ahead: (eval::BodyResolver<'_>, &dyn Fn() -> bool),
+        read_ahead: (
+            eval::BodyResolver<'_>,
+            &dyn Fn() -> bool,
+            &dyn eval::TreeAccess,
+        ),
     ) -> Evaluated {
         // §7.4: Reactive budget bounded by installation grant constraints
         let mut budget = reactive_budget(grant_token);
@@ -304,7 +319,8 @@ impl ComputeEngine {
         .with_authorized_hashes(authorized_hashes)
         .with_subgraph_root(Some(installed.root_path.clone()))
         .with_bodies(Some(read_ahead.0))
-        .with_incomplete(Some(read_ahead.1));
+        .with_incomplete(Some(read_ahead.1))
+        .with_tree(Some(read_ahead.2));
 
         let scope = crate::types::Scope::new();
         let result = eval::evaluate(expression, &scope, &mut budget, &mut eval_ctx);

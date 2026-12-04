@@ -16,15 +16,20 @@
 //!
 //! - **By subject, never by list.** Every mint site of a presentable root calls
 //!   [`record_issuance_async`]; children (`parent: Some`) are not recorded — their
-//!   chain's root is. A handler's own grant is never presented at this seat and
-//!   is checked by its own presence rule.
+//!   chain's root is. **A handler grant the peer mints for itself is one**
+//!   (DRAFT 2 deleted DRAFT 1's exclusion): NETWORK's self-execute and its
+//!   standing continuations present it.
 //! - **A record is not authority.** Root trust needs the record AND a verifying
 //!   signature and chain (`verify_capability_chain_structure`).
-//! - **A record cannot un-revoke.** Markers are untouched by any of this.
+//! - **A record cannot un-revoke.** Markers are untouched by any of this, and
+//!   **a missing record yields to a held marker** (DRAFT 2 §3.3): root trust
+//!   answers `capability_revoked`, not `capability_denied`, when a link of the
+//!   chain is marked (`entity_protocol::Issuance::Records`'s `marked`).
 //! - ⚠ **Keep record paths out of anything `revoke` or ROLE's unassign cleans
-//!   up** (go's R3): the record check runs in the chain step, BEFORE
-//!   revocation, so unbinding it turns a revoked root's `capability_revoked`
-//!   into `capability_denied`.
+//!   up** (go's R3; DRAFT 2 deleted revoke's optional unbind): a revocation
+//!   writes a marker and unbinds nothing. The pin keeps the answer
+//!   `capability_revoked` even if one does, but a record dropped for one holder
+//!   ends every holder of those bytes (§3.2).
 
 use entity_entity::Entity;
 use entity_hash::{issuance_record_path, Hash};
@@ -68,11 +73,12 @@ pub async fn record_issuance_async(
 /// time"*: the root is then refused here, and **that is not revocation**. Only
 /// a record bound to `root` itself is removed.
 ///
-/// ⛔ **Never as part of a revocation** (go's R3): root trust runs before the
-/// revocation step, so a revoked root whose record was dropped answers
-/// `capability_denied` instead of `capability_revoked`. Call it where the
-/// authority is no longer installed (a handler closed, a subscription
-/// dropped), not where it is revoked.
+/// ⛔ **Never as part of a revocation** (DRAFT 2 deleted revoke's optional
+/// unbind): a revocation is a marker and unbinds nothing. (A revoked root
+/// whose record is dropped still answers `capability_revoked` — the pin in
+/// root trust — so this is about what a revoke writes, not its code.) Call it
+/// where the authority is no longer installed (a handler closed, a
+/// subscription dropped), or for an expired root (§3.2's sweep).
 ///
 /// Through the awaited write. `Err` when the record
 /// could not be read or the removal was refused: the caller then knows the
@@ -94,6 +100,76 @@ pub async fn drop_issuance_record_async(
         // Rebound by someone else since the read: not this root's record.
         Err(_) => Ok(()),
     }
+}
+
+/// What one [`sweep_expired_issuance_records_async`] did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct IssuanceSweep {
+    /// Records dropped: their root is expired past `expires_at + S`.
+    pub dropped: usize,
+    /// Records kept: a root with no `expires_at`, or not yet expired.
+    pub kept: usize,
+    /// Records left because the sweep could not establish their root (not
+    /// bound to itself, a body that could not be read or decoded, or a drop
+    /// that failed). The sweep acts on nothing it could not read.
+    pub left: usize,
+}
+
+/// ⛔ **-K DRAFT 2 §3.2's sweep**: *"After `expires_at + S` a record decides
+/// nothing, and a peer **SHOULD** drop it. A root with no `expires_at` keeps
+/// its record for as long as the peer means to honor it."*
+///
+/// "Expired" is §5.5's predicate ([`entity_capability::capability_validity`]
+/// answering `Expired` under `clocks`), never a restatement of it. Each drop
+/// is [`drop_issuance_record_async`]'s compare-and-remove, so a record rebound
+/// since the listing stays.
+///
+/// - **A listing that fails drops nothing** (`Err`): the caller tries again.
+/// - **A record it cannot establish is left**, never dropped on a guess.
+/// - ⚠ **Owes the discard record `R` nothing.** `R` bounds what a peer
+///   discarded of its stored NEGATIVES (markers, `once` records), because
+///   losing one widens. A record is positive: dropping one only narrows.
+pub async fn sweep_expired_issuance_records_async(
+    local_peer_id: &str,
+    content_store: &dyn ContentStore,
+    pipeline: &dyn WritePipeline,
+    clocks: &entity_capability::Clocks,
+) -> Result<IssuanceSweep, StoreError> {
+    let prefix = format!("/{local_peer_id}/{}", entity_hash::ISSUED_PREFIX);
+    let mut out = IssuanceSweep::default();
+    for entry in entity_store::scan_all(pipeline, &prefix).await? {
+        let root = entry.hash;
+        if entry.path != issuance_record_path(local_peer_id, &root) {
+            out.left += 1;
+            continue;
+        }
+        let token = match content_store.load(&root).await {
+            Ok(Some(body)) => entity_capability::CapabilityToken::from_entity(&body).ok(),
+            Ok(None) | Err(_) => None,
+        };
+        let Some(token) = token else {
+            out.left += 1;
+            continue;
+        };
+        let expired = entity_capability::capability_validity(
+            token.created_at,
+            token.not_before,
+            token.expires_at,
+            clocks,
+        ) == entity_capability::Validity::Expired;
+        if !expired {
+            out.kept += 1;
+            continue;
+        }
+        match drop_issuance_record_async(local_peer_id, &root, pipeline).await {
+            Ok(()) => out.dropped += 1,
+            Err(e) => {
+                tracing::warn!(%root, error = %e, "issuance sweep: the drop failed; left");
+                out.left += 1;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Does this peer hold its issuance record of `root`? -K §5.5's

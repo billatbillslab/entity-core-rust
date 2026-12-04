@@ -272,14 +272,15 @@ impl PeerLink for PeerNetworkLink {
         data.reason = Some(PEER_STATUS_REASON_LOCAL_RELEASE.to_string());
         liveness::write_peer_status(
             self.shared.content_store.as_ref(),
-            self.shared.location_index.as_ref(),
+            self.shared.pipeline.as_ref(),
             self.local_pid(),
             identity_hash,
             &data,
-        );
+        )
+        .await;
         connection_state::mark_connection_closed(
             self.shared.content_store.as_ref(),
-            self.shared.location_index.as_ref(),
+            self.shared.pipeline.as_ref(),
             self.local_pid(),
             identity_hash,
         )
@@ -316,14 +317,15 @@ impl PeerLink for PeerNetworkLink {
         data.failing_since = Some(failing_since);
         liveness::write_peer_status(
             self.shared.content_store.as_ref(),
-            self.shared.location_index.as_ref(),
+            self.shared.pipeline.as_ref(),
             self.local_pid(),
             identity_hash,
             &data,
-        );
+        )
+        .await;
         connection_state::mark_connection_closed(
             self.shared.content_store.as_ref(),
-            self.shared.location_index.as_ref(),
+            self.shared.pipeline.as_ref(),
             self.local_pid(),
             identity_hash,
         )
@@ -333,7 +335,7 @@ impl PeerLink for PeerNetworkLink {
     async fn mark_connection_closed(&self, identity_hash: &Hash) {
         connection_state::mark_connection_closed(
             self.shared.content_store.as_ref(),
-            self.shared.location_index.as_ref(),
+            self.shared.pipeline.as_ref(),
             self.local_pid(),
             identity_hash,
         )

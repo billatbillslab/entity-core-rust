@@ -1264,13 +1264,11 @@ mod tests {
         );
         let large = Entity::new(
             "app/doc",
-            entity_ecf::to_ecf(&entity_ecf::bytes(vec![
-                7;
-                entity_store::LARGE_BODY_BYTES + 1
-            ])),
+            entity_ecf::to_ecf(&entity_ecf::bytes(vec![7; 128 * 1024])),
         )
         .unwrap();
         let hash = cold.put(large.clone()).unwrap();
+        cold.make_cold(hash);
         li.set("/test_peer/docs/big", hash);
         indexes.add_entries_for_entity("/test_peer/docs/big", &large);
         let loads = cold.loads();

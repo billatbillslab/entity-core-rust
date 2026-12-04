@@ -18,8 +18,10 @@
 //!    appears in exactly one production file**, the -I presented-credential
 //!    arm (§3.2: *"where root trust is relaxed, the record check goes with
 //!    it"*). A second use is a root-trust road that reads no record.
-//! 3. **No production code holds every record** (`Records(&|_| true)`): that
-//!    is the skip spelled as a lookup.
+//! 3. **No production code holds every record or sees no marker**
+//!    (`held: &|_| true`, `marked: &|_| false`): each is a skip spelled as a
+//!    lookup — the second switches off DRAFT 2 §3.3's pin, so a revoked root
+//!    whose record was dropped answers `capability_denied` again.
 //!
 //! ⚠ **What this does not see:** a mint site that records NOTHING and was never
 //! in `SITES`. `mint_site_authority.rs` enumerates every `CapabilityToken {`
@@ -128,7 +130,7 @@ fn root_trust_relaxes_the_record_check_at_exactly_one_site() {
     let found = count("Issuance::TheFramePeers");
     let mut want = BTreeMap::new();
     want.insert("core/peer/src/connection.rs".to_string(), 1usize);
-    // The definition itself: `Issuance::admits` and the `Debug` arm.
+    // The definition itself: `Issuance::root_trust` and the `Debug` arm.
     want.insert("core/protocol/src/verify.rs".to_string(), 2usize);
     assert_eq!(
         found, want,
@@ -139,20 +141,28 @@ fn root_trust_relaxes_the_record_check_at_exactly_one_site() {
 }
 
 #[test]
-fn no_production_code_holds_every_record() {
-    let found = count("|_| true)");
-    let records: BTreeMap<String, usize> = found
-        .into_iter()
-        .filter(|(f, _)| {
-            std::fs::read_to_string(workspace_root().join(f))
-                .unwrap_or_default()
-                .contains("Issuance::Records(&|_| true)")
-        })
-        .collect();
+fn no_production_code_holds_every_record_or_sees_no_marker() {
+    // Both spellings `rustfmt` can leave a `Records { .. }` field in, and the
+    // tuple form this variant had before DRAFT 2 (a revert would bring it back).
+    let found = count_any(&[
+        "held: &|_| true",
+        "marked: &|_| false",
+        "Records(&|_| true)",
+    ]);
     assert!(
-        records.is_empty(),
-        "`Issuance::Records(&|_| true)` is the record check switched off, spelled as \
-         a lookup; it belongs in test fixtures only: {records:#?}"
+        found.is_empty(),
+        "`held: &|_| true` is the record check switched off, and `marked: &|_| false` \
+         is DRAFT 2 §3.3's pin switched off, each spelled as a lookup; they belong in \
+         test fixtures only: {found:#?}"
+    );
+    // The scan sees the fixtures it excludes, or it is not matching the tree.
+    let fixtures = std::fs::read_to_string(
+        workspace_root().join("core/protocol/tests/rev7_order_and_codes.rs"),
+    )
+    .unwrap();
+    assert!(
+        fixtures.contains("held: &|_| true") && fixtures.contains("marked: &|_| false"),
+        "the needles no longer match the fixture spelling; re-take them"
     );
 }
 

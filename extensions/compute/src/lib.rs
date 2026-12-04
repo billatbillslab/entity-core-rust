@@ -10,6 +10,7 @@ pub mod engine;
 pub mod eval;
 pub mod memo;
 pub mod resolve;
+mod tree_effects;
 pub mod types;
 pub mod walker;
 
@@ -52,9 +53,9 @@ async fn load_bound(
 /// compute/error entities are converted back to ComputeError.
 /// All other entities are returned as ComputeValue::Entity.
 ///
-/// Native-only: the dispatch bridge that consumes this is gated to non-WASM.
-#[cfg(not(target_arch = "wasm32"))]
-fn unwrap_handler_result(result: &HandlerResult) -> ComputeValue {
+/// The dispatch bridge (native) and a refused `store` bind (every target,
+/// `tree_effects`) consume this.
+pub(crate) fn unwrap_handler_result(result: &HandlerResult) -> ComputeValue {
     if result.status >= 400 {
         if let Some(data) = decode_data(&result.result) {
             let code = data_str(&data, "code").unwrap_or_default();
@@ -313,46 +314,58 @@ impl ComputeHandler {
         // storage_error`, never an absent one evaluated as `not_found`. It
         // runs once per pass, so each pass starts from the same budget; a pass
         // that has missed a body makes no effect (`EvalContext::may_effect`),
-        // and a dispatch an earlier pass sent is replayed, never sent again
-        // (`DispatchMemo`).
+        // a dispatch an earlier pass sent is replayed, never sent again
+        // (`DispatchMemo`),
+        // and every tree read and `store` bind is made once across them, the
+        // bind through the pipeline (`TreeEffects`).
         let memo = DispatchMemo::default();
-        let evaluated = entity_store::read_ahead(
-            self.content_store.as_ref(),
-            &entity_store::MemoryLocationIndex::new(),
-            &std::collections::HashMap::new(),
-            |ra| {
-                let bodies = ra.resolver();
-                let incomplete = || ra.incomplete();
-                let mut budget = init_budget(
-                    params_data.as_ref(),
-                    ctx.matching_grant.as_ref(),
-                    ctx.bounds.as_ref(),
-                );
-                let dispatch_execute = build_dispatch_execute(
-                    ctx,
-                    &self.local_peer_id,
-                    Arc::clone(&self.content_store),
-                    &memo,
-                );
-                // Explicit eval (proposal §6.1): ctx.capability = caller's cap
-                // (the eval authority), ctx.caller_capability = absent (the
-                // caller IS the source — there is no separate external
-                // attribution to record).
-                let mut eval_ctx = EvalContext::new(
-                    self.content_store.as_ref(),
-                    self.location_index.as_ref(),
-                    &ctx.included,
-                    &self.local_peer_id,
-                )
-                .with_capability(ctx.caller_capability.as_ref())
-                .with_subgraph_root(Some(expression_uri.clone()))
-                .with_dispatch_execute(dispatch_execute)
-                .with_bodies(Some(&bodies))
-                .with_incomplete(Some(&incomplete));
-                eval::evaluate(&expression, &Scope::new(), &mut budget, &mut eval_ctx)
-            },
-        )
-        .await;
+        let writes = self.writes();
+        let tree = tree_effects::TreeEffects::new(writes.as_ref(), store_context(ctx));
+        let evaluated = loop {
+            let pass = entity_store::read_ahead(
+                self.content_store.as_ref(),
+                &entity_store::MemoryLocationIndex::new(),
+                &std::collections::HashMap::new(),
+                |ra| {
+                    let bodies = ra.resolver();
+                    let incomplete = || ra.incomplete();
+                    let tree = tree.pass();
+                    let mut budget = init_budget(
+                        params_data.as_ref(),
+                        ctx.matching_grant.as_ref(),
+                        ctx.bounds.as_ref(),
+                    );
+                    let dispatch_execute = build_dispatch_execute(
+                        ctx,
+                        &self.local_peer_id,
+                        Arc::clone(&self.content_store),
+                        &memo,
+                    );
+                    // Explicit eval (proposal §6.1): ctx.capability = caller's cap
+                    // (the eval authority), ctx.caller_capability = absent (the
+                    // caller IS the source — there is no separate external
+                    // attribution to record).
+                    let mut eval_ctx = EvalContext::new(
+                        self.content_store.as_ref(),
+                        self.location_index.as_ref(),
+                        &ctx.included,
+                        &self.local_peer_id,
+                    )
+                    .with_capability(ctx.caller_capability.as_ref())
+                    .with_subgraph_root(Some(expression_uri.clone()))
+                    .with_dispatch_execute(dispatch_execute)
+                    .with_bodies(Some(&bodies))
+                    .with_incomplete(Some(&incomplete))
+                    .with_tree(Some(&tree));
+                    eval::evaluate(&expression, &Scope::new(), &mut budget, &mut eval_ctx)
+                },
+            )
+            .await;
+            let again = tree.settle().await;
+            if pass.is_err() || !again {
+                break pass;
+            }
+        };
         let result = match evaluated {
             Ok(result) => result,
             Err(e) => {
@@ -1240,11 +1253,12 @@ pub async fn dispatch_entity_native_async(
     expression_path: &str,
     handler_grant: &entity_capability::CapabilityToken,
     content_store: Arc<dyn ContentStore>,
-    location_index: Arc<dyn LocationIndex>,
+    pipeline: Arc<dyn entity_store::WritePipeline>,
     local_peer_id: &str,
     ctx: &HandlerContext,
     output_type: Option<&str>,
 ) -> Result<HandlerResult, HandlerError> {
+    let location_index: Arc<dyn LocationIndex> = pipeline.clone();
     let qualified_expr = eval::qualify_path(expression_path, local_peer_id);
     let expr_hash = match location_index.lookup(&qualified_expr).await {
         Ok(Some(h)) => h,
@@ -1270,29 +1284,45 @@ pub async fn dispatch_entity_native_async(
     // one it could not read is `500 storage_error`, never absent. No effect
     // is made in a pass that has missed a body, and a dispatch is sent once
     // across the passes (`DispatchMemo`).
+    // Every tree read and `store` bind is made once across the passes, the
+    // bind through the pipeline under the handler grant (E2).
     let memo = DispatchMemo::default();
-    let dispatched = entity_store::read_ahead(
-        content_store.as_ref(),
-        &entity_store::MemoryLocationIndex::new(),
-        &std::collections::HashMap::new(),
-        |ra| {
-            let bodies = ra.resolver();
-            let incomplete = || ra.incomplete();
-            dispatch_entity_native_over(
-                &expression,
-                expression_path,
-                handler_grant,
-                &content_store,
-                &location_index,
-                local_peer_id,
-                ctx,
-                output_type,
-                (&bodies, &incomplete),
-                &memo,
-            )
+    let tree = tree_effects::TreeEffects::new(
+        pipeline.as_ref(),
+        entity_store::ExecutionContext {
+            capability: handler_grant.to_entity().ok().map(|e| e.content_hash),
+            ..store_context(ctx)
         },
-    )
-    .await;
+    );
+    let dispatched = loop {
+        let pass = entity_store::read_ahead(
+            content_store.as_ref(),
+            &entity_store::MemoryLocationIndex::new(),
+            &std::collections::HashMap::new(),
+            |ra| {
+                let bodies = ra.resolver();
+                let incomplete = || ra.incomplete();
+                let tree = tree.pass();
+                dispatch_entity_native_over(
+                    &expression,
+                    expression_path,
+                    handler_grant,
+                    &content_store,
+                    &location_index,
+                    local_peer_id,
+                    ctx,
+                    output_type,
+                    (&bodies, &incomplete, &tree),
+                    &memo,
+                )
+            },
+        )
+        .await;
+        let again = tree.settle().await;
+        if pass.is_err() || !again {
+            break pass;
+        }
+    };
     match dispatched {
         Ok(result) => result,
         Err(e) => Ok(entity_handler::store_refusal_result(
@@ -1335,7 +1365,11 @@ fn dispatch_entity_native_over(
     local_peer_id: &str,
     ctx: &HandlerContext,
     output_type: Option<&str>,
-    read_ahead: (eval::BodyResolver<'_>, &dyn Fn() -> bool),
+    read_ahead: (
+        eval::BodyResolver<'_>,
+        &dyn Fn() -> bool,
+        &dyn eval::TreeAccess,
+    ),
     memo: &DispatchMemo,
 ) -> Result<HandlerResult, HandlerError> {
     if !is_compute_expression(expression) {
@@ -1397,7 +1431,8 @@ fn dispatch_entity_native_over(
     .with_subgraph_root(Some(expression_path.to_string()))
     .with_dispatch_execute(dispatch_execute)
     .with_bodies(Some(read_ahead.0))
-    .with_incomplete(Some(read_ahead.1));
+    .with_incomplete(Some(read_ahead.1))
+    .with_tree(Some(read_ahead.2));
 
     let result = eval::evaluate(expression, &scope, &mut budget, &mut eval_ctx);
 
@@ -1555,6 +1590,24 @@ fn extract_compute_constraints(grant: Option<&entity_capability::GrantEntry>) ->
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// The context a `store` bind is attributed to on the explicit and the
+/// entity-native road: the request's chain, author and capability, as
+/// `system/tree:put` records its own writes (SA-10 — uniform attribution).
+fn store_context(ctx: &HandlerContext) -> entity_store::ExecutionContext {
+    entity_store::ExecutionContext {
+        chain_id: ctx.bounds.as_ref().and_then(|b| b.chain_id.clone()),
+        parent_chain_id: ctx.bounds.as_ref().and_then(|b| b.parent_chain_id.clone()),
+        author: ctx.author,
+        caller_capability: ctx.capability_hash,
+        request_id: Some(ctx.request_id.clone()),
+        capability: ctx.capability_hash,
+        handler_grant: ctx.handler_grant_hash,
+        handler_pattern: Some("system/compute".to_string()),
+        operation: Some(ctx.operation.clone()),
+        ..Default::default()
+    }
+}
 
 /// What a dispatch sends: the path, the operation, the resource, the params
 /// and the capability it presents.
@@ -1923,7 +1976,7 @@ mod entity_native_tests {
             "app/echo/expr",
             &grant,
             cs.clone(),
-            li.clone(),
+            entity_store::Unhooked::over(li.clone()),
             TEST_PID,
             &ctx,
             None,
@@ -1954,7 +2007,7 @@ mod entity_native_tests {
             "app/echo/missing",
             &grant,
             cs,
-            li,
+            entity_store::Unhooked::over(li),
             TEST_PID,
             &ctx,
             None,
@@ -1991,7 +2044,7 @@ mod entity_native_tests {
                 path,
                 &grant,
                 cs.clone(),
-                li.clone(),
+                entity_store::Unhooked::over(li.clone()),
                 TEST_PID,
                 &ctx,
                 None,
@@ -2032,7 +2085,7 @@ mod entity_native_tests {
             "app/echo/expr",
             &grant,
             cs,
-            li,
+            entity_store::Unhooked::over(li),
             TEST_PID,
             &ctx,
             None,
@@ -2065,7 +2118,7 @@ mod entity_native_tests {
             "app/echo/expr",
             &grant,
             cs,
-            li,
+            entity_store::Unhooked::over(li),
             TEST_PID,
             &ctx,
             Some("primitive/integer"),
@@ -2096,7 +2149,7 @@ mod entity_native_tests {
             "app/echo/expr",
             &grant,
             cs,
-            li,
+            entity_store::Unhooked::over(li),
             TEST_PID,
             &ctx,
             None,
@@ -2260,7 +2313,7 @@ mod entity_native_tests {
             "app/echo/expr",
             &grant,
             cs,
-            li,
+            entity_store::Unhooked::over(li),
             TEST_PID,
             &ctx,
             None,
@@ -3576,7 +3629,7 @@ mod entity_native_tests {
             "app/echo/expr",
             &wildcard_grant(),
             cs.clone(),
-            li,
+            entity_store::Unhooked::over(li),
             TEST_PID,
             &ctx,
             None,
@@ -3629,7 +3682,7 @@ mod entity_native_tests {
             "app/echo/expr",
             &wildcard_grant(),
             cs.clone(),
-            li,
+            entity_store::Unhooked::over(li),
             TEST_PID,
             &ctx,
             None,
@@ -3640,6 +3693,84 @@ mod entity_native_tests {
             (500, Some("storage_error".to_string())),
             "an unreadable body was evaluated as absent"
         );
+    }
+
+    /// A memory store that counts its awaited `load`s apart from the reads it
+    /// answers at once (`load_now`): every body answers at once.
+    #[derive(Default)]
+    struct CountingStore {
+        inner: MemoryContentStore,
+        loads: std::sync::atomic::AtomicUsize,
+        now: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ContentStore for CountingStore {
+        fn put(&self, entity: Entity) -> Result<Hash, entity_store::StoreError> {
+            self.inner.put(entity)
+        }
+        fn has(&self, hash: &Hash) -> bool {
+            self.inner.has(hash)
+        }
+        fn header(&self, hash: &Hash) -> Option<entity_store::Header> {
+            self.inner.header(hash)
+        }
+        fn load<'a>(&'a self, hash: &'a Hash) -> entity_store::LoadFuture<'a> {
+            self.loads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.load(hash)
+        }
+        fn load_now(&self, hash: &Hash) -> Option<entity_store::LoadResult> {
+            self.now.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(Ok(self.inner.get_now(hash)))
+        }
+        fn remove(&self, hash: &Hash) -> bool {
+            self.inner.remove(hash)
+        }
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+    }
+
+    /// ⛔ K-66: **an evaluation over a store that answers at once is one pass,
+    /// each body read once.** `1 + 1 + … + 1`, forty deep, each sum's left a
+    /// body the last one names: under a pass per dependency level it was
+    /// forty-one evaluations and every body an awaited `load`. A count, not a
+    /// time: the one awaited read is the handler's of the expression itself.
+    #[test]
+    fn eval_over_a_store_that_never_waits_reads_each_body_once_in_one_pass() {
+        let cs = Arc::new(CountingStore::default());
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let one = put_expr(
+            cs.as_ref(),
+            TYPE_LITERAL,
+            entity_ecf::cbor_map! { "value" => entity_ecf::integer(1) },
+        );
+        let mut at = one;
+        for _ in 0..40 {
+            at = put_expr(
+                cs.as_ref(),
+                TYPE_ARITHMETIC,
+                entity_ecf::cbor_map! {
+                    "left" => Value::Bytes(at.to_bytes().to_vec()),
+                    "op" => entity_ecf::text("add"),
+                    "right" => Value::Bytes(one.to_bytes().to_vec())
+                },
+            );
+        }
+        li.set(&format!("/{TEST_PID}/app/work/expr"), at);
+        let handler = ComputeHandler::new(cs.clone(), li, TEST_PID.to_string());
+        let result = block_on(handler.handle_eval(&eval_ctx_for("app/work/expr", None)))
+            .expect("handle_eval ok");
+        assert_eq!(result.status, 200, "{:?}", result.result);
+        assert_ne!(result.result.entity_type, TYPE_ERROR, "{:?}", result.result);
+        let order = std::sync::atomic::Ordering::Relaxed;
+        assert_eq!(
+            cs.loads.load(order),
+            1,
+            "a body the store answered at once was read by an awaited load: a pass per level"
+        );
+        // The root is the handler's read: the other 39 sums and the literal.
+        assert_eq!(cs.now.load(order), 40, "a body was read more than once");
     }
 
     /// ⛔ Step 5 (d1): **`store` binds once, the value the whole evaluation
@@ -3701,5 +3832,360 @@ mod entity_native_tests {
         let bound = li.get(&out).expect("bound");
         let entity = block_on(cs.load(&bound)).unwrap().expect("held");
         assert_eq!(entity.entity_type, "primitive/any", "{entity:?}");
+    }
+
+    /// `apply(store, {path: <literal path>, value: value})`.
+    fn store_expr(cs: &dyn ContentStore, path: &str, value: Hash) -> Hash {
+        let path = put_expr(
+            cs,
+            TYPE_LITERAL,
+            entity_ecf::cbor_map! { "value" => entity_ecf::text(path) },
+        );
+        put_expr(
+            cs,
+            TYPE_APPLY,
+            entity_ecf::cbor_map! {
+                "args" => Value::Map(vec![
+                    (Value::Text("path".into()), Value::Bytes(path.to_bytes().to_vec())),
+                    (Value::Text("value".into()), Value::Bytes(value.to_bytes().to_vec())),
+                ]),
+                "operation" => entity_ecf::text("eval"),
+                "path" => entity_ecf::text(crate::builtins::BUILTIN_STORE)
+            },
+        )
+    }
+
+    /// `let n₁ = v₁ … in body`.
+    fn let_expr(cs: &dyn ContentStore, bindings: &[(&str, Hash)], body: Hash) -> Hash {
+        let bindings = bindings
+            .iter()
+            .map(|(name, value)| {
+                Value::Map(vec![
+                    (Value::Text("name".into()), entity_ecf::text(*name)),
+                    (
+                        Value::Text("value".into()),
+                        Value::Bytes(value.to_bytes().to_vec()),
+                    ),
+                ])
+            })
+            .collect();
+        put_expr(
+            cs,
+            TYPE_LET,
+            entity_ecf::cbor_map! {
+                "bindings" => Value::Array(bindings),
+                "body" => Value::Bytes(body.to_bytes().to_vec())
+            },
+        )
+    }
+
+    fn tree_lookup_expr(cs: &dyn ContentStore, path: &str) -> Hash {
+        put_expr(
+            cs,
+            TYPE_LOOKUP_TREE,
+            entity_ecf::cbor_map! { "path" => entity_ecf::text(path) },
+        )
+    }
+
+    fn int_literal(cs: &dyn ContentStore, n: i64) -> Hash {
+        put_expr(
+            cs,
+            TYPE_LITERAL,
+            entity_ecf::cbor_map! { "value" => entity_ecf::integer(n) },
+        )
+    }
+
+    /// ⛔ §3.5 *Sequencing side effects*: **a `store` completes before the next
+    /// binding begins, so a later `compute/lookup/tree` of its path in the same
+    /// evaluation reads what was stored.** The reading that defers the bind
+    /// until the evaluation returns reads the path's old binding here.
+    #[test]
+    fn a_lookup_after_a_store_in_the_same_evaluation_reads_the_stored_value() {
+        let cs = Arc::new(MemoryContentStore::new());
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let seven = int_literal(cs.as_ref(), 7);
+        let store = store_expr(cs.as_ref(), "app/y", seven);
+        let read = tree_lookup_expr(cs.as_ref(), "app/y");
+        let expr = let_expr(cs.as_ref(), &[("_1", store)], read);
+        li.set(&format!("/{TEST_PID}/app/work/expr"), expr);
+        let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string());
+        let result = block_on(handler.handle_eval(&eval_ctx_for("app/work/expr", None)))
+            .expect("handle_eval ok");
+        assert_eq!(result.status, 200, "{:?}", result.result);
+        let bound = li.get(&format!("/{TEST_PID}/app/y")).expect("store bound");
+        assert_eq!(
+            result.result.content_hash, bound,
+            "the lookup did not read what the store before it bound: {:?}",
+            result.result
+        );
+    }
+
+    /// ⛔ SA-10: **a bind the pipeline refuses is a `compute/error`, never
+    /// `true`**, and nothing is bound. The synchronous write `store` used
+    /// dropped the refusal and answered `true`. The refusal's code is carried,
+    /// so the row asserts it.
+    #[test]
+    fn a_store_the_pipeline_refuses_is_an_error_value_not_true() {
+        let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let inner: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let pipeline = Arc::new(BindsWaitOnce(
+            entity_store::Unhooked::new(inner.clone()),
+            true,
+        ));
+        let one = int_literal(cs.as_ref(), 1);
+        let store = store_expr(cs.as_ref(), "app/refused", one);
+        inner.set(&format!("/{TEST_PID}/app/work/expr"), store);
+        let handler = ComputeHandler::new(cs.clone(), inner.clone(), TEST_PID.to_string())
+            .with_engine(engine_over(&cs, pipeline));
+        let result = block_on(handler.handle_eval(&eval_ctx_for("app/work/expr", None)))
+            .expect("handle_eval ok");
+        assert_eq!(result.status, 200, "an eval-time refusal is a value (F10)");
+        assert_eq!(
+            result.result.entity_type, TYPE_ERROR,
+            "a refused store answered success: {:?}",
+            result.result
+        );
+        let data = decode_data(&result.result).unwrap();
+        let message = data_str(&data, "message").unwrap_or_default();
+        assert!(
+            message.contains(entity_store::CODE_CASCADE_DEPTH_EXCEEDED),
+            "not the pipeline's refusal: {message:?}"
+        );
+        assert!(inner.get(&format!("/{TEST_PID}/app/refused")).is_none());
+    }
+
+    /// ⛔ **A tree read answers every pass what it answered the first**
+    /// (`tree_effects`). `let a = lookup(x); _ = store(x, "new"); c = <cold>
+    /// in a`: the cold body ends the first pass after the store bound `x`.
+    /// Read live, the second pass's `a` read the store's own write — a read
+    /// AHEAD of the store answering what came after it — and the evaluation
+    /// answered `"new"`.
+    #[test]
+    fn a_read_ahead_of_a_store_answers_the_same_on_every_pass() {
+        let cs = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let probe = Arc::new(entity_store::testing::ScopeProbe::new());
+        let li: Arc<dyn LocationIndex> = probe.clone();
+        let x = format!("/{TEST_PID}/app/x");
+        let old = cs
+            .put(Entity::new("app/thing", entity_ecf::to_ecf(&entity_ecf::text("old"))).unwrap())
+            .unwrap();
+        li.set(&x, old);
+        let read = tree_lookup_expr(cs.as_ref(), "app/x");
+        let new = put_expr(
+            cs.as_ref(),
+            TYPE_LITERAL,
+            entity_ecf::cbor_map! { "value" => entity_ecf::text("new") },
+        );
+        let store = store_expr(cs.as_ref(), "app/x", new);
+        let cold = int_literal(cs.as_ref(), 5);
+        cs.make_cold(cold);
+        cs.set_loads_wait_once(true);
+        let body = put_expr(
+            cs.as_ref(),
+            TYPE_LOOKUP_SCOPE,
+            entity_ecf::cbor_map! { "name" => entity_ecf::text("a") },
+        );
+        let expr = let_expr(
+            cs.as_ref(),
+            &[("a", read), ("_1", store), ("c", cold)],
+            body,
+        );
+        li.set(&format!("/{TEST_PID}/app/work/expr"), expr);
+        let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string());
+        let result = block_on(handler.handle_eval(&eval_ctx_for("app/work/expr", None)))
+            .expect("handle_eval ok");
+        assert_eq!(result.status, 200, "{:?}", result.result);
+        assert!(cs.waited() > 0, "control: the evaluation ran a second pass");
+        assert_ne!(li.get(&x), Some(old), "control: the store bound x");
+        assert_eq!(
+            result.result.content_hash, old,
+            "the read before the store answered the store's write: {:?}",
+            result.result
+        );
+        let writes = probe.writes().into_iter().filter(|(p, _)| *p == x).count();
+        assert_eq!(writes, 2, "the fixture's bind and the store's, once each");
+    }
+
+    /// A pipeline whose every bind waits once before it lands, as a write to
+    /// a disk-backed store does — or, `refusing`, is refused before it binds
+    /// (`409 cascade_depth_exceeded`, the §3.2 pre-write refusal).
+    struct BindsWaitOnce(entity_store::Unhooked, bool);
+
+    #[allow(clippy::disallowed_methods)]
+    impl LocationIndex for BindsWaitOnce {
+        fn set(&self, path: &str, hash: Hash) {
+            self.0.set(path, hash)
+        }
+        fn get(&self, path: &str) -> Option<Hash> {
+            self.0.get(path)
+        }
+        fn has(&self, path: &str) -> bool {
+            self.0.has(path)
+        }
+        fn remove(&self, path: &str) -> Option<Hash> {
+            self.0.remove(path)
+        }
+        fn list(&self, prefix: &str) -> Vec<entity_store::LocationEntry> {
+            self.0.list(prefix)
+        }
+        fn len_prefix(&self, prefix: &str) -> usize {
+            self.0.len_prefix(prefix)
+        }
+    }
+
+    impl entity_store::WritePipeline for BindsWaitOnce {
+        fn set_async<'a>(
+            &'a self,
+            path: &'a str,
+            hash: Hash,
+            ctx: entity_store::EmitContext,
+        ) -> entity_store::PipelineFuture<'a, entity_store::CascadeResult> {
+            Box::pin(async move {
+                let mut pended = false;
+                std::future::poll_fn(|cx| {
+                    if pended {
+                        return std::task::Poll::Ready(());
+                    }
+                    pended = true;
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                })
+                .await;
+                if self.1 {
+                    return entity_store::CascadeResult::rejected(
+                        entity_store::CascadeHalt {
+                            consumer_name: "system".into(),
+                            error_code: 409,
+                            wire_code: entity_store::CODE_CASCADE_DEPTH_EXCEEDED.into(),
+                            error_message: "cascade depth exceeded".into(),
+                            is_error: false,
+                        },
+                        32,
+                    );
+                }
+                self.0.set_async(path, hash, ctx).await
+            })
+        }
+        fn set_carrying_async<'a>(
+            &'a self,
+            path: &'a str,
+            hash: Hash,
+            ctx: entity_store::EmitContext,
+            carried: &'a HashMap<Hash, Entity>,
+            binds: &'a std::collections::HashSet<Hash>,
+        ) -> entity_store::PipelineFuture<'a, entity_store::CascadeResult> {
+            self.0.set_carrying_async(path, hash, ctx, carried, binds)
+        }
+        fn keep_before_bind_async<'a>(
+            &'a self,
+            path: &'a str,
+            hash: Hash,
+            carried: &'a HashMap<Hash, Entity>,
+            binds: &'a std::collections::HashSet<Hash>,
+        ) -> entity_store::PipelineFuture<'a, Vec<entity_store::PreBindRelease>> {
+            self.0.keep_before_bind_async(path, hash, carried, binds)
+        }
+        fn merge_committed_async<'a>(
+            &'a self,
+            applied: &'a [(String, Hash)],
+        ) -> entity_store::PipelineFuture<'a, ()> {
+            self.0.merge_committed_async(applied)
+        }
+        fn remove_async<'a>(
+            &'a self,
+            path: &'a str,
+            ctx: entity_store::EmitContext,
+        ) -> entity_store::PipelineFuture<'a, (Option<Hash>, entity_store::CascadeResult)> {
+            self.0.remove_async(path, ctx)
+        }
+        fn compare_and_swap_async<'a>(
+            &'a self,
+            path: &'a str,
+            expected: Hash,
+            new_hash: Hash,
+            ctx: entity_store::EmitContext,
+        ) -> entity_store::PipelineFuture<
+            'a,
+            Result<entity_store::CascadeResult, entity_store::CasError>,
+        > {
+            self.0.compare_and_swap_async(path, expected, new_hash, ctx)
+        }
+        fn compare_and_remove_async<'a>(
+            &'a self,
+            path: &'a str,
+            expected: Hash,
+            ctx: entity_store::EmitContext,
+        ) -> entity_store::PipelineFuture<
+            'a,
+            Result<(Hash, entity_store::CascadeResult), entity_store::CasError>,
+        > {
+            self.0.compare_and_remove_async(path, expected, ctx)
+        }
+        fn compare_and_create_async<'a>(
+            &'a self,
+            path: &'a str,
+            new_hash: Hash,
+            ctx: entity_store::EmitContext,
+        ) -> entity_store::PipelineFuture<
+            'a,
+            Result<entity_store::CascadeResult, entity_store::CasError>,
+        > {
+            self.0.compare_and_create_async(path, new_hash, ctx)
+        }
+    }
+
+    /// ⛔ **A bind that waits ends the pass's effects, is awaited, and the
+    /// evaluation runs again over it**: the lookup after the store reads the
+    /// stored value, and the store is made once. Polled once and dropped where
+    /// it waited — the synchronous write's shape — nothing was bound at all.
+    #[test]
+    fn a_store_whose_bind_waits_lands_before_the_lookup_after_it() {
+        let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let inner: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let pipeline = Arc::new(BindsWaitOnce(
+            entity_store::Unhooked::new(inner.clone()),
+            false,
+        ));
+        let seven = int_literal(cs.as_ref(), 7);
+        let store = store_expr(cs.as_ref(), "app/y", seven);
+        let read = tree_lookup_expr(cs.as_ref(), "app/y");
+        let expr = let_expr(cs.as_ref(), &[("_1", store)], read);
+        inner.set(&format!("/{TEST_PID}/app/work/expr"), expr);
+        let handler = ComputeHandler::new(cs.clone(), inner.clone(), TEST_PID.to_string())
+            .with_engine(engine_over(&cs, pipeline));
+        let result = block_on(handler.handle_eval(&eval_ctx_for("app/work/expr", None)))
+            .expect("handle_eval ok");
+        assert_eq!(result.status, 200, "{:?}", result.result);
+        let bound = inner
+            .get(&format!("/{TEST_PID}/app/y"))
+            .expect("the waiting bind never landed");
+        assert_eq!(result.result.content_hash, bound, "{:?}", result.result);
+    }
+
+    /// ⛔ §6.3: **no capability covers no write.** `store` skipped its check
+    /// when the evaluation had no capability and bound anyway, while
+    /// `compute/lookup/tree` refused the read.
+    #[test]
+    fn a_store_with_no_capability_is_permission_denied() {
+        let cs = Arc::new(MemoryContentStore::new());
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let one = int_literal(cs.as_ref(), 1);
+        let store = store_expr(cs.as_ref(), "app/z", one);
+        li.set(&format!("/{TEST_PID}/app/work/expr"), store);
+        let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string());
+        let mut ctx = eval_ctx_for("app/work/expr", None);
+        ctx.caller_capability = None;
+        let result = block_on(handler.handle_eval(&ctx)).expect("handle_eval ok");
+        let data = decode_data(&result.result).unwrap();
+        assert_eq!(
+            (
+                result.result.entity_type.as_str(),
+                data_str(&data, "code").as_deref()
+            ),
+            (TYPE_ERROR, Some("permission_denied")),
+            "{:?}",
+            result.result
+        );
+        assert!(li.get(&format!("/{TEST_PID}/app/z")).is_none());
     }
 }

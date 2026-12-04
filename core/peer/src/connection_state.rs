@@ -16,7 +16,7 @@
 
 use entity_entity::Entity;
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::ContentStore;
 
 /// Entity-type string for the §3.13 connection-state entity.
 pub const TYPE_CONNECTION: &str = "system/connection";
@@ -178,14 +178,11 @@ pub(crate) fn transport_label(addr: &str) -> &str {
 // distinct fact at the call site and none has a safe default — `channel`
 // least of all, which is the whole of CH-PY-3.
 #[allow(clippy::too_many_arguments)]
-// step 5: the observability writes take the index as `&dyn LocationIndex`
-// because their callers do: the dial API (`remote::get_or_connect`, `pub`)
-// and the synchronous `NetworkLink` / keepalive paths. Step 5 threads the
-// pipeline through them. A write, no read: nothing here can fail open.
-#[allow(clippy::disallowed_methods)]
-pub(crate) fn write_connection_active(
+// ⛔ Through the awaited pipeline: a bind refused is `None` (logged), never a
+// record reported written.
+pub(crate) async fn write_connection_active(
     content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
+    pipeline: &dyn entity_store::WritePipeline,
     local_peer_id: &str,
     remote_peer_id: &str,
     remote_identity_hash: &Hash,
@@ -216,7 +213,13 @@ pub(crate) fn write_connection_active(
     );
     match content_store.put(data.to_entity()) {
         Ok(hash) => {
-            location_index.set(&path, hash);
+            let cascade = pipeline
+                .set_async(&path, hash, entity_store::ExecutionContext::default())
+                .await;
+            if let Err(e) = entity_handler::refused_as_store_error(&cascade, &path) {
+                tracing::warn!(path = %path, error = %e, "connection-state active write refused");
+                return None;
+            }
             tracing::debug!(path = %path, transport = %transport, "connection-state active write");
             Some(path)
         }
@@ -238,12 +241,9 @@ pub(crate) fn write_connection_active(
 /// ⛔ **A record that could not be READ is not rewritten** (logged): the
 /// transition is written over what was recorded, so a guess at it would
 /// write an attachment nobody observed. The no-op arm, as for no record.
-// The write half binds through the index's `set`, as `write_connection_active`
-// does (an observability write; `set` is kept by step 5): the read half waits.
-#[allow(clippy::disallowed_methods)]
 pub(crate) async fn mark_connection_closed(
     content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
+    pipeline: &dyn entity_store::WritePipeline,
     local_peer_id: &str,
     remote_identity_hash: &Hash,
 ) {
@@ -252,7 +252,7 @@ pub(crate) async fn mark_connection_closed(
         local_peer_id,
         ConnectionData::relative_path(remote_identity_hash)
     );
-    let read = match location_index.lookup(&path).await {
+    let read = match pipeline.lookup(&path).await {
         Ok(Some(h)) => content_store.load(&h).await,
         Ok(None) => Ok(None),
         Err(e) => Err(e),
@@ -274,8 +274,15 @@ pub(crate) async fn mark_connection_closed(
     data.status = CONNECTION_STATUS_CLOSED.to_string();
     match content_store.put(data.to_entity()) {
         Ok(hash) => {
-            location_index.set(&path, hash);
-            tracing::debug!(path = %path, "connection-state closed write");
+            let cascade = pipeline
+                .set_async(&path, hash, entity_store::ExecutionContext::default())
+                .await;
+            match entity_handler::refused_as_store_error(&cascade, &path) {
+                Ok(()) => tracing::debug!(path = %path, "connection-state closed write"),
+                Err(e) => {
+                    tracing::warn!(path = %path, error = %e, "connection-state closed write refused")
+                }
+            }
         }
         Err(e) => {
             tracing::warn!(path = %path, error = %e, "connection-state closed write failed");
@@ -288,6 +295,7 @@ mod tests {
     // Test code keeps the index's synchronous reads and writes, which step 5 keeps.
     #![allow(clippy::disallowed_methods)]
     use super::*;
+    use entity_store::LocationIndex;
 
     fn sample() -> ConnectionData {
         ConnectionData {
@@ -340,7 +348,9 @@ mod tests {
     #[tokio::test]
     async fn mark_closed_preserves_attachment_fields_and_is_idempotent() {
         let cs = entity_store::MemoryContentStore::new();
-        let li = entity_store::MemoryLocationIndex::new();
+        let li = entity_store::Unhooked::new(std::sync::Arc::new(
+            entity_store::MemoryLocationIndex::new(),
+        ));
         let remote_hash = entity_hash::Hash::compute("test", b"remote");
 
         let path = write_connection_active(
@@ -353,6 +363,7 @@ mod tests {
             "tcp://10.0.0.7:4040",
             Some(entity_protocol::channel::CHANNEL_ECS),
         )
+        .await
         .expect("active write");
         assert_eq!(
             path,
@@ -390,7 +401,9 @@ mod tests {
     #[tokio::test]
     async fn the_record_names_the_binding_and_the_closed_record_keeps_it() {
         let cs = entity_store::MemoryContentStore::new();
-        let li = entity_store::MemoryLocationIndex::new();
+        let li = entity_store::Unhooked::new(std::sync::Arc::new(
+            entity_store::MemoryLocationIndex::new(),
+        ));
         let remote_hash = entity_hash::Hash::compute("test", b"remote-chan");
         let path = write_connection_active(
             &cs,
@@ -402,6 +415,7 @@ mod tests {
             "tcp://10.0.0.7:4040",
             Some(entity_protocol::channel::CHANNEL_ECS),
         )
+        .await
         .expect("active write");
 
         let channel_of = async |p: &str| -> Option<String> {
@@ -447,6 +461,7 @@ mod tests {
             "http://h:1",
             None,
         )
+        .await
         .expect("active write");
         assert_eq!(
             channel_of(&p2).await,
@@ -459,7 +474,9 @@ mod tests {
     #[tokio::test]
     async fn mark_closed_missing_entity_is_noop() {
         let cs = entity_store::MemoryContentStore::new();
-        let li = entity_store::MemoryLocationIndex::new();
+        let li = entity_store::Unhooked::new(std::sync::Arc::new(
+            entity_store::MemoryLocationIndex::new(),
+        ));
         let remote_hash = entity_hash::Hash::compute("test", b"never-established");
         mark_connection_closed(&cs, &li, "localPeer", &remote_hash).await;
         assert!(li
@@ -470,10 +487,12 @@ mod tests {
             .is_none());
     }
 
-    #[test]
-    fn active_write_skips_self_entry() {
+    #[tokio::test]
+    async fn active_write_skips_self_entry() {
         let cs = entity_store::MemoryContentStore::new();
-        let li = entity_store::MemoryLocationIndex::new();
+        let li = entity_store::Unhooked::new(std::sync::Arc::new(
+            entity_store::MemoryLocationIndex::new(),
+        ));
         let remote_hash = entity_hash::Hash::compute("test", b"self");
         let written = write_connection_active(
             &cs,
@@ -484,7 +503,8 @@ mod tests {
             "tcp",
             "tcp://127.0.0.1:1",
             Some(entity_protocol::channel::CHANNEL_ECS),
-        );
+        )
+        .await;
         assert!(written.is_none(), "self-entry must not be written");
     }
 }

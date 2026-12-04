@@ -168,7 +168,10 @@ fn frame(id: &Id) -> LocalPeer<'_> {
     LocalPeer::new(
         &id.peer_id,
         id.hash,
-        entity_protocol::Issuance::Records(&|_| true),
+        entity_protocol::Issuance::Records {
+            held: &|_| true,
+            marked: &|_| false,
+        },
     )
 }
 
