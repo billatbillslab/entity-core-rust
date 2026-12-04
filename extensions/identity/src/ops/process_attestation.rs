@@ -3,7 +3,6 @@
 //! handle-cache update). Per EXTENSION-IDENTITY §6.3.
 
 use entity_attestation::AttestationData;
-use entity_capability::GrantEntry;
 use entity_handler::{
     HandlerContext, HandlerError, HandlerResult, STATUS_BAD_REQUEST, STATUS_NOT_FOUND,
 };
@@ -183,10 +182,29 @@ impl IdentityHandler {
                     && lifecycle::agent_anchor(actx) == Some(att.attesting)
                 {
                     let handler_id = "maybe_issue_local_controller_cap";
-                    if let Some(grants) = self.read_peer_config_controller_grants() {
-                        if let Err(e) =
-                            self.issue_peer_to_controller_cap(&att.attested, &grants, author)
-                        {
+                    // ⛔ **Repair set §7.6 rule 3: this mint reads the record, so
+                    // it checks the record's link.** A `peer_config` a caller
+                    // wrote outlives the caller's authority; minting from it as
+                    // the peer's own act after that authority ended is the road
+                    // py named. A dead record still matches and mints nothing.
+                    if let Some(pc) = self.read_peer_config() {
+                        if !self.peer_config_live(&pc) {
+                            self.emit_controller_event(
+                                "failure_observation",
+                                handler_id,
+                                attestation_hash,
+                                kind,
+                                "peer_config_not_live",
+                                "peer_config's minted_under is revoked or unresolvable, or its \
+                                 expires_at has passed: it mints nothing (IDENTITY repair set \
+                                 §7.6 rule 3)",
+                            );
+                        } else if let Err(e) = self.issue_peer_to_controller_cap(
+                            &att.attested,
+                            &pc.controller_grants,
+                            author,
+                            pc.expires_at,
+                        ) {
                             self.emit_controller_event(
                                 "failure_observation",
                                 handler_id,
@@ -262,12 +280,11 @@ impl IdentityHandler {
         true
     }
 
-    fn read_peer_config_controller_grants(&self) -> Option<Vec<GrantEntry>> {
+    fn read_peer_config(&self) -> Option<PeerConfigData> {
         let path = self.qualify(PATH_PEER_CONFIG);
         let pc_hash = self.location_index.get(&path)?;
         let pc_entity = self.content_store.get(&pc_hash)?;
-        let pc = PeerConfigData::from_entity(&pc_entity).ok()?;
-        Some(pc.controller_grants)
+        PeerConfigData::from_entity(&pc_entity).ok()
     }
 
     /// ⛔ **`seed_contacts_cache` for `quorum_id`** (IDENTITY §6.3 and

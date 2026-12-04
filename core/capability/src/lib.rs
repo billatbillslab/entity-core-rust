@@ -437,6 +437,56 @@ pub fn serve_bound_scope(handlers: &[&str], operations: &[&str]) -> Vec<GrantEnt
     }]
 }
 
+/// The one grant a result `deliver_token` carries for a delivery to
+/// `deliver_to_uri` with `receive` — [`deliver_token_grant_for`] with INBOX
+/// §5.1's operation.
+pub fn deliver_token_grant(deliver_to_uri: &str) -> GrantEntry {
+    deliver_token_grant_for(deliver_to_uri, "receive")
+}
+
+/// The handler a `deliver_to` names: `deliver_to.uri` is an inbox (INBOX §4.5),
+/// and the inbox is one handler, `system/inbox`, at every depth under it.
+pub const DELIVER_TOKEN_HANDLER: &str = "system/inbox";
+
+/// The one grant a result `deliver_token` carries (CONTINUATION §3.6a, INBOX
+/// §5.1). **One function** so that what CONTINUATION install bounds against the
+/// installer's presented capability (§3.6a v1.27) is exactly what the dispatch
+/// later mints.
+///
+/// ⛔ **Exactly one handler, one path and one operation** (§3.6a `[MUST]`; arch
+/// `ROUTING-2026-11-07-b` Q4): `handler_of(deliver_to.uri)`, `deliver_to.uri` as
+/// an absolute path, and `deliver_to.operation`. This grant named two handlers
+/// (`system/inbox` and `system/inbox/*`), always `receive`, and the URI spelled
+/// `entity://…`. The second handler existed only because our host matched the
+/// handlers dimension against the request PATH rather than the resolved
+/// handler pattern §5.2 names; the host is fixed, and the token is the MUST.
+pub fn deliver_token_grant_for(deliver_to_uri: &str, deliver_to_operation: &str) -> GrantEntry {
+    GrantEntry {
+        readable: true,
+        handlers: PathScope::new(vec![DELIVER_TOKEN_HANDLER.to_string()]),
+        operations: IdScope::new(vec![deliver_to_operation.to_string()]),
+        resources: PathScope::new(vec![deliver_to_path(deliver_to_uri)]),
+        // **ABSENT, not `["*"]`** (§1.4 / `0.8.2.19` phase 1). This token is
+        // the credential a recipient arms a delivering engine with, and its
+        // whole job is to relax **Dimension 4** of that engine's handler
+        // grant. A wildcard `peers` makes the dimension it exists to satisfy
+        // vacuous. Absent defaults to the granter's own peer, which is where
+        // the delivery is going.
+        peers: None,
+        constraints: None,
+        allowances: None,
+    }
+}
+
+/// `deliver_to.uri` as the one path a deliver token names: an
+/// `entity://{peer}/…` URI is the absolute path `/{peer}/…`; a path is itself.
+fn deliver_to_path(uri: &str) -> String {
+    match uri.strip_prefix("entity://") {
+        Some(rest) => format!("/{}", rest),
+        None => uri.to_string(),
+    }
+}
+
 /// Resource target from an EXECUTE message (§3.2).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResourceTarget {
@@ -2446,6 +2496,54 @@ pub fn is_attenuated_framed(
         parent,
         child_granter_peer_id,
         parent_granter_peer_id,
+        local_peer_id,
+    )
+}
+
+/// §5.5a **surface 4** — a mint at a caller's request (`POST-0.8.3.31-A`
+/// DRAFT 2 §1, X-12): `canon(minted, P) ⊆ canon(presented, granter(presented))`.
+///
+/// What this peer is about to sign is read in **this** peer's frame; the
+/// capability the caller presented is read in **its granter's**. Resources
+/// only: handlers, operations and the `peers` default stay local on both sides
+/// (§5.4, §1.4), which [`is_attenuated_framed`] already does.
+///
+/// ⛔ **Both single-frame readings escalate.** Reading both sides locally (what
+/// every mint site here did, through [`is_attenuated`]) let a caller holding
+/// X's leaf `data/*` mint `/{P}/data/*`, which nobody in its chain held, and
+/// refused the legitimate `/{X}/data/sub/*`. Reading both in the caller's frame
+/// admits a mint the caller's granter never wrote.
+///
+/// The presented frame: a capability **this peer granted**
+/// (`local_identity_hash`) or a multi-signature root is read locally (§1.3 item
+/// 4); any other single-sig granter resolves through `lookup` to its
+/// `system/peer` entity, and **an unresolvable granter refuses** — it never
+/// defaults to the local frame, which is the escalation this closes.
+///
+/// Sites (§1.3 item 7): `request`'s floor, `configure`, `register`, ROLE's
+/// assign / define / re-derive, IDENTITY `configure`, CONTINUATION install's
+/// `deliver_to`. **Not** `delegate` (surface 2 bounds it by its parent link),
+/// and **not** a policy ceiling, which is this peer's own and local-both.
+pub fn mint_within_presented<'a>(
+    minted: &CapabilityToken,
+    presented: &CapabilityToken,
+    local_peer_id: &str,
+    local_identity_hash: &Hash,
+    lookup: impl FnOnce(&Hash) -> Option<&'a entity_entity::Entity>,
+) -> bool {
+    let presented_frame = if presented.granter.as_single() == Some(local_identity_hash) {
+        Some(local_peer_id.to_string())
+    } else {
+        resolve_granter_peer_id(&presented.granter, local_peer_id, lookup)
+    };
+    let Some(presented_frame) = presented_frame else {
+        return false;
+    };
+    is_attenuated_framed(
+        minted,
+        presented,
+        local_peer_id,
+        &presented_frame,
         local_peer_id,
     )
 }

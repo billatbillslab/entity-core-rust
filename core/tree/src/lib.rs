@@ -41,6 +41,18 @@ pub struct TreeHandler {
     qualified_pattern: String,
 }
 
+/// Runs a keeper's [`entity_store::PreBindRelease`]s when dropped — once the
+/// write that kept them has committed or been refused, on every exit.
+struct ReleaseOnDrop(Vec<entity_store::PreBindRelease>);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        for release in self.0.drain(..) {
+            release();
+        }
+    }
+}
+
 impl TreeHandler {
     pub fn new(
         content_store: Arc<dyn ContentStore>,
@@ -315,11 +327,13 @@ impl TreeHandler {
     /// points directly at the trie root node's content hash
     /// (EXTENSION-TREE §3.4.1, direct-binding reading).
     fn lookup_tracked_root(&self, qualified_prefix: &str) -> Option<Hash> {
-        let peer_qualifier = format!("/{}/", self.local_peer_id);
-        let bare = qualified_prefix.strip_prefix(&peer_qualifier)?;
-        let key = bare.trim_end_matches('/');
-        let root_path = format!("/{}/system/tree/root/{}", self.local_peer_id, key);
-        self.location_index.get(&root_path)
+        // The tracker's own key (H-5 rule 3): the absolute prefix, so a root is
+        // found for a foreign or universal prefix too, and the universal `/{local}/`
+        // no longer reads `system/tree/root/` (a trailing `/` nobody writes).
+        self.location_index.get(&root_tracker::root_storage_path(
+            qualified_prefix,
+            &self.local_peer_id,
+        ))
     }
 
     /// Get an entity by hash.
@@ -868,6 +882,23 @@ fn decode_entity_from_cbor(raw: &[u8]) -> Result<Entity, PutAdmission> {
     })
 }
 
+/// B-5: a hash a caller names as a snapshot resolves to a `system/tree/snapshot`,
+/// or the operation refuses it, `400 invalid_params` — it is never decoded as
+/// one by the shape of its data.
+fn not_a_snapshot(which: &str, entity: &Entity) -> Option<Result<HandlerResult, HandlerError>> {
+    (entity.entity_type != entity_types::TYPE_TREE_SNAPSHOT).then(|| {
+        error_result(
+            STATUS_BAD_REQUEST,
+            "invalid_params",
+            &format!(
+                "{which} is a {:?}, not a {:?}",
+                entity.entity_type,
+                entity_types::TYPE_TREE_SNAPSHOT
+            ),
+        )
+    })
+}
+
 /// Decode bindings from a snapshot entity's data.
 ///
 /// Supports the trie-based format `{root}` (I3 amendment: prefix removed),
@@ -1376,6 +1407,32 @@ impl TreeHandler {
                 return error_result(STATUS_BAD_REQUEST, code, &format!("{}: {}", what, e));
             }
 
+            // §3.4.1a / REVISION 3.17 DRAFT 3 H-5 rule 4: a tracking-config is
+            // configured HERE, so its prefix is refused here when it does not end
+            // with `/` — `/{p}` and `/{p}/` would track one subtree twice. The
+            // tracker used to drop such a config silently, after a 200.
+            if entity.entity_type == root_tracker::TYPE_TRACKING_CONFIG
+                && path.starts_with(&format!(
+                    "/{}/system/tree/tracking-config/",
+                    self.local_peer_id
+                ))
+            {
+                match root_tracker::tracking_config_prefix(&entity) {
+                    Some(p) if root_tracker::valid_tracking_prefix(&p) => {}
+                    other => {
+                        return error_result(
+                            STATUS_BAD_REQUEST,
+                            "invalid_params",
+                            &format!(
+                                "tracking-config prefix {:?} must end with \"/\" \
+                                 (EXTENSION-TREE §3.4.1a)",
+                                other.unwrap_or_default()
+                            ),
+                        );
+                    }
+                }
+            }
+
             // ⛔ **No write rule at an invariant signature pointer** (post-`0.8.3.30`
             // C §2 items 1, 6). A write under `system/signature/` is governed by
             // capability like any other path; S-10's arm here (D-17, `400
@@ -1389,6 +1446,24 @@ impl TreeHandler {
                 .put(entity.clone())
                 .map_err(|e| HandlerError::Internal(e.to_string()))?;
             let emit_ctx = Self::build_execution_context(ctx);
+
+            // ⛔ **The put keeper, ruled *keep*** (arch `ROUTING-2026-11-06-a`
+            // §3: A-G-05j-2 = A-K45-4 = A-R38-3; repair set §7.3). A `put`
+            // arrival runs the keepers (companion items 34 and 42) BEFORE
+            // phase 1, exactly as a merge does: the same bytes with the same
+            // carriage were kept by merge and refused by `put`, which is the
+            // seam R-5 exists to close. *Who* is the entitled signers, which
+            // the caller does not choose; *what* is signatures over the one
+            // statement this write binds — so `binds` is that hash alone. On
+            // every road: set, CAS-create and CAS-swap.
+            let put_binds: HashSet<Hash> = [stored_hash].into_iter().collect();
+            // A guard: a refused CAS returns early, and the windows end then too.
+            let releases = ReleaseOnDrop(self.location_index.keep_before_bind(
+                &path,
+                stored_hash,
+                &ctx.included,
+                &put_binds,
+            ));
 
             let cascade = if let Some(expected) = expected_hash {
                 // V7 §3.9 v7.50: zero expected_hash means CAS-create — succeed
@@ -1430,6 +1505,8 @@ impl TreeHandler {
                     .set_with_context(&path, stored_hash, emit_ctx)
             };
 
+            // Bound: the keepers' retention windows end.
+            drop(releases);
             if !cascade.is_complete() {
                 return Ok(build_partial_result(cascade));
             }
@@ -1665,6 +1742,11 @@ impl TreeHandler {
             }
         };
 
+        for (which, e) in [("base", &base_entity), ("target", &target_entity)] {
+            if let Some(refusal) = not_a_snapshot(which, e) {
+                return refusal;
+            }
+        }
         let base_bindings =
             decode_snapshot_bindings_with_store(&base_entity.data, self.content_store.as_ref())
                 .ok_or_else(|| {
@@ -1826,11 +1908,52 @@ impl TreeHandler {
         // and both SDK producers use — by raw slice, so the envelope inside it
         // is still its own on-wire bytes. A bare envelope (no `type`) is
         // accepted as-is, which is the other shape §5.2 admits.
+        //
+        // ⛔ **A typed decode refuses an entity of another type** (cut B B-5,
+        // workbench-go `-11-06-e`). The wrapper is an envelope or it is not
+        // one: a continuation step with no `on_error` forwards an ERROR result
+        // here (CONTINUATION §3.4), and unwrapped by shape it decoded as an
+        // envelope with no `root` and answered `400 … not a decodable
+        // envelope` — the upstream refusal's own code lost. It is named now.
         let envelope_bytes = match (
             entity_wire::cbor_map_field_raw(raw, "type"),
             entity_wire::cbor_map_field_raw(raw, "data"),
         ) {
-            (Some(_), Some(data)) => data,
+            (Some(ty), Some(data)) => {
+                let ty: Option<String> = ciborium::from_reader::<ciborium::Value, _>(ty)
+                    .ok()
+                    .and_then(|v| v.as_text().map(String::from));
+                if ty.as_deref() != Some(entity_types::TYPE_ENVELOPE) {
+                    let ty = ty.unwrap_or_default();
+                    let mut msg = format!(
+                        "source_envelope is a {ty:?}, not a {:?}",
+                        entity_types::TYPE_ENVELOPE
+                    );
+                    if ty == entity_types::TYPE_ERROR {
+                        let upstream = ciborium::from_reader::<ciborium::Value, _>(data).ok();
+                        let field = |k: &str| {
+                            upstream.as_ref().and_then(|v| {
+                                v.as_map()?
+                                    .iter()
+                                    .find(|(kk, _)| kk.as_text() == Some(k))
+                                    .and_then(|(_, v)| v.as_text().map(String::from))
+                            })
+                        };
+                        if let Some(code) = field("code") {
+                            msg.push_str(&format!(
+                                " — the upstream step answered {code}: {}",
+                                field("message").unwrap_or_default()
+                            ));
+                        }
+                    }
+                    return Ok(Err(error_result(
+                        STATUS_BAD_REQUEST,
+                        "invalid_params",
+                        &msg,
+                    )?));
+                }
+                data
+            }
             _ => raw,
         };
 
@@ -1868,6 +1991,20 @@ impl TreeHandler {
                 )?));
             }
         };
+
+        // B-5: what is merged is a snapshot. A root of another type was stored
+        // and then decoded as a snapshot by data shape.
+        if envelope.root.entity_type != entity_types::TYPE_TREE_SNAPSHOT {
+            return Ok(Err(error_result(
+                STATUS_BAD_REQUEST,
+                "invalid_params",
+                &format!(
+                    "source_envelope root is a {:?}, not a {:?}",
+                    envelope.root.entity_type,
+                    entity_types::TYPE_TREE_SNAPSHOT
+                ),
+            )?));
+        }
 
         // §1.8 item 1 on every entity before it enters the store: `content_hash`
         // rides the wire and is caller-controlled, so a self-inconsistent entity
@@ -1994,6 +2131,9 @@ impl TreeHandler {
             }
         };
 
+        if let Some(refusal) = not_a_snapshot("source", &source_entity) {
+            return refusal;
+        }
         let source_bindings =
             decode_snapshot_bindings_with_store(&source_entity.data, self.content_store.as_ref())
                 .ok_or_else(|| {
@@ -3104,6 +3244,48 @@ mod tests {
         }
     }
 
+    /// `TREE-PREFIX-SLASH` (H-5 rule 4, §3.4.1a): a tracking-config is
+    /// configured by `tree:put`, so a prefix without a trailing `/` is refused
+    /// there — `400 invalid_params`, nothing bound. Control: the same config
+    /// with the slash binds. The tracker used to drop it silently after a 200.
+    #[tokio::test]
+    async fn a_tracking_config_put_refuses_a_prefix_without_a_trailing_slash() {
+        let tree = make_tree();
+        let put = |prefix: &str| {
+            let inner = root_tracker::tracking_config_entity(prefix, true).unwrap();
+            let data: ciborium::Value = ciborium::from_reader(inner.data.as_slice()).unwrap();
+            entity_ecf::Value::Map(vec![(
+                entity_ecf::text("entity"),
+                entity_ecf::Value::Map(vec![
+                    (
+                        entity_ecf::text("content_hash"),
+                        entity_ecf::Value::Bytes(inner.content_hash.to_bytes()),
+                    ),
+                    (entity_ecf::text("data"), data),
+                    (
+                        entity_ecf::text("type"),
+                        entity_ecf::text(&inner.entity_type),
+                    ),
+                ]),
+            )])
+        };
+        let path = qp("system/tree/tracking-config/slash");
+
+        let ctx = make_handler_context("put", Some(put("project")), Some(vec![path.clone()]));
+        let result = tree.handle(&ctx).await.unwrap();
+        assert_eq!(result.status, STATUS_BAD_REQUEST);
+        let err = decode_cbor(&result.result.data);
+        assert_eq!(
+            cbor_map_get(err.as_map().unwrap(), "code").as_text(),
+            Some("invalid_params")
+        );
+        assert!(!tree.has(&path), "a refused config binds nothing");
+
+        let ctx = make_handler_context("put", Some(put("project/")), Some(vec![path.clone()]));
+        assert_eq!(tree.handle(&ctx).await.unwrap().status, STATUS_OK);
+        assert!(tree.has(&path));
+    }
+
     #[tokio::test]
     async fn test_handler_put_store_entity() {
         let tree = make_tree();
@@ -3993,7 +4175,7 @@ mod tests {
 
         let fake_root = Hash::compute("t", &entity_ecf::to_ecf(&entity_ecf::text("fake-root")));
         tree.location_index
-            .set(&format!("/{}/system/tree/root/project", pid), fake_root);
+            .set(&format!("/{pid}/system/tree/root/{pid}/project"), fake_root);
         // Also seed real bindings — the fast path should still win.
         tree.put(&format!("/{}/project/a", pid), make_entity("t", "a"))
             .unwrap();
@@ -4778,8 +4960,10 @@ mod tests {
             make_entity("t", "sentinel").content_hash,
         );
         let tracked_root = trie::build_trie(tree.content_store.as_ref(), &all).unwrap();
-        tree.location_index
-            .set(&qp("system/tree/root/app"), tracked_root);
+        tree.location_index.set(
+            &qp(&format!("system/tree/root/{}/app", test_peer_id())),
+            tracked_root,
+        );
         // The fixture is only meaningful if the fast path would actually fire.
         assert_eq!(
             tree.lookup_tracked_root(&qp("app/")),
@@ -6004,6 +6188,108 @@ mod tests {
         );
     }
 
+    /// ⛔ **The put keeper, ruled *keep*** (arch `ROUTING-2026-11-06-a` §3,
+    /// A-R38-3): a `tree:put` runs the dispatcher's keepers BEFORE it binds,
+    /// carrying the request's `included`, told it binds exactly the entity it
+    /// puts — on all three roads (set, CAS-create, CAS-swap) — and releases
+    /// on a refused CAS too. This drives `put`, not the store, because a row
+    /// that calls `keep_before_bind` itself cannot see `put` skip it, which
+    /// is what it did until this cut ("a put keeps nothing").
+    #[tokio::test]
+    async fn a_put_runs_the_keepers_before_it_binds_on_every_road() {
+        #[allow(clippy::type_complexity)]
+        struct Probe {
+            seen: Arc<std::sync::Mutex<Vec<(String, bool, bool, bool)>>>,
+            released: Arc<std::sync::atomic::AtomicUsize>,
+            marker: Hash,
+            index: Arc<dyn LocationIndex>,
+        }
+        impl entity_store::PreBindHook for Probe {
+            fn name(&self) -> &str {
+                "probe"
+            }
+            fn before_bind(
+                &self,
+                path: &str,
+                hash: Hash,
+                carried: &HashMap<Hash, Entity>,
+                binds: &HashSet<Hash>,
+            ) -> Option<entity_store::PreBindRelease> {
+                self.seen.lock().unwrap().push((
+                    path.to_string(),
+                    carried.contains_key(&self.marker),
+                    self.index.get(path) != Some(hash),
+                    binds.len() == 1 && binds.contains(&hash),
+                ));
+                let released = self.released.clone();
+                Some(Box::new(move || {
+                    released.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }))
+            }
+        }
+        let inner: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let notifying = Arc::new(entity_store::NotifyingLocationIndex::new(
+            inner.clone(),
+            Arc::new(|_| {}),
+        ));
+        let marker = make_entity("test/carried-signature", "sig");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let released = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        notifying.register_pre_bind_hook(Arc::new(Probe {
+            seen: seen.clone(),
+            released: released.clone(),
+            marker: marker.content_hash,
+            index: inner,
+        }));
+        let tree = TreeHandler::new(
+            Arc::new(MemoryContentStore::new()),
+            notifying,
+            test_peer_id(),
+        );
+        let put = |ent: &Entity, expected: Option<Hash>| {
+            let mut ctx = make_handler_context(
+                "put",
+                Some(put_params_with_expected(Some(ent), expected)),
+                Some(vec![qp("in/a")]),
+            );
+            ctx.included.insert(marker.content_hash, marker.clone());
+            ctx
+        };
+        let a = make_entity("test/doc", "a");
+        let b = make_entity("test/doc", "b");
+        let c = make_entity("test/doc", "c");
+        // CAS-create, then CAS-swap, then a plain set.
+        assert_eq!(
+            tree.handle(&put(&a, Some(Hash::zero())))
+                .await
+                .unwrap()
+                .status,
+            STATUS_OK
+        );
+        assert_eq!(
+            tree.handle(&put(&b, Some(a.content_hash)))
+                .await
+                .unwrap()
+                .status,
+            STATUS_OK
+        );
+        assert_eq!(tree.handle(&put(&c, None)).await.unwrap().status, STATUS_OK);
+        // A refused CAS still kept first, and still releases.
+        let refused = tree.handle(&put(&a, Some(a.content_hash))).await.unwrap();
+        assert_eq!(refused.status, STATUS_CONFLICT);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(qp("in/a"), true, true, true); 4],
+            "one keeper call per put, before it binds, carrying the request's `included`, \
+             told it binds the put entity and nothing else"
+        );
+        assert_eq!(
+            released.load(std::sync::atomic::Ordering::SeqCst),
+            4,
+            "every window ends — the refused CAS's included"
+        );
+    }
+
     /// ⛔ **A `put` is an arrival too** (IDENTITY §6.3 *"regardless of
     /// source"*; identity repair set §7.3, R-5). A binding `put` runs the
     /// arrival passes once, naming its one path, after it is bound; a removal
@@ -6175,6 +6461,103 @@ mod tests {
             !target.has(&qp("dest/a")),
             "a refused envelope writes nothing"
         );
+    }
+
+    /// ⛔ **B-5: a typed decode refuses an entity of another type.** A
+    /// continuation step with no `on_error` forwards an upstream ERROR as the
+    /// merge's `source_envelope` (CONTINUATION §3.4). Unwrapped by shape it
+    /// failed as `… not a decodable envelope` and the upstream code was lost;
+    /// it is now refused as what it is, naming that code. And an envelope whose
+    /// root is not a snapshot is refused rather than decoded as one. Control:
+    /// the extract envelope itself merges.
+    #[tokio::test]
+    async fn a_merge_refuses_a_source_envelope_of_another_type_and_names_the_upstream_code() {
+        let source = make_tree();
+        source
+            .put(&qp("src/a"), make_entity("test/canon", "a"))
+            .unwrap();
+        let ex = source
+            .handle(&make_handler_context(
+                "extract",
+                None,
+                Some(vec![qp("src/")]),
+            ))
+            .await
+            .unwrap();
+        let target = make_tree();
+        let merge = |env: &Entity| {
+            make_handler_context_raw_params("merge", merge_params_raw(env, "src/", "dest/"))
+        };
+
+        let upstream = Entity::new(
+            entity_types::TYPE_ERROR,
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                (
+                    entity_ecf::text("code"),
+                    entity_ecf::text("capability_denied"),
+                ),
+                (
+                    entity_ecf::text("message"),
+                    entity_ecf::text("refused upstream"),
+                ),
+            ])),
+        )
+        .unwrap();
+        let res = target.handle(&merge(&upstream)).await.unwrap();
+        let (code, msg) = entity_handler::decode_error_entity(&res.result).unwrap();
+        assert_eq!(
+            (res.status, code.as_deref()),
+            (STATUS_BAD_REQUEST, Some("invalid_params"))
+        );
+        assert!(
+            msg.as_deref()
+                .is_some_and(|m| m.contains("capability_denied")),
+            "the upstream refusal is named, not masked: {msg:?}"
+        );
+
+        // An envelope rooted at something that is not a snapshot.
+        let mut env_map = decode_cbor(&ex.result.data).as_map().unwrap().clone();
+        let leaf = make_entity("test/canon", "not-a-snapshot");
+        for (k, v) in env_map.iter_mut() {
+            if k.as_text() == Some("root") {
+                *v = entity_ecf::Value::Map(vec![
+                    (
+                        entity_ecf::text("content_hash"),
+                        entity_ecf::Value::Bytes(leaf.content_hash.to_bytes().to_vec()),
+                    ),
+                    (
+                        entity_ecf::text("data"),
+                        ciborium::from_reader(leaf.data.as_slice()).unwrap(),
+                    ),
+                    (
+                        entity_ecf::text("type"),
+                        entity_ecf::text(&leaf.entity_type),
+                    ),
+                ]);
+            }
+        }
+        let wrong_root = Entity::new(
+            &ex.result.entity_type,
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(env_map)),
+        )
+        .unwrap();
+        let res = target.handle(&merge(&wrong_root)).await.unwrap();
+        let (code, _) = entity_handler::decode_error_entity(&res.result).unwrap();
+        assert_eq!(
+            (res.status, code.as_deref()),
+            (STATUS_BAD_REQUEST, Some("invalid_params"))
+        );
+        assert!(
+            !target.has(&qp("dest/a")),
+            "a refused envelope writes nothing"
+        );
+
+        let res = target.handle(&merge(&ex.result)).await.unwrap();
+        assert_eq!(
+            res.status, STATUS_OK,
+            "control: the extract envelope merges"
+        );
+        assert!(target.has(&qp("dest/a")));
     }
 
     // -----------------------------------------------------------------------

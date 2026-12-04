@@ -22,6 +22,41 @@
 //!
 //! Available only when `entity-sdk` is built with the `revision`
 //! feature enabled.
+//!
+//! ## Reaching these ops without a `PeerContext` — `K-17`
+//!
+//! Every method on [`RevisionOps`] is the same three steps: build a params
+//! entity, `ctx.execute(...)`, decode the result. **Only the middle step needs
+//! a `PeerContext`**, and a consumer that dispatches some other way — through a
+//! router, a proxy, a worker boundary — has the first and third steps locked
+//! behind a borrow it cannot produce.
+//!
+//! So the params builders and the result decoders are **`pub`**: the typed wire
+//! vocabulary of this extension is usable by anyone who can get a
+//! `HandlerResult` back, and `RevisionOps` remains the convenience path for a
+//! consumer that does hold a `PeerContext`.
+//!
+//! ```ignore
+//! let params = entity_sdk::revision::build_config_params(
+//!     name, "set", Some(config_input), None);
+//! let result = my_router.execute(peer, "system/revision", "config", params, opts).await?;
+//! let cfg    = entity_sdk::revision::decode_config_result(&result.result)?;
+//! ```
+//!
+//! ⭐ **Why this shape and not a trait over "anything that can execute".**
+//! That was the other candidate and it is the wrong layer: a dispatch trait
+//! would pull a *consumer's* routing abstraction into this crate, and this
+//! crate's discipline is explicit that it carries no renderer or runtime
+//! assumptions and no app-layer types in public APIs. A browser consumer's
+//! main-thread/worker split and a Godot consumer's single in-process peer are
+//! not the same abstraction and must not be made to share one here. **Exposing
+//! the vocabulary keeps the dispatch decision with the consumer, where the
+//! arms actually live.**
+//!
+//! ⚠ These are the *wire shapes*, so they move when the extension's spec moves
+//! — that is what makes them worth exposing rather than re-deriving, and also
+//! why a consumer pins a kernel ref.
+//!
 
 use crate::sdk::{PeerContext, SdkError};
 use entity_entity::Entity;
@@ -901,6 +936,9 @@ impl<'a> RevisionOps<'a> {
     /// Delete a prefix-level revision config. The handler also tears
     /// down the tracking-config sidecar if `auto_version` was true.
     /// `expected_hash` is the same CAS guard as in [`Self::config_set`].
+    ///
+    /// `name` is sent as both the label and the `prefix` the delete is
+    /// addressed by (H-2, [`build_config_params`]), so it must be the prefix.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn config_delete(
         &self,
@@ -1087,7 +1125,7 @@ impl<'a> RevisionOps<'a> {
 /// prefix (commit / status / log / etc.). The entity type slot exists
 /// per the handler's expectation (it reads `params.data`, not
 /// `params.entity_type`, but we name it explicitly for grep-ability).
-fn build_prefix_params(entity_type: &str, prefix: String) -> Entity {
+pub fn build_prefix_params(entity_type: &str, prefix: String) -> Entity {
     let data = entity_ecf::to_ecf(&ciborium::Value::Map(vec![(
         entity_ecf::text("prefix"),
         entity_ecf::text(&prefix),
@@ -1095,7 +1133,7 @@ fn build_prefix_params(entity_type: &str, prefix: String) -> Entity {
     Entity::new(entity_type, data).expect("prefix-only params entity construction is infallible")
 }
 
-fn decode_commit_result(entity: &Entity) -> Result<CommitResult, SdkError> {
+pub fn decode_commit_result(entity: &Entity) -> Result<CommitResult, SdkError> {
     let val: ciborium::Value = ciborium::de::from_reader(entity.data.as_slice())
         .map_err(|e| SdkError::HandlerError(format!("decode commit result: {}", e)))?;
     let map = val
@@ -1124,7 +1162,7 @@ fn decode_commit_result(entity: &Entity) -> Result<CommitResult, SdkError> {
     })
 }
 
-fn decode_status_result(entity: &Entity) -> Result<RevisionStatus, SdkError> {
+pub fn decode_status_result(entity: &Entity) -> Result<RevisionStatus, SdkError> {
     let val: ciborium::Value = ciborium::de::from_reader(entity.data.as_slice())
         .map_err(|e| SdkError::HandlerError(format!("decode status result: {}", e)))?;
     let map = val
@@ -1167,7 +1205,7 @@ fn decode_hash_field(v: &ciborium::Value) -> Option<Hash> {
 /// toward newer. One name for both made their result sets disjoint for the same
 /// argument, so the collision was removed at the wire and the two builders are
 /// separate here for the same reason.
-fn build_log_params(prefix: String, limit: Option<usize>, start_at: Option<Hash>) -> Entity {
+pub fn build_log_params(prefix: String, limit: Option<usize>, start_at: Option<Hash>) -> Entity {
     let mut fields: Vec<(ciborium::Value, ciborium::Value)> = Vec::new();
     if let Some(n) = limit {
         fields.push((entity_ecf::text("limit"), entity_ecf::integer(n as i64)));
@@ -1187,7 +1225,7 @@ fn build_log_params(prefix: String, limit: Option<usize>, start_at: Option<Hash>
 /// Build the fetch-params body (`EXTENSION-REVISION §4.4.6`): `prefix`
 /// required, `depth` and `since` optional. `since` is the exclusive watermark
 /// — "I have up to this version, send what I lack".
-fn build_fetch_params(prefix: String, depth: Option<usize>, since: Option<Hash>) -> Entity {
+pub fn build_fetch_params(prefix: String, depth: Option<usize>, since: Option<Hash>) -> Entity {
     let mut fields: Vec<(ciborium::Value, ciborium::Value)> = Vec::new();
     if let Some(n) = depth {
         fields.push((entity_ecf::text("depth"), entity_ecf::integer(n as i64)));
@@ -1204,7 +1242,7 @@ fn build_fetch_params(prefix: String, depth: Option<usize>, since: Option<Hash>)
         .expect("fetch-params entity construction is infallible")
 }
 
-fn decode_log_result(entity: &Entity) -> Result<RevisionLog, SdkError> {
+pub fn decode_log_result(entity: &Entity) -> Result<RevisionLog, SdkError> {
     // The log handler returns a system/envelope wrapper —
     // {root: <log-result entity inlined>, included?: {...}}.
     // Unwrap the root and decode the actual log-result body.
@@ -1278,7 +1316,7 @@ fn decode_log_result(entity: &Entity) -> Result<RevisionLog, SdkError> {
 
 /// Build the resolve-params body. ECF-sorted order: `path`, `prefix`,
 /// `resolved`.
-fn build_resolve_params(prefix: String, path: String, resolved: Option<Hash>) -> Entity {
+pub fn build_resolve_params(prefix: String, path: String, resolved: Option<Hash>) -> Entity {
     let mut fields: Vec<(ciborium::Value, ciborium::Value)> = vec![
         (entity_ecf::text("path"), entity_ecf::text(&path)),
         (entity_ecf::text("prefix"), entity_ecf::text(&prefix)),
@@ -1294,7 +1332,7 @@ fn build_resolve_params(prefix: String, path: String, resolved: Option<Hash>) ->
         .expect("resolve-params entity construction is infallible")
 }
 
-fn decode_resolve_result(entity: &Entity) -> Result<RevisionResolveResult, SdkError> {
+pub fn decode_resolve_result(entity: &Entity) -> Result<RevisionResolveResult, SdkError> {
     let val: ciborium::Value = ciborium::de::from_reader(entity.data.as_slice())
         .map_err(|e| SdkError::HandlerError(format!("decode resolve result: {}", e)))?;
     let map = val
@@ -1328,7 +1366,7 @@ fn decode_resolve_result(entity: &Entity) -> Result<RevisionResolveResult, SdkEr
 
 /// Build the checkout-params body. ECF-sorted order: `prefix`,
 /// `version` (detached-HEAD form — no branch argument).
-fn build_checkout_params(prefix: String, version: Hash) -> Entity {
+pub fn build_checkout_params(prefix: String, version: Hash) -> Entity {
     let fields: Vec<(ciborium::Value, ciborium::Value)> = vec![
         (entity_ecf::text("prefix"), entity_ecf::text(&prefix)),
         (
@@ -1345,7 +1383,7 @@ fn build_checkout_params(prefix: String, version: Hash) -> Entity {
 /// `extensions/revision/src/lib.rs:1372+`:
 ///   `{head, status: "checked_out", target_version, version (compat),
 ///     branch?, cascade_warnings?, uncommitted_changes?, warning?}`
-fn decode_checkout_result(entity: &Entity) -> Result<RevisionCheckoutResult, SdkError> {
+pub fn decode_checkout_result(entity: &Entity) -> Result<RevisionCheckoutResult, SdkError> {
     let val: ciborium::Value = ciborium::de::from_reader(entity.data.as_slice())
         .map_err(|e| SdkError::HandlerError(format!("decode checkout result: {}", e)))?;
     let map = val
@@ -1394,7 +1432,7 @@ fn decode_checkout_result(entity: &Entity) -> Result<RevisionCheckoutResult, Sdk
 
 /// Build the fetch-diff-params body. ECF-sorted order: `base`,
 /// `prefix`.
-fn build_fetch_diff_params(prefix: String, base: Option<Hash>) -> Entity {
+pub fn build_fetch_diff_params(prefix: String, base: Option<Hash>) -> Entity {
     let mut fields: Vec<(ciborium::Value, ciborium::Value)> = Vec::new();
     if let Some(h) = base {
         fields.push((
@@ -1408,7 +1446,7 @@ fn build_fetch_diff_params(prefix: String, base: Option<Hash>) -> Entity {
         .expect("fetch-diff-params entity construction is infallible")
 }
 
-fn decode_fetch_diff_result(entity: &Entity) -> Result<RevisionFetchDiff, SdkError> {
+pub fn decode_fetch_diff_result(entity: &Entity) -> Result<RevisionFetchDiff, SdkError> {
     // fetch-diff returns a system/envelope wrapper:
     //   { root: <snapshot-pointer { root: bytes }>, included?: {hash → entity} }
     // The "root" field is an inlined snapshot entity whose data carries
@@ -1495,7 +1533,7 @@ fn decode_fetch_diff_result(entity: &Entity) -> Result<RevisionFetchDiff, SdkErr
 
 /// Build the merge-params body. ECF-sorted order: `dry_run`,
 /// `merge_order`, `prefix`, `remote_version`, `strategy`.
-fn build_merge_params(
+pub fn build_merge_params(
     prefix: String,
     remote_version: Hash,
     strategy: Option<String>,
@@ -1522,7 +1560,7 @@ fn build_merge_params(
         .expect("merge-params entity construction is infallible")
 }
 
-fn decode_merge_result(entity: &Entity) -> Result<MergeResult, SdkError> {
+pub fn decode_merge_result(entity: &Entity) -> Result<MergeResult, SdkError> {
     let val: ciborium::Value = ciborium::de::from_reader(entity.data.as_slice())
         .map_err(|e| SdkError::HandlerError(format!("decode merge result: {}", e)))?;
     let map = val
@@ -1578,7 +1616,7 @@ fn decode_merge_result(entity: &Entity) -> Result<MergeResult, SdkError> {
     })
 }
 
-fn decode_fetch_result(entity: &Entity) -> Result<RevisionFetch, SdkError> {
+pub fn decode_fetch_result(entity: &Entity) -> Result<RevisionFetch, SdkError> {
     let (root_data, included) = decode_envelope(entity, "fetch")?;
 
     let mut head: Option<Hash> = None;
@@ -1616,7 +1654,7 @@ fn decode_fetch_result(entity: &Entity) -> Result<RevisionFetch, SdkError> {
 
 /// Build the fetch-entities-params body. ECF-sorted order:
 /// `hashes`, `prefix`, `snapshot`.
-fn build_fetch_entities_params(prefix: String, snapshot: Hash, hashes: Vec<Hash>) -> Entity {
+pub fn build_fetch_entities_params(prefix: String, snapshot: Hash, hashes: Vec<Hash>) -> Entity {
     let hash_arr: Vec<ciborium::Value> = hashes
         .into_iter()
         .map(|h| ciborium::Value::Bytes(h.to_bytes().to_vec()))
@@ -1634,7 +1672,7 @@ fn build_fetch_entities_params(prefix: String, snapshot: Hash, hashes: Vec<Hash>
         .expect("fetch-entities-params entity construction is infallible")
 }
 
-fn decode_fetch_entities_result(entity: &Entity) -> Result<RevisionFetchEntities, SdkError> {
+pub fn decode_fetch_entities_result(entity: &Entity) -> Result<RevisionFetchEntities, SdkError> {
     let (root_data, included) = decode_envelope(entity, "fetch-entities")?;
 
     let mut found: Vec<Hash> = Vec::new();
@@ -1671,16 +1709,38 @@ fn decode_fetch_entities_result(entity: &Entity) -> Result<RevisionFetchEntities
     })
 }
 
-/// Build the config-params body. ECF-sorted order: `action`, `config`,
-/// `expected_hash`, `name`.
-fn build_config_params(
+/// Build the config-params body.
+///
+/// ⚠ **`name` is a label, the address is the prefix** (REVISION 3.17 DRAFT 3
+/// H-2), and a `delete` must carry `prefix` (§4.4.17 D1). For `"delete"` this
+/// sends `name` as the `prefix` too — the address this SDK's callers have always
+/// passed in that argument. Use [`build_config_params_at`] to send a label that
+/// differs from the prefix.
+pub fn build_config_params(
     name: String,
     action: &str,
     config: Option<RevisionConfigInput>,
     expected_hash: Option<Hash>,
 ) -> Entity {
+    let prefix = (action == "delete").then(|| name.clone());
+    build_config_params_at(name, action, prefix, config, expected_hash)
+}
+
+/// [`build_config_params`] with an explicit `prefix` (H-2): required on
+/// `delete`; on `set`, if given, it must resolve to the same absolute path as
+/// `config.prefix` (§4.4.17 V7) or the peer answers `400 config/invalid-prefix`.
+pub fn build_config_params_at(
+    name: String,
+    action: &str,
+    prefix: Option<String>,
+    config: Option<RevisionConfigInput>,
+    expected_hash: Option<Hash>,
+) -> Entity {
     let mut fields: Vec<(ciborium::Value, ciborium::Value)> = Vec::new();
     fields.push((entity_ecf::text("action"), entity_ecf::text(action)));
+    if let Some(p) = prefix {
+        fields.push((entity_ecf::text("prefix"), entity_ecf::text(&p)));
+    }
     if let Some(c) = config {
         fields.push((entity_ecf::text("config"), encode_revision_config(&c)));
     }
@@ -1737,7 +1797,7 @@ fn encode_revision_config(c: &RevisionConfigInput) -> ciborium::Value {
     ciborium::Value::Map(fields)
 }
 
-fn decode_config_result(entity: &Entity) -> Result<ConfigResult, SdkError> {
+pub fn decode_config_result(entity: &Entity) -> Result<ConfigResult, SdkError> {
     let val: ciborium::Value = ciborium::de::from_reader(entity.data.as_slice())
         .map_err(|e| SdkError::HandlerError(format!("decode config result: {}", e)))?;
     let map = val
@@ -1777,7 +1837,7 @@ fn decode_config_result(entity: &Entity) -> Result<ConfigResult, SdkError> {
 
 /// Build the merge-config-params body. ECF-sorted order: `action`,
 /// `config`, `expected_hash`, `name`, `scope`.
-fn build_merge_config_params(
+pub fn build_merge_config_params(
     scope: String,
     name: String,
     action: &str,
@@ -1820,7 +1880,7 @@ fn encode_merge_config(c: &MergeConfigInput) -> ciborium::Value {
     ciborium::Value::Map(fields)
 }
 
-fn decode_merge_config_result(entity: &Entity) -> Result<MergeConfigResult, SdkError> {
+pub fn decode_merge_config_result(entity: &Entity) -> Result<MergeConfigResult, SdkError> {
     let val: ciborium::Value = ciborium::de::from_reader(entity.data.as_slice())
         .map_err(|e| SdkError::HandlerError(format!("decode merge-config result: {}", e)))?;
     let map = val

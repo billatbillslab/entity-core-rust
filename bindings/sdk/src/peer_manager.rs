@@ -140,10 +140,9 @@ impl PeerManager {
         live_establish: Option<Arc<dyn entity_peer::live_establish::LiveEstablish>>,
     ) -> Result<Self, SdkError> {
         let mut builder = EntitySDK::builder()
-            .config(PeerConfig {
-                debug_open_grants: true,
-                ..PeerConfig::default()
-            })
+            // §4.4: a debug posture is the operator's choice, never an SDK
+            // default (I-1) — the kernel's `default_connection_grants` applies.
+            .config(PeerConfig::default())
             .with_inspect_routing()
             .keypair(keypair)
             .connector(Arc::new(entity_peer::transport::BrowserWebSocketConnector))
@@ -166,10 +165,9 @@ impl PeerManager {
         // branches (or the override below) reassign builder.
         #[allow(unused_mut)]
         let mut builder = EntitySDK::builder()
-            .config(PeerConfig {
-                debug_open_grants: true,
-                ..PeerConfig::default()
-            })
+            // §4.4: a debug posture is the operator's choice, never an SDK
+            // default (I-1) — the kernel's `default_connection_grants` applies.
+            .config(PeerConfig::default())
             // Always-on inspect routing for the primary peer. Zero
             // cost when no sinks attached (the demuxer hooks early-
             // return on empty registry).
@@ -219,10 +217,7 @@ impl PeerManager {
     /// implementation.
     pub fn load_persisted(&mut self, persisted: Vec<PersistedPeer>) {
         for pp in persisted.into_iter() {
-            let config = PeerConfig {
-                debug_open_grants: true,
-                ..PeerConfig::default()
-            };
+            let config = PeerConfig::default();
 
             // Native + sqlite-feature: route through the sqlite-aware
             // create path when the persisted record names a DB file.
@@ -301,10 +296,7 @@ impl PeerManager {
     pub fn create_new_peer(&mut self, label: Option<String>) -> (String, [u8; 32]) {
         let keypair = entity_crypto::Keypair::generate();
         let seed = keypair.secret_key_bytes();
-        let config = PeerConfig {
-            debug_open_grants: true,
-            ..PeerConfig::default()
-        };
+        let config = PeerConfig::default();
         let peer_id = self
             .sdk
             .create_peer(keypair, config, self.make_connector())

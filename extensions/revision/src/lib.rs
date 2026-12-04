@@ -388,13 +388,38 @@ impl RevisionHandler {
             HandlerError::InvalidParams("invalid revision config entity data".into())
         })?;
 
-        if let Err(e) = engine::validate_revision_config(&config) {
+        if let Err(e) = engine::validate_revision_config_for(&config, &self.local_peer_id) {
             return Ok(error_result(e.status, &e.code, &e.message));
         }
 
-        let canonical = engine::canonicalize_prefix(&config.prefix);
         let abs_prefix = resolve_prefix(&config.prefix, &self.local_peer_id);
+        // V7 (H-2): one request, one address — a params `prefix` resolves to the
+        // same absolute path as `config.data.prefix`, else two peers could key
+        // one request on two configs.
+        if let Some(p) = params.prefix.as_deref() {
+            if !valid_config_prefix(p) || resolve_prefix(p, &self.local_peer_id) != abs_prefix {
+                return Ok(error_result(
+                    STATUS_BAD_REQUEST,
+                    "config/invalid-prefix",
+                    &format!(
+                        "params prefix {:?} does not resolve to config.data.prefix {:?} \
+                         (§4.4.17 V7)",
+                        p, config.prefix
+                    ),
+                ));
+            }
+        }
         let ph = prefix_hash(&abs_prefix);
+        // ⛔ REVISION §1: *"stored and hashed prefixes are always absolute."*
+        // A relative prefix is resolved here, at write, so the stored entity
+        // never carries one; the bytes are rewritten only when they must be.
+        let config_data = if config.prefix == abs_prefix {
+            config_data.clone()
+        } else {
+            engine::with_prefix(config_data, &abs_prefix).ok_or_else(|| {
+                HandlerError::InvalidParams("invalid revision config entity data".into())
+            })?
+        };
         let config_path = rev_config_path(&self.local_peer_id, &ph);
 
         // CAS guard
@@ -416,7 +441,7 @@ impl RevisionHandler {
             .map(|c| c.auto_version)
             .unwrap_or(false);
 
-        let config_entity = Entity::new("system/revision/config", config_data.clone())
+        let config_entity = Entity::new("system/revision/config", config_data)
             .map_err(|e| HandlerError::Internal(e.to_string()))?;
         let config_hash = self
             .content_store
@@ -424,13 +449,18 @@ impl RevisionHandler {
             .map_err(|e| HandlerError::Internal(e.to_string()))?;
 
         let emit_ctx = build_handler_emit_ctx(ctx);
-        let tracking_path = engine::tracking_config_path(&self.local_peer_id, &canonical);
+        // H-5 rule 1: a foreign prefix is tracked and versioned where it points,
+        // so every config has a tracking-config, keyed by its absolute prefix.
+        let tracking_path = Some(engine::tracking_config_path_for(
+            &self.local_peer_id,
+            &config.prefix,
+        ));
         let mut tracking_action: Option<String> = None;
 
         // §6.1 ordering: enable tracking-config FIRST when enabling auto-version
         let enabling = config.auto_version && !was_auto_version;
-        if enabling {
-            let tc = engine::build_tracking_config_entity(&canonical, true)
+        if let (true, Some(tracking_path)) = (enabling, tracking_path.as_deref()) {
+            let tc = engine::tracking_config_entity_for(&config.prefix, &self.local_peer_id, true)
                 .ok_or_else(|| HandlerError::Internal("failed to build tracking-config".into()))?;
             let tc_hash = self
                 .content_store
@@ -438,7 +468,7 @@ impl RevisionHandler {
                 .map_err(|e| HandlerError::Internal(e.to_string()))?;
             let tc_cascade =
                 self.location_index
-                    .set_with_context(&tracking_path, tc_hash, emit_ctx.clone());
+                    .set_with_context(tracking_path, tc_hash, emit_ctx.clone());
             if !tc_cascade.binding_committed {
                 return Ok(error_result(
                     STATUS_INTERNAL_ERROR,
@@ -469,10 +499,20 @@ impl RevisionHandler {
         }
 
         // §6.1 ordering: disable tracking-config AFTER config write
-        if !config.auto_version && was_auto_version {
+        if let (false, true, Some(tracking_path)) = (
+            config.auto_version,
+            was_auto_version,
+            tracking_path.as_deref(),
+        ) {
             let (_, _cascade) = self
                 .location_index
-                .remove_with_context(&tracking_path, emit_ctx);
+                .remove_with_context(tracking_path, emit_ctx.clone());
+            engine::remove_legacy_tracking_config(
+                self.location_index.as_ref(),
+                &self.local_peer_id,
+                &config.prefix,
+                &emit_ctx,
+            );
             tracking_action = Some("deleted".into());
         }
 
@@ -480,7 +520,9 @@ impl RevisionHandler {
             &config_path,
             Some(config_hash),
             previous_hash,
-            tracking_action.as_ref().map(|_| tracking_path.as_str()),
+            tracking_path
+                .as_deref()
+                .filter(|_| tracking_action.is_some()),
             tracking_action.as_deref(),
         )?))
     }
@@ -490,13 +532,27 @@ impl RevisionHandler {
         ctx: &HandlerContext,
         params: &ConfigParams,
     ) -> Result<HandlerResult, HandlerError> {
-        // To find the config path, we need to resolve the prefix from the
-        // config entity stored at the old path. Since config_delete needs
-        // the prefix to compute ph, we use the name parameter to look up
-        // the config first. Under the new scheme the caller must provide
-        // the prefix in the config data or we derive from the stored entity.
-        // For now, resolve via the name param treated as a prefix.
-        let abs_prefix = resolve_prefix(&params.name, &self.local_peer_id);
+        // ⛔ H-2: the address is the request's `prefix`, never `name` (a label).
+        // D1, then D2 on the prefix resolved to absolute (§3.1 `prefix_hash`).
+        let prefix = match params.prefix.as_deref() {
+            Some(p) if valid_config_prefix(p) => p,
+            Some(p) => {
+                return Ok(error_result(
+                    STATUS_BAD_REQUEST,
+                    "config/invalid-prefix",
+                    &format!("prefix {:?} is not a valid path (§4.4.17 D1)", p),
+                ))
+            }
+            None => {
+                return Ok(error_result(
+                    STATUS_BAD_REQUEST,
+                    "config/invalid-prefix",
+                    "delete requires `prefix`: the address is the prefix, `name` is a label \
+                     (§4.4.17 D1)",
+                ))
+            }
+        };
+        let abs_prefix = resolve_prefix(prefix, &self.local_peer_id);
         let ph = prefix_hash(&abs_prefix);
         let config_path = rev_config_path(&self.local_peer_id, &ph);
 
@@ -507,7 +563,10 @@ impl RevisionHandler {
                 return Ok(error_result(
                     STATUS_NOT_FOUND,
                     "config/not-found",
-                    &format!("no config at name {:?}", params.name),
+                    &format!(
+                        "no config at prefix {:?} (label {:?}; §4.4.17 D2)",
+                        prefix, params.name
+                    ),
                 ))
             }
         };
@@ -542,10 +601,17 @@ impl RevisionHandler {
 
         // Delete tracking-config if was auto-versioned
         if was_auto_version {
-            if let Some(ref prev) = prev_config {
-                let canonical = engine::canonicalize_prefix(&prev.prefix);
-                let tp = engine::tracking_config_path(&self.local_peer_id, &canonical);
-                let (_, _cascade) = self.location_index.remove_with_context(&tp, emit_ctx);
+            if let Some(prev) = prev_config.as_ref() {
+                let tp = engine::tracking_config_path_for(&self.local_peer_id, &prev.prefix);
+                let (_, _cascade) = self
+                    .location_index
+                    .remove_with_context(&tp, emit_ctx.clone());
+                engine::remove_legacy_tracking_config(
+                    self.location_index.as_ref(),
+                    &self.local_peer_id,
+                    &prev.prefix,
+                    &emit_ctx,
+                );
                 tracking_path_out = Some(tp);
                 tracking_action = Some("deleted".into());
             }
@@ -887,10 +953,25 @@ fn validate_merge_pattern_for_write(data: &[u8]) -> Option<String> {
 }
 
 struct ConfigParams {
+    /// A label (§4.4.17 H-2): it addresses nothing.
     name: String,
     action: String,
+    /// The address (H-2): `system/tree/path`, required on `delete` (D1), and on
+    /// `set`, if present, the same absolute path as `config.data.prefix` (V7).
+    /// A present value of the wrong CBOR type is carried as `Some("")`, which
+    /// D1 and V7 both refuse — never read as absent.
+    prefix: Option<String>,
     config_data: Option<Vec<u8>>,
     expected_hash: Option<Hash>,
+}
+
+/// §4.4.17 D1 (and V1 as amended): a config prefix is a valid path — non-empty,
+/// no `./`/`../`, no empty segment, no control character (§1.4). It is resolved
+/// to absolute only after this holds. `"/"` is valid: it is the universal prefix.
+fn valid_config_prefix(prefix: &str) -> bool {
+    !prefix.is_empty()
+        && entity_entity::EntityUri::validate_path_input(prefix).is_ok()
+        && entity_entity::path_rules_hold(prefix)
 }
 
 fn decode_config_params(data: &[u8]) -> Result<ConfigParams, HandlerError> {
@@ -902,6 +983,7 @@ fn decode_config_params(data: &[u8]) -> Result<ConfigParams, HandlerError> {
 
     let mut name = None;
     let mut action = None;
+    let mut prefix = None;
     let mut config_data = None;
     let mut expected_hash = None;
 
@@ -909,6 +991,7 @@ fn decode_config_params(data: &[u8]) -> Result<ConfigParams, HandlerError> {
         match k.as_text() {
             Some("name") => name = v.as_text().map(|s| s.to_string()),
             Some("action") => action = v.as_text().map(|s| s.to_string()),
+            Some("prefix") => prefix = Some(v.as_text().unwrap_or("").to_string()),
             Some("config") => {
                 if !v.is_null() {
                     let mut buf = Vec::new();
@@ -943,6 +1026,7 @@ fn decode_config_params(data: &[u8]) -> Result<ConfigParams, HandlerError> {
     Ok(ConfigParams {
         name,
         action,
+        prefix,
         config_data,
         expected_hash,
     })
@@ -4384,13 +4468,12 @@ fn push_status_result(status: &str, versions: usize) -> HandlerResult {
 
 /// Qualify a bare prefix for tree data operations. Idempotent — already-qualified
 /// prefixes are not double-qualified.
+/// The tree prefix a revision prefix names: resolved to absolute, in whatever
+/// namespace it names (H-5). Was `/{local}/` + anything not already
+/// `/{local}/`-qualified, which made `"/"` into `/{local}//` and a foreign
+/// `/{X}/d/` into `/{local}//{X}/d/` — so a `commit` over either listed nothing.
 fn qualify_tree_prefix(prefix: &str, local_peer_id: &str) -> String {
-    let pid_slash = format!("/{}/", local_peer_id);
-    if prefix.starts_with(&pid_slash) {
-        prefix.to_string()
-    } else {
-        format!("/{}/{}", local_peer_id, prefix)
-    }
+    entity_tree::root_tracker::absolute_prefix(prefix, local_peer_id)
 }
 
 /// Compute snapshot bindings from the tree for a given prefix.
@@ -6151,6 +6234,205 @@ mod tests {
         } else {
             panic!("versions not an array");
         }
+    }
+
+    fn config_params(name: &str, action: &str, prefix: Option<&str>) -> Entity {
+        let mut fields = vec![
+            (entity_ecf::text("action"), entity_ecf::text(action)),
+            (entity_ecf::text("name"), entity_ecf::text(name)),
+        ];
+        if let Some(p) = prefix {
+            fields.push((
+                entity_ecf::text("config"),
+                entity_ecf::Value::Map(vec![
+                    (entity_ecf::text("auto_version"), entity_ecf::bool_val(true)),
+                    (entity_ecf::text("prefix"), entity_ecf::text(p)),
+                ]),
+            ));
+        }
+        Entity::new(
+            "system/revision/config-params",
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(fields)),
+        )
+        .unwrap()
+    }
+
+    /// K-19, the write half. REVISION §1: *"stored and hashed prefixes are
+    /// always absolute."* A relative prefix is resolved at `set`, and both
+    /// spellings of one prefix land on one config path and one tracking-config.
+    #[tokio::test]
+    async fn config_set_stores_the_prefix_absolute_and_both_spellings_are_one_config() {
+        let peer = test_peer_id();
+        let absolute = format!("/{}/project/", peer);
+        let mut seen = Vec::new();
+        for spelling in ["project/", absolute.as_str()] {
+            let (store, li) = make_stores();
+            let handler = make_handler(store.clone(), li.clone());
+            let r = handler
+                .handle(&make_ctx(
+                    "config",
+                    config_params("p", "set", Some(spelling)),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(r.status, 200, "{spelling}");
+
+            let cfg_path = rev_config_path(&peer, &test_ph(spelling));
+            let stored = store
+                .get(&li.get(&cfg_path).expect("config bound"))
+                .unwrap();
+            let cfg = engine::decode_revision_config(&stored.data).unwrap();
+            assert_eq!(cfg.prefix, absolute, "stored absolute, from {spelling:?}");
+
+            let tracking = engine::tracking_config_path_for(&peer, "project/");
+            assert!(li.get(&tracking).is_some(), "tracking-config at {tracking}");
+            seen.push(cfg_path);
+        }
+        assert_eq!(seen[0], seen[1]);
+    }
+
+    /// The §6.1 required excludes judge the prefix as this peer resolves it.
+    /// `/{peer}/` used to canonicalize to `{peer}`, encompass no engine path,
+    /// and be accepted with no excludes at all, through the handler.
+    #[tokio::test]
+    async fn config_set_holds_a_peer_qualified_prefix_to_the_required_excludes() {
+        let (store, li) = make_stores();
+        let handler = make_handler(store, li);
+        let whole = format!("/{}/", test_peer_id());
+        let r = handler
+            .handle(&make_ctx("config", config_params("p", "set", Some(&whole))))
+            .await
+            .unwrap();
+        assert_eq!(r.status, STATUS_BAD_REQUEST);
+        let err: ciborium::Value = ciborium::from_reader(r.result.data.as_slice()).unwrap();
+        let code = err
+            .as_map()
+            .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("code")))
+            .and_then(|(_, v)| v.as_text().map(String::from));
+        assert_eq!(code.as_deref(), Some("config/missing-required-exclude"));
+    }
+
+    /// `config-params` with H-2's `prefix` member beside a label `name`.
+    fn config_params_at(
+        name: &str,
+        action: &str,
+        cfg_prefix: Option<&str>,
+        params_prefix: Option<&str>,
+    ) -> Entity {
+        let base = config_params(name, action, cfg_prefix);
+        let mut v: ciborium::Value = ciborium::from_reader(base.data.as_slice()).unwrap();
+        if let (Some(p), ciborium::Value::Map(m)) = (params_prefix, &mut v) {
+            m.push((entity_ecf::text("prefix"), entity_ecf::text(p)));
+        }
+        Entity::new("system/revision/config-params", entity_ecf::to_ecf(&v)).unwrap()
+    }
+
+    fn error_code(r: &HandlerResult) -> Option<String> {
+        let err: ciborium::Value = ciborium::from_reader(r.result.data.as_slice()).ok()?;
+        err.as_map()?
+            .iter()
+            .find(|(k, _)| k.as_text() == Some("code"))
+            .and_then(|(_, v)| v.as_text().map(String::from))
+    }
+
+    /// `REV-CONFIG-ROUNDTRIP` (REVISION 3.17 DRAFT 3 H-2): set and delete one
+    /// prefix through the handler, **by `prefix`, under a label `name` that is
+    /// not the prefix** — the §4.4.17 example that could not round-trip. Re-taken
+    /// from the K-18 row that passed the prefix as `name`; that spelling is now
+    /// refused (D1), which is the half that proves `name` addresses nothing.
+    #[tokio::test]
+    async fn config_set_then_delete_by_prefix_under_a_label_round_trips() {
+        let (store, li) = make_stores();
+        let handler = make_handler(store.clone(), li.clone());
+        let peer = test_peer_id();
+
+        let r = handler
+            .handle(&make_ctx(
+                "config",
+                config_params("my-project", "set", Some("project/")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status, 200);
+        let cfg_path = rev_config_path(&peer, &test_ph("project/"));
+        let tracking = engine::tracking_config_path_for(&peer, "project/");
+        assert!(li.get(&cfg_path).is_some() && li.get(&tracking).is_some());
+
+        // D1: no `prefix` — and `name` is not read in its place, even when it
+        // spells the prefix.
+        for name in ["my-project", "project/"] {
+            let r = handler
+                .handle(&make_ctx("config", config_params(name, "delete", None)))
+                .await
+                .unwrap();
+            assert_eq!(
+                (r.status, error_code(&r).as_deref()),
+                (STATUS_BAD_REQUEST, Some("config/invalid-prefix")),
+                "a delete with no prefix, name {name:?}"
+            );
+            assert!(li.get(&cfg_path).is_some(), "nothing unbound by {name:?}");
+        }
+
+        let r = handler
+            .handle(&make_ctx(
+                "config",
+                config_params_at("my-project", "delete", None, Some("project/")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status, 200);
+        assert!(li.get(&cfg_path).is_none(), "config unbound");
+        assert!(li.get(&tracking).is_none(), "tracking-config unbound");
+
+        // D2: the second delete finds nothing.
+        let r = handler
+            .handle(&make_ctx(
+                "config",
+                config_params_at("my-project", "delete", None, Some("project/")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            (r.status, error_code(&r).as_deref()),
+            (STATUS_NOT_FOUND, Some("config/not-found"))
+        );
+    }
+
+    /// H-2 V7: a `set`'s params `prefix` must resolve to the same absolute path
+    /// as `config.data.prefix`. The peer-relative and absolute spellings of one
+    /// prefix agree (control); a different prefix is refused and writes nothing.
+    #[tokio::test]
+    async fn config_set_params_prefix_must_name_the_configs_own_prefix() {
+        let (store, li) = make_stores();
+        let handler = make_handler(store.clone(), li.clone());
+        let peer = test_peer_id();
+        let absolute = format!("/{peer}/project/");
+
+        let r = handler
+            .handle(&make_ctx(
+                "config",
+                config_params_at("p", "set", Some("project/"), Some(&absolute)),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status, 200, "one prefix, two spellings");
+
+        let r = handler
+            .handle(&make_ctx(
+                "config",
+                config_params_at("p", "set", Some("other/"), Some("project/")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            (r.status, error_code(&r).as_deref()),
+            (STATUS_BAD_REQUEST, Some("config/invalid-prefix"))
+        );
+        assert!(
+            li.get(&rev_config_path(&peer, &test_ph("other/")))
+                .is_none(),
+            "a V7 refusal writes nothing"
+        );
     }
 
     /// Checkout under auto_version:true with policy "deny" must reject.

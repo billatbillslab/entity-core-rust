@@ -94,12 +94,19 @@ fn every_wrapper_that_forwards_set_with_context_forwards_the_carrying_write() {
                 continue;
             }
             wrappers += 1;
-            if body.contains("fn set_with_context_carrying(")
-                || EXEMPT.iter().any(|(n, _)| *n == name)
-            {
+            if EXEMPT.iter().any(|(n, _)| *n == name) {
                 continue;
             }
-            missing.push(format!("{} ({})", name, f.display()));
+            // ⛔ Both carriers of the keep: the carrying write (merge) and
+            // `keep_before_bind` (a `tree:put`'s three bind roads, the put
+            // keeper). A wrapper forwarding one and not the other keeps on
+            // one road only — invisible, since every keeper row binds through
+            // the dispatcher directly.
+            for carrier in ["fn set_with_context_carrying(", "fn keep_before_bind("] {
+                if !body.contains(carrier) {
+                    missing.push(format!("{} lacks `{}` ({})", name, carrier, f.display()));
+                }
+            }
         }
     }
     // Floor: the dispatcher itself and the exempt fixture. A scan that finds

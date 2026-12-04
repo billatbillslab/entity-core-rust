@@ -948,6 +948,47 @@ proxy_method! {
 }
 
 // ---------------------------------------------------------------------------
+// Content-addressed store (L0, v13+) — NOT part of the L1 mirroring above.
+//
+// These three shadow `entity_sdk::StoreAccess`, not `PeerContext`, so they
+// have no entry in `REQUEST_VARIANT_NAMES` / `L1_WORKER_MIRRORED_SURFACE` and
+// the coverage check does not see them. They exist because the content store
+// they reach is INSIDE the worker: in Direct mode a consumer calls
+// `store().put_content(..)` in-process, and in worker mode there was no route
+// at all until v13 — every other verb on this wire is path-keyed.
+//
+// ⛔ A content put binds no path, so it fires no subscription and bumps no
+// generation. Nothing in the consumer's cache mirror changes; a consumer that
+// must observe the arrival names the hash from a tree entity it also writes.
+// ---------------------------------------------------------------------------
+
+proxy_method! {
+    /// Read a content-addressed entity from `peer_id`'s content store by
+    /// hash. `Ok(None)` = the store does not hold it (not an error).
+    fn content_get(peer_id: String, hash: WireHash) -> Option<WireEntity>
+        as ContentGet => ContentGet
+}
+
+proxy_method! {
+    /// Store a content-addressed entity with **no tree binding** in
+    /// `peer_id`'s content store. Returns its content hash. Idempotent —
+    /// the same bytes twice are stored once.
+    ///
+    /// ⛔ Content no binding reaches, directly or through hash references,
+    /// is eligible for collection once orphan GC lands. See
+    /// `entity_sdk::StoreAccess::put_content`, which this proxies.
+    fn content_put(peer_id: String, entity: WireEntity) -> WireHash
+        as ContentPut => ContentPut
+}
+
+proxy_method! {
+    /// Whether `peer_id`'s content store holds an entity for `hash`, without
+    /// materializing it.
+    fn content_has(peer_id: String, hash: WireHash) -> bool
+        as ContentHas => ContentHas
+}
+
+// ---------------------------------------------------------------------------
 // Hand-rolled methods — don't fit the proxy_method! shape.
 // ---------------------------------------------------------------------------
 

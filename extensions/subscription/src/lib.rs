@@ -523,7 +523,7 @@ impl SubscriptionHandler {
             }
         };
         self.location_index.set(&sub_path, hash);
-        generation.bound();
+        generation.settle(self.location_index.as_ref(), self.content_store.as_ref());
 
         // Register in engine
         self.engine.register(sub_data);
@@ -769,7 +769,7 @@ impl SubscriptionHandler {
             }
         };
         self.location_index.set(&sub_path, hash);
-        generation.bound();
+        generation.settle(self.location_index.as_ref(), self.content_store.as_ref());
 
         // Re-register in engine
         self.engine.register(sub_data);

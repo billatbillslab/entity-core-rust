@@ -7461,8 +7461,8 @@ its store. Not a spec ambiguity; recorded so the difference is not rediscovered 
 ## `A-R38-3` — does a `tree:put` arrival keep its carried entitled signatures?
 
 **Spec:** identity repair set §7.3 (R-5: a remote `system/tree:put` of an identity-context attestation is an arrival); post-`0.8.3.30` C §2 item 3 (*"carrying persists nothing"*, for `put`); companion items 22 and 34 (the keeper, stated for sync).
-**Status:** found 2026-11-05 building R-5; **routed**, same packet §4.
+**Status:** found 2026-11-05 building R-5; **routed**, same packet §4. **RULED *keep*** 2026-11-06 (arch `ROUTING-2026-11-06-a-entity-core-go-entity-core-keystone-the-core-fold-is-in-0-8-3-31-and-eighteen-extensions-every-reading-is-ruled-and-identity-s-revision-has-its-index` §3: A-G-05j-2 = A-K45-4 = A-R38-3 = SA-PY-118; text owed to IDENTITY's revision, repair set §8.1). **Built** in the T8 cut: `TreeHandler::handle_put` runs `LocationIndex::keep_before_bind` on all three bind roads; rows `a_put_runs_the_keepers_before_it_binds_on_every_road` (`core/tree`) and `a_put_of_a_k_of_n_cert_keeps_its_carried_entitled_signatures` (`extensions/identity`).
 
 **Ambiguity.** A merge keeps each statement's entitled carried signatures before it binds, then judges. A `put` keeps nothing it carries. If a `put` is an arrival and judged the same way, a K-of-N cert put with its signatures only carried is always unbound. A merge of the same bytes and carriage keeps it.
 
-**Interim choice.** `put` keeps nothing. It is judged over what is already kept (`TreeHandler::handle_put` → `merge_committed`; row `a_put_that_binds_runs_its_arrival_passes_once`).
+**Interim choice (superseded by the ruling).** `put` kept nothing and was judged over what was already kept.

@@ -10,7 +10,7 @@ use entity_attestation::AttestationData;
 use entity_entity::Entity;
 use entity_handler::{
     HandlerContext, HandlerError, HandlerResult, STATUS_BAD_REQUEST, STATUS_FORBIDDEN,
-    STATUS_NOT_FOUND,
+    STATUS_INTERNAL_ERROR, STATUS_NOT_FOUND,
 };
 use entity_hash::Hash;
 use entity_quorum::path_quorum;
@@ -161,14 +161,16 @@ impl IdentityHandler {
         // handler-name axis of that; S-15 fences the authority axis, which is
         // the one that was always the problem.
         //
-        // ⚠ **RULES 2 AND 3 ARE NOT BUILT HERE AND THAT IS ARCH'S OPEN ITEM**,
-        // not an omission: revision 14's S-15 says *"`identity:configure`'s
-        // `controller_grants`: **rule 1 only**. Whether rules 2–3 reach the
-        // extension mints is arch §3's open item."* go built rule 1 only, for
-        // the same reason. **If arch rules that they do, this cap gains the
-        // caller's `expires_at` and `parent`** — and a ceremony re-run would
-        // then have to re-mint, which is why it is worth a ruling rather than a
-        // guess.
+        // ⛔ **RULES 2 AND 3 REACH THIS MINT THROUGH THE RECORD** (IDENTITY
+        // repair set §7.6, ruled 2026-11-07, arch `ROUTING-2026-11-07-b` Q1).
+        // `peer_config` is the stored authority: at a caller's request it
+        // records `minted_under` and an `expires_at` no later than the
+        // presented capability's; the controller cap carries NEITHER `parent`
+        // nor `minted_under` (either is refused at its presentation) and
+        // expires no later than the record; and every mint that reads the
+        // record checks its link (`apply_cap_effects`). The bound sits here, at
+        // §6.0a phase 3 — after phase 1's `404 quorum_not_found`, which is the
+        // text's order.
         if let Some(presented) = ctx.principal_capability.as_ref() {
             let probe = entity_capability::CapabilityToken {
                 minted_under: None,
@@ -184,7 +186,14 @@ impl IdentityHandler {
                 not_before: None,
                 delegation_caveats: None,
             };
-            if !entity_capability::is_attenuated(&probe, presented, &self.local_peer_id) {
+            // §5.5a surface 4 (X-12): this peer's frame against the granter's.
+            if !entity_capability::mint_within_presented(
+                &probe,
+                presented,
+                &self.local_peer_id,
+                &self.identity_hash,
+                |h| ctx.included.get(h),
+            ) {
                 return Ok(error(
                     STATUS_FORBIDDEN,
                     "scope_exceeds_authority",
@@ -195,6 +204,36 @@ impl IdentityHandler {
                 ));
             }
         }
+
+        // §7.6 rule 1 and §6.0f: a caller's `configure` records the link; the
+        // peer's own act records neither; and a dispatch with neither a
+        // principal nor the peer's own authority is refused, never silently
+        // treated as the peer's (S-15's last paragraph, as at capability
+        // `configure`).
+        let (record_expires_at, record_minted_under) = match ctx.principal_capability.as_ref() {
+            Some(presented) => match ctx.capability_hash {
+                Some(h) => (presented.expires_at, Some(h)),
+                None => {
+                    return Ok(error(
+                        STATUS_FORBIDDEN,
+                        "capability_denied",
+                        "IDENTITY repair set §7.6 rule 1: a `configure` at a caller's request \
+                         records the presented capability as `peer_config.minted_under`, and \
+                         this dispatch names none",
+                    ))
+                }
+            },
+            None if ctx.peer_root => (None, None),
+            None => {
+                return Ok(error(
+                    STATUS_FORBIDDEN,
+                    "capability_denied",
+                    "S-15: a `configure` at a caller's request is bounded by the caller's \
+                     presented capability, and this dispatch carries no principal and is not \
+                     the peer's own act (§6.0f)",
+                ))
+            }
+        };
 
         // ---------- Phase 4: issue_local_caps ----------
         // EXTENSION-IDENTITY v3.7 (A.4): MUST issue one local-peer→
@@ -212,8 +251,12 @@ impl IdentityHandler {
             if !seen_controllers.insert(cert.attested) {
                 continue;
             }
-            match self.issue_peer_to_controller_cap(&cert.attested, &controller_grants, ctx.author)
-            {
+            match self.issue_peer_to_controller_cap(
+                &cert.attested,
+                &controller_grants,
+                ctx.author,
+                record_expires_at,
+            ) {
                 Ok(h) => issued.push(h),
                 Err(e) => {
                     return Ok(error(STATUS_BAD_REQUEST, "invalid_request", &e));
@@ -226,16 +269,68 @@ impl IdentityHandler {
             trusts_quorum,
             controller_grants: controller_grants.clone(),
             bindings: bindings.clone(),
+            expires_at: record_expires_at,
+            minted_under: record_minted_under,
         };
         let pc_entity = match pc.to_entity() {
             Ok(e) => e,
             Err(e) => return Ok(error(STATUS_BAD_REQUEST, "invalid_request", &e.to_string())),
         };
         let pc_hash = pc_entity.content_hash;
-        if let Err(e) = self.content_store.put(pc_entity) {
+        if let Err(e) = self.content_store.put(pc_entity.clone()) {
             return Ok(error(STATUS_BAD_REQUEST, "invalid_request", &e.to_string()));
         }
+        // ⛔ **Retain, keep, bind, release** for the record's link (§7.6 rule 3
+        // reads `minted_under` from DURABLE state, so the caller's chain is
+        // kept under the record's retention): the binding's removal or
+        // replacement ends it at the commit. The peer's own record keeps none.
+        let generation = match record_minted_under {
+            Some(leaf) => {
+                let chain = match entity_protocol::collect_authority_chain(&leaf, |h| {
+                    ctx.included
+                        .get(h)
+                        .cloned()
+                        .or_else(|| self.content_store.get(h))
+                }) {
+                    Ok(c) => c.into_iter().map(|(e, _)| e).collect::<Vec<_>>(),
+                    Err(e) => {
+                        return Ok(error(
+                            STATUS_FORBIDDEN,
+                            "capability_denied",
+                            &format!(
+                                "the presented capability's chain does not resolve, so \
+                                 peer_config cannot record it (§7.6 rule 1): {e:?}"
+                            ),
+                        ))
+                    }
+                };
+                let g = self
+                    .retentions
+                    .begin_bound(&expected, &pc_entity.content_hash.to_string());
+                if let Err(entity_handler::KeepRefusal::Internal(e)) = entity_handler::keep_chain(
+                    &chain,
+                    &ctx.included,
+                    g.effect(),
+                    self.content_store.as_ref(),
+                    self.location_index.as_ref(),
+                    &self.retentions,
+                ) {
+                    g.abandon(self.location_index.as_ref(), self.content_store.as_ref());
+                    return Ok(error(
+                        STATUS_INTERNAL_ERROR,
+                        "internal_error",
+                        &format!("keep peer_config's chain: {e}"),
+                    ));
+                }
+                Some(g)
+            }
+            None => None,
+        };
         self.location_index.set(&expected, pc_hash);
+        match generation {
+            Some(g) => g.settle(self.location_index.as_ref(), self.content_store.as_ref()),
+            None => self.retentions.settle_bound(&expected, Some(&pc_entity)),
+        }
 
         Ok(configure_result(&expected, &issued))
     }

@@ -215,6 +215,17 @@ pub fn ingest_envelope_signatures_scoped(
         if root_content_hash == Some(sig.target) {
             continue;
         }
+        // ⛔ **A caller keeps only signatures it relies on** (`POST-0.8.3.31-A`
+        // DRAFT 2 §2.4, the §6.5 sentence). What a solicited response hands
+        // this peer as EVIDENCE for something it holds is a capability's
+        // GRANTER signature over that capability: the connection capability
+        // at connect, a capability minted in an EXECUTE_RESPONSE. A
+        // signature by anyone else, or over anything else, is consumed and
+        // not kept — this kept every verifying signature by any signer over
+        // any held target (arch's audit, X-2).
+        if !is_a_carried_capabilitys_granter_signature(&sig, included) {
+            continue;
+        }
         let Some(identity) = content_store
             .get(&sig.signer)
             .or_else(|| included.get(&sig.signer).cloned())
@@ -236,6 +247,20 @@ pub fn ingest_envelope_signatures_scoped(
     Ok(count)
 }
 
+/// `sig` is the granter's signature over a capability token `included`
+/// carries — a single-sig granter whose identity hash is `sig.signer`.
+fn is_a_carried_capabilitys_granter_signature(
+    sig: &SignatureData,
+    included: &BTreeMap<Hash, Entity>,
+) -> bool {
+    included
+        .get(&sig.target)
+        .filter(|e| e.entity_type == entity_types::TYPE_CAP_TOKEN)
+        .and_then(|e| entity_capability::CapabilityToken::from_entity(e).ok())
+        .and_then(|token| token.granter.as_single().copied())
+        .is_some_and(|granter| granter == sig.signer)
+}
+
 #[cfg(test)]
 mod tests {
     //! A solicited envelope's signatures are the caller's to keep (post-
@@ -255,12 +280,36 @@ mod tests {
         target: Entity,
     }
 
+    /// ⚠ Re-taken under X-2's §6.5 sentence, not ported: the target is a
+    /// CAPABILITY granted by the signer (seed 42), carried with its
+    /// signature — the evidence a solicited response hands its holder. These
+    /// rows kept a signature over any held entity before.
     fn f() -> F {
+        f_granted_by(
+            Keypair::from_seed([42u8; 32])
+                .peer_entity()
+                .unwrap()
+                .content_hash,
+        )
+    }
+
+    fn f_granted_by(granter: Hash) -> F {
+        let token = entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: vec![],
+            granter: entity_capability::Granter::Single(granter),
+            grantee: Hash::compute("test", b"holder"),
+            parent: None,
+            created_at: 1,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+        };
         F {
             cs: Arc::new(MemoryContentStore::new()),
             li: Arc::new(MemoryLocationIndex::new()),
             r: Retentions::new(),
-            target: Entity::new("test/held", entity_ecf::to_ecf(&entity_ecf::text("T"))).unwrap(),
+            target: token.to_entity().unwrap(),
         }
     }
 
@@ -303,11 +352,11 @@ mod tests {
         f.hold_by_binding();
         let kp = Keypair::from_seed([42u8; 32]);
         let (sig, id) = signed(&kp, f.target.content_hash);
-        assert_eq!(f.ingest(None, &carried(&[&sig, &id])), 1);
+        assert_eq!(f.ingest(None, &carried(&[&sig, &id, &f.target])), 1);
         let path = invariant_signature_path(kp.peer_id().as_str(), &f.target.content_hash);
         assert_eq!(f.li.get(&path), Some(sig.content_hash));
         // Idempotent: a verifying signature is already there.
-        assert_eq!(f.ingest(None, &carried(&[&sig, &id])), 0);
+        assert_eq!(f.ingest(None, &carried(&[&sig, &id, &f.target])), 0);
     }
 
     #[test]
@@ -317,12 +366,12 @@ mod tests {
         let (sig, id) = signed(&kp, f.target.content_hash);
         // In the content store only: not held (C item 3c).
         f.cs.put(f.target.clone()).unwrap();
-        assert_eq!(f.ingest(None, &carried(&[&sig, &id])), 0);
+        assert_eq!(f.ingest(None, &carried(&[&sig, &id, &f.target])), 0);
         let path = invariant_signature_path(kp.peer_id().as_str(), &f.target.content_hash);
         assert!(f.li.get(&path).is_none());
         // Retained by a declared effect → held → kept.
         f.r.retain("connection/held:x", f.target.content_hash);
-        assert_eq!(f.ingest(None, &carried(&[&sig, &id])), 1);
+        assert_eq!(f.ingest(None, &carried(&[&sig, &id, &f.target])), 1);
     }
 
     /// v7.67 Phase 2: an Ed448 signer's 57-byte key derives a SHA-256-form
@@ -330,10 +379,10 @@ mod tests {
     /// `collect_chain_bundle` queries.
     #[test]
     fn an_ed448_signer_is_kept_at_its_canonical_sha256_form_pointer() {
-        let f = f();
-        f.hold_by_binding();
         let kp = Ed448Keypair::from_seed(&[7u8; 57]).unwrap();
         let id = kp.peer_entity().unwrap();
+        let f = f_granted_by(id.content_hash);
+        f.hold_by_binding();
         let t = f.target.content_hash;
         let sig = SignatureData {
             target: t,
@@ -342,7 +391,7 @@ mod tests {
         }
         .to_entity()
         .unwrap();
-        assert_eq!(f.ingest(None, &carried(&[&sig, &id])), 1);
+        assert_eq!(f.ingest(None, &carried(&[&sig, &id, &f.target])), 1);
         assert!(f
             .li
             .get(&invariant_signature_path(kp.peer_id().as_str(), &t))
@@ -364,11 +413,45 @@ mod tests {
         }
         .to_entity()
         .unwrap();
-        assert_eq!(f.ingest(None, &carried(&[&forged, &id])), 0);
+        // Carries the capability, so the refusal is the bytes', not the filter's.
+        assert_eq!(f.ingest(None, &carried(&[&forged, &id, &f.target])), 0);
         assert!(f
             .li
             .get(&invariant_signature_path(kp.peer_id().as_str(), &t))
             .is_none());
+    }
+
+    /// ⛔ **A caller keeps only signatures it relies on** (`POST-0.8.3.31-A`
+    /// DRAFT 2, the §6.5 sentence): a third party's verifying signature over
+    /// a HELD capability, and the granter's own signature over a held
+    /// NON-capability, are both consumed and not kept. Before this cut both
+    /// were kept — any signer, any held target.
+    #[test]
+    fn only_a_carried_capabilitys_granter_signature_is_kept() {
+        let f = f();
+        f.hold_by_binding();
+        let stranger = Keypair::from_seed([44u8; 32]);
+        let (sig, id) = signed(&stranger, f.target.content_hash);
+        assert_eq!(
+            f.ingest(None, &carried(&[&sig, &id, &f.target])),
+            0,
+            "not the granter"
+        );
+
+        let held = Entity::new("test/held", entity_ecf::to_ecf(&entity_ecf::text("T"))).unwrap();
+        f.cs.put(held.clone()).unwrap();
+        f.li.set("/x/app/other", held.content_hash);
+        let granter = Keypair::from_seed([42u8; 32]);
+        let (sig, id) = signed(&granter, held.content_hash);
+        assert_eq!(
+            f.ingest(None, &carried(&[&sig, &id, &held])),
+            0,
+            "not a capability"
+        );
+
+        // Control: the granter's signature over the carried capability is kept.
+        let (sig, id) = signed(&granter, f.target.content_hash);
+        assert_eq!(f.ingest(None, &carried(&[&sig, &id, &f.target])), 1);
     }
 
     #[test]

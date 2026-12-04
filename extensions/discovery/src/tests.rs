@@ -409,6 +409,133 @@ mod handler_tests {
         assert_eq!(peers, vec![None, Some("z6MkPeerA".to_string())]);
     }
 
+    /// A backend whose observation list the row changes between scans.
+    struct SwitchBackend {
+        observations: std::sync::Mutex<Vec<Observation>>,
+    }
+
+    #[async_trait::async_trait]
+    impl DiscoveryBackend for SwitchBackend {
+        fn name(&self) -> &str {
+            "mock"
+        }
+        async fn scan(&self, _filter: Option<Value>) -> Result<Vec<Observation>, DiscoveryError> {
+            Ok(self.observations.lock().unwrap().clone())
+        }
+        async fn announce(&self, _p: &AnnounceParams) -> Result<(), DiscoveryError> {
+            Ok(())
+        }
+        async fn announce_stop(&self, _p: &str) -> Result<(), DiscoveryError> {
+            Ok(())
+        }
+    }
+
+    fn switch(observations: Vec<Observation>) -> Arc<SwitchBackend> {
+        Arc::new(SwitchBackend {
+            observations: std::sync::Mutex::new(observations),
+        })
+    }
+
+    /// ⛔ **Class 5 (go 11-06-b §3 row 5; DISCOVERY §3.0, §3.0.1): 100
+    /// sightings of one service, `observed_at` advancing → ONE binding.** The
+    /// candidate's path was its content hash, which includes `observed_at`, so
+    /// every re-scan bound a new path, unbounded and reachable by any LAN
+    /// neighbour without authentication.
+    #[tokio::test]
+    async fn class5_a_re_observed_service_is_one_binding() {
+        let (cs, li) = stores();
+        let handler = DiscoveryHandler::new(
+            cs.clone(),
+            li.clone(),
+            PEER.into(),
+            vec![switch(vec![obs("svc-a", Some("z6MkPeerA"))]) as Arc<dyn DiscoveryBackend>],
+        );
+        for _ in 0..100 {
+            let r = handler.handle(&scan_ctx("mock")).await.unwrap();
+            assert_eq!(r.status, entity_handler::STATUS_OK);
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        assert_eq!(li.list(&candidate_prefix(PEER, "mock")).len(), 1);
+    }
+
+    /// The same service observed with a CHANGED endpoint replaces the binding
+    /// at the same path — the newest observation, still one binding.
+    #[tokio::test]
+    async fn class5_a_changed_observation_replaces_in_place() {
+        let (cs, li) = stores();
+        let backend = switch(vec![obs("svc-a", None)]);
+        let handler = DiscoveryHandler::new(
+            cs.clone(),
+            li.clone(),
+            PEER.into(),
+            vec![backend.clone() as Arc<dyn DiscoveryBackend>],
+        );
+        handler.handle(&scan_ctx("mock")).await.unwrap();
+        *backend.observations.lock().unwrap() = vec![Observation {
+            endpoint_hint: text("moved"),
+            ..obs("svc-a", None)
+        }];
+        handler.handle(&scan_ctx("mock")).await.unwrap();
+        let entries = li.list(&candidate_prefix(PEER, "mock"));
+        assert_eq!(entries.len(), 1);
+        let bound = cs.get(&li.get(&entries[0].path).unwrap()).unwrap();
+        assert_eq!(
+            CandidateData::from_entity(&bound).unwrap().endpoint_hint,
+            text("moved")
+        );
+    }
+
+    /// §3.1's per-SESSION ceiling: distinct services across scans never hold
+    /// more than `scan_ceiling` live bindings; a new one at the ceiling is not
+    /// written.
+    #[tokio::test]
+    async fn class5_the_session_ceiling_bounds_the_watchable_prefix() {
+        let (cs, li) = stores();
+        let backend = switch(vec![]);
+        let handler = DiscoveryHandler::new(
+            cs.clone(),
+            li.clone(),
+            PEER.into(),
+            vec![backend.clone() as Arc<dyn DiscoveryBackend>],
+        )
+        .with_scan_ceiling(3);
+        for i in 0..10 {
+            *backend.observations.lock().unwrap() = vec![obs(&format!("svc-{i}"), None)];
+            handler.handle(&scan_ctx("mock")).await.unwrap();
+        }
+        assert_eq!(li.list(&candidate_prefix(PEER, "mock")).len(), 3);
+    }
+
+    /// §3.0.1 rule 2: a candidate not seen for longer than `grace_window` is
+    /// reaped at the next scan; one still observed is refreshed and stays.
+    #[tokio::test]
+    async fn class5_an_aged_candidate_is_reaped_and_a_seen_one_stays() {
+        let (cs, li) = stores();
+        let backend = switch(vec![obs("gone", None), obs("here", None)]);
+        let handler = DiscoveryHandler::new(
+            cs.clone(),
+            li.clone(),
+            PEER.into(),
+            vec![backend.clone() as Arc<dyn DiscoveryBackend>],
+        )
+        .with_grace_window_ms(20);
+        handler.handle(&scan_ctx("mock")).await.unwrap();
+        assert_eq!(li.list(&candidate_prefix(PEER, "mock")).len(), 2);
+        *backend.observations.lock().unwrap() = vec![obs("here", None)];
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        handler.handle(&scan_ctx("mock")).await.unwrap();
+        handler.handle(&scan_ctx("mock")).await.unwrap();
+        let entries = li.list(&candidate_prefix(PEER, "mock"));
+        assert_eq!(
+            entries.len(),
+            1,
+            "the departed one reaped, the seen one kept"
+        );
+        assert!(entries[0]
+            .path
+            .ends_with(&crate::handler::candidate_key_id("mock", "here")));
+    }
+
     #[tokio::test]
     async fn scan_over_ceiling_surfaces_overflow_not_silent() {
         let (cs, li) = stores();

@@ -14,8 +14,9 @@ pub mod signature;
 pub use signature::{
     any_signature_verifies, entity_at_pointer, identity_for_peer_id, keep_ahead, keep_ahead_via,
     keep_bound_statement, keep_chain, keep_signature, keep_signature_via, keep_with_identity,
-    pointer_signature_verifies, pointer_signed_by_peer_id, signature_bytes, signature_verifies,
-    signer_signed, verifiable_key_type, verifies_under, KeepRefusal, Kept,
+    parse_keep_request, pointer_signature_verifies, pointer_signed_by_peer_id, signature_bytes,
+    signature_verifies, signer_signed, store_kept, verifiable_key_type, verifies_under,
+    verify_keep_request, KeepRefusal, KeepRequest, Kept,
 };
 /// S-7's *"every operation that revokes writes a marker"* — see [`revoke_marker`].
 pub mod revoke_marker;

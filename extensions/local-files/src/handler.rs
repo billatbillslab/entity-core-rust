@@ -18,7 +18,7 @@ use crate::config::RootMapping;
 use crate::operations::{handle_delete, handle_list, handle_read, handle_watch, handle_write};
 use crate::types::RootConfigData;
 
-pub const HANDLER_PATTERN: &str = "local/files";
+pub use crate::types::HANDLER_PATTERN;
 pub(crate) const CONFIG_PATH_PREFIX: &str = "system/config/local/files/";
 
 /// `local/files` handler. Owns the in-memory `RootMapping` map and a

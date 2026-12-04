@@ -392,7 +392,14 @@ impl HandlersHandler {
             delegation_caveats: None,
         };
         if let Some(presented) = presented {
-            if !entity_capability::is_attenuated(&grant_token, presented, &self.local_peer_id) {
+            // §5.5a surface 4 (X-12): this peer's frame against the granter's.
+            if !entity_capability::mint_within_presented(
+                &grant_token,
+                presented,
+                &self.local_peer_id,
+                &self.identity_hash,
+                |h| ctx.included.get(h),
+            ) {
                 return Ok(HandlerResult::error(
                     STATUS_FORBIDDEN,
                     error_entity(
@@ -655,7 +662,7 @@ impl HandlersHandler {
             return Ok(HandlerResult::error(STATUS_INTERNAL, e));
         }
         if let Some(g) = generation {
-            g.bound();
+            g.settle(self.location_index.as_ref(), self.content_store.as_ref());
         }
         if let Err(e) = self.put_at(&qualified_pattern, manifest_entity) {
             return Ok(HandlerResult::error(STATUS_INTERNAL, e));
@@ -1014,6 +1021,16 @@ mod tests {
     // `PeerId::from_public_key(&[0x11; 32])` — re-derive, never hand-edit.
     const TEST_PID: &str = "2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe";
 
+    /// The test peer's own identity. A presented capability THIS peer granted
+    /// is read in this peer's frame (§5.5a surface 4, §1.3 item 4); a granter
+    /// hash with no `system/peer` behind it is unresolvable and refuses (X-12).
+    fn test_identity_hash() -> Hash {
+        entity_crypto::Keypair::from_seed([7u8; 32])
+            .peer_entity()
+            .unwrap()
+            .content_hash
+    }
+
     fn test_handler() -> HandlersHandler {
         // The identity hash IS the keypair's identity: the grant signature
         // now goes through `keep`, which refuses a signature whose `signer`
@@ -1122,7 +1139,7 @@ mod tests {
         let presented = entity_capability::CapabilityToken {
             minted_under: None,
             grants: entity_capability::unrestricted_handler_scope(),
-            granter: entity_capability::Granter::Single(Hash::compute("test", b"granter")),
+            granter: entity_capability::Granter::Single(test_identity_hash()),
             grantee: Hash::compute("test", b"author"),
             parent: None,
             created_at: 0,
@@ -1667,6 +1684,59 @@ mod tests {
         );
     }
 
+    /// X-12 at `register` (`POST-0.8.3.31-A` DRAFT 2 §5.5a surface 4): the
+    /// grant this peer mints (`app/foo/*` → `/{P}/app/foo/*`) is read locally;
+    /// the registrant's capability in its granter's frame. A foreign `*` is
+    /// `/{X}/*` and covers nothing here — local-both admitted it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn x12_register_reads_the_presented_capability_in_its_granters_frame() {
+        let handler = test_handler();
+        let x = entity_crypto::Keypair::from_seed([0x5C; 32]);
+        let x_entity = x.peer_entity().unwrap();
+        let run = |resources: &str| {
+            let presented = entity_capability::CapabilityToken {
+                minted_under: None,
+                grants: vec![GrantEntry {
+                    readable: true,
+                    handlers: PathScope::new(vec!["*".into()]),
+                    resources: PathScope::new(vec![resources.into()]),
+                    operations: IdScope::new(vec!["*".into()]),
+                    peers: None,
+                    constraints: None,
+                    allowances: None,
+                }],
+                granter: entity_capability::Granter::Single(x_entity.content_hash),
+                grantee: Hash::compute("test", b"author"),
+                parent: None,
+                created_at: 0,
+                expires_at: None,
+                not_before: None,
+                delegation_caveats: None,
+            };
+            let mut ctx = ctx_with_params(
+                build_register_request("app/foo", true, None),
+                "register",
+                "app/foo",
+            );
+            ctx.principal_capability = Some(presented.clone());
+            ctx.caller_capability = Some(presented);
+            ctx.included.insert(x_entity.content_hash, x_entity.clone());
+            ctx
+        };
+
+        let result = handler.handle(&run("*")).await.unwrap();
+        assert_eq!(
+            result.status, 403,
+            "a foreign `*` is the granter's namespace"
+        );
+        assert_eq!(
+            data_str(&decode_data(&result.result).unwrap(), "code"),
+            Some("scope_exceeds_authority".into())
+        );
+        let result = handler.handle(&run("/*/*")).await.unwrap();
+        assert_eq!(result.status, 200, "control: a foreign `/*/*` covers it");
+    }
+
     /// ⛔ **S-15 RULE 1 — a `register` beyond the caller's token is `403
     /// scope_exceeds_authority`** (revision 14; K-37's first row).
     #[tokio::test(flavor = "multi_thread")]
@@ -1685,7 +1755,7 @@ mod tests {
                 constraints: None,
                 allowances: None,
             }],
-            granter: entity_capability::Granter::Single(Hash::compute("test", b"granter")),
+            granter: entity_capability::Granter::Single(test_identity_hash()),
             grantee: Hash::compute("test", b"author"),
             parent: None,
             created_at: 0,
@@ -1731,7 +1801,7 @@ mod tests {
         let mut presented = entity_capability::CapabilityToken {
             minted_under: None,
             grants: entity_capability::unrestricted_handler_scope(),
-            granter: entity_capability::Granter::Single(Hash::compute("test", b"granter")),
+            granter: entity_capability::Granter::Single(test_identity_hash()),
             grantee: Hash::compute("test", b"author"),
             parent: None,
             created_at: 0,

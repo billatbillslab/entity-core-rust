@@ -155,6 +155,16 @@ const SITES: &[(&str, usize, At, &str)] = &[
          `s15_configure_stamps_the_entry_and_drops_the_callers_values`.",
     ),
     (
+        "extensions/continuation/src/lib.rs",
+        1,
+        At::NotAMint,
+        "`install`'s `deliver_to` probe (CONTINUATION §3.6a v1.27, X-12 surface 4): the \
+         grant the dispatch will later mint, compared against the installer's presented \
+         capability and never signed. The token itself is minted in `core/peer/src/remote.rs` \
+         (`generate_result_deliver_token`), bounded by its dispatch window; the bound's row is \
+         `class4_deliver_to_beyond_the_installers_capability_is_refused`.",
+    ),
+    (
         "extensions/handler-ops/src/lib.rs",
         1,
         At::Caller("register_beyond_the_callers_capability_is_refused"),
@@ -178,10 +188,12 @@ const SITES: &[(&str, usize, At, &str)] = &[
         1,
         At::Caller("s15_controller_grants_beyond_the_callers_capability_is_refused"),
         "`issue_peer_to_controller_cap` — a root whose grants ARE caller-written \
-         (`configure`'s `controller_grants` params field). ⚠ **Rule 1 only**, which is what \
-         revision 14 says and what go built: *\"whether rules 2–3 reach the extension mints \
-         is arch §3's open item.\"* So this cap carries no `parent` and no inherited expiry \
-         yet, deliberately.",
+         (`configure`'s `controller_grants` params field). Rule 1 at the call; rules 2–3 \
+         reach it THROUGH THE RECORD (IDENTITY repair set §7.6, ruled 2026-11-07): \
+         `peer_config` carries `minted_under` and the caller's `expires_at`, the cap carries \
+         neither `parent` nor `minted_under` and expires no later than the record, and every \
+         mint that reads the record checks its link \
+         (`s76_a_callers_record_carries_the_link_and_a_revoked_one_mints_nothing`).",
     ),
     (
         "extensions/role/src/handler.rs",

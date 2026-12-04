@@ -4067,9 +4067,17 @@ pub(crate) async fn dispatch_request_on_session(
     // handler_not_found`. A row asserting only that an out-of-scope request is
     // `403` passes under either order, which is why this moved on the text
     // rather than on a failing row.
+    //
+    // ⛔ **The subject is the RESOLVED HANDLER'S PATTERN, never the request
+    // path** (§5.2: `matches_scope(handler_pattern, grant.handlers, …)`). This
+    // matched `handler_path`, so a request at `system/inbox/x` needed a grant
+    // naming `system/inbox/*` here and `system/inbox` at `check_permission`
+    // below — and the deliver token named both, a two-handler token §3.6a
+    // forbids (arch `ROUTING-2026-11-07-b` Q4). The path is the RESOURCE
+    // dimension's subject, not this one's.
     let handler_authorized = verified.capability.grants.iter().any(|grant| {
         entity_capability::matches_scope(
-            handler_path,
+            &resolved.pattern,
             &grant.handlers.include,
             &grant.handlers.exclude,
             local_pid.as_str(),
@@ -5839,6 +5847,143 @@ impl GrantRefusal {
     }
 }
 
+/// ⛔ **A standing capability a principal armed — a continuation's
+/// `dispatch_capability` — verifies in THIS peer's frame before it is §6.8 row
+/// 1's principal on a local dispatch** (class 3; CONTINUATION §4.2, §4.3).
+/// The chain's links and their granters' identities come from `included`,
+/// then the store (install persisted them, §3.2 step 5); signatures through
+/// the §3.5 pointer, where install kept them. Then the chain's own validity
+/// and this peer's revocation markers, at every link. A failure answers the
+/// code the wire boundary's `verify_request` gives for the same capability
+/// (`capability_expired`, `capability_not_yet_valid`, `capability_revoked`,
+/// else `capability_denied`) — the code selects the arming principal's remedy.
+pub(crate) fn standing_principal_verifies(
+    shared: &PeerShared,
+    cap: &entity_entity::Entity,
+    included: &HashMap<entity_hash::Hash, entity_entity::Entity>,
+) -> Result<(), &'static str> {
+    let resolve = |h: &entity_hash::Hash| -> Option<entity_entity::Entity> {
+        if *h == cap.content_hash {
+            return Some(cap.clone());
+        }
+        included
+            .get(h)
+            .cloned()
+            .or_else(|| shared.content_store.get(h))
+    };
+    let Ok(chain) = entity_protocol::collect_authority_chain(&cap.content_hash, resolve) else {
+        return Err("capability_denied");
+    };
+    let mut bundle: std::collections::BTreeMap<entity_hash::Hash, entity_entity::Entity> =
+        included.iter().map(|(h, e)| (*h, e.clone())).collect();
+    let (store, index) = (shared.content_store.clone(), shared.location_index.clone());
+    for (link, fields) in &chain {
+        bundle.insert(link.content_hash, link.clone());
+        if let Some(g) = fields.granter.as_single() {
+            if let Some(identity) = resolve(g) {
+                // The single-sig path reads a link's signature from the bundle
+                // alone: carry the granter's, from its §3.5 pointer.
+                if let Some(sig) = entity_types::PeerData::from_entity(&identity)
+                    .ok()
+                    .and_then(|p| p.canonical_peer_id())
+                    .and_then(|gpid| {
+                        index.get(&entity_hash::invariant_signature_path(
+                            &gpid,
+                            &link.content_hash,
+                        ))
+                    })
+                    .and_then(|h| store.get(&h))
+                {
+                    bundle.insert(sig.content_hash, sig);
+                }
+                bundle.insert(*g, identity);
+            }
+        }
+    }
+    let signature_from_pointer = move |target: &entity_hash::Hash,
+                                       signer: &entity_hash::Hash|
+          -> Option<entity_entity::Entity> {
+        let identity = store.get(signer)?;
+        let signer_pid = entity_types::PeerData::from_entity(&identity)
+            .ok()?
+            .canonical_peer_id()?;
+        let h = index.get(&entity_hash::invariant_signature_path(&signer_pid, target))?;
+        store.get(&h)
+    };
+    let pid = shared.keypair.peer_id().as_str().to_string();
+    entity_protocol::verify_capability_chain(
+        &cap.content_hash,
+        &bundle,
+        &entity_protocol::LocalPeer::new(&pid, shared.identity_hash)
+            .with_signature_lookup(&signature_from_pointer),
+    )
+    .map_err(|e| match e {
+        // The temporal family keeps its own code (as `verify_request`
+        // answers it); every structural failure is the authorization
+        // refusal — never a handshake code like `unresolvable_grantee`,
+        // whose 401 meaning this 403 would contradict.
+        entity_protocol::ProtocolError::CapabilityExpired => "capability_expired",
+        entity_protocol::ProtocolError::CapabilityNotYetValid => "capability_not_yet_valid",
+        entity_protocol::ProtocolError::CapabilityRevoked => "capability_revoked",
+        _ => "capability_denied",
+    })?;
+    let view = crate::revocation::PeerRevocationView::new(
+        &pid,
+        shared.content_store.as_ref(),
+        shared.location_index.as_ref(),
+    )
+    .with_included(included)
+    .with_entity(cap.clone());
+    if entity_protocol::is_revoked(&cap.content_hash, &view) {
+        return Err("capability_revoked");
+    }
+    Ok(())
+}
+
+/// A handler's §6.3 serve bound **as the dispatcher computes it** — the
+/// manifest's `max_scope`, else the compiled handler's, else its own validated
+/// grant (`ServeBound::from_manifest_or_declared`) — for a site that must apply
+/// ANOTHER handler's bound than the one running.
+///
+/// ⛔ **The one such site is a remote `keep`'s reach check** (`POST-0.8.3.31-A`
+/// DRAFT 2 §2.4): it is exactly the check a `system/tree:get` of P would pass,
+/// so the bound is `system/tree`'s, never the signature handler's own (which
+/// is empty). `None` — no handler resolves, or its grant is missing or fails
+/// validation — is a bound that **cannot be read**, and the caller refuses on
+/// it; it is never "no ceiling".
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_serve_bound(
+    bare_pattern: &str,
+    registry: &entity_handler::HandlerRegistry,
+    content_store: &dyn entity_store::ContentStore,
+    location_index: &dyn entity_store::LocationIndex,
+    local_pid: &str,
+    local_identity_hash: entity_hash::Hash,
+    local_key_type: entity_crypto::KeyType,
+    local_pubkey: &[u8],
+) -> Option<entity_capability::ServeBound> {
+    let resolved = entity_handler::resolve_handler(
+        &format!("/{local_pid}/{bare_pattern}"),
+        content_store,
+        location_index,
+        registry,
+    )?;
+    let (grant, _, _) = load_local_handler_grant(
+        bare_pattern,
+        location_index,
+        content_store,
+        local_pid,
+        local_identity_hash,
+        local_key_type,
+        local_pubkey,
+    );
+    Some(entity_capability::ServeBound::from_manifest_or_declared(
+        resolved.manifest.as_ref(),
+        resolved.handler.as_ref().and_then(|h| h.max_scope()),
+        &grant?,
+    ))
+}
+
 fn load_local_handler_grant(
     bare_pattern: &str,
     location_index: &dyn entity_store::LocationIndex,
@@ -6787,12 +6932,24 @@ pub fn make_execute_fn(
                     // generate_internal_deliver_token is implementation-defined (§8.4).
                     // We generate a scoped token after handshake since INBOX §5.1
                     // requires grantee = remote peer identity.
+                    // ⛔ CONTINUATION §3.6a `[MUST]`: the token lives no
+                    // longer than the dispatch window — the earliest
+                    // `expires_at` on the chain of the capability this
+                    // dispatch runs under — and an ended window mints
+                    // nothing (go 11-06-b §3 row 4).
                     let deliver_to_params = if let Some(ref dt) = opts.deliver_to {
-                        match crate::remote::generate_deliver_token(
+                        let window_end = opts.capability.as_ref().and_then(|cap| {
+                            entity_handler::earliest_chain_expiry(
+                                &cap.content_hash,
+                                shared.content_store.as_ref(),
+                            )
+                        });
+                        match crate::remote::generate_result_deliver_token(
                             &shared.keypair,
                             conn.remote_identity_hash(),
                             &dt.uri,
                             &dt.operation,
+                            window_end,
                         ) {
                             Ok(p) => Some(p),
                             Err(e) => {
@@ -7337,6 +7494,38 @@ pub fn make_execute_fn(
                 // A decode failure logs and yields `None`, which **denies** at
                 // every row-1 site rather than widening — the access still has
                 // to find a principal it does not have.
+                //
+                // ⛔ **And a STANDING capability is verified before it is a
+                // principal — and one that does not verify REFUSES** (class 3,
+                // go 11-06-b §3 row 3; CONTINUATION §4.2: *"the dispatch layer
+                // verifies it through standard capability verification"*).
+                // This decoded it and used it: an installer holding only
+                // `install` + `advance` stored a self-authored `/*/*` cap,
+                // `check_creator_authority` found it in its own chain, and
+                // every advance spent it at a handler it had no grant for.
+                // ⚠ **Not "no principal"**: an unarmed access is §6.8 row 2,
+                // the handler's own behalf, which a wide ceiling admits — so
+                // dropping a failed capability WIDENS the access it was armed
+                // to bound (measured: `rz_level2_sub_dispatch_gap` 403 → 200).
+                if let Some(cap_entity) = opts.capability.as_ref() {
+                    if let Err(code) = standing_principal_verifies(&shared, cap_entity, &included) {
+                        tracing::warn!(
+                            pattern = %resolved.pattern,
+                            operation = %operation,
+                            "internal dispatch: the standing capability does not verify \
+                             (signatures, local root, validity, revocation) — refusing"
+                        );
+                        return Ok(entity_handler::HandlerResult::error(
+                            entity_handler::STATUS_FORBIDDEN,
+                            entity_handler::error_entity(
+                                code,
+                                "the standing capability armed for this dispatch does not \
+                                 verify in this peer's frame — signatures, local root, \
+                                 validity and revocation (EXTENSION-CONTINUATION §4.2)",
+                            ),
+                        ));
+                    }
+                }
                 let principal_token = opts.capability.as_ref().and_then(|cap_entity| {
                     match entity_capability::CapabilityToken::from_entity(cap_entity) {
                         Ok(t) => Some(t),

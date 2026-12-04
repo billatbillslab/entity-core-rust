@@ -1038,6 +1038,60 @@ pub trait RevocationView {
     // calls it.
 }
 
+/// A [`RevocationView`] over **durable state only** — the content store and
+/// the location index, never a request's `included`. A stored authority's link
+/// names the configurer's token, and resolving it from a request's view would
+/// let a caller carry a fresh copy of a revoked one and re-animate the record.
+pub struct DurableRevocationView<'a> {
+    pub local_peer_id: &'a str,
+    pub content_store: &'a dyn entity_store::ContentStore,
+    pub location_index: &'a dyn entity_store::LocationIndex,
+}
+
+impl RevocationView for DurableRevocationView<'_> {
+    fn resolve(&self, h: &Hash) -> Option<Entity> {
+        self.content_store.get(h)
+    }
+
+    fn locate(&self, path: &str) -> Option<Hash> {
+        self.location_index.get(path)
+    }
+
+    fn local_peer_id(&self) -> &str {
+        self.local_peer_id
+    }
+}
+
+/// ⛔ **Is a stored authority live?** — the ONE statement of the rule a record
+/// written at a caller's request answers to (core §6.2 *Mints at a caller's
+/// request* rules 2 and 3, B C-10): its own `expires_at` has not passed, and
+/// its `minted_under` resolves from durable state and is not revoked
+/// (`is_revoked`, §5.1). A record the peer wrote as its own act carries neither
+/// field and is live. Two records answer to it: a capability policy entry
+/// (revision 15 ruling 1 / F98) and IDENTITY's `peer_config` (repair set §7.6
+/// rule 3). A dead record still MATCHES and grants — mints — nothing.
+pub fn stored_authority_live(
+    expires_at: Option<u64>,
+    minted_under: Option<Hash>,
+    view: &DurableRevocationView<'_>,
+) -> bool {
+    if let Some(exp) = expires_at {
+        let verdict = entity_capability::capability_validity(
+            0,
+            None,
+            Some(exp),
+            &entity_capability::Clocks::now(),
+        );
+        if !verdict.is_valid() {
+            return false;
+        }
+    }
+    match minted_under {
+        Some(m) => view.content_store.get(&m).is_some() && !is_revoked(&m, view),
+        None => true,
+    }
+}
+
 /// §5.1 `is_revoked` — **a chain is revoked if ANY link is `[MUST]`**
 /// (S-7, revision 14).
 ///

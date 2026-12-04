@@ -506,37 +506,18 @@ impl NotifyingLocationIndex {
         // Cross-peer cascade depth tracking (P1): when a chain_id is present,
         // check accumulated depth across peers. This prevents a chain crossing
         // N peers from allowing N×CASCADE_DEPTH_LIMIT total depth.
+        //
+        // ⛔ **The REFUSAL is pre-write** (`cross_peer_depth_refusal`, called by
+        // every write path before it touches `inner`). It sat HERE, after the
+        // inner write had committed, and returned `rejected` before Phase 1:
+        // a binding that was in the index reported `binding_committed: false`
+        // and ran no hook at all — no retention end (so a replaced authority's
+        // hold leaked, E-14), no root tracker, no history. Only the
+        // accumulation stays here, on the write that happened.
         if let Some(ref chain_id) = ctx.chain_id {
             let mut chain_depths = self.chain_cascade_depths.lock().unwrap();
             let accumulated = chain_depths.entry(chain_id.clone()).or_insert(0);
-            let total = *accumulated + ctx.cascade_depth;
-            if total > CASCADE_DEPTH_LIMIT {
-                tracing::error!(
-                    path = %path,
-                    chain_id = %chain_id,
-                    local_depth = ctx.cascade_depth,
-                    accumulated = *accumulated,
-                    total,
-                    "cross-peer cascade depth limit exceeded"
-                );
-                return CascadeResult::rejected(
-                    CascadeHalt {
-                        consumer_name: "system".to_string(),
-                        // C-1: `409 cascade_depth_exceeded`, the same refusal
-                        // as the local bound one arm down. The accumulated
-                        // cross-peer total and the local depth are **one
-                        // bound** (§3.2's depth-32), so they owe one code;
-                        // `cross_peer_cascade_depth_exceeded` was a second
-                        // spelling for one fact and was defined nowhere.
-                        error_code: CASCADE_DEPTH_EXCEEDED_STATUS,
-                        wire_code: CODE_CASCADE_DEPTH_EXCEEDED.to_string(),
-                        error_message: format!("cascade depth limit {CASCADE_DEPTH_LIMIT} reached"),
-                        is_error: false,
-                    },
-                    ctx.cascade_depth,
-                );
-            }
-            *accumulated = total;
+            *accumulated += ctx.cascade_depth;
         }
 
         let event = TreeChangeEvent {
@@ -624,6 +605,48 @@ impl NotifyingLocationIndex {
         // _guard drops here, decrementing cascade_depth
     }
 
+    /// The cross-peer cascade bound (P1; §3.2's depth-32 across peers), refused
+    /// BEFORE the write exactly as the local bound is: the depth the write's
+    /// dispatch would record, plus what this chain has accumulated here.
+    /// `409 cascade_depth_exceeded` — one bound, one code (C-1).
+    fn cross_peer_depth_refusal(
+        &self,
+        path: &str,
+        context: Option<&ExecutionContext>,
+    ) -> Option<CascadeResult> {
+        let chain_id = context?.chain_id.as_ref()?;
+        let depth = *self.cascade_depth.lock().unwrap() + 1;
+        let accumulated = self
+            .chain_cascade_depths
+            .lock()
+            .unwrap()
+            .get(chain_id)
+            .copied()
+            .unwrap_or(0);
+        let total = accumulated + depth;
+        if total <= CASCADE_DEPTH_LIMIT {
+            return None;
+        }
+        tracing::error!(
+            path = %path,
+            chain_id = %chain_id,
+            local_depth = depth,
+            accumulated,
+            total,
+            "cross-peer cascade depth limit exceeded — refusing write"
+        );
+        Some(CascadeResult::rejected(
+            CascadeHalt {
+                consumer_name: "system".to_string(),
+                error_code: CASCADE_DEPTH_EXCEEDED_STATUS,
+                wire_code: CODE_CASCADE_DEPTH_EXCEEDED.to_string(),
+                error_message: format!("cascade depth limit {CASCADE_DEPTH_LIMIT} reached"),
+                is_error: false,
+            },
+            depth,
+        ))
+    }
+
     fn set_impl(&self, path: &str, hash: Hash, context: Option<ExecutionContext>) -> CascadeResult {
         // ⛔ **S-7's grow-only reservation is DELETED — revision 12 withdrew
         // it.** Revision 14's S-7 is explicit: *"raw `tree:put` there is
@@ -672,6 +695,9 @@ impl NotifyingLocationIndex {
             }
         }
 
+        if let Some(refused) = self.cross_peer_depth_refusal(path, context.as_ref()) {
+            return refused;
+        }
         let previous = self.inner.get(path);
         self.inner.set(path, hash);
 
@@ -713,6 +739,12 @@ impl NotifyingLocationIndex {
             }
         }
 
+        if self
+            .cross_peer_depth_refusal(path, context.as_ref())
+            .is_some()
+        {
+            return Err(CasError::Mismatch(expected));
+        }
         self.inner.compare_and_swap(path, expected, new_hash)?;
 
         if expected == new_hash {
@@ -756,6 +788,12 @@ impl NotifyingLocationIndex {
             }
         }
 
+        if self
+            .cross_peer_depth_refusal(path, context.as_ref())
+            .is_some()
+        {
+            return Err(CasError::Mismatch(expected));
+        }
         let removed = self.inner.compare_and_remove(path, expected)?;
         let cascade = self.dispatch_event(
             path,
@@ -795,6 +833,12 @@ impl NotifyingLocationIndex {
             }
         }
 
+        if self
+            .cross_peer_depth_refusal(path, context.as_ref())
+            .is_some()
+        {
+            return Err(CasError::Mismatch(Hash::zero()));
+        }
         self.inner.compare_and_create(path, new_hash)?;
 
         Ok(self.dispatch_event(
@@ -859,6 +903,9 @@ impl NotifyingLocationIndex {
             }
         }
 
+        if let Some(refused) = self.cross_peer_depth_refusal(path, context.as_ref()) {
+            return (None, refused);
+        }
         let removed = self.inner.remove(path);
         if let Some(prev) = removed {
             let cascade =
@@ -915,23 +962,32 @@ impl LocationIndex for NotifyingLocationIndex {
         carried: &HashMap<Hash, Entity>,
         binds: &HashSet<Hash>,
     ) -> CascadeResult {
-        // Retain, keep — then bind, then release. The hook list is cloned so
-        // no lock is held while a keeper writes its signature pointers (a
-        // nested, non-carrying write through this same index).
-        let releases: Vec<PreBindRelease> = if carried.is_empty() {
-            Vec::new()
-        } else {
-            let hooks: Vec<Arc<dyn PreBindHook>> = self.pre_bind_hooks.read().unwrap().clone();
-            hooks
-                .iter()
-                .filter_map(|h| h.before_bind(path, hash, carried, binds))
-                .collect()
-        };
+        // Retain, keep — then bind, then release.
+        let releases = self.keep_before_bind(path, hash, carried, binds);
         let result = self.set_impl(path, hash, Some(ctx));
         for release in releases {
             release();
         }
         result
+    }
+
+    fn keep_before_bind(
+        &self,
+        path: &str,
+        hash: Hash,
+        carried: &HashMap<Hash, Entity>,
+        binds: &HashSet<Hash>,
+    ) -> Vec<PreBindRelease> {
+        if carried.is_empty() {
+            return Vec::new();
+        }
+        // The hook list is cloned so no lock is held while a keeper writes its
+        // signature pointers (a nested, non-carrying write through this index).
+        let hooks: Vec<Arc<dyn PreBindHook>> = self.pre_bind_hooks.read().unwrap().clone();
+        hooks
+            .iter()
+            .filter_map(|h| h.before_bind(path, hash, carried, binds))
+            .collect()
     }
 
     fn remove_with_context(
@@ -1314,6 +1370,24 @@ pub trait LocationIndex: Send + Sync {
         _binds: &HashSet<Hash>,
     ) -> CascadeResult {
         self.set_with_context(path, hash, ctx)
+    }
+
+    /// Run the [`PreBindHook`] keepers for `path → hash`, about to bind
+    /// CARRYING `carried`, and return their releases — to be called once the
+    /// binding has committed or been refused. The keep half of
+    /// [`LocationIndex::set_with_context_carrying`], for a write that binds by
+    /// another road: a `tree:put`, whose compare-and-swap forms have no
+    /// carrying variant (the put keeper, ruled *keep*: arch
+    /// `ROUTING-2026-11-06-a` §3, A-R38-3). ⚠ The default keeps nothing, under
+    /// the same delegation rule as the carrying write.
+    fn keep_before_bind(
+        &self,
+        _path: &str,
+        _hash: Hash,
+        _carried: &HashMap<Hash, Entity>,
+        _binds: &HashSet<Hash>,
+    ) -> Vec<PreBindRelease> {
+        Vec::new()
     }
 
     /// A `system/tree:merge` (or a binding `system/tree:put`) has committed
@@ -2049,6 +2123,57 @@ mod tests {
 
         // Reset depth for cleanup
         *index.cascade_depth.lock().unwrap() = 0;
+    }
+
+    /// ⛔ **The cross-peer bound refuses BEFORE the write, as the local one
+    /// does.** It refused inside `dispatch_event`, after `inner.set` had
+    /// committed: the binding was in the index, the result said
+    /// `binding_committed: false`, and no hook ran — no retention end (a
+    /// replaced authority's hold leaked, E-14), no root tracker, no history.
+    /// Now the write does not happen. Every write path takes the check: set
+    /// and removal here.
+    #[test]
+    fn the_cross_peer_cascade_bound_refuses_before_the_write() {
+        let (index, _events) = notifying_index();
+        let hash = Hash::compute("t", &entity_ecf::to_ecf(&entity_ecf::text("v")));
+        let path = format!("/{}/test/cross-peer", TEST_PEER);
+        let ctx = || ExecutionContext {
+            chain_id: Some("chain-near-limit".into()),
+            ..ExecutionContext::default()
+        };
+        index
+            .chain_cascade_depths
+            .lock()
+            .unwrap()
+            .insert("chain-near-limit".into(), CASCADE_DEPTH_LIMIT);
+
+        let cr = index.set_with_context(&path, hash, ctx());
+        assert!(!cr.binding_committed);
+        assert_eq!(
+            cr.consumers_halted[0].wire_code,
+            CODE_CASCADE_DEPTH_EXCEEDED
+        );
+        assert!(
+            index.get(&path).is_none(),
+            "a refused write is not in the index"
+        );
+
+        index.inner.set(&path, hash);
+        let (removed, cr) = index.remove_with_context(&path, ctx());
+        assert!(removed.is_none() && !cr.binding_committed);
+        assert!(
+            index.get(&path).is_some(),
+            "a refused removal removes nothing"
+        );
+
+        // Control: the same chain under the bound writes.
+        index
+            .chain_cascade_depths
+            .lock()
+            .unwrap()
+            .insert("chain-near-limit".into(), 0);
+        let cr = index.set_with_context(&format!("{path}-2"), hash, ctx());
+        assert!(cr.binding_committed);
     }
 
     // --- NotifyingContentStore tests ---

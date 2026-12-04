@@ -211,3 +211,39 @@ in the context, not a signature change.
   red at the parent). **Grep before adding a branch to `sync_keeper.rs`:** any `is_quorum_id`,
   `identity_is_quorum_link`, `load_quorum` or `attestation_index.get` there that is not paired
   with a `binds.contains` is this defect.
+
+## A refusal inside `dispatch_event` is a refusal AFTER the commit (2026-11-07, cut B B-8)
+
+**Symptom you arrive with:** a write that the index holds reports `binding_committed: false`,
+and something downstream of the commit — a retention end, a tracked root, a history transition —
+never happened for it.
+
+**Mechanism.** `NotifyingLocationIndex::*_impl` writes `inner` and then calls `dispatch_event`.
+Any `return CascadeResult::rejected(..)` inside `dispatch_event` therefore runs on a write that
+already committed, and it returns before Phase 1, so **no hook runs**. The cross-peer cascade
+bound sat there: a committed write said *not committed*, and a replaced authority's hold leaked
+(E-14), the root tracker missed the write, history recorded nothing. The local bound was always
+pre-write; the cross-peer one now is too (`cross_peer_depth_refusal`, all five write paths).
+
+**The rule:** every refusal of a write is decided before `inner` is touched. `dispatch_event`
+reports what happened; it never refuses.
+**Enforcement:** `the_cross_peer_cascade_bound_refuses_before_the_write` (red with set's
+pre-check removed). **Grep:** a `CascadeResult::rejected` in `dispatch_event`'s body.
+
+## A hold begun before the bind is not the path's to settle (2026-11-07, cut B B-8, E-14)
+
+**Symptom:** an installed authority is bound and holds nothing, after a concurrent write landed at
+its path between `begin_bound` and the bind; or a hold outlives an install whose bind the index
+refused.
+
+**Mechanism.** `begin_bound` registers the generation at the path, and every committed write
+there settles the path against *its* authority. A competing write in the gap released our
+generation, and `bound()` cannot bring it back. Separately, `set` returns nothing when the index
+refuses (invalid path, cascade bound), so `set` then `bound()` kept holding with nothing bound.
+**Rule (arch Q3):** one hold, continuous across the bind; an exit without the bind releases; the
+bound hold ends on any removal or replacement. A begun generation is `pending` and only its own
+`bound`/`settle`/`abandon` ends it; installs end with `settle(li, cs)`, which reads what the path
+binds.
+**Enforcement:** `a_pending_generation_survives_another_writes_settle` (red with the pending
+filter off), `a_refused_bind_settles_as_an_exit`. **Grep:** `.bound()` straight after a
+`location_index.set(` — use `settle`.

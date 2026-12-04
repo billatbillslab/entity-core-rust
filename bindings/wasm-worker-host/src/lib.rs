@@ -299,6 +299,21 @@ async fn dispatch(
             peer_id,
             path,
         } => handle_remove(state, request_id, peer_id, path).await,
+        Request::ContentGet {
+            request_id,
+            peer_id,
+            hash,
+        } => handle_content_get(state, request_id, peer_id, hash),
+        Request::ContentPut {
+            request_id,
+            peer_id,
+            entity,
+        } => handle_content_put(state, request_id, peer_id, entity),
+        Request::ContentHas {
+            request_id,
+            peer_id,
+            hash,
+        } => handle_content_has(state, request_id, peer_id, hash),
         Request::Subscribe {
             request_id,
             sub_id,
@@ -1375,6 +1390,135 @@ async fn handle_has(
             request_id,
             result: Err(WireError::from(e)),
         },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Content-addressed store (v13+)
+//
+// These three are SYNCHRONOUS, unlike every tree handler above: they go
+// through `StoreAccess` (L0), which is sync by construction — no dispatch, no
+// capability check, no future to await. So there is no `state.borrow()` held
+// across an await here, and the borrow-discipline comment at the top of this
+// file does not apply to them.
+//
+// ⛔ A content put binds no path. Nothing fires a subscription, nothing bumps
+// `generation`, and no Change event reaches the consumer's cache mirror — by
+// design, because there is no key for one to be about.
+// ---------------------------------------------------------------------------
+
+/// Decode a wire hash, or say which field was malformed. Shared by the two
+/// hash-keyed content verbs so one bad-length payload cannot produce two
+/// different messages.
+fn content_hash_arg(hash: &WireHash) -> Result<entity_hash::Hash, WireError> {
+    entity_hash::Hash::try_from(hash).map_err(|e| conversion_error("hash", &e))
+}
+
+fn handle_content_get(
+    state: Rc<RefCell<WorkerState>>,
+    request_id: RequestId,
+    peer_id: String,
+    hash: WireHash,
+) -> Response {
+    let hash = match content_hash_arg(&hash) {
+        Ok(h) => h,
+        Err(e) => {
+            return Response::ContentGet {
+                request_id,
+                result: Err(e),
+            }
+        }
+    };
+    let st = state.borrow();
+    let Some(sdk) = st.sdk.as_ref() else {
+        return Response::ContentGet {
+            request_id,
+            result: Err(sdk_not_initialized()),
+        };
+    };
+    let Some(peer_ctx) = sdk.peer(&peer_id) else {
+        return Response::ContentGet {
+            request_id,
+            result: Err(peer_not_found(&peer_id)),
+        };
+    };
+    Response::ContentGet {
+        request_id,
+        result: Ok(peer_ctx.store().get_by_hash(&hash).map(WireEntity::from)),
+    }
+}
+
+fn handle_content_put(
+    state: Rc<RefCell<WorkerState>>,
+    request_id: RequestId,
+    peer_id: String,
+    entity: WireEntity,
+) -> Response {
+    let entity = match entity_entity::Entity::try_from(entity) {
+        Ok(e) => e,
+        Err(e) => {
+            return Response::ContentPut {
+                request_id,
+                result: Err(conversion_error("entity", &e)),
+            }
+        }
+    };
+    let st = state.borrow();
+    let Some(sdk) = st.sdk.as_ref() else {
+        return Response::ContentPut {
+            request_id,
+            result: Err(sdk_not_initialized()),
+        };
+    };
+    let Some(peer_ctx) = sdk.peer(&peer_id) else {
+        return Response::ContentPut {
+            request_id,
+            result: Err(peer_not_found(&peer_id)),
+        };
+    };
+    match peer_ctx.store().put_content(entity) {
+        Ok(h) => Response::ContentPut {
+            request_id,
+            result: Ok(WireHash::from(h)),
+        },
+        Err(e) => Response::ContentPut {
+            request_id,
+            result: Err(WireError::from(e)),
+        },
+    }
+}
+
+fn handle_content_has(
+    state: Rc<RefCell<WorkerState>>,
+    request_id: RequestId,
+    peer_id: String,
+    hash: WireHash,
+) -> Response {
+    let hash = match content_hash_arg(&hash) {
+        Ok(h) => h,
+        Err(e) => {
+            return Response::ContentHas {
+                request_id,
+                result: Err(e),
+            }
+        }
+    };
+    let st = state.borrow();
+    let Some(sdk) = st.sdk.as_ref() else {
+        return Response::ContentHas {
+            request_id,
+            result: Err(sdk_not_initialized()),
+        };
+    };
+    let Some(peer_ctx) = sdk.peer(&peer_id) else {
+        return Response::ContentHas {
+            request_id,
+            result: Err(peer_not_found(&peer_id)),
+        };
+    };
+    Response::ContentHas {
+        request_id,
+        result: Ok(peer_ctx.store().has_content(&hash)),
     }
 }
 

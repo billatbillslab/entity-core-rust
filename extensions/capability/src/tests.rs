@@ -3193,3 +3193,128 @@ async fn a_policy_entrys_retention_ends_at_removal_and_replacement() {
         "a configure at the same key replaced the entry that relied on L"
     );
 }
+
+// --- X-12: a mint at a caller's request is framed per side (§5.5a surface 4) ---
+//
+// `POST-0.8.3.31-A` DRAFT 2 §1. Each row drives the real handler with a leaf
+// whose granter X is NOT this peer, and asserts a pair that the local-both
+// reading this handler shipped gets wrong in OPPOSITE directions: the ask
+// `data/*` was admitted (minting `/{P}/data/*`, which nobody held) and the ask
+// `/{X}/data/sub/*` was refused. A row asserting only one of them passes a
+// rule that is wrong the other way.
+
+fn x12_foreign_granter() -> (Entity, String) {
+    let x = Keypair::generate();
+    (x.peer_entity().unwrap(), x.peer_id().as_str().to_string())
+}
+
+fn x12_leaf(x_identity: Hash, handlers: &str, resources: &str, op: &str) -> CapabilityToken {
+    CapabilityToken {
+        minted_under: None,
+        grants: vec![GrantEntry {
+            readable: true,
+            handlers: PathScope::new(vec![handlers.into()]),
+            resources: PathScope::new(vec![resources.into()]),
+            operations: IdScope::new(vec![op.into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        }],
+        granter: Granter::single(x_identity),
+        grantee: caller_author_hash(),
+        parent: None,
+        created_at: 1,
+        expires_at: None,
+        not_before: None,
+        delegation_caveats: None,
+    }
+}
+
+fn x12_tree_get(resources: &str) -> GrantEntry {
+    GrantEntry {
+        readable: true,
+        handlers: PathScope::new(vec!["system/tree".into()]),
+        resources: PathScope::new(vec![resources.into()]),
+        operations: IdScope::new(vec!["get".into()]),
+        peers: None,
+        constraints: None,
+        allowances: None,
+    }
+}
+
+#[tokio::test]
+async fn x12_request_reads_the_presented_leaf_in_its_granters_frame() {
+    let (handler, _kp, _identity_hash, _pid, _store) = make_handler();
+    let (x_entity, x_pid) = x12_foreign_granter();
+    let leaf = x12_leaf(x_entity.content_hash, "system/tree", "data/*", "get");
+    let ask = |resources: &str| {
+        let mut ctx = make_ctx(
+            "request",
+            request_params(&[x12_tree_get(resources)]),
+            Some(leaf.clone()),
+            caller_author_hash(),
+            None,
+        );
+        ctx.included.insert(x_entity.content_hash, x_entity.clone());
+        ctx
+    };
+
+    // Arm A — the escalation.
+    let res = handler.handle(&ask("data/*")).await.unwrap();
+    assert_eq!(
+        (res.status, result_code(&res).as_str()),
+        (403, "scope_exceeds_authority"),
+        "arm A: X's `data/*` is `/{{X}}/data/*`; minting `/{{P}}/data/*` from it is authority \
+         nobody in the chain held"
+    );
+
+    // Arm B — the false refusal, and the bytes the peer signed.
+    let inside = format!("/{x_pid}/data/sub/*");
+    let res = handler.handle(&ask(&inside)).await.unwrap();
+    assert_eq!(res.status, 200, "arm B: inside X's leaf, read in X's frame");
+    assert_eq!(
+        minted_token(&res).grants[0].resources.include,
+        vec![inside],
+        "the signed token names X's namespace, not this peer's"
+    );
+}
+
+#[tokio::test]
+async fn x12_configure_reads_the_presented_leaf_in_its_granters_frame() {
+    let (handler, _kp, _identity_hash, pid, _store) = make_handler();
+    let (x_entity, x_pid) = x12_foreign_granter();
+    let leaf = x12_leaf(x_entity.content_hash, "*", "data/*", "*");
+    let entry_at = format!(
+        "/{}/system/capability/policy/{}",
+        pid, POLICY_FALLBACK_SEGMENT
+    );
+    let configure = |resources: &str| {
+        let mut ctx = make_ctx(
+            "configure",
+            policy_entry_params(POLICY_FALLBACK_SEGMENT, &[x12_tree_get(resources)]),
+            Some(leaf.clone()),
+            caller_author_hash(),
+            None,
+        );
+        ctx.included.insert(x_entity.content_hash, x_entity.clone());
+        ctx
+    };
+
+    let res = handler.handle(&configure("data/*")).await.unwrap();
+    assert_eq!(
+        (res.status, result_code(&res).as_str()),
+        (403, "scope_exceeds_authority"),
+        "arm A at configure: the entry would be re-minted at every handshake (E6)"
+    );
+    assert!(
+        handler.location_index.get(&entry_at).is_none(),
+        "and nothing is written"
+    );
+
+    let res = handler
+        .handle(&configure(&format!("/{x_pid}/data/*")))
+        .await
+        .unwrap();
+    assert_eq!(res.status, 200, "arm B′ at configure");
+    assert!(handler.location_index.get(&entry_at).is_some());
+}

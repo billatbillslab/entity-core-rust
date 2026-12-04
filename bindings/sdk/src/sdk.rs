@@ -1484,6 +1484,8 @@ impl PeerContextBuilder {
                 .expect("entity-sdk peers are Ed25519-only (Ed448 backends use core PeerBuilder)"),
             shared.identity_hash,
             shared.content_store.as_ref(),
+            shared.location_index.as_ref(),
+            &shared.retentions,
         )?;
 
         Ok(PeerContext {
@@ -1612,6 +1614,8 @@ impl PeerContextBuilder {
                 .expect("entity-sdk peers are Ed25519-only (Ed448 backends use core PeerBuilder)"),
             shared.identity_hash,
             shared.content_store.as_ref(),
+            shared.location_index.as_ref(),
+            &shared.retentions,
         )?;
 
         Ok(PeerContext {
@@ -1646,6 +1650,8 @@ fn mint_owner_self_cap(
     keypair: &Keypair,
     identity_hash: Hash,
     content_store: &dyn entity_store::ContentStore,
+    location_index: &dyn entity_store::LocationIndex,
+    retentions: &entity_store::Retentions,
 ) -> Result<(entity_capability::CapabilityToken, Hash), SdkError> {
     let now_ms = web_time::SystemTime::now()
         .duration_since(web_time::UNIX_EPOCH)
@@ -1750,12 +1756,36 @@ fn mint_owner_self_cap(
     let sig_entity = entity_entity::Entity::new(entity_entity::TYPE_SIGNATURE, sig_data)
         .map_err(|e| SdkError::PeerBuild(format!("encode owner self-cap signature: {}", e)))?;
     let cap_hash = cap_entity.content_hash;
-    content_store
-        .put(sig_entity)
-        .map_err(|e| SdkError::PeerBuild(format!("persist owner self-cap signature: {}", e)))?;
+
+    // ⛔ **KEPT, not merely stored** (class 3; CONTINUATION §4.2, §6.5 *who
+    // keeps a signature*). The owner self-cap is armed as a STANDING principal
+    // (`opts.capability`) for the peer's own dispatches, and a standing
+    // capability now verifies before it is spent — signatures read through
+    // the §3.5 pointer, never from content-store presence. Putting the
+    // signature in the store left that pointer empty, so every SDK subscribe
+    // was refused once the dispatcher started verifying. The cap is the
+    // peer's authority for its whole life: retained under a declared effect
+    // that is never released, then its signature kept through `keep`.
+    let identity = keypair
+        .peer_entity()
+        .map_err(|e| SdkError::PeerBuild(format!("owner self-cap identity: {}", e)))?;
+    retentions.retain(OWNER_SELF_CAP_EFFECT, cap_hash);
+    entity_handler::keep_with_identity(
+        &sig_entity,
+        &identity,
+        content_store,
+        location_index,
+        retentions,
+    )
+    .map_err(|e| SdkError::PeerBuild(format!("keep owner self-cap signature: {e:?}")))?;
 
     Ok((token, cap_hash))
 }
+
+/// The declared retention effect under which a peer holds its own owner
+/// self-cap: for the peer's whole life, never released (GUIDE-GC §9's ninth
+/// question: what keeps it, and what ends it — the peer's shutdown).
+pub const OWNER_SELF_CAP_EFFECT: &str = "sdk/owner-self-cap";
 
 /// Outcome of a binding-safe content-store reclaim
 /// ([`PeerContext::content_remove`] / [`content_remove_if_unbound`]).
@@ -1764,33 +1794,102 @@ pub enum ContentRemoveOutcome {
     /// The blob was unreferenced and has been removed from the store.
     Removed,
     /// Refused: a live path in the location index still binds this hash,
-    /// so reaping it would strand that binding. No change.
+    /// **or names it through the closure of what it binds** — a
+    /// `system/hash` reference, at any depth, followed transitively (REVISION
+    /// 3.17 DRAFT 3 H-1; `GUIDE-GC` §2.1 category 7). So a blob a retained
+    /// version's trie names is still bound. No change.
     StillBound,
     /// The hash was already absent from the content store. No change.
     Absent,
 }
 
-/// Remove `hash` from `content_store` **iff** no path in `location_index`
-/// currently binds it. The one safe app-level content-store reclaim
-/// primitive (GUIDE-GC §3.1): it never reaps a hash with a live tree
-/// binding, so a deduped blob shared by another path survives. It does
-/// NOT consider the `refs` graph or version history — callers must own a
-/// provably single-version slice (e.g. save-state) or defer to kernel GC.
+/// Remove `hash` from `content_store` **iff** nothing live names it: no path in
+/// `location_index` binds it, and no bound entity reaches it through a
+/// `system/hash` reference, followed transitively (GUIDE-GC §3.1, and §2.1
+/// category 7 as REVISION 3.17 DRAFT 3 H-1 restates it — the core is refless,
+/// so the live set is the hash closure of every binding).
 ///
-/// The binding scan is `O(paths)` (no reverse hash→path index); keep it
-/// off hot paths.
+/// ⛔ **A retained version is retained whole** (H-1, `EXTENSION-REVISION` §8.6).
+/// A version entry is unbound and content-addressed; its trie, the file
+/// entities a bucket names, their blobs and chunks are reachable only through
+/// hashes from a bound head. A reclaim that checked bindings alone reaped them,
+/// and the version still *looked* present: `log` listed it and `checkout`
+/// failed partway. This peer bounds no history, so every ancestor of every
+/// pointer is retained, and `parents` are followed like any other hash.
+///
+/// **Conservative by construction:** every byte string that parses as a hash
+/// and names an entity this store holds is treated as a reference, whatever its
+/// declared type. That can retain more than the type graph would — never less,
+/// which is the direction §8.6 requires when a member's type is not resolved.
+///
+/// The scan is `O(reachable entities)` and stops at the first path to `hash`;
+/// keep it off hot paths.
 pub fn content_remove_if_unbound(
     content_store: &dyn entity_store::ContentStore,
     location_index: &dyn entity_store::LocationIndex,
     hash: &Hash,
 ) -> ContentRemoveOutcome {
-    if location_index.list("").iter().any(|e| &e.hash == hash) {
+    if is_live(content_store, location_index, hash) {
         return ContentRemoveOutcome::StillBound;
     }
     if content_store.remove(hash) {
         ContentRemoveOutcome::Removed
     } else {
         ContentRemoveOutcome::Absent
+    }
+}
+
+/// Is `target` bound, or reachable from a bound entity through hash references?
+fn is_live(
+    content_store: &dyn entity_store::ContentStore,
+    location_index: &dyn entity_store::LocationIndex,
+    target: &Hash,
+) -> bool {
+    let mut stack: Vec<Hash> = location_index
+        .list("")
+        .into_iter()
+        .map(|e| e.hash)
+        .collect();
+    if stack.iter().any(|h| h == target) {
+        return true;
+    }
+    let mut seen: std::collections::HashSet<Hash> = stack.iter().copied().collect();
+    while let Some(h) = stack.pop() {
+        let Some(entity) = content_store.get(&h) else {
+            continue;
+        };
+        let Ok(value) = ciborium::from_reader::<ciborium::Value, _>(entity.data.as_slice()) else {
+            continue;
+        };
+        let mut named = Vec::new();
+        hash_references(&value, &mut named);
+        for n in named {
+            if &n == target {
+                return true;
+            }
+            if seen.insert(n) {
+                stack.push(n);
+            }
+        }
+    }
+    false
+}
+
+/// Every byte string in `value`, at any depth, that parses as a `system/hash`.
+fn hash_references(value: &ciborium::Value, out: &mut Vec<Hash>) {
+    match value {
+        ciborium::Value::Bytes(b) => {
+            if let Ok(h) = Hash::from_bytes(b) {
+                out.push(h);
+            }
+        }
+        ciborium::Value::Array(items) => items.iter().for_each(|v| hash_references(v, out)),
+        ciborium::Value::Map(entries) => entries.iter().for_each(|(k, v)| {
+            hash_references(k, out);
+            hash_references(v, out);
+        }),
+        ciborium::Value::Tag(_, inner) => hash_references(inner, out),
+        _ => {}
     }
 }
 
@@ -3825,11 +3924,11 @@ impl PeerContext {
     /// for app-level retention policies (e.g. bounded save-state) that
     /// own a provably single-version slice of the tree and want to
     /// reclaim the superseded blobs the append-only content store would
-    /// otherwise keep forever. It is **not** general reachability GC — it
-    /// does not walk the `refs` graph or version history (that is the
-    /// kernel's job, GUIDE-GC §2/§3.2); it guarantees only "no live path
-    /// binding". The binding scan is O(paths); call it off the hot path
-    /// (e.g. behind a debounce), not per keystroke.
+    /// otherwise keep forever. It refuses a hash any binding still reaches
+    /// through `system/hash` references, so a blob a retained version names
+    /// survives ([`content_remove_if_unbound`]; REVISION 3.17 H-1). The scan
+    /// is O(reachable entities); call it off the hot path (e.g. behind a
+    /// debounce), not per keystroke.
     pub fn content_remove(&self, hash: &Hash) -> ContentRemoveOutcome {
         content_remove_if_unbound(
             self.peer.content_store().as_ref(),
@@ -4536,6 +4635,64 @@ impl<'a> StoreAccess<'a> {
         Ok(hash)
     }
 
+    /// Store a content-addressed entity with **no tree binding**, keyed by
+    /// its own content hash. Returns that hash.
+    ///
+    /// The write half of [`Self::get_by_hash`]. Use it for an entity that is
+    /// named by hash and by nothing else — a `system/content` blob or chunk
+    /// behind a pointer payload, or an application's own document under
+    /// `PROPOSAL-APP-CONVENTION-APPLICATION` §2.1 R3. Idempotent, because the
+    /// key *is* the content: the same bytes stored twice are stored once.
+    ///
+    /// ⛔ **Content nothing REACHES is eligible for collection once orphan GC
+    /// lands, so make whatever must be held reachable from a binding** —
+    /// bound itself, or named by hash from an entity that is, transitively.
+    /// The rule is reachability, not a name of its own: a file's chunks are
+    /// held through its blob and the file entity, and a version history's
+    /// through its `head` binding, though no binding names a chunk. Nothing
+    /// collects unreachable content today and nothing promises it never will:
+    /// `OpfsContentStore` defers orphan GC *"until a consumer needs it"*, and
+    /// `entity-registry`'s `local_name.rs` already relies on *"a failed
+    /// pointer-write leaves an orphan body, GC'd later"*. For an app's own
+    /// document that means a bound release entity whose `system/hash` names
+    /// it, which is what R3's shape gives you anyway.
+    ///
+    /// L0, like every method on this handle: it bypasses handler dispatch and
+    /// capability checks. It adds **no authority** — whoever holds the
+    /// `PeerContext` can already reach the content store — and there is no
+    /// tree binding for a capability check to be *about*.
+    ///
+    /// ⚠ **Does not bump `generation`.** [`Self::put`] bumps it because a tree
+    /// binding changed; a keyless put changes no tree, and a render loop
+    /// polling `generation` would redraw for nothing.
+    ///
+    /// ⛔ **The carried `content_hash` is recomputed before the store sees it,
+    /// and a mismatch is refused.** The content store keys by the hash the
+    /// entity *carries* and skips a put whose key it already holds, so an
+    /// entity whose hash does not match its `{type, data}` would sit under
+    /// another entity's name — and shadow the real one when it arrived. With
+    /// no tree binding there is no later reader to notice; the worker's
+    /// `ContentPut` hands this method a hash that crossed a wire.
+    pub fn put_content(&self, entity: Entity) -> Result<Hash, SdkError> {
+        entity
+            .validate()
+            .map_err(|e| SdkError::TreeError(format!("content store put: {e}")))?;
+        self.peer_ctx
+            .peer
+            .content_store()
+            .put(entity)
+            .map_err(|e| SdkError::TreeError(format!("content store put: {e}")))
+    }
+
+    /// Whether the content store holds an entity for this hash.
+    ///
+    /// Cheaper than [`Self::get_by_hash`] when the answer is all you need — it
+    /// does not materialize the entity. Pairs with [`Self::put_content`]; the
+    /// same question about a *path* is [`Self::has`].
+    pub fn has_content(&self, hash: &Hash) -> bool {
+        self.peer_ctx.peer.content_store().has(hash)
+    }
+
     /// List entries under a prefix.
     pub fn list(&self, prefix: &str) -> Vec<LocationEntry> {
         self.peer_ctx.peer.location_index().list(prefix)
@@ -5162,6 +5319,79 @@ mod tests {
         assert_eq!(ctx.content_remove(&h2), ContentRemoveOutcome::StillBound);
         // A second reclaim of h1 is now a no-op (already gone).
         assert_eq!(ctx.content_remove(&h1), ContentRemoveOutcome::Absent);
+    }
+
+    /// REVISION 3.17 DRAFT 3 H-1 (`REV-RETAIN-CLOSURE`'s shape): a version is
+    /// unbound and names its bytes only through hashes — head → version → trie
+    /// → file record → blob. After the file is overwritten at its path, the old
+    /// record and blob are bound nowhere, and a binding-only reclaim reaped them
+    /// out from under the retained version. Both are still live.
+    #[test]
+    fn content_remove_keeps_every_byte_a_retained_version_names() {
+        use entity_entity::Entity;
+        let ctx = make_peer_context();
+        let store = ctx.store();
+        let cs = ctx.peer.content_store();
+        let pid = ctx.peer_id().to_string();
+        let bstr = |h: &Hash| ciborium::Value::Bytes(h.to_bytes().to_vec());
+        let map = |fields: Vec<(&str, ciborium::Value)>| {
+            entity_ecf::to_ecf(&ciborium::Value::Map(
+                fields
+                    .into_iter()
+                    .map(|(k, v)| (entity_ecf::text(k), v))
+                    .collect(),
+            ))
+        };
+
+        let blob = Entity::new("system/content/blob", b"earlier bytes".to_vec()).unwrap();
+        let blob_h = cs.put(blob).unwrap();
+        let file = Entity::new("app/test/file", map(vec![("blob", bstr(&blob_h))])).unwrap();
+        let file_h = file.content_hash;
+        let file_path = format!("/{pid}/app/test/doc");
+        store.put(&file_path, file).unwrap();
+        let trie = Entity::new("system/tree/node", map(vec![("doc", bstr(&file_h))])).unwrap();
+        let trie_h = cs.put(trie).unwrap();
+        let version = Entity::new(
+            "system/revision/entry",
+            map(vec![
+                ("parents", ciborium::Value::Array(vec![])),
+                ("root", bstr(&trie_h)),
+            ]),
+        )
+        .unwrap();
+        let head_path = format!("/{pid}/system/revision/test/head");
+        store.put(&head_path, version).unwrap();
+
+        // Overwrite the file: the earlier record and its blob are bound nowhere.
+        let later = Entity::new("app/test/file", map(vec![("blob", bstr(&trie_h))])).unwrap();
+        store.put(&file_path, later).unwrap();
+        assert!(ctx
+            .peer
+            .location_index()
+            .list("")
+            .iter()
+            .all(|e| e.hash != file_h));
+
+        assert_eq!(
+            ctx.content_remove(&file_h),
+            ContentRemoveOutcome::StillBound
+        );
+        assert_eq!(
+            ctx.content_remove(&blob_h),
+            ContentRemoveOutcome::StillBound
+        );
+        assert!(
+            cs.get(&blob_h).is_some(),
+            "the retained version's bytes survive"
+        );
+
+        // Control: a blob nothing names is reclaimed — the refusal above is the
+        // closure's, not a reclaim that refuses everything. (Unbinding the head
+        // does not free the earlier blob on this peer: its history transitions
+        // name the earlier record too, which is the same rule.)
+        let orphan = Entity::new("system/content/blob", b"named by nothing".to_vec()).unwrap();
+        let orphan_h = cs.put(orphan).unwrap();
+        assert_eq!(ctx.content_remove(&orphan_h), ContentRemoveOutcome::Removed);
     }
 
     #[test]
@@ -6402,6 +6632,100 @@ mod tests {
         let ctx = make_peer_context();
         // A hash that doesn't correspond to any stored entity.
         let bogus = Hash::new(0, [0xab; 32]);
+        assert!(ctx.store().get_by_hash(&bogus).is_none());
+    }
+
+    /// `put_content` is `get_by_hash`'s write half, and it binds **no path**.
+    /// Both halves are asserted in one test on purpose: a content put that
+    /// quietly bound a key would pass the round-trip and fail the tree.
+    #[test]
+    fn put_content_round_trips_by_hash_and_binds_no_path() {
+        let ctx = make_peer_context();
+        let store = ctx.store();
+        let before = store.list("").len();
+
+        let entity = make_entity("system/content/blob", "unnamed bytes");
+        let hash = store.put_content(entity.clone()).expect("content put");
+
+        let back = store
+            .get_by_hash(&hash)
+            .expect("put_content's hash resolves through get_by_hash");
+        assert_eq!(back.entity_type, entity.entity_type);
+        assert_eq!(back.data, entity.data);
+        assert!(store.has_content(&hash), "has_content agrees with get");
+        assert_eq!(
+            store.list("").len(),
+            before,
+            "a keyless put binds no path — list(\"\") must not change"
+        );
+    }
+
+    /// The same bytes stored twice are stored once, because the key *is* the
+    /// content. This is what lets a caller put without checking first.
+    #[test]
+    fn put_content_is_idempotent_on_the_same_bytes() {
+        let ctx = make_peer_context();
+        let store = ctx.store();
+        let entity = make_entity("system/content/blob", "same bytes");
+        let a = store.put_content(entity.clone()).expect("first");
+        let b = store.put_content(entity).expect("second");
+        assert_eq!(a, b, "content-addressed: one hash, one entity");
+    }
+
+    /// ⚠ A keyless put changes no tree binding, so it must not bump
+    /// `generation` — a render loop polling it would redraw for nothing.
+    /// Paired with `store_access_increments_generation`, which pins the
+    /// opposite for `put`.
+    #[test]
+    fn put_content_does_not_bump_generation() {
+        let ctx = make_peer_context();
+        assert_eq!(ctx.store().generation(), 0);
+        ctx.store()
+            .put_content(make_entity("system/content/blob", "quiet"))
+            .expect("content put");
+        assert_eq!(
+            ctx.store().generation(),
+            0,
+            "no tree binding changed, so nothing observing the tree should wake"
+        );
+    }
+
+    /// ⛔ An entity whose carried hash is not its own is refused, and nothing
+    /// is stored under either hash. Otherwise the forged key would shadow the
+    /// entity that really has that hash, since the store skips a held key.
+    #[test]
+    fn put_content_refuses_an_entity_whose_hash_is_not_its_own() {
+        let ctx = make_peer_context();
+        let store = ctx.store();
+        let victim = make_entity("system/content/blob", "the real bytes");
+        let mut forged = make_entity("system/content/blob", "other bytes");
+        let honest_hash = forged.content_hash;
+        forged.content_hash = victim.content_hash;
+
+        assert!(
+            store.put_content(forged).is_err(),
+            "a mismatched hash is refused"
+        );
+        assert!(
+            !store.has_content(&victim.content_hash),
+            "nothing kept under the forged key"
+        );
+        assert!(!store.has_content(&honest_hash), "nor under the honest one");
+
+        let h = store
+            .put_content(victim.clone())
+            .expect("the real entity still lands");
+        assert_eq!(store.get_by_hash(&h).expect("held").data, victim.data);
+    }
+
+    /// `has_content` is false for a hash nobody stored — the companion of
+    /// `store_access_get_by_hash_missing_returns_none`, so the cheap check and
+    /// the materializing one cannot disagree about absence.
+    #[test]
+    fn has_content_is_false_for_an_unstored_hash() {
+        let ctx = make_peer_context();
+        let bogus = Hash::new(0, [0xcd; 32]);
+        assert!(!ctx.store().has_content(&bogus));
         assert!(ctx.store().get_by_hash(&bogus).is_none());
     }
 

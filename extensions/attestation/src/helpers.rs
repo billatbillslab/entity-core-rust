@@ -593,13 +593,16 @@ pub fn walk_attesting_chain_excluding<T>(
 where
     T: Fn(&AttestationData, &AttestationCtx) -> bool,
 {
-    let mut visited = std::collections::HashSet::new();
-    visited.insert(*start_hash);
+    // §9.1 (`POST-0.8.3.31-A` X-10′): `max_depth` MAY be lowered, MUST NOT be
+    // raised above 32.
+    let max_depth = max_depth.min(DEFAULT_MAX_DEPTH);
+    let mut visited = std::collections::HashMap::new();
     let mut chain = vec![(*start_hash, start.clone())];
     if walk_existential(
         &mut chain,
         &mut visited,
         &terminate,
+        0,
         max_depth,
         ctx,
         admissible,
@@ -611,11 +614,28 @@ where
     }
 }
 
+/// §5.1's `walk_from(chain, depth)`, transcribed.
+///
+/// ⛔ **Two rules, both `[MUST]` since `POST-0.8.3.31-A` X-10′ (§9.1):**
+///
+/// - **The bound is checked BEFORE `terminate`.** A chain is at most
+///   `max_depth` attestations, the start included: a terminator at depth 31
+///   is accepted and at 32 is not. This walk checked `terminate` first and
+///   then `remaining == 0`, so it accepted a 33-attestation chain go refused
+///   — one chain split the cohort.
+/// - **`visited` is a MIN-DEPTH map** (`content_hash → smallest depth
+///   explored`; folded companion item 16). This was a global set, which
+///   refuses a chain that exists: in the diamond S→P₁→P₂→P₃→X and S→Q→X with
+///   X→T terminating at `max_depth` 5, the long arm reaches X first at depth
+///   4, fails the bound, and the short arm's X at depth 2 was then skipped as
+///   seen. A path-local set is the other wrong reading (exponential).
+#[allow(clippy::too_many_arguments)]
 fn walk_existential<T>(
     chain: &mut Vec<(Hash, AttestationData)>,
-    visited: &mut std::collections::HashSet<Hash>,
+    visited: &mut std::collections::HashMap<Hash, usize>,
     terminate: &T,
-    remaining: usize,
+    depth: usize,
+    max_depth: usize,
     ctx: &AttestationCtx,
     admissible: &dyn Fn(&Hash, &AttestationData) -> bool,
     excluded: &dyn Fn(&Hash, &AttestationData) -> bool,
@@ -623,15 +643,19 @@ fn walk_existential<T>(
 where
     T: Fn(&AttestationData, &AttestationCtx) -> bool,
 {
-    let current = chain.last().expect("non-empty").1.clone();
+    let (current_hash, current) = chain.last().expect("non-empty").clone();
+    if visited.get(&current_hash).is_some_and(|&d| d <= depth) {
+        return false;
+    }
+    visited.insert(current_hash, depth);
+    if depth >= max_depth {
+        return false;
+    }
     if terminate(&current, ctx) {
         return true;
     }
-    if remaining == 0 {
-        return false;
-    }
     for (p_hash, p) in find_authorizing_candidates_with(&current.attesting, ctx, admissible) {
-        if excluded(&p_hash, &p) || !visited.insert(p_hash) {
+        if excluded(&p_hash, &p) {
             continue;
         }
         chain.push((p_hash, p));
@@ -639,7 +663,8 @@ where
             chain,
             visited,
             terminate,
-            remaining - 1,
+            depth + 1,
+            max_depth,
             ctx,
             admissible,
             excluded,

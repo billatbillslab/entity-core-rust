@@ -498,10 +498,18 @@ impl EntityUri {
         }
     }
 
-    /// Check if a string segment looks like a Base58 PeerID (46 chars).
+    /// Check if a string segment looks like a Base58 PeerID (§5.4
+    /// `is_peer_id`): **at least** 46 Base58 characters.
+    ///
+    /// 46 is the Ed25519 identity form and the minimum; a longer key or hash
+    /// produces a longer peer-id, and a declared form of 47–48 characters is a
+    /// peer-id here as at every other seat (I-3, core §1.5). This required
+    /// exactly 46, so such a first segment was `400` here and `200` at go, py
+    /// and keystone. Whether the form is DECLARED is §1.5's question and lives
+    /// in `entity-crypto` (`check_path_peer_id_form`), not here.
     pub fn is_peer_id(segment: &str) -> bool {
         const BASE58: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-        segment.len() == 46 && segment.bytes().all(|b| BASE58.contains(&b))
+        segment.len() >= 46 && segment.bytes().all(|b| BASE58.contains(&b))
     }
 
     /// The dispatch path of `uri` (§1.4 / §5.2 `dispatch_path`): qualify,
@@ -1224,6 +1232,33 @@ mod tests {
         ));
     }
 
+    /// I-3: §5.4's `is_peer_id` is a MINIMUM, not an exact length. 45 is
+    /// refused; 46, 47 and 48 Base58 characters are all peer-id shaped.
+    #[test]
+    fn is_peer_id_is_a_minimum_of_46_not_an_exact_length() {
+        assert!(!EntityUri::is_peer_id(&"A".repeat(45)));
+        for n in [46, 47, 48] {
+            assert!(EntityUri::is_peer_id(&"A".repeat(n)), "{n} chars");
+        }
+        // The alphabet still binds at every length.
+        assert!(!EntityUri::is_peer_id(&format!("{}0", "A".repeat(47))));
+    }
+
+    /// I-3, the shape arch read: a DECLARED-form peer-id longer than 46. A
+    /// secp256k1 (`0x09`) identity-form id carries a 33-byte compressed key,
+    /// 35 bytes in all, which is 47–48 Base58 characters. It roots a valid
+    /// absolute path, on the structural check and on §1.5's form clause.
+    #[test]
+    fn a_declared_form_peer_id_of_47_or_48_chars_roots_an_absolute_path() {
+        let pid = entity_crypto::synthesize_peer_id_for_fixture(0x09, 0x00, &[2u8; 33]);
+        let pid = pid.as_str();
+        assert!((47..=48).contains(&pid.len()), "len {}", pid.len());
+        let path = format!("/{pid}/data/x");
+        assert_eq!(EntityUri::validate_absolute_path(&path), Ok(()));
+        assert_eq!(entity_crypto::check_path_peer_id_form(&path), Ok(()));
+        assert_eq!(EntityUri::dispatch_path(&path, "unused"), Ok(path.clone()));
+    }
+
     // --- qualify_path tests ---
 
     #[test]
@@ -1313,7 +1348,8 @@ mod tests {
             "entity://notapeer/system/tree".to_string(),
             "entity:///system/tree".to_string(),
             "/system/tree".to_string(),
-            format!("entity://{}x/system/tree", local),
+            // Not Base58 (`0`): a SHAPE refusal, which is this layer's.
+            format!("entity://{}0/system/tree", local),
         ] {
             assert_eq!(
                 EntityUri::extract_peer(&refused, local.as_str()),
@@ -1322,6 +1358,19 @@ mod tests {
             );
             assert!(EntityUri::dispatch_path(&refused, local.as_str()).is_err());
         }
+        // ⚠ Re-taken under I-3, not ported: this row used `{local}x` — 47
+        // Base58 characters — as a refused authority while `is_peer_id`
+        // required exactly 46. §5.4's `is_peer_id` is a MINIMUM, and §5.4's
+        // form clause refuses only a segment that DECODES into an undeclared
+        // form; one that does not decode is left addressable (0.8.3.24). So
+        // by the text it is a peer — a different one from the local peer,
+        // which no grant naming the local peer reaches.
+        let long = format!("{}x", local);
+        assert_eq!(
+            EntityUri::extract_peer(&format!("entity://{long}/system/tree"), local.as_str()),
+            long,
+            "a 47-char Base58 authority is a peer-id segment, and not the local peer"
+        );
         assert_ne!(NO_PEER, local.as_str());
         assert_eq!(
             EntityUri::extract_peer(&format!("entity://{}/system/tree", local), local.as_str()),

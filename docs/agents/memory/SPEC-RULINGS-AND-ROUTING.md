@@ -750,3 +750,19 @@ log --oneline <last CHANGELOG commit>..` over code paths, and check each `feat`/
 `[Unreleased]` section. A script that does (1) across `TRACKER-*.md` would make this a check, and
 then this entry is deleted.
 
+
+## A "cheaper variant" of a spec procedure is a different predicate (2026-11-07, IDENTITY §3.6)
+
+**Symptom you arrive with:** a counterpart warns that the spec's pseudocode is exponential as
+written, and your seat does not show the cost.
+
+**Mechanism.** §3.6 step 5 is `identity_verify_cert(link)` for every link, which re-walks each
+link's chain: 2^N read literally (go measured 35 s at 18 links). Ours never paid it because the
+links ran `identity_verify_cert_no_chain`, written "to avoid infinite recursion", which also
+skipped **step 3** (authority revocation). So a link revoked by its quorum left every cert under
+it verifying. The absent cost was the symptom of the missing step.
+**Rule:** when a literal reading is too expensive, keep the procedure and memoise its VERDICT for
+one top-level call (one call sees one state); never substitute a variant that drops steps.
+**Enforcement:** `s36_a_link_its_quorum_revoked_fails_the_chain_below_it` (red before the fix),
+`s36_a_long_chain_verifies_each_link_once` (24 links in 0.05 s; with kept verdicts unread it did
+not finish in 120 s).

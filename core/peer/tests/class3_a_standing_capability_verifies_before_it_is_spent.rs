@@ -1,0 +1,244 @@
+//! Class 3 (go 11-06-b §3 row 3; CONTINUATION §3.6 step 5, §4.2, §4.3): a
+//! continuation's stored `dispatch_capability` is VERIFIED before an advance
+//! spends it — signatures, local root, validity, revocation — and one that
+//! does not verify refuses the dispatch.
+//!
+//! go's driven case: an installer holding only `install` + `advance` stores a
+//! self-authored `/*/*` cap and reaches a handler it has no grant for. Here
+//! the local sub-dispatch decoded `opts.capability` and made it §6.8 row 1's
+//! principal without verifying anything. Every refusing row has a control on
+//! the same drive that is served, so a seam refusing every armed dispatch
+//! fails the controls.
+
+#![cfg(not(target_arch = "wasm32"))]
+
+use entity_capability::{CapabilityToken, GrantEntry, Granter, IdScope, PathScope};
+use entity_crypto::Keypair;
+use entity_entity::Entity;
+use entity_hash::Hash;
+use entity_peer::PeerBuilder;
+
+const SEEDED: &str = "app/ledger";
+
+fn wide() -> Vec<GrantEntry> {
+    vec![GrantEntry {
+        readable: true,
+        handlers: PathScope::all(),
+        resources: PathScope::new(vec!["/*/*".into()]),
+        operations: IdScope::all(),
+        peers: None,
+        constraints: None,
+        allowances: None,
+    }]
+}
+
+struct Armed {
+    signer: Option<Keypair>,
+    granter: Hash,
+    parent: Option<Hash>,
+    expires_at: Option<u64>,
+}
+
+struct Fixture {
+    peer: entity_peer::Peer,
+    kp: Keypair,
+}
+
+impl Fixture {
+    fn new(seed: u8) -> Self {
+        let peer = PeerBuilder::new()
+            .keypair(Keypair::from_seed([seed; 32]))
+            .build()
+            .unwrap();
+        let shared = peer.shared();
+        let pid = peer.peer_id().to_string();
+        let seeded =
+            Entity::new("test/ledger", entity_ecf::to_ecf(&entity_ecf::text("x"))).unwrap();
+        let h = shared.content_store.put(seeded).unwrap();
+        shared.location_index.set(&format!("/{pid}/{SEEDED}"), h);
+        Self {
+            peer,
+            kp: Keypair::from_seed([seed; 32]),
+        }
+    }
+    fn identity(&self) -> Hash {
+        self.kp.peer_entity().unwrap().content_hash
+    }
+    /// A capability persisted as install persists it: the entity in the store,
+    /// its granter's signature kept at the granter's §3.5 pointer.
+    fn arm(&self, a: Armed) -> Entity {
+        let shared = self.peer.shared();
+        let cap = CapabilityToken {
+            minted_under: None,
+            grants: wide(),
+            granter: Granter::Single(a.granter),
+            grantee: self.identity(),
+            parent: a.parent,
+            created_at: 0,
+            expires_at: a.expires_at,
+            not_before: None,
+            delegation_caveats: None,
+        }
+        .to_entity()
+        .unwrap();
+        shared.content_store.put(cap.clone()).unwrap();
+        if let Some(signer) = a.signer {
+            let id = signer.peer_entity().unwrap();
+            shared.content_store.put(id.clone()).unwrap();
+            let sig = entity_types::SignatureData {
+                target: cap.content_hash,
+                signer: id.content_hash,
+                signature: signer.sign(&cap.content_hash.to_bytes()).to_vec(),
+            }
+            .to_entity()
+            .unwrap();
+            let sh = shared.content_store.put(sig).unwrap();
+            shared.location_index.set(
+                &entity_hash::invariant_signature_path(
+                    signer.peer_id().as_str(),
+                    &cap.content_hash,
+                ),
+                sh,
+            );
+        }
+        cap
+    }
+    fn mine(&self, parent: Option<Hash>, expires_at: Option<u64>) -> Entity {
+        self.arm(Armed {
+            signer: Some(Keypair::from_seed(self.kp.secret_key_bytes())),
+            granter: self.identity(),
+            parent,
+            expires_at,
+        })
+    }
+    /// The advance's sub-dispatch: a tree `get` of the seeded path under the
+    /// armed capability, by a deputy whose own grant covers everything — so
+    /// only the armed capability can refuse it.
+    async fn spend(&self, armed: Entity) -> (u32, String) {
+        let shared = self.peer.shared();
+        let pid = self.peer.peer_id().to_string();
+        let ceiling = CapabilityToken {
+            minted_under: None,
+            grants: wide(),
+            granter: Granter::Single(self.identity()),
+            grantee: self.identity(),
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+        };
+        let execute_fn = entity_peer::connection::make_execute_fn(
+            shared.clone(),
+            Some(self.identity()),
+            std::collections::HashMap::new(),
+            None,
+            None,
+            entity_peer::connection::DispatchCeiling::Handler(Some(Box::new(ceiling))),
+        );
+        let opts = entity_handler::ExecuteOptions {
+            capability: Some(armed),
+            resource: Some(entity_capability::ResourceTarget {
+                targets: vec![format!("/{pid}/{SEEDED}")],
+                exclude: vec![],
+            }),
+            ..Default::default()
+        };
+        let params = Entity::new(
+            "primitive/any",
+            entity_ecf::to_ecf(&entity_ecf::Value::Null),
+        )
+        .unwrap();
+        match execute_fn(
+            format!("entity://{pid}/system/tree"),
+            "get".into(),
+            params,
+            opts,
+        )
+        .await
+        {
+            Ok(r) => {
+                let code = entity_handler::decode_error_entity(&r.result)
+                    .and_then(|(c, _)| c)
+                    .unwrap_or_default();
+                (r.status, code)
+            }
+            Err(e) => (599, e.to_string()),
+        }
+    }
+}
+
+fn denied() -> (u32, String) {
+    (403, "capability_denied".into())
+}
+
+#[tokio::test]
+async fn an_unsigned_self_authored_wide_cap_is_not_spent() {
+    let f = Fixture::new(0x81);
+    let unsigned = f.arm(Armed {
+        signer: None,
+        granter: f.identity(),
+        parent: None,
+        expires_at: None,
+    });
+    assert_eq!(f.spend(unsigned).await, denied());
+    assert_eq!(
+        f.spend(f.mine(None, None)).await.0,
+        200,
+        "control: signed and local"
+    );
+}
+
+#[tokio::test]
+async fn a_cap_revoked_after_install_is_not_spent() {
+    let f = Fixture::new(0x82);
+    let cap = f.mine(None, None);
+    assert_eq!(
+        f.spend(cap.clone()).await.0,
+        200,
+        "control: before the revoke"
+    );
+    let shared = f.peer.shared();
+    assert!(entity_handler::write_revocation_marker(
+        f.peer.peer_id().as_str(),
+        &cap.content_hash,
+        f.identity(),
+        None,
+        1,
+        shared.content_store.as_ref(),
+        shared.location_index.as_ref(),
+    ));
+    assert_eq!(f.spend(cap).await, (403, "capability_revoked".into()));
+}
+
+#[tokio::test]
+async fn an_expired_ancestor_under_a_leaf_with_no_expiry_is_not_spent() {
+    let f = Fixture::new(0x83);
+    let expired_root = f.mine(None, Some(1));
+    let leaf = f.mine(Some(expired_root.content_hash), None);
+    // A leaf with no expiry under a finite ancestor fails §5.6's attenuation
+    // (structure) before validity is judged — so the authorization refusal.
+    assert_eq!(f.spend(leaf).await, denied());
+    let ended = f.mine(None, Some(1));
+    assert_eq!(
+        f.spend(ended).await,
+        (403, "capability_expired".into()),
+        "an ended leaf"
+    );
+    let live_root = f.mine(None, None);
+    let leaf = f.mine(Some(live_root.content_hash), None);
+    assert_eq!(f.spend(leaf).await.0, 200, "control: a live ancestor");
+}
+
+#[tokio::test]
+async fn a_foreign_root_is_not_a_local_dispatch_authority() {
+    let f = Fixture::new(0x84);
+    let stranger = Keypair::from_seed([0x85; 32]);
+    let foreign = f.arm(Armed {
+        granter: stranger.peer_entity().unwrap().content_hash,
+        signer: Some(stranger),
+        parent: None,
+        expires_at: None,
+    });
+    assert_eq!(f.spend(foreign).await, denied());
+}

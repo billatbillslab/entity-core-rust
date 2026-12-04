@@ -31,6 +31,24 @@
 //! Available only when `entity-sdk` is built with the `continuation`
 //! feature enabled (which transitively pulls
 //! `entity-peer/continuation`, where the handler is registered).
+//!
+//! ## Reaching these ops without a `PeerContext` — `K-17`
+//!
+//! As in [`crate::revision`]: the params builders, the `ExecuteOptions`
+//! helper and the two result checks are **`pub`**, so a consumer that
+//! dispatches through its own router can use this extension's typed wire
+//! vocabulary without holding a `PeerContext`.
+//!
+//! ⛔ **[`path_resource_opts`] is the one a hand-rolled caller gets wrong.**
+//! `install`, `resume`, `advance` and `abandon` carry the continuation's path
+//! as the **resource target**, not in the params body — `abandon` and `resume`
+//! send an empty body ([`empty_params`]) and say everything through the
+//! options. A caller that puts the path in the params gets a `404` that reads
+//! like a missing continuation.
+//!
+//! [`ContinuationSpec::to_entity`] was already public and is the `install`
+//! body; nothing new is needed for it.
+//!
 
 use crate::sdk::{PeerContext, SdkError};
 use entity_capability::ResourceTarget;
@@ -481,7 +499,7 @@ impl<'a> ContinuationOps<'a> {
 /// single-target `ResourceTarget` (path-as-resource per
 /// PROPOSAL-PATH-AS-RESOURCE-HYGIENE §3.2). Shared by every op in
 /// this module — adding more ops below should reuse this helper.
-fn path_resource_opts(path: String) -> ExecuteOptions {
+pub fn path_resource_opts(path: String) -> ExecuteOptions {
     ExecuteOptions {
         resource: Some(ResourceTarget {
             targets: vec![path],
@@ -494,7 +512,7 @@ fn path_resource_opts(path: String) -> ExecuteOptions {
 /// Construct an empty CBOR-map `primitive/any` entity for ops whose
 /// params are not read (e.g. `abandon` — the resource target carries
 /// the only argument).
-fn empty_params() -> Entity {
+pub fn empty_params() -> Entity {
     let data = entity_ecf::to_ecf(&ciborium::Value::Map(Vec::new()));
     Entity::new("primitive/any", data)
         .expect("empty primitive/any entity construction is infallible")
@@ -506,7 +524,7 @@ fn empty_params() -> Entity {
 /// blob or any CBOR value (auto-encoded to bytes). We pass it as a
 /// pre-encoded bytes blob — that matches the typical inbox-delivered
 /// shape and avoids surprises with CBOR value detection.
-fn build_advance_params(result_bytes: Vec<u8>, status: Option<u32>) -> Entity {
+pub fn build_advance_params(result_bytes: Vec<u8>, status: Option<u32>) -> Entity {
     let mut fields: Vec<(ciborium::Value, ciborium::Value)> = vec![(
         entity_ecf::text("result"),
         ciborium::Value::Bytes(result_bytes),
@@ -524,7 +542,7 @@ fn build_advance_params(result_bytes: Vec<u8>, status: Option<u32>) -> Entity {
 /// or `system/continuation/join`. Rejecting at the wrapper avoids a
 /// round-trip with a clearer error than the handler's
 /// `400 invalid_params`.
-fn check_install_body_type(body: &Entity) -> Result<(), SdkError> {
+pub fn check_install_body_type(body: &Entity) -> Result<(), SdkError> {
     match body.entity_type.as_str() {
         "system/continuation" | "system/continuation/join" => Ok(()),
         other => Err(SdkError::HandlerError(format!(
@@ -540,7 +558,7 @@ fn check_install_body_type(body: &Entity) -> Result<(), SdkError> {
 /// value is taken as bytes (`Bytes` passes through; any other CBOR
 /// value is re-encoded to bytes). We pass `resolution.data` (already
 /// CBOR-encoded) as bytes — the handler accepts that path directly.
-fn build_resume_params(resolution: Option<Entity>) -> Entity {
+pub fn build_resume_params(resolution: Option<Entity>) -> Entity {
     let map = match resolution {
         None => Vec::new(),
         Some(entity) => vec![(
@@ -552,7 +570,7 @@ fn build_resume_params(resolution: Option<Entity>) -> Entity {
     Entity::new("primitive/any", data).expect("primitive/any entity construction is infallible")
 }
 
-fn check_2xx(result: &entity_handler::HandlerResult, op: &'static str) -> Result<(), SdkError> {
+pub fn check_2xx(result: &entity_handler::HandlerResult, op: &'static str) -> Result<(), SdkError> {
     match SdkError::from_handler_result(result, format!("system/continuation:{op}")) {
         Some(err) => Err(err),
         None => Ok(()),

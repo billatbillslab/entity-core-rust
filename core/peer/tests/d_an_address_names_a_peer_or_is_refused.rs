@@ -67,8 +67,21 @@ async fn a_sub_dispatch_at_an_authority_that_is_no_peer_is_400_invalid_path() {
         ("empty authority", |_: &str| {
             "entity:///system/tree".to_string()
         }),
-        ("one character past a peer_id", |p: &str| {
-            format!("entity://{p}x/system/tree")
+        // ⚠ Re-taken under I-3 (`is_peer_id` is a MINIMUM of 46), not ported.
+        // This row was `{p}x` — "one character past a peer_id" — which
+        // decodes to key_type 0x3a, a reserved code with NO declared form, so
+        // §5.4 leaves it addressable (0.8.3.24): by the text it names a peer,
+        // and refusing it was the old exact-46 rule answering. The two below
+        // are what the text refuses at this gate: a SHAPE failure and a FORM
+        // failure.
+        ("a character outside Base58", |p: &str| {
+            format!("entity://{p}0/system/tree")
+        }),
+        ("a declared key_type in no declared form", |_: &str| {
+            // Ed25519 (0x01) identity-form with a 33-byte digest: 47 chars,
+            // shape-valid, and §1.5 fixes the digest at 32.
+            let pid = entity_crypto::synthesize_peer_id_for_fixture(0x01, 0x00, &[7u8; 33]);
+            format!("entity://{}/system/tree", pid.as_str())
         }),
     ] {
         let (status, code, message) = sub_dispatch(uri).await;

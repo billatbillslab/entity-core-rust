@@ -767,7 +767,7 @@ impl ComputeHandler {
             }
         };
         self.location_index.set(&qualified_subgraph, metadata_hash);
-        generation.bound();
+        generation.settle(self.location_index.as_ref(), self.content_store.as_ref());
 
         // Phase 4: Register dependencies for reactive mode (§3.3)
         if let Some(ref engine) = self.engine {

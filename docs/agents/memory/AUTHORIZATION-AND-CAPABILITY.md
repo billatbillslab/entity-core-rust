@@ -1600,3 +1600,35 @@ the same `match kind` in the same edit. The rule is §5's `resolve_controller_fo
 (*"return the cert that terminates at"* `trusts_quorum`): `agent_anchor == att.attesting`.
 **Enforcement:** `a_foreign_quorums_controller_cert_mints_this_agent_no_cap` (mutation-verified red
 with the gate removed). **Grep:** an `issue_*_cap` call with no `agent_anchor` beside it.
+
+## ⛔ An authority that FAILS verification REFUSES — dropping it to "absent" moves the access to another §6.8 row, and widens it
+
+*(2026-11-07, building go's class 3 for cut A; candidate.)* A continuation's `dispatch_capability`
+is §6.8 row 1's **standing principal** on a local advance (`opts.capability` →
+`ctx.principal_capability`). Nothing verified it: a self-authored `/*/*` cap passed
+`check_creator_authority`, because the author was its granter, and was then spent. The obvious fix
+was to verify it and, when it fails, **leave the principal empty**. **That is §6.8 ROW 2**, the
+handler's own behalf, so the access is then judged against the deputy's ceiling alone, and a wide
+ceiling admits it. `rz_level2_sub_dispatch_gap.rs`'s principal-covers-nothing row measured **200
+where it had been 403**: the "stricter" edit was a widening.
+
+**The rule:** an authority someone ARMED for an access, which fails, refuses the access with
+its own code. It never degrades to the absent case, because absence has its own row, and that row
+can be wider. This is the opposite polarity of *"a null/empty grant set authorizes nothing"* above.
+There, absence is the narrow answer. Here it is the wide one, and which it is depends on the row
+absence selects.
+
+**Do:** `connection::standing_principal_verifies` returns the refusal code (`verify_request`'s
+temporal family keeps its own; everything else is `capability_denied`, never a handshake code), and
+the sub-dispatch returns it. **Enforcement:** `core/peer/tests/class3_a_standing_capability_verifies_before_it_is_spent.rs`
+(4 rows, each red with the gate removed) and `rz_level2_sub_dispatch_gap.rs`, under a ceiling that
+covers everything. **Grep before touching a principal:** a `.filter(|cap| …verif…)` that feeds
+`principal_capability`.
+
+⚠ **Two consequences, both found by this fix:** an SDK owner self-cap whose signature was
+*stored, never kept* (the pointer was empty, so every SDK subscribe refused; it is now retained
+and kept, `OWNER_SELF_CAP_EFFECT`); and **the single-sig chain path reads a link's signature
+from the BUNDLE only.** `LocalPeer::with_signature_lookup` serves M4's multi-sig count and nothing
+else, so a verifier assembling a bundle from the store must carry each link's granter signature
+from its §3.5 pointer.
+

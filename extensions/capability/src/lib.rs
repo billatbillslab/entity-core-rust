@@ -20,7 +20,9 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use entity_capability::{decode_grant_entry, is_attenuated, CapabilityToken, GrantEntry, Granter};
+use entity_capability::{
+    decode_grant_entry, is_attenuated, mint_within_presented, CapabilityToken, GrantEntry, Granter,
+};
 use entity_crypto::IdentityKeypair;
 use entity_entity::{Entity, TYPE_SIGNATURE};
 use entity_handler::{
@@ -331,7 +333,17 @@ impl CapabilityHandler {
         // (attenuation floor) AND the matched policy entry (per-peer
         // ceiling), if a policy entry exists. Pure-attenuation flow works
         // without a policy entry by skipping the policy ceiling.
-        if !is_attenuated(&child, caller_cap, &self.local_peer_id) {
+        //
+        // ⛔ The floor is §5.5a surface 4 (X-12): the child in this peer's
+        // frame, the caller's capability in its granter's. The policy
+        // ceiling below is this peer's own and stays local-both.
+        if !mint_within_presented(
+            &child,
+            caller_cap,
+            &self.local_peer_id,
+            &self.identity_hash,
+            |h| ctx.included.get(h),
+        ) {
             return Ok(HandlerResult::error(
                 STATUS_FORBIDDEN,
                 error_entity(
@@ -559,39 +571,24 @@ impl CapabilityHandler {
         // the configurer's token, and resolving it from a request's view would
         // let a caller carry a fresh copy of a revoked one and re-animate a
         // ceiling.
-        let mut live = true;
-        if let Some(exp) = expires_at {
-            let verdict = entity_capability::capability_validity(
-                0,
-                None,
-                Some(exp),
-                &entity_capability::Clocks::now(),
-            );
-            if !verdict.is_valid() {
-                tracing::debug!(
-                    path = %path,
-                    "policy entry is past its own `expires_at` — it still MATCHES and \
-                     grants nothing (revision 15 ruling 1 / F98)"
-                );
-                live = false;
-            }
-        }
-        if let Some(m) = minted_under {
-            let view = LocalRevocationView {
+        // The rule is `entity_protocol::stored_authority_live`, which
+        // IDENTITY's `peer_config` (repair set §7.6 rule 3) answers to as well.
+        let live = entity_protocol::stored_authority_live(
+            expires_at,
+            minted_under,
+            &entity_protocol::DurableRevocationView {
                 local_peer_id: &self.local_peer_id,
                 content_store: self.content_store.as_ref(),
                 location_index: self.location_index.as_ref(),
-            };
-            if self.content_store.get(&m).is_none() || entity_protocol::is_revoked(&m, &view) {
-                tracing::debug!(
-                    path = %path,
-                    minted_under = %m,
-                    "policy entry's `minted_under` is revoked or unresolvable — it still \
-                     MATCHES and grants nothing (revision 15 ruling 1 / F98; S-15 rule 3, \
-                     B C-10)"
-                );
-                live = false;
-            }
+            },
+        );
+        if !live {
+            tracing::debug!(
+                path = %path,
+                "policy entry is past its own `expires_at`, or its `minted_under` is revoked \
+                 or unresolvable — it still MATCHES and grants nothing (revision 15 ruling 1 \
+                 / F98; S-15 rule 3, B C-10)"
+            );
         }
         // No `grants` key at all is not a policy entry we can consult — an
         // entry that carries `grants: []` IS one (the withdrawal form).
@@ -910,7 +907,15 @@ impl CapabilityHandler {
                         not_before: None,
                         delegation_caveats: None,
                     };
-                    if !is_attenuated(&probe, presented, &self.local_peer_id) {
+                    // §5.5a surface 4 (X-12): an entry admitted wider than the
+                    // presented capability is re-minted at every handshake.
+                    if !mint_within_presented(
+                        &probe,
+                        presented,
+                        &self.local_peer_id,
+                        &self.identity_hash,
+                        |h| ctx.included.get(h),
+                    ) {
                         return Ok(HandlerResult::error(
                             STATUS_FORBIDDEN,
                             error_entity(
@@ -1075,7 +1080,7 @@ impl CapabilityHandler {
         }
         self.location_index.set(&path, entry_hash);
         match generation {
-            Some(g) => g.bound(),
+            Some(g) => g.settle(self.location_index.as_ref(), self.content_store.as_ref()),
             // The peer's own entry presents no chain: it replaces whatever a
             // caller's entry at this key retained.
             None => self.retentions.settle_bound(&path, Some(&stored_entry)),
@@ -2287,38 +2292,5 @@ fn from_cbor_value(v: &ciborium::Value) -> entity_ecf::Value {
         // Floats and tags do not appear in a policy entry; ECF has no float
         // and a tag here would already have failed `issuable_grants_refusal`.
         _ => entity_ecf::Value::Null,
-    }
-}
-
-/// ⛔ **The durable-only [`entity_protocol::RevocationView`] this handler needs
-/// to read a policy entry's `parent`** (S-15 rule 3).
-///
-/// ⚠ **Durable ONLY, with no `included` and no carried entities, and that is
-/// the point.** `core/peer`'s `PeerRevocationView` resolves a request's
-/// `included` first so an in-band presented chain can be walked; an entry's
-/// `parent` is the *configurer's* token from an earlier request, and letting a
-/// later caller's `included` answer for it would let that caller carry a fresh
-/// copy of a revoked parent and re-animate a ceiling nobody authorized.
-///
-/// ⚠ **Not a second copy of the rule.** The walk itself is
-/// `entity_protocol::is_revoked` — one implementation, as §5.2's refusal order
-/// requires — and this type supplies only the three reads it needs.
-struct LocalRevocationView<'a> {
-    local_peer_id: &'a str,
-    content_store: &'a dyn ContentStore,
-    location_index: &'a dyn LocationIndex,
-}
-
-impl entity_protocol::RevocationView for LocalRevocationView<'_> {
-    fn resolve(&self, h: &Hash) -> Option<Entity> {
-        self.content_store.get(h)
-    }
-
-    fn locate(&self, path: &str) -> Option<Hash> {
-        self.location_index.get(path)
-    }
-
-    fn local_peer_id(&self) -> &str {
-        self.local_peer_id
     }
 }

@@ -13,6 +13,37 @@ release. Published numbers are oracle-pinned and reproducible.
 
 Development lands on `dev`; `master` carries the last release.
 
+### Changed — revision prefixes are absolute everywhere, a config delete names its prefix, and five authority fixes
+
+**Breaking: yes.** On the wire and in the crate surface:
+
+- **A revision or tracking prefix is read as its absolute path by every engine.** `/` is now the universal tree:
+  every namespace this peer holds, with fully qualified trie keys. It used to mean this peer's own subtree, which is
+  now spelled `/{peer_id}/`. A tracked root is stored at `system/tree/root/{absolute prefix}`, so `project/` moves
+  to `system/tree/root/{peer_id}/project`. A prefix in another peer's namespace is tracked and auto-versioned, with
+  its head in this peer's namespace. A prefix that does not end in `/` is refused with `400 invalid_params`. The
+  required excludes are checked in the prefix's own frame, so under `/` the covering pattern is
+  `{peer_id}/system/*`. `--serve-closure-root` publishes `/{peer_id}/` as before.
+- **`system/revision/config-params` gains `prefix`**, and a `delete` is addressed by it (`400
+  config/invalid-prefix` when absent, `404 config/not-found`). `name` is a label. The SDK's `config_delete` sends
+  its argument as the prefix; `build_config_params_at` takes a separate label.
+- **`identity:configure` at a caller's request records the caller's capability** on `peer_config`
+  (`minted_under`, `expires_at`, both new fields on `PeerConfigData`). Controller capabilities expire no later than
+  the record. A record whose link is revoked or expired mints nothing, including when a controller certificate
+  arrives by sync. A `configure` with no caller that is not the peer's own act is refused with `403
+  capability_denied`.
+- **A result deliver token names exactly one handler, one path and one operation.** The peer's handler-scope check
+  reads the resolved handler, which is what §5.2 specifies; it used to read the request path.
+- **An identity certificate chain verifies every link in full**, authority revocation included. A link revoked by
+  its quorum now fails the chain below it. Each link is verified once per call.
+- **`tree:merge` refuses a `source_envelope` that is not an envelope**, and names the upstream error when one was
+  forwarded. It also refuses a source, base or target that is not a snapshot.
+- **Retention:** a hold begun before a bind survives a concurrent write at the path, and a bind the index refused
+  releases it. The store refuses a cross-peer cascade before the write, never after it.
+- **`local/files`** unbinds a deleted file only when the root is present and readable and the file is not found.
+- **`content_remove_if_unbound`** also refuses a hash any binding reaches through hash references, so a retained
+  version's bytes survive.
+
 ### Changed — identity repair set §7: a write is judged to a fixed point, `put` is an arrival, and §9.2 confines non-handle controllers
 
 **Breaking: yes, on the wire.** Four behaviours change. Nothing is removed from the crate surface. `entity_store::PostMergeHook` now

@@ -56,10 +56,11 @@ pub use session_proof::{
 pub use verify::{
     capability_path_for_scan, chain_validity, check_creator_authority, collect_authority_chain,
     collect_chain_bundle, decode_execute_fields, is_operator_class_for, is_revoked,
-    revocation_marker_path, verify_capability_chain, verify_capability_chain_structure,
-    verify_request, verify_request_staged, verify_request_with_ctx, ChainWalkError,
-    CreatorAuthorityResult, ExecuteFields, LocalPeer, PendingChecks, RevocationView,
-    VerifiedRequest, VerifyContext, MAX_CHAIN_DEPTH, REVOCATIONS_PREFIX,
+    revocation_marker_path, stored_authority_live, verify_capability_chain,
+    verify_capability_chain_structure, verify_request, verify_request_staged,
+    verify_request_with_ctx, ChainWalkError, CreatorAuthorityResult, DurableRevocationView,
+    ExecuteFields, LocalPeer, PendingChecks, RevocationView, VerifiedRequest, VerifyContext,
+    MAX_CHAIN_DEPTH, REVOCATIONS_PREFIX,
 };
 
 #[derive(Debug, Error)]

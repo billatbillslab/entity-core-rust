@@ -27,7 +27,15 @@ pub struct RevisionEntryData {
 }
 
 /// Decode a revision entry entity's CBOR data.
+///
+/// ⛔ **Only a `system/revision/entry` is one** (cut B B-5: a typed decode
+/// refuses an entity of another type). Every head, branch, tag and parent hash
+/// is resolved through here; decoded by shape, any entity with a `root` and a
+/// `parents` field was read as a version.
 pub fn decode_revision_entry(entity: &Entity) -> Option<RevisionEntryData> {
+    if entity.entity_type != TYPE_REVISION_ENTRY {
+        return None;
+    }
     let val: ciborium::Value = ciborium::from_reader(entity.data.as_slice()).ok()?;
     let map = val.as_map()?;
 
@@ -331,6 +339,19 @@ pub fn detect_oscillation(
 
 #[cfg(test)]
 mod tests {
+
+    /// B-5: an entity of another type with a version's shape is not a version.
+    #[test]
+    fn only_a_revision_entry_decodes_as_one() {
+        let data = RevisionEntryData {
+            root: Hash::compute("t", b"root"),
+            parents: vec![],
+        };
+        let entry = build_revision_entry(&data).unwrap();
+        assert!(decode_revision_entry(&entry).is_some(), "control");
+        let lookalike = Entity::new("app/not-a-version", entry.data.clone()).unwrap();
+        assert!(decode_revision_entry(&lookalike).is_none());
+    }
     use super::*;
     use entity_store::MemoryContentStore;
     use entity_tree::trie;

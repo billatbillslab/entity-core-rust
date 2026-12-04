@@ -21,7 +21,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use entity_capability::{is_attenuated, CapabilityToken, GrantEntry, Granter, IdScope, PathScope};
+use entity_capability::{
+    is_attenuated, mint_within_presented, CapabilityToken, GrantEntry, Granter, IdScope, PathScope,
+};
 use entity_crypto::IdentityKeypair;
 use entity_ecf::{text, to_ecf, Value};
 use entity_entity::{Entity, TYPE_SIGNATURE};
@@ -311,7 +313,16 @@ impl RoleHandler {
             self.identity_hash,
             cap_expires_at,
         );
-        if !is_attenuated(&hypothetical, caller_cap, &self.local_peer_id) {
+        // EXTENSION-ROLE §4.3 step 5 frames (X-12, E7): the synthetic
+        // capability is this peer's and read locally; caller_capability in
+        // its granter's frame.
+        if !mint_within_presented(
+            &hypothetical,
+            caller_cap,
+            &self.local_peer_id,
+            &self.identity_hash,
+            |h| ctx.included.get(h),
+        ) {
             return Ok(error(
                 STATUS_FORBIDDEN,
                 "assigner_authority_insufficient",
@@ -901,7 +912,16 @@ impl RoleHandler {
             self.identity_hash,
             define_expires_at,
         );
-        if !is_attenuated(&hypothetical, caller_cap, &self.local_peer_id) {
+        // EXTENSION-ROLE §4.3 step 5 frames (X-12, E7): the synthetic
+        // capability is this peer's and read locally; caller_capability in
+        // its granter's frame.
+        if !mint_within_presented(
+            &hypothetical,
+            caller_cap,
+            &self.local_peer_id,
+            &self.identity_hash,
+            |h| ctx.included.get(h),
+        ) {
             return Ok(error(
                 STATUS_FORBIDDEN,
                 "assigner_authority_insufficient",
@@ -936,6 +956,7 @@ impl RoleHandler {
             &context,
             &role_name,
             ctx.caller_capability.as_ref(),
+            &ctx.included,
             ctx.author,
         )?;
 
@@ -1009,6 +1030,7 @@ impl RoleHandler {
             &context,
             &role_name,
             ctx.caller_capability.as_ref(),
+            &ctx.included,
             ctx.author,
         )?;
         Ok(re_derive_result(summary))
@@ -1341,6 +1363,8 @@ impl RoleHandler {
         context: &str,
         role_name: &str,
         caller_cap: Option<&CapabilityToken>,
+        // Resolves `caller_cap`'s granter for its frame (§5.5a surface 4).
+        included: &HashMap<Hash, Entity>,
         // §7 rev 10's seam clause reads both parties of the root it mints, and
         // the cascade's author is whoever called `define` / `re-derive` — a
         // re-derivation is a fresh mint, so the rule reaches it exactly as it
@@ -1458,7 +1482,15 @@ impl RoleHandler {
                     self.identity_hash,
                     cap_expires_at,
                 );
-                if !is_attenuated(&hyp, cap, &self.local_peer_id) {
+                // §5.5a surface 4 (X-12, E7 "by reference"): a re-derive is
+                // a fresh mint, framed as `assign` is.
+                if !mint_within_presented(
+                    &hyp,
+                    cap,
+                    &self.local_peer_id,
+                    &self.identity_hash,
+                    |h| included.get(h),
+                ) {
                     summary.skipped_grantees.push(grantee_hash);
                     continue;
                 }

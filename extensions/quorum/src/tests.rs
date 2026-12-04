@@ -2020,3 +2020,116 @@ async fn item47_an_unregistered_mode_is_quorum_resolver_unavailable() {
         Some(&text("quorum_resolver_unavailable"))
     );
 }
+
+fn add_statement(
+    h: &mut Harness,
+    q: Hash,
+    attested: Hash,
+    kind: &str,
+    supersedes: Option<Hash>,
+    signers: &[&str],
+) -> (Hash, AttestationData) {
+    let att = AttestationData {
+        attesting: q,
+        attested,
+        properties: vec![(text("kind"), text(kind))],
+        supersedes,
+        not_before: None,
+        expires_at: None,
+    };
+    let entity = att.to_entity().unwrap();
+    let hash = entity.content_hash;
+    h.content_store.put(entity).unwrap();
+    h.attestation_index.insert(hash, att.clone());
+    h.sign_with(&hash, signers);
+    (hash, att)
+}
+
+/// ⛔ T-1b (`POST-0.8.3.31-A` DRAFT 2 §4, E8; DRAFT 2 §5's rows). Q{a} →
+/// U₁{b} → U₂{c}. Case 3 judged ANY statement naming an own event in
+/// `supersedes` by that event's set, so the retired set b signed anything as
+/// Q by writing `supersedes: U₁`. Only a `quorum-update` or a revocation is
+/// judged by an old event's set; any other kind is the current set's.
+#[test]
+fn t1b_a_retired_set_cannot_sign_an_app_statement_as_the_quorum() {
+    let mut h = Harness::new();
+    for n in ["a", "b", "c"] {
+        h.add_peer(n);
+    }
+    let q = h.add_quorum(&["a"], 1, None);
+    let u1 = h.add_quorum_update(q, &["b"], 1, None, &["a"]);
+    h.add_quorum_update(q, &["c"], 1, Some(u1), &["b"]);
+    assert_eq!(set_names(&h, &q), ["c"]);
+
+    let (bh, b_stmt) = add_statement(&mut h, q, q, "app/claim", Some(u1), &["b"]);
+    assert!(
+        !entity_attestation::verify_attestation_signature(&bh, &b_stmt, &h.ctx().attestation_ctx()),
+        "retired b, naming U₁, is not Q"
+    );
+    // Control: the current set signs the same shape and it is Q's statement.
+    let (ch, c_stmt) = add_statement(&mut h, q, q, "app/claim", Some(u1), &["c"]);
+    assert!(
+        entity_attestation::verify_attestation_signature(&ch, &c_stmt, &h.ctx().attestation_ctx()),
+        "case 5: the current set c"
+    );
+    assert_eq!(
+        set_names(&h, &q),
+        ["c"],
+        "and neither statement moves the set"
+    );
+}
+
+/// T-1b's revocation half and go's class 1 (11-06-b §3 row 1): a revocation
+/// of U₂ carrying `supersedes: U₁` is judged by U₂'s set (`attested`), never
+/// U₁'s. Retired b's is refused and the set stays [c]; c's counts and the
+/// set hands back to [b].
+#[test]
+fn t1b_a_revocation_is_judged_by_what_it_revokes_not_what_it_supersedes() {
+    let mut h = Harness::new();
+    for n in ["a", "b", "c"] {
+        h.add_peer(n);
+    }
+    let q = h.add_quorum(&["a"], 1, None);
+    let u1 = h.add_quorum_update(q, &["b"], 1, None, &["a"]);
+    let u2 = h.add_quorum_update(q, &["c"], 1, Some(u1), &["b"]);
+    add_statement(
+        &mut h,
+        q,
+        u2,
+        entity_attestation::KIND_REVOCATION,
+        Some(u1),
+        &["b"],
+    );
+    assert_eq!(set_names(&h, &q), ["c"], "retired b cannot revoke U₂");
+    add_statement(
+        &mut h,
+        q,
+        u2,
+        entity_attestation::KIND_REVOCATION,
+        Some(u1),
+        &["c"],
+    );
+    assert_eq!(set_names(&h, &q), ["b"], "control: U₂'s own set revokes it");
+}
+
+/// E9: the walk reads only `quorum-update` statements, on every link. Once
+/// T-1b sends a non-update statement to case 5, the CURRENT set can sign one
+/// that names the head in `supersedes` and it verifies as Q's — so the walk
+/// must not take it as a successor. Driven at the head (U₂), where a filter
+/// applied only to the first link would not reach.
+#[test]
+fn e9_a_valid_non_update_statement_naming_the_head_is_not_a_link() {
+    let mut h = Harness::new();
+    for n in ["a", "b", "c"] {
+        h.add_peer(n);
+    }
+    let q = h.add_quorum(&["a"], 1, None);
+    let u1 = h.add_quorum_update(q, &["b"], 1, None, &["a"]);
+    let u2 = h.add_quorum_update(q, &["c"], 1, Some(u1), &["b"]);
+    let (jh, junk) = add_statement(&mut h, q, q, "test-junk", Some(u2), &["c"]);
+    assert!(
+        entity_attestation::verify_attestation_signature(&jh, &junk, &h.ctx().attestation_ctx()),
+        "fixture: the junk is a valid statement of Q (case 5)"
+    );
+    assert_eq!(set_names(&h, &q), ["c"], "and it is not a successor of U₂");
+}

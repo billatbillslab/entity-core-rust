@@ -2720,3 +2720,187 @@ async fn more_than_one_resource_target_is_ambiguous_resource_and_is_refused() {
         assert_eq!(code_of(&r), "ambiguous_resource", "{op}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// X-12 / E7: ROLE's mints read the caller's capability in its granter's frame
+// ---------------------------------------------------------------------------
+//
+// `POST-0.8.3.31-A` DRAFT 2 §1.4 E7: the synthetic capability is this peer's
+// and read locally; `caller_capability` is read in its granter's frame — at
+// assign, and "by reference" at define and re-derive. The discriminating pair
+// is arm E's shape: a FOREIGN-granted `*` is `/{X}/*` and covers nothing here
+// (local-both read it as `/{P}/*` and admitted the role), while a foreign
+// `/*/*` is the control that shows the refusal is the frame, not the cap.
+
+fn x12_foreign_cap(resources: &str) -> (CapabilityToken, Entity) {
+    let x = Keypair::from_seed([0x5A; 32]);
+    let x_entity = x.peer_entity().unwrap();
+    let mut cap = make_caller_cap(
+        vec![GrantEntry {
+            readable: true,
+            handlers: PathScope::all(),
+            resources: PathScope::new(vec![resources.into()]),
+            operations: IdScope::all(),
+            peers: Some(IdScope::all()),
+            constraints: None,
+            allowances: None,
+        }],
+        x_entity.content_hash,
+    );
+    cap.granter = Granter::Single(x_entity.content_hash);
+    (cap, x_entity)
+}
+
+fn x12_ctx(
+    op: &str,
+    resource: &str,
+    params: Entity,
+    resources: &str,
+    pid: &str,
+    identity_hash: Hash,
+) -> HandlerContext {
+    let (cap, x_entity) = x12_foreign_cap(resources);
+    let mut ctx = build_ctx(op, resource, params, Some(cap), pid, identity_hash);
+    ctx.included.insert(x_entity.content_hash, x_entity);
+    ctx
+}
+
+#[tokio::test]
+async fn x12_assign_reads_the_assigners_capability_in_its_granters_frame() {
+    let (handler, cs, li, pid, identity_hash) = fixture();
+    put_role_definition(&cs, &li, &pid, "g", "member", vec![shared_template_grant()]);
+    let (_, alice) = make_assignee(&cs, 0xB1);
+    let path = format!("/{}/{}", pid, path_role_assignment("g", &alice, "member"));
+
+    let r = handler
+        .handle(&x12_ctx(
+            "assign",
+            &path,
+            assign_params("member"),
+            "*",
+            &pid,
+            identity_hash,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        (r.status, code_of(&r).as_str()),
+        (STATUS_FORBIDDEN, "assigner_authority_insufficient"),
+        "a foreign `*` is the granter's namespace and covers no role grant here"
+    );
+    assert!(li.get(&path).is_none());
+
+    let r = handler
+        .handle(&x12_ctx(
+            "assign",
+            &path,
+            assign_params("member"),
+            "/*/*",
+            &pid,
+            identity_hash,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status, STATUS_OK, "control: a foreign `/*/*` covers it");
+}
+
+#[tokio::test]
+async fn x12_define_reads_the_definers_capability_in_its_granters_frame() {
+    let (handler, _cs, _li, pid, identity_hash) = fixture();
+    let role_path = format!("/{}/{}", pid, path_role_definition("g", "op"));
+    let params = || define_params(&[shared_template_grant()]);
+
+    let r = handler
+        .handle(&x12_ctx(
+            "define",
+            &role_path,
+            params(),
+            "*",
+            &pid,
+            identity_hash,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        (r.status, code_of(&r).as_str()),
+        (STATUS_FORBIDDEN, "assigner_authority_insufficient")
+    );
+    let r = handler
+        .handle(&x12_ctx(
+            "define",
+            &role_path,
+            params(),
+            "/*/*",
+            &pid,
+            identity_hash,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status, STATUS_OK,
+        "control arm: a foreign `/*/*` covers it"
+    );
+}
+
+#[tokio::test]
+async fn x12_re_derive_reads_the_callers_capability_in_its_granters_frame() {
+    let (handler, cs, li, pid, identity_hash) = fixture();
+    put_role_definition(&cs, &li, &pid, "g", "op", vec![shared_template_grant()]);
+    let (_, alice) = make_assignee(&cs, 0xB2);
+    let assignment = format!("/{}/{}", pid, path_role_assignment("g", &alice, "op"));
+    handler
+        .handle(&build_ctx(
+            "assign",
+            &assignment,
+            assign_params("op"),
+            Some(wildcard_cap(identity_hash)),
+            &pid,
+            identity_hash,
+        ))
+        .await
+        .unwrap();
+    let role_path = format!("/{}/{}", pid, path_role_definition("g", "op"));
+    let req = || {
+        Entity::new(
+            "system/role/re-derive-request",
+            to_ecf(&Value::Map(vec![(text("role"), text("op"))])),
+        )
+        .unwrap()
+    };
+    let skipped = |r: &entity_handler::HandlerResult| {
+        r.result
+            .data
+            .windows(b"skipped_grantees".len())
+            .any(|w| w == b"skipped_grantees")
+    };
+
+    let r = handler
+        .handle(&x12_ctx(
+            "re-derive",
+            &role_path,
+            req(),
+            "*",
+            &pid,
+            identity_hash,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status, STATUS_OK,
+        "SI-15: a skip never aborts the cascade"
+    );
+    assert!(skipped(&r), "a foreign `*` re-mints nothing for alice");
+
+    let r = handler
+        .handle(&x12_ctx(
+            "re-derive",
+            &role_path,
+            req(),
+            "/*/*",
+            &pid,
+            identity_hash,
+        ))
+        .await
+        .unwrap();
+    assert!(!skipped(&r), "control: a foreign `/*/*` re-mints");
+}

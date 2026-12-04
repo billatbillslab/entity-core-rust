@@ -140,8 +140,29 @@ async fn sub_dispatch(
         entity_ecf::to_ecf(&entity_ecf::Value::Null),
     )
     .unwrap();
+    // ⚠ The principal is a REAL armed capability: signed by its granter, its
+    // signature kept at the §3.5 pointer the way install keeps it. A standing
+    // capability that does not verify now refuses outright (class 3), so an
+    // unsigned fixture would measure that instead of row 1.
+    let armed = principal.map(|g| {
+        let cap = token(g).to_entity().unwrap();
+        let sig = entity_types::SignatureData {
+            target: cap.content_hash,
+            signer: identity,
+            signature: kp.sign(&cap.content_hash.to_bytes()).to_vec(),
+        }
+        .to_entity()
+        .unwrap();
+        let sig_hash = shared.content_store.put(sig).unwrap();
+        shared.location_index.set(
+            &entity_hash::invariant_signature_path(&pid, &cap.content_hash),
+            sig_hash,
+        );
+        shared.content_store.put(cap.clone()).unwrap();
+        cap
+    });
     let opts = entity_handler::ExecuteOptions {
-        capability: principal.map(|g| token(g).to_entity().unwrap()),
+        capability: armed,
         resource,
         ..Default::default()
     };

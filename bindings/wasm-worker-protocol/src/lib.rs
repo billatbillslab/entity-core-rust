@@ -43,6 +43,47 @@ pub mod conversions;
 
 /// Wire-protocol version. Bumped on any wire-shape change.
 ///
+/// **v13:** the content-addressed triple — `Request::{ContentGet, ContentPut,
+/// ContentHas}` and their `Response`s — so a worker-mode peer can hold and read
+/// an entity that is named **by its hash and by nothing else**. Every one of
+/// the twenty-five verbs before it was path-keyed, which meant `?worker=1`
+/// could hold neither a `system/content` blob behind a pointer payload nor an
+/// application's own document, now that
+/// `PROPOSAL-APP-CONVENTION-APPLICATION` §2.1 R3 puts that document in content.
+/// The consumer-side bound it lifts is `entity-browser-rust`'s
+/// `WriterHandle::content_put`, whose Worker arm logged the hash and dropped
+/// the bytes.
+///
+/// `ContentPut` is the wire half of `entity_sdk::StoreAccess::put_content`,
+/// added in the same patch; `ContentGet` and `ContentHas` mirror `get_by_hash`
+/// and `has_content`. ⛔ **Content no binding reaches is eligible for
+/// collection once orphan GC lands** — the SDK method's doc carries that in full, because
+/// it is a property of the store and not of this transport.
+///
+/// `peer_id` is on all three, per the v6 lesson: one worker hosts several
+/// peers, and *"defaults to primary"* is what that cost the last time.
+///
+/// ⛔ **Not in [`REQUEST_VARIANT_NAMES`].** `put_content` / `get_by_hash` /
+/// `has_content` are L0 `StoreAccess` methods, not L1 `PeerContext` ones, so
+/// these follow `SetInspectEnabled` and `DisconnectPeer` — variants with no SDK
+/// L1 counterpart. The compile-time check against
+/// `entity_sdk::L1_WORKER_MIRRORED_SURFACE` is unaffected.
+///
+/// ⚠ **Three L0 operations now cross the worker boundary**, which
+/// `CONTRIBUTING.md`'s boundary-cases note said none did. Corrected there in
+/// this patch, and the corrected rule is narrow: an L0 verb earns a wire
+/// variant when the **store it reaches is on the far side of the boundary** —
+/// not that L0 crosses in general. `Scope`, `peer()` and `peer_shared()` hand
+/// out in-process references and still cannot cross at all.
+///
+/// Bumped even though `WireEntity` and `WireHash` are not new argument types:
+/// the proxy/host handshake compares versions for equality, so without a bump a
+/// proxy that sends `ContentPut` and a host that has never heard of it both
+/// report `12`, and the mismatch escapes the version check to fail at decode
+/// instead (the v10 ruling, `DisconnectPeer`). ⭐ **A cached worker script
+/// behind a newly-deployed page is the ordinary case on the consumer that asked
+/// for this**, so the bump matters there more than anywhere.
+///
 /// **v12:** the establisher-install report, so "I asked for WebRTC and the
 /// worker installed it" stops being an inference. `WireCaps.webrtc_peers:
 /// Vec<String>` names the Init-time peers that got a §6.5 establisher;
@@ -167,7 +208,7 @@ pub mod conversions;
 /// `{ "Ok": null }`, the decoder rejects it. `Option<WireError>` round-trips
 /// cleanly (None = success, Some = failure). Documented in the Phase 3
 /// pilot status notes (§#1) with full hex evidence.
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 
 /// `Request` variants that mirror an L1 SDK method. Ordering must match
 /// `entity_sdk::L1_WORKER_MIRRORED_SURFACE` — the [coverage check](crate)
@@ -710,6 +751,32 @@ pub enum Request {
         path: String,
     },
 
+    // -- Content-addressed store (L0, v13+) --
+    //
+    // Keyed by hash, not by path. These three reach `peer_id`'s CONTENT
+    // store, which lives inside the worker — which is why an L0 verb needs a
+    // wire variant at all (see the v13 ladder entry). None of them is in
+    // `REQUEST_VARIANT_NAMES`: `StoreAccess` is L0 and has no L1 twin.
+    //
+    // ⛔ A `ContentPut` binds NO path, so it fires no subscription and bumps
+    // no `generation`. A consumer that needs to observe the arrival must name
+    // the hash from a tree entity it also writes.
+    ContentGet {
+        request_id: RequestId,
+        peer_id: String,
+        hash: WireHash,
+    },
+    ContentPut {
+        request_id: RequestId,
+        peer_id: String,
+        entity: WireEntity,
+    },
+    ContentHas {
+        request_id: RequestId,
+        peer_id: String,
+        hash: WireHash,
+    },
+
     // -- Generic dispatch --
     Execute {
         request_id: RequestId,
@@ -894,6 +961,23 @@ pub enum Response {
         result: Result<bool, WireError>,
     },
     Has {
+        request_id: RequestId,
+        result: Result<bool, WireError>,
+    },
+
+    /// `Ok(None)` when the content store holds nothing for that hash — the
+    /// same shape as `Get`'s missing binding, and for the same reason: absent
+    /// is an answer, not an error. v13+.
+    ContentGet {
+        request_id: RequestId,
+        result: Result<Option<WireEntity>, WireError>,
+    },
+    /// The stored entity's own content hash. v13+.
+    ContentPut {
+        request_id: RequestId,
+        result: Result<WireHash, WireError>,
+    },
+    ContentHas {
         request_id: RequestId,
         result: Result<bool, WireError>,
     },
@@ -1161,11 +1245,6 @@ mod v11_wire_shape {
         Value::Text(s.into())
     }
 
-    #[wasm_bindgen_test]
-    fn the_version_is_eleven() {
-        assert_eq!(PROTOCOL_VERSION, 11);
-    }
-
     /// The ladder entry claims "absent = unchanged v10 behaviour". That claim
     /// is only true if a payload from a v10 sender — which has never heard of
     /// `webrtc` or `webrtc_enabled` — still decodes. A missing `#[serde(default)]`
@@ -1381,11 +1460,6 @@ mod v12_capability_report {
         ciborium::from_reader(buf.as_slice()).expect("decode")
     }
 
-    #[wasm_bindgen_test]
-    fn the_version_is_twelve() {
-        assert_eq!(PROTOCOL_VERSION, 12);
-    }
-
     /// The report is per-peer, which is the whole reason it is a list. A
     /// worker-level bool could not distinguish these two peers, and answering
     /// "which peer?" with one worker-wide value is the v6 Subscribe collapse.
@@ -1463,5 +1537,121 @@ mod v12_capability_report {
         ciborium::into_writer(&v11, &mut buf).expect("encode");
         let ok: CreatePeerOk = ciborium::from_reader(buf.as_slice()).expect("decode");
         assert!(!ok.webrtc_active);
+    }
+}
+
+/// v13 content-verb wire-shape tests. Same non-execution caveat as
+/// [`v11_wire_shape`] — `wasm_bindgen_test`, and this repo has no wasm test
+/// runner, so `cargo clippy --target wasm32-unknown-unknown --all-targets`
+/// type-checks them and nothing runs them.
+///
+/// ⚠ **No module here asserts `PROTOCOL_VERSION`.** `v11_wire_shape` and
+/// `v12_capability_report` each used to (`== 11`, `== 12`): two claims about
+/// one constant that only the newest could satisfy, and since nothing executes
+/// these modules neither went red when it became false. They were deleted at
+/// v13 rather than joined by a third. The version is enforced where a mismatch
+/// costs something, the `Response::Ready` handshake against a real host.
+#[cfg(all(test, target_arch = "wasm32"))]
+mod v13_content_verbs {
+    use super::*;
+    use ciborium::Value;
+    use wasm_bindgen_test::*;
+
+    fn roundtrip<T: Serialize + for<'de> Deserialize<'de>>(v: &T) -> T {
+        let mut buf = Vec::new();
+        ciborium::into_writer(v, &mut buf).expect("encode");
+        ciborium::from_reader(buf.as_slice()).expect("decode")
+    }
+
+    /// A 33-byte hash survives the trip. `WireHash` is `serde_bytes`, so this
+    /// is the field most likely to silently become an array of integers and
+    /// the one both new read verbs are keyed on.
+    #[wasm_bindgen_test]
+    fn a_content_get_carries_a_full_hash_and_its_peer() {
+        let mut raw = vec![0u8; 33];
+        raw[0] = 1;
+        raw[32] = 0xff;
+        let req = Request::ContentGet {
+            request_id: 7,
+            peer_id: "peer-b".into(),
+            hash: WireHash(raw.clone()),
+        };
+        match roundtrip(&req) {
+            Request::ContentGet {
+                request_id,
+                peer_id,
+                hash,
+            } => {
+                assert_eq!(request_id, 7);
+                assert_eq!(peer_id, "peer-b", "a non-primary peer must survive");
+                assert_eq!(hash.0, raw, "33 bytes, unchanged");
+            }
+            other => panic!("decoded as the wrong variant: {other:?}"),
+        }
+    }
+
+    /// `ContentPut` carries the whole entity, body included — the put is the
+    /// only way those bytes reach the worker's store, so a truncated `data`
+    /// here is a silently empty blob there.
+    #[wasm_bindgen_test]
+    fn a_content_put_carries_the_body() {
+        let req = Request::ContentPut {
+            request_id: 9,
+            peer_id: "peer-a".into(),
+            entity: WireEntity {
+                entity_type: "system/content/blob".into(),
+                data: vec![0xde, 0xad, 0xbe, 0xef],
+                content_hash: WireHash(vec![2u8; 33]),
+            },
+        };
+        match roundtrip(&req) {
+            Request::ContentPut { entity, .. } => {
+                assert_eq!(entity.entity_type, "system/content/blob");
+                assert_eq!(entity.data, vec![0xde, 0xad, 0xbe, 0xef]);
+            }
+            other => panic!("decoded as the wrong variant: {other:?}"),
+        }
+    }
+
+    /// Absent content is `Ok(None)`, never an error — the same shape `Get`
+    /// uses for a missing binding. A consumer that has to distinguish
+    /// *"not held"* from *"the worker failed"* can only do it if this holds.
+    #[wasm_bindgen_test]
+    fn absent_content_is_ok_none_not_an_error() {
+        let resp = Response::ContentGet {
+            request_id: 3,
+            result: Ok(None),
+        };
+        match roundtrip(&resp) {
+            Response::ContentGet { result, .. } => {
+                assert!(result.expect("not an error").is_none())
+            }
+            other => panic!("decoded as the wrong variant: {other:?}"),
+        }
+    }
+
+    /// ⛔ A v12 host has never heard of `ContentPut`, so its decode fails —
+    /// which is exactly why the version bump is not optional. This pins the
+    /// *reason* for the bump rather than the bump itself: enum variants are
+    /// NOT additive the way `#[serde(default)]` fields are, so the handshake
+    /// is the only thing standing between a cached old worker and a decode
+    /// error with no diagnosis attached.
+    #[wasm_bindgen_test]
+    fn an_unknown_op_does_not_decode_as_something_else() {
+        let forged = Value::Map(vec![
+            (
+                Value::Text("op".into()),
+                Value::Text("ContentPutV99".into()),
+            ),
+            (Value::Text("request_id".into()), Value::Integer(1.into())),
+            (Value::Text("peer_id".into()), Value::Text("p".into())),
+        ]);
+        let mut buf = Vec::new();
+        ciborium::into_writer(&forged, &mut buf).expect("encode");
+        let decoded: Result<Request, _> = ciborium::from_reader(buf.as_slice());
+        assert!(
+            decoded.is_err(),
+            "an unknown op must be a decode error, never a silent fall-through"
+        );
     }
 }

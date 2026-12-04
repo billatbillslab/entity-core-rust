@@ -58,6 +58,12 @@ struct Inner {
     /// Canonical binding path -> the bound-authority generations retained
     /// under it ([`Retentions::begin_bound`]).
     bound_at: HashMap<String, HashSet<String>>,
+    /// Generations begun and not yet settled by their own `bound`, `settle`
+    /// or `abandon`. ⛔ **One hold, continuous across the bind** (E-14, arch
+    /// `ROUTING-2026-11-07-b` Q3): another write's settle at the path never
+    /// ends one of these — the operation's retention holds the target until
+    /// its own bind commits or its own exit releases it.
+    pending: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -120,6 +126,7 @@ impl Retentions {
     /// End `effect`: every hash it retained stops being retained **by it**.
     pub fn release(&self, effect: &str) {
         let mut inner = self.inner.write().unwrap();
+        inner.pending.remove(effect);
         if let Some(r) = inner.by_effect.remove(effect) {
             if let Some(path) = r.bound_path {
                 if let Some(set) = inner.bound_at.get_mut(&path) {
@@ -190,6 +197,7 @@ impl Retentions {
             .entry(path.to_string())
             .or_default()
             .insert(effect.clone());
+        inner.pending.insert(effect.clone());
         BoundRetention {
             retentions: self,
             path: path.to_string(),
@@ -207,13 +215,16 @@ impl Retentions {
     /// no authority, passes `None` and ends them all. A target the surviving
     /// generation also retains stays held: *held* is any effect, per target.
     pub fn release_bound_except(&self, path: &str, keep: Option<&str>) {
-        let ended: Vec<String> = match self.inner.read().unwrap().bound_at.get(path) {
-            Some(set) => set
-                .iter()
-                .filter(|e| Some(e.as_str()) != keep)
-                .cloned()
-                .collect(),
-            None => return,
+        let ended: Vec<String> = {
+            let inner = self.inner.read().unwrap();
+            match inner.bound_at.get(path) {
+                Some(set) => set
+                    .iter()
+                    .filter(|e| Some(e.as_str()) != keep && !inner.pending.contains(*e))
+                    .cloned()
+                    .collect(),
+                None => return,
+            }
         };
         for effect in ended {
             self.release(&effect);
@@ -292,19 +303,52 @@ impl BoundRetention<'_> {
     /// replaced authority holds what it held until here.
     pub fn bound(self) {
         self.retentions
+            .inner
+            .write()
+            .unwrap()
+            .pending
+            .remove(&self.effect);
+        self.retentions
             .release_bound_except(&self.path, Some(&self.effect));
+    }
+
+    /// Settle by what the path binds NOW: [`Self::bound`] when it binds this
+    /// generation's authority, else the generation ends. ⛔ **An exit without
+    /// the bind releases** (E-14): a write the index refused (an invalid path,
+    /// the cascade bound) returns no error to a caller of `set`, so calling
+    /// `bound()` after it left the generation holding with nothing bound.
+    pub fn settle(self, location_index: &dyn LocationIndex, content_store: &dyn ContentStore) {
+        if self.binds_this(location_index, content_store) {
+            self.bound();
+        } else {
+            self.retentions.release(&self.effect);
+        }
+    }
+
+    fn binds_this(
+        &self,
+        location_index: &dyn LocationIndex,
+        content_store: &dyn ContentStore,
+    ) -> bool {
+        location_index
+            .get(&self.path)
+            .and_then(|h| content_store.get(&h))
+            .and_then(|e| self.retentions.authority_of(&e))
+            .is_some_and(|a| bound_effect(&self.path, &a) == self.effect)
     }
 
     /// The binding did not happen. This generation ends — unless the path
     /// already binds this same authority (a re-install that failed after
     /// extending its own generation leaves it holding what it held).
     pub fn abandon(self, location_index: &dyn LocationIndex, content_store: &dyn ContentStore) {
-        let same = location_index
-            .get(&self.path)
-            .and_then(|h| content_store.get(&h))
-            .and_then(|e| self.retentions.authority_of(&e))
-            .is_some_and(|a| bound_effect(&self.path, &a) == self.effect);
-        if !same {
+        if self.binds_this(location_index, content_store) {
+            self.retentions
+                .inner
+                .write()
+                .unwrap()
+                .pending
+                .remove(&self.effect);
+        } else {
             self.retentions.release(&self.effect);
         }
     }
@@ -465,6 +509,56 @@ mod tests {
         assert!(!r.has_bound_at(from) && r.has_bound_at(to));
         r.settle_bound(to, None);
         assert!(!r.retains(&h("L")), "a removal at the new key ends it");
+    }
+
+    /// ⛔ **E-14: one hold, continuous across the bind** (arch
+    /// `ROUTING-2026-11-07-b` Q3). A write that lands at the path between
+    /// `begin_bound` and our bind settled the path against ITS authority and
+    /// released our pending generation, so our install then bound with
+    /// nothing held. A pending generation ends only by its own settle.
+    #[test]
+    fn a_pending_generation_survives_another_writes_settle() {
+        let li = MemoryLocationIndex::new();
+        let cs = crate::MemoryContentStore::new();
+        let r = Retentions::new();
+        r.register_authority("t", Arc::new(authority_by_data));
+        let p = "/12D3KooWExampleExampleExampleExampleExampleExa/x";
+        let g = r.begin_bound(p, "a");
+        r.retain(g.effect(), h("L"));
+
+        li.set(p, cs.put(authority("b", "")).unwrap());
+        r.settle_bound(p, Some(&authority("b", "")));
+        assert!(
+            r.retains(&h("L")),
+            "no gap: the pending hold survives the other write"
+        );
+
+        li.set(p, cs.put(authority("a", "")).unwrap());
+        r.settle_bound(p, Some(&authority("a", "")));
+        g.settle(&li, &cs);
+        assert!(
+            r.retains(&h("L")),
+            "bound: the authority's reliance holds it"
+        );
+        r.settle_bound(p, None);
+        assert!(!r.retains(&h("L")), "and any removal ends it");
+    }
+
+    /// ⛔ **E-14: an exit without the bind releases** — including the exit a
+    /// caller of `set` cannot see: the index refused the write (invalid path,
+    /// cascade bound) and returned nothing. `settle` reads what the path binds.
+    #[test]
+    fn a_refused_bind_settles_as_an_exit() {
+        let li = MemoryLocationIndex::new();
+        let cs = crate::MemoryContentStore::new();
+        let r = Retentions::new();
+        r.register_authority("t", Arc::new(authority_by_data));
+        let p = "/12D3KooWExampleExampleExampleExampleExampleExa/x";
+        let g = r.begin_bound(p, "a");
+        r.retain(g.effect(), h("M"));
+        g.settle(&li, &cs); // nothing was bound at `p`
+        assert!(!r.retains(&h("M")), "no leak: nothing bound, nothing held");
+        assert!(!r.has_bound_at(p));
     }
 
     #[test]

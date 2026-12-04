@@ -40,6 +40,39 @@ pub struct DiscoveryHandler {
     qualified_pattern: String,
     backends: HashMap<String, Arc<dyn DiscoveryBackend>>,
     scan_ceiling: usize,
+    /// §3.0.1's session-local index: backend → observation key → what is
+    /// bound for it. `last_seen` lives here, never in the immutable entity.
+    live: std::sync::Mutex<HashMap<String, HashMap<String, LiveCandidate>>>,
+    grace_window_ms: i64,
+}
+
+/// §3.0.1 rule 2's default `grace_window`, `2 × 120 s` (RFC 6762 §10.5's
+/// reap discipline at mDNS's common 120-second record TTL; go's
+/// `DefaultGraceWindow`). Our backends report no per-record TTL.
+pub const DEFAULT_GRACE_WINDOW_MS: i64 = 2 * 120_000;
+
+/// One entry of the session-local index.
+struct LiveCandidate {
+    path: String,
+    hash: entity_hash::Hash,
+    /// The bound candidate with `observed_at` zeroed: what a re-observation
+    /// is compared against.
+    observed: CandidateData,
+    last_seen: i64,
+}
+
+/// ⛔ **The `{candidate_id}` of a KEYED observation names the observed
+/// service, not the entity** (class 5, go 11-06-b §3 row 5; DISCOVERY §3.0,
+/// §3.0.1): SHA-256 over a domain-separated `(backend, key)`, lowercase hex,
+/// format byte included — go's `CandidateKeyStoragePath`, so both seats bind
+/// one service at one path. Keyed by content hash, which includes
+/// `observed_at`, every re-observation bound a NEW path and the watchable
+/// prefix grew without bound, reachable by any LAN neighbour.
+pub fn candidate_key_id(backend: &str, key: &str) -> String {
+    entity_hash::Hash::sha256_over_bytes(
+        format!("system/discovery/candidate-key\0{backend}\0{key}").as_bytes(),
+    )
+    .to_hex()
 }
 
 impl DiscoveryHandler {
@@ -61,7 +94,34 @@ impl DiscoveryHandler {
             qualified_pattern,
             backends,
             scan_ceiling: DEFAULT_SCAN_CEILING,
+            live: std::sync::Mutex::new(HashMap::new()),
+            grace_window_ms: DEFAULT_GRACE_WINDOW_MS,
         }
+    }
+
+    /// Override §3.0.1 rule 2's `grace_window` (operator-configurable).
+    pub fn with_grace_window_ms(mut self, grace_window_ms: i64) -> Self {
+        self.grace_window_ms = grace_window_ms;
+        self
+    }
+
+    /// §3.0.1 rule 2: reap every keyed candidate of `backend` not seen for
+    /// longer than `grace_window` — its binding, if it still names what this
+    /// index bound there. Historical entities stay in the store (§7).
+    fn reap_aged(&self, backend: &str, now: i64) {
+        let mut live = self.live.lock().unwrap();
+        let Some(by_key) = live.get_mut(backend) else {
+            return;
+        };
+        by_key.retain(|_, c| {
+            if now - c.last_seen <= self.grace_window_ms {
+                return true;
+            }
+            if self.location_index.get(&c.path) == Some(c.hash) {
+                self.location_index.remove(&c.path);
+            }
+            false
+        });
     }
 
     /// Override the §3.1 per-scan candidate-count ceiling (default
@@ -121,10 +181,15 @@ impl DiscoveryHandler {
         // Write each kept observation as an immutable candidate entity (§2.1)
         // and a live tree pointer at the §3.0 watchable path.
         let now = now_ms();
+        // §3.0.1 rule 3: a re-scan refreshes what it still observes; what it
+        // does not ages out under rule 2.
+        self.reap_aged(&backend_name, now);
         let mut hashes = Vec::with_capacity(kept.len());
         for obs in kept {
             match self.write_candidate(&backend_name, obs, now) {
-                Ok(h) => hashes.push(h),
+                Ok(Some(h)) => hashes.push(h),
+                // §3.1: at the session ceiling, a NEW candidate is not written.
+                Ok(None) => {}
                 Err(e) => {
                     return error(
                         entity_handler::STATUS_INTERNAL_ERROR,
@@ -143,15 +208,23 @@ impl DiscoveryHandler {
         status_result(result.to_fields())
     }
 
-    /// Build, store, and tree-link one candidate. `candidate_id` is the
-    /// content-hash hex (§3.0). Idempotent: a re-scan of the same peer re-puts
-    /// the identical content-addressed entity and re-sets the same pointer.
+    /// Build, store, and tree-link one candidate (§3.0, §3.0.1).
+    ///
+    /// - **Unkeyed** (`key` empty — a one-shot backend, §3.0.1 rule 4): keyed
+    ///   by content hash, kept until explicit unbind or operator GC.
+    /// - **Keyed, same service, nothing but `observed_at` changed**: `last_seen`
+    ///   refreshed, no write (rule 3).
+    /// - **Keyed, same service, anything else changed**: a new entity REPLACES
+    ///   the binding at the same path.
+    /// - **Keyed, new service**: bound — unless the session holds
+    ///   `scan_ceiling` candidates for this backend already (§3.1's
+    ///   per-session ceiling), when it is NOT written → `Ok(None)`.
     fn write_candidate(
         &self,
         backend: &str,
         obs: &Observation,
         observed_at: i64,
-    ) -> Result<entity_hash::Hash, String> {
+    ) -> Result<Option<entity_hash::Hash>, String> {
         let candidate = CandidateData {
             peer_id: obs.peer_id.clone(),
             backend: backend.to_string(),
@@ -162,11 +235,52 @@ impl DiscoveryHandler {
             // Snapshot candidates are fresh observations, not successors (§2.2).
             supersedes: None,
         };
-        let entity = candidate.to_entity().map_err(|e| e.to_string())?;
-        let hash = self.content_store.put(entity).map_err(|e| e.to_string())?;
-        let path = candidate_path(&self.peer_id, backend, &hash.to_hex());
-        self.location_index.set(&path, hash);
-        Ok(hash)
+        let bind = |path: &str| -> Result<entity_hash::Hash, String> {
+            let entity = candidate.to_entity().map_err(|e| e.to_string())?;
+            let hash = self.content_store.put(entity).map_err(|e| e.to_string())?;
+            self.location_index.set(path, hash);
+            Ok(hash)
+        };
+        if obs.key.is_empty() {
+            let entity = candidate.to_entity().map_err(|e| e.to_string())?;
+            let path = candidate_path(&self.peer_id, backend, &entity.content_hash.to_hex());
+            return bind(&path).map(Some);
+        }
+        let observed = CandidateData {
+            observed_at: 0,
+            ..candidate.clone()
+        };
+        let mut live = self.live.lock().unwrap();
+        let by_key = live.entry(backend.to_string()).or_default();
+        if let Some(cur) = by_key.get_mut(&obs.key) {
+            cur.last_seen = observed_at;
+            if cur.observed == observed {
+                return Ok(Some(cur.hash));
+            }
+            cur.hash = bind(&cur.path)?;
+            cur.observed = observed;
+            return Ok(Some(cur.hash));
+        }
+        if by_key.len() >= self.scan_ceiling {
+            tracing::warn!(
+                backend = %backend,
+                ceiling = self.scan_ceiling,
+                "discovery: watchable session at its ceiling; a new candidate is not written (§3.1)"
+            );
+            return Ok(None);
+        }
+        let path = candidate_path(&self.peer_id, backend, &candidate_key_id(backend, &obs.key));
+        let hash = bind(&path)?;
+        by_key.insert(
+            obs.key.clone(),
+            LiveCandidate {
+                path,
+                hash,
+                observed,
+                last_seen: observed_at,
+            },
+        );
+        Ok(Some(hash))
     }
 
     async fn handle_announce(&self, ctx: &HandlerContext) -> HandlerResult {

@@ -213,9 +213,16 @@ impl Transport for WebTransport {
 /// Extract the `request_id` from a `Request` variant. Every variant carries
 /// one; this is just match boilerplate. Co-located here rather than as a
 /// method on `Request` because adding it to the protocol crate would
-/// require keeping it in lock-step with variant additions — and the
-/// coverage check + macro pattern in this crate's `proxy_method!` already
-/// ensures every variant has the field.
+/// require keeping it in lock-step with variant additions.
+///
+/// ⚠ **This doc used to add *"and the coverage check + macro pattern in this
+/// crate's `proxy_method!` already ensures every variant has the field"*. It
+/// does not, and v13 is the proof:** `ContentGet`/`ContentPut`/`ContentHas` are
+/// L0, so they are deliberately absent from `REQUEST_VARIANT_NAMES` and the
+/// coverage check never saw them — the only thing that caught these two
+/// matches was `rustc`'s exhaustiveness, in a consumer's `make wasm`. The
+/// check's domain is L1 mirroring; it is silent about exactly the variants
+/// that skip it. `CONTRIBUTING.md`'s checklist names these two sites now.
 fn request_request_id(req: &Request) -> RequestId {
     match req {
         Request::Init { request_id, .. }
@@ -242,7 +249,10 @@ fn request_request_id(req: &Request) -> RequestId {
         | Request::DiscoverTypes { request_id, .. }
         | Request::Subscribe { request_id, .. }
         | Request::Unsubscribe { request_id, .. }
-        | Request::SetInspectEnabled { request_id, .. } => *request_id,
+        | Request::SetInspectEnabled { request_id, .. }
+        | Request::ContentGet { request_id, .. }
+        | Request::ContentPut { request_id, .. }
+        | Request::ContentHas { request_id, .. } => *request_id,
     }
 }
 
@@ -273,7 +283,10 @@ fn response_request_id(resp: &Response) -> RequestId {
         | Response::DiscoverTypes { request_id, .. }
         | Response::Subscribe { request_id, .. }
         | Response::Unsubscribe { request_id, .. }
-        | Response::SetInspectEnabled { request_id, .. } => *request_id,
+        | Response::SetInspectEnabled { request_id, .. }
+        | Response::ContentGet { request_id, .. }
+        | Response::ContentPut { request_id, .. }
+        | Response::ContentHas { request_id, .. } => *request_id,
     }
 }
 

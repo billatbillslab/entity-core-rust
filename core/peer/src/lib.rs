@@ -1807,12 +1807,46 @@ impl PeerBuilder {
         // the peer's own write under `keep`'s contract, so no grant over any
         // `system/signature/` path is issued for it (`internal_scope` absent →
         // an empty handler grant below). It reads the peer's ONE retention set.
-        handler_registry.register(Arc::new(signature_handler::SignatureHandler::new(
-            content_store.clone(),
-            notifying_li.clone(),
-            retentions.clone(),
-            &pid,
-        )));
+        //
+        // ⛔ A REMOTE caller's `keep` is answered only at a path it could
+        // `get` (`POST-0.8.3.31-A` X-2), so the handler is handed this peer's
+        // identity and `system/tree`'s serve bound as the dispatcher computes
+        // it. The registry is held WEAKLY: it owns this handler.
+        let signature_tree_bound: signature_handler::TreeServeBound = {
+            let registry = Arc::downgrade(&handler_registry);
+            let (cs, li, pid) = (content_store.clone(), notifying_li.clone(), pid.clone());
+            let identity_hash = keypair
+                .peer_entity()
+                .map_err(|e| PeerError::BuildError(e.to_string()))?
+                .content_hash;
+            let (key_type, pubkey) = (keypair.key_type(), keypair.public_key_bytes());
+            Arc::new(move || {
+                let registry = registry.upgrade()?;
+                connection::dispatch_serve_bound(
+                    "system/tree",
+                    &registry,
+                    cs.as_ref(),
+                    li.as_ref(),
+                    &pid,
+                    identity_hash,
+                    key_type,
+                    &pubkey,
+                )
+            })
+        };
+        handler_registry.register(Arc::new(
+            signature_handler::SignatureHandler::new_serving_remote_callers(
+                content_store.clone(),
+                notifying_li.clone(),
+                retentions.clone(),
+                &pid,
+                keypair
+                    .peer_entity()
+                    .map_err(|e| PeerError::BuildError(e.to_string()))?
+                    .content_hash,
+                signature_tree_bound,
+            ),
+        ));
         bootstrap_handler(
             &content_store,
             &notifying_li,
@@ -1914,14 +1948,13 @@ impl PeerBuilder {
                 )
                 .with_retentions(retentions.clone()),
             );
-            handler_registry.register(continuation);
-            bootstrap_handler(
+            handler_registry.register(continuation.clone());
+            bootstrap_registered(
                 &content_store,
                 &notifying_li,
                 &pid,
                 "continuations",
-                "system/continuation",
-                &["advance", "resume", "abandon"],
+                continuation.as_ref(),
             )?;
         }
 
@@ -1997,32 +2030,13 @@ impl PeerBuilder {
                 notifying_li.clone(),
                 pid.clone(),
             ));
-            handler_registry.register(revision_handler);
-            bootstrap_handler(
+            handler_registry.register(revision_handler.clone());
+            bootstrap_registered(
                 &content_store,
                 &notifying_li,
                 &pid,
                 "revision",
-                "system/revision",
-                &[
-                    "branch",
-                    "checkout",
-                    "cherry-pick",
-                    "commit",
-                    "config",
-                    "diff",
-                    "fetch",
-                    "fetch-entities",
-                    "find-ancestor",
-                    "log",
-                    "merge",
-                    "merge-config",
-                    "push",
-                    "resolve",
-                    "revert",
-                    "status",
-                    "tag",
-                ],
+                revision_handler.as_ref(),
             )?;
         }
 
@@ -2247,14 +2261,13 @@ impl PeerBuilder {
                 )
                 .with_retentions(retentions.clone()),
             );
-            handler_registry.register(capability_handler);
-            bootstrap_handler(
+            handler_registry.register(capability_handler.clone());
+            bootstrap_registered(
                 &content_store,
                 &notifying_li,
                 &pid,
                 "capability",
-                "system/capability",
-                &["request", "delegate", "revoke"],
+                capability_handler.as_ref(),
             )?;
         }
 
@@ -2357,16 +2370,19 @@ impl PeerBuilder {
 
         #[cfg(feature = "identity")]
         {
-            let identity_handler = Arc::new(entity_identity::IdentityHandler::new(
-                content_store.clone(),
-                notifying_li.clone(),
-                attestation_index.clone(),
-                resolver_registry.clone(),
-                signer_set_cache.clone(),
-                pid.clone(),
-                identity_hash,
-                keypair.clone_identity(),
-            ));
+            let identity_handler = Arc::new(
+                entity_identity::IdentityHandler::new(
+                    content_store.clone(),
+                    notifying_li.clone(),
+                    attestation_index.clone(),
+                    resolver_registry.clone(),
+                    signer_set_cache.clone(),
+                    pid.clone(),
+                    identity_hash,
+                    keypair.clone_identity(),
+                )
+                .with_retentions(retentions.clone()),
+            );
             // Item 34: IDENTITY keeps a synced cert's entitled signatures
             // BEFORE it binds (IDENTITY §8, companion item 22).
             emit_dispatcher.register_pre_bind_hook(identity_handler.clone());
@@ -2540,20 +2556,13 @@ impl PeerBuilder {
                 pid.clone(),
                 keypair.clone_identity(),
             ));
-            handler_registry.register(register_handler);
-            bootstrap_handler(
+            handler_registry.register(register_handler.clone());
+            bootstrap_registered(
                 &content_store,
                 &notifying_li,
                 &pid,
                 "registry-peer-issued",
-                "system/registry/peer-issued",
-                &[
-                    "register-request",
-                    "revoke-request",
-                    "renew-request",
-                    "set-issuer-policy",
-                    "get-issuer-policy",
-                ],
+                register_handler.as_ref(),
             )?;
         }
 
@@ -2683,26 +2692,16 @@ impl PeerBuilder {
                 pid.clone(),
             ));
             handler_registry.register(handler.clone());
-            bootstrap_handler(
+            // §6.7.1 (Amendment 13): `observe-address` is among the advertised ops, so a
+            // caller can see the peer offers reflection before spending a round trip on
+            // it; §6.7.4 makes network-reflect a broad default grant, since the operation
+            // is a mirror and leaks nothing the caller did not reveal by connecting.
+            bootstrap_registered(
                 &content_store,
                 &notifying_li,
                 &pid,
                 "network",
-                "system/network",
-                &[
-                    "maintain-peer",
-                    "release-peer",
-                    "status",
-                    "close",
-                    "reconnect",
-                    "restore-subscriptions",
-                    // §6.7.1 (Amendment 13). Advertised so a caller can see
-                    // the peer offers reflection before spending a round trip
-                    // on it; §6.7.4 makes network-reflect a broad default
-                    // grant, since the operation is a mirror and leaks nothing
-                    // the caller did not reveal by connecting.
-                    entity_network::OP_OBSERVE_ADDRESS,
-                ],
+                handler.as_ref(),
             )?;
             handler
         };
@@ -3042,11 +3041,9 @@ impl PeerBuilder {
                     pid.clone(),
                     identity_hash,
                     // §3.3a: declare the absolute prefix the tracker actually
-                    // trims by, taken from the tracker itself. Under our
-                    // universal `"/"` that is `/{peer_id}/` — the §3.3
-                    // peer-qualified shape, which is what our keys really are
-                    // (`system/attestation`, not the fully-qualified form the
-                    // universal shape would require).
+                    // trims by, taken from the tracker itself — `"/"` for the
+                    // universal tree (fully-qualified keys), `/{peer_id}/` for
+                    // the peer subtree (`system/attestation`).
                     root_tracker.qualified_bare_prefix(prefix),
                 ),
                 root_tracker.qualified_root_path(prefix),
@@ -3469,6 +3466,43 @@ fn publish_relay_self_advertise(
     );
     window.release(&effect);
     Ok(())
+}
+
+/// [`bootstrap_handler`] with the op list read from the registered handler's
+/// own `operations()` — the set §6.2's operation-existence step dispatches on —
+/// so the manifest cannot advertise a different inventory from the one served.
+/// ⛔ `K-21`: five extension sites spelled the list by hand beside the handler
+/// that already declared it, and all five drifted (`install`, `fetch-diff`,
+/// `pull`, `configure`, `check-reachability`, `approve-request`,
+/// `deny-request` were dispatched and never advertised). Gate:
+/// `handler_manifests_advertise_what_dispatches.rs`, over every registered
+/// handler, so a literal at any other site is held to the same answer.
+///
+/// Every caller is an extension behind its feature, so the helper is gated on
+/// the union of theirs (`make features`: unused under `--no-default-features`).
+#[cfg(any(
+    feature = "continuation",
+    feature = "revision",
+    feature = "capability-handler",
+    feature = "registry",
+    feature = "network"
+))]
+fn bootstrap_registered(
+    store: &Arc<dyn ContentStore>,
+    index: &Arc<dyn LocationIndex>,
+    peer_id: &str,
+    name: &str,
+    handler: &dyn Handler,
+) -> Result<(), PeerError> {
+    let bare_pattern = entity_entity::EntityUri::strip_peer_prefix(handler.pattern());
+    bootstrap_handler(
+        store,
+        index,
+        peer_id,
+        name,
+        bare_pattern,
+        handler.operations(),
+    )
 }
 
 fn bootstrap_handler(
@@ -4494,9 +4528,10 @@ mod tests {
         assert_eq!(result.status, entity_handler::STATUS_OK);
 
         // Tracked root must exist as a direct binding to the trie root node.
-        let root_entity = peer
-            .tree()
-            .get(&qp("system/tree/root/system/validate/trie-track"));
+        let root_entity = peer.tree().get(&qp(&format!(
+            "system/tree/root/{}/system/validate/trie-track",
+            peer.peer_id()
+        )));
         assert!(
             root_entity.is_some(),
             "tracked root must be materialized via handler dispatch"
@@ -4542,9 +4577,10 @@ mod tests {
         // Direct binding: the binding value is the trie root node's content
         // hash; tree.get returns the trie root node, NOT a wrapper entity
         // (EXTENSION-TREE §3.4.1 + TREE-ROOT-PATH-AMBIGUITY.md direct-binding).
-        let root_entity = peer
-            .tree()
-            .get(&qp("system/tree/root/system/validate/trie-track"));
+        let root_entity = peer.tree().get(&qp(&format!(
+            "system/tree/root/{}/system/validate/trie-track",
+            peer.peer_id()
+        )));
         assert!(
             root_entity.is_some(),
             "tracked root must be materialized after config + data write"

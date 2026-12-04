@@ -75,11 +75,52 @@ pub fn is_feedback_loop_handler(pattern: &str) -> bool {
     matches!(pattern, PUBLISHED_ROOT_HANDLER_PATTERN | "system/history")
 }
 
-/// EXTENSION-TREE §3.4.1 canonical prefix form: strip leading **and** trailing
-/// `/`. The universal-tree prefix `"/"` collapses to the empty string, which is
-/// what selects the un-suffixed `system/tree/root` storage path.
-fn canonical_prefix(bare_prefix: &str) -> &str {
-    bare_prefix.trim_matches('/')
+/// A configured prefix resolved to absolute (`ENTITY-CORE-PROTOCOL` §5.4,
+/// REVISION §1's *Prefix convention*): a peer-relative `project/` means
+/// `/{local}/project/`; an absolute prefix is itself, in whatever namespace it
+/// names. `"/"` is the universal tree — every namespace this peer holds.
+pub fn absolute_prefix(prefix: &str, local_peer_id: &str) -> String {
+    if prefix.starts_with('/') {
+        prefix.to_string()
+    } else {
+        format!("/{}/{}", local_peer_id, prefix)
+    }
+}
+
+/// `normalize_prefix_key(prefix)` (REVISION 3.17 DRAFT 3 H-5 rule 3, defined in
+/// `EXTENSION-TREE` §3.4.1): resolve to absolute, **then** strip the leading and
+/// trailing `/`. `"project/"` → `"{local}/project"`; `"/{X}/data/"` →
+/// `"{X}/data"`; `"/"` → `""`.
+///
+/// ⛔ **Keyed by the ABSOLUTE prefix, never as written.** Stripping first put a
+/// peer-relative `{X}/data/` (= `/{local}/{X}/data/`) and an absolute
+/// `/{X}/data/` at one storage path (cut B B-4). This is the one statement of
+/// the key: the tracker, the revision engine and `tree:snapshot`'s tracked-root
+/// lookup all call it.
+pub fn normalize_prefix_key(prefix: &str, local_peer_id: &str) -> String {
+    absolute_prefix(prefix, local_peer_id)
+        .trim_matches('/')
+        .to_string()
+}
+
+/// §3.4.1's storage path for a tracked prefix: `system/tree/root/{P}` in this
+/// peer's namespace, `P` = [`normalize_prefix_key`], and the un-suffixed
+/// `system/tree/root` for `"/"`.
+pub fn root_storage_path(prefix: &str, local_peer_id: &str) -> String {
+    let key = normalize_prefix_key(prefix, local_peer_id);
+    if key.is_empty() {
+        format!("/{}/system/tree/root", local_peer_id)
+    } else {
+        format!("/{}/system/tree/root/{}", local_peer_id, key)
+    }
+}
+
+/// §3.4.1a / H-5 rule 4: a tracked prefix ends with `/` (`"/"` included), so
+/// `/{p}` and `/{p}/` never both name a tracked root. Checked where a prefix is
+/// configured — `tree:put` of a tracking-config, REVISION's `config` — and
+/// refused there with `400 invalid_params`.
+pub fn valid_tracking_prefix(prefix: &str) -> bool {
+    prefix.ends_with('/')
 }
 
 /// Build a `system/tree/tracking-config` entity for `prefix` (which MUST end
@@ -165,53 +206,30 @@ impl RootTrackerEngine {
         *self.cached_configs.write().unwrap() = configs;
     }
 
-    /// Compute the qualified absolute path for the root entry of `bare_prefix`,
-    /// per the EXTENSION-TREE §3.4.1 path substitution: canonical form `P` is
-    /// the prefix with leading and trailing `/` stripped; an empty `P` (the
-    /// universal prefix `"/"`) stores at `system/tree/root`, otherwise at
-    /// `system/tree/root/{P}`.
-    pub fn qualified_root_path(&self, bare_prefix: &str) -> String {
-        let p = canonical_prefix(bare_prefix);
-        if p.is_empty() {
-            self.root_path_exact.clone()
-        } else {
-            format!("{}{}", self.root_path_prefix, p)
-        }
+    /// The storage path for `prefix`'s tracked root ([`root_storage_path`]).
+    pub fn qualified_root_path(&self, prefix: &str) -> String {
+        root_storage_path(prefix, &self.local_peer_id)
     }
 
-    /// Qualified prefix for events under `bare_prefix` (e.g. `/{peer}/project/`).
-    /// The universal prefix `"/"` qualifies to `/{peer}/` — every path in the
-    /// peer's tree.
+    /// The absolute prefix events under `prefix` are matched against and trie
+    /// keys are relative to ([`absolute_prefix`]). Always ends with `/`, which
+    /// §3.3a requires.
     ///
     /// **This is EXTENSION-TREE §3.3's `absolute_prefix`** — the operand trie
     /// keys are relative to, and therefore exactly what a published root must
     /// declare in its §3.3a `prefix` field. It is public for that one caller:
     /// a publisher that derived the declaration any other way could drift from
-    /// the trim actually applied, and the whole point of the field is that the
-    /// declaration and the keys agree.
+    /// the trim actually applied.
     ///
-    /// Always ends with `/`, which §3.3a requires.
-    ///
-    /// **Our config's `"/"` is the §3.3 *peer-qualified* shape, not the
-    /// universal one.** §3.3 (arch `391c92b`) ruled that a configured `"/"`
-    /// means a **no-op** trim spanning every peer-id, leaving keys fully
-    /// qualified — because under the universal tree "the peer_id" is not a
-    /// single value, and trimming the local one produces a mixed key space.
-    /// This tracker instead maps `"/"` to `/{peer}/`: peer-scoped, keys
-    /// peer-stripped. That is a legitimate shape — it is the table's
-    /// `"/{peer_id}/"` row — and it is what we declare on the wire, so the
-    /// published root is correct. What is left is a **spelling mismatch in our
-    /// own config**: an operator writing `prefix: "/"` here gets the
-    /// peer-qualified reading, not the universal one. Changing it would move
-    /// the tracked-root storage path (§3.4.1 substitutes `""` → `system/tree/root`)
-    /// and re-key every published trie, so it is deliberately not done here.
-    pub fn qualified_bare_prefix(&self, bare_prefix: &str) -> String {
-        let p = canonical_prefix(bare_prefix);
-        if p.is_empty() {
-            format!("/{}/", self.local_peer_id)
-        } else {
-            format!("/{}/{}/", self.local_peer_id, p)
-        }
+    /// ⛔ **`"/"` is the universal tree** (§3.3; REVISION 3.17 DRAFT 3 H-5/H-6):
+    /// the trim is a no-op, every namespace this peer holds is tracked, and
+    /// keys stay fully qualified (`{peer}/system/…`). Until cut B this tracker
+    /// read `"/"` as `/{local}/` — keys peer-stripped, foreign namespaces
+    /// untracked — and stored it at the universal path anyway, so the key space
+    /// and the storage key named two different prefixes. The peer-subtree shape
+    /// is spelled `/{local}/`, and is stored at `system/tree/root/{local}`.
+    pub fn qualified_bare_prefix(&self, prefix: &str) -> String {
+        absolute_prefix(prefix, &self.local_peer_id)
     }
 
     /// Read the currently tracked root hash for a prefix, if any.
@@ -509,8 +527,16 @@ impl SyncTreeHook for RootTrackerEngine {
 // Entity encoders / decoders
 // ---------------------------------------------------------------------------
 
-fn decode_tracking_config(entity: &Entity) -> Option<TrackingConfig> {
-    if entity.entity_type != "system/tree/tracking-config" {
+/// The type a tracking-config is bound as.
+pub const TYPE_TRACKING_CONFIG: &str = "system/tree/tracking-config";
+
+/// A tracking-config's `prefix`, as written (`None` when absent or not text).
+pub fn tracking_config_prefix(entity: &Entity) -> Option<String> {
+    tracking_config_fields(entity).and_then(|(prefix, _)| prefix)
+}
+
+fn tracking_config_fields(entity: &Entity) -> Option<(Option<String>, Option<bool>)> {
+    if entity.entity_type != TYPE_TRACKING_CONFIG {
         return None;
     }
     let value: ciborium::Value = ciborium::from_reader(entity.data.as_slice()).ok()?;
@@ -524,8 +550,15 @@ fn decode_tracking_config(entity: &Entity) -> Option<TrackingConfig> {
             _ => {}
         }
     }
+    Some((prefix, enabled))
+}
+
+fn decode_tracking_config(entity: &Entity) -> Option<TrackingConfig> {
+    let (prefix, enabled) = tracking_config_fields(entity)?;
     let prefix = prefix?;
-    if !prefix.ends_with('/') {
+    // `tree:put` refuses this (H-5 rule 4); a config bound by another road is
+    // still never tracked.
+    if !valid_tracking_prefix(&prefix) {
         return None;
     }
     Some(TrackingConfig {
@@ -619,7 +652,7 @@ mod tests {
         let bogus = Hash::compute("t", b"bogus");
         let mut ctx = ExecutionContext::default();
         let event = synthetic_event(
-            &format!("/{}/system/tree/root/project", peer_id()),
+            &root_storage_path("project/", &peer_id()),
             Some(bogus),
             None,
         );
@@ -716,64 +749,98 @@ mod tests {
         assert!(engine.load_tracked_root("project/").is_none());
     }
 
-    /// EXTENSION-TREE §3.4.1 path substitution, including the universal-prefix
-    /// row of the spec's table (`"/"` → canonical `""` → `system/tree/root`,
-    /// with no trailing separator). Getting that row wrong is not cosmetic: the
-    /// old form wrote to `system/tree/root/`, which no consumer reads.
+    /// EXTENSION-TREE §3.4.1 path substitution as H-5 rule 3 restates it
+    /// (`TREE-ROOT-KEY-ABSOLUTE`): the key is the ABSOLUTE prefix, slashes
+    /// stripped. `"/"` → `system/tree/root`; `project/` → `system/tree/root/{self}/project`;
+    /// and a peer-relative `{X}/data/` and an absolute `/{X}/data/` are two roots.
     #[test]
     fn root_storage_path_follows_3_4_1_substitution() {
         let (_, _, engine) = setup();
-        let base = format!("/{}/system/tree/root", peer_id());
+        let me = peer_id();
+        let base = format!("/{me}/system/tree/root");
         assert_eq!(engine.qualified_root_path("/"), base);
         assert_eq!(
             engine.qualified_root_path("project/"),
-            format!("{}/project", base)
+            format!("{base}/{me}/project")
         );
         assert_eq!(
-            engine.qualified_root_path("project/src/"),
-            format!("{}/project/src", base)
+            engine.qualified_root_path(&format!("/{me}/project/src/")),
+            format!("{base}/{me}/project/src"),
+            "the absolute spelling of a local prefix is the same root"
+        );
+        assert_eq!(
+            engine.qualified_root_path(&format!("/{me}/")),
+            format!("{base}/{me}")
+        );
+        assert_eq!(
+            engine.qualified_root_path("/peerX/data/"),
+            format!("{base}/peerX/data")
+        );
+        assert_eq!(
+            engine.qualified_root_path("peerX/data/"),
+            format!("{base}/{me}/peerX/data")
+        );
+        assert_ne!(
+            engine.qualified_root_path("peerX/data/"),
+            engine.qualified_root_path("/peerX/data/"),
+            "two prefixes, two roots (H-5's collision)"
         );
     }
 
-    /// The universal prefix tracks every path in the peer's tree. Before the
-    /// §3.4.1 canonicalization fix this silently tracked nothing: the qualified
-    /// prefix came out as `/{peer}//`, which no event path starts with, so
-    /// every `apply_event` returned early and the root never moved.
+    /// `"/"` is the universal tree (H-5/H-6, §3.3): every namespace this peer
+    /// holds, keys fully qualified. Re-taken: this row asserted the pre-cut-B
+    /// reading — `"/"` as the local subtree, peer-stripped keys — which made the
+    /// exclude subject under `"/"` disagree with the spec's (`{local}/system/…`).
+    /// The local-subtree shape is spelled `/{local}/` and keeps stripped keys.
     #[test]
     fn universal_prefix_tracks_the_whole_peer_subtree() {
         let (cs, li, engine) = setup();
+        let me = peer_id();
         let cfg = make_tracking_config_entity("/", true);
         let cfg_rel = "system/tree/tracking-config/universal";
-        let cfg_hash = put_at(
+        let cfg_hash = put_at(cs.as_ref(), li.as_ref(), &format!("/{me}/{cfg_rel}"), cfg);
+        let local = make_tracking_config_entity(&format!("/{me}/"), true);
+        let local_rel = "system/tree/tracking-config/local";
+        let local_hash = put_at(
             cs.as_ref(),
             li.as_ref(),
-            &format!("/{}/{}", peer_id(), cfg_rel),
-            cfg,
+            &format!("/{me}/{local_rel}"),
+            local,
         );
         engine.bootstrap();
 
         let mut ctx = ExecutionContext::default();
-        let mut expected = BTreeMap::new();
-        // The config binding itself is under the universal prefix, so the
-        // tracked trie legitimately carries it.
-        expected.insert(cfg_rel.to_string(), cfg_hash);
-        for (i, rel) in ["system/content/public/a", "local/files/docs/b"]
-            .iter()
-            .enumerate()
+        let mut universal = BTreeMap::new();
+        let mut subtree = BTreeMap::new();
+        for (rel, h) in [(cfg_rel, cfg_hash), (local_rel, local_hash)] {
+            universal.insert(format!("{me}/{rel}"), h);
+            subtree.insert(rel.to_string(), h);
+        }
+        for (i, abs) in [
+            format!("/{me}/system/content/public/a"),
+            format!("/{me}/local/files/docs/b"),
+            "/peerX/data/c".to_string(),
+        ]
+        .iter()
+        .enumerate()
         {
             let hash = cs.put(make_entity("t", &format!("e{}", i))).unwrap();
-            let abs = format!("/{}/{}", peer_id(), rel);
-            li.set(&abs, hash);
-            let _ = engine.on_tree_change(&synthetic_event(&abs, Some(hash), None), &mut ctx);
-            expected.insert(rel.to_string(), hash);
+            li.set(abs, hash);
+            let _ = engine.on_tree_change(&synthetic_event(abs, Some(hash), None), &mut ctx);
+            universal.insert(abs.trim_start_matches('/').to_string(), hash);
+            if let Some(rel) = abs.strip_prefix(&format!("/{me}/")) {
+                subtree.insert(rel.to_string(), hash);
+            }
         }
 
         let tracked = engine
             .tracked_root("/")
             .expect("universal prefix must maintain a root");
-        // Keys are peer-prefix-stripped under the universal prefix — the
-        // convention `PublishedRootClient::resolve` walks with.
-        assert_eq!(tracked, trie::build_trie(cs.as_ref(), &expected).unwrap());
+        assert_eq!(tracked, trie::build_trie(cs.as_ref(), &universal).unwrap());
+        let local_root = engine
+            .tracked_root(&format!("/{me}/"))
+            .expect("the local subtree maintains its own root");
+        assert_eq!(local_root, trie::build_trie(cs.as_ref(), &subtree).unwrap());
     }
 
     /// Under the universal prefix the tracker's own output binding is
@@ -1005,7 +1072,7 @@ mod tests {
     fn concurrent_root_update_does_not_clobber_the_racing_write() {
         let cs: Arc<MemoryContentStore> = Arc::new(MemoryContentStore::new());
         let raw: Arc<MemoryLocationIndex> = Arc::new(MemoryLocationIndex::new());
-        let root_path = format!("/{}/system/tree/root/project", peer_id());
+        let root_path = root_storage_path("project/", &peer_id());
         let li = InterleaveOnRead::new(raw.clone(), &root_path);
         let engine = Arc::new(RootTrackerEngine::new(
             cs.clone(),

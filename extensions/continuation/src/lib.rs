@@ -2206,6 +2206,63 @@ impl ContinuationHandler {
             ));
         }
 
+        // ⛔ **The result deliver_token is bounded by the installer `[MUST]`**
+        // (§3.6a v1.27; `POST-0.8.3.31-A` §5.5a surface 4, X-12; go 11-06-b §3
+        // row 4). It is minted because a caller asked, so what this peer will
+        // mint for `deliver_to` — `deliver_token_grant`, the one shape the
+        // dispatch mints — is read in this peer's frame and the installer's
+        // presented capability in its granter's. This install checked nothing
+        // about `deliver_to`: an installer holding `receive` on its own inbox
+        // could name another inbox and have this peer mint a token for it.
+        // No presented capability is the peer's own install (§6.8 row 3).
+        let deliver_to = match kind {
+            "forward" => decode_continuation(&ctx.params)?.deliver_to,
+            _ => decode_join(&ctx.params)?.deliver_to,
+        };
+        if let (Some(dt), Some(presented)) =
+            (deliver_to.as_ref(), ctx.principal_capability.as_ref())
+        {
+            let probe = entity_capability::CapabilityToken {
+                minted_under: None,
+                grants: vec![entity_capability::deliver_token_grant_for(
+                    &dt.uri,
+                    &dt.operation,
+                )],
+                granter: entity_capability::Granter::Single(Hash::zero()),
+                grantee: Hash::zero(),
+                parent: None,
+                created_at: 0,
+                // Scope only: the token's own expiry is the dispatch window's.
+                expires_at: presented.expires_at,
+                not_before: None,
+                delegation_caveats: None,
+            };
+            // The presented capability's granter, from the request or the
+            // store — the local `system/peer` is there, so a capability this
+            // peer granted frames locally; anything unresolvable refuses.
+            let granter_entity = presented.granter.as_single().and_then(|h| {
+                ctx.included
+                    .get(h)
+                    .cloned()
+                    .or_else(|| self.content_store.get(h))
+            });
+            if !entity_capability::mint_within_presented(
+                &probe,
+                presented,
+                &self.local_peer_id,
+                &Hash::zero(),
+                |_| granter_entity.as_ref(),
+            ) {
+                return Ok(error_result(
+                    STATUS_FORBIDDEN,
+                    "scope_exceeds_authority",
+                    "deliver_to is beyond the installer's presented capability: the result \
+                     deliver_token is minted at the installer's request, so it is bounded by \
+                     it (EXTENSION-CONTINUATION §3.6a v1.27)",
+                ));
+            }
+        }
+
         // The continuation entity is the params itself. Persist directly —
         // no separate construction step from a wrapper. Resource targets are
         // peer-qualified by dispatch, so the location-index key matches what
@@ -2295,7 +2352,7 @@ impl ContinuationHandler {
             }
         };
         self.location_index.set(&qualified_path, cont_hash);
-        generation.bound();
+        generation.settle(self.location_index.as_ref(), self.content_store.as_ref());
 
         // STANDING-MODEL §4 O5: register a fresh deadline-carrying join for
         // the completion sweep immediately, so an installed-but-never-touched
@@ -5707,6 +5764,88 @@ mod tests {
             keep().unwrap_err(),
             entity_handler::KeepRefusal::TargetNotHeld,
             "the retention outlived the binding of the authority it serves"
+        );
+    }
+
+    /// ⛔ **Class 4 (go 11-06-b §3 row 4): `deliver_to` is bounded by the
+    /// installer** (§3.6a v1.27; §5.5a surface 4). An installer whose
+    /// presented capability covers `receive` on its OWN inbox names another
+    /// inbox → `403 scope_exceeds_authority`, nothing installed. Control: its
+    /// own inbox → 200. And the frame arm: X's relative `system/inbox/*` is
+    /// X's inbox, not this peer's — local-both admitted it.
+    #[tokio::test]
+    async fn class4_deliver_to_beyond_the_installers_capability_is_refused() {
+        let x = entity_crypto::Keypair::from_seed([0x71; 32]);
+        let x_entity = x.peer_entity().unwrap();
+        let pid = test_peer_id();
+        let run = |presented_resources: String, deliver_uri: String| {
+            let x_entity = x_entity.clone();
+            let pid = pid.clone();
+            async move {
+                let h = make_handler();
+                let author = Hash::compute("test", b"author-self");
+                let cap = make_cap_entity_for_install(author, author, None);
+                let cap_hash = cap.content_hash;
+                let mut included: HashMap<Hash, Entity> = [(cap_hash, cap)].into();
+                included.insert(x_entity.content_hash, x_entity.clone());
+                let base = make_install_params("app/handler", "process", cap_hash, None, None);
+                let ciborium::Value::Map(mut fields) =
+                    ciborium::from_reader::<ciborium::Value, _>(base.data.as_slice()).unwrap()
+                else {
+                    panic!("params decode")
+                };
+                fields.push((
+                    entity_ecf::text("deliver_to"),
+                    entity_ecf::Value::Map(vec![
+                        (entity_ecf::text("operation"), entity_ecf::text("receive")),
+                        (entity_ecf::text("uri"), entity_ecf::text(&deliver_uri)),
+                    ]),
+                ));
+                let params = Entity::new(
+                    entity_types::TYPE_CONTINUATION,
+                    entity_ecf::to_ecf(&entity_ecf::Value::Map(fields)),
+                )
+                .unwrap();
+                let path = format!("/{pid}/system/continuation/suspended/c1");
+                let mut ctx = make_install_ctx(author, &path, params, included);
+                ctx.principal_capability = Some(entity_capability::CapabilityToken {
+                    minted_under: None,
+                    grants: vec![entity_capability::GrantEntry {
+                        readable: true,
+                        handlers: entity_capability::PathScope::new(vec!["*".into()]),
+                        resources: entity_capability::PathScope::new(vec![presented_resources]),
+                        operations: entity_capability::IdScope::new(vec!["*".into()]),
+                        peers: None,
+                        constraints: None,
+                        allowances: None,
+                    }],
+                    granter: entity_capability::Granter::Single(x_entity.content_hash),
+                    grantee: author,
+                    parent: None,
+                    created_at: 0,
+                    expires_at: None,
+                    not_before: None,
+                    delegation_caveats: None,
+                });
+                let r = h.handle(&ctx).await.unwrap();
+                let code = entity_handler::decode_error_entity(&r.result)
+                    .and_then(|(c, _)| c)
+                    .unwrap_or_default();
+                (r.status, code, h.location_index.get(&path).is_some())
+            }
+        };
+        let mine = format!("/{pid}/system/inbox/mine");
+        assert_eq!(
+            run(format!("{mine}/*"), format!("/{pid}/system/inbox/theirs/a")).await,
+            (403, "scope_exceeds_authority".to_string(), false),
+            "another inbox: refused, nothing installed"
+        );
+        let (status, _, installed) = run(format!("{mine}/*"), format!("{mine}/a")).await;
+        assert_eq!((status, installed), (200, true), "control: its own inbox");
+        assert_eq!(
+            run("system/inbox/*".into(), format!("{mine}/a")).await.0,
+            403,
+            "frame: X's relative pattern is X's inbox"
         );
     }
 

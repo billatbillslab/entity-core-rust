@@ -44,6 +44,17 @@ pub struct IdentityHandler {
     /// agent entries this peer issues to itself in single-agent flows).
     /// Polymorphic over key_type (v7.67 Phase 2).
     pub(crate) keypair: IdentityKeypair,
+    /// The peer's declared retentions: a `peer_config` written at a caller's
+    /// request holds the caller's chain while it is bound (§7.6 rule 3 reads
+    /// the link from durable state, so the link must stay there).
+    pub(crate) retentions: Arc<entity_store::Retentions>,
+}
+
+/// The authority a bound `peer_config` names, for the commit observer: the
+/// record itself, so its removal or replacement ends what it retained.
+fn peer_config_authority(entity: &Entity) -> Option<String> {
+    (entity.entity_type == entity_types::TYPE_IDENTITY_PEER_CONFIG)
+        .then(|| entity.content_hash.to_string())
 }
 
 impl IdentityHandler {
@@ -69,7 +80,37 @@ impl IdentityHandler {
             qualified_pattern,
             identity_hash,
             keypair,
+            retentions: Self::registered(Arc::new(entity_store::Retentions::new())),
         }
+    }
+
+    /// Share the peer's retentions, so the commit observer ends a
+    /// `peer_config`'s retention at a write this handler did not make.
+    pub fn with_retentions(mut self, retentions: Arc<entity_store::Retentions>) -> Self {
+        self.retentions = Self::registered(retentions);
+        self
+    }
+
+    fn registered(retentions: Arc<entity_store::Retentions>) -> Arc<entity_store::Retentions> {
+        retentions.register_authority("identity/configure", Arc::new(peer_config_authority));
+        retentions
+    }
+
+    /// ⛔ **IDENTITY repair set §7.6 rule 3: is this `peer_config` live?** Its
+    /// own `expires_at` not passed, its `minted_under` resolvable from durable
+    /// state and unrevoked — the one predicate a policy entry answers to
+    /// (`entity_protocol::stored_authority_live`). A record the peer wrote as
+    /// its own act carries neither field and is live.
+    pub(crate) fn peer_config_live(&self, pc: &crate::data::PeerConfigData) -> bool {
+        entity_protocol::stored_authority_live(
+            pc.expires_at,
+            pc.minted_under,
+            &entity_protocol::DurableRevocationView {
+                local_peer_id: &self.local_peer_id,
+                content_store: self.content_store.as_ref(),
+                location_index: self.location_index.as_ref(),
+            },
+        )
     }
 
     pub(crate) fn ctx<'a>(&'a self, included: &'a HashMap<Hash, Entity>) -> IdentityCtx<'a> {
@@ -549,11 +590,18 @@ impl IdentityHandler {
     ///
     /// `author` is the party whose authority wrote these grants. Absent — a
     /// cascade with nobody to attribute — fails closed.
+    ///
+    /// ⛔ **This peer's grant to its controller: no `parent`, no `minted_under`,
+    /// and `expires_at` no later than `peer_config`'s** (repair set §7.6 rule 2).
+    /// A cap carrying either link is refused at every presentation (§5.2 step 3,
+    /// B C-10), and the controller presents it; the caller's authority bounds it
+    /// through the record instead, which every mint checks.
     pub(crate) fn issue_peer_to_controller_cap(
         &self,
         controller_peer: &Hash,
         grants: &[GrantEntry],
         author: Option<Hash>,
+        expires_at: Option<u64>,
     ) -> Result<Hash, String> {
         let now_ms = web_time::SystemTime::now()
             .duration_since(web_time::UNIX_EPOCH)
@@ -577,7 +625,7 @@ impl IdentityHandler {
             grantee: *controller_peer,
             parent: None,
             created_at: now_ms,
-            expires_at: None,
+            expires_at,
             not_before: None,
             delegation_caveats: None,
         };

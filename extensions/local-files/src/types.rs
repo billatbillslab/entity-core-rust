@@ -12,6 +12,12 @@ use entity_ecf::{text, to_ecf, ValueExt};
 use entity_entity::Entity;
 use entity_hash::Hash;
 
+/// The handler's bare pattern, `local/files` (§3.1). A **name**, not an
+/// implementation, so it lives in the vocabulary half and compiles on every
+/// target: a wasm32 host addressing `entity://{peer}/local/files` spells it
+/// from here rather than as a literal. The handler itself is native-only.
+pub const HANDLER_PATTERN: &str = "local/files";
+
 pub const TYPE_FILE: &str = "local/files/file";
 pub const TYPE_DIRECTORY: &str = "local/files/directory";
 pub const TYPE_DIRECTORY_ENTRY: &str = "local/files/directory/entry";
@@ -50,6 +56,22 @@ impl FileData {
         let data = to_ecf(&Value::Map(entries));
         Entity::new(TYPE_FILE, data).map_err(|e| e.to_string())
     }
+
+    /// Decode a `local/files/file` entity — another peer's handler wrote it,
+    /// so a missing or mistyped **required** member (`path`, `size`,
+    /// `content`) is an error, never a default. An absent optional member
+    /// decodes as `None` / `false`; an unknown member is ignored.
+    pub fn from_entity(e: &Entity) -> Result<Self, String> {
+        let v = decode_record(e, TYPE_FILE)?;
+        Ok(FileData {
+            path: required_text(&v, "path")?,
+            size: required_u64(&v, "size")?,
+            modified_at: optional_u64(&v, "modified_at")?,
+            content: decode_hash_record(required(&v, "content")?)?,
+            media_type: optional_text(&v, "media_type")?,
+            written: optional_bool(&v, "written")?.unwrap_or(false),
+        })
+    }
 }
 
 /// §2.2 — directory listing.
@@ -74,6 +96,26 @@ impl DirectoryData {
         let data = to_ecf(&Value::Map(entries));
         Entity::new(TYPE_DIRECTORY, data).map_err(|e| e.to_string())
     }
+
+    /// Decode a `local/files/directory` entity, `children` included and in
+    /// wire order. Absent `children` decodes to an empty list, which is the
+    /// one spelling the encoder writes for none.
+    pub fn from_entity(e: &Entity) -> Result<Self, String> {
+        let v = decode_record(e, TYPE_DIRECTORY)?;
+        let children = match v.get("children") {
+            None => Vec::new(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(DirectoryEntryData::from_value)
+                .collect::<Result<_, _>>()?,
+            Some(_) => return Err("children: not an array".into()),
+        };
+        Ok(DirectoryData {
+            path: required_text(&v, "path")?,
+            children,
+            modified_at: optional_u64(&v, "modified_at")?,
+        })
+    }
 }
 
 /// §2.3 — directory entry within a listing.
@@ -84,6 +126,28 @@ pub struct DirectoryEntryData {
     pub entry_type: String,
     pub size: Option<u64>,
     pub modified_at: Option<u64>,
+}
+
+impl DirectoryEntryData {
+    /// Decode one element of a directory's `children` array (§2.3, a bare
+    /// map — the entry is a typed-struct field, not an entity).
+    pub fn from_value(v: &Value) -> Result<Self, String> {
+        if v.as_map().is_none() {
+            return Err("directory entry: not a map".into());
+        }
+        Ok(DirectoryEntryData {
+            name: required_text(v, "name")?,
+            entity_path: required_text(v, "entity_path")?,
+            entry_type: required_text(v, "entry_type")?,
+            size: optional_u64(v, "size")?,
+            modified_at: optional_u64(v, "modified_at")?,
+        })
+    }
+
+    /// Encode as one element of a directory's `children` array.
+    pub fn to_value(&self) -> Value {
+        directory_entry_to_value(self)
+    }
 }
 
 fn directory_entry_to_value(e: &DirectoryEntryData) -> Value {
@@ -114,6 +178,16 @@ impl DeletedData {
             (text("existed"), Value::Bool(self.existed)),
         ]));
         Entity::new(TYPE_DELETED, data).map_err(|e| e.to_string())
+    }
+
+    /// Decode a `local/files/deleted` entity. Both members are required.
+    pub fn from_entity(e: &Entity) -> Result<Self, String> {
+        let v = decode_record(e, TYPE_DELETED)?;
+        Ok(DeletedData {
+            path: required_text(&v, "path")?,
+            existed: optional_bool(&v, "existed")?
+                .ok_or_else(|| "existed: required member absent".to_string())?,
+        })
     }
 }
 
@@ -276,15 +350,16 @@ pub(crate) fn hash_to_record(h: &Hash) -> Value {
     Value::Bytes(h.to_bytes())
 }
 
-pub(crate) fn decode_hash_record(v: &Value) -> Result<Hash, String> {
+/// Decode a `system/hash` field: the 33-byte bstr `hash_to_record` writes.
+pub fn decode_hash_record(v: &Value) -> Result<Hash, String> {
     let bytes = v
         .as_bytes()
         .ok_or_else(|| "hash field not a bstr".to_string())?;
     Hash::from_bytes(bytes).map_err(|e| e.to_string())
 }
 
-#[allow(dead_code)]
-pub(crate) fn value_to_u64(v: &Value) -> Option<u64> {
+/// A CBOR unsigned integer as `u64`; `None` for any other value.
+pub fn value_to_u64(v: &Value) -> Option<u64> {
     match v {
         Value::Integer(i) => (*i).try_into().ok(),
         _ => None,
@@ -299,4 +374,197 @@ fn string_array(v: Option<&Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The record behind a decoder: `e` must carry `expected_type` and its data
+/// must be a CBOR map.
+fn decode_record(e: &Entity, expected_type: &str) -> Result<Value, String> {
+    if e.entity_type != expected_type {
+        return Err(format!(
+            "expected a {expected_type} entity, got {}",
+            e.entity_type
+        ));
+    }
+    let v: Value =
+        ciborium::from_reader(e.data.as_slice()).map_err(|err| format!("cbor: {err}"))?;
+    if v.as_map().is_none() {
+        return Err(format!("{expected_type}: data is not a map"));
+    }
+    Ok(v)
+}
+
+fn required<'v>(v: &'v Value, key: &str) -> Result<&'v Value, String> {
+    v.get(key)
+        .ok_or_else(|| format!("{key}: required member absent"))
+}
+
+fn required_text(v: &Value, key: &str) -> Result<String, String> {
+    required(v, key)?
+        .as_text()
+        .map(String::from)
+        .ok_or_else(|| format!("{key}: not a text string"))
+}
+
+fn required_u64(v: &Value, key: &str) -> Result<u64, String> {
+    value_to_u64(required(v, key)?).ok_or_else(|| format!("{key}: not an unsigned integer"))
+}
+
+fn optional_u64(v: &Value, key: &str) -> Result<Option<u64>, String> {
+    v.get(key)
+        .map(|x| value_to_u64(x).ok_or_else(|| format!("{key}: not an unsigned integer")))
+        .transpose()
+}
+
+fn optional_text(v: &Value, key: &str) -> Result<Option<String>, String> {
+    v.get(key)
+        .map(|x| {
+            x.as_text()
+                .map(String::from)
+                .ok_or_else(|| format!("{key}: not a text string"))
+        })
+        .transpose()
+}
+
+fn optional_bool(v: &Value, key: &str) -> Result<Option<bool>, String> {
+    v.get(key)
+        .map(|x| x.as_bool().ok_or_else(|| format!("{key}: not a bool")))
+        .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn h(b: u8) -> Hash {
+        Hash::new(0, [b; 32])
+    }
+
+    /// Every decoder reads back what its encoder wrote, including the shapes
+    /// a hand decoder gets wrong: optionals the encoder OMITS (`written`
+    /// false, no `media_type`, no `modified_at`), `u32::MAX`+1 sizes, an
+    /// empty `children`, and the children's order.
+    #[test]
+    fn every_record_a_replica_reads_round_trips_through_the_encoder() {
+        for f in [
+            FileData {
+                path: "readme.md".into(),
+                size: u64::from(u32::MAX) + 1,
+                modified_at: Some(1_700_000_000_000),
+                content: h(7),
+                media_type: Some("text/markdown".into()),
+                written: true,
+            },
+            FileData {
+                path: "bare".into(),
+                size: 0,
+                modified_at: None,
+                content: h(1),
+                media_type: None,
+                written: false,
+            },
+        ] {
+            let back = FileData::from_entity(&f.to_entity().unwrap()).unwrap();
+            assert_eq!(back.path, f.path);
+            assert_eq!(back.size, f.size);
+            assert_eq!(back.modified_at, f.modified_at);
+            assert_eq!(back.content, f.content);
+            assert_eq!(back.media_type, f.media_type);
+            assert_eq!(back.written, f.written);
+        }
+
+        let entry = |n: &str, t: &str, size| DirectoryEntryData {
+            name: n.into(),
+            entity_path: format!("/p/local/files/{n}"),
+            entry_type: t.into(),
+            size,
+            modified_at: None,
+        };
+        let d = DirectoryData {
+            path: "src".into(),
+            children: vec![
+                entry("b.rs", "file", Some(3)),
+                entry("a", "directory", None),
+            ],
+            modified_at: Some(5),
+        };
+        let back = DirectoryData::from_entity(&d.to_entity().unwrap()).unwrap();
+        assert_eq!(back.path, "src");
+        assert_eq!(back.modified_at, Some(5));
+        let names: Vec<_> = back.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["b.rs", "a"], "wire order, not re-sorted");
+        assert_eq!(back.children[0].size, Some(3));
+        assert_eq!(back.children[1].size, None);
+        assert_eq!(back.children[1].entry_type, "directory");
+        assert_eq!(back.children[0].entity_path, "/p/local/files/b.rs");
+
+        let empty = DirectoryData {
+            path: "".into(),
+            children: vec![],
+            modified_at: None,
+        };
+        let back = DirectoryData::from_entity(&empty.to_entity().unwrap()).unwrap();
+        assert!(back.children.is_empty());
+
+        for existed in [true, false] {
+            let del = DeletedData {
+                path: "gone".into(),
+                existed,
+            };
+            let back = DeletedData::from_entity(&del.to_entity().unwrap()).unwrap();
+            assert_eq!((back.path.as_str(), back.existed), ("gone", existed));
+        }
+    }
+
+    /// The bytes came from another peer, so a missing required member is an
+    /// error and not a zero — a defaulted `size` or `content` would hand a
+    /// browser a file that is silently empty.
+    #[test]
+    fn a_missing_required_member_is_refused_not_defaulted() {
+        let without = |drop: &str| {
+            let mut m = vec![
+                (text("path"), text("x")),
+                (text("size"), Value::Integer(1.into())),
+                (text("content"), hash_to_record(&h(2))),
+            ];
+            m.retain(|(k, _)| k.as_text() != Some(drop));
+            Entity::new(TYPE_FILE, to_ecf(&Value::Map(m))).unwrap()
+        };
+        for member in ["path", "size", "content"] {
+            let err = FileData::from_entity(&without(member)).unwrap_err();
+            assert!(err.contains(member), "{member}: {err}");
+        }
+        let no_existed = Entity::new(
+            TYPE_DELETED,
+            to_ecf(&Value::Map(vec![(text("path"), text("x"))])),
+        )
+        .unwrap();
+        assert!(DeletedData::from_entity(&no_existed).is_err());
+        let bad_child = Entity::new(
+            TYPE_DIRECTORY,
+            to_ecf(&Value::Map(vec![
+                (text("path"), text("d")),
+                (
+                    text("children"),
+                    Value::Array(vec![Value::Map(vec![(text("name"), text("n"))])]),
+                ),
+            ])),
+        )
+        .unwrap();
+        assert!(DirectoryData::from_entity(&bad_child).is_err());
+    }
+
+    /// A decoder asked to read the wrong type says so, rather than reading a
+    /// directory's `path` as a file with no content.
+    #[test]
+    fn a_decoder_refuses_another_records_type() {
+        let dir = DirectoryData {
+            path: "d".into(),
+            children: vec![],
+            modified_at: None,
+        }
+        .to_entity()
+        .unwrap();
+        assert!(FileData::from_entity(&dir).unwrap_err().contains(TYPE_FILE));
+        assert!(DeletedData::from_entity(&dir).is_err());
+    }
 }

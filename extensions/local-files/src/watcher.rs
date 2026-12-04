@@ -405,12 +405,30 @@ fn flush_pending(
             // honor the delete when the file is genuinely gone; if it still
             // exists this was a rename-into-place (or an unrelated concurrent
             // recreate), so fall through and ingest it as a write instead.
-            if !fs_path.exists() {
-                location_index.remove(&qualified);
-                stat_cache.forget(&fs_path);
-                continue;
+            //
+            // ⛔ **An unbind needs positive evidence that the file is gone**
+            // (DOMAIN-LOCAL-FILES v1.6 DRAFT 4 §8, L-3 / A-57). `!exists()` is
+            // also true for a root that is unplugged or unmounted and for a
+            // path the peer may not stat (EACCES): a drive pulled mid-session
+            // surfaced as a delete per file and unbound the folder, and the
+            // deletion synced on. Neither present nor provably gone: no change.
+            match disk_says_gone(&root.fs_root, &fs_path) {
+                Some(true) => {
+                    location_index.remove(&qualified);
+                    stat_cache.forget(&fs_path);
+                    continue;
+                }
+                Some(false) => {} // present — an arrival, ingested below.
+                None => {
+                    tracing::warn!(
+                        path = %fs_path.display(),
+                        "local-files: delete event on a disk view that could not be \
+                         confirmed (root absent or unreadable, or the path cannot be \
+                         stat'd) — nothing unbound (A-57)"
+                    );
+                    continue;
+                }
             }
-            // else: file present — treat as an arrival, fall through to ingest.
         }
 
         // v1.3 §8.3 callsite MUST: watcher flush also routes through the
@@ -498,5 +516,119 @@ fn flush_pending(
         // reverse-write path that follows from the tree-change emit
         // also hits the fast path via the shared cache).
         stat_cache.record(&fs_path, &metadata, blob_hash);
+    }
+}
+
+/// What the disk says about `path` under `root`, with positive evidence only
+/// (DOMAIN-LOCAL-FILES §8, L-3): `Some(true)` — the root is present and
+/// readable and the path is not found; `Some(false)` — the path is there;
+/// `None` — the view could not be completed (an absent or unreadable root, or
+/// any error but *not found* on the path), which is never evidence of a delete.
+pub(crate) fn disk_says_gone(root: &std::path::Path, path: &std::path::Path) -> Option<bool> {
+    let root_ok =
+        std::fs::metadata(root).is_ok_and(|m| m.is_dir()) && std::fs::read_dir(root).is_ok();
+    if !root_ok {
+        return None;
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Some(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(true),
+        Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{disk_says_gone, flush_pending, FsEvent};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    /// The call site (A-57): a `Deleted` event flushed while the root is
+    /// unplugged leaves the binding; the same event under the present root,
+    /// with the file really gone, unbinds it (control).
+    #[test]
+    fn the_watcher_flush_unbinds_only_what_the_disk_shows_gone() {
+        let dir = std::env::temp_dir().join(format!("lf-a57-flush-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid = "2KE7KzyoN21YiJyRe2ys7KidHQ4AEo3kjHpvEtHr3LgZsT";
+        let cs: Arc<dyn entity_store::ContentStore> =
+            Arc::new(entity_store::MemoryContentStore::new());
+        let li: Arc<dyn entity_store::LocationIndex> =
+            Arc::new(entity_store::MemoryLocationIndex::new());
+        let stat = Arc::new(crate::stat_cache::StatCache::new());
+        let qualified = format!("/{pid}/local/files/a57/f");
+        let flush = |root: &std::path::Path| {
+            li.set(&qualified, entity_hash::Hash::compute("t", b"f"));
+            let mapping = crate::config::RootMapping {
+                name: "a57".into(),
+                prefix: "local/files/a57/".into(),
+                fs_root: root.to_path_buf(),
+                read_only: false,
+                exclude: vec![],
+                include: vec![],
+                publish_descriptors: false,
+            };
+            let pending = Arc::new(Mutex::new(HashMap::from([(
+                root.join("f"),
+                FsEvent::Deleted,
+            )])));
+            flush_pending(&mapping, &pending, &cs, &li, pid, &stat);
+            li.get(&qualified).is_some()
+        };
+        assert!(
+            flush(&dir.join("unplugged")),
+            "an absent root unbinds nothing"
+        );
+        assert!(
+            !flush(&dir),
+            "control: a readable root with the file gone unbinds it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A-57 / `LF-ABSENT-ROOT` (DOMAIN-LOCAL-FILES §8, L-3): a delete is
+    /// unbound only on positive evidence. Present → not gone; absent under a
+    /// readable root → gone; an absent root, or a path that cannot be stat'd,
+    /// → no evidence. `!exists()` answered "gone" to all three of the last.
+    #[test]
+    fn a_delete_is_believed_only_on_a_view_the_host_obtained() {
+        let dir = std::env::temp_dir().join(format!("lf-a57-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/f"), b"x").unwrap();
+
+        assert_eq!(
+            disk_says_gone(&dir, &dir.join("sub/f")),
+            Some(false),
+            "present"
+        );
+        assert_eq!(
+            disk_says_gone(&dir, &dir.join("sub/g")),
+            Some(true),
+            "gone, root readable"
+        );
+        assert_eq!(
+            disk_says_gone(&dir.join("unplugged"), &dir.join("unplugged/f")),
+            None,
+            "an absent root is not an empty root"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.join("sub"), std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+            let unreadable = disk_says_gone(&dir, &dir.join("sub/f"));
+            std::fs::set_permissions(dir.join("sub"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            // Root runs ignore modes; only a refused stat can be asserted.
+            if std::fs::symlink_metadata(dir.join("sub/f")).is_ok() && unreadable == Some(false) {
+                // running privileged: the stat succeeded, nothing to assert
+            } else {
+                assert_eq!(unreadable, None, "EACCES is not evidence of a delete");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

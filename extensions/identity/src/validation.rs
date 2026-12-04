@@ -382,6 +382,56 @@ pub fn identity_verify_cert(
     att: &AttestationData,
     ctx: &IdentityCtx,
 ) -> Result<(), VerifyCertError> {
+    verify_cert_kept(att_hash, att, ctx, &mut Verdicts::default())
+}
+
+/// The verdicts one top-level [`identity_verify_cert`] has completed, and the
+/// certs it is still inside.
+///
+/// ⛔ **Step 5 is `identity_verify_cert(link)` for every link, and read
+/// literally that is exponential**: each link walks and verifies its own chain
+/// again (go measured 2^N, 35 s at 18 links; go `ROUTING-2026-11-07-d` §3). One
+/// verification sees one state, so a link's verdict cannot change inside it:
+/// each COMPLETED verdict is kept for the length of the call and every later
+/// visit reads it — one full verification per cert, as go's fix. A cert met
+/// again while its own verification is still running is a cycle in authority
+/// and fails closed. Until cut B our links ran a variant that skipped step 3
+/// instead, which was linear and wrong (`s36_a_link_its_quorum_revoked_…`).
+#[derive(Default)]
+struct Verdicts {
+    done: HashMap<Hash, Result<(), String>>,
+    running: std::collections::HashSet<Hash>,
+}
+
+fn verify_cert_kept(
+    att_hash: &Hash,
+    att: &AttestationData,
+    ctx: &IdentityCtx,
+    verdicts: &mut Verdicts,
+) -> Result<(), VerifyCertError> {
+    if let Some(done) = verdicts.done.get(att_hash) {
+        return done.clone().map_err(VerifyCertError::ChainLinkInvalid);
+    }
+    if !verdicts.running.insert(*att_hash) {
+        return Err(VerifyCertError::ChainLinkInvalid(format!(
+            "{att_hash}: a cycle in authority — the cert is its own ancestor"
+        )));
+    }
+    let verdict = verify_cert_once(att_hash, att, ctx, verdicts);
+    verdicts.running.remove(att_hash);
+    verdicts.done.insert(
+        *att_hash,
+        verdict.as_ref().map(|_| ()).map_err(|e| e.to_string()),
+    );
+    verdict
+}
+
+fn verify_cert_once(
+    att_hash: &Hash,
+    att: &AttestationData,
+    ctx: &IdentityCtx,
+    verdicts: &mut Verdicts,
+) -> Result<(), VerifyCertError> {
     // Identity-specific structural validation.
     let kind = att.kind().ok_or(VerifyCertError::NotIdentity)?;
     let lifecycle = identity_lifecycle_kinds();
@@ -512,60 +562,15 @@ pub fn identity_verify_cert(
             &|h, _| crate::lifecycle::target_ended(h, ctx),
         );
         let chain = chain.ok_or(VerifyCertError::ChainToQuorumNotFound)?;
-        // Validate every link in the chain (excluding `att` itself which
-        // we already validated above).
+        // §3.6 step 5: `identity_verify_cert(link)` for every link after
+        // `att` — the whole procedure, step 3 included, each verdict once.
         for (link_hash, link) in chain.iter().skip(1) {
-            if let Err(e) = identity_verify_cert_no_chain(link_hash, link, ctx) {
+            if let Err(e) = verify_cert_kept(link_hash, link, ctx, verdicts) {
                 return Err(VerifyCertError::ChainLinkInvalid(format!("{}", e)));
             }
         }
     }
 
-    Ok(())
-}
-
-/// Variant that skips chain-walk recursion (used by chain-walking
-/// callers to avoid infinite recursion through links).
-fn identity_verify_cert_no_chain(
-    att_hash: &Hash,
-    att: &AttestationData,
-    ctx: &IdentityCtx,
-) -> Result<(), VerifyCertError> {
-    let actx = ctx.attestation_ctx();
-    if !identity_is_live(att_hash, att, ctx) {
-        return Err(VerifyCertError::NotLive);
-    }
-    let topology = match identity_topology_for(att, ctx) {
-        Some(t) => t,
-        None => {
-            return Err(VerifyCertError::TopologyDispatchFailed(
-                diagnose_topology_failure(att, ctx),
-            ));
-        }
-    };
-    match topology {
-        Topology::KofN { signers, threshold } => {
-            let qctx = ctx.quorum_ctx();
-            if !verify_k_of_n_signatures(att_hash, &signers, threshold, &qctx) {
-                return Err(VerifyCertError::KofNFailed);
-            }
-        }
-        Topology::Single { expected_signer } => {
-            if att.attesting != expected_signer {
-                return Err(VerifyCertError::WrongSigner);
-            }
-            if !verify_attestation_signature(att_hash, att, &actx) {
-                return Err(VerifyCertError::InvalidSignature);
-            }
-        }
-        Topology::Dual { signers } => {
-            for signer in &signers {
-                if !verify_specific_signer(att_hash, att, signer, &actx) {
-                    return Err(VerifyCertError::MissingDualSig(format!("{:?}", signer)));
-                }
-            }
-        }
-    }
     Ok(())
 }
 

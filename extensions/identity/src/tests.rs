@@ -202,6 +202,8 @@ impl Harness {
             trusts_quorum: quorum,
             controller_grants: vec![],
             bindings: vec![],
+            expires_at: None,
+            minted_under: None,
         }
         .to_entity()
         .unwrap();
@@ -593,12 +595,36 @@ fn build_ctx_with_grants(
         handler.max_scope(),
         &token(Vec::new()),
     ));
-    ctx.principal_capability = Some(broad.clone());
-    ctx.caller_capability = Some(broad);
+    arm_principal(&mut ctx, &broad);
     // Row 1 resolves the principal's granter from the envelope (PR-8).
     let granter = h.local_keypair.peer_entity().unwrap();
     ctx.included.insert(granter.content_hash, granter);
     ctx
+}
+
+/// A `configure` the PEER runs as its own act (§6.0f): no principal, the
+/// peer's own authority. S-15 refuses a no-principal dispatch that is not this,
+/// so a fixture that means the peer's act says so.
+fn own_ctx(
+    handler: &IdentityHandler,
+    operation: &str,
+    resource: Option<&str>,
+    params_data: Vec<u8>,
+) -> HandlerContext {
+    let mut ctx = build_ctx(handler, operation, resource, params_data);
+    ctx.peer_root = true;
+    ctx
+}
+
+/// Arm `token` as the presented capability the way the dispatcher does: the
+/// principal, its content hash, and the entity in `included` — a `configure` at
+/// a caller's request records the hash as `peer_config.minted_under` (§7.6).
+fn arm_principal(ctx: &mut HandlerContext, token: &entity_capability::CapabilityToken) {
+    let e = token.to_entity().unwrap();
+    ctx.capability_hash = Some(e.content_hash);
+    ctx.included.insert(e.content_hash, e);
+    ctx.principal_capability = Some(token.clone());
+    ctx.caller_capability = Some(token.clone());
 }
 
 fn build_ctx(
@@ -1126,8 +1152,7 @@ async fn s15_controller_grants_beyond_the_callers_capability_is_refused() {
         not_before: None,
         delegation_caveats: None,
     };
-    ctx.principal_capability = Some(narrow.clone());
-    ctx.caller_capability = Some(narrow);
+    arm_principal(&mut ctx, &narrow);
 
     let result = handler.handle(&ctx).await.expect("handle ok");
     assert_eq!(
@@ -1208,7 +1233,7 @@ async fn pr7_configure_issues_cap_per_live_controller_under_quorum() {
             Value::Bytes(q_hash.to_bytes().to_vec()),
         ),
     ]));
-    let ctx = build_ctx(&handler, "configure", Some(&pc_path), params);
+    let ctx = own_ctx(&handler, "configure", Some(&pc_path), params);
     let result = handler.handle(&ctx).await.expect("handle ok");
     assert_eq!(
         result.status, STATUS_OK,
@@ -1444,7 +1469,7 @@ async fn pr13_peer_to_controller_cap_bound_at_canonical_path() {
             Value::Bytes(q_hash.to_bytes().to_vec()),
         ),
     ]));
-    let ctx = build_ctx(&handler, "configure", Some(&pc_path), params);
+    let ctx = own_ctx(&handler, "configure", Some(&pc_path), params);
     let result = handler.handle(&ctx).await.expect("handle ok");
     assert_eq!(result.status, STATUS_OK);
 
@@ -1664,7 +1689,7 @@ async fn item_28_configure_with_no_live_controller_is_200_with_no_caps() {
             Value::Bytes(q_hash.to_bytes().to_vec()),
         ),
     ]));
-    let ctx = build_ctx(&handler, "configure", Some(&pc_path), params);
+    let ctx = own_ctx(&handler, "configure", Some(&pc_path), params);
     let result = handler.handle(&ctx).await.expect("handle ok");
     assert_eq!(result.status, 200, "item 28: no live controller → 200");
     let v: Value = ciborium::from_reader(result.result.data.as_slice()).unwrap();
@@ -1721,7 +1746,7 @@ async fn item_36_configure_ignores_an_unverified_controller() {
             Value::Bytes(q_hash.to_bytes().to_vec()),
         ),
     ]));
-    let ctx = build_ctx(&handler, "configure", Some(&pc_path), params);
+    let ctx = own_ctx(&handler, "configure", Some(&pc_path), params);
     let result = handler.handle(&ctx).await.expect("handle ok");
     assert_eq!(
         result.status, 200,
@@ -1794,7 +1819,7 @@ async fn pr10_configure_with_bindings_happy_path() {
             Value::Bytes(q_hash.to_bytes().to_vec()),
         ),
     ]));
-    let ctx = build_ctx(&handler, "configure", Some(&pc_path), params);
+    let ctx = own_ctx(&handler, "configure", Some(&pc_path), params);
     let result = handler.handle(&ctx).await.expect("handle ok");
     assert_eq!(
         result.status, STATUS_OK,
@@ -1878,7 +1903,7 @@ async fn pi2_binding_controller_not_live_returns_400() {
             Value::Bytes(q_hash.to_bytes().to_vec()),
         ),
     ]));
-    let ctx = build_ctx(&handler, "configure", Some(&pc_path), params);
+    let ctx = own_ctx(&handler, "configure", Some(&pc_path), params);
     let result = handler.handle(&ctx).await.expect("handle ok");
     assert_eq!(
         result.status, 400,
@@ -1947,7 +1972,7 @@ async fn pr10_binding_zero_handle_cert_returns_400_missing() {
             Value::Bytes(q_hash.to_bytes().to_vec()),
         ),
     ]));
-    let ctx = build_ctx(&handler, "configure", Some(&pc_path), params);
+    let ctx = own_ctx(&handler, "configure", Some(&pc_path), params);
     let result = handler.handle(&ctx).await.expect("handle ok");
     assert_eq!(result.status, 400, "R-10: zero handle_cert MUST return 400");
 }
@@ -1995,7 +2020,7 @@ async fn pr10_binding_unresolvable_handle_cert_returns_404() {
             Value::Bytes(q_hash.to_bytes().to_vec()),
         ),
     ]));
-    let ctx = build_ctx(&handler, "configure", Some(&pc_path), params);
+    let ctx = own_ctx(&handler, "configure", Some(&pc_path), params);
     let result = handler.handle(&ctx).await.expect("handle ok");
     assert_eq!(
         result.status, 404,
@@ -2050,7 +2075,7 @@ async fn pr10_binding_wrong_function_returns_400_wrong_kind() {
             Value::Bytes(q_hash.to_bytes().to_vec()),
         ),
     ]));
-    let ctx = build_ctx(&handler, "configure", Some(&pc_path), params);
+    let ctx = own_ctx(&handler, "configure", Some(&pc_path), params);
     let result = handler.handle(&ctx).await.expect("handle ok");
     assert_eq!(
         result.status, 400,
@@ -2987,11 +3012,32 @@ fn peer_config_codec_roundtrip() {
         trusts_quorum: Hash::zero(),
         controller_grants: wildcard_handler_grant(),
         bindings: vec![],
+        expires_at: None,
+        minted_under: None,
     };
     let entity = pc.to_entity().unwrap();
     let decoded = PeerConfigData::from_entity(&entity).unwrap();
     assert_eq!(decoded.trusts_quorum, Hash::zero());
     assert_eq!(decoded.controller_grants.len(), 1);
+    // One value, one encoding: the peer's own record carries no link, as no key.
+    let raw: ciborium::Value = ciborium::from_reader(entity.data.as_slice()).unwrap();
+    let keys: Vec<_> = raw
+        .as_map()
+        .unwrap()
+        .iter()
+        .filter_map(|(k, _)| k.as_text())
+        .collect();
+    assert!(!keys.contains(&"expires_at") && !keys.contains(&"minted_under"));
+
+    // §7.6 rule 1: the caller's link round-trips.
+    let linked = PeerConfigData {
+        expires_at: Some(42),
+        minted_under: Some(Hash::compute("t", b"caller")),
+        ..pc
+    };
+    let decoded = PeerConfigData::from_entity(&linked.to_entity().unwrap()).unwrap();
+    assert_eq!(decoded.expires_at, Some(42));
+    assert_eq!(decoded.minted_under, linked.minted_under);
 }
 
 // SI-11 envelope.included signature ingestion moved to dispatcher
@@ -3265,6 +3311,123 @@ fn item_18_an_unsigned_authority_revocation_revokes_nothing() {
             Err(crate::VerifyCertError::AuthorityRevoked)
         ),
         "control: signed K-of-N by the quorum → authority_revoked"
+    );
+}
+
+/// ⛔ **IDENTITY §3.6 step 5: every link is `identity_verify_cert(link)`** —
+/// step 3 included. Our links ran a variant that skipped step 3 (authority
+/// revocation), so a LINK revoked by its quorum (a revoker that is not the
+/// link's own `attesting`, which liveness alone does not see) left every cert
+/// below it verifying. Go's G-07d-2 asked whether our §3.6 follows the
+/// pseudocode exponentially: it did not, because it did not follow it at all.
+/// quorum → ctrl → sub (controller) → leaf; the quorum revokes `sub`.
+#[test]
+fn s36_a_link_its_quorum_revoked_fails_the_chain_below_it() {
+    let mut h = Harness::new();
+    for (n, seed) in [
+        ("k1", 10),
+        ("k2", 11),
+        ("k3", 12),
+        ("ctrl", 20),
+        ("sub", 25),
+        ("leaf", 30),
+    ] {
+        h.add_peer(n, seed);
+    }
+    let q_hash = h.add_quorum(&["k1", "k2", "k3"], 2);
+    h.identity_hashes.insert("quorum".into(), q_hash);
+    h.keypairs
+        .insert("quorum".into(), Keypair::from_seed([99u8; 32]));
+    let _ctrl = h.add_identity_cert(
+        "quorum",
+        "ctrl",
+        "controller",
+        "public",
+        &["k1", "k2"],
+        None,
+    );
+    let sub = h.add_identity_cert("ctrl", "sub", "controller", "internal", &["ctrl"], None);
+    let leaf = h.add_identity_cert("sub", "leaf", "agent", "internal", &["sub"], None);
+    let leaf_data = h.attestation_index.get(&leaf).unwrap();
+    h.trust_quorum(q_hash);
+    identity_verify_cert(&leaf, &leaf_data, &h.ictx()).expect("control: the chain verifies");
+
+    let rev = AttestationData {
+        attesting: q_hash,
+        attested: sub,
+        properties: vec![(text("kind"), text(entity_attestation::KIND_REVOCATION))],
+        supersedes: None,
+        not_before: None,
+        expires_at: None,
+    };
+    let e = rev.to_entity().unwrap();
+    let rev_hash = e.content_hash;
+    h.content_store.put(e).unwrap();
+    h.location_index.set(
+        &h.qualify(&format!("app/revocations/{}", rev_hash.to_hex())),
+        rev_hash,
+    );
+    h.attestation_index.insert(rev_hash, rev);
+    h.sign_with(&rev_hash, &["k1", "k2"]);
+    let sub_data = h.attestation_index.get(&sub).unwrap();
+    assert!(
+        matches!(
+            identity_verify_cert(&sub, &sub_data, &h.ictx()),
+            Err(crate::VerifyCertError::AuthorityRevoked)
+        ),
+        "fixture: the link itself is authority-revoked"
+    );
+    assert!(
+        identity_verify_cert(&leaf, &leaf_data, &h.ictx()).is_err(),
+        "§3.6 step 5: a chain through an authority-revoked link does not verify"
+    );
+}
+
+/// ⛔ **§3.6 step 5 at polynomial cost** (go `ROUTING-2026-11-07-d` §3: read
+/// literally the pseudocode is 2^N, so an attestation creator could pin a
+/// peer's CPU with ~25 self-signed certs). A 24-link chain of sub-controllers
+/// verifies, every link fully, inside a debug-build budget; with each
+/// completed verdict re-computed instead of kept, it does not finish.
+#[test]
+fn s36_a_long_chain_verifies_each_link_once() {
+    let mut h = Harness::new();
+    for (n, seed) in [("k1", 10u8), ("k2", 11), ("k3", 12)] {
+        h.add_peer(n, seed);
+    }
+    let q_hash = h.add_quorum(&["k1", "k2", "k3"], 2);
+    h.identity_hashes.insert("quorum".into(), q_hash);
+    h.keypairs
+        .insert("quorum".into(), Keypair::from_seed([99u8; 32]));
+    let names: Vec<String> = (0..24).map(|i| format!("c{i}")).collect();
+    for (i, n) in names.iter().enumerate() {
+        h.add_peer(n, 100 + i as u8);
+    }
+    let mut last = h.add_identity_cert(
+        "quorum",
+        &names[0],
+        "controller",
+        "public",
+        &["k1", "k2"],
+        None,
+    );
+    for w in names.windows(2) {
+        last = h.add_identity_cert(
+            &w[0],
+            &w[1],
+            "controller",
+            "internal",
+            &[w[0].as_str()],
+            None,
+        );
+    }
+    h.trust_quorum(q_hash);
+    let data = h.attestation_index.get(&last).unwrap();
+    let t0 = std::time::Instant::now();
+    identity_verify_cert(&last, &data, &h.ictx()).expect("a 24-link chain verifies");
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(20),
+        "§3.6 step 5 took {:?} for 24 links — each verdict must be computed once",
+        t0.elapsed()
     );
 }
 
@@ -5291,6 +5454,168 @@ async fn a_foreign_quorums_controller_cert_mints_this_agent_no_cap() {
     );
 }
 
+fn read_pc(h: &Harness) -> crate::data::PeerConfigData {
+    let pc = h
+        .location_index
+        .get(&h.qualify(crate::paths::PATH_PEER_CONFIG))
+        .and_then(|x| h.content_store.get(&x))
+        .expect("peer_config bound");
+    crate::data::PeerConfigData::from_entity(&pc).unwrap()
+}
+
+fn cap_token_for(h: &Harness, grantee: Hash) -> entity_capability::CapabilityToken {
+    let path = h.qualify(&format!(
+        "system/capability/grants/identity/peer-to-controller/{}",
+        entity_attestation::hex_segment(&grantee)
+    ));
+    let cap = h.location_index.get(&path).expect("cap bound");
+    entity_capability::CapabilityToken::from_entity(&h.content_store.get(&cap).unwrap()).unwrap()
+}
+
+/// ⛔ **IDENTITY repair set §7.6 — what a check set must drive.** A
+/// caller-requested `configure` records the link on `peer_config` (rule 1);
+/// the controller cap carries neither `parent` nor `minted_under` and expires
+/// no later than the record (rule 2); then the caller's token is revoked, and
+/// an ARRIVING controller cert is minted nothing (rule 3 — py's second road:
+/// the arrival mint ran as the peer's own act from the persisted
+/// `controller_grants`, after the caller's authority had ended). Control: the
+/// same arrival under a live record mints.
+#[tokio::test]
+async fn s76_a_callers_record_carries_the_link_and_a_revoked_one_mints_nothing() {
+    let (mut h, q, _, _) = d15_fixture();
+    let handler = h.handler();
+    let pc_path = h.qualify(crate::paths::PATH_PEER_CONFIG);
+    let params = to_ecf(&Value::Map(vec![
+        (text("controller_grants"), Value::Array(vec![])),
+        (text("trusts_quorum"), Value::Bytes(q.to_bytes().to_vec())),
+    ]));
+    let deadline = 4_102_444_800_000u64; // 2100-01-01
+    let presented = entity_capability::CapabilityToken {
+        minted_under: None,
+        grants: wildcard_handler_grant(),
+        granter: entity_capability::Granter::Single(h.local_identity_hash),
+        grantee: h.local_identity_hash,
+        parent: None,
+        created_at: 0,
+        expires_at: Some(deadline),
+        not_before: None,
+        delegation_caveats: None,
+    };
+    let mut ctx = build_ctx_as_caller(&h, &handler, "configure", Some(&pc_path), params);
+    arm_principal(&mut ctx, &presented);
+    let r = handler.handle(&ctx).await.expect("handle ok");
+    assert_eq!(status_code(&r), (STATUS_OK, String::new()), "configure");
+
+    let pc = read_pc(&h);
+    let link = presented.to_entity().unwrap().content_hash;
+    assert_eq!(
+        pc.minted_under,
+        Some(link),
+        "rule 1: the record names the presented capability"
+    );
+    assert_eq!(
+        pc.expires_at,
+        Some(deadline),
+        "rule 1: no later than the caller's"
+    );
+    let ctrl = h.peer("ctrl");
+    let cap = cap_token_for(&h, ctrl);
+    assert!(
+        cap.parent.is_none() && cap.minted_under.is_none(),
+        "rule 2: no link on the cap"
+    );
+    assert!(
+        cap.expires_at.is_some_and(|e| e <= deadline),
+        "rule 2: no later than the record"
+    );
+
+    // Control: a live record mints for an arriving controller.
+    let ctrl_a = h.peer("ctrl_new");
+    let own = h.add_identity_cert(
+        "quorum",
+        "ctrl_new",
+        "controller",
+        "public",
+        &["k1", "k2"],
+        None,
+    );
+    let r = h
+        .process(&handler, &h.qualify(&path_public_cert(&own)))
+        .await;
+    assert_eq!(status_code(&r), (STATUS_OK, String::new()));
+    assert!(
+        h.cap_live_for(ctrl_a),
+        "control: a live record mints on arrival"
+    );
+
+    // Revoke the caller's token; the next arrival mints nothing.
+    assert!(entity_handler::write_revocation_marker(
+        &h.local_peer_id,
+        &link,
+        h.local_identity_hash,
+        None,
+        1,
+        h.content_store.as_ref(),
+        h.location_index.as_ref(),
+    ));
+    h.add_peer("late", 61);
+    let late = h.peer("late");
+    let cert = h.add_identity_cert(
+        "quorum",
+        "late",
+        "controller",
+        "public",
+        &["k1", "k2"],
+        None,
+    );
+    let _ = h
+        .process(&handler, &h.qualify(&path_public_cert(&cert)))
+        .await;
+    assert!(
+        !h.cap_live_for(late),
+        "rule 3: a record whose link is revoked mints nothing on arrival"
+    );
+}
+
+/// §7.6 rule 1 / §6.0f: the peer's own `configure` records no link; a
+/// dispatch with no principal that is NOT the peer's own act is refused —
+/// it was silently treated as the peer's, and wrote an unbounded record.
+#[tokio::test]
+async fn s76_the_peers_own_configure_records_no_link_and_an_unattributed_one_is_refused() {
+    let (h, q, _, _) = d15_fixture();
+    let handler = h.handler();
+    let pc_path = h.qualify(crate::paths::PATH_PEER_CONFIG);
+    let params = || {
+        to_ecf(&Value::Map(vec![
+            (text("controller_grants"), Value::Array(vec![])),
+            (text("trusts_quorum"), Value::Bytes(q.to_bytes().to_vec())),
+        ]))
+    };
+    let r = handler
+        .handle(&build_ctx(&handler, "configure", Some(&pc_path), params()))
+        .await
+        .unwrap();
+    assert_eq!(
+        status_code(&r),
+        (
+            entity_handler::STATUS_FORBIDDEN,
+            "capability_denied".to_string()
+        )
+    );
+    assert!(
+        h.location_index.get(&pc_path).is_none(),
+        "refused: nothing written"
+    );
+
+    let r = handler
+        .handle(&own_ctx(&handler, "configure", Some(&pc_path), params()))
+        .await
+        .unwrap();
+    assert_eq!(status_code(&r), (STATUS_OK, String::new()));
+    let pc = read_pc(&h);
+    assert_eq!((pc.expires_at, pc.minted_under), (None, None));
+}
+
 /// ⛔ **Item 49 at the keeper: a synced recovery keeps K of the CACHED
 /// publish's set, not only the current one's** — go's wire row
 /// `identity_d17_two_peer_a_recovery_passes_both_anchors`, whose control was
@@ -5731,5 +6056,191 @@ async fn s9_2_confines_the_controllers_that_are_not_the_handle() {
     assert!(
         !h.agent_cert_by_is_kept("c4", "x3").0,
         "four-key: a RETIRED internal controller stays confined"
+    );
+}
+
+/// X-12 at `identity:configure` (`POST-0.8.3.31-A` DRAFT 2 §1.3 item 7, §5.5a
+/// surface 4): `controller_grants` are what THIS peer signs, read locally; the
+/// configurer's presented capability is read in ITS GRANTER'S frame. A
+/// foreign-granted `*` is `/{X}/*` and covers `data/*` here for nobody — the
+/// local-both reading this site shipped admitted it. The foreign `/*/*` arm is
+/// the control that shows the refusal is the frame.
+#[tokio::test]
+async fn x12_configure_reads_the_presented_capability_in_its_granters_frame() {
+    let run = |presented_resources: &'static str| async move {
+        let mut h = Harness::new();
+        h.add_peer("k1", 10);
+        h.add_peer("k2", 11);
+        h.add_peer("k3", 12);
+        h.add_peer("ctrl", 20);
+        let q_hash = h.add_quorum(&["k1", "k2", "k3"], 2);
+        h.identity_hashes.insert("quorum".into(), q_hash);
+        h.keypairs
+            .insert("quorum".into(), Keypair::from_seed([99u8; 32]));
+        h.add_identity_cert(
+            "quorum",
+            "ctrl",
+            "controller",
+            "public",
+            &["k1", "k2"],
+            None,
+        );
+        let handler = h.handler();
+        let pc_path = h.qualify(crate::paths::PATH_PEER_CONFIG);
+        let data_grant = Value::Map(vec![
+            (
+                text("handlers"),
+                Value::Map(vec![(
+                    text("include"),
+                    Value::Array(vec![text("system/tree")]),
+                )]),
+            ),
+            (
+                text("operations"),
+                Value::Map(vec![(text("include"), Value::Array(vec![text("get")]))]),
+            ),
+            (
+                text("resources"),
+                Value::Map(vec![(text("include"), Value::Array(vec![text("data/*")]))]),
+            ),
+        ]);
+        let params = to_ecf(&Value::Map(vec![
+            (text("bindings"), Value::Array(vec![])),
+            (text("controller_grants"), Value::Array(vec![data_grant])),
+            (
+                text("trusts_quorum"),
+                Value::Bytes(q_hash.to_bytes().to_vec()),
+            ),
+        ]));
+        let mut ctx = build_ctx(&handler, "configure", Some(&pc_path), params);
+        let x = Keypair::from_seed([0x5B; 32]);
+        let x_entity = x.peer_entity().unwrap();
+        let presented = entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: vec![entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(vec!["*".into()]),
+                resources: entity_capability::PathScope::new(vec![presented_resources.into()]),
+                operations: entity_capability::IdScope::new(vec!["*".into()]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            }],
+            granter: entity_capability::Granter::Single(x_entity.content_hash),
+            grantee: h.local_identity_hash,
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+        };
+        ctx.included.insert(x_entity.content_hash, x_entity);
+        arm_principal(&mut ctx, &presented);
+        let result = handler.handle(&ctx).await.expect("handle ok");
+        let data: Value = ciborium::from_reader(result.result.data.as_slice()).unwrap();
+        let code = data
+            .as_map()
+            .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("code")))
+            .and_then(|(_, v)| v.as_text().map(str::to_string));
+        (result.status, code)
+    };
+
+    assert_eq!(
+        run("*").await,
+        (403, Some("scope_exceeds_authority".to_string())),
+        "a foreign `*` is the granter's namespace"
+    );
+    let (status, code) = run("/*/*").await;
+    assert_eq!(
+        status, 200,
+        "control: a foreign `/*/*` covers it ({code:?})"
+    );
+}
+
+/// ⛔ **The put keeper, ruled *keep*** (arch `ROUTING-2026-11-06-a` §3,
+/// A-R38-3; go's `identity_d17_a_put_keeps_its_carried_entitled_signatures`).
+/// A K-of-N controller cert by Q{a, b} K=2, written by a real `tree:put`
+/// carrying a's and b's signatures in `included` → the keeper keeps them
+/// before the bind, and the arrival pass leaves the cert bound. This tree
+/// kept nothing on a `put` ("carrying persists nothing"), so the arrival pass
+/// found the cert unsigned and unbound it. **Control:** the same put
+/// carrying nothing is unbound — the cert is not signed any other way.
+#[tokio::test]
+async fn a_put_of_a_k_of_n_cert_keeps_its_carried_entitled_signatures() {
+    async fn run(carry: bool) -> bool {
+        let mut h = Harness::new();
+        h.add_peer("a", 80);
+        h.add_peer("b", 81);
+        h.add_peer("hk", 82);
+        let q = h.add_quorum(&["a", "b"], 2);
+        let mut props = vec![
+            (text("function"), text("controller")),
+            (text("kind"), text(KIND_IDENTITY_CERT)),
+            (text("mode"), text("public")),
+        ];
+        props.sort_by(|a, b| a.0.as_text().unwrap_or("").cmp(b.0.as_text().unwrap_or("")));
+        let cert_e = AttestationData {
+            attesting: q,
+            attested: h.peer("hk"),
+            properties: props,
+            supersedes: None,
+            not_before: None,
+            expires_at: None,
+        }
+        .to_entity()
+        .unwrap();
+        let cert = cert_e.content_hash;
+        let carried = if carry {
+            carried_signatures(&h, &cert, &["a", "b"])
+        } else {
+            HashMap::new()
+        };
+
+        let li = sync_dispatcher(&h);
+        li.register_post_merge_hook(Arc::new(h.handler()));
+        let tree =
+            entity_tree::TreeHandler::new(h.content_store.clone(), li, h.local_peer_id.clone());
+        let path = h.qualify(&path_public_cert(&cert));
+        let data: Value = ciborium::from_reader(cert_e.data.as_slice()).unwrap();
+        let params = Entity::new(
+            "system/tree/put-request",
+            to_ecf(&Value::Map(vec![(
+                text("entity"),
+                Value::Map(vec![
+                    (text("content_hash"), Value::Bytes(cert.to_bytes().to_vec())),
+                    (text("data"), data),
+                    (text("type"), text(&cert_e.entity_type)),
+                ]),
+            )])),
+        )
+        .unwrap();
+        let execute = Entity::new(
+            "system/protocol/execute",
+            to_ecf(&Value::Map(vec![(text("operation"), text("put"))])),
+        )
+        .unwrap();
+        let ctx = entity_handler::HandlerContext::builder(execute, params)
+            .pattern(h.qualify("system/tree"))
+            .operation("put")
+            .resource_target(entity_capability::ResourceTarget {
+                targets: vec![path.clone()],
+                exclude: vec![],
+            })
+            .included(carried)
+            // The peer's own write (§6.8 row 3): this row is about the keeper,
+            // not the caller's authority.
+            .peer_root(true)
+            .build();
+        let res = entity_handler::Handler::handle(&tree, &ctx).await.unwrap();
+        assert_eq!(res.status, 200, "the put itself binds");
+        h.location_index.get(&path) == Some(cert)
+    }
+    assert!(
+        run(true).await,
+        "carried entitled signatures are kept: bound"
+    );
+    assert!(
+        !run(false).await,
+        "control: nothing carried, nothing signs it: unbound"
     );
 }

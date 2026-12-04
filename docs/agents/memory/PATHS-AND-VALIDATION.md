@@ -274,3 +274,22 @@ one just outside it (F165); `entity-tree`'s
 `one_address_in_two_spellings_resolves_to_one_path`.
 
 **Provenance.** post-`0.8.3.29` DRAFT 1 D-15/D-16/F163/F164, 2026-10-19; go's R-19-1 and R-19-2.
+
+## A prefix is its absolute path in every engine — and a divergence the code DOCUMENTS is still one (2026-11-07, cut B B-4/B-4′)
+
+**Symptom:** a version root, a tracked-root key or an exclude match differs from go's for `/`, for
+a foreign prefix, or for a peer-relative `{X}/data/` versus `/{X}/data/`.
+
+**Mechanism.** The tracker read `/` as `/{local}/` (keys peer-stripped, foreign namespaces
+untracked) but stored it at the universal key, and its own doc comment called that "a spelling
+mismatch in our own config … deliberately not done". The revision engine stripped the local peer
+id before matching excludes, so under `/` the runtime subject was `system/history/x` where H-6
+names `{local}/system/history/x`, and a foreign prefix never fired. **The rule (H-5/H-6):** a
+configured prefix is resolved to absolute and read that way by the tracker, the dispatch, the
+version-root builder, the validator and `tree:snapshot`'s lookup — one statement,
+`root_tracker::{absolute_prefix, normalize_prefix_key, root_storage_path}` and
+`engine::required_in_frame`. ⚠ **A comment that records a known divergence is a finding waiting
+for its ruling:** re-read every such comment when a ruling lands in its area.
+**Enforcement:** `h6_required_excludes_are_judged_in_the_prefixs_frame`,
+`h6_the_dispatch_matches_the_subject_the_validator_judged`, `root_storage_path_follows_3_4_1_substitution`,
+`a_configured_foreign_prefix_fires_and_heads_locally`; go's `auto_version` and `tree_operations`.

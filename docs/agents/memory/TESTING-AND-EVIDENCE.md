@@ -1333,6 +1333,24 @@ with something.
   authored over `plain` carried no `expires_at`, because `AuthoredTerms` had no caller at all.
   A row gated behind an earlier failure is not evidence about anything past it, which is the
   *"a pass can exit 0 without running"* shape at the level of one check's two halves.
+
+- ⛔ **A defect that makes a feature INERT also hides every guard of that feature that is not
+  running — so fixing the feature can arm the hole.** *(Candidate: bit us once, 2026-11-06,
+  browser-rust K-19, `79f333b`.)* `canonicalize_prefix` left the peer id on an absolute
+  revision prefix, so `config_matches` never fired for one — the reported defect. The **same**
+  canonical form fed §6.1's required-exclude validator, where `/{peer}/` became `{peer}`,
+  "encompassed" no `system/…` path, and a whole-namespace auto-version config **with no excludes**
+  was accepted. Inert while the matcher was broken; fixing the matcher alone would have switched on
+  the reentrancy cascade §6.1 forbids. **Enforcement:** when a value's spelling changes, grep
+  **every** site that canonicalizes it — `grep -n canonicalize_prefix extensions/revision/src` was
+  five sites, one of them a guard — and drive the guard through the handler with the input the old
+  spelling made inert (`config_set_holds_a_peer_qualified_prefix_to_the_required_excludes`).
+  ⚠ **Same session, two more of `AGENTS.md`'s ratified shapes, each now a gate rather than prose:**
+  one inventory spelled twice (manifest op literals beside `operations()`, 5 of 26 drifted, **and
+  go's validator was green A/B on all eight categories that read them** —
+  `handler_manifests_advertise_what_dispatches.rs`); and a store keyed by the **carried** hash, so
+  an L0 put that crossed a wire could shadow another entity's name (`put_content` validates;
+  `put_content_refuses_an_entity_whose_hash_is_not_its_own`).
 - ⛔ **A rule built at the reader you were asked about is unbuilt at every OTHER reader that reaches
   the same statement — and "terminates by construction" was true of one of them.** *(2026-11-02,
   companion DRAFT 12 item 33; the *one rule, every statement* discipline, by reader rather than by
@@ -1362,7 +1380,10 @@ row that passes too easily is a finding*.
 
 **Do:** build an authority row's fixture from real keys, with each signature the reader relies
 on, and pair it with the negative that differs by exactly that signature
-(`recognition_refuses_an_unsigned_{agent,controller}_cert`). **Enforcement:**
+(`recognition_refuses_an_unsigned_{agent,controller}_cert`). *(Second instance, 2026-11-07: the
+`rz_level2` fixtures armed unsigned principals, and the moment a standing capability had to
+verify, both positive controls refused for the wrong reason. They now sign and keep at the
+pointer.)* **Enforcement:**
 `core/handler/tests/liveness_is_not_validity.rs` fails any reader that keeps a live statement
 without verifying it, and the row pairs in `extensions/{identity,role}/src/tests.rs` move under
 the plant of removing each verify (measured 2026-11-02).
@@ -1411,3 +1432,20 @@ mutation-verified. go's `identity_d17_two_peer_*` rows are the wire measurement.
 - ⚠ **Phase 1 had been stated twice** (`local_create_refused` and `process_bound`), so §9.2 would
   have landed on one road. It is now one function, `judge_bound`, that every road calls. That is
   AGENTS.md's *one rule, every statement* applied before the drift instead of after it.
+
+## A rule that becomes a MINIMUM re-opens every row that used an over-length value as its NEGATIVE
+
+*(2026-11-07, I-3.)* `is_peer_id` required exactly 46 characters; §5.4 says *at least* 46. Two of
+our rows used `{pid}x`, 47 Base58 characters, as their example of "not a peer". After the fix
+both were red, and the tempting edit was to pick a longer garbage string. **Decode it first:**
+`{pid}x` is key_type **0x3a**, which has no declared form, and §5.4 leaves such a segment
+*addressable* (0.8.3.24). By the text it names a peer, so the row was asserting the old rule. The
+re-taken rows drive what the text actually refuses: a shape failure (non-Base58) and a form failure
+(a declared key_type with the wrong digest length). This is an instance of AGENTS.md's ratified
+*re-take a moved check's rows; do not port them*. **Enforcement:**
+`core/peer/tests/d_an_address_names_a_peer_or_is_refused.rs` and `core/entity`'s
+`extract_peer_reads_the_uri_authority_not_the_local_peer`.
+
+⚠ **Adjacent, same session:** an assertion MESSAGE shaped like an emission pair (`STATUS_OK,
+"control"`) is read by `status_code_vocabulary.rs` as a new code. Write messages as sentences.
+

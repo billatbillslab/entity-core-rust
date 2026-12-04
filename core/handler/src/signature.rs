@@ -313,6 +313,55 @@ pub fn keep_signature_via(
     bind: &dyn Fn(&str, Hash),
 ) -> Result<Kept, KeepRefusal> {
     // 1. The request against `keep-request`, `identity` against `system/peer`.
+    let request = parse_keep_request(signature, identity_data)?;
+    // 2-4. The identity floor, the key type, the bytes.
+    verify_keep_request(&request)?;
+    // 5. The peer holds the target — a binding or a declared retention, never
+    // content-store presence and never this request's `included`.
+    if !entity_store::is_held(location_index, retentions, request.target()) {
+        return Err(KeepRefusal::TargetNotHeld);
+    }
+    store_kept(&request, content_store, location_index, bind)
+}
+
+/// A `keep-request` that passed step 1 — the request against
+/// `keep-request`, `identity` against `system/peer` — and nothing else yet.
+///
+/// ⛔ **The steps are public so that `keep`'s two roads are one statement of
+/// the rule** (`POST-0.8.3.31-A` DRAFT 2 §2.4). The peer's own `keep` runs
+/// them as [`keep_signature_via`]; a REMOTE caller's `keep` interleaves the
+/// path checks DRAFT 2 orders between them (`entity_peer::signature_handler`)
+/// and calls the same three functions, never a second copy of a check.
+pub struct KeepRequest<'a> {
+    signature: &'a Entity,
+    sig: SignatureData,
+    identity: PeerData,
+    identity_entity: Entity,
+    member_count: usize,
+}
+
+impl KeepRequest<'_> {
+    /// The hash the signature names.
+    pub fn target(&self) -> &Hash {
+        &self.sig.target
+    }
+
+    /// ⚠ **Asks *is the signer's identity entity the request's author's*** —
+    /// §1.5's identity question, not *is this the same peer*. DRAFT 2 §2.3
+    /// rule 4: a remote caller keeps only its OWN signature (`signer` = the
+    /// EXECUTE's `author`, both identity hashes), which removes key
+    /// multiplication per grant.
+    pub fn signer_is_the_author(&self, author: &Hash) -> bool {
+        self.sig.signer == *author
+    }
+}
+
+/// `keep`'s step 1: the request against `keep-request`, `identity` against
+/// `system/peer` → [`KeepRefusal::InvalidParams`].
+pub fn parse_keep_request<'a>(
+    signature: &'a Entity,
+    identity_data: &[u8],
+) -> Result<KeepRequest<'a>, KeepRefusal> {
     if signature.entity_type != TYPE_SIGNATURE {
         return Err(KeepRefusal::InvalidParams(
             "keep-request: `signature` is not a system/signature".into(),
@@ -327,59 +376,75 @@ pub fn keep_signature_via(
         ));
     }
     let (identity, member_count) = identity_as_carried(identity_data)?;
-
-    // 2. `identity` is the identity `signer` names, in the floor shape — the
-    // hash of the map AS RECEIVED, and exactly `{public_key, key_type}`.
     let identity_entity = Entity::new_with_format(
         entity_types::TYPE_PEER,
         identity_data.to_vec(),
         HASH_ALGORITHM_SHA256,
     )
     .map_err(|e| KeepRefusal::InvalidParams(format!("keep-request: `identity`: {e}")))?;
-    if identity_entity.content_hash != sig.signer || member_count != 2 {
+    Ok(KeepRequest {
+        signature,
+        sig,
+        identity,
+        identity_entity,
+        member_count,
+    })
+}
+
+/// `keep`'s steps 2-4, which read the request and nothing else.
+pub fn verify_keep_request(request: &KeepRequest<'_>) -> Result<(), KeepRefusal> {
+    // 2. `identity` is the identity `signer` names, in the floor shape — the
+    // hash of the map AS RECEIVED, and exactly `{public_key, key_type}`.
+    if request.identity_entity.content_hash != request.sig.signer || request.member_count != 2 {
         return Err(KeepRefusal::SignatureUnverified(
             "`identity` is not the two-member identity the signature's `signer` names".into(),
         ));
     }
 
     // 3. Its key type is one this peer verifies.
-    if verifiable_key_type(&identity.key_type).is_none() {
+    if verifiable_key_type(&request.identity.key_type).is_none() {
         return Err(KeepRefusal::UnsupportedKeyType(format!(
             "this peer does not verify signatures under key_type {:?}",
-            identity.key_type
+            request.identity.key_type
         )));
     }
 
     // 4. The bytes verify, strictly, over the target the signature names.
-    if !signature_verifies(&identity, &sig) {
+    if !signature_verifies(&request.identity, &request.sig) {
         return Err(KeepRefusal::SignatureUnverified(
             "the signature does not verify under the key its signer names, over the target it names"
                 .into(),
         ));
     }
+    Ok(())
+}
 
-    // 5. The peer holds the target — a binding or a declared retention, never
-    // content-store presence and never this request's `included`.
-    if !entity_store::is_held(location_index, retentions, &sig.target) {
-        return Err(KeepRefusal::TargetNotHeld);
-    }
-
-    let signer_pid = identity.canonical_peer_id().ok_or_else(|| {
+/// `keep`'s store, once every check its road owes has passed: the identity,
+/// then the signature at its signer's invariant pointer — unless one that
+/// verifies is already there (`stored: false`).
+pub fn store_kept(
+    request: &KeepRequest<'_>,
+    content_store: &dyn ContentStore,
+    location_index: &dyn LocationIndex,
+    bind: &dyn Fn(&str, Hash),
+) -> Result<Kept, KeepRefusal> {
+    let signer_pid = request.identity.canonical_peer_id().ok_or_else(|| {
         KeepRefusal::SignatureUnverified("`identity` derives no canonical peer_id".into())
     })?;
-    let path = invariant_signature_path(&signer_pid, &sig.target);
+    let target = &request.sig.target;
+    let path = invariant_signature_path(&signer_pid, target);
 
-    put_if_absent(content_store, &identity_entity)?;
-    if entity_at_pointer(location_index, content_store, &signer_pid, &sig.target)
-        .is_some_and(|e| pointer_signature_verifies(&e, &sig.target, &identity))
+    put_if_absent(content_store, &request.identity_entity)?;
+    if entity_at_pointer(location_index, content_store, &signer_pid, target)
+        .is_some_and(|e| pointer_signature_verifies(&e, target, &request.identity))
     {
         return Ok(Kept {
             path,
             stored: false,
         });
     }
-    put_if_absent(content_store, signature)?;
-    bind(&path, signature.content_hash);
+    put_if_absent(content_store, request.signature)?;
+    bind(&path, request.signature.content_hash);
     Ok(Kept { path, stored: true })
 }
 

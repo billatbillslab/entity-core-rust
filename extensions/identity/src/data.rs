@@ -24,6 +24,15 @@ pub struct PeerConfigData {
     /// resolution rule).
     pub controller_grants: Vec<GrantEntry>,
     pub bindings: Vec<IdentityBindingData>,
+    /// ⛔ **IDENTITY repair set §7.6 rule 1: `peer_config` is the stored
+    /// authority.** At a caller's request it records `expires_at` no later than
+    /// the presented capability's and `minted_under` = that capability's
+    /// content hash (core §6.2 rules 2 and 3); a `configure` the peer runs as
+    /// its own act (§6.0f) records neither. Every mint that reads the record
+    /// checks this link (`entity_protocol::stored_authority_live`), and a dead
+    /// record mints nothing.
+    pub expires_at: Option<u64>,
+    pub minted_under: Option<Hash>,
 }
 
 impl PeerConfigData {
@@ -38,15 +47,19 @@ impl PeerConfigData {
         let trusts_quorum = field_hash(&map, "trusts_quorum")?;
         let controller_grants = decode_grants(get_field(&map, "controller_grants"))?;
         let bindings = decode_bindings(get_field(&map, "bindings"))?;
+        let expires_at = field_u64_opt(&map, "expires_at")?;
+        let minted_under = field_hash_opt(&map, "minted_under")?;
         Ok(Self {
             trusts_quorum,
             controller_grants,
             bindings,
+            expires_at,
+            minted_under,
         })
     }
 
     pub fn to_entity(&self) -> Result<Entity, IdentityError> {
-        // ECF-sorted keys: bindings, controller_grants, trusts_quorum.
+        // ECF sorts the keys at encode.
         let mut fields: Vec<(Value, Value)> = Vec::new();
         if !self.bindings.is_empty() {
             fields.push((
@@ -71,6 +84,13 @@ impl PeerConfigData {
                     .collect::<Result<_, _>>()?,
             ),
         ));
+        // Absent, never null (one value, one encoding).
+        if let Some(exp) = self.expires_at {
+            fields.push((text("expires_at"), Value::Integer(exp.into())));
+        }
+        if let Some(m) = self.minted_under {
+            fields.push((text("minted_under"), Value::Bytes(m.to_bytes().to_vec())));
+        }
         fields.push((
             text("trusts_quorum"),
             Value::Bytes(self.trusts_quorum.to_bytes().to_vec()),

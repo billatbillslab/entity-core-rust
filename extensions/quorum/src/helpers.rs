@@ -760,7 +760,17 @@ fn own_event_set_via(
     event_of: &dyn Fn(&Hash) -> Option<AttestationData>,
 ) -> Option<EventSet> {
     let q = &att.attesting;
-    let about = if att.kind() == Some(entity_attestation::KIND_REVOCATION) {
+    // ⛔ T-1b (`POST-0.8.3.31-A` DRAFT 2 §4, E8): case 3 judges a statement by
+    // an own event's set ONLY when it is that event's successor (a
+    // `quorum-update`) or its revocation. Any other kind naming an own event
+    // in `supersedes` is the quorum's current statement (case 5) — else a
+    // retired set signs anything as Q by naming the update that installed it.
+    // A publish never reaches here: every caller routes it first (E8's note).
+    let is_revocation = att.kind() == Some(entity_attestation::KIND_REVOCATION);
+    if !is_revocation && att.kind() != Some(KIND_QUORUM_UPDATE) {
+        return None;
+    }
+    let about = if is_revocation {
         Some(att.attested)
     } else {
         att.supersedes

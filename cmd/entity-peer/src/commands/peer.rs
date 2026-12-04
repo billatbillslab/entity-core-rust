@@ -429,14 +429,16 @@ pub async fn start(
     // Phase P: author + sign a published-root over the served subtree and
     // re-sign it on every trie-root change (PROPOSAL-PEER-MANIFEST §4 P1).
     // --serve-namespace scopes the published subtree to one content namespace;
-    // --serve-closure-root publishes over the whole peer subtree, which is the
-    // EXTENSION-TREE §3.4.1a universal prefix "/". The two flags are mutually
-    // exclusive. Trie keys are relative to the tracked prefix, so under "/"
-    // they are the peer-prefix-stripped paths the consumer's `resolve()` uses.
+    // --serve-closure-root publishes over the whole peer subtree, `/{self}/`.
+    // The two flags are mutually exclusive. Trie keys are relative to the
+    // tracked prefix, so they are the peer-prefix-stripped paths the consumer's
+    // `resolve()` uses. ⚠ Not `"/"`: that is the universal tree (every
+    // namespace, fully-qualified keys; REVISION 3.17 DRAFT 3 H-5/H-6), which
+    // this tracker read as `/{self}/` until cut B.
     if publish_root {
         builder = builder.with_published_root(match serve_namespace {
             Some(ns) => format!("{}/", ns.trim_matches('/')),
-            None => "/".to_string(),
+            None => format!("/{}/", peer_id.as_str()),
         });
     }
 

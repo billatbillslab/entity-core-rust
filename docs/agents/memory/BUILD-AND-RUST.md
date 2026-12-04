@@ -180,3 +180,16 @@ exchange group — and break the pure-Rust property the `ecs` suite's `ml-kem` c
 The group is instead composed from the primitives already in the tree through `rustls`'s public
 `SupportedKxGroup` seam (`core/peer/src/tls13/kx.rs`), and the composition is checked against the
 published cross-stack vectors rather than trusted.
+
+## A helper whose every caller is feature-gated is dead code only `make features` sees (2026-11-07)
+
+**Symptom:** `make features` fails at `--no-default-features` with `function … is never used`,
+on code no recent change touched.
+
+**Mechanism.** `bootstrap_registered` (K-21) had five callers, each inside an extension's
+`#[cfg(feature = …)]` block, and no cfg of its own. `make test`, `make lint`, `make godot` and
+`make wasm` all build default or wider feature sets and stay green; only `make features` builds
+the narrow arms. It sat red from its introduction until a later session ran the verb.
+**Rule:** a helper is gated on the union of its callers' features. **Run `make features` whenever
+a change adds a helper called only from cfg'd blocks**, not only when it adds a cfg itself.
+**Enforcement:** `make features` (the `--no-default-features` arm).

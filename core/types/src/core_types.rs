@@ -2005,6 +2005,8 @@ fn system_revision_config_params() -> TypeDefinition {
         .field("action", t("primitive/string"))
         .field("config", opt("system/revision/config"))
         .field("expected_hash", opt("system/hash"))
+        // REVISION 3.17 DRAFT 3 H-2: the address; required on `delete` (D1).
+        .field("prefix", opt("system/tree/path"))
         .build()
 }
 
@@ -2614,6 +2616,10 @@ fn system_identity_peer_config() -> TypeDefinition {
         .field("trusts_quorum", t("system/hash"))
         .field("controller_grants", arr(t("system/capability/grant-entry")))
         .field("bindings", opt_arr(t("system/identity/identity-binding")))
+        // IDENTITY repair set §7.6 rule 1: the stored authority's link, at a
+        // caller's request.
+        .field("expires_at", opt("primitive/uint"))
+        .field("minted_under", opt("system/hash"))
         .field(
             "metadata",
             FieldSpec::optional_map(FieldSpec::type_ref("primitive/any"), None),

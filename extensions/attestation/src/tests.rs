@@ -1292,3 +1292,108 @@ async fn item_23_create_keeps_the_entitled_signers_signature_only() {
     assert_eq!(at("fresh"), None, "the fresh key's is not");
     let _ = fresh;
 }
+
+/// X-10′ (`POST-0.8.3.31-A` DRAFT 2 §3, ATTESTATION §9.1 `[MUST]`): a chain of
+/// at most 32 attestations, the start included. This walk checked `terminate`
+/// before the bound and accepted 33 — one step off go and the text.
+#[test]
+fn x10_a_32_attestation_chain_is_accepted_and_33_is_not() {
+    fn chain_of(n: usize, max_depth: usize) -> bool {
+        let mut h = Harness::new();
+        let keys: Vec<Hash> = (0..=n).map(|i| h.add_peer(&format!("k{i}"))).collect();
+        let mut start = None;
+        for i in 0..n {
+            let a = h.add_raw(
+                att(keys[i + 1], keys[i], "x", None),
+                Some(&format!("k{}", i + 1)),
+            );
+            start.get_or_insert(a);
+        }
+        let start = start.unwrap();
+        let start_data = h.index.get(&start).unwrap();
+        let root = keys[n];
+        crate::walk_attesting_chain::<
+            _,
+            fn(&Hash, &AttestationCtx) -> Option<(Hash, AttestationData)>,
+        >(
+            &start,
+            &start_data,
+            |a, _| a.attesting == root,
+            None,
+            max_depth,
+            &h.ctx(),
+        )
+        .map(|c| assert_eq!(c.len(), n, "the chain is the n attestations"))
+        .is_some()
+    }
+    assert!(
+        chain_of(32, 32),
+        "32 attestations: a terminator at depth 31"
+    );
+    assert!(
+        !chain_of(33, 32),
+        "33 attestations: a terminator at depth 32"
+    );
+    assert!(
+        !chain_of(33, 40),
+        "MUST NOT raise: a caller's max_depth above 32 does not admit 33"
+    );
+    assert!(!chain_of(5, 4), "MAY lower");
+}
+
+/// X-10′ / folded companion item 16: the walk's visited set is a MIN-DEPTH
+/// map. DRAFT 2 §5's diamond: S→P₁→P₂→P₃→X and S→Q→X, X→T terminates,
+/// `max_depth` 5 → accept. The long arm is made to sort first, so a global
+/// visited set reaches X at depth 4, fails the bound, and then skips X when
+/// the short arm reaches it at depth 2.
+#[test]
+fn x10_the_min_depth_diamond_is_accepted() {
+    let mut h = Harness::new();
+    let leaf = h.add_peer("leaf");
+    let s_signer = h.add_peer("s");
+    let p1s = h.add_peer("p1");
+    let p2s = h.add_peer("p2");
+    let x_target = h.add_peer("xt");
+    let xs = h.add_peer("x");
+    let root = h.add_peer("root");
+    let start = h.add_raw(att(s_signer, leaf, "x", None), Some("s"));
+    let q = h.add_raw(att(x_target, s_signer, "x", None), Some("xt"));
+    let mut n = 0u32;
+    let _p1 = loop {
+        let candidate = AttestationData {
+            properties: vec![(text("kind"), text("x")), (text("n"), text(n.to_string()))],
+            ..att(p1s, s_signer, "x", None)
+        };
+        if candidate.to_entity().unwrap().content_hash < q {
+            break h.add_raw(candidate, Some("p1"));
+        }
+        n += 1;
+    };
+    h.add_raw(att(p2s, p1s, "x", None), Some("p2"));
+    h.add_raw(att(x_target, p2s, "x", None), Some("xt")); // P₃
+    h.add_raw(att(xs, x_target, "x", None), Some("x")); // X
+    let t = h.add_raw(att(root, xs, "x", None), Some("root")); // T
+    let start_data = h.index.get(&start).unwrap();
+    let walk = |max_depth| {
+        crate::walk_attesting_chain::<
+            _,
+            fn(&Hash, &AttestationCtx) -> Option<(Hash, AttestationData)>,
+        >(
+            &start,
+            &start_data,
+            |a, _| a.attesting == root,
+            None,
+            max_depth,
+            &h.ctx(),
+        )
+    };
+    let chain = walk(5).expect("S→Q→X→T is four attestations, inside the bound");
+    assert_eq!(
+        chain.iter().map(|(h, _)| *h).collect::<Vec<_>>().first(),
+        Some(&start)
+    );
+    assert_eq!(chain.last().unwrap().0, t);
+    assert_eq!(chain.len(), 4, "the short arm");
+    // Control: the bound still binds — the short arm needs four.
+    assert!(walk(3).is_none());
+}

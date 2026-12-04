@@ -16,7 +16,10 @@ too) or in the proxy/host pair (so they are transport-specific). They
 
 See the worker-migration design notes (§4.1a) for full rationale.
 
-## When you add a new L1 SDK method, you must update FOUR places
+## When you add a new L1 SDK method, you must update every place below
+
+(The heading used to give a count: it said FOUR over seven steps, and there
+are eight now. A count in a heading drifts, so the list is the contract.)
 
 The drift-protection CI lane (see below) catches most omissions at PR
 time, but here's the full checklist:
@@ -40,6 +43,18 @@ time, but here's the full checklist:
    variant — the macro relies on this convention.
 6. **Add the host dispatch arm** to `bindings/wasm-worker-host/src/lib.rs`
    so the worker can actually serve the new method.
+6b. **Add the variant to BOTH exhaustive matches in
+   `bindings/wasm-worker-proxy/src/web_transport.rs`** —
+   `request_request_id` and `response_request_id`. ⚠ **This step was missing
+   from the list, and the reason it stayed missing is worth more than the
+   step:** the drift-protection check below is keyed to
+   `REQUEST_VARIANT_NAMES`, so for a variant that is *in* that list the
+   checklist and the check cover each other, and these two matches get fixed
+   by whoever compiles next without anyone noticing a step was absent. For an
+   L0 variant — deliberately *not* in the list — the check is silent and
+   `rustc` exhaustiveness is the only thing left. v13's three content verbs
+   were caught that way, in a consumer's `make wasm`, after the checklist
+   reported complete.
 7. **Bump `PROTOCOL_VERSION`** in `wasm-worker-protocol` for every new
    variant, including one that introduces no new argument *types*, and add
    its paragraph to the version history above the constant. The proxy/host
@@ -73,8 +88,22 @@ sites were all updated.
 ## Boundary cases
 
 - **L0 escape hatches** (`store()`, `Scope`, `peer()`, `peer_shared()`):
-  intentionally not in `L1_WORKER_MIRRORED_SURFACE`. These don't cross the
-  worker boundary. The §4.4 L0-prohibition contract documents this.
+  intentionally not in `L1_WORKER_MIRRORED_SURFACE`. The §4.4 L0-prohibition
+  contract documents this.
+
+  ⚠ **This bullet used to end *"these don't cross the worker boundary"*, and at
+  v13 that is no longer true.** `Request::{ContentGet, ContentPut, ContentHas}`
+  are wire variants for three `StoreAccess` methods. The rule, stated so the
+  next L0 method does not get a variant by analogy: **an L0 verb earns one when
+  the store it reaches is on the FAR side of the boundary.** The content store
+  lives inside the worker, and in worker mode a consumer had no route to it at
+  all — every other verb on this wire is path-keyed. `Scope`, `peer()` and
+  `peer_shared()` hand out in-process references, which cannot be marshalled
+  and so still cannot cross.
+
+  Such a variant stays **out** of `REQUEST_VARIANT_NAMES`, exactly like
+  `SetInspectEnabled` and `DisconnectPeer`: the coverage check's domain is L1
+  mirroring, and an L0 verb has no L1 twin to mirror. Say so in its doc.
 - **Subscriptions:** `Subscribe`/`Unsubscribe` Request variants are wire
   primitives but aren't `proxy_method!`-generated — they're bespoke
   because the channel-returning shape doesn't fit the macro. They DO have

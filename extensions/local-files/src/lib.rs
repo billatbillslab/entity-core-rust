@@ -18,7 +18,8 @@
 //!   (native).
 //!
 //! Two halves, split by target. The vocabulary — [`types`] (the `*Data`
-//! structs and `TYPE_*` tags) and [`domain_types`] — is pure data and
+//! structs, `TYPE_*` tags, `HANDLER_PATTERN` and the decoders a replica
+//! reads with) and [`domain_types`] — is pure data and
 //! compiles everywhere, so a wasm32 host can speak `local/files`' nouns
 //! without hand-spelling them. The handler, watcher, reverse write, atomic
 //! rename, stat cache and config helpers use `std::fs` and `notify` and
@@ -52,11 +53,12 @@ pub use stat_cache::StatCache;
 #[cfg(not(target_arch = "wasm32"))]
 pub use config::{file_skipped, matches_exclude, matches_include, resolve_fs_path, RootMapping};
 #[cfg(not(target_arch = "wasm32"))]
-pub use handler::{LocalFilesHandler, HANDLER_PATTERN};
+pub use handler::LocalFilesHandler;
 #[cfg(not(target_arch = "wasm32"))]
 pub use reverse::start_reverse_write;
 pub use types::{
     DeletedData, DirectoryData, DirectoryEntryData, FileData, RootConfigData, WatchRequestData,
-    WatcherConfigData, WriteRequestData, TYPE_DELETED, TYPE_DIRECTORY, TYPE_DIRECTORY_ENTRY,
-    TYPE_FILE, TYPE_ROOT_CONFIG, TYPE_WATCHER_CONFIG, TYPE_WATCH_REQUEST, TYPE_WRITE_REQUEST,
+    WatcherConfigData, WriteRequestData, HANDLER_PATTERN, TYPE_DELETED, TYPE_DIRECTORY,
+    TYPE_DIRECTORY_ENTRY, TYPE_FILE, TYPE_ROOT_CONFIG, TYPE_WATCHER_CONFIG, TYPE_WATCH_REQUEST,
+    TYPE_WRITE_REQUEST,
 };

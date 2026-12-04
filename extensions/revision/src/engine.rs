@@ -40,8 +40,10 @@ pub struct RevisionEngine {
     /// Pre-computed `/{peer_id}/system/revision/` prefix for reentrancy guard
     /// and config listing (hash-addressed subtrees live under this prefix).
     revision_path_prefix: String,
-    /// Pre-computed `/{peer_id}/system/tree/root/` for tracked-root lookups.
+    /// Pre-computed `/{peer_id}/system/tree/root/` and `/{peer_id}/system/tree/root`:
+    /// the tracker's outputs, which never trigger a version (H-5 rule 5).
     root_path_prefix: String,
+    root_path_exact: String,
     /// Cached auto-version configs. Populated lazily from `None`. Invalidated
     /// when an event arrives at any `{revision_prefix}{66hex}/config` path so
     /// the hot path doesn't scan + decode the revision subtree per put.
@@ -55,13 +57,15 @@ impl RevisionEngine {
         local_peer_id_str: String,
     ) -> Self {
         let revision_path_prefix = format!("/{}/system/revision/", &local_peer_id_str);
-        let root_path_prefix = format!("/{}/system/tree/root/", &local_peer_id_str);
+        let root_path_exact = format!("/{}/system/tree/root", &local_peer_id_str);
+        let root_path_prefix = format!("{}/", &root_path_exact);
         Self {
             content_store,
             location_index,
             local_peer_id_str,
             revision_path_prefix,
             root_path_prefix,
+            root_path_exact,
             cached_configs: RwLock::new(None),
         }
     }
@@ -70,41 +74,29 @@ impl RevisionEngine {
         *self.cached_configs.write().unwrap() = None;
     }
 
-    /// Storage path for the tracked root of a given canonical prefix
-    /// (EXTENSION-TREE §3.4.1 path-substitution rule, §6B Amendment 1).
-    fn tracked_root_path(&self, canonical: &str) -> String {
-        if canonical.is_empty() {
-            // Universal tree canonical form.
-            format!("/{}/system/tree/root", self.local_peer_id_str)
-        } else {
-            format!("{}{}", self.root_path_prefix, canonical)
-        }
+    /// Storage path for a config's tracked root: the tracker's own key,
+    /// `normalize_prefix_key` of the ABSOLUTE prefix (H-5 rule 3).
+    fn tracked_root_path(&self, prefix: &str) -> String {
+        entity_tree::root_tracker::root_storage_path(prefix, &self.local_peer_id_str)
     }
 
-    /// Match a bare event path (relative to peer) against one config's prefix
-    /// and exclude list. Returns true if auto-version should fire for this
-    /// event under this config.
-    fn config_matches(&self, event_bare_path: &str, config: &RevisionConfig) -> bool {
-        let canonical = canonicalize_prefix(&config.prefix);
-        let relative = if canonical.is_empty() {
-            event_bare_path
-        } else if let Some(r) = event_bare_path.strip_prefix(&format!("{}/", canonical)) {
-            r
-        } else if event_bare_path == canonical {
-            ""
-        } else {
+    /// Match an absolute event path against one config's prefix and exclude
+    /// list. Returns true if auto-version should fire for this event under this
+    /// config.
+    ///
+    /// ⛔ **A configured prefix matches writes to its absolute paths, in
+    /// whatever namespace it names, by any road** (REVISION 3.17 DRAFT 3 H-5
+    /// rule 1). A foreign `/{other}/data/` used to be stored and never fire.
+    /// The exclude subject is the path relative to the absolute prefix (§2.4) —
+    /// under `"/"` that is `{peer}/…`, which is the frame the validator judges
+    /// the required excludes in (H-6 rule 3: one subject, every engine).
+    fn config_matches(&self, event_path: &str, config: &RevisionConfig) -> bool {
+        let absolute =
+            entity_tree::root_tracker::absolute_prefix(&config.prefix, &self.local_peer_id_str);
+        let Some(relative) = event_path.strip_prefix(&absolute) else {
             return false;
         };
-
-        // Reentrancy: required excludes for universal-tree configs are
-        // validated at coordination time (engine::validate_revision_config).
-        // Here we only filter per the config's declared excludes.
-        for pat in &config.exclude {
-            if glob_match(pat, relative) {
-                return false;
-            }
-        }
-        true
+        !config.exclude.iter().any(|pat| glob_match(pat, relative))
     }
 
     /// Load + decode every auto-version-enabled config from the location index.
@@ -147,10 +139,10 @@ impl RevisionEngine {
     /// Collect configs whose `auto_version` is true and whose prefix + excludes
     /// match the event. Reads from the cached config list (refreshed on writes
     /// under the revision prefix-config subtree).
-    fn matching_configs(&self, bare_path: &str) -> Vec<RevisionConfig> {
+    fn matching_configs(&self, event_path: &str) -> Vec<RevisionConfig> {
         self.cached_auto_version_configs()
             .into_iter()
-            .filter(|c| self.config_matches(bare_path, c))
+            .filter(|c| self.config_matches(event_path, c))
             .collect()
     }
 
@@ -199,8 +191,7 @@ impl RevisionEngine {
         config: &RevisionConfig,
         ctx: &ExecutionContext,
     ) -> Result<(), String> {
-        let canonical = canonicalize_prefix(&config.prefix);
-        let tracked_root_path = self.tracked_root_path(&canonical);
+        let tracked_root_path = self.tracked_root_path(&config.prefix);
 
         // Resolve prefix to absolute form, then compute the hash-addressed
         // subtree key (EXTENSION-REVISION v3.0 §3.1).
@@ -392,15 +383,13 @@ impl SyncTreeHook for RevisionEngine {
             return Ok(());
         }
 
-        let bare_path = match event
-            .path
-            .strip_prefix(&format!("/{}/", self.local_peer_id_str))
-        {
-            Some(s) => s,
-            None => return Ok(()),
-        };
+        // H-5 rule 5: the tracker's own outputs — `system/tree/root` itself and
+        // everything under it — never trigger a version.
+        if event.path == self.root_path_exact || event.path.starts_with(&self.root_path_prefix) {
+            return Ok(());
+        }
 
-        let configs = self.matching_configs(bare_path);
+        let configs = self.matching_configs(&event.path);
         if configs.is_empty() {
             return Ok(());
         }
@@ -572,10 +561,10 @@ pub const DEFAULT_MERGE_ORDER: &str = "deterministic";
 /// (PROPOSAL-REVISION-AUTO-VERSION-FIX §6A.4).
 pub const DEFAULT_CHECKOUT_POLICY: &str = "warn";
 
-/// Paths whose writes MUST be excluded from universal-tree auto-version to
-/// avoid reentrancy cascades (PROPOSAL-REVISION-AUTO-VERSION-FIX §4 Reentrancy
-/// + §6D.4). Each entry is a canonical-prefix form (no leading or trailing
-///   slash) matched against a config's canonical prefix.
+/// §6.1's required excludes: **five subtrees of the LOCAL namespace**, each
+/// `/{local}/{entry}/` (REVISION 3.17 DRAFT 3 H-6 rule 1) — the paths this
+/// peer's own engine writes. A prefix in another namespace encompasses none of
+/// them. Judged in the prefix's frame by [`required_in_frame`].
 pub const REQUIRED_EXCLUDES: &[&str] = &[
     "system/revision",
     "system/tree/root",
@@ -593,6 +582,23 @@ pub struct RevisionConfig {
     pub exclude: Vec<String>,
     pub exclude_types: Vec<String>,
     pub checkout_under_auto_version: String,
+}
+
+/// `data` (a `system/revision/config` record) with its `prefix` member set to
+/// `prefix`, every other member kept, re-encoded as ECF. `None` if `data` is
+/// not a CBOR map. The config handler's write-time resolution
+/// (REVISION §1: stored prefixes are absolute) goes through here.
+pub fn with_prefix(data: &[u8], prefix: &str) -> Option<Vec<u8>> {
+    let val: ciborium::Value = ciborium::from_reader(data).ok()?;
+    let mut entries = val.into_map().ok()?;
+    match entries
+        .iter_mut()
+        .find(|(k, _)| k.as_text() == Some("prefix"))
+    {
+        Some((_, v)) => *v = entity_ecf::text(prefix),
+        None => entries.push((entity_ecf::text("prefix"), entity_ecf::text(prefix))),
+    }
+    Some(entity_ecf::to_ecf(&ciborium::Value::Map(entries)))
 }
 
 pub fn decode_revision_config(data: &[u8]) -> Option<RevisionConfig> {
@@ -662,8 +668,36 @@ pub fn decode_revision_config(data: &[u8]) -> Option<RevisionConfig> {
 /// `"/"` and `""` both collapse to `""` (the universal-tree canonical form).
 /// Used for both storage-path substitution (EXTENSION-TREE §3.4.1) and
 /// exclude-rule matching.
+///
+/// ⚠ **This trims slashes and nothing else, so it is right only for a prefix
+/// already peer-relative.** A stored prefix is absolute (REVISION §1), and
+/// `/{peer}/project/` trims to `{peer}/project`. Every site that compares a
+/// prefix with a peer-relative path, or names a local storage path from it,
+/// calls [`local_canonical_prefix`].
 pub fn canonicalize_prefix(prefix: &str) -> String {
     prefix.trim_matches('/').to_string()
+}
+
+/// The canonical form of a config prefix **in this peer's namespace**:
+/// resolved to absolute (REVISION §1's *Prefix convention*), the
+/// `/{local_peer_id}` segment stripped, slashes trimmed. `"project/"` and
+/// `"/{local}/project/"` are one config (they hash to one `ph`), and both
+/// yield `"project"`. `"/"` and `"/{local}/"` yield `""`.
+///
+/// `None` for a prefix in **another** peer's namespace: no local write
+/// matches it, it names no local tracked root, and the §6.1 required
+/// excludes, which protect this peer's engine paths, do not apply to it.
+pub fn local_canonical_prefix(prefix: &str, local_peer_id: &str) -> Option<String> {
+    let absolute = crate::resolve_prefix(prefix, local_peer_id);
+    let trimmed = absolute.trim_matches('/');
+    if trimmed.is_empty() {
+        return Some(String::new());
+    }
+    match trimmed.strip_prefix(local_peer_id) {
+        Some("") => Some(String::new()),
+        Some(rest) if rest.starts_with('/') => Some(rest.trim_start_matches('/').to_string()),
+        _ => None,
+    }
 }
 
 /// Validate a revision config against the PROPOSAL-REVISION-AUTO-VERSION-FIX
@@ -674,11 +708,52 @@ pub fn canonicalize_prefix(prefix: &str) -> String {
 ///   exclude path, that path MUST appear (or be covered by) the `exclude` list.
 /// - checkout policy and merge_order values are validated against the
 ///   enumerated options.
+///
+/// ⚠ Reads `config.prefix` as **peer-relative**. A peer validating a config it
+/// stores calls [`validate_revision_config_for`], which judges the required
+/// excludes against the prefix as this peer resolves it — here a peer-qualified
+/// `/{peer}/` encompasses nothing and the reentrancy guard never runs.
 pub fn validate_revision_config(config: &RevisionConfig) -> Result<(), ConfigValidationError> {
+    // Peer-relative reading: an absolute prefix is read as under a placeholder
+    // local namespace, so `"/"` here means the whole local namespace.
+    const LOCAL: &str = "{local}";
+    let mut framed = config.clone();
+    if framed.prefix.starts_with('/') {
+        framed.prefix = format!("/{}{}", LOCAL, framed.prefix);
+    }
+    validate_in_frame(&framed, LOCAL)
+}
+
+/// [`validate_revision_config`], with the prefix resolved in `local_peer_id`'s
+/// namespace: the frame the runtime matches in (H-6 rule 3).
+pub fn validate_revision_config_for(
+    config: &RevisionConfig,
+    local_peer_id: &str,
+) -> Result<(), ConfigValidationError> {
+    validate_in_frame(config, local_peer_id)
+}
+
+fn validate_in_frame(
+    config: &RevisionConfig,
+    local_peer_id: &str,
+) -> Result<(), ConfigValidationError> {
     if config.prefix.is_empty() {
         return Err(ConfigValidationError {
             code: "config/invalid-prefix".into(),
             message: "prefix must not be empty".into(),
+            status: 400,
+        });
+    }
+    // H-5 rule 4 (§3.4.1a): a prefix is configured here, so a prefix that does
+    // not end with `/` is refused here — `/{p}` and `/{p}/` would configure
+    // one subtree twice.
+    if !entity_tree::root_tracker::valid_tracking_prefix(&config.prefix) {
+        return Err(ConfigValidationError {
+            code: "invalid_params".into(),
+            message: format!(
+                "prefix {:?} must end with \"/\" (EXTENSION-TREE §3.4.1a)",
+                config.prefix
+            ),
             status: 400,
         });
     }
@@ -750,20 +825,18 @@ pub fn validate_revision_config(config: &RevisionConfig) -> Result<(), ConfigVal
         return Ok(());
     }
 
-    let canonical = canonicalize_prefix(&config.prefix);
     for required in REQUIRED_EXCLUDES {
-        if !prefix_encompasses(&canonical, required) {
+        let Some(pattern) = required_in_frame(&config.prefix, local_peer_id, required) else {
             continue;
-        }
-        if !exclude_list_covers(&config.exclude, &canonical, required) {
+        };
+        if !exclude_covers(&config.exclude, &pattern) {
             return Err(ConfigValidationError {
                 code: "config/missing-required-exclude".into(),
                 message: format!(
-                    "auto_version enabled on prefix {:?} encompasses {:?}; \
-                     add exclude pattern (e.g., {:?})",
-                    config.prefix,
-                    required,
-                    default_exclude_pattern(&canonical, required),
+                    "auto_version enabled on prefix {:?} reaches the local engine subtree \
+                     {:?}; add exclude {:?} (or a <literal>/* containing it, or \"*\") — \
+                     patterns are relative to the prefix (§2.4, H-6)",
+                    config.prefix, required, pattern,
                 ),
                 status: 400,
             });
@@ -772,63 +845,48 @@ pub fn validate_revision_config(config: &RevisionConfig) -> Result<(), ConfigVal
     Ok(())
 }
 
+/// H-6 rule 2: the exclude pattern, **in the prefix's own frame**, that keeps the
+/// local subtree `/{local}/{sub}/` out of a version — `None` when the prefix
+/// does not reach it (another namespace, or a disjoint local prefix).
+///
+/// - the prefix is at or above the subtree: the subtree's remainder, `rel/*`
+///   (`"/"` → `{local}/system/history/*`; `/{local}/` → `system/history/*`;
+///   `/{local}/system/` → `history/*`); `*` when the prefix IS the subtree;
+/// - the prefix is inside it (`system/history/sub/`): `*`.
+pub fn required_in_frame(prefix: &str, local_peer_id: &str, sub: &str) -> Option<String> {
+    let absolute = entity_tree::root_tracker::absolute_prefix(prefix, local_peer_id);
+    let subtree = format!("/{}/{}/", local_peer_id, sub);
+    if let Some(rel) = subtree.strip_prefix(&absolute) {
+        let rel = rel.trim_end_matches('/');
+        return Some(if rel.is_empty() {
+            "*".to_string()
+        } else {
+            format!("{}/*", rel)
+        });
+    }
+    absolute.starts_with(&subtree).then(|| "*".to_string())
+}
+
+/// Does the exclude list keep `pattern`'s subtree out? The pattern itself, `*`,
+/// or a form-2 `<literal>/*` whose subtree contains it — so `system/*` covers
+/// `system/history/*`, the §6.1 shorthand in the `/{local}/` frame. An exact
+/// pattern (form 4) or a trailing literal (form 3) never covers a subtree.
+fn exclude_covers(excludes: &[String], pattern: &str) -> bool {
+    let subtree = pattern.strip_suffix('*').unwrap_or(pattern);
+    excludes.iter().any(|e| {
+        e == "*"
+            || e == pattern
+            || (pattern != "*"
+                && e.strip_suffix('*')
+                    .is_some_and(|lit| lit.ends_with('/') && subtree.starts_with(lit)))
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct ConfigValidationError {
     pub code: String,
     pub message: String,
     pub status: u32,
-}
-
-/// Does `canonical_prefix` (canonical form, no slashes) encompass `target`
-/// (canonical form)? Empty prefix encompasses everything; otherwise `target`
-/// must equal `canonical_prefix` or start with `canonical_prefix/`.
-fn prefix_encompasses(canonical_prefix: &str, target: &str) -> bool {
-    if canonical_prefix.is_empty() {
-        return true;
-    }
-    target == canonical_prefix || target.starts_with(&format!("{}/", canonical_prefix))
-}
-
-/// Does the exclude list contain a pattern that covers `target` (canonical
-/// form) relative to `canonical_prefix`?
-///
-/// §6.1's Reentrancy MUST is about a **subtree**: every write under
-/// `system/revision/…` must be suppressed, not just the node itself. Under
-/// §2.4's closed grammar only two of the four forms can express that — form 1
-/// (`*`) and form 2 (`<literal>/*`, which crosses `/` at any depth). An exact
-/// pattern (form 4) excludes one path and leaves its descendants versioned, and
-/// a trailing literal (form 3) is an extension filter; neither covers a
-/// subtree, so neither satisfies the requirement. That is stricter than the
-/// pre-§2.4 code here, which treated any literal as a prefix.
-fn exclude_list_covers(excludes: &[String], canonical_prefix: &str, target: &str) -> bool {
-    let target_relative = if canonical_prefix.is_empty() {
-        target.to_string()
-    } else if target == canonical_prefix {
-        String::new()
-    } else {
-        target
-            .strip_prefix(&format!("{}/", canonical_prefix))
-            .unwrap_or(target)
-            .to_string()
-    };
-    // What must be covered is the target AND everything below it.
-    let target_subtree = if target_relative.is_empty() {
-        String::new()
-    } else {
-        format!("{}/", target_relative)
-    };
-
-    excludes.iter().any(|pattern| {
-        if pattern == "*" {
-            return true; // form 1 — everything
-        }
-        match pattern.strip_suffix('*') {
-            // form 2 — the retained `/` is what stops `system/revisionary/*`
-            // from reading as coverage of `system/revision`.
-            Some(literal) if literal.ends_with('/') => target_subtree.starts_with(literal),
-            _ => false,
-        }
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -860,7 +918,7 @@ pub struct ConfigCoordinationHook {
     /// Pre-computed `/{peer_id}/system/revision/` for detecting config events
     /// at `/{pid}/system/revision/{66hex}/config`.
     revision_prefix: String,
-    tracking_path_prefix: String,
+    local_peer_id: String,
 }
 
 impl ConfigCoordinationHook {
@@ -870,36 +928,17 @@ impl ConfigCoordinationHook {
         local_peer_id: String,
     ) -> Self {
         let revision_prefix = format!("/{}/system/revision/", &local_peer_id);
-        let tracking_path_prefix = format!("/{}/system/tree/tracking-config/", &local_peer_id);
         Self {
             content_store,
             location_index,
             revision_prefix,
-            tracking_path_prefix,
+            local_peer_id,
         }
     }
 
-    /// Compute the tracking-config tree path for a canonical prefix
-    /// (no leading/trailing slashes). Universal prefix (empty canonical) is
-    /// stored at `.../tracking-config/` via a sentinel segment to avoid the
-    /// empty-trailing-segment ambiguity.
-    fn tracking_path(&self, canonical: &str) -> String {
-        if canonical.is_empty() {
-            // Universal tree — represent with a reserved "root" segment so
-            // the path has no trailing slash.
-            format!("{}root", self.tracking_path_prefix)
-        } else {
-            format!("{}{}", self.tracking_path_prefix, canonical)
-        }
-    }
-
-    fn build_tracking_config_entity(canonical: &str, enabled: bool) -> Option<Entity> {
-        build_tracking_config_entity(canonical, enabled)
-    }
-
-    fn write_tracking_config(&self, canonical: &str, enabled: bool, ctx: &ExecutionContext) {
-        let Some(entity) = Self::build_tracking_config_entity(canonical, enabled) else {
-            tracing::error!(canonical = %canonical, "failed to build tracking-config entity");
+    fn write_tracking_config(&self, prefix: &str, enabled: bool, ctx: &ExecutionContext) {
+        let Some(entity) = tracking_config_entity_for(prefix, &self.local_peer_id, enabled) else {
+            tracing::error!(prefix = %prefix, "failed to build tracking-config entity");
             return;
         };
         let hash = match self.content_store.put(entity) {
@@ -909,10 +948,18 @@ impl ConfigCoordinationHook {
                 return;
             }
         };
-        let path = self.tracking_path(canonical);
+        let path = tracking_config_path_for(&self.local_peer_id, prefix);
         let _cascade = self
             .location_index
             .set_with_context(&path, hash, ctx.clone());
+        if !enabled {
+            remove_legacy_tracking_config(
+                self.location_index.as_ref(),
+                &self.local_peer_id,
+                prefix,
+                ctx,
+            );
+        }
         tracing::debug!(
             path = %path,
             enabled,
@@ -921,7 +968,7 @@ impl ConfigCoordinationHook {
     }
 
     fn coordinate_from_config(&self, config: &RevisionConfig, ctx: &ExecutionContext) {
-        if let Err(e) = validate_revision_config(config) {
+        if let Err(e) = validate_revision_config_for(config, &self.local_peer_id) {
             tracing::error!(
                 prefix = %config.prefix,
                 error = %e.message,
@@ -929,8 +976,9 @@ impl ConfigCoordinationHook {
             );
             return;
         }
-        let canonical = canonicalize_prefix(&config.prefix);
-        self.write_tracking_config(&canonical, config.auto_version, ctx);
+        // Every namespace, a foreign one included (H-5 rule 1): a configured
+        // prefix is tracked where it points.
+        self.write_tracking_config(&config.prefix, config.auto_version, ctx);
     }
 
     fn decode_config_at(&self, hash: &entity_hash::Hash) -> Option<RevisionConfig> {
@@ -957,7 +1005,7 @@ impl SyncTreeHook for ConfigCoordinationHook {
         match event.change_type {
             ChangeType::Created | ChangeType::Modified => {
                 if let Some(config) = self.decode_config_at(&event.hash) {
-                    if let Err(e) = validate_revision_config(&config) {
+                    if let Err(e) = validate_revision_config_for(&config, &self.local_peer_id) {
                         tracing::error!(
                             prefix = %config.prefix,
                             error = %e.message,
@@ -984,8 +1032,7 @@ impl SyncTreeHook for ConfigCoordinationHook {
             ChangeType::Deleted => {
                 if let Some(prev) = event.previous_hash {
                     if let Some(config) = self.decode_config_at(&prev) {
-                        let canonical = canonicalize_prefix(&config.prefix);
-                        self.write_tracking_config(&canonical, false, ctx);
+                        self.write_tracking_config(&config.prefix, false, ctx);
                     }
                 }
             }
@@ -1019,33 +1066,66 @@ fn tracking_prefix_field(canonical: &str) -> String {
     }
 }
 
+/// Where REVISION keeps the tracking-config for `prefix` (any spelling):
+/// `system/tree/tracking-config/{normalize_prefix_key}`, `…/root` for `"/"`.
+///
+/// ⛔ Keyed by the ABSOLUTE prefix (H-5 rule 3), so `/{X}/data/` and a local
+/// `{X}/data/` are two configs. The pre-cut-B key was the local canonical form
+/// ([`tracking_config_path`]), which collapsed `"/"` and `/{local}/` and could
+/// not name a foreign prefix at all.
+pub fn tracking_config_path_for(local_peer_id: &str, prefix: &str) -> String {
+    let key = entity_tree::root_tracker::normalize_prefix_key(prefix, local_peer_id);
+    let base = format!("/{}/system/tree/tracking-config/", local_peer_id);
+    if key.is_empty() {
+        format!("{}root", base)
+    } else {
+        format!("{}{}", base, key)
+    }
+}
+
+/// A tracking-config for `prefix`, carrying the prefix ABSOLUTE ("a path is
+/// absolute at every layer", H-5): the tracker then reads exactly what REVISION
+/// keyed it by.
+pub fn tracking_config_entity_for(
+    prefix: &str,
+    local_peer_id: &str,
+    enabled: bool,
+) -> Option<Entity> {
+    entity_tree::root_tracker::tracking_config_entity(
+        &entity_tree::root_tracker::absolute_prefix(prefix, local_peer_id),
+        enabled,
+    )
+}
+
+/// Unbind the tracking-config a pre-cut-B build wrote for a LOCAL `prefix` at
+/// its local-canonical key, so a persisted peer upgraded across B-4 does not
+/// keep tracking a prefix whose config is gone. A no-op when nothing is bound
+/// there, and for a foreign prefix (which had no key).
+pub(crate) fn remove_legacy_tracking_config(
+    location_index: &dyn LocationIndex,
+    local_peer_id: &str,
+    prefix: &str,
+    ctx: &ExecutionContext,
+) {
+    let Some(canonical) = local_canonical_prefix(prefix, local_peer_id) else {
+        return;
+    };
+    let legacy = tracking_config_path(local_peer_id, &canonical);
+    if legacy != tracking_config_path_for(local_peer_id, prefix)
+        && location_index.get(&legacy).is_some()
+    {
+        let _ = location_index.remove_with_context(&legacy, ctx.clone());
+    }
+}
+
+/// The pre-cut-B local-canonical tracking-config path — see
+/// [`tracking_config_path_for`], which REVISION now writes.
 pub fn tracking_config_path(local_peer_id: &str, canonical: &str) -> String {
     let prefix = format!("/{}/system/tree/tracking-config/", local_peer_id);
     if canonical.is_empty() {
         format!("{}root", prefix)
     } else {
         format!("{}{}", prefix, canonical)
-    }
-}
-
-fn default_exclude_pattern(canonical_prefix: &str, target: &str) -> String {
-    let rel = if canonical_prefix.is_empty() {
-        target.to_string()
-    } else if target == canonical_prefix {
-        String::new()
-    } else {
-        target
-            .strip_prefix(&format!("{}/", canonical_prefix))
-            .unwrap_or(target)
-            .to_string()
-    };
-    // §2.4 form 2 crosses `/` at any depth, so the subtree pattern needs no
-    // second wildcard — `system/revision/*` already reaches
-    // `system/revision/head/{H}/…`. (Was `**` until the grammar was closed.)
-    if rel.is_empty() {
-        "*".to_string()
-    } else {
-        format!("{}/*", rel)
     }
 }
 
@@ -1193,11 +1273,12 @@ mod tests {
         let mut ctx = ExecutionContext::default();
         let _ = hook.on_tree_change(&event, &mut ctx);
 
-        let tc_path = format!("/{}/system/tree/tracking-config/project", peer_id);
+        let tc_path = tracking_config_path_for(&peer_id, "project/");
         let tc_hash = li.get(&tc_path).expect("tracking-config should be created");
         let tc_entity = store.get(&tc_hash).expect("tc entity");
         let (pfx, enabled) = decode_tracking_config_entity(&tc_entity).unwrap();
-        assert_eq!(pfx, "project/");
+        // Carried absolute (H-5: a path is absolute at every layer).
+        assert_eq!(pfx, format!("/{peer_id}/project/"));
         assert!(enabled);
     }
 
@@ -1220,7 +1301,7 @@ mod tests {
         };
         let _ = hook.on_tree_change(&event, &mut ExecutionContext::default());
 
-        let tc_path = format!("/{}/system/tree/tracking-config/project", peer_id);
+        let tc_path = tracking_config_path_for(&peer_id, "project/");
         let tc_hash = li.get(&tc_path).expect("tracking-config still created");
         let tc_entity = store.get(&tc_hash).unwrap();
         let (_, enabled) = decode_tracking_config_entity(&tc_entity).unwrap();
@@ -1247,7 +1328,7 @@ mod tests {
         };
         let _ = hook.on_tree_change(&event, &mut ExecutionContext::default());
 
-        let tc_path = format!("/{}/system/tree/tracking-config/project", peer_id);
+        let tc_path = tracking_config_path_for(&peer_id, "project/");
         let tc_hash = li.get(&tc_path).expect("tc written on removal");
         let tc_entity = store.get(&tc_hash).unwrap();
         let (_, enabled) = decode_tracking_config_entity(&tc_entity).unwrap();
@@ -1279,6 +1360,10 @@ mod tests {
         assert!(li.get(&tc_path).is_none());
     }
 
+    /// `REV-REQEXCL-UNIVERSAL`'s accepted half, re-taken (H-6): under `"/"` the
+    /// covering exclude is `{local}/system/*` — the `system/*` this row used
+    /// to configure covers nothing there and is now refused (see
+    /// `h6_universal_requires_the_local_namespace_in_the_pattern`).
     #[test]
     fn coordination_universal_prefix_uses_root_segment() {
         let (store, li) = make_stores();
@@ -1286,7 +1371,7 @@ mod tests {
         let hook = ConfigCoordinationHook::new(store.clone(), li.clone(), peer_id.clone());
 
         let mut cfg = base_config("/", true);
-        cfg.exclude = vec!["system/*".to_string()];
+        cfg.exclude = vec![format!("{peer_id}/system/*")];
         let cfg_hash = store.put(make_config_entity(&cfg)).unwrap();
         let ph = test_ph(&peer_id, "/");
         let event = TreeChangeEvent {
@@ -1527,19 +1612,13 @@ mod tests {
     }
 
     /// Seed the tracked-root binding that the root tracker would normally
-    /// produce at position 6.
-    fn seed_tracked_root(
-        li: &Arc<MemoryLocationIndex>,
-        peer_id: &str,
-        canonical: &str,
-        hash: Hash,
-    ) {
-        let path = if canonical.is_empty() {
-            format!("/{}/system/tree/root", peer_id)
-        } else {
-            format!("/{}/system/tree/root/{}", peer_id, canonical)
-        };
-        li.set(&path, hash);
+    /// produce at position 6, for a configured `prefix`, at the tracker's own
+    /// key ([`entity_tree::root_tracker::root_storage_path`]).
+    fn seed_tracked_root(li: &Arc<MemoryLocationIndex>, peer_id: &str, prefix: &str, hash: Hash) {
+        li.set(
+            &entity_tree::root_tracker::root_storage_path(prefix, peer_id),
+            hash,
+        );
     }
 
     fn event_for(peer_id: &str, path: &str, hash: Hash) -> TreeChangeEvent {
@@ -1569,7 +1648,7 @@ mod tests {
         install_config(&store, &li, &peer_id, "main", &cfg);
 
         let root = sample_hash(0x42);
-        seed_tracked_root(&li, &peer_id, "project", root);
+        seed_tracked_root(&li, &peer_id, "project/", root);
 
         let evt = event_for(&peer_id, "project/file.txt", sample_hash(0x01));
         let _ = engine.on_tree_change(&evt, &mut ExecutionContext::default());
@@ -1584,6 +1663,269 @@ mod tests {
         assert!(entry.parents.is_empty());
     }
 
+    /// K-19. REVISION §1 stores prefixes absolute, so `/{peer}/project/` is the
+    /// spelling a stored config carries — and it used to match no write at all,
+    /// since `canonicalize_prefix` left the peer id on it and the event path is
+    /// peer-relative. It fires exactly as `project/` does, and only under it.
+    #[test]
+    fn an_absolute_prefix_fires_exactly_as_its_relative_spelling() {
+        let (store, li) = make_stores();
+        let peer_id = test_peer_id();
+        let engine = RevisionEngine::new(store.clone(), li.clone(), peer_id.clone());
+
+        let absolute = format!("/{}/project/", peer_id);
+        install_config(&store, &li, &peer_id, "main", &base_config(&absolute, true));
+        seed_tracked_root(&li, &peer_id, "project/", sample_hash(0x42));
+        let ph = test_ph(&peer_id, &absolute);
+        assert_eq!(
+            ph,
+            test_ph(&peer_id, "project/"),
+            "one config, two spellings"
+        );
+
+        let outside = event_for(&peer_id, "other/file.txt", sample_hash(0x02));
+        let _ = engine.on_tree_change(&outside, &mut ExecutionContext::default());
+        assert!(
+            li.get(&crate::rev_head_path(&peer_id, &ph)).is_none(),
+            "a write outside the prefix moves nothing"
+        );
+
+        let inside = event_for(&peer_id, "project/file.txt", sample_hash(0x01));
+        let _ = engine.on_tree_change(&inside, &mut ExecutionContext::default());
+        let head = li
+            .get(&crate::rev_head_path(&peer_id, &ph))
+            .expect("an absolute prefix in this peer's namespace fires");
+        let entry = decode_revision_entry(&store.get(&head).unwrap()).unwrap();
+        assert_eq!(entry.root, sample_hash(0x42));
+    }
+
+    /// A prefix in another peer's namespace matches no local write, even one
+    /// whose first segment happens to spell that peer's id.
+    #[test]
+    fn a_foreign_namespace_prefix_matches_no_local_write() {
+        let (store, li) = make_stores();
+        let peer_id = test_peer_id();
+        let engine = RevisionEngine::new(store.clone(), li.clone(), peer_id.clone());
+        let foreign = "/peer-elsewhere/project/";
+        install_config(&store, &li, &peer_id, "main", &base_config(foreign, true));
+        seed_tracked_root(&li, &peer_id, "peer-elsewhere/project/", sample_hash(0x42));
+
+        let evt = event_for(&peer_id, "peer-elsewhere/project/f", sample_hash(0x01));
+        let _ = engine.on_tree_change(&evt, &mut ExecutionContext::default());
+        let ph = test_ph(&peer_id, foreign);
+        assert!(li.get(&crate::rev_head_path(&peer_id, &ph)).is_none());
+    }
+
+    /// H-5 rule 1 (`REV-FOREIGN-PREFIX-FIRES`, one-peer half): a configured
+    /// foreign prefix versions a write in that namespace — sync delivers it by
+    /// `tree:merge`, which binds through this same hook. Its head is in THIS
+    /// peer's namespace (§8.7.2), never the owner's. Until cut B the config was
+    /// stored and never fired.
+    #[test]
+    fn a_configured_foreign_prefix_fires_and_heads_locally() {
+        let (store, li) = make_stores();
+        let peer_id = test_peer_id();
+        let engine = RevisionEngine::new(store.clone(), li.clone(), peer_id.clone());
+        let foreign = "/peer-elsewhere/project/";
+        install_config(&store, &li, &peer_id, "main", &base_config(foreign, true));
+        seed_tracked_root(&li, &peer_id, foreign, sample_hash(0x42));
+
+        let evt = TreeChangeEvent {
+            path: "/peer-elsewhere/project/f".to_string(),
+            ..event_for(&peer_id, "x", sample_hash(0x01))
+        };
+        engine
+            .on_tree_change(&evt, &mut ExecutionContext::default())
+            .unwrap();
+        let ph = test_ph(&peer_id, foreign);
+        let head = li
+            .get(&crate::rev_head_path(&peer_id, &ph))
+            .expect("a foreign prefix fires where it points");
+        assert!(crate::rev_head_path(&peer_id, &ph).starts_with(&format!("/{peer_id}/")));
+        let entry = decode_revision_entry(&store.get(&head).unwrap()).unwrap();
+        assert_eq!(entry.root, sample_hash(0x42));
+    }
+
+    /// `REV-REQEXCL-*` (H-6 §3b.3), the validator half, judged in this peer's
+    /// frame: the required set is five subtrees of the LOCAL namespace, and a
+    /// pattern covers one only in the prefix's own frame.
+    #[test]
+    fn h6_required_excludes_are_judged_in_the_prefixs_frame() {
+        let me = test_peer_id();
+        let judge = |prefix: &str, ex: &[&str]| {
+            let mut c = base_config(prefix, true);
+            c.exclude = ex.iter().map(|s| s.to_string()).collect();
+            validate_revision_config_for(&c, &me).map_err(|e| e.code)
+        };
+        let missing = Err("config/missing-required-exclude".to_string());
+        let local_system = format!("{me}/system/*");
+        let local_all = format!("{me}/*");
+        // UNIVERSAL: `system/*` names `/system/…`, which is no address.
+        assert_eq!(judge("/", &["system/*"]), missing);
+        assert_eq!(judge("/", &[&local_system]), Ok(()));
+        assert_eq!(judge("/", &[&local_all]), Ok(()));
+        assert_eq!(judge("/", &["*"]), Ok(()));
+        // The local namespace: the shorthand is `system/*` there.
+        assert_eq!(judge(&format!("/{me}/"), &["system/*"]), Ok(()));
+        assert_eq!(judge(&format!("/{me}/"), &[]), missing);
+        // PREFIX-FRAME
+        let framed = [
+            "revision/*",
+            "tree/root/*",
+            "tree/tracking-config/*",
+            "history/*",
+            "clock/*",
+        ];
+        let rooted = [
+            "system/revision/*",
+            "system/tree/root/*",
+            "system/tree/tracking-config/*",
+            "system/history/*",
+            "system/clock/*",
+        ];
+        assert_eq!(judge("system/", &framed), Ok(()));
+        assert_eq!(judge("system/", &rooted), missing);
+        // INSIDE
+        assert_eq!(judge("system/history/sub/", &[]), missing);
+        assert_eq!(judge("system/history/sub/", &["*"]), Ok(()));
+        // FOREIGN: another namespace holds none of this peer's engine paths.
+        assert_eq!(judge("/peer-elsewhere/", &[]), Ok(()));
+        // An exact or trailing-literal pattern never covers a subtree.
+        assert_eq!(judge("system/", &["history", "*history"]), missing);
+    }
+
+    /// H-5 rule 4: a prefix that does not end with `/` is refused where it is
+    /// configured, `400 invalid_params`.
+    #[test]
+    fn h5_a_prefix_without_a_trailing_slash_is_refused() {
+        let me = test_peer_id();
+        for prefix in ["project", "/peer-elsewhere/data", &format!("/{me}")] {
+            let e = validate_revision_config_for(&base_config(prefix, false), &me).unwrap_err();
+            assert_eq!(
+                (e.status, e.code.as_str()),
+                (400, "invalid_params"),
+                "{prefix:?}"
+            );
+        }
+    }
+
+    /// H-6 rule 3: one subject, every engine. Under `"/"` the dispatch matches
+    /// the prefix-relative subject `{local}/system/history/x`, so the config the
+    /// validator accepted is the config that runs — and the universal tree
+    /// reaches foreign namespaces too.
+    #[test]
+    fn h6_the_dispatch_matches_the_subject_the_validator_judged() {
+        let (store, li) = make_stores();
+        let me = test_peer_id();
+        let engine = RevisionEngine::new(store, li, me.clone());
+        let mut cfg = base_config("/", true);
+        cfg.exclude = vec![format!("{me}/system/*")];
+        assert!(validate_revision_config_for(&cfg, &me).is_ok());
+        assert!(!engine.config_matches(&format!("/{me}/system/history/x"), &cfg));
+        assert!(engine.config_matches(&format!("/{me}/app/x"), &cfg));
+        assert!(engine.config_matches("/peer-elsewhere/data/x", &cfg));
+
+        // The local namespace's frame: `system/*` there is the same exclusion.
+        let mut local = base_config(&format!("/{me}/"), true);
+        local.exclude = vec!["system/*".to_string()];
+        assert!(validate_revision_config_for(&local, &me).is_ok());
+        assert!(!engine.config_matches(&format!("/{me}/system/history/x"), &local));
+        assert!(!engine.config_matches("/peer-elsewhere/data/x", &local));
+    }
+
+    #[test]
+    fn local_canonical_prefix_resolves_before_it_trims() {
+        let me = "peer-me";
+        for (prefix, want) in [
+            ("project/", Some("project")),
+            ("/peer-me/project/", Some("project")),
+            ("/peer-me/project/src/", Some("project/src")),
+            ("/peer-me/", Some("")),
+            ("/peer-me", Some("")),
+            ("/", Some("")),
+            ("/peer-other/project/", None),
+            ("/peer-meow/project/", None),
+        ] {
+            assert_eq!(
+                local_canonical_prefix(prefix, me).as_deref(),
+                want,
+                "prefix {prefix:?}"
+            );
+        }
+    }
+
+    /// The reentrancy guard (§6.1's required excludes) judged the prefix as
+    /// `canonicalize_prefix` spelled it, and `/{peer}/` trims to `{peer}`, which
+    /// encompasses no engine path, so the guard never ran. Harmless only while
+    /// such a config could not fire; K-19 makes it fire, so it is held to the
+    /// same excludes as `/`.
+    #[test]
+    fn a_peer_qualified_prefix_is_held_to_the_required_excludes() {
+        let peer_id = test_peer_id();
+        let cfg = base_config(&format!("/{}/", peer_id), true);
+        let err = validate_revision_config_for(&cfg, &peer_id)
+            .expect_err("the peer's whole namespace encompasses system/revision/");
+        assert_eq!(err.code, "config/missing-required-exclude");
+
+        let mut covered = cfg.clone();
+        covered.exclude = REQUIRED_EXCLUDES
+            .iter()
+            .map(|p| format!("{}/*", p))
+            .collect();
+        validate_revision_config_for(&covered, &peer_id).expect("covered");
+
+        let foreign = base_config("/peer-elsewhere/", true);
+        validate_revision_config_for(&foreign, &peer_id)
+            .expect("another namespace holds none of this peer's engine paths");
+    }
+
+    /// Row 8 (go 11-06-d §3) at the spellings go's row does not drive: the
+    /// relative `system/`, the peer-qualified `/{local}/system/`, and a prefix
+    /// strictly INSIDE an engine subtree, which encompasses no required path
+    /// and so was never checked. Each must exclude what §6.1 requires — for
+    /// the inside prefix, `*` and only `*`.
+    #[test]
+    fn row8_every_spelling_of_an_engine_path_is_held_to_the_required_excludes() {
+        let peer_id = test_peer_id();
+        for prefix in [
+            "system/".to_string(),
+            format!("/{peer_id}/system/"),
+            "system/revision/sub/".to_string(),
+            format!("/{peer_id}/system/history/x/"),
+        ] {
+            let err = validate_revision_config_for(&base_config(&prefix, true), &peer_id)
+                .expect_err(&prefix);
+            assert_eq!(err.code, "config/missing-required-exclude", "{prefix}");
+        }
+        let mut inside = base_config("system/revision/sub/", true);
+        inside.exclude = vec!["deeper/*".into()];
+        assert!(
+            validate_revision_config_for(&inside, &peer_id).is_err(),
+            "a sub-subtree exclude leaves the rest of the engine subtree versioned"
+        );
+        inside.exclude = vec!["*".into()];
+        validate_revision_config_for(&inside, &peer_id).expect("control: `*` covers it");
+    }
+
+    #[test]
+    fn with_prefix_replaces_only_the_prefix() {
+        let mut cfg = base_config("project/", true);
+        cfg.exclude = vec!["build/*".into()];
+        let data = make_config_entity(&cfg).data;
+        let out = with_prefix(&data, "/peer-me/project/").unwrap();
+        let back = decode_revision_config(&out).unwrap();
+        assert_eq!(back.prefix, "/peer-me/project/");
+        assert_eq!(back.exclude, cfg.exclude);
+        assert_eq!(back.auto_version, cfg.auto_version);
+        assert_eq!(
+            out,
+            entity_ecf::to_ecf(
+                &ciborium::from_reader::<ciborium::Value, _>(out.as_slice()).unwrap()
+            ),
+            "ECF"
+        );
+    }
+
     #[test]
     fn auto_version_dedups_when_root_unchanged() {
         let (store, li) = make_stores();
@@ -1594,7 +1936,7 @@ mod tests {
         install_config(&store, &li, &peer_id, "main", &cfg);
 
         let root = sample_hash(0x42);
-        seed_tracked_root(&li, &peer_id, "project", root);
+        seed_tracked_root(&li, &peer_id, "project/", root);
 
         let ph = test_ph(&peer_id, "project/");
         let evt = event_for(&peer_id, "project/file.txt", sample_hash(0x01));
@@ -1617,12 +1959,12 @@ mod tests {
         install_config(&store, &li, &peer_id, "main", &cfg);
 
         let ph = test_ph(&peer_id, "project/");
-        seed_tracked_root(&li, &peer_id, "project", sample_hash(0x01));
+        seed_tracked_root(&li, &peer_id, "project/", sample_hash(0x01));
         let evt = event_for(&peer_id, "project/file.txt", sample_hash(0xaa));
         let _ = engine.on_tree_change(&evt, &mut ExecutionContext::default());
         let first_head = li.get(&crate::rev_head_path(&peer_id, &ph)).unwrap();
 
-        seed_tracked_root(&li, &peer_id, "project", sample_hash(0x02));
+        seed_tracked_root(&li, &peer_id, "project/", sample_hash(0x02));
         let _ = engine.on_tree_change(&evt, &mut ExecutionContext::default());
         let second_head = li.get(&crate::rev_head_path(&peer_id, &ph)).unwrap();
 
@@ -1659,7 +2001,7 @@ mod tests {
         let mut cfg = base_config("/", true);
         cfg.exclude = vec!["system/*".to_string()];
         install_config(&store, &li, &peer_id, "universal", &cfg);
-        seed_tracked_root(&li, &peer_id, "", sample_hash(0x11));
+        seed_tracked_root(&li, &peer_id, "/", sample_hash(0x11));
 
         let evt = event_for(
             &peer_id,
@@ -1681,7 +2023,7 @@ mod tests {
         let mut cfg = base_config("project/", true);
         cfg.exclude = vec!["build/*".to_string()];
         install_config(&store, &li, &peer_id, "main", &cfg);
-        seed_tracked_root(&li, &peer_id, "project", sample_hash(0x01));
+        seed_tracked_root(&li, &peer_id, "project/", sample_hash(0x01));
 
         let ph = test_ph(&peer_id, "project/");
         let evt = event_for(&peer_id, "project/build/out.bin", sample_hash(0xbb));
@@ -1729,7 +2071,7 @@ mod tests {
             &crate::rev_config_path(&peer_id, &ph),
             cfg_hash,
         );
-        let tc_path = format!("/{}/system/tree/tracking-config/project", peer_id);
+        let tc_path = tracking_config_path_for(&peer_id, "project/");
         assert!(
             inner.get(&tc_path).is_some(),
             "config-coordination hook must have written tracking-config"
@@ -1741,7 +2083,7 @@ mod tests {
         let tracked_root = sample_hash(0x99);
         entity_store::LocationIndex::set(
             notifying.as_ref(),
-            &format!("/{}/system/tree/root/project", peer_id),
+            &entity_tree::root_tracker::root_storage_path("project/", &peer_id),
             tracked_root,
         );
 
@@ -1772,8 +2114,8 @@ mod tests {
         let cfg_inner = base_config("project/src/", true);
         install_config(&store, &li, &peer_id, "inner", &cfg_inner);
 
-        seed_tracked_root(&li, &peer_id, "project", sample_hash(0xaa));
-        seed_tracked_root(&li, &peer_id, "project/src", sample_hash(0xbb));
+        seed_tracked_root(&li, &peer_id, "project/", sample_hash(0xaa));
+        seed_tracked_root(&li, &peer_id, "project/src/", sample_hash(0xbb));
 
         let ph_outer = test_ph(&peer_id, "project/");
         let ph_inner = test_ph(&peer_id, "project/src/");
@@ -1861,7 +2203,7 @@ mod tests {
             ]),
         )
         .unwrap();
-        seed_tracked_root(&li, &peer_id, "project", tracked);
+        seed_tracked_root(&li, &peer_id, "project/", tracked);
 
         let evt = event_for(&peer_id, "project/keep.txt", keep);
         engine
@@ -1919,7 +2261,7 @@ mod tests {
             ]),
         )
         .unwrap();
-        seed_tracked_root(&li, &peer_id, "project", tracked);
+        seed_tracked_root(&li, &peer_id, "project/", tracked);
 
         engine
             .on_tree_change(
@@ -1949,7 +2291,7 @@ mod tests {
         let cfg = base_config("project/", true);
         install_config(&store, &li, &peer_id, "main", &cfg);
         let tracked = sample_hash(0x42);
-        seed_tracked_root(&li, &peer_id, "project", tracked);
+        seed_tracked_root(&li, &peer_id, "project/", tracked);
 
         engine
             .on_tree_change(
@@ -2215,7 +2557,7 @@ mod tests {
         raw.set(&crate::rev_config_path(&peer_id, &ph), cfg_hash);
         let tracked_root = sample_hash(0xaa);
         raw.set(
-            &format!("/{}/system/tree/root/project", peer_id),
+            &entity_tree::root_tracker::root_storage_path("project/", &peer_id),
             tracked_root,
         );
 
@@ -2274,7 +2616,7 @@ mod tests {
         let raw = Arc::new(MemoryLocationIndex::new());
         let ph = test_ph(&peer_id, "project/");
         let head_path = crate::rev_head_path(&peer_id, &ph);
-        let root_path = format!("/{}/system/tree/root/project", peer_id);
+        let root_path = entity_tree::root_tracker::root_storage_path("project/", &peer_id);
         let li = InterleaveOnRead::new(raw.clone(), root_path.clone());
 
         let cfg = base_config("project/", true);

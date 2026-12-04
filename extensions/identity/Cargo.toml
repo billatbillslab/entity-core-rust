@@ -13,6 +13,10 @@ entity-store.workspace = true
 entity-types.workspace = true
 entity-capability.workspace = true
 entity-handler.workspace = true
+# IDENTITY repair set §7.6 rule 3: a `peer_config` minted at a caller's request
+# is a stored authority, and its link is judged by the ONE predicate a policy
+# entry's is (`stored_authority_live`). Core sits below every extension.
+entity-protocol.workspace = true
 entity-attestation.workspace = true
 entity-quorum.workspace = true
 async-trait.workspace = true
@@ -23,4 +27,5 @@ tracing.workspace = true
 web-time = "1.1"
 
 [dev-dependencies]
+entity-tree.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }

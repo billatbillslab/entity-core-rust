@@ -3967,6 +3967,65 @@ pub fn generate_deliver_token(
     deliver_to_uri: &str,
     deliver_to_operation: &str,
 ) -> Result<DeliverToParams, PeerError> {
+    generate_deliver_token_until(
+        keypair,
+        remote_identity_hash,
+        deliver_to_uri,
+        deliver_to_operation,
+        None,
+    )
+}
+
+/// How long a result `deliver_token` lives when the dispatch window it is
+/// minted in has no end. CONTINUATION §3.6a bounds the token by that window
+/// and names no value for an unbounded one; this is go's choice too
+/// (`DeliverTokenLifetimeMs`), so a token minted for one delivery is not a
+/// standing grant at either seat.
+pub const DELIVER_TOKEN_LIFETIME_MS: u64 = 10 * 60_000;
+
+/// ⛔ **The RESULT deliver_token, bounded by its dispatch window**
+/// (CONTINUATION §3.6a `[MUST]`: `expires_at <= the continuation's own
+/// dispatch window`; go 11-06-b §3 row 4). `window_end` is the earliest
+/// `expires_at` on the dispatch capability's chain; the token expires at
+/// `min(now + DELIVER_TOKEN_LIFETIME_MS, window_end)`, and **a window that has
+/// already ended mints nothing** (§6.2 *Mints at a caller's request* rule 2)
+/// → `Err`. [`generate_deliver_token`] minted with no `expires_at` at all.
+pub fn generate_result_deliver_token(
+    keypair: &IdentityKeypair,
+    remote_identity_hash: Hash,
+    deliver_to_uri: &str,
+    deliver_to_operation: &str,
+    window_end: Option<u64>,
+) -> Result<DeliverToParams, PeerError> {
+    let now_ms = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let end = window_end.map_or(now_ms + DELIVER_TOKEN_LIFETIME_MS, |w| {
+        w.min(now_ms + DELIVER_TOKEN_LIFETIME_MS)
+    });
+    if end <= now_ms {
+        return Err(PeerError::ConnectionError(format!(
+            "deliver_token: the dispatch window ended at {end}, not later than the mint at \
+             {now_ms} — an ended window mints nothing (CONTINUATION §3.6a)"
+        )));
+    }
+    generate_deliver_token_until(
+        keypair,
+        remote_identity_hash,
+        deliver_to_uri,
+        deliver_to_operation,
+        Some(end),
+    )
+}
+
+fn generate_deliver_token_until(
+    keypair: &IdentityKeypair,
+    remote_identity_hash: Hash,
+    deliver_to_uri: &str,
+    deliver_to_operation: &str,
+    expires_at: Option<u64>,
+) -> Result<DeliverToParams, PeerError> {
     let identity = keypair
         .peer_entity()
         .map_err(|e| PeerError::ConnectionError(format!("build identity: {}", e)))?;
@@ -3978,37 +4037,15 @@ pub fn generate_deliver_token(
 
     let token = entity_capability::CapabilityToken {
         minted_under: None,
-        grants: vec![entity_capability::GrantEntry {
-            readable: true,
-            handlers: entity_capability::PathScope::new(vec![
-                "system/inbox".to_string(),
-                "system/inbox/*".to_string(),
-            ]),
-            operations: entity_capability::IdScope::new(vec!["receive".to_string()]),
-            resources: entity_capability::PathScope::new(vec![deliver_to_uri.to_string()]),
-            // **ABSENT, not `["*"]`** (§1.4 / `0.8.2.19` phase 1). This token is
-            // the credential a recipient arms a delivering engine with, and its
-            // whole job is to relax **Dimension 4** of that engine's handler
-            // grant. A wildcard `peers` makes the dimension it exists to satisfy
-            // vacuous — the credential stops saying *"deliver to me"* and starts
-            // saying *"deliver anywhere"*, which is exactly the shape arch told
-            // py to stop minting. Absent defaults to the granter's own peer,
-            // which is where the delivery is going, so this is both narrower and
-            // correct rather than narrower and lossy.
-            //
-            // Recomputed against our own tree rather than taken from the
-            // per-seat worklist: the item was filed under py's name and this
-            // mint site had the identical defect. Phase 1 only — nothing in this
-            // tree gates on Dimension 4 for a deliver_token yet.
-            peers: None,
-            constraints: None,
-            allowances: None,
-        }],
+        grants: vec![entity_capability::deliver_token_grant_for(
+            deliver_to_uri,
+            deliver_to_operation,
+        )],
         granter: entity_capability::Granter::Single(identity.content_hash),
         grantee: remote_identity_hash,
         parent: None,
         created_at: now_ms,
-        expires_at: None,
+        expires_at,
         not_before: None,
         delegation_caveats: Some(entity_capability::DelegationCaveats {
             max_delegation_depth: Some(0), // no delegation per INBOX §5.2
