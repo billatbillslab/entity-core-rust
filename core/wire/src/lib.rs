@@ -1410,3 +1410,66 @@ mod tests {
         assert!(decoded.validate_all().is_ok());
     }
 }
+
+#[cfg(test)]
+mod ecs_offer_on_a_pre_session_listener {
+    use super::*;
+
+    /// ⛔ **A listener that does not implement `ecs` yet MUST refuse an `ecs`
+    /// offer cleanly, and this is why it does.**
+    ///
+    /// `0.8.3.26` §4.3 rules that a bare `host:port` address means the `ecs`
+    /// binding, and §4.0 says an `ecs` *responder* refuses a non-`ecs` stream at
+    /// its first byte. **Nothing specifies the converse** — what a peer that has
+    /// not built the session must do with an `ecs` offer — and for the
+    /// transition window every `entity-core-rust` and `entity-core-py` peer is
+    /// exactly that listener (our `ROUTING-2026-10-14-a-…` §5 `CH-R6`).
+    ///
+    /// An offer opens `"ECS" 0x01`, which this reader consumes as its 4-byte
+    /// big-endian length prefix: `0x45435301` = **1,162,040,065 bytes, 1.16
+    /// GB.** The bound is checked **before** the allocation, so the answer is
+    /// `FrameTooLarge` and not a 1.16 GB `vec![0u8; len]`.
+    ///
+    /// ⚠ **The ORDER is the whole property, and it is one line apart in this
+    /// function.** `len > max_frame_size` sits above `vec![0u8; len as usize]`;
+    /// swapped, an unauthenticated peer dialing us with four bytes of a
+    /// *conformant* handshake would be a pre-auth memory exhaustion. That makes
+    /// this a positional rule, and `AGENTS.md`'s own lesson applies: *a rule
+    /// whose correctness is a position in a sequence needs the position written
+    /// down.*
+    #[tokio::test]
+    async fn an_ecs_offer_is_refused_as_an_oversized_frame_before_anything_is_allocated() {
+        // Flight 1 as §4.0 specifies it: "ECS" 0x01, n = 1, then the suite name.
+        const SUITE: &[u8] = b"Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256";
+        let mut offer = Vec::new();
+        offer.extend_from_slice(b"ECS");
+        offer.push(0x01);
+        offer.push(0x01);
+        offer.push(SUITE.len() as u8);
+        offer.extend_from_slice(SUITE);
+
+        let claimed = u32::from_be_bytes([b'E', b'C', b'S', 0x01]);
+        assert_eq!(
+            claimed, 1_162_040_065,
+            "the first four bytes of an offer read as this length; if the \
+             constant moves, the bound below must still exceed nothing"
+        );
+        assert!(
+            claimed > DEFAULT_MAX_FRAME_SIZE,
+            "an `ecs` offer MUST read as larger than the frame bound, else a \
+             pre-session listener would try to buffer 1.16 GB of suite names"
+        );
+
+        let mut cursor = std::io::Cursor::new(offer);
+        match read_frame(&mut cursor, DEFAULT_MAX_FRAME_SIZE).await {
+            Err(WireError::FrameTooLarge { size, max }) => {
+                assert_eq!(size, claimed);
+                assert_eq!(max, DEFAULT_MAX_FRAME_SIZE);
+            }
+            other => panic!(
+                "an `ecs` offer at a pre-session listener must be refused \
+                 `FrameTooLarge` — cleanly, and before the allocation. Got {other:?}"
+            ),
+        }
+    }
+}

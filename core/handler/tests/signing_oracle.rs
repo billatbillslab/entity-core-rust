@@ -138,6 +138,7 @@ const SIGNING_SITES: &[(&str, &str)] = &[
     ("core/peer/src/connection.rs", "(a) `cap_entity.content_hash` — the §4.4 connection grant minted at authenticate; plus a deliberate `impostor.sign(..)` forgery fixture in the inline test module"),
     ("core/peer/src/remote.rs", "(a) `cap_entity` / `execute` / `token_entity` content hashes — the dialer's reciprocal grant, its own EXECUTEs, and deliver tokens"),
     ("core/protocol/src/connect.rs", "(a) `auth_entity.content_hash` — §4.6's proof of possession over the `authenticate` params entity this initiator built"),
+    ("core/protocol/src/session_proof.rs", "(a) `proof.content_hash` — §4.6's session proof. ⭐ **`author()` takes NO entity and NO hash**: its parameters are `(keypair, role, binding)` and it builds the proof itself, so K-16's *refuses a `session-proof`* is satisfied by there being no way to hand it one. A session proof is in S-11's own list of statements a key may make only as its holder's own act, and this function IS that act — for this peer's own role on this peer's own session"),
     ("cmd/webrtc-vectors/src/main.rs", "(p)/(b) a vector generator: entity-derived hashes plus `envelope::signing_input`, not a peer"),
 ];
 

@@ -33,7 +33,6 @@ fn hello(hash_formats: Vec<String>) -> HelloData {
     HelloData {
         skew_ms: None,
         peer_id: "2K65KvwBGvMDsRmByBz5Y8RGaTGptacSR5ourZKjqrcAyf".into(),
-        nonce: vec![7u8; 32],
         protocols: vec!["7.9".into()],
         hash_formats,
         key_types: vec!["ed25519".into()],

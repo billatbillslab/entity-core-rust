@@ -1,0 +1,36 @@
+[package]
+name = "entity-session"
+version = "0.10.0"
+edition.workspace = true
+description = "The `ecs` session layer (§4.0) — Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256"
+
+# ⛔ **This crate holds NO `entity-*` dependency and MUST NOT gain one.** §4.0 is
+# a byte-stream contract that sits *below* the frame stream: its input is bytes
+# and its output is bytes, and the frames it carries are opaque to it (`DATA`
+# body = "bytes of the §1.6 frame stream"). Keeping it a leaf is what lets the
+# known-answer vectors in `tests/` be a pure function of the seeds, and what
+# keeps the crate DAG acyclic — `core/peer` depends on this, never the reverse.
+[dependencies]
+# Noise primitives: SHA-256 (hash), HMAC-SHA256 (HKDF), ChaCha20-Poly1305 (AEAD).
+sha2.workspace = true
+hmac = "0.12"
+chacha20poly1305.workspace = true
+# The suite's two key exchanges.
+x25519-dalek.workspace = true
+ml-kem.workspace = true
+# Ephemerals come from the OS CSPRNG, never a thread-local or seeded default.
+rand.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true
+
+# ⚠ **Both `getrandom` majors are named here on purpose** — see the `ml-kem`
+# note in the workspace manifest. `ml-kem`'s chain wants 0.4 (feature
+# `wasm_js`); our x25519/rand edge wants 0.2 (feature `js`). Cargo allows both
+# majors in one tree but a target-table key is a package NAME, so the pair needs
+# `package =` renames to be nameable at all.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+
+[dev-dependencies]
+serde_json.workspace = true

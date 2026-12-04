@@ -228,6 +228,9 @@ storage (bootstrap, handler emit, tree put) goes through the single `emit()` pat
 direct `store.put()`. Other key facts:
 
 - `entity-core` is the facade crate re-exporting `core/*` as namespaced modules.
+- ⛔ `core/session` is §4.0's `ecs` channel: a **leaf with no `entity-*` dep** (bytes in,
+  bytes out, no I/O) — never add one. Its only instrument is keystone's known-answer set;
+  `make` cannot see a byte of it. `CONFORMANCE-GATES.md`.
 - `bindings/wasm-worker-*` crates are **wasm32-only** (`#![cfg(target_arch = "wasm32")]`).
 - Naming: the L3 frontend team is **"Dom"**, not "EGUI".
 
@@ -278,14 +281,13 @@ representable and invisible; a bare field makes the compiler the gate. When a sp
 revision adds a required member, change the **type**, not the call sites.
 
 ⛔ **A value the spec PINS to a constant format must not be reached through a
-configurable default** — `0.8.3.24`. Two are pinned: the `system/peer` identity entity
-(§4.5a item 1a) and **both legs of `hello`** (§4.7, 0.8.3.14). `Entity::new` reads the
-process home, so a peer started `--hash-type sha384` was **refused at §4.7 step 4 by
-every conformant responder, its own included**; use
+configurable default** — `0.8.3.24`. Three are pinned: the `system/peer` identity entity
+(§4.5a item 1a), the **responder's first frame** and **`authenticate`** (§4.5a items 1a/1b,
+`0.8.3.26`). `Entity::new` reads the process home, so a peer started `--hash-type sha384` was
+**refused at §4.7 step 4 by every conformant responder, its own included**; use
 `new_with_format(.., HASH_ALGORITHM_SHA256)`. ⚠ **A claim that holds by coincidence of a
-default reads exactly like one that holds by construction** — the receive half was
-implemented, tested, and commented with the rule. Gate: `hello_floor_authoring.rs`, which
-*sets* the home format rather than trusting it; the cohort-blindness story is in
+default reads exactly like one that holds by construction.** Gate: `hello_floor_authoring.rs`,
+which *sets* the home format rather than trusting it; the cohort-blindness story is in
 `docs/agents/memory/TESTING-AND-EVIDENCE.md`.
 
 - **Byte fidelity:** entity `data` must be preserved as-is — never decode+re-encode.
@@ -421,13 +423,13 @@ worked cases: `docs/agents/memory/AUTHORIZATION-AND-CAPABILITY.md`.
   `Vec` (an `Option<Vec>` invents a third state the wire cannot carry). Reference:
   `advertisement_to_entity` (`extensions/signaling/src/data.rs`), gated by
   `a_node_serving_no_reflection_omits_the_key_entirely`.
-- **§4.7's refusal order is a `[MUST]`, not a presentation choice** (0.8.3.5, ordered
-  0.8.3.10, total 0.8.3.14): structure · `protocols` · `hash_formats` · key types. Reordering
-  the gates in `Connection::process_hello` is a **wire-observable** change, because an input
-  that fails two dimensions is refused by the first — gated by
-  `hello_refusals_follow_the_4_7_order`. An admitted `authenticate` **consumes the issued
-  nonce whether it is accepted or refused**; `Connection::local_nonce` being empty IS that
-  mechanism.
+⛔ **THE RESPONDER SPEAKS FIRST, THERE IS NO NONCE, AND NOTHING CROSSES IN THE CLEAR**
+(§4.0–§4.7, `0.8.3.26`). `process_hello` is **deleted** — a responder sends a `hello`, it never
+receives one — so §4.6 step 0 and §4.7's refusal order run on **`authenticate`**, and
+`invalid_nonce` / `connection_sequence_error` are **MUST-NOT-emit**. `session_link.rs` is where
+`core/session` gets its only socket. ⚠ **Moving a check does not move its coverage: three defects
+here were reachable only after the move**, each sound by the *old ordering* alone. **Re-take a
+moved check's rows; do not port them.** `docs/agents/memory/WIRE-AND-ENCODING.md`.
 - **A handler-level path check is §6.8 ROW 1 or ROW 2, and the CALL SITE decides
   which — never a shared helper, never the dispatcher.** Row 1 (the access serves a
   principal) is `ctx.check_caller_path(..)`: the principal's capability **and** the

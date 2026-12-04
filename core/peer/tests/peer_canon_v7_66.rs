@@ -28,8 +28,7 @@ use entity_crypto::{
 use entity_entity::{Entity, Envelope};
 use entity_hash::{Hash, HASH_ALGORITHM_SHA384};
 use entity_protocol::{
-    build_connect_execute, verify_capability_chain, verify_request, Connection, HelloData,
-    ProtocolError,
+    build_connect_execute, verify_capability_chain, verify_request, Connection, ProtocolError,
 };
 use entity_types::TYPE_PEER;
 
@@ -336,25 +335,48 @@ fn agility_unknown_1_wire_handshake_returns_400_unsupported_key_type() {
         .as_str()
         .to_string();
 
-    let hello = HelloData {
-        skew_ms: None,
-        peer_id: bad_peer_id,
-        nonce: vec![0u8; 32],
-        protocols: vec!["entity-core/1.0".into()],
-        hash_formats: vec![],
-        key_types: vec![],
-        timestamp: entity_protocol::hello_timestamp_now(),
-    };
-    let hello_entity = hello.to_entity().expect("build hello entity");
-    let execute = build_connect_execute("test-req-agility-unknown", "hello", &hello_entity)
+    // ⭐ **Driven through `authenticate`, because that is where §4.7 step 7
+    // lives now** (0.8.3.26). §4.1 deleted the initiator's `hello`, and §1.5
+    // binds the rule to the FIELD — *"wherever a peer-id is presented: in a
+    // `peer_id` field (§4.6, §4.7 step 7)"* — so `authenticate.peer_id` is the
+    // one this responder reads. The cross-impl surface go's sweep caught is
+    // unchanged: a coded `400 unsupported_key_type`, never a transport EOF.
+    //
+    // ⚠ The declaration is hand-built rather than taken from
+    // `build_authenticate_envelope`, because that builder derives `peer_id`
+    // from the keypair and so cannot express an unallocated key type at all.
+    const BINDING: [u8; 32] = [0x7eu8; 32];
+    let remote = entity_crypto::IdentityKeypair::Ed25519(Keypair::from_seed([0xAD; 32]));
+    let auth_entity = entity_entity::Entity::new_with_format(
+        entity_types::TYPE_AUTHENTICATE,
+        entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+            (entity_ecf::text("key_type"), entity_ecf::text("ed25519")),
+            (entity_ecf::text("peer_id"), entity_ecf::text(&bad_peer_id)),
+            (
+                entity_ecf::text("public_key"),
+                entity_ecf::Value::Bytes(remote.public_key_bytes()),
+            ),
+            (
+                entity_ecf::text("protocols"),
+                entity_ecf::Value::Array(vec![entity_ecf::text("entity-core/1.0")]),
+            ),
+            (
+                entity_ecf::text("timestamp"),
+                entity_ecf::uinteger(entity_protocol::hello_timestamp_now()),
+            ),
+        ])),
+        entity_hash::HASH_ALGORITHM_SHA256,
+    )
+    .expect("build authenticate entity");
+    let execute = build_connect_execute("test-req-agility-unknown", "authenticate", &auth_entity)
         .expect("build connect execute");
     let envelope = Envelope::new(execute);
 
     let local_kp = Keypair::from_seed([0xDE; 32]);
-    let mut conn = Connection::new(local_kp.peer_id());
+    let mut conn = Connection::for_session(local_kp.peer_id(), BINDING, true);
 
     let err = conn
-        .process_hello(&envelope)
+        .process_authenticate(&envelope)
         .expect_err("0xFD remote key_type MUST surface as ProtocolError");
 
     match err {

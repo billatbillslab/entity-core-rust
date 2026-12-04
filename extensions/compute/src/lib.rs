@@ -805,6 +805,25 @@ impl Handler for ComputeHandler {
         &["eval", "install", "uninstall"]
     }
 
+    /// ⛔ **The whole local space, and it authorizes nothing by itself —
+    /// `system/continuation`'s case exactly** (arch 2026-10-13 §2, ruling on go
+    /// `-10-12-a` §4.1: *"E1 reads the handler's grant as landed. The
+    /// continuation handler declares the whole space; that grant authorizes
+    /// nothing by itself, because every continuation dispatch also presents a
+    /// capability."*).
+    ///
+    /// `apply` dispatches a handler and operation **the caller's graph names**,
+    /// and landed §5.2 E1 gates dimensions 1–3 of every outbound sub-dispatch on
+    /// the executing handler's grant — so a narrower declaration cannot be
+    /// written without knowing the caller's program. The bound is the capability
+    /// [`build_dispatch_execute`] presents on every dispatch, which is why that
+    /// function **refuses when it has none** rather than falling through: the
+    /// ruling's premise is an invariant here, not an observation. Gate:
+    /// `compute_presents_a_capability_on_every_dispatch`.
+    fn internal_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
+        Some(entity_capability::unrestricted_handler_scope())
+    }
+
     /// ⛔ **`install`'s row-1 ceiling, which was the DEFAULT until revision
     /// 14** (S-15; `EXTENSION-COMPUTE` 3.34 routes the install-time coverage
     /// checks through `check_caller_path`, and §6.3 lists §7.2 among its three
@@ -1167,6 +1186,27 @@ fn build_dispatch_execute<'a>(
         // the provided capability. Otherwise fall back to ctx.capability (which
         // for explicit eval is the caller's cap).
         let dispatch_cap = cap_override.or_else(|| default_cap_entity.clone());
+
+        // ⛔ **No capability to present ⇒ refuse, never dispatch.** This
+        // handler's `internal_scope` is the whole local space, and arch's E1
+        // ruling (2026-10-13 §2) is that such a grant *"authorizes nothing by
+        // itself, because every dispatch also presents a capability."* A
+        // dispatch with none would spend the breadth as if it were authority:
+        // the target handler sees no §6.8 row-1 principal, falls to row 2, and
+        // row 2 at `system/tree` is `/*/*` by construction. So the ruling's
+        // premise is enforced here — the one place that can.
+        let dispatch_cap = match dispatch_cap {
+            Some(c) => Some(c),
+            None => {
+                return ComputeError::InvalidExpression(
+                    "compute has no capability to present for this dispatch — \
+                     its own grant is the whole local space and authorizes \
+                     nothing by itself (§5.2 E1; arch 2026-10-13 §2)"
+                        .into(),
+                )
+                .to_value();
+            }
+        };
         // F4 (v3.10): the constructed EXECUTE's `resource` field is set from the
         // resolved compute/apply.resource. When absent, the EXECUTE has no
         // resource field and the dispatch chain falls back to handler+operation
@@ -2078,7 +2118,13 @@ mod entity_native_tests {
         let params = Entity::new("primitive/map", entity_ecf::to_ecf(&Value::Map(vec![]))).unwrap();
         let ctx = HandlerContext {
             handler_grant: None,
-            caller_capability: None,
+            // ⚠ **Armed, because a dispatch with NOTHING to present is a shape
+            // the wire cannot produce.** `build_dispatch_execute` now refuses
+            // rather than dispatching when it has no capability — that is what
+            // bounds this handler's whole-local-space grant (§5.2 E1; arch
+            // 2026-10-13 §2) — so a fixture left at `None` tested the refusal,
+            // not the absorption this row is about.
+            caller_capability: Some(wildcard_grant()),
             // Row-1 defaults for a hand-built context: no principal and no
             // ceiling, which DENIES at every §6.8 row-1 site. A fixture that
             // needs row 1 to pass arms both, the way the dispatcher does.
@@ -2120,6 +2166,105 @@ mod entity_native_tests {
         assert!(
             cs.get(&hash_b).is_some(),
             "PROPOSAL §2: included entity (hash_b) MUST be absorbed by dispatch"
+        );
+    }
+
+    /// ⛔ **The invariant that makes this handler's whole-local-space
+    /// `internal_scope` authorize nothing by itself** (§5.2 E1; arch
+    /// 2026-10-13 §2, ruling go `-10-12-a` §4.1).
+    ///
+    /// The ruling permits the breadth *because* every dispatch also presents a
+    /// capability. That is a premise about the code, so it is checked here: with
+    /// neither a `cap_override` nor a `ctx.caller_capability`,
+    /// `build_dispatch_execute` MUST refuse rather than dispatch. If it
+    /// dispatched, the target handler would see no §6.8 row-1 principal and fall
+    /// to row 2 — which at `system/tree` is `/*/*` by construction — and the
+    /// breadth would be spent as authority.
+    ///
+    /// **The control is the `cap_override` arm below**: one argument is the
+    /// difference between refused and dispatched, so this cannot pass as a
+    /// gate-shaped no-op that refuses everything.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn compute_presents_a_capability_on_every_dispatch() {
+        use entity_handler::HandlerResult;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let dispatched = Arc::new(AtomicUsize::new(0));
+
+        let counter = Arc::clone(&dispatched);
+        let exec_fn: entity_handler::ExecuteFn = Arc::new(move |_p, _o, _params, _opts| {
+            let counter = Arc::clone(&counter);
+            Box::pin(async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(HandlerResult {
+                    status: entity_handler::STATUS_OK,
+                    result: Entity::new("test/ok", entity_ecf::to_ecf(&Value::Map(vec![])))
+                        .unwrap(),
+                    included: HashMap::new(),
+                })
+            })
+        });
+
+        let exec_data = entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+            "operation" => entity_ecf::text("test"),
+            "uri" => entity_ecf::text("test")
+        });
+        let ctx = HandlerContext {
+            handler_grant: None,
+            // The whole point: nothing to present.
+            caller_capability: None,
+            principal_capability: None,
+            serve_bound: None,
+            peer_root: false,
+            execute: Entity::new("system/protocol/execute", exec_data).unwrap(),
+            params: Entity::new("primitive/map", entity_ecf::to_ecf(&Value::Map(vec![]))).unwrap(),
+            pattern: String::new(),
+            suffix: String::new(),
+            resource_target: None,
+            author: None,
+            session_peer_id: None,
+            request_id: "test".into(),
+            operation: "test".into(),
+            execute_fn: Some(exec_fn),
+            included: HashMap::new(),
+            matching_grant: None,
+            capability_hash: None,
+            handler_grant_hash: None,
+            bounds: None,
+            is_external: false,
+            reactive_trigger: false,
+        };
+
+        let dispatch =
+            build_dispatch_execute(&ctx, TEST_PID, Arc::clone(&cs)).expect("dispatch built");
+        let params = Entity::new("test/params", entity_ecf::to_ecf(&Value::Map(vec![]))).unwrap();
+
+        let refused = dispatch("test/path", "test", None, params.clone(), None);
+        assert_eq!(
+            dispatched.load(Ordering::SeqCst),
+            0,
+            "a dispatch with no capability to present MUST NOT reach the \
+             dispatcher — compute's own grant is the whole local space and \
+             authorizes nothing by itself (§5.2 E1)"
+        );
+        let rendered = format!("{:?}", refused);
+        assert!(
+            rendered.contains("no capability to present"),
+            "the refusal MUST name its cause, got {rendered}"
+        );
+
+        // The control: the same call with a capability to present DOES dispatch.
+        // One argument is the whole difference.
+        let cap = wildcard_grant().to_entity().expect("capability encodes");
+        let _ = dispatch("test/path", "test", None, params, Some(cap));
+        assert_eq!(
+            dispatched.load(Ordering::SeqCst),
+            1,
+            "the control arm: a dispatch that HAS a capability must reach the \
+             dispatcher, else the assertion above passes for the wrong reason"
         );
     }
 }

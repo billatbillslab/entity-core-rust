@@ -1,0 +1,171 @@
+//! ⛔ **The three `system/protocol/connect/*` types are pinned to §3.8's
+//! listing, member for member and optionality for optionality** (`0.8.3.26`).
+//!
+//! **Why this gate exists at all, when 2,966 other tests did not notice.**
+//! Before this file, `hello` declared a `nonce` that `0.8.3.26` retired and a
+//! `compression` and an `encryption` that §3.8 never listed, and
+//! `authenticate` declared a `nonce` and was missing five members. **Every one
+//! of those was invisible to this whole tree**: nothing in it reads
+//! `hello.compression`, so no test could go red, and a missing *declaration*
+//! breaks no local code path either. The only instrument that sees any of it is
+//! `entity-core-go`'s `type_system.type_system_protocol_connect_*_match` — a
+//! cross-impl row, which `AGENTS.md` names as the one class a same-side suite
+//! structurally cannot catch.
+//!
+//! ⚠ **A served type is public surface** (`AGENTS.md`: *"the wire contract we
+//! implement"*), and a peer fetches ours to decide what to send us. So a
+//! declaration carrying a deleted member is not cosmetic: it tells a
+//! conformant counterparty to populate a field we will ignore, and — in the
+//! `nonce` case — it told one to expect a challenge this protocol no longer
+//! issues.
+//!
+//! ⭐ **The assertion is a CLOSED set, not a subset.** `assert!(has("x"))` over
+//! a list is what let three deleted members live here for a revision: a
+//! positive check cannot see a field nobody named. Each type below is compared
+//! as an exact set of `(name, optional)` pairs, so **adding** a member fails
+//! this gate too, and whoever adds it has to name §3.8's line for it.
+
+use std::collections::BTreeSet;
+
+use entity_types::core_types::all_core_types;
+use entity_types::TypeDefinition;
+
+fn find(name: &str) -> Option<TypeDefinition> {
+    all_core_types().into_iter().find(|d| d.name == name)
+}
+
+/// §3.8's listing for one type: `(member, optional)`.
+fn declared(name: &str) -> BTreeSet<(String, bool)> {
+    let def = find(name).unwrap_or_else(|| panic!("{name} is not registered — §3.8 declares it"));
+    def.fields
+        .iter()
+        .map(|(f, spec)| (f.clone(), spec.optional))
+        .collect()
+}
+
+fn expect(name: &str, members: &[(&str, bool)]) {
+    let want: BTreeSet<(String, bool)> = members
+        .iter()
+        .map(|(m, o)| ((*m).to_string(), *o))
+        .collect();
+    let got = declared(name);
+    let extra: Vec<_> = got.difference(&want).collect();
+    let missing: Vec<_> = want.difference(&got).collect();
+    assert!(
+        extra.is_empty() && missing.is_empty(),
+        "{name} does not match §3.8's listing.\n  \
+         declared and NOT in §3.8 (or wrong optionality): {extra:?}\n  \
+         in §3.8 and NOT declared (or wrong optionality): {missing:?}\n\n\
+         §3.8 is the authority for membership and `0.8.3.26` is the revision. \
+         ⚠ A member here is **public surface** — `entity-core-go`'s \
+         `type_system_protocol_connect_*_match` is the only thing that measures \
+         it, and nothing in this tree will go red for a wrong answer."
+    );
+}
+
+/// The responder's declaration — its first frame's root (§4.1, §4.4).
+///
+/// ⛔ **No `nonce`:** `0.8.3.26` retires the issued nonce outright — *"the
+/// session's binding `h` replaces the issued nonce"* — and §4.7 makes
+/// `invalid_nonce` MUST-NOT-emit.
+///
+/// ⛔ **No `compression` and no `encryption`:** a pre-session fossil. §4.0 is
+/// the sole protection and is not negotiable (*"a protection that can be
+/// negotiated off is removed by whoever is on the path"*), so there is nothing
+/// for a hello to advertise. §3.8 never listed either.
+#[test]
+fn hello_declares_exactly_3_8s_members() {
+    expect(
+        "system/protocol/connect/hello",
+        &[
+            ("peer_id", false),
+            ("protocols", false),
+            // ⛔ Required, and the type is the enforcement point — this member
+            // went missing once and every core-rust peer was refused at `hello`
+            // by every go peer until `0.8.3.22` (AGENTS.md).
+            ("timestamp", false),
+            ("hash_formats", true),
+            ("key_types", true),
+            // S-8's declared `S` (§5.5). Optional in §3.8's own listing, which
+            // is why an `Option` is the honest shape here and was not for
+            // `timestamp`.
+            ("skew_ms", true),
+        ],
+    );
+}
+
+/// The initiator's identity and declarations (§4.6).
+///
+/// ⭐ **`protocols`, `timestamp`, `hash_formats` and `key_types` live here
+/// because `0.8.3.26` INVERTED the flow.** The responder's `hello` is now its
+/// first frame, sent before it has heard anything, so the initiator has no
+/// `hello` of its own to carry declarations on — `authenticate` is the only leg
+/// it sends, and §4.6 step 0 negotiates all of them off it.
+///
+/// `grant` is §4.4's symmetry half: *"Both ends grant by one rule — floor ∪ the
+/// granter's policy entry for that identity."* Optional, because a peer that
+/// serves nothing has an empty floor.
+#[test]
+fn authenticate_declares_exactly_3_8s_members() {
+    expect(
+        "system/protocol/connect/authenticate",
+        &[
+            ("peer_id", false),
+            ("public_key", false),
+            ("key_type", false),
+            ("protocols", false),
+            ("timestamp", false),
+            ("hash_formats", true),
+            ("key_types", true),
+            ("grant", true),
+        ],
+    );
+}
+
+/// The entity that replaced the issued nonce (§4.6).
+///
+/// ⭐ **Three members, three attacks:** *"A proof cannot be reflected
+/// (`role`), replayed on another session (`binding`), or claimed by another key
+/// (`peer_id`)."* All three are required — an optional one would make the
+/// attack it defeats representable.
+#[test]
+fn session_proof_declares_exactly_3_8s_members() {
+    expect(
+        "system/protocol/connect/session-proof",
+        &[("role", false), ("peer_id", false), ("binding", false)],
+    );
+}
+
+/// `connect:renew` *"takes empty params and returns a
+/// `system/capability/grant`"* (§3.8's closing line), so it declares **no
+/// params type** — and the absence is the assertion.
+///
+/// ⚠ **A `system/protocol/connect/renew` type would be a minted one**, and
+/// `AGENTS.md`'s boundary forbids inventing protocol: §3.8 gives `renew` a
+/// sentence rather than a block precisely because there is nothing to declare.
+#[test]
+fn renew_has_no_params_type_to_declare() {
+    assert!(
+        find("system/protocol/connect/renew").is_none(),
+        "§3.8 gives `connect:renew` empty params and no type block; declaring \
+         one would be minting protocol (AGENTS.md's boundary)"
+    );
+}
+
+/// ⛔ **`system/protocol/connect/session-proof` is a RATIFIED-CORE type and a
+/// peer serves it**, which is what go's `types_all_present` measures: *"1
+/// ratified-core types missing from remote"* was this type's absence.
+#[test]
+fn the_three_connect_types_are_all_registered_and_servable() {
+    for name in [
+        "system/protocol/connect/hello",
+        "system/protocol/connect/authenticate",
+        "system/protocol/connect/session-proof",
+    ] {
+        assert!(
+            find(name).is_some(),
+            "{name} must be registered — a peer serves its own ratified-core \
+             types at `system/type/{{name}}` and go fetches them"
+        );
+    }
+}

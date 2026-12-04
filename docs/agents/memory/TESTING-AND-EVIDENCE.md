@@ -348,6 +348,37 @@ from here.** Memory is where a finding waits while it is still only prose.
   half of the frame defect on the first run. Same for `assert!` rows — the §3.1 sender test's row 2
   needed a **second run with row 1 neutered** before "row 2 reddens" was a claim rather than a hope.
 
+## A fixture an AUTHORIZATION FILTER drops makes the row pass for a reason unrelated to its subject
+
+- ⛔ **§3's advertisement filter reaches test fixtures, and a filtered policy
+  entry reads as "the feature does not work" — or worse, as "it does."**
+  *(Candidate: bit us once, 2026-10-14, writing the `connect:renew` gate.)* The
+  row that gives `renew` its meaning is *"a renew after the policy widened
+  delivers the wider grant"* (§4.2's **under its current policy**). It was
+  written with a policy entry naming `system/validate/echo` against a peer built
+  without the conformance handlers — so `assemble_inbound_grants`'s §3 filter
+  (*"a peer MUST NOT grant authority it does not advertise it serves"*)
+  **silently dropped the entry**, both calls returned the floor, and the
+  assertion compared `floor` with `floor`.
+  ⚠ **The failure mode that matters is the inverted one.** Here the row was
+  written to fail-loud (`after > floor`) so the drop surfaced as a red. Written
+  the other way — asserting two calls agree, or asserting a *narrowing* takes
+  effect — a dropped entry would have made it **pass vacuously forever**, and
+  the feature could have been entirely absent.
+  **Enforcement, at the fixture rather than the subject:** a policy-entry
+  fixture asserts (1) the entry is findable via the real lookup
+  (`lookup_capability_policy`), (2) the `system/capability` handler is
+  registered, since §4.4's union is *"a no-op against an absent table"*, and
+  (3) it names a handler the peer under test actually serves. The `renew` rows
+  carry all three.
+  ⭐ **This is `AGENTS.md`'s measured §3-filter trap arriving in a second
+  shape.** There it dropped *operator* entries naming a foreign-namespace
+  resource or expressing dimension 4, and the symptom was a whole category red
+  for a reason nobody would look for. The generalisation: **any authorization
+  filter between your fixture and the behaviour can empty the fixture, and the
+  filter is silent by design** — assert the fixture arrived, not just that the
+  behaviour answered.
+
 ## Discriminators and controls
 
 - **A probe's axis must break the gate you are measuring, not merely reach a refusal —
@@ -945,3 +976,32 @@ grep the log. **Any instrument you read through a pipe is reporting on the pipe.
 
 **Provenance:** 2026-10-10, mid-session, while gating the seam-mint fix — the three
 unformatted hunks were already on `dev` and `make lint` had been exiting 1 for them.
+
+---
+
+## A test that can hang is worse than one that fails
+
+**Symptom:** `cargo test` sits with *"has been running for over 60 seconds"* and never returns.
+
+`cargo test` has **no per-test timeout**. So a fixture that waits on something that will never
+arrive does not produce a red row naming itself — it wedges the runner, and under `make` it wedges
+a container. The `0.8.3.26` round produced the worked instance: `preadmission_refusal_vector.rs`'s
+`tapped_pair` was a byte-level proxy that completed a real handshake through a **frame-level**
+reader, and once §4.0 put the frame stream under an AEAD that reader misparsed
+`0x00 ‖ len16(M2) ‖ M2`, so `perform_connect` never returned. Two rows hung forever and the
+session had to ask an operator to clear the process, because **process killing is denied to agent
+seats on this box by hook**.
+
+⛔ **The cost is not the lost minutes, it is that the failure names the wrong thing.** A red row
+says *this input, this assertion*. A wedged runner says nothing at all, and the next session
+inherits a held container and a `make test` that cannot start.
+
+**Enforcement, and it is cheap:** every socket read in a fixture that can block goes through
+`tokio::time::timeout`. In `preadmission_refusal_vector.rs` that is `answer_within`, and the
+handshake itself is wrapped too (`dialed_session`). The timeout's `expect` message is where the
+diagnosis goes: *"§4.11: a truncated frame MUST be answered, not silently dropped"* distinguishes
+the silent drop from the bare close, which is a distinction §4.11 makes and a hang erases.
+
+⚠ **Reach for this in any fixture that drives a real handshake over a real transport**, not only
+in refusal rows: the hang arises from the *fixture* being a protocol participant, and a
+participant that falls behind a revision stops completing the exchange rather than failing it.

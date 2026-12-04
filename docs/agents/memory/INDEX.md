@@ -48,6 +48,11 @@ which holds the decision open. **Do not add to them.** Check with
 | "a sibling's check scores us FAIL" | `CONFORMANCE-GATES.md` → a failing check is a hypothesis, not a verdict |
 | "a sibling's check scores us PASS and I want to cite it" | `CONFORMANCE-GATES.md` → a green category is not evidence about a surface it does not check |
 | "a routing/ruling landed and I am scoping the work" | `SPEC-RULINGS-AND-ROUTING.md` → the boundary is the normative sentence, not the routed pointer; a rule about a token's contents owes a sweep of every path that MINTS one, and every reader between |
+| "a revision MOVED a check and I am porting its tests" | `WIRE-AND-ENCODING.md` → moving a check does not move its coverage; three defects were reachable only after the move, each sound before it by *ordering* alone |
+| "I am wiring an encrypted channel under the frame stream" | `WIRE-AND-ENCODING.md` → the adapter belongs at the **stream's** type, and the four properties a frame-per-message version never exercises |
+| "I just rewrote a flow and want to know what I missed" | `CONFORMANCE-GATES.md` → a refusal path nobody re-read is invisible to everything but a code sweep |
+| "a sibling just built this surface and I am about to measure" | `CONFORMANCE-GATES.md` → read their defect list FIRST; it tells you which of your gaps are the dangerous shape |
+| "`cargo test` is hanging, not failing" | `TESTING-AND-EVIDENCE.md` → no per-test timeout exists; a hang names nothing and wedges the container |
 | "the packet says nothing I shipped moves" | `SPEC-RULINGS-AND-ROUTING.md` → a delta is against the *sibling's* tree; a withdrawal redirects the input somewhere |
 | a 403 on a request that should be authorized | `AUTHORIZATION-AND-CAPABILITY.md` → probes that differ from the write; the propagated caller capability is attribution |
 | a 200/disclosure on a request that should be refused | `AUTHORIZATION-AND-CAPABILITY.md` → the authorizer's subject vs the handler's derived set; two authorities that agree on every row |
@@ -73,6 +78,9 @@ which holds the decision open. **Do not add to them.** Check with
 | a byte-fidelity row whose fixture just became inadmissible | `TESTING-AND-EVIDENCE.md` → strict admission can empty a fixture class |
 | a refusal that moved EARLIER than it used to and broke a sibling's check | `SPEC-RULINGS-AND-ROUTING.md` → a new clause transcribed into a boundary outranks the gates that ran first |
 | a reject you were told to turn into a marked/flagged state | `SPEC-RULINGS-AND-ROUTING.md` → the rejection was doing unnoticed work elsewhere |
+| a sibling's `type_system_*_match` red on a type nothing here reads | `CONFORMANCE-GATES.md` → a declaration nobody reads goes wrong silently, and a positive `has(x)` check is blind in the deletion direction |
+| anything under §4.0 — the `ecs` handshake, the offer/retry, transport messages | `CONFORMANCE-GATES.md` → `core/session`'s only instrument is keystone's known-answer set; assert the negative rows on LIVENESS, not on the error's name |
+| a policy/grant fixture whose row passes while the feature is absent | `TESTING-AND-EVIDENCE.md` → an authorization filter between the fixture and the behaviour can empty the fixture, silently |
 | a retry, reconnect or re-negotiation that works once and then never | `CONCURRENCY-AND-STATE.md` → residue is an input |
 | a 100×+ slowdown on put | `CONCURRENCY-AND-STATE.md` → hot paths |
 | green `make test` + green `make clippy` over a defect | `BUILD-AND-RUST.md` → the cfg matrix and the package set |

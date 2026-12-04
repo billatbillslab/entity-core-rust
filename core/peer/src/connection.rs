@@ -185,135 +185,79 @@ pub async fn handle_connection(
     // HandlerContext field.
     #[cfg(feature = "network")]
     let accept_source_addr = conn.remote_addr.clone();
-    let (mut reader, mut writer) = (conn.reader, conn.writer);
+    // ── §4.0: the key exchange, before anything is a frame ─────────────────
+    //
+    // ⛔ **Every connection begins here and nothing crosses it in the clear
+    // `[MUST]` (§4.0, 0.8.3.26).** *"There is no plaintext mode: a protection
+    // that can be negotiated off is removed by whoever is on the path."* So
+    // this is not a branch on configuration — there is no flag, and the two
+    // halves below are the session's, not the transport's, for the rest of the
+    // connection's life.
+    //
+    // ⛔ **A failure here closes with no byte** (§4.0): flight 1 is
+    // pre-everything, and there is no key under which an answer could be
+    // authenticated. That includes *"not an `ECS` 0x01 stream"* — which is what
+    // a pre-`.26` peer dialling us now looks like, and `CH-R6`'s four-byte
+    // check is the mirror of this at an old listener.
+    let link = crate::session_link::respond(conn.reader, conn.writer).await?;
+    let (mut reader, mut writer, binding) = (link.reader, link.writer, link.binding);
 
-    let mut conn = Connection::new(shared.keypair.peer_id());
+    // §4.1: a responder is never in `AwaitingHello` — it speaks first.
+    let mut conn = Connection::for_session(shared.keypair.peer_id(), binding, true);
     // §4.5: advertise this peer's negotiation surface (home format
     // preference order + key_type accept-set + own key_type for the
-    // mutual-verifiability gate). `process_hello` resolves the active
-    // `content_hash_format` from this against the initiator's hello.
+    // mutual-verifiability gate). `process_authenticate` resolves the active
+    // `content_hash_format` from this against the initiator's declarations.
     conn.set_local_advertisement(
         shared.config.home_hash_format,
         shared.keypair.key_type().label(),
     );
 
-    // --- Phase 1+2: Receive remote hello → send our hello response ---
-    tracing::debug!("awaiting remote hello");
-    // §4.11 (0.8.2.25): both halves of this read are pre-admission refusals and
-    // both bare-closed before. A clean EOF at the frame boundary is NOT one —
-    // that is a caller that connected and went away, and it owes nothing — which
-    // is the distinction `read_frame` now makes for us via `TruncatedFrame`.
-    let frame = match read_frame(&mut reader, DEFAULT_MAX_FRAME_SIZE).await {
-        Ok(f) => f,
-        Err(e) => {
-            if !is_clean_eof(&e) {
-                let (status, code) = preadmission_disposition(&e);
-                write_preadmission_refusal(&mut writer, "", status, code, &e.to_string()).await;
-            }
-            return Err(PeerError::ConnectionError(format!("read hello: {}", e)));
-        }
-    };
-    let hello_envelope = match decode_envelope(&frame) {
-        Ok(e) => e,
-        Err(e) => {
-            let (status, code) = preadmission_disposition(&e);
-            write_preadmission_refusal(&mut writer, "", status, code, &e.to_string()).await;
-            return Err(PeerError::ConnectionError(format!("decode hello: {}", e)));
-        }
-    };
-
-    // v7.66 §4.4 surface 6 — handshake errors MUST surface as a wire
-    // EXECUTE_RESPONSE (e.g., `400 unsupported_key_type` for an unknown
-    // remote `key_type`) rather than a transport-level EOF. Build the
-    // error response from the inbound request_id, send it on the wire,
-    // THEN return the error to close the connection cleanly.
-    // FM-1 (§4.2 / §4.6 step 1): discriminate the frame's OPERATION before
-    // treating it as a hello. Without this the TCP path hands a pre-hello
-    // `authenticate` to `build_hello_response_envelope` and reports the failure
-    // as `400 handshake_failed`. Same refusal as the http-live path — one
-    // helper, because both transports carried the identical defect.
+    // --- §4.1: the responder's FIRST FRAME, unsolicited ---
     //
-    // Ordered below the row-10 refusal, which is checked first; the two are
-    // disjoint (`authenticate` is an implemented operation) so this is
-    // presentation, not precedence.
-
-    // CE-1 (§4.2 rule 3 / §5.2a, restated by 0.8.2.5): a frame that is not a
-    // connect EXECUTE at all. FIRST, because it is the only one of the four
-    // that looks at the URI's AUTHORITY — the three below all read a
-    // re-qualified path and so read `entity://{them}/system/protocol/connect`
-    // as our own connect surface.
-    if let Some(refusal) =
-        pre_establishment_execute_refusal(&hello_envelope, shared.keypair.peer_id().as_str())
-    {
-        let frame = encode_envelope(&refusal);
-        let _ = write_frame(&mut writer, &frame).await;
-        return Err(PeerError::ConnectionError(
-            "EXECUTE before the connection was established".into(),
-        ));
-    }
-    // §4.7 row 10 (FM-2): an operation this connect handler does not implement
-    // is refused by NAME, ahead of the state match, in every state.
-    if let Some(refusal) =
-        unknown_connect_operation_refusal(&hello_envelope, shared.keypair.peer_id().as_str())
-    {
-        let frame = encode_envelope(&refusal);
-        let _ = write_frame(&mut writer, &frame).await;
-        return Err(PeerError::ConnectionError(
-            "unknown connect operation on the first frame".into(),
-        ));
-    }
-    if let Some(refusal) = prehello_authenticate_refusal(&hello_envelope) {
-        let frame = encode_envelope(&refusal);
-        let _ = write_frame(&mut writer, &frame).await;
-        return Err(PeerError::ConnectionError(
-            "authenticate before hello: no nonce has been issued on this connection".into(),
-        ));
-    }
-    // §4.7 out-of-order row → 409. Third and last, because both refusals above
-    // claim inputs that would otherwise land here: an unimplemented name is not
-    // out of order, and a pre-hello `authenticate` is pinned to 401 by row 6.
-    // What reaches this in `AwaitingHello` is `ping` — implemented, and a
-    // keepalive for a connection that does not exist yet.
-    if let Some(refusal) = out_of_order_connect_operation_refusal(
-        &hello_envelope,
-        shared.keypair.peer_id().as_str(),
-        "hello",
-    ) {
-        let frame = encode_envelope(&refusal);
-        let _ = write_frame(&mut writer, &frame).await;
-        return Err(PeerError::ConnectionError(
-            "connect operation out of order where hello was expected".into(),
-        ));
-    }
-
-    let hello_response = match build_hello_response_envelope(&hello_envelope, &mut conn) {
-        Ok(env) => env,
-        Err(e) => {
-            // 0.8.2.5 retired `handshake_failed`; the residual class is
-            // §4.7's `invalid_request`. See `handshake_error_envelope`.
-            let err_env = handshake_error_envelope(&hello_envelope, &e, "invalid_request");
-            let frame = encode_envelope(&err_env);
-            let _ = write_frame(&mut writer, &frame).await;
-            return Err(PeerError::ConnectionError(format!("process hello: {}", e)));
-        }
-    };
-    let response_frame = encode_envelope(&hello_response);
-    write_frame(&mut writer, &response_frame)
+    // ⭐ **This write is the whole of `R-FLOW-1` on this side `[MUST]` (§4.1,
+    // 0.8.3.26).** *"Immediately after `M2` the responder sends its first
+    // frame — not an EXECUTE, and not a response — whose root is its `hello`
+    // and whose `included` carries its `system/peer`, its `session-proof`
+    // (`role: "responder"`) and the signature over it."* Pre-`.26` this
+    // function's next act was a `read_frame` awaiting the initiator's `hello`
+    // EXECUTE; the inversion is that the responder now identifies itself before
+    // it has heard a word, and §4.7 makes the initiator authenticate it *"before
+    // it identifies itself"*.
+    //
+    // ⚠ **It answers no request, so there is no `request_id` and no refusal
+    // path.** A negotiation failure is the responder's refusal of
+    // `authenticate` (§4.6 step 0), *"coded and explicit"* — which is why §4.6
+    // step 0 and §4.7 steps 4–7 moved onto `authenticate` rather than staying
+    // where a `hello` used to arrive.
+    let first_frame =
+        entity_protocol::build_responder_first_frame(&shared.keypair, &binding, &conn.own_hello())
+            .map_err(|e| PeerError::ConnectionError(format!("build the first frame: {}", e)))?;
+    write_frame(&mut writer, &encode_envelope(&first_frame))
         .await
-        .map_err(|e| PeerError::ConnectionError(format!("write hello response: {}", e)))?;
+        .map_err(|e| PeerError::ConnectionError(format!("write the first frame: {}", e)))?;
 
-    // --- Phase 3+4: Receive authenticate → send authenticate response ---
+    // --- §4.6: receive authenticate → send the grant ---
     tracing::debug!("awaiting remote authenticate");
-    // §4.11 again, at the handshake's SECOND frame — same reason and same shape
-    // as the hello read above. `AwaitingAuthenticate` is still pre-`Established`,
-    // so the initiator is still in a state where a silent close is
-    // indistinguishable from the peer being down.
+    // §4.11: both halves of this read are pre-admission refusals and both
+    // bare-closed before. A clean EOF at the frame boundary is NOT one — that
+    // is a caller that connected and went away, and it owes nothing — which is
+    // the distinction `read_frame` makes for us via `TruncatedFrame`.
+    // `AwaitingAuthenticate` is still pre-`Established`, so the initiator is in
+    // a state where a silent close is indistinguishable from the peer being
+    // down.
     let frame = match read_frame(&mut reader, DEFAULT_MAX_FRAME_SIZE).await {
         Ok(f) => f,
         Err(e) => {
             if !is_clean_eof(&e) {
                 let (status, code) = preadmission_disposition(&e);
                 write_preadmission_refusal(&mut writer, "", status, code, &e.to_string()).await;
+                // §4.2's close, for the same reason as the coded refusals
+                // below: nothing has been admitted on this session, so the
+                // assertion `CLOSE` makes is true by construction. ⚠ Omitted on
+                // the clean-EOF arm above — a caller that left at a frame
+                // boundary has nothing to be told.
+                let _ = writer.send_close().await;
             }
             return Err(PeerError::ConnectionError(format!(
                 "read authenticate: {}",
@@ -326,6 +270,7 @@ pub async fn handle_connection(
         Err(e) => {
             let (status, code) = preadmission_disposition(&e);
             write_preadmission_refusal(&mut writer, "", status, code, &e.to_string()).await;
+            let _ = writer.send_close().await;
             return Err(PeerError::ConnectionError(format!(
                 "decode authenticate: {}",
                 e
@@ -333,61 +278,111 @@ pub async fn handle_connection(
         }
     };
 
-    // CE-1 again, at the handshake's SECOND frame. `AwaitingAuthenticate` is
-    // still pre-`Established` — a hello has been exchanged but no signer has
-    // been verified — so §4.2 rule 3 binds here exactly as it binds the first
-    // frame. Same order and same reason: the authority check comes first.
+    // ⛔ **Every pre-establishment refusal below is *answered, then drained and
+    // closed* `[MUST]` (§4.2, §4.6; 0.8.3.26).** §4.2: *"A refused
+    // `authenticate` is answered, then the responder drains and closes."* The
+    // close is §4.0 step 2's `CLOSE`, not a dropped socket: a responder that
+    // answers and drops reaches the counterparty as step 4's **truncation**,
+    // whose outstanding requests fail `connection_broken` *"outcome unknown"*
+    // rather than the *"not admitted"* §4.0's *What a caller learns* promises.
+    //
+    // ⚠ **It is sound to send `CLOSE` immediately here and only here**: nothing
+    // has been admitted on this session yet — §4.2 admits only `authenticate`
+    // and this frame was refused — so `CLOSE`'s assertion *"I hold no admitted,
+    // unanswered request"* is true by construction. In the message loop it is
+    // not, which is why the writer task sends it only once the response channel
+    // has drained.
+    //
+    // ⚠ `let _ =` on both, deliberately: a counterparty that has already gone
+    // away is not this peer's failure to report, and the refusal frame is the
+    // obligation — the close is the courtesy that follows it.
+    macro_rules! refuse_and_close {
+        ($writer:expr, $refusal:expr) => {{
+            let frame = encode_envelope(&$refusal);
+            let _ = write_frame($writer, &frame).await;
+            let _ = $writer.send_close().await;
+        }};
+    }
+
+    // CE-1 (§4.2 / §5.2a, restated by 0.8.2.5): a frame that is not a connect
+    // EXECUTE at all. FIRST, because it is the only one of these that looks at
+    // the URI's AUTHORITY — the checks below read a re-qualified path and so
+    // read `entity://{them}/system/protocol/connect` as our own connect
+    // surface.
     if let Some(refusal) =
         pre_establishment_execute_refusal(&auth_envelope, shared.keypair.peer_id().as_str())
     {
-        let frame = encode_envelope(&refusal);
-        let _ = write_frame(&mut writer, &frame).await;
+        refuse_and_close!(&mut writer, refusal);
         return Err(PeerError::ConnectionError(
             "EXECUTE where authenticate was expected: the connection is not established".into(),
         ));
     }
-    // §4.7 row 10 again, at the handshake's SECOND frame. The unknown-operation
-    // refusal is state-independent, so it binds `AwaitingAuthenticate` exactly
-    // as it binds `AwaitingHello` — and this is the arm that would otherwise
-    // report a nonsense operation name as `401 authentication_failed`, because
-    // `process_authenticate` rejects a non-`authenticate` frame as a failed
-    // authenticate rather than as an unimplemented name.
+    // §4.7 step 2 — an operation this connect handler does not implement is
+    // refused by NAME, **in any state**, `501 unsupported_operation`. Ahead of
+    // everything below: *"it exists in no state"*, so it is not a sequencing
+    // failure, and this is the arm that would otherwise report a nonsense
+    // operation name as `401 authentication_failed`.
     if let Some(refusal) =
         unknown_connect_operation_refusal(&auth_envelope, shared.keypair.peer_id().as_str())
     {
-        let frame = encode_envelope(&refusal);
-        let _ = write_frame(&mut writer, &frame).await;
+        refuse_and_close!(&mut writer, refusal);
         return Err(PeerError::ConnectionError(
             "unknown connect operation where authenticate was expected".into(),
         ));
     }
-    // §4.7 out-of-order row → 409, at the handshake's SECOND frame. This is the
-    // state the spec's own example names — "a second `hello` after
-    // `hello_done`" — and the one we answered `400 authentication_failed`,
-    // because `process_authenticate` rejects a non-`authenticate` frame as a
-    // failed authenticate rather than as a misordered one. No carve-out
-    // competes for precedence here: `prehello_authenticate_refusal` is scoped
-    // to `AwaitingHello` by its own contract, and an `authenticate` in THIS
-    // state is exactly the frame we are waiting for.
-    if let Some(refusal) = out_of_order_connect_operation_refusal(
+    // ⛔ **An IMPLEMENTED connect operation that is not `authenticate` ends the
+    // session with no frame `[MUST]` (§4.2, 0.8.3.26)** — and this replaced a
+    // `409 connection_sequence_error`, which the revision **forbids emitting**
+    // (§4.7 *Retired*).
+    //
+    // ⚠ **The refusal did not change code, it stopped being a refusal.** §4.2:
+    // *"Before establishment the responder accepts only `authenticate` and what
+    // is pipelined behind it. **Anything else ends the session with no
+    // frame.**"* A `hello` or a `ping` arriving here is exactly *anything else*.
+    // The pre-`.26` row answered `409 connection_sequence_error` and the one
+    // before that `400 authentication_failed`; this one answers nothing, which
+    // is a weaker-looking behaviour and the conformant one — before
+    // establishment there is no authenticated peer to owe an answer to.
+    //
+    // ⚠ **`A-R14-1` is logged against this**: §4.2's *"anything else"* and
+    // §4.7 step 2's *"in any state"* both reach an **unimplemented** name
+    // before establishment, and they disagree — silence versus `501`. We take
+    // step 2, because its row is in the MUST-emit table and names the state
+    // scope twice; `docs/SPEC-AMBIGUITIES.md` carries it.
+    if let Some(op) = implemented_connect_operation_other_than(
         &auth_envelope,
         shared.keypair.peer_id().as_str(),
         "authenticate",
     ) {
-        let frame = encode_envelope(&refusal);
-        let _ = write_frame(&mut writer, &frame).await;
-        return Err(PeerError::ConnectionError(
-            "connect operation out of order where authenticate was expected".into(),
-        ));
+        return Err(PeerError::ConnectionError(format!(
+            "connect operation {op:?} before establishment: §4.2 admits only `authenticate`, \
+             and anything else ends the session with no frame"
+        )));
     }
 
     let auth_response =
         match build_authenticate_response_envelope(&auth_envelope, &mut conn, &shared) {
             Ok(env) => env,
             Err(e) => {
-                let err_env = handshake_error_envelope(&auth_envelope, &e, "authentication_failed");
-                let frame = encode_envelope(&err_env);
-                let _ = write_frame(&mut writer, &frame).await;
+                // ⛔ **The default is `invalid_request`, not
+                // `authentication_failed` `[MUST]` (§4.7; 0.8.2.5).** A §4.6
+                // step 1/2/3 failure carries its OWN code
+                // (`authentication_failed`, `identity_mismatch`) and never
+                // reaches this default; what reaches it is a frame the
+                // responder could not act on as a request, which §4.7 puts in
+                // the `invalid_request` class — *"those name what specifically
+                // went wrong in a handshake the responder understood; this
+                // names a request it could not take as one."*
+                //
+                // ⚠ **`authentication_failed` here produced `(400,
+                // authentication_failed)`, a pair in NO row of §4.7**, telling
+                // a caller its credentials failed about a frame whose
+                // credentials were never examined. The status comes from the
+                // error (400) and the code from this argument, so the two
+                // halves came from different places and neither was checked
+                // against the table.
+                let err_env = handshake_error_envelope(&auth_envelope, &e, "invalid_request");
+                refuse_and_close!(&mut writer, err_env);
                 return Err(PeerError::ConnectionError(format!(
                     "process authenticate: {}",
                     e
@@ -411,6 +406,14 @@ pub async fn handle_connection(
     let remote_identity_hash = conn
         .remote_identity_hash
         .expect("remote identity hash set after authenticate");
+    // §4.2a's *"the session already carries both peers' authenticated
+    // identities"*, captured once at establishment so every dispatch on this
+    // connection can answer `connect:renew` (§4.4). ⚠ **Captured here rather
+    // than re-read per request, and that is the honest shape**: these four
+    // values are fixed for the life of the session — `authenticate` is the only
+    // thing that sets them and a second `authenticate` is `409`.
+    let authenticated_session =
+        AuthenticatedSession::of(&conn).expect("the session identity is set after authenticate");
     tracing::info!("handshake complete with {}", remote_peer_id);
 
     // --- Message loop ---
@@ -431,8 +434,39 @@ pub async fn handle_connection(
             tracing::trace!(remote_peer = %writer_peer_id, response_size = frame.len(), "sending response");
             if let Err(e) = write_frame(&mut writer, &frame).await {
                 tracing::warn!(remote_peer = %writer_peer_id, error = %e, "writer task: write failed; closing");
-                break;
+                return;
             }
+        }
+        // ⛔ **§4.0's CLOSE, and this is the step 2 the channel's draining
+        // IS** (§4.0: *"When it holds no admitted, unanswered request, it
+        // sends `CLOSE`"*). The loop above ends when every sender is dropped,
+        // which happens when the reader loop has exited and every spawned
+        // dispatch has answered — so *no admitted, unanswered request* is not
+        // an assertion here, it is the loop condition.
+        //
+        // ⛔ **Without this every session this peer ended reached the
+        // counterparty as §4.0 step 4's TRUNCATION**, whose outstanding
+        // requests fail `connection_broken` *"outcome unknown"* instead of the
+        // *"not admitted"* a clean close states. ⚠ `SessionWriter::send_close`
+        // existed with **no caller** — which is `entity-core-py`'s `D-3`,
+        // measured at their seat by go's
+        // `session_close_answers_admitted_then_closes` (*"after answering, the
+        // peer did not send its own CLOSE (EOF)"*) and found here by reading
+        // their packet rather than by our own gate. An unreferenced method is
+        // invisible to `make test` and to clippy alike (it is `pub`).
+        //
+        // ⚠ **AFTER the drain, never before.** `CLOSE` asserts *"I hold no
+        // admitted, unanswered request"*, and sending it with responses still
+        // to come is a false statement — and §4.0 step 3 tells the other end
+        // its outstanding requests were *not admitted*, which would then be a
+        // lie about work this peer is still doing.
+        if let Err(e) = writer.send_close().await {
+            tracing::debug!(
+                remote_peer = %writer_peer_id,
+                error = %e,
+                "writer task: the transport was already gone before CLOSE — a \
+                 truncation this end did not choose"
+            );
         }
     });
 
@@ -952,6 +986,9 @@ pub async fn handle_connection(
         let resp_tx_task = resp_tx.clone();
         let sem_task = dispatch_sem.clone();
         let remote_peer_id_task = remote_peer_id.clone();
+        // Cloned per request because the dispatch is spawned (§4.8's
+        // concurrency invariant): the loop may not hold a borrow across it.
+        let session_task = authenticated_session.clone();
         // §5.4 activity stamp for the accepted-side keepalive loop. Cloned per
         // frame because the dispatch is spawned; `None` when reentry is disabled
         // for this connection, in which case no loop was spawned either.
@@ -1002,10 +1039,11 @@ pub async fn handle_connection(
                 Ok(p) => p,
                 Err(_) => return, // semaphore closed → shutting down
             };
-            let dispatch = dispatch_request(
+            let dispatch = dispatch_request_on_session(
                 &envelope,
                 shared_task.clone(),
                 Some(remote_peer_id_task.as_str()),
+                Some(&session_task),
             );
             // Scoped per request, not per connection: the source belongs to the
             // connection the request arrived on, which is exactly the fact
@@ -1196,46 +1234,23 @@ fn pre_establishment_execute_refusal(envelope: &Envelope, local_pid: &str) -> Op
     )
 }
 
-/// Returns `Some(401 invalid_nonce)` when this frame is a connect-EXECUTE whose
-/// operation is `authenticate`. Call it only where the connection is still
-/// `AwaitingHello`; there, an `authenticate` is definitionally one that arrived
-/// before any nonce was issued.
-///
-/// **The code string was the symptom; dispatch-on-state was the defect.** Both
-/// entry points matched on `conn.state` and never looked at the frame's
-/// operation, so a pre-hello `authenticate` was handed to the *hello* path,
-/// failed there as a non-hello (`connect.rs`, "expected operation hello"), and
-/// exited through `handshake_error_envelope`'s catch-all as **`400
-/// handshake_failed`** — a code that appears nowhere in the spec corpus, so
-/// non-conformant under any reading of §4.7's MUST-emit contract. Renaming the
-/// code at the catch-all would have produced a conformant pair over an incorrect
-/// path, and would have reported "invalid nonce" for a genuinely malformed
-/// `hello` too. So the discrimination happens on the OPERATION, ahead of the
-/// state match, and the catch-all keeps its meaning.
-///
-/// Why 401 and not a 4xx state-conflict: §4.6 step 1 and §4.7 row 6 pin this
-/// input to `401 invalid_nonce`, and §4.7 says outright it is **not** the
-/// out-of-order row. A captured `authenticate` replayed onto a fresh connection
-/// IS this input — the attack the nonce exists to stop — so it is an
-/// authentication failure, not a malformed request. Same status the Hardening
-/// block pins for the same-connection replay, which we already emit from
-/// `dispatch_request`'s RT-6 intercept. Every OTHER out-of-order connect
-/// operation is untouched and still exits through the catch-all.
-fn prehello_authenticate_refusal(envelope: &Envelope) -> Option<Envelope> {
-    let fields = entity_protocol::decode_execute_fields(&envelope.root.data).ok()?;
-    if fields.operation != "authenticate" || !Connection::is_connect_path(&fields.uri) {
-        return None;
-    }
-    Some(
-        build_error_response(
-            &fields.request_id,
-            STATUS_AUTH_FAILED,
-            "invalid_nonce",
-            "authenticate received before a hello nonce was issued on this connection",
-        )
-        .unwrap_or_else(|_| Envelope::new(envelope.root.clone())),
-    )
-}
+// ⛔ **`prehello_authenticate_refusal` IS DELETED `[MUST]` (§4.7 *Retired*,
+// 0.8.3.26).** It answered `401 invalid_nonce` to an `authenticate` arriving
+// before any nonce had been issued — and under §4.1 there is no such frame: the
+// responder sends its first frame immediately after `M2`, so the very first
+// thing it reads is the `authenticate` it is waiting for. The state the helper
+// discriminated no longer exists, and the code it emitted is one a peer MUST
+// NOT emit.
+//
+// ⚠ **Worth one paragraph because it was a GOOD fix and it is still gone.** It
+// existed because both entry points dispatched on `conn.state` and never looked
+// at the frame's operation, so a pre-hello `authenticate` was handed to the
+// hello path and exited as `400 handshake_failed` — a pair in no row of §4.7.
+// The lesson it taught survives the deletion and is the reason
+// `unknown_connect_operation_refusal` and
+// `implemented_connect_operation_other_than` both read the OPERATION ahead of
+// any state match: *dispatch-on-state was the defect; the code string was the
+// symptom.*
 
 /// §4.7's unimplemented-connect-operation row — **501 `unsupported_operation`**.
 ///
@@ -1306,68 +1321,37 @@ fn unknown_connect_operation_refusal(envelope: &Envelope, local_pid: &str) -> Op
     )
 }
 
-/// §4.7's out-of-order row — **409 `connection_sequence_error`** — for the
-/// pre-Established handshake states.
+/// §4.2's *"anything else"* — the name of an **implemented** connect operation
+/// that is not the one this pre-establishment state accepts, or `None`.
 ///
-/// Returns `Some` when this frame is a connect-path EXECUTE naming an operation
-/// the responder DOES implement, arriving in a handshake state that forbids it.
-/// `expected` is the one operation this state accepts.
+/// ⛔ **This returns a NAME, not a refusal envelope, and that is the rule
+/// `[MUST]` (§4.2, 0.8.3.26).** *"Before establishment the responder accepts
+/// only `authenticate` and what is pipelined behind it. **Anything else ends
+/// the session with no frame.**"* There is nothing to build: the caller closes.
 ///
-/// **This is the fold's other half, and nobody routed it.** 0.8.2.4 split the
-/// old out-of-order row in two: the unknown-*name* half became `400
-/// invalid_request` ([`unknown_connect_operation_refusal`], which we landed),
-/// and the state half kept `connection_sequence_error` but its status **moved
-/// 400 → 409**, matching `connection_already_established` in the row directly
-/// above it. The relay we were sent named only the `protocols` item and said
-/// *"rows 1 and 10 as you built them are conformant; nothing you shipped
-/// moves"* — both true, and neither covers this, because we had never shipped
-/// this row at all. It is a §9.1 conformance line ("an operation the responder
-/// implements, arriving in a forbidden state, emits 409
-/// `connection_sequence_error`"), found by recomputing the fold against our own
-/// tree rather than by reading the delta we were handed.
+/// ⛔ **It replaced `out_of_order_connect_operation_refusal`, which emitted
+/// `409 connection_sequence_error` — a code §4.7 now forbids outright** (*"The
+/// session's binding `h` replaces the issued nonce, and before establishment
+/// nothing but `authenticate` is admitted and nothing else is answered.
+/// Implementations MUST NOT emit either."*). That row cost this tree real work
+/// to get right — 0.8.2.4 split the old out-of-order row in two and moved the
+/// status 400 → 409, and we found it by recomputing the fold against our own
+/// tree rather than from the delta we were handed — and `.26` deleted the whole
+/// surface. **Both facts are true at once**, and the second does not retire the
+/// first: the reason we had it right was that we read the fold ourselves.
 ///
-/// **What we emitted instead was a pair in no row of §4.7.** A second `hello`
-/// arriving where `authenticate` was expected is an operation we implement, so
-/// the row-10 helper passes it through by construction; it then reached
-/// `process_authenticate`, failed there as a non-`authenticate`
-/// (`ProtocolError::Invalid`), and exited through `handshake_error_envelope` —
-/// whose status comes from the error (400) and whose code comes from that call
-/// site's default (`authentication_failed`). **`400 authentication_failed`
-/// appears in no row of the table**, and it reads to the caller as "your
-/// credentials failed" when the credentials were never examined. That is the
-/// identical defect shape FM-1 fixed one row over and the one `entity-core-py`
-/// was corrected for at `400 invalid_nonce`: §4.7 obligates the **pair**, so a
-/// right code under a wrong status is non-conformant too.
+/// Membership is `CONNECT_OPERATIONS`, the same single inventory
+/// `unknown_connect_operation_refusal` and `bootstrap_handler` read, so *"an
+/// operation the responder implements"* has one spelling in this tree.
 ///
-/// **Precedence, and each step of it is pinned by a spec sentence rather than
-/// by convenience.** This runs AFTER both existing refusals and the order is
-/// load-bearing, not presentation:
-///
-/// 1. An operation we do not implement is not out of order at all — "it exists
-///    in no state", so [`unknown_connect_operation_refusal`] wins and answers
-///    `400 invalid_request`. Running this helper first would report a
-///    *sequencing* failure for a frame whose defect is its *name*.
-/// 2. A pre-hello `authenticate` IS an implemented operation in a forbidden
-///    state, so it would land here — and §4.7 says outright it is **not** the
-///    out-of-order row, pinning it to `401 invalid_nonce` (§4.2, §4.6 step 1,
-///    row 6). [`prehello_authenticate_refusal`] therefore keeps precedence, and
-///    this helper is never called in `AwaitingHello` with `authenticate`.
-///    That carve-out is the reason `expected` is a parameter instead of this
-///    function deriving the state itself: the two forbidden-in-`AwaitingHello`
-///    operations take different rows, and only one of them is ours.
-///
-/// Post-Established is not this function's surface — `dispatch_request` owns
-/// those two rows (`connection_already_established` for a second `hello`, `401
-/// invalid_nonce` for a replayed `authenticate`) and already emits both.
-///
-/// The membership test is `CONNECT_OPERATIONS`, the same single inventory the
-/// row-10 helper and `bootstrap_handler` read, so "an operation the responder
-/// implements" has exactly one spelling in this tree.
-fn out_of_order_connect_operation_refusal(
+/// `local_pid` is taken rather than assumed for the same reason as the row-2
+/// helper: a connect EXECUTE reaches this in two spellings (§4.3), and testing
+/// with `Connection::is_connect_path` silently misses the fully qualified one.
+fn implemented_connect_operation_other_than(
     envelope: &Envelope,
     local_pid: &str,
     expected: &str,
-) -> Option<Envelope> {
+) -> Option<String> {
     let fields = entity_protocol::decode_execute_fields(&envelope.root.data).ok()?;
     let qualified =
         EntityUri::qualify_path(EntityUri::extract_handler_path(&fields.uri), local_pid);
@@ -1377,36 +1361,7 @@ fn out_of_order_connect_operation_refusal(
     {
         return None;
     }
-    Some(
-        build_error_response(
-            &fields.request_id,
-            STATUS_CONFLICT,
-            "connection_sequence_error",
-            &format!(
-                "connect operation {:?} is not accepted in this connection state; \
-                 expected {:?} (§4.7 out-of-order row)",
-                fields.operation, expected
-            ),
-        )
-        .unwrap_or_else(|_| Envelope::new(envelope.root.clone())),
-    )
-}
-
-pub(crate) fn build_hello_response_envelope(
-    hello_envelope: &Envelope,
-    conn: &mut Connection,
-) -> Result<Envelope, PeerError> {
-    let (our_hello, hello_request_id) = conn
-        .process_hello(hello_envelope)
-        .map_err(PeerError::Protocol)?;
-    tracing::debug!(request_id = %hello_request_id, "received remote hello, building hello response");
-
-    let our_hello_entity = our_hello
-        .to_entity()
-        .map_err(|e| PeerError::ConnectionError(format!("build hello entity: {}", e)))?;
-    let hello_response = build_execute_response(&hello_request_id, 200, our_hello_entity)
-        .map_err(|e| PeerError::ConnectionError(format!("build hello response: {}", e)))?;
-    Ok(hello_response)
+    Some(fields.operation)
 }
 
 /// §6.5 mutual minting: validate an inbound `reentry-grant` and install the
@@ -1735,38 +1690,40 @@ fn handshake_mint_expiry(now_ms: u64, matched: &MatchedPolicy) -> Option<u64> {
         (false, Some(ttl)) => Some(own.min(now_ms.saturating_add(ttl))),
         (false, None) => Some(own),
     };
-    // ⛔ **THE ENTRY'S OWN `expires_at` DOES NOT BOUND THE HANDSHAKE MINT, and
-    // this is a reading we changed after measuring against go.**
+    // ⛔ **THE ENTRY'S OWN `expires_at` CAPS THIS MINT WHILE THE ENTRY IS LIVE,
+    // AND ONLY THEN, AND ONLY WHEN `ttl_ms` SET A LIFETIME TO CAP** (B C-9 as
+    // ruled 2026-10-13; go `-10-13-e` §1, `-10-14-a` §4).
     //
-    // S-15's `configure` bullet reads *"A mint under an entry (`request`, the
-    // handshake, `renew`) refuses an expired or revoked entry as no entry, and
-    // its token's `expires_at` is no later than the entry's"* — one sentence
-    // whose second clause looks attached to the same three sites. We built it
-    // that way and go's `handshake_token_lifetime_is_the_entry_s` went red:
-    // *"a key named by an entry with no `ttl_ms` got a handshake token expiring
-    // after 86399916 ms; want none."*
+    // ⭐ **Two of go's rows contradict each other under any simpler rule, and
+    // only this composition satisfies both.** Each condition below is
+    // load-bearing for one of them, which is why none is defensive:
     //
-    // ⭐ **go's reading is the better-supported one, and S-6 is why.** S-6
-    // specifies this mint's lifetime COMPLETELY: *"A token the handshake or
-    // `renew` mints under a policy entry — `default` included — carries that
-    // entry's `ttl_ms` (landed §5.6's rules, `0` included); **absent, no
-    // `expires_at`**."* A complete rule for the handshake leaves S-15's clause
-    // governing `request`, where §6.2's own MIN-of-every-defined-ceiling
-    // construction already lives — and that is where we keep it
-    // (`clamp_mint_expiry`'s fourth argument).
+    // | row | the entry | wants |
+    // |---|---|---|
+    // | `handshake_token_lifetime_is_the_entry_s` | named, **no `ttl_ms`**, `expires_at` ≈ now + 24 h (configured by an ordinary connection grant) | **no `expires_at` at all** |
+    // | `c9_dead_entry_keeps_ttl_not_expiry`, its positive control | named, `ttl_ms` 1 h, `expires_at` = now + 3 min (configured under a short-lived token) | expires **≤ now + 3 min** |
+    // | the same row, once the configurer is revoked | the same entry, now **dead** | expires at **now + 1 h** — C-9: *"it does not make the token expire on arrival"* |
     //
-    // ⚠ **The two readings are observably different and neither is a typo**:
-    // go's `configure` stamps the entry's `expires_at` from the configuring
-    // token exactly as ours does, so at both seats an entry written over the
-    // wire has one — and only one seat let it shorten a handshake token.
-    // **Routed to arch**: if S-15's clause is meant to reach the handshake, S-6
-    // needs the exception, because as written S-6 is exhaustive.
+    // So `None` stays `None` (S-6 is exhaustive there, and an absolute instant
+    // must not manufacture a lifetime the entry declined to set); `Some` takes
+    // the lesser of the two; and a dead entry's instant is in the **past**, so
+    // capping by it would hand back a token that is born expired.
     //
-    // ⚠ **A peer that gets this wrong hands out tokens that die early, and the
-    // counterparty sees a renewal storm rather than a refusal** — which is why
-    // it is worth a ruling instead of a shrug.
-    let _ = matched.expires_at;
-    from_ttl
+    // ⚠ **This replaces a deliberate, filed departure, and the departure was
+    // half right.** The previous reading was *"the entry's `expires_at` never
+    // bounds the handshake mint"* — taken because S-6 specifies this mint's
+    // lifetime completely and go's first row went red the other way. It was
+    // right about that row and wrong about the second. **The discriminator is
+    // not WHICH SITE but WHETHER `ttl_ms` SET A LIFETIME TO BOUND**, which
+    // neither seat guessed: both of us reached for a site-shaped rule for a
+    // condition-shaped one. Routed to arch at the time; C-9 is the answer.
+    match (from_ttl, matched.live) {
+        (Some(t), true) => Some(match matched.expires_at {
+            Some(entry_exp) => t.min(entry_exp),
+            None => t,
+        }),
+        (other, _) => other,
+    }
 }
 
 /// The **advertised served-scope** this peer filters its §4.4 assembly
@@ -1851,6 +1808,48 @@ fn advertised_served_scope(shared: &Arc<PeerShared>) -> Vec<entity_capability::G
         .collect()
 }
 
+/// ⭐ **What an established session knows about its authenticated peer** —
+/// §4.2a's *"the session already carries both peers' authenticated
+/// identities"*, made a value.
+///
+/// ⛔ **This exists because `connect:renew` carries no `author` and no
+/// `capability`** (§4.4, §4.2a). `authenticate` can read its caller's identity
+/// out of the frame it just verified; `renew` has no such frame, and the only
+/// honest source is the session. Passing these four as a struct rather than
+/// reaching for `ctx` or a frame field is what makes that unmistakable at the
+/// call site — and `AGENTS.md`'s §6.8 rule is the same shape one level up:
+/// *reading the propagated value as an authority is the defect the rule
+/// prevents.*
+#[derive(Debug, Clone)]
+pub(crate) struct AuthenticatedSession {
+    /// The authenticated remote `peer_id`.
+    pub(crate) remote_peer_id: entity_crypto::PeerId,
+    /// The remote's **authored** identity `content_hash` — the `signature.signer`
+    /// verified at `authenticate`, never a re-derivation (§1.8, §4.5a item 4).
+    pub(crate) remote_identity_hash: entity_hash::Hash,
+    /// The remote's public key, as presented. Recorded on the session entity.
+    pub(crate) remote_public_key: Option<Vec<u8>>,
+    /// The connection's negotiated active `content_hash_format` (§4.5a).
+    pub(crate) active_hash_format: u8,
+}
+
+impl AuthenticatedSession {
+    /// Read it off a connection that has completed `authenticate`.
+    ///
+    /// `None` before establishment — which is not a degraded mode but the
+    /// §4.2 rule: *"Before establishment the responder accepts only
+    /// `authenticate` and what is pipelined behind it. Anything else ends the
+    /// session with no frame."*
+    pub(crate) fn of(conn: &Connection) -> Option<Self> {
+        Some(AuthenticatedSession {
+            remote_peer_id: conn.remote_peer_id.clone()?,
+            remote_identity_hash: conn.remote_identity_hash?,
+            remote_public_key: conn.remote_public_key.clone(),
+            active_hash_format: conn.active_hash_format,
+        })
+    }
+}
+
 /// Build the authenticate-response envelope for a received authenticate
 /// EXECUTE.
 ///
@@ -1875,12 +1874,64 @@ pub(crate) fn build_authenticate_response_envelope(
 
     tracing::info!("authenticated remote peer: {}", remote_peer_id);
 
+    // `process_authenticate` has just set every field this reads, so the
+    // `ok_or` is total-function hygiene rather than a permissive fallback.
+    let session = AuthenticatedSession::of(conn).ok_or_else(|| {
+        PeerError::ConnectionError(
+            "process_authenticate returned Ok without setting the session identity".into(),
+        )
+    })?;
+    build_connection_grant_response(&auth_request_id, &session, shared)
+}
+
+/// ⭐ **What the `authenticate` exchange delivers — the one body, shared with
+/// `connect:renew`** (§4.4, `0.8.3.26`).
+///
+/// §4.4 does not describe `renew`'s result, it *identifies* it: *"It returns
+/// what the `authenticate` exchange would deliver now."* So this is one
+/// function with two callers rather than two functions that agree, and the
+/// difference between them is only **who proved what**:
+///
+/// - `authenticate` runs §4.6 steps 1–3 first and then calls this;
+/// - `renew` calls it alone, *"on an established session only, with no `author`
+///   and no `capability` — it is the session's own operation"* (§4.2a). The
+///   session already carries both peers' authenticated identities, which is
+///   precisely the exemption §4.2 exists to provide.
+///
+/// ⛔ **"Would deliver NOW" is the whole of why `renew` exists, and it falls
+/// out of sharing this body rather than being implemented.** §4.2: *"The
+/// authenticate exchange delivers the granter's current grant for that identity
+/// **under its current policy**."* Every freshness rule this function already
+/// obeys — `now_ms` from `F` and never the raw wall clock, the three R3a reuse
+/// guards, `lifetime_agrees` against what policy gives *now* — is therefore
+/// `renew`'s semantics too. A second implementation would have had to restate
+/// all of them, and the one it forgot would be the defect: an operator
+/// narrowing a policy entry's `ttl_ms` and a holder calling `renew` would get
+/// the old lifetime back.
+///
+/// `remote_peer_id` and `conn.remote_identity_hash` are the authenticated
+/// identity — read from the connection, never from the calling frame, because
+/// `renew` carries no `author` to read one from.
+pub(crate) fn build_connection_grant_response(
+    request_id: &str,
+    session: &AuthenticatedSession,
+    shared: &Arc<PeerShared>,
+) -> Result<Envelope, PeerError> {
+    let auth_request_id = request_id.to_string();
+    let AuthenticatedSession {
+        remote_peer_id,
+        remote_identity_hash,
+        remote_public_key,
+        active_hash_format,
+    } = session;
+    let remote_peer_id = remote_peer_id.clone();
+
     // §4.5a item 1a: the local identity is authored at the ECFv1-SHA-256 floor
     // whatever the active format — the one exception to item 1's
     // author-under-the-active-format rule. The granter reference we mint is
     // therefore the same bytes the remote derives from our peer-id, on this
     // connection and every other.
-    let active_format = conn.active_hash_format;
+    let active_format = *active_hash_format;
     let local_identity = shared
         .keypair
         .peer_entity()
@@ -1894,9 +1945,7 @@ pub(crate) fn build_authenticate_response_envelope(
     // connection (the precise §1.8 violation v7.69 names). Under §4.5a the
     // active format is one value for the connection, so the authored remote
     // identity is already in `active_format`.
-    let grantee_hash = conn
-        .remote_identity_hash
-        .ok_or_else(|| PeerError::ConnectionError("remote identity hash not captured".into()))?;
+    let grantee_hash = *remote_identity_hash;
 
     // ⛔ **S-9's `401 peer_revoked` gate at `authenticate` is DELETED** —
     // revision 12 withdrew S-9 entirely. Revision 14's §1.12 puts it in the
@@ -2129,7 +2178,7 @@ pub(crate) fn build_authenticate_response_envelope(
             None => crate::session_entity::PeerSession::new_minted(
                 remote_peer_id.to_string(),
                 grantee_hash,
-                conn.remote_public_key.as_ref().map(|pk| pk.to_vec()),
+                remote_public_key.clone(),
                 minted_ref,
                 now_ms,
                 None,
@@ -2289,67 +2338,53 @@ pub(crate) async fn dispatch_session_envelope(
     {
         return refusal;
     }
-    let result = match conn.state {
-        // FM-1: the operation is discriminated ahead of the state match — see
-        // `prehello_authenticate_refusal`. The TCP path does the same thing at
-        // the same point in its own handshake.
-        // The §4.7 out-of-order row (409) is checked per-arm rather than
-        // hoisted like row 10, because "forbidden" is exactly what the state
-        // decides — the expected operation IS the arm. In `AwaitingHello` the
-        // row-6 carve-out keeps precedence over it, same order as the TCP path.
+    match conn.state {
+        // ⛔ **The `http` binding has NO §4.0 story, and this arm is a FENCE
+        // rather than a flow `[MUST]` (§4.0, 0.8.3.26).** §4.0 requires *"an
+        // ordered, reliable byte stream"* and names `EXTENSION-NETWORK` as the
+        // definition of each binding *"including `http`"* — and
+        // EXTENSION-NETWORK §6.5.2's `http` conventions say how a **session
+        // identity** threads across stateless POSTs and nothing about how the
+        // two flights do. There is no `h` to bind a proof to, so `authenticate`
+        // cannot be built or verified on this transport at all.
         //
-        // CE-1 (§4.2 rule 3 / §5.2a) is checked PER-ARM and deliberately NOT
-        // hoisted beside row 10, even though that would be tidier: its subject
-        // is "arriving before the handshake completes", so hoisting it above
-        // this match would refuse every legitimate authenticated EXECUTE on an
-        // `Established` connection with a 401. The two pre-`Established` arms
-        // are its whole surface; `Established` hands the frame to
-        // `dispatch_request`, which runs the §1.4 gate and real verification.
-        ConnectionState::AwaitingHello => {
-            match pre_establishment_execute_refusal(envelope, shared.keypair.peer_id().as_str()) {
-                Some(refusal) => return refusal,
-                None => match prehello_authenticate_refusal(envelope) {
-                    Some(refusal) => return refusal,
-                    None => match out_of_order_connect_operation_refusal(
-                        envelope,
-                        shared.keypair.peer_id().as_str(),
-                        "hello",
-                    ) {
-                        Some(refusal) => return refusal,
-                        None => build_hello_response_envelope(envelope, conn),
-                    },
-                },
-            }
-        }
-        ConnectionState::AwaitingAuthenticate => {
-            match pre_establishment_execute_refusal(envelope, shared.keypair.peer_id().as_str()) {
-                Some(refusal) => return refusal,
-                None => match out_of_order_connect_operation_refusal(
-                    envelope,
-                    shared.keypair.peer_id().as_str(),
-                    "authenticate",
-                ) {
-                    Some(refusal) => return refusal,
-                    None => build_authenticate_response_envelope(envelope, conn, &shared),
-                },
-            }
+        // ⚠ **Fenced, not invented.** `AGENTS.md`: *"No protocol design. No new
+        // primitives, wire messages … Log ambiguities and route upstream — don't
+        // invent a mechanism."* Carrying flight 1 in the first POST body is the
+        // obvious design and it would be **our** design on a cross-impl
+        // surface. `A-R14-2` in `docs/SPEC-AMBIGUITIES.md` is the ask; until it
+        // is ruled this transport refuses its handshake instead of completing a
+        // pre-`.26` one, because a plaintext handshake that still works is the
+        // *"protection that can be negotiated off"* §4.0 deletes.
+        //
+        // ⚠ EXTENSION-NETWORK is itself still pre-`.26` here — §6.5.2's profile
+        // carries `nonce_required: bool` and glosses it *"true for a live
+        // session (§4.0)"* — so the companion names a mechanism core retired.
+        // That is part of the same ask.
+        ConnectionState::AwaitingHello | ConnectionState::AwaitingAuthenticate => {
+            build_error_response(
+                &request_id,
+                STATUS_NOT_SUPPORTED,
+                "unsupported_operation",
+                "this peer's `http` binding cannot run the §4.0 session exchange: §4.0 \
+                 requires an ordered reliable byte stream and EXTENSION-NETWORK §6.5.2 \
+                 does not define how the flights cross stateless POSTs (A-R14-2). Dial \
+                 over tcp, websocket or a reliable ordered data channel.",
+            )
+            .unwrap_or_else(|_| Envelope::new(envelope.root.clone()))
         }
         ConnectionState::Established => {
             let session_peer_id = conn.remote_peer_id.as_ref().map(|p| p.as_str().to_string());
-            return dispatch_request(envelope, shared, session_peer_id.as_deref()).await;
-        }
-    };
-    match result {
-        Ok(env) => env,
-        Err(e) => {
-            tracing::warn!(request_id = %request_id, error = %e, "handshake step failed");
-            // v7.66 §4.4 surface 6: shared with the TCP path
-            // (`accept_connection`); inner ProtocolError variants
-            // (unsupported_key_type, unsupported_content_hash_format)
-            // surface via their dedicated registry codes.
-            let _ = request_id; // moved into handshake_error_envelope via inbound
-                                // 0.8.2.5: `invalid_request`, not `handshake_failed`.
-            handshake_error_envelope(envelope, &e, "invalid_request")
+            // §4.2a — the session's own identity, so `connect:renew` has one to
+            // read. Built here because this is where the session state lives.
+            let session = AuthenticatedSession::of(conn);
+            return dispatch_request_on_session(
+                envelope,
+                shared,
+                session_peer_id.as_deref(),
+                session.as_ref(),
+            )
+            .await;
         }
     }
 }
@@ -2412,10 +2447,28 @@ fn verification_error_response(
         .unwrap_or_else(|_| Envelope::new(envelope.root.clone()))
 }
 
-pub(crate) async fn dispatch_request(
+/// Dispatch one post-established EXECUTE, with what the session knows about
+/// its authenticated peer.
+///
+/// ⛔ **The `session` parameter exists for exactly one operation:
+/// `connect:renew`**
+/// (§4.4). Every other post-established dispatch reads its caller's identity
+/// out of the frame it verified; `renew` *"carries no `author` and no
+/// `capability` — it is the session's own operation"* (§4.2a), so the session
+/// is the only place its identity can come from.
+///
+/// ⚠ **`None` is not a degraded mode and is not served a `renew`.** It means
+/// the caller had no session identity to give — a synthetic in-process
+/// dispatch — and `renew` then answers `500 internal_error` rather than
+/// §3.3's `501`: we **do** implement the operation, so claiming otherwise
+/// would be a false statement to a caller about this peer's contract, and §4.7
+/// pins `unsupported_operation` to *"an operation name the responder does not
+/// implement"*.
+pub(crate) async fn dispatch_request_on_session(
     envelope: &Envelope,
     shared: Arc<PeerShared>,
     session_peer_id: Option<&str>,
+    session: Option<&AuthenticatedSession>,
 ) -> Envelope {
     // Extract request_id for error responses
     let request_id = extract_request_id(envelope).unwrap_or_else(|| "unknown".to_string());
@@ -2443,21 +2496,37 @@ pub(crate) async fn dispatch_request(
         }
     }
 
-    // RT-6 (§4.6, bucket-B): the issued handshake nonce is single-use. A
-    // same-connection `authenticate` replay MUST be rejected `401
-    // invalid_nonce`. `dispatch_request` only ever runs post-Established (the
-    // pre-Established hello/authenticate exchange in `handle_connection` /
-    // `dispatch_session_envelope` never reaches here), so ANY envelope
-    // arriving here targeting the connect handler's `authenticate` operation
-    // is definitionally a replay — reject it before generic verification,
-    // not after. This MUST run pre-verification: the oracle's replay resends
-    // the bare connect-EXECUTE shape (`uri`/`operation`/`request_id` only, no
-    // `author`/`capability` — the same shape `build_connect_execute` used for
-    // the original pre-Established authenticate), which `verify_request_with_ctx`
-    // would otherwise reject first with `401 authentication_failed` (missing
-    // author) — silently masking the replay as a generic auth failure and
-    // never reaching a post-verification special case (confirmed on the wire
-    // by `entity-core-go` `docs/validation/reports/`
+    // RT-6 (§4.6, bucket-B): a second `authenticate` on an established session.
+    // `dispatch_request` only ever runs post-Established (the pre-Established
+    // `authenticate` in `handle_connection` never reaches here), so ANY
+    // envelope arriving here targeting the connect handler's `authenticate`
+    // operation is definitionally a second one — reject it before generic
+    // verification, not after.
+    //
+    // ⛔ **The CODE changed and the reason is the retirement `[MUST]` (§4.2,
+    // §4.7 *Retired*, 0.8.3.26).** This answered `401 invalid_nonce` —
+    // *"handshake nonce already consumed on this connection"* — and both halves
+    // are now wrong: the nonce does not exist, and `invalid_nonce` is a code a
+    // peer MUST NOT emit. §4.2 names the replacement in terms: *"A second
+    // `authenticate` is **409 `connection_already_established`**"* — which is
+    // the arm directly below, so the two operations now share one answer.
+    //
+    // ⚠ **This site was the LAST live emission of a retired code and it was
+    // reached by the vocabulary gate, not by the handshake rewrite.** The flow
+    // inversion took out `prehello_authenticate_refusal`, the state arm in
+    // `process_authenticate` and `out_of_order_connect_operation_refusal`;
+    // `status_code_vocabulary.rs` is what reported that `connection_sequence_error`
+    // was gone and `invalid_nonce` was *not*, on a tree where every handshake
+    // test was green. A code-hygiene gate is the only instrument that sees a
+    // refusal path nobody re-read.
+    //
+    // This MUST run pre-verification: the oracle's replay resends the bare
+    // connect-EXECUTE shape (`uri`/`operation`/`request_id` only, no
+    // `author`/`capability`), which `verify_request_with_ctx` would otherwise
+    // reject first with `401 authentication_failed` (missing author) — silently
+    // masking it as a generic auth failure and never reaching a
+    // post-verification special case (confirmed on the wire by
+    // `entity-core-go` `docs/validation/reports/`
     // `2026-07-27-0.8.1-bucketB-revalidation-after-sibling-fixes.md`; a
     // same-side test using a fully-authenticated EXECUTE didn't catch this
     // because it never exercises the bare-shape path). `decode_execute_fields`
@@ -2475,9 +2544,10 @@ pub(crate) async fn dispatch_request(
                 "authenticate" => {
                     return build_error_response(
                         &fields.request_id,
-                        STATUS_AUTH_FAILED,
-                        "invalid_nonce",
-                        "handshake nonce already consumed on this connection",
+                        STATUS_CONFLICT,
+                        "connection_already_established",
+                        "a second `authenticate` on an established session is a state \
+                         conflict (§4.2; §4.7 retires `invalid_nonce`, 0.8.3.26)",
                     )
                     .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
                 }
@@ -2560,6 +2630,75 @@ pub(crate) async fn dispatch_request(
                     }
                     return match fields.operation.as_str() {
                         "ping" => build_pong_response(envelope, &fields.request_id),
+                        // ⭐ **`connect:renew` — §4.4 (`0.8.3.26`).** *"On an
+                        // established session only, with no `author` and no
+                        // `capability` — it is the session's own operation
+                        // (§4.2a). It returns what the `authenticate` exchange
+                        // would deliver now."*
+                        //
+                        // ⚠ **"On an established session only" is satisfied by
+                        // the CALL SITE, not by a check here**, and that is
+                        // worth stating because the check a reader looks for is
+                        // absent: `dispatch_request` runs exclusively
+                        // post-`Established` on every transport (the same
+                        // property the two §4.7 arms above rely on), and §4.2
+                        // ends the session with no frame for anything but
+                        // `authenticate` before it. There is no state for a
+                        // pre-established `renew` to be refused *in*.
+                        //
+                        // It delivers **what policy gives now** by sharing
+                        // `authenticate`'s body rather than restating it —
+                        // `now_ms` from `F`, the three R3a reuse guards and
+                        // `lifetime_agrees` all come along. See
+                        // `build_connection_grant_response`.
+                        //
+                        // §4.10(h): it *"counts against"* the per-session
+                        // budget, which is the same accounting every inbound
+                        // EXECUTE on this session already passes through — a
+                        // `renew` arrives as an ordinary admitted EXECUTE and
+                        // is admitted by the same path.
+                        "renew" => match session {
+                            Some(s) => {
+                                // The response must answer THIS request, so the
+                                // request_id is the caller's, not a minted one.
+                                match build_connection_grant_response(
+                                    &fields.request_id,
+                                    s,
+                                    &shared,
+                                ) {
+                                    Ok(env) => env,
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            request_id = %fields.request_id,
+                                            error = %e,
+                                            "connect:renew could not assemble the grant"
+                                        );
+                                        build_error_response(
+                                            &fields.request_id,
+                                            STATUS_INTERNAL_ERROR,
+                                            "internal_error",
+                                            &format!("connect:renew: {e}"),
+                                        )
+                                        .unwrap_or_else(|_| Envelope::new(envelope.root.clone()))
+                                    }
+                                }
+                            }
+                            // ⛔ **NOT `501`.** We implement `renew` and
+                            // advertise it; `unsupported_operation` is pinned by
+                            // §4.7 to *"an operation name the responder does not
+                            // implement"*, so emitting it here would tell the
+                            // caller a false thing about this peer's contract.
+                            // Reaching this arm means a dispatch was plumbed
+                            // without its session identity, which is our bug.
+                            None => build_error_response(
+                                &fields.request_id,
+                                STATUS_INTERNAL_ERROR,
+                                "internal_error",
+                                "connect:renew needs this session's authenticated identity \
+                                 (§4.2a) and this dispatch carried none",
+                            )
+                            .unwrap_or_else(|_| Envelope::new(envelope.root.clone())),
+                        },
                         other => build_error_response(
                             &fields.request_id,
                             STATUS_NOT_SUPPORTED,
@@ -3467,6 +3606,16 @@ pub(crate) async fn dispatch_request(
         DispatchCeiling::Handler(handler_grant.clone().map(Box::new)),
     );
 
+    // The `deliver_to` branch below builds a second `execute_fn` for the
+    // delivery, and needs these two after the context builder has consumed
+    // them. Cloned only when a `deliver_to` is actually present, so the
+    // synchronous path pays nothing.
+    let (delivery_attribution, delivery_included) = if has_deliver_to {
+        (Some(verified.capability.clone()), included.clone())
+    } else {
+        (None, HashMap::new())
+    };
+
     let mut builder = HandlerContext::builder(envelope.root.clone(), params)
         // §6.8 row 1's PRINCIPAL and the attribution field are the same value
         // on exactly this one dispatch kind, and different values on the other
@@ -3730,18 +3879,11 @@ pub(crate) async fn dispatch_request(
             "async delivery: returning 202, processing in background"
         );
 
-        // Row 2 of the back-direction-authority taxonomy (PROPOSAL-SYMMETRIC-
-        // REENTRY-MUTUAL-MINTING §3, arch ruling 2026-08-05): the delivery we
-        // are about to make back to the caller is authorized by the caller's own
-        // `deliver_token` — granter = the caller (it owns the inbox), grantee =
-        // us — and by nothing else. Capture it, with the entities its chain
-        // needs (its signature, and the granter identity), so the delivery
-        // dispatch can author under it instead of falling through to whatever
-        // connection authority happens to exist. `default_connection_grants`
-        // never covered `system/inbox receive`, so the fall-through could not
-        // have been right; and on a §6.11(b) return path there may be no
-        // connection grant at all. `entity-core-go` found and fixed the same
-        // shape in `deliverToInbox`.
+        // ⛔ **The delivery back to the caller is authorized by the caller's own
+        // `deliver_token` and by nothing else** — granter = the caller (it owns
+        // the inbox), grantee = us (INBOX §4.1; arch ruling 2026-10-13 §2 row 1).
+        // Capture the token with the entities its chain needs (its signature and
+        // the granter identity) so the delivery dispatch can author under it.
         let delivery_auth: Option<(entity_entity::Entity, HashMap<entity_hash::Hash, _>)> =
             envelope
                 .included
@@ -3766,6 +3908,40 @@ pub(crate) async fn dispatch_request(
                     (token, bundle)
                 });
 
+        // ⛔ **The delivery dispatch's §5.2 ceiling is the `deliver_token`, NOT
+        // the serving handler's grant.** `deliver_to` rides on an ordinary
+        // EXECUTE, so *any* handler can be the deliverer — and since revision 14
+        // deleted the default self-grant, `system/tree` (which declares nothing)
+        // holds no grant at all. Routing the delivery through the serving
+        // handler's `execute_fn` therefore hit `DispatchCeiling::Handler(None)`
+        // and refused `capability_denied` after the 202 had already been
+        // answered: go's `convergence.async_delivered_A`. The token is the
+        // tighter and correct ceiling — it covers `system/inbox receive` at
+        // exactly this `deliver_to` URI and nothing else — so this is not a
+        // widening. A token that does not decode falls back to the serving
+        // handler's `execute_fn`, which denies; it never widens.
+        let delivery_execute_fn = match delivery_auth.as_ref().and_then(|(token, bundle)| {
+            entity_capability::CapabilityToken::from_entity(token)
+                .ok()
+                .map(|parsed| (parsed, bundle))
+        }) {
+            Some((token, bundle)) => {
+                let mut chain = delivery_included;
+                chain.extend(bundle.iter().map(|(h, e)| (*h, e.clone())));
+                make_execute_fn(
+                    shared.clone(),
+                    Some(verified.author_hash),
+                    chain,
+                    // A finished result's delivery is its own dispatch: §5.9's
+                    // TTL is not decremented across it.
+                    None,
+                    delivery_attribution,
+                    DispatchCeiling::Handler(Some(Box::new(token))),
+                )
+            }
+            None => execute_fn.clone(),
+        };
+
         // Spawn async processing task
         let request_id_owned = verified.request_id.clone();
         let handler_name = resolved_handler_name(&resolved).to_string();
@@ -3775,6 +3951,7 @@ pub(crate) async fn dispatch_request(
                 ctx,
                 &deliver_to,
                 &execute_fn,
+                &delivery_execute_fn,
                 &request_id_owned,
                 &handler_name,
                 shared_for_delivery,
@@ -4038,15 +4215,24 @@ fn fire_wire_hooks(
 /// Per INBOX spec §4.1 and §4.5.
 /// If deliver_to targets a remote peer, uses outbound connection to deliver.
 /// `delivery_auth` is the caller's `deliver_token` and the entities its chain
-/// needs (signature + granter identity) — taxonomy row 2, the authority for the
-/// delivery leg. `None` only if the token vanished between validation and here,
-/// in which case the dispatch falls back to connection authority and will fail
-/// closed at the far side, which is the correct outcome.
+/// needs (signature + granter identity) — the authority for the delivery leg.
+///
+/// ⛔ **`execute_fn` and `delivery_execute_fn` are two authorities and must stay
+/// two parameters.** `execute_fn` runs the originating handler, with that
+/// handler's own grant as its ceiling; `delivery_execute_fn` routes the *result*
+/// to the inbox, with the caller's `deliver_token` as its ceiling (INBOX §4.1;
+/// arch 2026-10-13 §2). One `execute_fn` for both is what made go's
+/// `convergence.async_delivered_A` red once `system/tree`'s grant went empty.
+///
+/// `delivery_auth` is `None` only for a D1 handler-initiated `deliver_to`, which
+/// carries no token; there the two parameters are the same fn and the deputy's
+/// own grant is the ceiling for both halves.
 #[allow(clippy::too_many_arguments)]
 async fn process_async_delivery(
     ctx: HandlerContext,
     deliver_to: &DeliverySpec,
     execute_fn: &ExecuteFn,
+    delivery_execute_fn: &ExecuteFn,
     original_request_id: &str,
     handler_name: &str,
     shared: std::sync::Arc<PeerShared>,
@@ -4282,13 +4468,33 @@ async fn process_async_delivery(
             }
         }
     } else {
-        // Local delivery: dispatch through internal execute_fn
+        // Local delivery: dispatch through `delivery_execute_fn`, whose ceiling
+        // is the caller's `deliver_token` — the same authority the remote branch
+        // above presents on the wire. Reading the serving handler's grant here
+        // asks the wrong principal: it makes a delivery to *the caller's* inbox
+        // depend on what the *serving* handler may reach.
+        //
+        // `capability` carries the token as §6.8 row 1's standing principal, and
+        // `included` carries its chain, so a row-1 check on this path resolves
+        // the same material the wire delivered. A D1 handler-initiated
+        // `deliver_to` carries no token: both are absent and the dispatch is
+        // unchanged.
+        let (principal, chain) = match delivery_auth {
+            Some((token, bundle)) => {
+                let mut chain: Vec<entity_entity::Entity> = bundle.into_values().collect();
+                chain.push(token.clone());
+                (Some(token), chain)
+            }
+            None => (None, Vec::new()),
+        };
         let opts = ExecuteOptions {
             resource: Some(entity_capability::ResourceTarget {
                 targets: vec![deliver_to.uri.clone()],
                 exclude: vec![],
             }),
             request_id: Some(format!("dlv-{}", original_request_id)),
+            capability: principal,
+            included: chain,
             ..Default::default()
         };
 
@@ -4299,7 +4505,7 @@ async fn process_async_delivery(
             "async delivery: local delivery to inbox"
         );
 
-        match execute_fn(
+        match delivery_execute_fn(
             "system/inbox".to_string(),
             deliver_to.operation.clone(),
             delivery_entity,
@@ -4676,11 +4882,24 @@ pub(crate) enum GrantRefusal {
 }
 
 impl GrantRefusal {
+    /// ⛔ **ALL THREE ARE `permission_denied`** — revision 15 ruling 2 /
+    /// keystone F99 (landed core §6.8; go `-10-13-a` §2 row 2).
+    ///
+    /// §6.6 item 2 splits the two 403 codes by **whose authority failed**, and
+    /// every arm here is the *executing handler's own* grant — so the parent's
+    /// own code is the wrong half of that split, however accurately it describes
+    /// what went wrong. go's row says it in the refusal text: *"the handler
+    /// outlives the token that authorized it."*
+    ///
+    /// ⚠ **This reverses `b3a8b45`, which split them FOR K-38, and the reversal
+    /// is narrow — do not re-collapse the other site.** F99's wording as go
+    /// relays it: *"the parent-link codes still apply when the **caller's**
+    /// presented chain fails (§5.2 steps 4–5)."* That is a different function.
+    /// The variants stay distinct because the **message** is operator-facing and
+    /// may say which half refused; only the code is one value.
     pub(crate) fn code(self) -> &'static str {
         match self {
-            Self::Structural => "permission_denied",
-            Self::ParentRevoked => "capability_revoked",
-            Self::ParentExpired => "capability_expired",
+            Self::Structural | Self::ParentRevoked | Self::ParentExpired => "permission_denied",
         }
     }
 }
@@ -6221,6 +6440,12 @@ pub fn make_execute_fn(
                             ctx,
                             &dt,
                             &delivery_execute_fn,
+                            // Same fn for both: a D1 handler-initiated
+                            // `deliver_to` carries no `deliver_token`, so there
+                            // is no second authority to route the delivery on —
+                            // the deputy's own grant is the ceiling for both
+                            // halves, which is what D1 says.
+                            &delivery_execute_fn,
                             &request_id_for_delivery,
                             &log_name_for_delivery,
                             shared_for_delivery,
@@ -6901,10 +7126,21 @@ pub(crate) struct MatchedPolicy {
     pub(crate) ttl_ms: Option<u64>,
     /// ⛔ **S-15: the entry's own `expires_at`** — *"its token's `expires_at` is
     /// no later than the entry's"*. A fourth ceiling beside `ttl_ms`, and an
-    /// absolute instant rather than a duration.
+    /// absolute instant rather than a duration. **Bounds the mint only while
+    /// `live`** — see [`handshake_mint_expiry`].
     pub(crate) expires_at: Option<u64>,
     /// `true` for the hex or Base58 form — an entry that names this key.
     pub(crate) exact: bool,
+    /// ⛔ **B C-9 / revision 15 ruling 1 (F98): a DEAD entry still MATCHES.**
+    /// Expired, or its `parent` expired or revoked. It contributes no grants and
+    /// its `expires_at` stops bounding the mint, but it is still an entry — so
+    /// it **suppresses `default`** and its `ttl_ms` still sets the lifetime.
+    ///
+    /// ⚠ **`false` is not the same as no entry, and that is the whole rule.**
+    /// This used to be `return None`, which fell through to `default` — a
+    /// revoked entry widened the token to whatever the peer-wide fallback
+    /// grants, which is the opposite of what revoking it was for.
+    pub(crate) live: bool,
 }
 
 fn lookup_capability_policy(
@@ -6963,6 +7199,10 @@ fn decode_policy_grants_at(shared: &Arc<PeerShared>, path: &str) -> Option<Match
     let mut ttl_ms = None;
     let mut expires_at: Option<u64> = None;
     let mut parent: Option<entity_hash::Hash> = None;
+    // B C-9: set `false` by either liveness test below. **Both must run** — an
+    // entry can be expired *and* parent-revoked, and the flag is the same
+    // either way, so neither test short-circuits the other.
+    let mut live = true;
     for (k, v) in map {
         match k.as_text() {
             Some("grants") => {
@@ -7017,9 +7257,10 @@ fn decode_policy_grants_at(shared: &Arc<PeerShared>, path: &str) -> Option<Match
         {
             tracing::debug!(
                 path = %path,
-                "handshake: policy entry is past its own `expires_at` — no entry (S-15)"
+                "handshake: policy entry is past its own `expires_at` — it still \
+                 MATCHES and grants nothing (B C-9 / revision 15 ruling 1)"
             );
-            return None;
+            live = false;
         }
     }
     if let Some(p) = parent {
@@ -7032,18 +7273,24 @@ fn decode_policy_grants_at(shared: &Arc<PeerShared>, path: &str) -> Option<Match
             tracing::debug!(
                 path = %path,
                 parent = %p,
-                "handshake: policy entry's `parent` is revoked or unresolvable — no entry \
-                 (S-15 rule 3)"
+                "handshake: policy entry's `parent` is revoked or unresolvable — it \
+                 still MATCHES and grants nothing (B C-9 / revision 15 ruling 1; \
+                 S-15 rule 3)"
             );
-            return None;
+            live = false;
         }
     }
 
+    // ⛔ **A dead entry's grants are DROPPED, not returned and filtered
+    // downstream.** The caller unions `matched.grants` into the floor without
+    // re-checking liveness, so emptying here is what makes *"its grants
+    // contribute nothing"* true at the only place that can see the flag.
     Some(MatchedPolicy {
-        grants: grants?,
+        grants: if live { grants? } else { Vec::new() },
         ttl_ms,
         expires_at,
         exact: true,
+        live,
     })
 }
 
@@ -7609,6 +7856,529 @@ mod pre_establishment_ladder_tests {
             Some((400, "invalid_request")),
             "a foreign-qualified connect URI is refused as an address, not served as our \
              own connect surface. Got {got:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod revision_15_and_b_c9_tests {
+    use super::*;
+
+    fn entry(
+        ttl_ms: Option<u64>,
+        expires_at: Option<u64>,
+        exact: bool,
+        live: bool,
+    ) -> MatchedPolicy {
+        MatchedPolicy {
+            grants: Vec::new(),
+            ttl_ms,
+            expires_at,
+            exact,
+            live,
+        }
+    }
+
+    /// ⛔ **Revision 15 ruling 2 / keystone F99: the executing handler's own
+    /// grant refuses `permission_denied`, whatever failed about it.**
+    ///
+    /// go's row: *"after the registering token was revoked the handler answered
+    /// 403/`capability_revoked`, want 403 `permission_denied` (§6.8: the
+    /// handler's own grant failed)."* ⚠ **Nothing in this tree went red when
+    /// that code was wrong** — `GrantRefusal::code` had no test at all, and the
+    /// split it carried was deliberate (`b3a8b45`, for K-38), so a reader could
+    /// not tell the intended value from the stale one. This is that test.
+    #[test]
+    fn a_handler_grant_refusal_is_permission_denied_whichever_half_failed() {
+        for refusal in [
+            GrantRefusal::Structural,
+            GrantRefusal::ParentRevoked,
+            GrantRefusal::ParentExpired,
+        ] {
+            assert_eq!(
+                refusal.code(),
+                "permission_denied",
+                "§6.6 item 2 splits the two 403 codes by WHOSE authority failed, and \
+                 every arm of {refusal:?} is the executing handler's OWN grant \
+                 (revision 15 ruling 2 / F99). The parent-link codes belong to the \
+                 CALLER's presented chain, which is a different function — do not \
+                 collapse that one."
+            );
+        }
+    }
+
+    /// ⛔ **B C-9's three rows, which contradict each other under any simpler
+    /// rule.** Each case here is one of go's, and each fails a different
+    /// plausible simplification:
+    ///
+    /// - drop the `live` guard → the dead case is born expired;
+    /// - cap a `None` lifetime → the no-`ttl_ms` case invents one;
+    /// - never cap → the live case outlives its entry.
+    #[test]
+    fn the_entrys_expires_at_caps_the_handshake_mint_only_while_it_is_live() {
+        let now = 1_000_000_u64;
+        let three_min = now + 180_000;
+        let one_hour = 3_600_000_u64;
+
+        // go `handshake_token_lifetime_is_the_entry_s`: named, no `ttl_ms`, and
+        // an `expires_at` 24 h out. **No `expires_at` at all** — an absolute
+        // instant must not manufacture a lifetime the entry declined to set
+        // (S-6 is exhaustive for this case).
+        assert_eq!(
+            handshake_mint_expiry(now, &entry(None, Some(now + 86_400_000), true, true)),
+            None,
+            "a named key under an entry that sets no `ttl_ms` gets a token with no \
+             `expires_at`, even though the entry itself expires (S-6)"
+        );
+
+        // go `c9_dead_entry_keeps_ttl_not_expiry`, positive control: LIVE entry,
+        // `ttl_ms` 1 h, entry expires in 3 min → the lesser of the two.
+        assert_eq!(
+            handshake_mint_expiry(now, &entry(Some(one_hour), Some(three_min), true, true)),
+            Some(three_min),
+            "while the entry lives its token expires no later than the entry does \
+             (S-15), so a 1 h `ttl_ms` under a 3 min entry yields 3 min"
+        );
+
+        // The same row after the configurer is revoked: DEAD entry. `ttl_ms`
+        // still sets the lifetime; the past instant does NOT cap it.
+        assert_eq!(
+            handshake_mint_expiry(now, &entry(Some(one_hour), Some(three_min), true, false)),
+            Some(now + one_hour),
+            "a dead entry keeps its `ttl_ms` and its `expires_at` stops bounding the \
+             mint — C-9: *it does not make the token expire on arrival*. Capping here \
+             would hand back a token born expired"
+        );
+
+        // A dead entry that set no `ttl_ms` still grants a durable token: the
+        // `live` flag governs the CAP, not whether a lifetime exists.
+        assert_eq!(
+            handshake_mint_expiry(now, &entry(None, Some(three_min), true, false)),
+            None,
+            "liveness decides whether `expires_at` caps; it does not manufacture a \
+             lifetime `ttl_ms` never set"
+        );
+
+        // `default` matches nobody, so its token always expires — at the lesser
+        // of the entry's allowance and this peer's own value. Unchanged by C-9,
+        // pinned here because the `live` rewrite passes through this arm.
+        let own = now + entity_capability::HANDSHAKE_TOKEN_TTL_MS;
+        assert_eq!(
+            handshake_mint_expiry(now, &entry(None, None, false, true)),
+            Some(own),
+            "a key matched only by `default` always gets an `expires_at`"
+        );
+        assert_eq!(
+            handshake_mint_expiry(now, &entry(Some(1_000), None, false, true)),
+            Some(now + 1_000),
+            "`default` with a tighter `ttl_ms` than the peer's own value takes the \
+             tighter one"
+        );
+    }
+}
+
+#[cfg(test)]
+mod connect_renew_tests {
+    use super::*;
+
+    /// A peer that serves, plus the authenticated session of a remote that
+    /// dialled it.
+    ///
+    /// ⚠ **`AuthenticatedSession` is built by hand here rather than by driving
+    /// a handshake, and the test says so.** What is under test is the serving
+    /// path for `renew` — *"it returns what the `authenticate` exchange would
+    /// deliver now"* — and the handshake's own job (proving the identity in
+    /// that struct) is gated elsewhere. Synthesising the struct is what lets
+    /// this drive `renew` against a session whose policy then **changes**,
+    /// which is the property §4.2's *"under its current policy"* names.
+    fn peer_and_session(
+        local_seed: u8,
+        remote_seed: u8,
+    ) -> (Arc<PeerShared>, AuthenticatedSession) {
+        let peer = crate::PeerBuilder::new()
+            .keypair(entity_crypto::Keypair::from_seed([local_seed; 32]))
+            .build()
+            .expect("the serving peer builds");
+        let shared = peer.shared();
+        let remote = entity_crypto::IdentityKeypair::from(entity_crypto::Keypair::from_seed(
+            [remote_seed; 32],
+        ));
+        let session = AuthenticatedSession {
+            remote_peer_id: remote.peer_id(),
+            remote_identity_hash: remote.peer_entity().expect("remote identity").content_hash,
+            remote_public_key: Some(remote.public_key_bytes()),
+            active_hash_format: entity_hash::HASH_ALGORITHM_SHA256,
+        };
+        (shared, session)
+    }
+
+    /// A `connect:renew` EXECUTE as §4.4 specifies it: **no `author` and no
+    /// `capability`**, empty params (§3.8's closing line).
+    fn renew_envelope(request_id: &str) -> Envelope {
+        let params = entity_entity::Entity::new_with_format(
+            "core/entity",
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![])),
+            entity_hash::HASH_ALGORITHM_SHA256,
+        )
+        .expect("empty params");
+        Envelope::new(
+            entity_protocol::build_connect_execute(request_id, "renew", &params)
+                .expect("connect execute"),
+        )
+    }
+
+    fn status_and_code(env: &Envelope) -> (u32, String) {
+        let parsed = entity_protocol::parse_execute_response(env).expect("a response");
+        let value: ciborium::Value =
+            ciborium::from_reader(parsed.result.data.as_slice()).unwrap_or(ciborium::Value::Null);
+        let code = value
+            .as_map()
+            .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("code")))
+            .and_then(|(_, v)| v.as_text())
+            .unwrap_or_default()
+            .to_string();
+        (parsed.status, code)
+    }
+
+    /// ⛔ **`renew` is in the ONE inventory, so it is advertised and
+    /// dispatchable by the same list** — which is what go's
+    /// `handlers.handler_connect_operations_match` measures (*"missing required
+    /// operations [renew] (has [authenticate hello ping])"*).
+    ///
+    /// ⚠ **The assertion is on `CONNECT_OPERATIONS`, not on the manifest
+    /// separately**, and deliberately: `bootstrap_handler` publishes that same
+    /// const, so one list cannot drift from the other. Asserting the manifest
+    /// here as well would test the import, not the contract.
+    #[test]
+    fn renew_is_in_the_advertised_and_dispatchable_inventory() {
+        assert!(
+            entity_protocol::CONNECT_OPERATIONS.contains(&"renew"),
+            "§4.4 defines `connect:renew` and go counts it as a REQUIRED connect \
+             operation — it is advertised through this one const"
+        );
+        // And the §4.7 membership helpers read that const, so `renew` is not
+        // refused as an unknown name.
+        for op in entity_protocol::CONNECT_OPERATIONS {
+            assert!(
+                !op.is_empty(),
+                "an empty operation name would make the membership test accept \
+                 an absent `operation` field"
+            );
+        }
+    }
+
+    /// ⭐ **`renew` answers `200` with a `system/capability/grant`, carrying
+    /// the token, the granter identity and the signature** (§4.4) — and it does
+    /// it with **no `author` and no `capability`** in the request (§4.2a).
+    #[tokio::test]
+    async fn renew_delivers_a_grant_on_a_request_carrying_no_author_and_no_capability() {
+        let (shared, session) = peer_and_session(0xd1, 0xd2);
+        let env = renew_envelope("renew-1");
+
+        // The request really does carry neither — if it did, this test would be
+        // measuring an authenticated dispatch instead.
+        let fields = entity_protocol::decode_execute_fields(&env.root.data).expect("fields");
+        assert!(
+            fields.author.is_none() && fields.capability.is_none(),
+            "§4.4: `renew` carries no `author` and no `capability` — it is the \
+             session's own operation (§4.2a)"
+        );
+
+        let response =
+            dispatch_request_on_session(&env, shared.clone(), None, Some(&session)).await;
+        let parsed = entity_protocol::parse_execute_response(&response).expect("a response");
+        assert_eq!(
+            parsed.status,
+            200,
+            "`renew` returns what the authenticate exchange would deliver: {:?}",
+            status_and_code(&response)
+        );
+        assert_eq!(
+            parsed.result.entity_type,
+            entity_types::TYPE_CAP_GRANT,
+            "§4.4: `result` is an entity of type `system/capability/grant`"
+        );
+        // And it answers THIS request.
+        assert_eq!(parsed.request_id, "renew-1");
+
+        // §4.4's `included`: the token entity, the granter identity and the
+        // capability signature.
+        let types: Vec<&str> = response
+            .included
+            .values()
+            .map(|e| e.entity_type.as_str())
+            .collect();
+        for required in [
+            entity_types::TYPE_CAP_TOKEN,
+            entity_types::TYPE_PEER,
+            entity_entity::TYPE_SIGNATURE,
+        ] {
+            assert!(
+                types.contains(&required),
+                "§4.4: the token entity, granter identity and capability \
+                 signature are in `included`; got {types:?} (missing {required})"
+            );
+        }
+
+        // The grant's `token` names the included token entity.
+        let grant: ciborium::Value =
+            ciborium::from_reader(parsed.result.data.as_slice()).expect("grant data");
+        let token_bytes = grant
+            .as_map()
+            .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("token")))
+            .and_then(|(_, v)| v.as_bytes())
+            .expect("`result.data.token` is the token's content hash");
+        assert!(
+            response
+                .included
+                .values()
+                .any(|e| e.entity_type == entity_types::TYPE_CAP_TOKEN
+                    && e.content_hash.to_bytes().to_vec() == *token_bytes),
+            "`result.data.token` must name the token entity actually carried"
+        );
+    }
+
+    /// ⭐ **The grantee is the SESSION's authenticated identity, not anything
+    /// in the frame** (§4.2a).
+    ///
+    /// ⚠ **This is the check that a `renew` implementation can get wrong while
+    /// passing every other row here.** A `renew` request carries no `author`,
+    /// so there is nothing to read — but a peer that reached for *some* default
+    /// (its own identity, the last authenticated peer, a `peers` scope) would
+    /// still mint a syntactically perfect grant. Measured by minting for two
+    /// different sessions on one peer and requiring two different grantees.
+    #[tokio::test]
+    async fn the_grant_is_minted_for_the_sessions_peer_and_not_for_a_default() {
+        let (shared, session_a) = peer_and_session(0xd3, 0xd4);
+        let (_other, session_b) = peer_and_session(0xd3, 0xd5);
+        assert_ne!(
+            session_a.remote_identity_hash, session_b.remote_identity_hash,
+            "the two sessions must name different peers for this to measure anything"
+        );
+
+        let grantee_of = |env: &Envelope| -> entity_hash::Hash {
+            let token = env
+                .included
+                .values()
+                .find(|e| e.entity_type == entity_types::TYPE_CAP_TOKEN)
+                .expect("a token");
+            entity_capability::CapabilityToken::from_entity(token)
+                .expect("the token decodes")
+                .grantee
+        };
+
+        let a = dispatch_request_on_session(
+            &renew_envelope("renew-a"),
+            shared.clone(),
+            None,
+            Some(&session_a),
+        )
+        .await;
+        let b = dispatch_request_on_session(
+            &renew_envelope("renew-b"),
+            shared.clone(),
+            None,
+            Some(&session_b),
+        )
+        .await;
+
+        assert_eq!(
+            grantee_of(&a),
+            session_a.remote_identity_hash,
+            "the grantee is the session's authenticated identity (§4.2a)"
+        );
+        assert_eq!(grantee_of(&b), session_b.remote_identity_hash);
+        assert_ne!(
+            grantee_of(&a),
+            grantee_of(&b),
+            "two sessions on one peer MUST renew to two different grantees — a \
+             peer defaulting the grantee would pass every other row in this file"
+        );
+    }
+
+    /// ⛔ **A `renew` with no session identity is `500 internal_error`, and
+    /// NOT §3.3's `501`.**
+    ///
+    /// §4.7 pins `unsupported_operation` to *"a well-formed operation name the
+    /// responder does not implement"*. We implement `renew` and advertise it,
+    /// so answering `501` would tell the caller a false thing about this peer's
+    /// contract — and it would do it for a plumbing bug on our side. ⚠ The
+    /// honest signal is that *we* are broken, which is what `500` says.
+    #[tokio::test]
+    async fn a_renew_dispatched_without_a_session_is_an_internal_error_not_a_501() {
+        let (shared, _session) = peer_and_session(0xd6, 0xd7);
+        let response =
+            dispatch_request_on_session(&renew_envelope("renew-none"), shared, None, None).await;
+        let (status, code) = status_and_code(&response);
+        assert_eq!(
+            (status, code.as_str()),
+            (500, "internal_error"),
+            "an unplumbed session is our defect, not an unimplemented operation \
+             — `501 unsupported_operation` would be a false claim about this \
+             peer's contract (§4.7)"
+        );
+    }
+
+    /// ⭐ **`renew` and `authenticate` deliver the same thing because they ARE
+    /// the same body** — §4.4: *"It returns what the `authenticate` exchange
+    /// would deliver now."*
+    ///
+    /// ⚠ **The assertion is on the GRANTS, not on the token's content hash.**
+    /// Two mints at different `created_at` values are different entities by
+    /// construction, so comparing hashes would measure the clock. What §4.4
+    /// identifies is the *authority* delivered.
+    #[tokio::test]
+    async fn renew_delivers_the_same_authority_the_authenticate_exchange_would() {
+        let (shared, session) = peer_and_session(0xd8, 0xd9);
+
+        let grants_of = |env: &Envelope| -> Vec<entity_capability::GrantEntry> {
+            let token = env
+                .included
+                .values()
+                .find(|e| e.entity_type == entity_types::TYPE_CAP_TOKEN)
+                .expect("a token");
+            entity_capability::CapabilityToken::from_entity(token)
+                .expect("the token decodes")
+                .grants
+        };
+
+        // Once through the serving path...
+        let via_renew = dispatch_request_on_session(
+            &renew_envelope("renew-same"),
+            shared.clone(),
+            None,
+            Some(&session),
+        )
+        .await;
+        // ...and once through the shared body `authenticate` calls, directly.
+        let via_authenticate = build_connection_grant_response("auth-same", &session, &shared)
+            .expect("the authenticate body builds a grant");
+
+        assert_eq!(
+            grants_of(&via_renew),
+            grants_of(&via_authenticate),
+            "§4.4 identifies `renew`'s result with `authenticate`'s rather than \
+             describing it — they share one body, and a second implementation \
+             is what would make them drift"
+        );
+    }
+
+    /// ⭐ **"Would deliver NOW" — a `renew` after the policy changed delivers
+    /// the NEW grant** (§4.2: *"the granter's current grant for that identity
+    /// under its current policy"*).
+    ///
+    /// ⚠ **This is the row that makes `renew` worth having**, and the one a
+    /// re-implementation would fail: without it, `renew` is a cache read.
+    /// Measured by widening the peer's policy entry for this identity between
+    /// two calls and requiring the second to be strictly larger.
+    #[tokio::test]
+    async fn a_renew_after_the_policy_widened_delivers_the_wider_grant() {
+        let (shared, session) = peer_and_session(0xda, 0xdb);
+
+        let entry_count = |env: &Envelope| -> usize {
+            let token = env
+                .included
+                .values()
+                .find(|e| e.entity_type == entity_types::TYPE_CAP_TOKEN)
+                .expect("a token");
+            entity_capability::CapabilityToken::from_entity(token)
+                .expect("the token decodes")
+                .grants
+                .len()
+        };
+
+        // ⚠ §4.4's policy union is conditional on the `system/capability`
+        // handler being registered — *"a no-op against an empty/absent table"*.
+        // Asserted rather than assumed, so a builder change cannot turn this
+        // row into a silent pass.
+        assert!(
+            shared
+                .handler_registry
+                .get(&format!("/{}/system/capability", shared.peer_id))
+                .is_some(),
+            "§6.2 makes the capability handler a MUST, and §4.4's policy union              reads it — without it this row would measure nothing"
+        );
+
+        let before = dispatch_request_on_session(
+            &renew_envelope("renew-before"),
+            shared.clone(),
+            None,
+            Some(&session),
+        )
+        .await;
+        let floor = entry_count(&before);
+
+        // Widen this identity's policy entry: §4.4's union is floor ∪ the
+        // matched entry's grants, so an added entry MUST show up.
+        //
+        // ⚠ Written straight into the tree, following
+        // `tests/rev10_scoped_expiry_and_seam_root.rs`'s `bind_policy` — the
+        // seed-policy builder runs at `build()` and this row needs the entry to
+        // appear *between* two dispatches.
+        let segment = session.remote_identity_hash.to_hex();
+        // ⚠ **`system/tree` and NOT `system/validate/echo`, and the reason is
+        // a live hazard rather than taste.** §3's advertisement discipline
+        // filters `assemble_inbound_grants`'s output — *"a peer MUST NOT grant
+        // authority it does not advertise it serves"* — so an entry naming a
+        // handler this peer does not serve is **silently dropped**, and this
+        // row would then pass `floor == floor` for a reason that has nothing to
+        // do with `renew`. `AGENTS.md` carries the same trap as a measured
+        // finding: the §3 filter *"silently dropped every operator entry naming
+        // a foreign-namespace resource"*. The floor already grants
+        // `system/tree:get`, so `put` is a real widening.
+        let added = [entity_capability::GrantEntry {
+            readable: true,
+            handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
+            resources: entity_capability::PathScope::new(vec!["system/type/*".into()]),
+            operations: entity_capability::IdScope::new(vec!["put".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        }];
+        let arr: Vec<entity_ecf::Value> = added
+            .iter()
+            .map(entity_capability::encode_grant_entry)
+            .collect::<Result<_, _>>()
+            .expect("the grant encodes");
+        let entry = entity_entity::Entity::new(
+            entity_types::TYPE_CAP_POLICY_ENTRY,
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                (entity_ecf::text("grants"), entity_ecf::Value::Array(arr)),
+                (entity_ecf::text("peer_pattern"), entity_ecf::text(&segment)),
+            ])),
+        )
+        .expect("the policy entry encodes");
+        let entry_hash = shared.content_store.put(entry).expect("stored");
+        shared.location_index.set(
+            &format!("/{}/system/capability/policy/{}", shared.peer_id, segment),
+            entry_hash,
+        );
+
+        // The entry must actually be findable, or this row measures nothing.
+        let matched = lookup_capability_policy(
+            &shared,
+            &session.remote_identity_hash,
+            session.remote_peer_id.as_str(),
+        )
+        .expect("the policy entry just written is findable by its hex segment");
+        assert_eq!(matched.grants.len(), 1, "the entry carries the added grant");
+
+        let after = dispatch_request_on_session(
+            &renew_envelope("renew-after"),
+            shared.clone(),
+            None,
+            Some(&session),
+        )
+        .await;
+
+        assert!(
+            entry_count(&after) > floor,
+            "§4.2: `renew` delivers the grant under the granter's CURRENT policy. \
+             Before the policy widened the token carried {floor} entries; after, \
+             {}. A `renew` that re-served the handshake's token would read \
+             identically on both calls — which is the whole defect this row \
+             exists for",
+            entry_count(&after)
         );
     }
 }

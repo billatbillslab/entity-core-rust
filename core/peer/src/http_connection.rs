@@ -35,21 +35,19 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
 
 use entity_crypto::IdentityKeypair;
-use entity_entity::{Entity, Envelope};
+use entity_entity::Entity;
 use entity_hash::Hash;
-use entity_wire::{decode_envelope, encode_envelope};
+use entity_wire::decode_envelope;
 
 use crate::remote::{DispatchFuture, RemoteEndpoint};
 use crate::PeerError;
 
-/// Default per-request HTTP POST timeout. Mirrors the stream
-/// transport's `DEFAULT_REQUEST_TIMEOUT` (30s) — independent of the
-/// connection-establishment timeout; per-request, not per-endpoint
-/// (V7 §6.x transport-reentry contract point (c)).
-const DEFAULT_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+// ⛔ **`DEFAULT_HTTP_REQUEST_TIMEOUT` went with `connect`'s body** — it
+// configured the client this transport built during its handshake, and the
+// handshake is fenced (see `connect`). `dispatch_raw` reuses the client on the
+// struct. It comes back with the flights, under `A-R14-2`.
 
 /// HTTP outbound endpoint to a remote peer. One per pooled peer.
 ///
@@ -98,204 +96,49 @@ impl HttpConnection {
         keypair: &IdentityKeypair,
         home_format: u8,
     ) -> Result<Self, PeerError> {
-        let client = reqwest::Client::builder()
-            .timeout(DEFAULT_HTTP_REQUEST_TIMEOUT)
-            .build()
-            .map_err(|e| PeerError::ConnectionError(format!("build http client: {}", e)))?;
-
-        // --- Phase 1: HELLO POST ---
-        let mut nonce = vec![0u8; 32];
-        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
-
-        // §4.5: advertise our negotiation surface.
-        let local_hash_formats = entity_protocol::default_advertised_hash_formats(home_format);
-        let hello = entity_protocol::HelloData {
-            // S-8's declared `S` — the same constant the verifier uses, never a
-            // second literal (see `connect.rs`'s responder hello).
-            skew_ms: Some(entity_capability::RECOMMENDED_SKEW_MS),
-            peer_id: keypair.peer_id().to_string(),
-            nonce: nonce.clone(),
-            protocols: vec!["entity-core/1.0".to_string()],
-            hash_formats: local_hash_formats.clone(),
-            key_types: entity_protocol::default_advertised_key_types(),
-            // §3.8 required member (0.8.3.22) — the http-live dial. See
-            // `HelloData::timestamp`.
-            timestamp: entity_protocol::hello_timestamp_now(),
-        };
-        let hello_entity = hello
-            .to_entity()
-            .map_err(|e| PeerError::ConnectionError(format!("build hello: {}", e)))?;
-        let hello_execute =
-            entity_protocol::build_connect_execute("connect-hello", "hello", &hello_entity)
-                .map_err(|e| PeerError::ConnectionError(format!("build hello execute: {}", e)))?;
-        let hello_envelope = Envelope::new(hello_execute);
-        let hello_body = encode_envelope(&hello_envelope);
-
-        let resp = client
-            .post(endpoint_url)
-            .header(reqwest::header::CONTENT_TYPE, "application/cbor")
-            .body(hello_body)
-            .send()
-            .await
-            .map_err(|e| PeerError::ConnectionError(format!("hello POST: {}", e)))?;
-
-        // Capture the server-allocated session id BEFORE consuming the
-        // body (the headers are borrowed from the response).
-        let session_id = resp
-            .headers()
-            .get(crate::http_live::SESSION_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| {
-                PeerError::ConnectionError(format!(
-                    "http: server did not return {} header on hello",
-                    crate::http_live::SESSION_HEADER
-                ))
-            })?
-            .to_string();
-
-        let resp_status = resp.status();
-        let resp_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| PeerError::ConnectionError(format!("hello body read: {}", e)))?;
-
-        if !resp_status.is_success() {
-            return Err(PeerError::ConnectionError(format!(
-                "hello POST returned HTTP {}: {}",
-                resp_status,
-                String::from_utf8_lossy(&resp_bytes)
-            )));
-        }
-
-        let hello_resp_envelope = decode_envelope(&resp_bytes)
-            .map_err(|e| PeerError::ConnectionError(format!("decode hello response: {}", e)))?;
-        let hello_resp = entity_protocol::parse_execute_response(&hello_resp_envelope)
-            .map_err(|e| PeerError::ConnectionError(format!("parse hello response: {}", e)))?;
-        if hello_resp.status != 200 {
-            return Err(PeerError::ConnectionError(format!(
-                "hello refused: {}",
-                crate::remote::refusal_detail(hello_resp.status, &hello_resp.result)
-            )));
-        }
-        let remote_hello = entity_protocol::HelloData::from_entity(&hello_resp.result)
-            .map_err(|e| PeerError::ConnectionError(format!("parse remote hello: {}", e)))?;
-
-        // §4.7's initiator-side form check on the response `hello` (X-4) — the
-        // http-live initiator is the second of this repo's two, and the rule is
-        // a property of being an initiator, not of the transport. One predicate
-        // serves both (`check_response_hello_peer_id`).
-        entity_protocol::check_response_hello_peer_id(&remote_hello.peer_id)
-            .map_err(|e| PeerError::ConnectionError(e.to_string()))?;
-
-        // §4.5 initiator-side negotiation: active format = first match in our
-        // order that the responder advertised (converges with the responder).
-        let active_format = entity_protocol::negotiate_active_format(
-            &local_hash_formats,
-            &remote_hello.hash_formats,
-        )
-        .ok_or_else(|| {
-            PeerError::ConnectionError("no common content_hash_format with remote peer".into())
-        })?;
-
-        let remote_nonce = remote_hello.nonce;
-        let remote_peer_id = remote_hello.peer_id;
-
-        // --- Phase 2: AUTHENTICATE POST (authored under §4.5a active format) ---
-        let auth_envelope =
-            entity_protocol::build_authenticate_envelope(keypair, &remote_nonce, active_format)
-                .map_err(|e| PeerError::ConnectionError(format!("build authenticate: {}", e)))?;
-        let auth_body = encode_envelope(&auth_envelope);
-
-        let auth_resp = client
-            .post(endpoint_url)
-            .header(reqwest::header::CONTENT_TYPE, "application/cbor")
-            .header(crate::http_live::SESSION_HEADER, &session_id)
-            .body(auth_body)
-            .send()
-            .await
-            .map_err(|e| PeerError::ConnectionError(format!("authenticate POST: {}", e)))?;
-        let auth_status = auth_resp.status();
-        let auth_resp_bytes = auth_resp
-            .bytes()
-            .await
-            .map_err(|e| PeerError::ConnectionError(format!("authenticate body read: {}", e)))?;
-        if !auth_status.is_success() {
-            return Err(PeerError::ConnectionError(format!(
-                "authenticate POST returned HTTP {}: {}",
-                auth_status,
-                String::from_utf8_lossy(&auth_resp_bytes)
-            )));
-        }
-        let auth_resp_envelope = decode_envelope(&auth_resp_bytes)
-            .map_err(|e| PeerError::ConnectionError(format!("decode auth response: {}", e)))?;
-        let auth_parsed = entity_protocol::parse_execute_response(&auth_resp_envelope)
-            .map_err(|e| PeerError::ConnectionError(format!("parse auth response: {}", e)))?;
-        if auth_parsed.status != 200 {
-            return Err(PeerError::ConnectionError(format!(
-                "authenticate refused: {}",
-                crate::remote::refusal_detail(auth_parsed.status, &auth_parsed.result)
-            )));
-        }
-
-        // Extract the capability token hash from the grant result and
-        // resolve to the cap entity in the response's included map.
-        let grant_data: ciborium::Value = ciborium::from_reader(auth_parsed.result.data.as_slice())
-            .map_err(|e| PeerError::ConnectionError(format!("decode grant: {}", e)))?;
-        let grant_map = grant_data
-            .as_map()
-            .ok_or_else(|| PeerError::ConnectionError("grant data not a map".into()))?;
-        let mut cap_hash = None;
-        for (k, v) in grant_map {
-            if k.as_text() == Some("token") {
-                if let Some(bytes) = v.as_bytes() {
-                    cap_hash = Hash::from_bytes(bytes).ok();
-                }
-            }
-        }
-        let cap_hash = cap_hash.ok_or_else(|| {
-            PeerError::ConnectionError("no token hash in authenticate response grant".into())
-        })?;
-
-        let capability = auth_resp_envelope
-            .find_included(&cap_hash)
-            .cloned()
-            .ok_or_else(|| {
-                PeerError::ConnectionError(
-                    "capability token entity not in auth response included".into(),
-                )
-            })?;
-
-        let auth_included: HashMap<Hash, Entity> = auth_resp_envelope
-            .included
-            .iter()
-            .map(|(h, e)| (*h, e.clone()))
-            .collect();
-
-        let remote_identity_hash = auth_included
-            .values()
-            .find(|e| e.entity_type == entity_crypto::TYPE_PEER)
-            .map(|e| e.content_hash)
-            .unwrap_or(Hash::zero());
-
-        tracing::info!(
-            remote_peer = %remote_peer_id,
-            endpoint = %endpoint_url,
-            session = %session_id,
-            "http outbound: handshake complete"
-        );
-
-        Ok(Self {
-            endpoint_url: endpoint_url.to_string(),
-            client,
-            session_id,
-            capability,
-            auth_included,
-            remote_peer_id,
-            remote_identity_hash,
-            request_seq: AtomicU64::new(0),
-            closed: Mutex::new(false),
-            last_activity_ms: AtomicU64::new(0),
-        })
+        // ⛔ **FENCED: this binding cannot run §4.0's key exchange `[MUST]`
+        // (§4.0, 0.8.3.26).** *"Every connection begins with a key exchange, and
+        // nothing crosses it in the clear"*, over *"an ordered, reliable byte
+        // stream"* — and this transport is request/response per POST
+        // (EXTENSION-NETWORK §6.5.2c, half-duplex per connection). There is no
+        // stream to carry `offer ‖ len16(M1) ‖ M1` and `0x00 ‖ len16(M2) ‖ M2`,
+        // so there is no `h`, so §4.6's proof can be neither authored nor
+        // verified; §4.1's *"immediately after `M2` the responder sends its
+        // first frame"* has no position to happen in.
+        //
+        // ⚠ **The body this replaced WORKED, and that is why it is deleted
+        // rather than kept behind a flag.** It ran the pre-`.26` plaintext
+        // `hello`/`authenticate` exchange over two POSTs and completed a
+        // handshake. Keeping it — even unreachable — would leave in the tree the
+        // exact thing §4.0 deletes: *"a protection that can be negotiated off is
+        // removed by whoever is on the path."* Reachable by **choosing a
+        // transport** is worse than reachable by a flag, because nothing names
+        // it; and a dead copy of a retired flow is this round's other lesson
+        // inverted — *a stale deliberate value reads exactly like a current
+        // decision.* `git` is the archive.
+        //
+        // ⛔ **Not fixed here, because fixing it is protocol design.**
+        // `AGENTS.md`: *"No protocol design … Log ambiguities to
+        // `docs/SPEC-AMBIGUITIES.md` and route upstream — don't invent a
+        // mechanism."* Carrying flight 1 in the first POST body is the obvious
+        // shape and would be **our** invention on a cross-impl surface;
+        // EXTENSION-NETWORK owns the `http` binding and §6.5.2 is silent on it.
+        // `A-R14-2` is the ask and it is small: one paragraph saying where the
+        // flights go, or one sentence saying `http` is not session-bearing
+        // under `.26`.
+        //
+        // ⚠ **EXTENSION-NETWORK is itself pre-`.26` here**: §6.5.2's profile
+        // declares `nonce_required: bool` and glosses it *"true for a live
+        // session (ENTITY-CORE-PROTOCOL.md §4.0)"* — the companion names a
+        // mechanism §4.7 retired. Same ask, not a second one.
+        let _ = (endpoint_url, keypair, home_format);
+        Err(PeerError::ConnectionError(
+            "the `http` transport cannot establish a session: §4.0 requires an ordered \
+             reliable byte stream and EXTENSION-NETWORK §6.5.2 does not define how the \
+             key-exchange flights cross stateless POSTs (A-R14-2). Dial over tcp, \
+             websocket, or a reliable ordered data channel."
+                .into(),
+        ))
     }
 }
 

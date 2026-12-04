@@ -5,6 +5,10 @@ members = [
     "core/hash",
     "core/entity",
     "core/crypto",
+    # The `ecs` session layer (§4.0). A LEAF: it holds no `entity-*` dependency
+    # and must not gain one — §4.0 is a byte-stream contract below the frame
+    # stream, and `core/peer` depends on it, never the reverse.
+    "core/session",
     "core/store",
     "core/types",
     "core/capability",
@@ -105,6 +109,7 @@ default-members = [
     "core/hash",
     "core/entity",
     "core/crypto",
+    "core/session",
     "core/store",
     "core/types",
     "core/capability",
@@ -231,12 +236,61 @@ curve25519-dalek = "4"
 chacha20poly1305 = "0.10"
 argon2 = "0.5"
 hkdf = "0.12"
+# ⛔ **ML-KEM-768 (FIPS 203) for the §4.0 session suite
+# `Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256`.** The core's key exchange is
+# mandatory and has no classical-only fallback (*"one that existed would be
+# every downgrade's target"*), so this is on the critical path of every
+# connection.
+#
+# **Choosing it was this seat's call** (operator 2026-10-14, relayed in go
+# `ROUTING-2026-10-14-a-…` §2, which closes our `ARCH-S5`), and it is not a
+# guess: `entity-core-keystone`'s Rust codec pins **the same crate at the same
+# version** for the same suite, and keystone is the conformance anchor. Two Rust
+# seats on one implementation of a primitive makes a disagreement findable; two
+# on different ones makes it a bisect across libraries.
+#
+# **Why RustCrypto and not a C-backed binding (`pqcrypto-*`, `aws-lc-rs`):**
+# `ecs` is *"the only one a browser peer can complete"* (channel DRAFT 2 §5), so
+# `wasm32-unknown-unknown` is a hard requirement, not a nice-to-have — and it is
+# in our gate (`make wasm`). Pure Rust is the constraint that decides this.
+#
+# **Why 0.3.2:** it is keystone's pin, and its ≥ 30-day-age rule is satisfied
+# (0.3.2, 2026-05-10).
+#
+# ⚠ **IT DOES BRING A SECOND `digest` LINE, and keystone's note does not say
+# otherwise — do not read it as saying so.** keystone's sentence is about
+# `x25519-dalek` / `chacha20poly1305` / `hmac` staying on the `digest`-0.10 line;
+# `ml-kem` itself pulls `sha3` 0.11 → `digest` 0.11.3 → `crypto-common` 0.2.2, so
+# the tree carries `digest` 0.10.7 **and** 0.11.3. Measured, not inferred
+# (`cargo tree -d`). A compile-time and binary-size cost, not a correctness one.
+#
+# ⛔ **AND A SECOND `getrandom`, WHICH IS A WASM BUILD-CONFIG COST THAT IS OURS
+# ALONE.** `ml-kem`'s chain wants `getrandom` **0.4**, and 0.3+ dropped the
+# plain `js` feature for `wasm_js`; our existing 0.2 edge keeps `js`. Both are
+# named `getrandom`, so the wasm target table needs `package =` renames — see
+# `core/crypto/Cargo.toml`, where the pair is declared and the reason is
+# restated. **Verified: the whole §4.0 stack builds for
+# `wasm32-unknown-unknown` with that pair in place**, and fails without it.
+#
+# ⚠ **No other seat can hit this.** keystone's Rust codec is a `cdylib`, go is
+# not wasm, py cannot be — and `ecs` is mandatory *because* it is the one
+# binding a browser peer can complete (channel DRAFT 2 §5). So the only seat
+# where the mandatory channel meets the wasm target is this one. Routed.
+#
+# ⚠ **Recorded as a judgement, not as an endorsement.** `ml-kem` is pre-1.0 and
+# carries RustCrypto's own not-independently-audited notice. The alternative if
+# assurance becomes the binding constraint is `libcrux-ml-kem` (formally
+# verified, shipped in Firefox) — also pure Rust, so the wasm constraint does
+# not decide between them. Revisit on that axis, not on API taste.
+ml-kem = { version = "0.3.2", features = ["zeroize", "getrandom"] }
+zeroize = "1.8"
 
 # Internal crates
 entity-ecf = { path = "core/ecf" }
 entity-hash = { path = "core/hash" }
 entity-entity = { path = "core/entity" }
 entity-crypto = { path = "core/crypto" }
+entity-session = { path = "core/session" }
 entity-store = { path = "core/store" }
 entity-types = { path = "core/types" }
 entity-capability = { path = "core/capability" }

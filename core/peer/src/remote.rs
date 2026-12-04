@@ -2185,96 +2185,84 @@ pub async fn perform_connect_with_dispatch(
     reentry: Option<Arc<crate::PeerShared>>,
     established_via_rendezvous_key: bool,
 ) -> Result<RemoteConnection, PeerError> {
-    let (mut reader, mut writer) = (conn.reader, conn.writer);
+    // ── §4.0: the key exchange, before anything is a frame ─────────────────
+    //
+    // ⛔ **Nothing crosses in the clear `[MUST]` (§4.0, 0.8.3.26)** — no flag,
+    // no fallback, and no redial with an older version byte: *"a suite judged
+    // breakable is removed from offers, never kept as a fallback"*, and *"no
+    // peer redials with an older one"*. So a dial at a pre-`.26` listener fails
+    // here and MUST NOT retry in plaintext.
+    let link = crate::session_link::initiate(conn.reader, conn.writer).await?;
+    let binding = link.binding;
+    // Re-boxed to the trait objects the reader loop and the writer mutex below
+    // already take. ⚠ **This erases `SessionWriter::send_close`**, which is the
+    // one §4.0 affordance that is not reachable through `AsyncWrite` — see
+    // `R-CLOSE-1`: this peer truncates rather than running §4.0's close
+    // sequence, which the spec accounts for (*"ended otherwise, it was
+    // truncated"*) and `CH-R4` is the row we asked go for.
+    let mut reader: Box<dyn tokio::io::AsyncRead + Unpin + Send> = Box::new(link.reader);
+    let mut writer: Box<dyn tokio::io::AsyncWrite + Unpin + Send> = Box::new(link.writer);
 
-    // --- Phase 1: Send our hello EXECUTE ---
-    let mut nonce = vec![0u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
+    // §4.5: advertise our negotiation surface (preference-ordered formats from
+    // our home format; full key_type accept-set). Held on the `Connection` so
+    // the first-frame check and the `authenticate` we build read one source.
+    let mut session = entity_protocol::Connection::for_session(keypair.peer_id(), binding, false);
+    session.set_local_advertisement(home_format, keypair.key_type().label());
 
-    // §4.5: advertise our negotiation surface (preference-ordered formats
-    // from our home format; full key_type accept-set).
-    let local_hash_formats = entity_protocol::default_advertised_hash_formats(home_format);
-    let hello = entity_protocol::HelloData {
-        // S-8's declared `S` — the same constant the verifier uses, never a
-        // second literal (see `connect.rs`'s responder hello).
-        skew_ms: Some(entity_capability::RECOMMENDED_SKEW_MS),
-        peer_id: keypair.peer_id().to_string(),
-        nonce: nonce.clone(),
-        protocols: vec!["entity-core/1.0".to_string()],
-        hash_formats: local_hash_formats.clone(),
-        key_types: entity_protocol::default_advertised_key_types(),
-        // §3.8 required member (0.8.3.22). ⛔ **This is the tcp + ws dial —
-        // the browser's path, and the site `entity-browser-rust` measured a
-        // live go peer refusing.** See `HelloData::timestamp`.
-        timestamp: entity_protocol::hello_timestamp_now(),
-    };
-    let hello_entity = hello
-        .to_entity()
-        .map_err(|e| PeerError::ConnectionError(format!("build hello: {}", e)))?;
-    let hello_execute =
-        entity_protocol::build_connect_execute("connect-hello", "hello", &hello_entity)
-            .map_err(|e| PeerError::ConnectionError(format!("build hello execute: {}", e)))?;
-    let hello_envelope = Envelope::new(hello_execute);
-
-    let frame = encode_envelope(&hello_envelope);
-    write_frame(&mut writer, &frame)
+    // --- §4.1 / §4.7: READ the responder's first frame, and authenticate it ---
+    //
+    // ⭐ **The initiator identifies itself SECOND, and this read is why `R-FLOW-1`
+    // was not a rename `[MUST]` (§4.1, §4.7, 0.8.3.26).** *"Immediately after
+    // `M2` the responder sends its first frame … The initiator authenticates the
+    // responder from that frame (§4.7) **before it identifies itself**."*
+    // Pre-`.26` this function's first act was to *write* a `hello` EXECUTE and
+    // hand its nonce out; now it reads, verifies, and only then speaks — so a
+    // responder that cannot prove it completed this key exchange never learns
+    // which peer dialled it.
+    //
+    // ⛔ **Any failure ends the session with no frame** (§4.7): an initiator is
+    // answering no request, so there is no refusal to emit and nothing to
+    // correlate one to. `verify_responder_first_frame` returns an error and this
+    // function surfaces it as a connection error; no byte goes back.
+    let first_frame_bytes = read_frame(&mut reader, DEFAULT_MAX_FRAME_SIZE)
         .await
-        .map_err(|e| PeerError::ConnectionError(format!("send hello: {}", e)))?;
-
-    tracing::debug!("outbound: sent hello");
-
-    // --- Phase 2: Receive hello EXECUTE_RESPONSE ---
-    let resp_frame = read_frame(&mut reader, DEFAULT_MAX_FRAME_SIZE)
-        .await
-        .map_err(|e| PeerError::ConnectionError(format!("read hello response: {}", e)))?;
-    let resp_envelope = decode_envelope(&resp_frame)
-        .map_err(|e| PeerError::ConnectionError(format!("decode hello response: {}", e)))?;
-
-    // Parse the hello response to get remote nonce
-    let resp = entity_protocol::parse_execute_response(&resp_envelope)
-        .map_err(|e| PeerError::ConnectionError(format!("parse hello response: {}", e)))?;
-
-    if resp.status != 200 {
-        return Err(PeerError::ConnectionError(format!(
-            "hello refused: {}",
-            refusal_detail(resp.status, &resp.result)
-        )));
-    }
-
-    // Extract remote nonce and peer_id from the hello result entity
-    let remote_hello = entity_protocol::HelloData::from_entity(&resp.result)
-        .map_err(|e| PeerError::ConnectionError(format!("parse remote hello: {}", e)))?;
-
-    // §4.7's initiator-side form check on the response `hello` (X-4). Ordered
-    // ahead of negotiation deliberately: the `peer_id` is the identity the rest
-    // of this handshake binds to, so a value that names no peer must not reach
-    // `build_authenticate_envelope` or the session's `remote_peer_id`.
-    entity_protocol::check_response_hello_peer_id(&remote_hello.peer_id)
+        .map_err(|e| {
+            PeerError::ConnectionError(format!("read the responder's first frame: {}", e))
+        })?;
+    let first_frame = decode_envelope(&first_frame_bytes).map_err(|e| {
+        PeerError::ConnectionError(format!("decode the responder's first frame: {}", e))
+    })?;
+    // ⚠ **`None` is a DISCOVERY dial and does not relax the check** (§4.7): it
+    // defers *which peer* to the caller, who reads `session.remote_peer_id`
+    // and accepts it (trust on first use). This entry point is reached both
+    // ways — `perform_connect` by address, and the pooled dialers by peer-id —
+    // so the expectation travels with the call rather than being inferred here;
+    // `R-DIAL-1` is the item for threading the caller's choice through.
+    let remote_hello = session
+        .verify_responder_first_frame(&first_frame, None)
         .map_err(|e| PeerError::ConnectionError(e.to_string()))?;
 
-    // §4.5 initiator-side negotiation: derive the connection's active
-    // `content_hash_format` from the responder's advertised set, using our
-    // own preference order (converges on the value the responder computed).
-    // Empty intersection → the responder shares no format we support.
-    let active_format =
-        entity_protocol::negotiate_active_format(&local_hash_formats, &remote_hello.hash_formats)
-            .ok_or_else(|| {
-            PeerError::ConnectionError("no common content_hash_format with remote peer".into())
-        })?;
-
-    let remote_nonce = remote_hello.nonce;
-    let remote_peer_id = remote_hello.peer_id;
-
+    let active_format = session.active_hash_format;
+    let remote_peer_id = remote_hello.peer_id.clone();
     tracing::debug!(
         remote_peer = %remote_peer_id,
         active_format,
-        "outbound: received hello response; negotiated active content_hash_format"
+        "outbound: authenticated the responder from its first frame; negotiated active \
+         content_hash_format"
     );
 
-    // --- Phase 3: Send authenticate EXECUTE (authored under §4.5a active format) ---
-    let auth_envelope =
-        entity_protocol::build_authenticate_envelope(keypair, &remote_nonce, active_format)
-            .map_err(|e| PeerError::ConnectionError(format!("build authenticate: {}", e)))?;
+    // --- §4.6: send `authenticate` with our own session proof ---
+    //
+    // Authored at the floor, and carrying the declarations §3.8 moved here —
+    // see `build_authenticate_envelope`.
+    let auth_envelope = entity_protocol::build_authenticate_envelope(
+        keypair,
+        &binding,
+        &session.local_protocols,
+        &session.local_hash_formats,
+        &session.local_key_types,
+    )
+    .map_err(|e| PeerError::ConnectionError(format!("build authenticate: {}", e)))?;
     let auth_frame = encode_envelope(&auth_envelope);
     write_frame(&mut writer, &auth_frame)
         .await
@@ -2474,6 +2462,17 @@ pub async fn perform_connect_with_dispatch(
         remote_peer_id.clone(),
         writer.clone(),
         reentry,
+        Some(crate::connection::AuthenticatedSession {
+            remote_peer_id: entity_crypto::PeerId::from(remote_peer_id.as_str()),
+            remote_identity_hash,
+            // The dialer does not retain the responder's raw key — the identity
+            // hash is what every grant reference uses (§1.8), and the session
+            // entity's `public_key` is written by whichever side handshook with
+            // it. Absent here means "not recorded from this direction", which
+            // `PeerSession::with_minted` preserves rather than overwrites.
+            remote_public_key: None,
+            active_hash_format: entity_hash::default_hash_format(),
+        }),
     );
 
     Ok(RemoteConnection {
@@ -2648,6 +2647,17 @@ fn spawn_reader_loop(
     // now pings. See the `ping` arm in the body for what that cost.
     writer: Arc<tokio::sync::Mutex<Box<dyn AsyncWrite + Unpin + Send>>>,
     reentry: Option<Arc<crate::PeerShared>>,
+    // ⭐ **§4.2a's authenticated session identity, for `connect:renew`** (§4.4).
+    //
+    // ⚠ **The DIALER owes `renew` too, and that is the non-obvious half.**
+    // §4.1: *"The session is symmetric `[MUST]`. Once established, either peer
+    // MAY send an EXECUTE. Which end dialed confers no authority."* A serving
+    // peer that dials sends `grant` with at least its floor (§4.4), so the end
+    // it dialled holds a capability from us and may ask us to renew it — on
+    // this connection, which is the only session between us. Passing `None`
+    // here would make that request answer `internal_error` on a dialed
+    // connection and `200` on an accepted one, for the same protocol.
+    session: Option<crate::connection::AuthenticatedSession>,
 ) -> ReaderTaskHandle {
     spawn_reader_task(async move {
         loop {
@@ -2779,15 +2789,17 @@ fn spawn_reader_loop(
                         let shared = shared.clone();
                         let writer = writer.clone();
                         let peer = remote_peer_id.clone();
+                        let session_task = session.clone();
                         // Spawn so the reader keeps draining: the dispatched
                         // handler may itself send a request back over THIS
                         // connection and await its response on this very
                         // reader (mirrors the accept loop's spawned dispatch).
                         crate::runtime::spawn(async move {
-                            let response = crate::connection::dispatch_request(
+                            let response = crate::connection::dispatch_request_on_session(
                                 &envelope,
                                 shared,
                                 Some(peer.as_str()),
+                                session_task.as_ref(),
                             )
                             .await;
                             let resp_frame = encode_envelope(&response);
@@ -4445,6 +4457,9 @@ mod tests {
             reader_ended.clone(),
             "memory:test".to_string(),
             writer.clone(),
+            None,
+            // An in-memory fixture with no handshake behind it: there is no
+            // authenticated session, and `renew` is not answerable on one.
             None,
         );
         RemoteConnection {

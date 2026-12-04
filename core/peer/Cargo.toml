@@ -51,6 +51,9 @@ entity-capability.workspace = true
 entity-wire.workspace = true
 entity-handler.workspace = true
 entity-protocol.workspace = true
+# §4.0's `ecs` channel. ⛔ **A leaf with no `entity-*` dep** — this is the edge
+# that gives it a socket, and it is the only one (`core/peer/src/session_link.rs`).
+entity-session.workspace = true
 entity-tree.workspace = true
 entity-durability.workspace = true
 entity-inbox = { workspace = true, optional = true }

@@ -230,25 +230,78 @@ fn system_protocol_envelope() -> TypeDefinition {
     extends("system/protocol/envelope", "core/envelope")
 }
 
+/// ⭐ **A session proof — `0.8.3.26` §3.8, and the entity that replaced the
+/// issued nonce.**
+///
+/// §4.6: *"A proof cannot be reflected (`role`), replayed on another session
+/// (`binding`), or claimed by another key (`peer_id`)."* Each of the three
+/// fields defeats one attack and none of them is decoration.
+///
+/// ⚠ **`binding` is `primitive/bytes` with no declared length, and that is
+/// right.** It is the session's `h` (§4.0), whose width is the suite's hash —
+/// 32 bytes under the one suite today. §4.6's check is byte equality against
+/// *the verifier's own* `h`, so a length constraint here would add nothing and
+/// would be wrong the day a suite changes hash.
+fn system_protocol_connect_session_proof() -> TypeDefinition {
+    TypeDefBuilder::new("system/protocol/connect/session-proof")
+        .field("role", t("primitive/string"))
+        .field("peer_id", t("system/peer-id"))
+        .field("binding", t("primitive/bytes"))
+        .build()
+}
+
+/// The responder's declaration — §3.8, its `0.8.3.26` shape.
+///
+/// ⛔ **`nonce` is GONE, and `compression`/`encryption` were never in §3.8.**
+/// `0.8.3.26` retires the issued nonce outright (*"the session's binding `h`
+/// replaces the issued nonce"*), and §4.7 makes `invalid_nonce` and
+/// `connection_sequence_error` MUST-NOT-emit. `compression` and `encryption`
+/// are a pre-session fossil: §4.0 is the sole protection and it *"can [not] be
+/// negotiated off"*, so there is nothing for a hello to advertise.
+///
+/// ⚠ **A served type that declares a deleted field is a cross-impl divergence
+/// with no code path to find it** — nothing in this tree reads
+/// `hello.compression`, so no test could go red, and `entity-core-go`'s
+/// `type_system.type_system_protocol_connect_hello_match` is the only
+/// instrument that sees it. That is the same class as `hello.timestamp` going
+/// missing, inverted: there a required member was absent, here deleted members
+/// were present.
 fn system_protocol_connect_hello() -> TypeDefinition {
     TypeDefBuilder::new("system/protocol/connect/hello")
         .field("peer_id", t("system/peer-id"))
-        .field("nonce", t("primitive/bytes"))
         .field("protocols", arr(t("primitive/string")))
         .field("timestamp", t("primitive/uint"))
         .field("hash_formats", opt_arr(t("primitive/string")))
         .field("key_types", opt_arr(t("primitive/string")))
-        .field("compression", opt_arr(t("primitive/string")))
-        .field("encryption", opt_arr(t("primitive/string")))
+        // S-8's declared `S` (§5.5). Optional in §3.8's listing.
+        .field("skew_ms", opt("primitive/uint"))
         .build()
 }
 
+/// The initiator's identity and declarations — §3.8, its `0.8.3.26` shape.
+///
+/// ⛔ **`nonce` out; `protocols`, `timestamp`, `hash_formats`, `key_types` and
+/// `grant` in.** The negotiation moved onto `authenticate` because `0.8.3.26`
+/// inverted the flow: the responder's `hello` is now its **first frame**, sent
+/// before it has heard anything, so the initiator's declarations can no longer
+/// ride a `hello` of its own — there is none. `authenticate` is the only leg
+/// the initiator sends, so it carries everything §4.6 step 0 negotiates.
+///
+/// ⚠ **`grant` is the symmetry half** (§4.4): *"Both ends grant by one rule —
+/// floor ∪ the granter's policy entry for that identity."* A serving peer that
+/// dials sends `grant` with at least its floor, and the responder's grant to
+/// the initiator is the `authenticate` response. Optional, because a peer that
+/// serves nothing has an empty floor and grants nothing.
 fn system_protocol_connect_authenticate() -> TypeDefinition {
     TypeDefBuilder::new("system/protocol/connect/authenticate")
         .field("peer_id", t("system/peer-id"))
         .field("public_key", t("primitive/bytes"))
         .field("key_type", t("primitive/string"))
-        .field("nonce", t("primitive/bytes"))
+        .field("protocols", arr(t("primitive/string")))
+        .field("timestamp", t("primitive/uint"))
+        .field("hash_formats", opt_arr(t("primitive/string")))
+        .field("key_types", opt_arr(t("primitive/string")))
+        .field("grant", opt("system/capability/grant"))
         .build()
 }
 
@@ -2813,6 +2866,7 @@ pub fn all_core_types() -> Vec<TypeDefinition> {
         system_protocol_envelope(),
         system_protocol_connect_hello(),
         system_protocol_connect_authenticate(),
+        system_protocol_connect_session_proof(),
         system_protocol_execute(),
         system_protocol_execute_response(),
         system_protocol_error(),

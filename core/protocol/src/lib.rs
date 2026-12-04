@@ -7,6 +7,9 @@
 
 mod connect;
 mod response;
+/// §4.6's session proofs — the entity that replaced the issued nonce
+/// (`0.8.3.26`).
+mod session_proof;
 mod verify;
 
 use thiserror::Error;
@@ -14,10 +17,10 @@ use thiserror::Error;
 // Re-export public API
 pub use connect::{
     build_authenticate_envelope, build_connect_execute, build_connect_execute_at,
-    check_response_hello_peer_id, default_advertised_hash_formats, default_advertised_key_types,
-    default_advertised_protocols, hello_timestamp_now, negotiate_active_format,
-    protocols_compatible, AuthenticateData, Connection, ConnectionState, HelloData,
-    CONNECT_OPERATIONS, CONNECT_PATH,
+    build_responder_first_frame, check_response_hello_peer_id, default_advertised_hash_formats,
+    default_advertised_key_types, default_advertised_protocols, hello_timestamp_now,
+    negotiate_active_format, protocols_compatible, AuthenticateData, Connection, ConnectionState,
+    HelloData, CONNECT_OPERATIONS, CONNECT_PATH,
 };
 // ⛔ **The `durable` module is DELETED.** It held the seam gate (revision 11
 // withdrew the rule), `OperatorChoices` / `TreeOperatorChoices` (the
@@ -30,6 +33,10 @@ pub use response::{
     build_error_response, build_error_response_with_marker, build_execute_response,
     build_execute_response_full, build_execute_response_with_included, extract_rejected_marker,
     extract_response_request_id, parse_execute_response, ParsedResponse,
+};
+pub use session_proof::{
+    author as author_session_proof, verify as verify_session_proof, SessionProofData, SessionRole,
+    VerifiedProof,
 };
 pub use verify::{
     capability_path_for_scan, chain_validity, check_creator_authority, collect_authority_chain,
@@ -249,19 +256,19 @@ pub enum ProtocolError {
     #[error("authentication failed: {0}")]
     AuthenticationFailed(&'static str),
 
-    /// V7 §4.6 step 1 / §4.7 row 6: the `authenticate` did not echo the nonce
-    /// this responder issued in its `hello` response (or none had been issued).
-    /// **401 `invalid_nonce`** — the connection handshake is the authentication
-    /// boundary (§4.6), so a nonce failure is authentication-class, never the
-    /// 400 a malformed frame would earn and never a 409 state conflict (the
-    /// Hardening block pins that explicitly for a replayed authenticate).
-    ///
-    /// Distinct from [`Self::AuthenticationFailed`] because §4.7 is a MUST-emit
-    /// `(code, status)` contract: collapsing the two is non-conformant even
-    /// though both are 401.
-    #[error("invalid nonce: {0}")]
-    InvalidNonce(&'static str),
-
+    // ⛔ **`InvalidNonce` IS DELETED, and the deletion is the conformance fix
+    // `[MUST]` (§4.7 *Retired*, 0.8.3.26).** *"Retired: `invalid_nonce` and
+    // `connection_sequence_error`. … Implementations MUST NOT emit either."*
+    //
+    // ⚠ **This enum is not `#[non_exhaustive]` and is matched exhaustively
+    // downstream, so removing a variant is a BREAKING change** (`AGENTS.md`) —
+    // taken deliberately rather than left as a variant nothing constructs. A
+    // dead variant on a MUST-NOT-emit code is worse than a breaking removal: it
+    // keeps a `code()` row alive that `status_code_vocabulary.rs` would freeze
+    // as a spelling this tree emits, and the next reader cannot tell a retired
+    // code from a current one. That is this round's own lesson in the other
+    // direction — *a stale deliberate value reads exactly like a current
+    // decision*.
     /// V7 §4.6 step 3 / §4.7 row 8: `authenticate.peer_id` is not the peer-id
     /// derived from `authenticate.public_key`, or it disagrees with the
     /// `hello.peer_id` for the same connection. **401 `identity_mismatch`**.
@@ -337,10 +344,10 @@ impl ProtocolError {
             Self::CapabilityExpired => Some("capability_expired"),
             Self::CapabilityNotYetValid => Some("capability_not_yet_valid"),
             Self::AuthenticationFailed(_) => Some("authentication_failed"),
-            // §4.7 rows 6 + 8 — the two connect-handshake failures that are 401
-            // but are NOT `authentication_failed`. The table forbids collapsing
-            // them (see the variants' docs).
-            Self::InvalidNonce(_) => Some("invalid_nonce"),
+            // §4.7's one remaining connect-handshake failure that is 401 and is
+            // NOT `authentication_failed`. The table forbids collapsing them.
+            // ⚠ **Row 6 (`invalid_nonce`) was its pair and is retired**
+            // (0.8.3.26) — there is no row and no variant.
             Self::IdentityMismatch(_) => Some("identity_mismatch"),
             Self::CapabilityFormatCodeMismatch(_, _) => Some("capability_denied"),
             Self::MissingEntity(_) => Some("capability_denied"),
@@ -428,7 +435,6 @@ impl ProtocolError {
             // here, and only the `code` distinguishes them (§4.7).
             Self::UnresolvableGrantee
             | Self::AuthenticationFailed(_)
-            | Self::InvalidNonce(_)
             // ⚠ **401 here is the HANDSHAKE arm.** §7.7's authorization arm —
             // *"a request it authors is 403 `peer_revoked`"* — is emitted at
             // the dispatch site with the status it owns, because this enum has
@@ -772,54 +778,70 @@ mod tests {
         assert!(!Connection::is_connect_path("system/tree"));
     }
 
-    /// Find the authenticate entity in an authenticate envelope's included map.
-    fn find_auth_entity(envelope: &Envelope) -> &Entity {
+    /// Find the session-proof in an authenticate envelope's included map.
+    ///
+    /// ⛔ **The proof, not the declaration — §4.6 step 2 locates the signature
+    /// by its `target`, and the target is the PROOF's content hash
+    /// (0.8.3.26).** These two tests used to look up the authenticate entity;
+    /// `authenticate` is now unsigned, and §4.6 says why that is sound rather
+    /// than a gap — *"every declaration crosses inside the session, where
+    /// altering it fails the AEAD"*.
+    fn find_proof(envelope: &Envelope) -> &Entity {
         envelope
             .included
             .values()
-            .find(|e| e.entity_type == entity_types::TYPE_AUTHENTICATE)
-            .expect("authenticate entity not found in included")
+            .find(|e| e.entity_type == entity_types::TYPE_SESSION_PROOF)
+            .expect("session-proof not found in included")
+    }
+
+    const TEST_BINDING: [u8; 32] = [0x11u8; 32];
+
+    fn authenticate_fixture(kp: &Keypair) -> Envelope {
+        build_authenticate_envelope(
+            &IdentityKeypair::Ed25519(kp.clone_inner()),
+            &TEST_BINDING,
+            &connect::default_advertised_protocols(),
+            &connect::default_advertised_hash_formats(entity_hash::HASH_ALGORITHM_SHA256),
+            &connect::default_advertised_key_types(),
+        )
+        .unwrap()
     }
 
     #[test]
     fn test_build_authenticate_envelope() {
         let kp = test_keypair();
-        let nonce = vec![1u8; 32];
-        let envelope = build_authenticate_envelope(
-            &IdentityKeypair::Ed25519(kp.clone_inner()),
-            &nonce,
-            entity_hash::HASH_ALGORITHM_SHA256,
-        )
-        .unwrap();
+        let envelope = authenticate_fixture(&kp);
         assert!(envelope.validate_all().is_ok());
-        // Root is now EXECUTE; signature targets the authenticate entity (in included)
+        // Root is EXECUTE; the signature targets the session-proof.
         assert_eq!(envelope.root.entity_type, entity_types::TYPE_EXECUTE);
-        let auth_entity = find_auth_entity(&envelope);
-        assert!(envelope
-            .find_signature_for(&auth_entity.content_hash)
-            .is_some());
+        let proof = find_proof(&envelope);
+        assert!(envelope.find_signature_for(&proof.content_hash).is_some());
+        // And the declaration carries no signature of its own: a second one
+        // would be a signature no counterpart looks for.
+        let auth = envelope
+            .included
+            .values()
+            .find(|e| e.entity_type == entity_types::TYPE_AUTHENTICATE)
+            .expect("the declaration is still carried");
+        assert!(
+            envelope.find_signature_for(&auth.content_hash).is_none(),
+            "§4.6 step 2 signs the proof; a signature over the declaration is the \
+             pre-`.26` shape"
+        );
     }
 
     #[test]
     fn test_authenticate_signature_verifiable() {
         let kp = test_keypair();
-        let nonce = vec![2u8; 32];
-        let envelope = build_authenticate_envelope(
-            &IdentityKeypair::Ed25519(kp.clone_inner()),
-            &nonce,
-            entity_hash::HASH_ALGORITHM_SHA256,
-        )
-        .unwrap();
+        let envelope = authenticate_fixture(&kp);
 
-        let auth_entity = find_auth_entity(&envelope);
-        let sig_entity = envelope
-            .find_signature_for(&auth_entity.content_hash)
-            .unwrap();
+        let proof = find_proof(&envelope);
+        let sig_entity = envelope.find_signature_for(&proof.content_hash).unwrap();
         let sig_data = entity_types::SignatureData::from_entity(sig_entity).unwrap();
 
         Keypair::verify(
             &kp.public_key_bytes(),
-            &auth_entity.content_hash.to_bytes(),
+            &proof.content_hash.to_bytes(),
             &sig_data.signature,
         )
         .unwrap();
@@ -832,7 +854,6 @@ mod tests {
         let hello = HelloData {
             skew_ms: None,
             peer_id: "test-peer-123".to_string(),
-            nonce: vec![1u8; 32],
             protocols: vec!["entity-core/1.0".to_string()],
             hash_formats: vec![],
             key_types: vec![],
@@ -842,7 +863,6 @@ mod tests {
         assert_eq!(entity.entity_type, entity_types::TYPE_HELLO);
         let parsed = HelloData::from_entity(&entity).unwrap();
         assert_eq!(parsed.peer_id, "test-peer-123");
-        assert_eq!(parsed.nonce, vec![1u8; 32]);
         assert_eq!(parsed.protocols, vec!["entity-core/1.0"]);
         assert_eq!(parsed.timestamp, 1234567890);
     }
@@ -852,7 +872,6 @@ mod tests {
         let hello = HelloData {
             skew_ms: None,
             peer_id: "peer1".to_string(),
-            nonce: vec![0u8; 16],
             protocols: vec![],
             hash_formats: vec![],
             key_types: vec![],
@@ -864,70 +883,58 @@ mod tests {
         assert!(parsed.protocols.is_empty());
     }
 
-    /// Helper: wrap a hello entity in an EXECUTE envelope for testing.
-    fn wrap_hello_in_execute(hello_entity: &Entity) -> Envelope {
-        let exec_entity = build_connect_execute("test-hello", "hello", hello_entity).unwrap();
-        Envelope::new(exec_entity)
-    }
-
+    /// ⛔ **`test_connection_process_hello` is GONE because the function is
+    /// `[MUST]` (§4.1, 0.8.3.26).** A responder does not process a `hello`; it
+    /// sends one. Its replacement is two tests, in two places, because the old
+    /// one was doing two jobs: `own_hello`'s shape is pinned by
+    /// `an_emitted_hello_carries_3_8s_members_and_no_nonce`
+    /// (`connect_refusal_order_tests`), and the *receiving* half is now the
+    /// initiator's, pinned by
+    /// `the_initiator_checks_every_axis_of_the_responders_first_frame`.
+    ///
+    /// What is kept here is the state assertion, which is the one fact this
+    /// test carried that neither of those does: a responder starts at
+    /// `AwaitingAuthenticate` and an initiator at `AwaitingHello`.
     #[test]
-    fn test_connection_process_hello() {
-        let local_kp = Keypair::from_seed([1u8; 32]);
-        let remote_kp = Keypair::from_seed([2u8; 32]);
-
-        let mut conn = Connection::new(local_kp.peer_id());
-
-        let remote_hello = HelloData {
-            skew_ms: None,
-            peer_id: remote_kp.peer_id().as_str().to_string(),
-            nonce: vec![42u8; 32],
-            protocols: vec!["entity-core/1.0".to_string()],
-            hash_formats: vec![],
-            key_types: vec![],
-            timestamp: connect::hello_timestamp_now(),
-        };
-        let hello_entity = remote_hello.to_entity().unwrap();
-        let hello_envelope = wrap_hello_in_execute(&hello_entity);
-
-        let (response_hello, request_id) = conn.process_hello(&hello_envelope).unwrap();
-        assert_eq!(response_hello.peer_id, local_kp.peer_id().as_str());
-        assert_eq!(request_id, "test-hello");
-        assert_eq!(conn.state, ConnectionState::AwaitingAuthenticate);
-        assert!(conn.remote_peer_id.is_some());
+    fn a_responder_never_awaits_a_hello_and_an_initiator_always_does() {
+        let local = Keypair::from_seed([1u8; 32]);
+        let binding = [0x33u8; 32];
+        assert_eq!(
+            Connection::for_session(local.peer_id(), binding, true).state,
+            ConnectionState::AwaitingAuthenticate,
+            "§4.1: *immediately after `M2` the responder sends its first frame* — there \
+             is no state in which it waits to be greeted"
+        );
+        assert_eq!(
+            Connection::for_session(local.peer_id(), binding, false).state,
+            ConnectionState::AwaitingHello,
+            "the initiator awaits that frame, and §4.7 makes it authenticate the \
+             responder *before it identifies itself*"
+        );
+        assert_eq!(
+            Connection::for_session(local.peer_id(), binding, false).binding,
+            binding,
+            "and both ends hold the session's own `h`, which is what §4.6's proofs sign"
+        );
     }
 
     #[test]
     fn test_connection_process_authenticate() {
         let local_kp = Keypair::from_seed([1u8; 32]);
         let remote_kp = Keypair::from_seed([2u8; 32]);
+        let binding = [0x44u8; 32];
 
-        let mut conn = Connection::new(local_kp.peer_id());
+        // §4.1: a responder's connection is ready for `authenticate` the moment
+        // the key exchange completes — there is no hello leg to drive first,
+        // which is the whole shape of the `.26` flow.
+        let mut conn = Connection::for_session(local_kp.peer_id(), binding, true);
 
-        // Process hello first (wrapped in EXECUTE). `protocols` is spelled out
-        // because §4.5 gives it no default and 0.8.2.4 refuses the empty set at
-        // `400 invalid_request` — this is a setup step for the authenticate
-        // assertions below, so it has to get past the hello gate rather than
-        // measure it. `hash_formats`/`key_types` stay empty on purpose: those
-        // two DO have defaults, and leaving them so keeps the fixture honest
-        // about which fields carry a floor.
-        let remote_hello = HelloData {
-            skew_ms: None,
-            peer_id: remote_kp.peer_id().as_str().to_string(),
-            nonce: vec![42u8; 32],
-            protocols: default_advertised_protocols(),
-            hash_formats: vec![],
-            key_types: vec![],
-            timestamp: connect::hello_timestamp_now(),
-        };
-        let hello_entity = remote_hello.to_entity().unwrap();
-        conn.process_hello(&wrap_hello_in_execute(&hello_entity))
-            .unwrap();
-
-        // Build authenticate with our nonce (now wrapped in EXECUTE)
         let auth_envelope = build_authenticate_envelope(
             &IdentityKeypair::Ed25519(remote_kp.clone_inner()),
-            &conn.local_nonce,
-            entity_hash::HASH_ALGORITHM_SHA256,
+            &binding,
+            &default_advertised_protocols(),
+            &connect::default_advertised_hash_formats(entity_hash::HASH_ALGORITHM_SHA256),
+            &connect::default_advertised_key_types(),
         )
         .unwrap();
 

@@ -59,6 +59,9 @@ pub mod runtime;
 pub mod seed_policy;
 pub mod server;
 pub mod session_entity;
+/// The seam between §4.0's session layer and §1.6's frame stream — the only
+/// place `core/session` (a leaf, no I/O) is given a socket.
+pub mod session_link;
 /// EXTENSION-NETWORK §6.7.1 srflx gathering — the client half that turns a
 /// reflector's observation into the `srflx` candidate a punch fires at. Needs
 /// both extensions: the operation is NETWORK's, the candidate is SIGNALING's.
@@ -7248,19 +7251,29 @@ mod tests {
     }
 
     /// RT-6 (§4.6, bucket-B `entity-system-architecture`
-    /// `HANDOFF-2026-07-27-cohort-0.8.1-bucketB-update-packet.md`): the
-    /// handshake nonce is single-use. A second, well-formed, fully-
-    /// capability-authorized `authenticate` EXECUTE on
-    /// `system/protocol/connect`, sent through the ALREADY-Established
-    /// generic dispatch path on the SAME connection, MUST be rejected `401
-    /// invalid_nonce`. This exercises the intercept with a request that
-    /// *does* carry `author`/`capability` and passes generic verification —
-    /// [`test_rt6_bare_authenticate_replay_returns_401_invalid_nonce`] below
-    /// covers the other shape (no `author`/`capability`, the one the oracle's
-    /// vector actually sends), which is what the pre-verification placement
-    /// of the intercept exists for.
+    /// `HANDOFF-2026-07-27-cohort-0.8.1-bucketB-update-packet.md`): a second,
+    /// well-formed, fully-capability-authorized `authenticate` EXECUTE on
+    /// `system/protocol/connect`, sent through the ALREADY-Established generic
+    /// dispatch path on the SAME connection.
+    ///
+    /// ⛔ **The expected pair CHANGED to `409 connection_already_established`
+    /// `[MUST]` (§4.2, §4.7 *Retired*, 0.8.3.26).** This row asserted `401
+    /// invalid_nonce` on the premise that *the handshake nonce is single-use*.
+    /// `h` replaced the nonce, §4.7 forbids emitting the code at all, and §4.2
+    /// names the replacement in terms: *"A second `authenticate` is 409
+    /// `connection_already_established`."*
+    ///
+    /// ⚠ **What RT-6 was FOR survives the change, and it is the reason this row
+    /// is re-pointed rather than deleted.** The bucket-B finding was never
+    /// really about the code: it was that the intercept must run
+    /// **pre-verification**, because the oracle's replay sends a bare
+    /// connect-EXECUTE with no `author`, which generic §5.2 verification refuses
+    /// first — *silently masking the replay as a generic auth failure*. That
+    /// placement is still load-bearing and still measured, by this row and by
+    /// its `_bare_` sibling below, which covers the no-`author` shape the
+    /// vector actually sends.
     #[tokio::test]
-    async fn test_rt6_authenticate_replay_returns_401_invalid_nonce() {
+    async fn test_rt6_authenticate_replay_is_409_already_established() {
         use transport::{MemoryConnector, MemoryListener, MemoryTransportRegistry};
         let registry = MemoryTransportRegistry::new();
 
@@ -7312,8 +7325,9 @@ mod tests {
         server_handle.abort();
 
         assert_eq!(
-            resp.status, 401,
-            "replayed authenticate must be 401, got {}: {:?}",
+            resp.status, 409,
+            "§4.2: a second `authenticate` is a STATE conflict, not an authentication \
+             failure — got {}: {:?}",
             resp.status, resp.result
         );
         let v: ciborium::Value = ciborium::from_reader(resp.result.data.as_slice()).unwrap();
@@ -7323,7 +7337,11 @@ mod tests {
             .iter()
             .find(|(k, _)| k.as_text() == Some("code"))
             .and_then(|(_, v)| v.as_text());
-        assert_eq!(code, Some("invalid_nonce"));
+        assert_eq!(
+            code,
+            Some("connection_already_established"),
+            "§4.7 retires `invalid_nonce` and a peer MUST NOT emit it (0.8.3.26)"
+        );
     }
 
     /// RT-6, the shape the oracle's `handshake_nonce_single_use` vector
@@ -7336,10 +7354,18 @@ mod tests {
     /// wire pre-fix by `entity-core-go`
     /// `docs/validation/reports/2026-07-27-0.8.1-bucketB-revalidation-after-sibling-fixes.md`:
     /// this shape fell through to generic verification and came back `401
-    /// authentication_failed` (missing author), not `invalid_nonce` — the
+    /// authentication_failed` (missing author) rather than the connect row — the
     /// intercept sat on the wrong side of `verify_request_with_ctx`.
+    ///
+    /// ⛔ **The pair is `409 connection_already_established` now** (§4.2, §4.7
+    /// *Retired*, 0.8.3.26) — see the sibling above for why the row survives the
+    /// retirement: the finding was about the intercept's PLACEMENT, and the
+    /// placement is unchanged. ⭐ **This row is in fact the sharper of the two
+    /// after the change**, because `401 authentication_failed` and `401
+    /// invalid_nonce` at least shared a status, so a regression to generic
+    /// verification only moved the code; against `409` it moves both.
     #[tokio::test]
-    async fn test_rt6_bare_authenticate_replay_returns_401_invalid_nonce() {
+    async fn test_rt6_bare_authenticate_replay_is_409_already_established() {
         use remote::RemoteEndpoint;
         use transport::{MemoryConnector, MemoryListener, MemoryTransportRegistry};
         let registry = MemoryTransportRegistry::new();
@@ -7388,8 +7414,8 @@ mod tests {
         server_handle.abort();
 
         assert_eq!(
-            resp.status, 401,
-            "bare-shape replayed authenticate must be 401, got {}: {:?}",
+            resp.status, 409,
+            "§4.2: a second `authenticate` is a STATE conflict — got {}: {:?}",
             resp.status, resp.result
         );
         let v: ciborium::Value = ciborium::from_reader(resp.result.data.as_slice()).unwrap();
@@ -7401,8 +7427,10 @@ mod tests {
             .and_then(|(_, v)| v.as_text());
         assert_eq!(
             code,
-            Some("invalid_nonce"),
-            "must not fall through to generic verification's authentication_failed"
+            Some("connection_already_established"),
+            "must not fall through to generic verification's `401 \
+             authentication_failed` — the intercept runs PRE-verification, and that \
+             placement is what RT-6 was for"
         );
     }
 
@@ -9812,8 +9840,13 @@ mod tests {
         .expect("the acceptor can author its origination");
 
         // 1. No ledger entry — refused, as today.
-        let refused =
-            connection::dispatch_request(&wield, shared.clone(), Some(&acceptor_pid)).await;
+        let refused = connection::dispatch_request_on_session(
+            &wield,
+            shared.clone(),
+            Some(&acceptor_pid),
+            None,
+        )
+        .await;
         assert_eq!(
             (status_of(&refused), carries(&refused, "missing_signature")),
             (403, true),
@@ -9855,8 +9888,13 @@ mod tests {
             remote::reciprocal_cap_hash(&other_grant).expect("one cap in the grant"),
             other_grant.included.values().cloned().collect(),
         );
-        let wrong_cap =
-            connection::dispatch_request(&wield, shared.clone(), Some(&acceptor_pid)).await;
+        let wrong_cap = connection::dispatch_request_on_session(
+            &wield,
+            shared.clone(),
+            Some(&acceptor_pid),
+            None,
+        )
+        .await;
         assert_eq!(
             (
                 status_of(&wrong_cap),
@@ -9875,8 +9913,13 @@ mod tests {
             .lock()
             .unwrap()
             .record(acceptor_pid.clone(), cap_hash, bundle);
-        let accepted =
-            connection::dispatch_request(&wield, shared.clone(), Some(&acceptor_pid)).await;
+        let accepted = connection::dispatch_request_on_session(
+            &wield,
+            shared.clone(),
+            Some(&acceptor_pid),
+            None,
+        )
+        .await;
         assert!(
             !carries(&accepted, "missing_signature"),
             "§7a.2a: the acceptor wielded a grant WE minted and delivered to it, \
@@ -9894,10 +9937,11 @@ mod tests {
         //    store-only revocation walk, arriving by a different route. Both
         //    impls caught a wrong wielder today, which is why neither filed it;
         //    the divergence is only visible at this cross-peer seam.
-        let delegated = connection::dispatch_request(
+        let delegated = connection::dispatch_request_on_session(
             &wield,
             shared.clone(),
             Some("2KsomeDelegateWieldingOurCap"),
+            None,
         )
         .await;
         assert!(
@@ -9965,9 +10009,13 @@ mod tests {
                 let root =
                     entity_protocol::build_connect_execute_at(&uri, "c13-probe", "get", &params)
                         .expect("a bare EXECUTE at an arbitrary uri");
-                let resp =
-                    connection::dispatch_request(&entity_entity::Envelope::new(root), shared, None)
-                        .await;
+                let resp = connection::dispatch_request_on_session(
+                    &entity_entity::Envelope::new(root),
+                    shared,
+                    None,
+                    None,
+                )
+                .await;
                 let parsed =
                     entity_protocol::parse_execute_response(&resp).expect("response parses");
                 let value: entity_ecf::Value = ciborium::from_reader(parsed.result.data.as_slice())
@@ -10138,7 +10186,7 @@ mod tests {
             )
             .expect("the caller can author the frame");
             let shared = shared.clone();
-            async move { connection::dispatch_request(&wield, shared, None).await }
+            async move { connection::dispatch_request_on_session(&wield, shared, None, None).await }
         };
 
         // --- The two foreign spellings: both MUST be refused, same pair. ---
@@ -10200,65 +10248,44 @@ mod tests {
             );
         }
     }
-
-    /// §4.2 / §4.6 step 1 / §4.7 row 6 (FM-1) — an `authenticate` arriving
-    /// before any hello nonce has been issued is `401 invalid_nonce`, on BOTH
-    /// transports.
+    /// §4.6 step 1 / §4.2 / §4.7 step 2 — the three refusals a fresh session's
+    /// **first inbound frame** can earn, over a real §4.0 session.
     ///
-    /// We emitted `400 handshake_failed` — a code that appears nowhere in the
-    /// spec corpus, so non-conformant under any reading of §4.7's MUST-emit
-    /// contract. Both entry points matched on `conn.state` and never looked at
-    /// the frame's operation, so the frame was processed AS A HELLO and failed
-    /// through the catch-all.
+    /// ⭐ **This test is `FM-1`'s successor and the rename is the account
+    /// `[MUST]` (§4.1, §4.7 *Retired*, 0.8.3.26).** It was
+    /// `prehello_authenticate_is_invalid_nonce_on_both_transports`, and every
+    /// word of that name is now false: there is no pre-hello position (the
+    /// responder sends its first frame before it reads one), there is no nonce,
+    /// and `invalid_nonce` is a code a peer MUST NOT emit. **The input it
+    /// measured is still exactly the attack that matters** — *a captured frame
+    /// replayed onto a fresh connection* — so the row survives with a different
+    /// mechanism answering it: the proof's `binding` is some other session's
+    /// `h`, which is §4.6 step 1's replay arm, `401 authentication_failed`.
     ///
-    /// **The control is what stops this from being a rename.** Rows 2 and 4 send
-    /// a frame that is genuinely not a hello and not an `authenticate` either.
-    /// Had we "fixed" this by relabelling `handshake_error_envelope`'s default,
-    /// rows 1 and 3 would pass and the controls would go red — a conformant pair
-    /// reached over an incorrect path, reporting "invalid nonce" for a malformed
-    /// `hello` too. Status alone cannot separate the readings either, so the
-    /// CODE is pinned on every row.
+    /// ⭐ **And the replacement is STRICTLY stronger, which is worth stating
+    /// because the old row was good.** The nonce bound a proof to *a challenge
+    /// this responder issued*; `h` binds it to *this key exchange*, which an
+    /// on-path party cannot forge (§4.0: `NN` *"is defeated by §4.6's proofs
+    /// over `h`"*). The old row needed the responder to remember what it had
+    /// issued and to consume it exactly once; this one needs no state at all,
+    /// so there is no refusal path that can forget to consume and no
+    /// same-millisecond window to get wrong.
     ///
-    /// **The control's expected value changed with FM-2, and the honest account
-    /// of what that cost is the point of this paragraph.** It read *"must still
-    /// exit through the catch-all as `400 handshake_failed`"*. §4.7 row 10 now
-    /// refuses an unimplemented operation by name as `400 invalid_request`, so
-    /// `goodbye` **no longer reaches the catch-all at all** — and the control
-    /// passed FM-2's change untouched, because it asserted only
-    /// `status == 400 && !invalid_nonce`, which both codes satisfy.
+    /// **What `FM-1` taught, kept verbatim, because the lesson outlived the
+    /// code:** *dispatch-on-state was the defect and the code string was the
+    /// symptom.* Both entry points matched on `conn.state` and never looked at
+    /// the frame's operation, so a frame reached the wrong handler and exited
+    /// through a catch-all. Rows 2 and 4 below are the ones that fail if the
+    /// discrimination is ever re-keyed on state instead of on the operation.
     ///
-    /// Measured rather than assumed: with the rows below pinning `goodbye` to
-    /// `invalid_request`, relabelling `handshake_error_envelope`'s default to
-    /// `invalid_nonce` **still left this test green**. The anti-rename property
-    /// was gone, not preserved. Rows 5+6 restore it with a frame that does still
-    /// reach the catch-all — a `hello` whose params are not a hello — and that
-    /// mutation now reddens them. Rows 2+4 keep their own (different) job: they
-    /// fail if FM-1's discrimination is re-keyed on connection *state* instead
-    /// of on the frame's *operation*. Row 10's own teeth are in
-    /// `incompatible_protocol_and_unknown_connect_op_on_both_transports`.
-    ///
-    /// **And then 0.8.2.5 retired the control's discriminator outright, which is
-    /// the same lesson arriving from the third direction.** That fold names
-    /// `handshake_failed` a code in no spec code set and forbids emitting it at
-    /// all, so the catch-all is now `invalid_request` — the same code row 10
-    /// emits, because §4.7 says they are the same class. The property rows 5+6
-    /// used to have ("the residual has a private code, so relabelling it is
-    /// visible") is therefore **gone by ruling, not by oversight**, and no
-    /// rewriting of these rows can bring it back. What they assert instead is
-    /// what still discriminates: the residual is `(400, invalid_request)` and is
-    /// specifically none of the three coded pairs that surround it — row 6's
-    /// `(401, invalid_nonce)`, the out-of-order row's `(409,
-    /// connection_sequence_error)`, or CE-1's `(401, authentication_failed)`.
-    /// The `!handshake_failed` term is the new one and it is the teeth for the
-    /// sweep: it fails if either call-site default is put back.
-    ///
-    /// Both transports, because arch found the second one after the filing seat
-    /// named only the first: the TCP handshake reads its first frame in
-    /// `handle_connection` and the http-live dispatcher routes by session state
-    /// in `dispatch_session_envelope`. One helper serves both; two rows measure
-    /// both, so a fix applied to one is not mistaken for a fix.
+    /// **Both transports, because arch found the second one after the filing
+    /// seat named only the first.** ⚠ The http-live rows now measure a
+    /// **fence** rather than a flow: that binding cannot run §4.0's exchange and
+    /// refuses its handshake (`A-R14-2`), so what they pin is that the fence is
+    /// coded and reachable rather than a bare close — which is the same
+    /// obligation §4.6 puts on every pre-establishment refusal.
     #[tokio::test]
-    async fn prehello_authenticate_is_invalid_nonce_on_both_transports() {
+    async fn a_fresh_sessions_first_frame_earns_the_three_coded_refusals() {
         use entity_wire::{read_frame, write_frame, DEFAULT_MAX_FRAME_SIZE};
 
         fn pair_of(env: &entity_entity::Envelope) -> (u32, bool, bool, bool) {
@@ -10273,7 +10300,10 @@ mod tests {
             };
             (
                 status,
-                has("invalid_nonce"),
+                // ⛔ The two RETIRED codes (§4.7, 0.8.3.26) — every row below
+                // asserts their absence, which is what makes this test a gate
+                // for the retirement and not only for the three live refusals.
+                has("invalid_nonce") || has("connection_sequence_error"),
                 has("invalid_request"),
                 has("handshake_failed"),
             )
@@ -10284,213 +10314,211 @@ mod tests {
             .build()
             .unwrap();
         let shared = peer.shared();
-        let fmt = shared.config.home_hash_format;
 
-        // A well-formed `authenticate`, authored against a nonce this peer never
-        // issued — i.e. exactly a captured frame replayed onto a fresh
-        // connection, which is the attack §4.6 step 1 exists to stop.
         let dialer = IdentityKeypair::from(Keypair::from_seed([95u8; 32]));
-        let captured_nonce = [7u8; 32];
-        let authenticate =
-            entity_protocol::build_authenticate_envelope(&dialer, &captured_nonce, fmt)
-                .expect("a well-formed authenticate");
 
-        // A frame that is neither a hello nor an `authenticate` — the control.
+        // A frame that is neither `authenticate` nor any implemented connect
+        // operation — §4.7 step 2, `501`, in any state.
         let junk = entity_entity::Entity::new(
             "test/v1",
             entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![])),
         )
         .expect("junk params");
-        let not_a_hello = entity_entity::Envelope::new(
+        let unimplemented_op = entity_entity::Envelope::new(
             entity_protocol::build_connect_execute("fm1-control", "goodbye", &junk)
                 .expect("connect execute"),
         );
 
-        // Drive one frame as the FIRST thing a TCP-shaped connection ever sees.
-        let over_tcp = |frame_env: entity_entity::Envelope, shared: Arc<PeerShared>| async move {
-            let (mut client, server) = crate::transport::memory_transport_pair();
+        // An `authenticate` whose params are not an authenticate: it passes the
+        // operation-name check, passes CE-1 (it IS on the connect path), and
+        // fails inside `process_authenticate` — the only way left to reach
+        // `handshake_error_envelope`'s default.
+        let malformed_authenticate = entity_entity::Envelope::new(
+            entity_protocol::build_connect_execute("fm1-malformed", "authenticate", &junk)
+                .expect("connect execute"),
+        );
+
+        /// Drive one frame as the first thing a session ever carries.
+        ///
+        /// ⚠ **Three steps now, not one** — the exchange, the responder's first
+        /// frame, then the probe. A test that still wrote straight at the socket
+        /// would be measuring `CH-R6`'s four-byte offer check.
+        async fn over_tcp(
+            frame_env: entity_entity::Envelope,
+            shared: Arc<PeerShared>,
+        ) -> entity_entity::Envelope {
+            let (client, server) = crate::transport::memory_transport_pair();
+            // Returns Err after writing the refusal — the connection closes,
+            // which is correct and is not what these rows measure.
             let handshake = tokio::spawn(async move {
-                // Returns Err after writing the refusal — the connection closes,
-                // which is correct and is not what these rows measure.
                 let _ = connection::handle_connection(server, shared).await;
             });
-
-            let frame = entity_wire::encode_envelope(&frame_env);
-            write_frame(&mut client.writer, &frame)
+            let mut dialed = crate::session_link::dial_session(client)
                 .await
-                .expect("the dialer can send its first frame");
-            let response = read_frame(&mut client.reader, DEFAULT_MAX_FRAME_SIZE)
+                .expect("§4.0's exchange and §4.1's first frame");
+            let frame = entity_wire::encode_envelope(&frame_env);
+            write_frame(&mut dialed.writer, &frame)
+                .await
+                .expect("the dialer can send on the session");
+            let response = read_frame(&mut dialed.reader, DEFAULT_MAX_FRAME_SIZE)
                 .await
                 .expect(
                     "§4.6: the refusal MUST surface as a wire EXECUTE_RESPONSE, \
                      not a bare close — an undiagnosable drop is non-conformant \
                      whatever the peer thinks of the frame",
                 );
+            // ⛔ **Drop the dialer BEFORE awaiting the server task.** Most
+            // probes here make `handle_connection` write a refusal and return,
+            // so the await terminates — but a probe that ESTABLISHES leaves the
+            // server in its message loop blocked on `read_frame`, and awaiting
+            // it while this scope still holds the client is a deadlock. That is
+            // exactly what the overlapping-`protocols` control does, and it is
+            // the shape CE-1's row 4 already carried a paragraph about.
+            drop(dialed);
             let _ = handshake.await;
             entity_wire::decode_envelope(&response).expect("a decodable response")
-        };
+        }
 
-        // --- Row 1: TCP, the pre-hello `authenticate`. ---
-        assert_eq!(
-            pair_of(&over_tcp(authenticate.clone(), shared.clone()).await),
-            (401, true, false, false),
-            "TCP: a pre-hello `authenticate` MUST be `401 invalid_nonce` (§4.7 \
-             row 6). `handle_connection` reads its first frame and handed it to \
-             `build_hello_response_envelope`, which rejected it as a non-hello \
-             and exited through the `handshake_failed` catch-all — a code with \
-             zero occurrences in the spec corpus"
-        );
-
-        // --- Row 2: TCP control. Every OTHER out-of-order connect operation
-        //     keeps the catch-all. This is the row that fails if the "fix" was a
-        //     rename of `handshake_error_envelope`'s default code — and it lives
-        //     on the UNGATED path deliberately, so the anti-rename guard exists
-        //     in every feature configuration, not only where `http-live` is on. ---
+        // --- Row 1: a captured `authenticate` replayed onto a fresh session.
+        //     FM-1's input, answered by §4.6 step 1's REPLAY arm. ---
         {
-            let (status, invalid_nonce, invalid_request, _) =
-                pair_of(&over_tcp(not_a_hello.clone(), shared.clone()).await);
-            assert!(
-                status == 501 && !invalid_nonce && !invalid_request,
-                "TCP: a connect frame that is neither `hello` nor `authenticate` \
-                 must NOT be reported as a nonce failure — it never named the \
-                 nonce. Reporting 401 `invalid_nonce` here means the \
-                 discrimination is not on the operation at all, and row 1 is then \
-                 passing for a reason that has nothing to do with §4.6 step 1. \
-                 **The status moved 400 → 501 at 0.8.3.10** (`goodbye` is an \
-                 operation this handler does not implement, §3.3's 501 row), and \
-                 `!invalid_request` is now the term that keeps the control sharp: \
-                 it fails if the refusal regresses to the old pair or to the \
-                 malformed-frame catch-all"
+            // Authored against some other session's `h`, which is what a
+            // captured frame carries by construction.
+            let captured = entity_protocol::build_authenticate_envelope(
+                &dialer,
+                &[7u8; 32],
+                &entity_protocol::default_advertised_protocols(),
+                &entity_protocol::default_advertised_hash_formats(
+                    entity_hash::HASH_ALGORITHM_SHA256,
+                ),
+                &entity_protocol::default_advertised_key_types(),
+            )
+            .expect("a well-formed authenticate over a foreign binding");
+            assert_eq!(
+                pair_of(&over_tcp(captured, shared.clone()).await),
+                (401, false, false, false),
+                "TCP: a proof over another session's `h` is §4.6 step 1's replay arm — \
+                 `401 authentication_failed`, and NEITHER retired code. This is the \
+                 input that used to be `401 invalid_nonce`, and the mechanism that \
+                 answers it is the one the revision put in the nonce's place"
             );
         }
 
-        // --- Rows 3+4: the http-live path, which routes by session state and so
-        //     reaches the same defect by a different route. Gated because
-        //     `dispatch_session_envelope` is; the rows above are not, because a
+        // --- Row 2: the control. An operation this handler does not implement
+        //     is `501`, and specifically not a nonce failure — it never named
+        //     one. This is the row that fails if FM-1's discrimination is
+        //     re-keyed on connection *state* instead of on the frame's
+        //     *operation*, and it lives on the UNGATED path deliberately so the
+        //     guard exists in every feature configuration. ---
+        {
+            let (status, retired, invalid_request, _) =
+                pair_of(&over_tcp(unimplemented_op.clone(), shared.clone()).await);
+            assert!(
+                status == 501 && !retired && !invalid_request,
+                "TCP: §4.7 step 2 — a well-formed connect operation the responder does \
+                 not implement is `501 unsupported_operation`, **in any state**. \
+                 `!invalid_request` keeps the control sharp: a well-formed call to an \
+                 unimplemented operation is not malformed (0.8.2.30)"
+            );
+        }
+
+        // --- Rows 3+4: the http-live path. ⚠ **A FENCE now** — this binding
+        //     cannot run §4.0's exchange (`A-R14-2`), so both rows assert the
+        //     refusal is coded and carries neither retired code. Gated because
+        //     `dispatch_session_envelope` is; rows 1 and 2 are not, because a
         //     §4.6 refusal must not be reachable only through a feature gate. ---
         #[cfg(feature = "http-live")]
         {
-            let mut conn = entity_protocol::Connection::new(shared.keypair.peer_id());
-            let env =
-                connection::dispatch_session_envelope(&authenticate, &mut conn, shared.clone())
-                    .await;
-            assert_eq!(
-                pair_of(&env),
-                (401, true, false, false),
-                "http-live: same input, same pair. This transport reaches the \
-                 defect through `dispatch_session_envelope`'s `AwaitingHello` \
-                 arm rather than through the TCP first-frame read, so a fix \
-                 landed at one entry point does not cover it"
-            );
-
-            let mut conn = entity_protocol::Connection::new(shared.keypair.peer_id());
-            let env =
-                connection::dispatch_session_envelope(&not_a_hello, &mut conn, shared.clone())
-                    .await;
-            let (status, invalid_nonce, invalid_request, _) = pair_of(&env);
-            assert!(
-                status == 501 && !invalid_nonce && !invalid_request,
-                "http-live: the control on this transport — the two transports \
-                 build their error envelopes at two different call sites, so a \
-                 rename at one is invisible to the other's rows. Same 400 → 501 \
-                 correction (0.8.3.10)"
-            );
-        }
-
-        // --- Rows 5+6: the CATCH-ALL, which rows 2 and 4 stopped reaching when
-        //     §4.7 row 10 gave `goodbye` a coded refusal of its own. A `hello`
-        //     whose params are not a hello is a genuinely malformed frame: it
-        //     passes the operation-name check (`hello` is implemented), passes
-        //     the pre-hello `authenticate` check, passes CE-1 (it IS on the
-        //     connect path), and fails inside `build_hello_response_envelope` —
-        //     which is the only way left to land on `handshake_error_envelope`'s
-        //     default.
-        //
-        //     That default was `handshake_failed` and is `invalid_request` since
-        //     0.8.2.5, which forbids the former as a code in no spec code set.
-        //     So these rows no longer separate the residual from row 10 BY CODE
-        //     — the ruling merged them — and the `!handshake_failed` term is
-        //     what they buy instead: it is the only assertion in this file that
-        //     reddens if either call-site default is reverted. ---
-        let malformed_hello = entity_entity::Envelope::new(
-            entity_protocol::build_connect_execute(
-                "fm1-malformed-hello",
-                "hello",
-                &entity_entity::Entity::new(
-                    "test/v1",
-                    entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![])),
-                )
-                .expect("junk params"),
+            let probe = entity_protocol::build_authenticate_envelope(
+                &dialer,
+                &[7u8; 32],
+                &entity_protocol::default_advertised_protocols(),
+                &entity_protocol::default_advertised_hash_formats(
+                    entity_hash::HASH_ALGORITHM_SHA256,
+                ),
+                &entity_protocol::default_advertised_key_types(),
             )
-            .expect("connect execute"),
-        );
-        {
-            let (status, invalid_nonce, invalid_request, handshake_failed) =
-                pair_of(&over_tcp(malformed_hello.clone(), shared.clone()).await);
-            assert!(
-                status == 400 && invalid_request && !invalid_nonce && !handshake_failed,
-                "TCP: a malformed `hello` is neither a nonce failure nor an \
-                 unimplemented operation — it is the residual catch-all, which \
-                 0.8.2.5 moved from `handshake_failed` (a code in no spec code \
-                 set, forbidden outright) to §4.7's `invalid_request` class. \
-                 The `!handshake_failed` term is the sweep's teeth: reverting \
-                 either call-site default reddens exactly this row"
-            );
-        }
-        #[cfg(feature = "http-live")]
-        {
+            .expect("authenticate");
             let mut conn = entity_protocol::Connection::new(shared.keypair.peer_id());
             let env =
-                connection::dispatch_session_envelope(&malformed_hello, &mut conn, shared.clone())
-                    .await;
-            let (status, _, invalid_request, handshake_failed) = pair_of(&env);
+                connection::dispatch_session_envelope(&probe, &mut conn, shared.clone()).await;
+            let (status, retired, _, handshake_failed) = pair_of(&env);
             assert!(
-                status == 400 && invalid_request && !handshake_failed,
-                "http-live: the same residual, on this transport's own call \
-                 site — the two transports build their error envelopes at two \
-                 different call sites, so the sweep had to touch both"
+                status == 501 && !retired && !handshake_failed,
+                "http-live: the handshake is fenced and the refusal is CODED — §4.6's \
+                 status boundary obliges a coded response *before* the close, because \
+                 *a bare close is indistinguishable from a network fault*. Got \
+                 ({status})"
             );
+
+            let mut conn = entity_protocol::Connection::new(shared.keypair.peer_id());
+            let env =
+                connection::dispatch_session_envelope(&unimplemented_op, &mut conn, shared.clone())
+                    .await;
+            let (status, retired, invalid_request, _) = pair_of(&env);
+            assert!(
+                status == 501 && !retired && !invalid_request,
+                "http-live: the row-2 control on this transport — the two transports \
+                 build their error envelopes at two different call sites, so a rename \
+                 at one is invisible to the other's rows"
+            );
+        }
+
+        // --- Rows 5+6: the CATCH-ALL. 0.8.2.5 retired `handshake_failed` as a
+        //     code in no spec code set and forbids emitting it at all, so these
+        //     rows no longer separate the residual from step 2 BY CODE — the
+        //     ruling merged them. What they buy instead is the only assertion in
+        //     this file that reddens if either call-site default is reverted. ---
+        {
+            let (status, retired, invalid_request, handshake_failed) =
+                pair_of(&over_tcp(malformed_authenticate.clone(), shared.clone()).await);
+            assert!(
+                status == 400 && invalid_request && !retired && !handshake_failed,
+                "TCP: a malformed `authenticate` is neither a proof failure nor an \
+                 unimplemented operation — it is the residual catch-all, which 0.8.2.5 \
+                 moved from `handshake_failed` to §4.7's `invalid_request` class. The \
+                 `!handshake_failed` term is the sweep's teeth: reverting either \
+                 call-site default reddens exactly this row. Got ({status}, \
+                 invalid_request={invalid_request}, handshake_failed={handshake_failed})"
+            );
+        }
+
+        // --- Row 7: ⛔ **§4.2's *anything else* — an IMPLEMENTED connect
+        //     operation that is not `authenticate`, before establishment, ends
+        //     the session with NO FRAME** (0.8.3.26). This replaced a `409
+        //     connection_sequence_error`, which the revision forbids, and the
+        //     row has to assert a *silence* — so it asserts the read fails
+        //     rather than that some pair came back. ---
+        {
+            let (client, server) = crate::transport::memory_transport_pair();
+            let handshake = tokio::spawn(async move {
+                let _ = connection::handle_connection(server, shared.clone()).await;
+            });
+            let mut dialed = crate::session_link::dial_session(client)
+                .await
+                .expect("the exchange and the first frame");
+            // `renew` is implemented (§4.4) and is an established-session
+            // operation, so it is exactly §4.2's *anything else*.
+            let renew = entity_entity::Envelope::new(
+                entity_protocol::build_connect_execute("row7", "renew", &junk)
+                    .expect("connect execute"),
+            );
+            write_frame(&mut dialed.writer, &entity_wire::encode_envelope(&renew))
+                .await
+                .expect("the dialer can send");
+            let got = read_frame(&mut dialed.reader, DEFAULT_MAX_FRAME_SIZE).await;
+            assert!(
+                got.is_err(),
+                "§4.2: *before establishment the responder accepts only `authenticate` \
+                 and what is pipelined behind it. **Anything else ends the session with \
+                 no frame.*** A `409 connection_sequence_error` here — which is what \
+                 this tree emitted and what the revision retires — would come back as \
+                 a decodable response and redden this row"
+            );
+            let _ = handshake.await;
         }
     }
 
-    /// CE-1 — §4.2's third pre-authorization rule + §5.2a, restated under §4.7
-    /// by **0.8.2.5**: a non-connect EXECUTE arriving before the connection is
-    /// established is **401 `authentication_failed`**.
-    ///
-    /// **All three ground-up seats got this wrong for two releases, in three
-    /// different ways, and none of them was reading the rule that governs it.**
-    /// go answered `403 connection_required`, py `403 capability_denied`, and we
-    /// answered `400 handshake_failed`. The 403s are the blanket 403 that §4.2's
-    /// F32 amendment *retired* at 0.8.1 when it replaced that bullet with the
-    /// auth/authz discriminator; ours was the catch-all, reached because the
-    /// frame is not a connect frame so no connect refusal claimed it. The input
-    /// carries no verified signer at all, which §5.2a makes **auth-class** — a
-    /// 403 asserts an authorization decision was reached about an authenticated
-    /// caller, and none was.
-    ///
-    /// **Row 3 is the control, and it is the row that separates this fix from a
-    /// blanket relabel of the catch-all.** The refusal has to discriminate on
-    /// the URI's *authority*: a foreign-namespace EXECUTE is refused as an
-    /// ADDRESS (`400 invalid_request`, §1.4 / §6.5 step 3 / §4.7's
-    /// `invalid_request` paragraph, which names the foreign namespace in its own
-    /// class list) and never becomes an authorization question, while an EXECUTE
-    /// addressed to *us* reaches the 401. A peer that simply renamed its
-    /// pre-establishment catch-all to `authentication_failed` passes rows 1, 2
-    /// and 4 and fails row 3. core-go's probe deliberately targets the
-    /// responder's own namespace for the same reason from the other side — so
-    /// that the §1.4 gate cannot be the mechanism doing the refusing.
-    ///
-    /// **Row 4 is the other control and it is the expensive one to omit.** The
-    /// helper's job is to refuse a class of frame during the handshake, so the
-    /// failure mode of getting it wrong is refusing the handshake itself. A
-    /// property of the form "X is still allowed" is prose until the test drives
-    /// X, so row 4 runs a real `hello` end-to-end and requires a hello response
-    /// back — the same charter rule the `ping` row earned one packet ago.
-    ///
-    /// Rows 1–4 are on the ungated TCP path; rows 5–7 repeat them through
-    /// `dispatch_session_envelope`, which is `#[cfg(feature = "http-live")]`. A
-    /// control that does not compile in a configuration proves nothing there,
-    /// so the anti-rename row lives on the path every configuration builds.
     #[tokio::test]
     async fn pre_establishment_execute_is_401_authentication_failed_on_both_transports() {
         use entity_wire::{read_frame, write_frame, DEFAULT_MAX_FRAME_SIZE};
@@ -10527,28 +10555,25 @@ mod tests {
         )
         .expect("params");
 
-        // A genuine, well-formed `hello` — row 4's input. Built the same way
-        // `remote.rs` builds the one it actually dials with, so "the connect
-        // path still works" is measured against the real frame rather than a
-        // stand-in that happens to survive.
-        let a_real_hello = |kp: Keypair, rid: &str| {
-            let hello = entity_protocol::HelloData {
-                skew_ms: None,
-                peer_id: kp.peer_id().to_string(),
-                nonce: vec![11u8; 32],
-                protocols: vec!["entity-core/1.0".to_string()],
-                hash_formats: entity_protocol::default_advertised_hash_formats(fmt),
-                key_types: entity_protocol::default_advertised_key_types(),
-                timestamp: entity_protocol::hello_timestamp_now(),
-            };
-            entity_entity::Envelope::new(
-                entity_protocol::build_connect_execute(
-                    rid,
-                    "hello",
-                    &hello.to_entity().expect("hello entity"),
-                )
-                .expect("hello execute"),
+        // A genuine, well-formed `authenticate` — row 4's input. Built through
+        // the SHIPPING builder, so "the connect path still works" is measured
+        // against the real frame rather than a stand-in that happens to
+        // survive.
+        //
+        // ⚠ **It takes the session's `binding`, which is why it is a closure
+        // over `h` and not a constant.** Row 4's input is now the only one in
+        // this test that cannot be built before the connection exists — §4.6
+        // step 1 compares the proof against *this* session's `h` — and that is
+        // the whole shape of the `.26` handshake in one fixture.
+        let a_real_authenticate = |kp: Keypair, binding: &[u8; 32]| {
+            entity_protocol::build_authenticate_envelope(
+                &IdentityKeypair::from(kp),
+                binding,
+                &entity_protocol::default_advertised_protocols(),
+                &entity_protocol::default_advertised_hash_formats(fmt),
+                &entity_protocol::default_advertised_key_types(),
             )
+            .expect("authenticate")
         };
 
         // The routed input: a perfectly ordinary substrate operation, sent as
@@ -10597,21 +10622,35 @@ mod tests {
             )
         };
 
+        // ⚠ **Three steps now** — §4.0's exchange, §4.1's first frame, then the
+        // probe. See `dial_session`: a test that still writes straight at the
+        // socket measures `CH-R6`'s offer check, not the row it was written for.
         let over_tcp = |frame_env: entity_entity::Envelope, shared: Arc<PeerShared>| async move {
-            let (mut client, server) = crate::transport::memory_transport_pair();
+            let (client, server) = crate::transport::memory_transport_pair();
             let handshake = tokio::spawn(async move {
                 let _ = connection::handle_connection(server, shared).await;
             });
-            let frame = entity_wire::encode_envelope(&frame_env);
-            write_frame(&mut client.writer, &frame)
+            let mut dialed = crate::session_link::dial_session(client)
                 .await
-                .expect("the dialer can send its first frame");
-            let response = read_frame(&mut client.reader, DEFAULT_MAX_FRAME_SIZE)
+                .expect("§4.0's exchange and §4.1's first frame");
+            let frame = entity_wire::encode_envelope(&frame_env);
+            write_frame(&mut dialed.writer, &frame)
+                .await
+                .expect("the dialer can send on the session");
+            let response = read_frame(&mut dialed.reader, DEFAULT_MAX_FRAME_SIZE)
                 .await
                 .expect(
                     "§4.1/§4.6: the refusal MUST surface as a wire \
                      EXECUTE_RESPONSE, not a bare close",
                 );
+            // ⛔ **Drop the dialer BEFORE awaiting the server task.** Most
+            // probes here make `handle_connection` write a refusal and return,
+            // so the await terminates — but a probe that ESTABLISHES leaves the
+            // server in its message loop blocked on `read_frame`, and awaiting
+            // it while this scope still holds the client is a deadlock. That is
+            // exactly what the overlapping-`protocols` control does, and it is
+            // the shape CE-1's row 4 already carried a paragraph about.
+            drop(dialed);
             let _ = handshake.await;
             entity_wire::decode_envelope(&response).expect("a decodable response")
         };
@@ -10655,110 +10694,96 @@ mod tests {
              auth_failed={auth_failed}, invalid_request={invalid_request}"
         );
 
-        // --- Row 4: THE OTHER CONTROL. A real `hello` still completes. A
-        //     refusal added to the handshake's own entry point can refuse the
-        //     handshake, and "the connect path still works" is prose until it
-        //     is driven.
+        // --- Row 4: THE OTHER CONTROL. A real `authenticate` still
+        //     ESTABLISHES. A refusal added to the handshake's own entry point
+        //     can refuse the handshake, and "the connect path still works" is
+        //     prose until it is driven.
         //
-        //     It cannot reuse `over_tcp`, and the reason is worth a line because
-        //     it deadlocked once: every other row's input makes
+        //     ⚠ It cannot reuse `over_tcp`, and the reason is worth a line
+        //     because it deadlocked once: every other row's input makes
         //     `handle_connection` write a refusal and RETURN, so awaiting the
-        //     server task terminates. A hello that succeeds leaves the server in
-        //     Phase 3 blocked on `read_frame` for the authenticate that never
-        //     comes, and `handshake.await` then waits on a task waiting on a
-        //     client this scope is still holding open. Dropping the client first
-        //     is what turns that read into EOF. ---
+        //     server task terminates. An `authenticate` that succeeds leaves the
+        //     server in its message loop blocked on `read_frame`, and
+        //     `handshake.await` then waits on a task waiting on a client this
+        //     scope is still holding open. Dropping the client first is what
+        //     turns that read into EOF. ---
         {
-            let (mut client, server) = crate::transport::memory_transport_pair();
+            let (client, server) = crate::transport::memory_transport_pair();
             let shared_for_task = shared.clone();
             let handshake = tokio::spawn(async move {
                 let _ = connection::handle_connection(server, shared_for_task).await;
             });
-            let frame = entity_wire::encode_envelope(&a_real_hello(
+            let mut dialed = crate::session_link::dial_session(client)
+                .await
+                .expect("§4.0's exchange and §4.1's first frame");
+            // ⭐ And the first frame IS a hello rooted envelope, unsolicited —
+            // the thing §4.1 added, measured here as a side effect of needing
+            // it. It answers no request, so there is no response to parse.
+            assert_eq!(
+                dialed.first_frame.root.entity_type,
+                entity_types::TYPE_HELLO,
+                "§4.1: *immediately after `M2` the responder sends its first frame … \
+                 whose root is its `hello`* — not an EXECUTE and not a response"
+            );
+            let frame = entity_wire::encode_envelope(&a_real_authenticate(
                 Keypair::from_seed([97u8; 32]),
-                "ce1-hello",
+                &dialed.binding,
             ));
-            write_frame(&mut client.writer, &frame)
+            write_frame(&mut dialed.writer, &frame)
                 .await
-                .expect("the dialer can send its hello");
-            let response = read_frame(&mut client.reader, DEFAULT_MAX_FRAME_SIZE)
+                .expect("the dialer can send its authenticate");
+            let response = read_frame(&mut dialed.reader, DEFAULT_MAX_FRAME_SIZE)
                 .await
-                .expect("a hello response");
-            drop(client);
+                .expect("an authenticate response");
+            drop(dialed);
             let _ = handshake.await;
             let env = entity_wire::decode_envelope(&response).expect("a decodable response");
             let resp = entity_protocol::parse_execute_response(&env)
                 .expect("the connect surface still answers");
             assert_eq!(
                 resp.status, 200,
-                "TCP: CE-1 runs at the handshake's first frame, so a helper that \
+                "TCP: CE-1 runs at the handshake's only inbound frame, so a helper that \
                  over-matches takes the whole connect surface down with it. \
-                 `system/protocol/connect` is the one path §4.2 pre-authorizes \
-                 and it MUST still be served"
+                 `system/protocol/connect` is the one path §4.2 pre-authorizes and it \
+                 MUST still be served"
             );
         }
 
-        // --- Rows 5-7: the http-live transport, whose pre-Established arms are
-        //     a second call site. Gated because `dispatch_session_envelope` is;
-        //     rows 1-4 are not, because a refusal — and the control that proves
-        //     it discriminates — must not be reachable only through a feature
-        //     gate. ---
+        // --- Rows 5-6: the http-live transport, whose pre-establishment arm is
+        //     a second call site. ⚠ **It is a FENCE now, not a flow**
+        //     (`A-R14-2`): this binding cannot run §4.0's exchange, so what
+        //     these rows pin is that its refusal is CODED and carries neither
+        //     retired code — §4.6's status boundary says *a bare close is
+        //     indistinguishable from a network fault*, and that obligation does
+        //     not lapse because the handshake is unavailable.
+        //
+        //     ⛔ **The pre-`.26` rows here drove a real `hello` to advance the
+        //     session to `AwaitingAuthenticate` and then probed that state
+        //     separately.** That is unreachable now and the arms are collapsed,
+        //     so the "the state assertion is what stops this row silently
+        //     re-testing `AwaitingHello`" guard has nothing left to guard. Said
+        //     plainly rather than left as a row that looks like two: the
+        //     coverage went DOWN here, and it went down because the surface
+        //     did. ---
         #[cfg(feature = "http-live")]
         {
-            let mut conn = entity_protocol::Connection::new(shared.keypair.peer_id());
-            let env = connection::dispatch_session_envelope(
-                &execute_relative("ce1-http-rel"),
-                &mut conn,
-                shared.clone(),
-            )
-            .await;
-            assert_eq!(
-                pair_of(&env),
-                (401, true, false, false),
-                "http-live: same input, same pair, reached through the \
-                 `AwaitingHello` arm rather than the TCP first-frame read"
-            );
-
-            // `AwaitingAuthenticate` is still pre-Established — a hello has been
-            // exchanged, but no signer has been verified — so the rule binds
-            // there too. This is the arm a first-frame-only fix would miss.
-            let mut conn = entity_protocol::Connection::new(shared.keypair.peer_id());
-            let hello = a_real_hello(Keypair::from_seed([98u8; 32]), "ce1-http-hello");
-            let _ = connection::dispatch_session_envelope(&hello, &mut conn, shared.clone()).await;
-            assert!(
-                matches!(
-                    conn.state,
-                    entity_protocol::ConnectionState::AwaitingAuthenticate
+            for (label, probe) in [
+                ("a non-connect EXECUTE", execute_relative("ce1-http-rel")),
+                (
+                    "a foreign-namespace EXECUTE",
+                    execute_foreign("ce1-http-foreign"),
                 ),
-                "the hello must have advanced the session, or the row below is \
-                 measuring `AwaitingHello` a second time"
-            );
-            let env = connection::dispatch_session_envelope(
-                &execute_relative("ce1-http-await-auth"),
-                &mut conn,
-                shared.clone(),
-            )
-            .await;
-            assert_eq!(
-                pair_of(&env),
-                (401, true, false, false),
-                "http-live: `AwaitingAuthenticate` is pre-Established too. The \
-                 state assertion above is what stops this row silently \
-                 re-testing `AwaitingHello`"
-            );
-
-            let mut conn = entity_protocol::Connection::new(shared.keypair.peer_id());
-            let env = connection::dispatch_session_envelope(
-                &execute_foreign("ce1-http-foreign"),
-                &mut conn,
-                shared.clone(),
-            )
-            .await;
-            let (status, auth_failed, invalid_request, _) = pair_of(&env);
-            assert!(
-                status == 400 && invalid_request && !auth_failed,
-                "http-live: the control on this transport's own call site"
-            );
+            ] {
+                let mut conn = entity_protocol::Connection::new(shared.keypair.peer_id());
+                let env =
+                    connection::dispatch_session_envelope(&probe, &mut conn, shared.clone()).await;
+                let (status, _, _, handshake_failed) = pair_of(&env);
+                assert!(
+                    status == 501 && !handshake_failed,
+                    "http-live, {label}: the fence answers `501 unsupported_operation` \
+                     with a coded envelope rather than closing. Got {status}"
+                );
+            }
         }
     }
 
@@ -10921,7 +10946,7 @@ mod tests {
         let fmt = shared.config.home_hash_format;
         let dialer = IdentityKeypair::from(Keypair::from_seed([97u8; 32]));
 
-        let (mut client, server) = crate::transport::memory_transport_pair();
+        let (client, server) = crate::transport::memory_transport_pair();
         let handshake = tokio::spawn({
             let shared = shared.clone();
             async move {
@@ -10929,14 +10954,17 @@ mod tests {
             }
         });
 
-        // A client-side `hello` EXECUTE. Built here rather than through a
-        // helper because the peer under test is the RESPONDER: what matters is
-        // that the frame is a well-formed hello naming the dialer, twice.
-        let build_hello = |nonce: u8| {
+        // A client-side `hello` EXECUTE. ⚠ **A frame no conformant peer sends
+        // any more** (§4.1 deleted the initiator's `hello`), and that is
+        // precisely what makes it the right probe for row 1: §4.2's
+        // *"after establishment, a connect operation the state forbids is
+        // refused by §4.7's refusal order, step 3"* still binds, and `hello` is
+        // an implemented operation (`CONNECT_OPERATIONS`) that no state accepts
+        // inbound.
+        let build_hello = |rid: &str| {
             let hello = entity_protocol::HelloData {
                 skew_ms: None,
                 peer_id: dialer.peer_id().as_str().to_string(),
-                nonce: vec![nonce; 32],
                 protocols: vec!["entity-core/1.0".to_string()],
                 hash_formats: vec![],
                 key_types: vec![dialer.key_type().label().to_string()],
@@ -10944,7 +10972,7 @@ mod tests {
             };
             entity_entity::Envelope::new(
                 entity_protocol::build_connect_execute(
-                    "row9-hello",
+                    rid,
                     "hello",
                     &hello.to_entity().expect("hello entity"),
                 )
@@ -10953,12 +10981,12 @@ mod tests {
         };
 
         async fn round_trip(
-            client: &mut crate::transport::Connection,
+            dialed: &mut crate::session_link::DialedSession,
             env: entity_entity::Envelope,
         ) -> entity_entity::Envelope {
             let frame = entity_wire::encode_envelope(&env);
-            write_frame(&mut client.writer, &frame).await.expect("send");
-            let response = read_frame(&mut client.reader, DEFAULT_MAX_FRAME_SIZE)
+            write_frame(&mut dialed.writer, &frame).await.expect("send");
+            let response = read_frame(&mut dialed.reader, DEFAULT_MAX_FRAME_SIZE)
                 .await
                 .expect("§4.6: a coded EXECUTE_RESPONSE, never a bare close");
             entity_wire::decode_envelope(&response).expect("a decodable response")
@@ -10966,50 +10994,109 @@ mod tests {
 
         // --- Complete a genuine handshake. Everything below measures the
         //     POST-established path, so reaching `Established` honestly is a
-        //     precondition, not a convenience. ---
-        let hello_response = round_trip(&mut client, build_hello(1)).await;
-        let nonce = entity_protocol::parse_execute_response(&hello_response)
-            .ok()
-            .and_then(|r| entity_protocol::HelloData::from_entity(&r.result).ok())
-            .map(|h| h.nonce)
-            .expect("the hello response carries the peer's issued nonce");
-
-        let authenticate = entity_protocol::build_authenticate_envelope(&dialer, &nonce, fmt)
-            .expect("a well-formed authenticate");
-        let auth_response = round_trip(&mut client, authenticate.clone()).await;
+        //     precondition, not a convenience.
+        //
+        //     ⭐ **One frame now, not two**, and the `h` it binds to comes out
+        //     of the exchange rather than out of a hello response — which is
+        //     the whole of `R-NONCE-1` visible in a fixture. ---
+        let mut dialed = crate::session_link::dial_session(client)
+            .await
+            .expect("§4.0's exchange and §4.1's first frame");
+        let authenticate = entity_protocol::build_authenticate_envelope(
+            &dialer,
+            &dialed.binding,
+            &entity_protocol::default_advertised_protocols(),
+            &entity_protocol::default_advertised_hash_formats(fmt),
+            &entity_protocol::default_advertised_key_types(),
+        )
+        .expect("a well-formed authenticate");
+        let auth_response = round_trip(&mut dialed, authenticate.clone()).await;
         assert_eq!(
             entity_protocol::parse_execute_response(&auth_response)
                 .map(|r| r.status)
                 .unwrap_or(0),
             200,
-            "the handshake must actually complete — every row below is about \
-             what happens AFTER `Established`, and a failed authenticate would \
-             make them measure the handshake path instead"
+            "the handshake must actually complete — every row below is about what \
+             happens AFTER `Established`, and a failed authenticate would make them \
+             measure the handshake path instead"
         );
 
-        // --- Row 1: the second hello. ---
+        // --- Row 1: a `hello` on an established session. ---
         assert_eq!(
-            pair_of(&round_trip(&mut client, build_hello(2)).await),
+            pair_of(&round_trip(&mut dialed, build_hello("row9-hello")).await),
             (409, "connection_already_established".to_string()),
-            "§4.7 row 9: a second `hello` after the handshake completes is a \
-             sequence/state conflict. We answered `401 authentication_failed` \
-             — telling a peer that had just authenticated that its credentials \
-             failed, which is both the wrong class and unactionable"
+            "§4.7 step 3: an implemented connect operation the state forbids is a state \
+             conflict. We answered `401 authentication_failed` — telling a peer that \
+             had just authenticated that its credentials failed, which is both the \
+             wrong class and unactionable"
         );
 
-        // --- Row 2 (the control): a second `authenticate` is a DIFFERENT row
-        //     and MUST keep its own pair. This is the row that fails if row 9
-        //     was satisfied by answering 409 for the whole connect path. ---
+        // --- Row 2: a second `authenticate`. ⛔ **This row CHANGED VALUE, and
+        //     the change is the retirement** (§4.7, 0.8.3.26). It asserted
+        //     `invalid_nonce` — *"the issued nonce is single-use"* — and both
+        //     the mechanism and the code are gone. §4.2 names the replacement in
+        //     terms: *"A second `authenticate` is **409
+        //     `connection_already_established`**."*
+        //
+        //     ⚠ **So rows 1 and 2 now assert the same pair, which costs this
+        //     test the discrimination it was built for**: the old row 2 was the
+        //     control that failed if row 1 was satisfied by answering 409 for
+        //     the whole connect path. That control is gone *by ruling* — the two
+        //     inputs are one row now — and `ping` below is what is left of it.
+        //     Said rather than quietly dropped, because a control that stops
+        //     discriminating and keeps passing is the shape this tree pays for.
         assert_eq!(
-            pair_of(&round_trip(&mut client, authenticate).await).1,
-            "invalid_nonce".to_string(),
-            "RT-6 / §4.7 row 6: a replayed `authenticate` on an established \
-             connection stays `invalid_nonce` — the issued nonce is single-use. \
-             Collapsing it into row 9's 409 would under-signal a REPLAY as a \
-             state conflict, which §4.6's Hardening block rejects by name"
+            pair_of(&round_trip(&mut dialed, authenticate).await),
+            (409, "connection_already_established".to_string()),
+            "§4.2: *a second `authenticate` is 409 `connection_already_established`*. \
+             The pre-`.26` answer was `401 invalid_nonce`, which §4.7 now forbids \
+             emitting at all — so a tree that kept the old value is non-conformant on \
+             a code, not merely on a status"
         );
 
-        drop(client);
+        // --- Row 3: the control that survives. `ping` is an IMPLEMENTED connect
+        //     operation and §4.2 says a peer that implements it MUST serve it
+        //     on an established session without author or capability. A refusal
+        //     keyed on "not `authenticate`" rather than on the state would take
+        //     every keepalive down, and rows 1 and 2 cannot see that. ---
+        #[cfg(feature = "network")]
+        {
+            // ⚠ **`sequence`/`timestamp` are supplied deliberately** — with an
+            // empty params map the served path answers `400 invalid_params`,
+            // which is a legitimate outcome and would let this row pass without
+            // ever reaching `build_pong_response`. The first cut of this row
+            // sent an empty map and the assertion is what caught it.
+            let ping_params = entity_entity::Entity::new(
+                "system/network/ping",
+                entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                    (
+                        entity_ecf::text("sequence"),
+                        entity_ecf::Value::Integer(3u64.into()),
+                    ),
+                    (
+                        entity_ecf::text("timestamp"),
+                        entity_ecf::Value::Integer(1_700_000_000_003u64.into()),
+                    ),
+                ])),
+            )
+            .expect("ping params");
+            let ping = entity_entity::Envelope::new(
+                entity_protocol::build_connect_execute("row9-ping", "ping", &ping_params)
+                    .expect("connect execute"),
+            );
+            let status =
+                entity_protocol::parse_execute_response(&round_trip(&mut dialed, ping).await)
+                    .map(|r| r.status)
+                    .unwrap_or(0);
+            assert_eq!(
+                status, 200,
+                "§4.2: an implemented keepalive operation is SERVED on an established \
+                 session. This is the only control left that separates *the state \
+                 forbids this operation* from *this operation is not `authenticate`*"
+            );
+        }
+
+        drop(dialed);
         let _ = handshake.await;
     }
 
@@ -11062,14 +11149,15 @@ mod tests {
             let code = [
                 "incompatible_protocol",
                 "invalid_request",
+                // ⛔ The two codes §4.7 RETIRES (0.8.3.26). Kept in the
+                // discriminator on purpose: a code absent from this list reads
+                // as `<none of the §4.7 codes>`, so leaving them in is what
+                // makes an accidental re-emission show up as a *value* mismatch
+                // on a row rather than as a silent miss.
                 "connection_sequence_error",
+                "invalid_nonce",
                 "handshake_failed",
                 "authentication_failed",
-                "invalid_nonce",
-                // 0.8.3.10 moved the unimplemented-connect-operation row here
-                // from `invalid_request`. The list is the discriminator — a code
-                // absent from it reads as `<none of the §4.7 codes>`, which is
-                // why adding the row's new code is part of landing the row.
                 "unsupported_operation",
             ]
             .iter()
@@ -11092,24 +11180,26 @@ mod tests {
         let fmt = shared.config.home_hash_format;
         let dialer = IdentityKeypair::from(Keypair::from_seed([105u8; 32]));
 
-        let hello_offering = |versions: &[&str]| {
-            let hello = entity_protocol::HelloData {
-                skew_ms: None,
-                peer_id: dialer.peer_id().as_str().to_string(),
-                nonce: vec![11u8; 32],
-                protocols: versions.iter().map(|s| s.to_string()).collect(),
-                hash_formats: vec![],
-                key_types: vec![dialer.key_type().label().to_string()],
-                timestamp: entity_protocol::hello_timestamp_now(),
-            };
-            entity_entity::Envelope::new(
-                entity_protocol::build_connect_execute(
-                    "fm2-hello",
-                    "hello",
-                    &hello.to_entity().expect("hello entity"),
-                )
-                .expect("connect execute"),
+        // ⭐ **`protocols` rides on `authenticate` now** (§4.6 step 0; §4.7
+        // step 5), so row 1's probe is an `authenticate` offering a version
+        // set. The vector is go's `connect_incompatible_protocol` unchanged;
+        // the frame it rides is not.
+        //
+        // ⚠ It takes the session's `h`, which is why it is a closure over the
+        // binding: §4.6 step 1 compares the proof against *this* session's
+        // value, so a probe cannot be built before the connection exists.
+        let authenticate_offering = |versions: &[&str], binding: &[u8; 32]| {
+            entity_protocol::build_authenticate_envelope(
+                &dialer,
+                binding,
+                &versions
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<String>>(),
+                &entity_protocol::default_advertised_hash_formats(fmt),
+                &entity_protocol::default_advertised_key_types(),
             )
+            .expect("authenticate")
         };
 
         let unknown_op = {
@@ -11119,226 +11209,121 @@ mod tests {
             )
             .expect("params");
             entity_entity::Envelope::new(
-                entity_protocol::build_connect_execute("fm2-unknown-op", "frobnicate", &params)
+                entity_protocol::build_connect_execute("fm2-unknown", "frobnicate", &params)
                     .expect("connect execute"),
             )
         };
 
-        // Drive one frame as the FIRST thing a TCP-shaped connection sees —
-        // which is where core-go's probes send both of these.
-        //
-        // The client is dropped BEFORE awaiting the server task, and that is
-        // load-bearing rather than tidiness: control A's hello **succeeds**, so
-        // `handle_connection` goes on to await an `authenticate` this probe
-        // never sends. Awaiting the task first hangs the suite forever. Dropping
-        // the client closes the transport, the server's next `read_frame` gets
-        // EOF, and the task returns.
-        let over_tcp = |frame_env: entity_entity::Envelope, shared: Arc<PeerShared>| async move {
-            let (mut client, server) = crate::transport::memory_transport_pair();
+        /// Dial, run §4.0's exchange, read §4.1's first frame, then send one
+        /// probe built against the session's own `h`.
+        async fn over_tcp<F>(build: F, shared: Arc<PeerShared>) -> entity_entity::Envelope
+        where
+            F: FnOnce(&[u8; 32]) -> entity_entity::Envelope,
+        {
+            let (client, server) = crate::transport::memory_transport_pair();
             let handshake = tokio::spawn(async move {
                 let _ = connection::handle_connection(server, shared).await;
             });
-            let frame = entity_wire::encode_envelope(&frame_env);
-            write_frame(&mut client.writer, &frame)
+            let mut dialed = crate::session_link::dial_session(client)
                 .await
-                .expect("the dialer can send its first frame");
-            let response = read_frame(&mut client.reader, DEFAULT_MAX_FRAME_SIZE)
+                .expect("§4.0's exchange and §4.1's first frame");
+            let env = build(&dialed.binding);
+            write_frame(&mut dialed.writer, &entity_wire::encode_envelope(&env))
                 .await
-                .expect(
-                    "§4.6: the refusal MUST surface as a coded EXECUTE_RESPONSE \
-                     before the close — a bare drop is indistinguishable from a \
-                     network fault and is non-conformant",
-                );
-            drop(client);
+                .expect("send");
+            let response = read_frame(&mut dialed.reader, DEFAULT_MAX_FRAME_SIZE)
+                .await
+                .expect("§4.6: a coded EXECUTE_RESPONSE, never a bare close");
+            // ⛔ **Drop the dialer BEFORE awaiting the server task.** Most
+            // probes here make `handle_connection` write a refusal and return,
+            // so the await terminates — but a probe that ESTABLISHES leaves the
+            // server in its message loop blocked on `read_frame`, and awaiting
+            // it while this scope still holds the client is a deadlock. That is
+            // exactly what the overlapping-`protocols` control does, and it is
+            // the shape CE-1's row 4 already carried a paragraph about.
+            drop(dialed);
             let _ = handshake.await;
             entity_wire::decode_envelope(&response).expect("a decodable response")
-        };
+        }
 
-        // --- Row 1, TCP. ---
-        assert_eq!(
-            pair_of(&over_tcp(hello_offering(&["entity-core/99.0"]), shared.clone()).await),
-            (400, "incompatible_protocol".to_string()),
-            "§4.5 / §4.7 row 1: an empty `protocols` intersection MUST be \
-             refused at hello. We completed this handshake at 200 and deferred \
-             the failure to the first EXECUTE, where it surfaces as something \
-             else entirely"
-        );
-
-        // --- Row 10, TCP. ---
-        assert_eq!(
-            pair_of(&over_tcp(unknown_op.clone(), shared.clone()).await),
-            (501, "unsupported_operation".to_string()),
-            "§4.7's unimplemented-connect-operation row, as CORRECTED by \
-             0.8.3.10: the connect handler is registered at this path and the \
-             named operation is not implemented, which is §3.3's 501 row. It is \
-             not a sequence error (it exists in no state), not \
-             `handshake_failed` (a code in no corpus), and — the correction — \
-             not `400 invalid_request` either, because *fix your request* is a \
-             remedy a well-formed call does not have (0.8.2.30)"
-        );
-
-        // --- FM-2e, TCP: `protocols` absent/empty is MALFORMED, not a version
-        //     incompatibility. Ruled against the reading we and core-go both
-        //     shipped (SA-PY-31, folded at 0.8.2.4).
-        //
-        //     The pair is the whole assertion. Refusing the empty set is the
-        //     easy half and a one-line `!intersects(...)` gets it — and answers
-        //     `incompatible_protocol`, telling a caller that named no version
-        //     that the comparison failed, and pointing it at "change your
-        //     version" when the remedy is "send the field". §4.7 selects a code
-        //     precisely so the remedy is selectable, so the near-miss here is
-        //     non-conformant in the way that matters and green under any test
-        //     that only asserts `status == 400`.
-        //
-        //     Our own encoder builds this input: `HelloData::to_entity` omits
-        //     the key entirely for an empty list, so absent and empty are one
-        //     frame on the wire and one input to the guard. ---
-        assert_eq!(
-            pair_of(&over_tcp(hello_offering(&[]), shared.clone()).await),
-            (400, "invalid_request".to_string()),
-            "§4.5 (0.8.2.4): `protocols` is Required with NO default, so there \
-             is no floor to fall back to and an absent-or-empty set is a \
-             malformed hello. We accepted it as 'unconstrained' — the reading \
-             keystone's csharp and typescript peers had already refuted by \
-             requiring the field and passing conformance"
-        );
-
-        // --- The §4.7 out-of-order row, TCP: an operation we DO implement,
-        //     arriving in a state that forbids it → **409
-        //     `connection_sequence_error`**.
-        //
-        //     `ping` in `AwaitingHello` is that input: EXTENSION-NETWORK §5.1's
-        //     keepalive, for a connection that does not exist yet. It is the
-        //     input the two neighbouring refusals deliberately do NOT claim —
-        //     row 10 passes it through because we implement it, and the row-6
-        //     carve-out is scoped to `authenticate` — so it lands on this row by
-        //     construction rather than by ordering luck.
-        //
-        //     0.8.2.4 split the old out-of-order row and moved this half's
-        //     status 400 → 409, matching `connection_already_established`
-        //     directly above it. We had never implemented the row at all: the
-        //     frame reached `process_hello`, failed there as a non-hello, and
-        //     exited the catch-all as `400 handshake_failed`. ---
+        // --- Row 1, TCP: a disjoint `protocols` set. ---
         assert_eq!(
             pair_of(
                 &over_tcp(
-                    entity_entity::Envelope::new(
-                        entity_protocol::build_connect_execute(
-                            "fm2-ping-pre-hello",
-                            "ping",
-                            &entity_entity::Entity::new(
-                                "system/network/ping",
-                                entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![])),
-                            )
-                            .expect("ping params"),
-                        )
-                        .expect("connect execute"),
-                    ),
-                    shared.clone(),
+                    |b| authenticate_offering(&["entity-core/99.0"], b),
+                    shared.clone()
                 )
                 .await
             ),
-            (409, "connection_sequence_error".to_string()),
-            "§4.7 (0.8.2.4): `ping` is implemented and advertised, so this is \
-             not row 10's unknown NAME — it is the same operation arriving in a \
-             state that forbids it, which is a state conflict and takes 409. \
-             The pre-fix answer was `400 handshake_failed`, a pair in no row"
+            (400, "incompatible_protocol".to_string()),
+            "§4.5's table pins the non-empty intersection and §4.7 step 5 pins the \
+             pair. We completed the handshake at 200: the declaration's `protocols` \
+             was parsed and nothing was validated, so a peer speaking no version we \
+             support got a connection and discovered the incompatibility at its first \
+             EXECUTE, as some other failure"
         );
 
-        // --- The out-of-order row's OTHER state, TCP, and it is the example
-        //     §4.7 names in its own text: "a second `hello` after
-        //     `hello_done`". The handshake is past hello and awaiting
-        //     authenticate; `hello` is implemented, so row 10 passes it
-        //     through, and it is not an `authenticate` so the row-6 carve-out
-        //     does not claim it either. Both pre-established states need their
-        //     own row because this refusal is decided per-arm — "forbidden" is
-        //     precisely what the state decides.
-        //
-        //     What we answered was `400 authentication_failed`: the status came
-        //     from the error and the code from `handshake_error_envelope`'s
-        //     call-site default at the authenticate frame. That PAIR appears in
-        //     no row of §4.7 — the same defect `entity-core-py` was corrected
-        //     for at `400 invalid_nonce`, since the table obligates the pair
-        //     and a plausible code under the wrong status is non-conformant
-        //     too. It also reads to the caller as "your credentials failed"
-        //     about a frame whose credentials were never examined.
-        //
-        //     Its own connection, because the refusal is terminal: like every
-        //     other handshake refusal here it writes the coded response and
-        //     then closes (§4.6 — the response MUST precede the close). Folded
-        //     into the multi-frame block below it just yields a broken pipe. ---
-        {
-            let (mut client, server) = crate::transport::memory_transport_pair();
-            let shared_c = shared.clone();
-            let handshake = tokio::spawn(async move {
-                let _ = connection::handle_connection(server, shared_c).await;
-            });
-            let hello_frame = entity_wire::encode_envelope(&hello_offering(&["entity-core/1.0"]));
-            write_frame(&mut client.writer, &hello_frame)
-                .await
-                .expect("first hello");
-            let _ = read_frame(&mut client.reader, DEFAULT_MAX_FRAME_SIZE)
-                .await
-                .expect("hello response");
-            write_frame(&mut client.writer, &hello_frame)
-                .await
-                .expect("second hello");
-            let response = read_frame(&mut client.reader, DEFAULT_MAX_FRAME_SIZE)
-                .await
-                .expect("the misordered frame is answered, not dropped");
-            let env = entity_wire::decode_envelope(&response).expect("decodable");
-            assert_eq!(
-                pair_of(&env),
-                (409, "connection_sequence_error".to_string()),
-                "§4.7 (0.8.2.4): a second `hello` where `authenticate` was \
-                 expected is a state conflict — 409, the same status as \
-                 `connection_already_established` in the row above it, and \
-                 never `authentication_failed`, which names a check this frame \
-                 never reached"
-            );
-            drop(client);
-            let _ = handshake.await;
-        }
+        // --- Row 10, TCP: an operation we do not implement, §4.7 step 2. ---
+        assert_eq!(
+            pair_of(&over_tcp(|_| unknown_op.clone(), shared.clone()).await),
+            (501, "unsupported_operation".to_string()),
+            "§4.7 step 2 / §3.3's 501 row (0.8.3.10, reasoned at 0.8.2.30): the connect \
+             handler IS registered at this path and the named operation is not \
+             implemented. We answered `400 handshake_failed`, a code in no spec \
+             document, by handing the frame to the hello path and failing it there as a \
+             non-hello"
+        );
 
-        // --- SA-PY-35, the half-open state, and it is the input a cohort
-        //     ledger currently predicts we get wrong.
+        // --- Row 1b: the EMPTY set, which is a different code (0.8.2.4 /
+        //     SA-PY-31). The pair is the whole assertion: refusing the empty
+        //     set is the easy half, and answering it `incompatible_protocol` —
+        //     which is what folding the check into `protocols_compatible`
+        //     yields — points the caller at the wrong remedy. Both mutations
+        //     are invisible to a row that only asserts `status == 400`. ---
+        assert_eq!(
+            pair_of(&over_tcp(|b| authenticate_offering(&[], b), shared.clone()).await),
+            (400, "invalid_request".to_string()),
+            "§4.5 (0.8.2.4): `protocols` is required with no default, so an absent or \
+             empty list is a malformed declaration — never `incompatible_protocol`, \
+             which can only be told to a caller that named a version"
+        );
+
+        // --- Row 2: ⛔ **§4.2's *anything else* — a second `authenticate`
+        //     before establishment is not a thing, and an IMPLEMENTED connect
+        //     operation that is not `authenticate` ENDS THE SESSION WITH NO
+        //     FRAME** (0.8.3.26).
         //
-        //     Three connection states, two of them ruled. Pre-`hello` `ping`
-        //     is the 409 row above. `Established` + unsigned `ping` is 200 —
-        //     arch's `0.8.2.6` Q2, which we landed by moving the connect
-        //     intercept ahead of `verify_request`. **Post-`hello`,
-        //     pre-`authenticate` is named by neither**, and py filed it as
-        //     SA-PY-35 with no arch ruling yet. core-go's open-items ledger
-        //     reads the intercept move as making rust *"the live divergence
-        //     risk"* on this input.
+        //     ⚠ **This row replaced TWO that asserted `409
+        //     connection_sequence_error`** — a second `hello` where
+        //     `authenticate` was expected, and `SA-PY-35`'s half-open `ping`.
+        //     Both were correct when written (0.8.2.4 split the old
+        //     out-of-order row and moved its status 400 → 409; we found that by
+        //     recomputing the fold against our own tree), and `.26` deleted the
+        //     code: *"Implementations MUST NOT emit either."* §4.2 now answers
+        //     both inputs with silence, so the row asserts a **failed read**.
         //
-        //     It does not. The intercept moved into `dispatch_request`, which
-        //     runs exclusively post-`Established`; a half-open frame never
-        //     reaches it and lands on the same per-arm out-of-order refusal as
-        //     the second `hello` above. So we answer 409, identical to go
-        //     (`connect.go` gates `ping` to `Completed`) and to py — the
-        //     cohort is 3-0, not 2-1, and this row is what makes that a
-        //     measurement instead of a reading of our own control flow.
-        //
-        //     Pinned on the ungated TCP path deliberately: a data point that
-        //     only compiles under `http-live` is not available to the
-        //     configuration a divergence would be reported against. ---
+        //     ⛔ **`SA-PY-35` is DISSOLVED, not answered, and that is worth
+        //     recording because the cohort was 3-0 on it.** py filed it as
+        //     *what does a peer do with a `ping` after `hello` and before
+        //     `authenticate`*, go's ledger called us the live divergence risk,
+        //     and all three of us answered 409. The state it asked about —
+        //     post-`hello`, pre-`authenticate` — **no longer exists**: the
+        //     responder has sent its first frame before it reads one, so there
+        //     is exactly one pre-establishment state and §4.2 governs it
+        //     wholesale. A ruling is no longer owed, and this comment is the
+        //     only place that will say so to the next session. ---
         {
-            let (mut client, server) = crate::transport::memory_transport_pair();
+            let (client, server) = crate::transport::memory_transport_pair();
             let shared_c = shared.clone();
             let handshake = tokio::spawn(async move {
                 let _ = connection::handle_connection(server, shared_c).await;
             });
-            let hello_frame = entity_wire::encode_envelope(&hello_offering(&["entity-core/1.0"]));
-            write_frame(&mut client.writer, &hello_frame)
+            let mut dialed = crate::session_link::dial_session(client)
                 .await
-                .expect("hello");
-            let _ = read_frame(&mut client.reader, DEFAULT_MAX_FRAME_SIZE)
-                .await
-                .expect("hello response — the connection is now half-open");
+                .expect("§4.0's exchange and §4.1's first frame");
             let ping = entity_wire::encode_envelope(&entity_entity::Envelope::new(
                 entity_protocol::build_connect_execute(
-                    "sa-py-35-half-open-ping",
+                    "sa-py-35-dissolved",
                     "ping",
                     &entity_entity::Entity::new(
                         "system/network/ping",
@@ -11348,71 +11333,71 @@ mod tests {
                 )
                 .expect("connect execute"),
             ));
-            write_frame(&mut client.writer, &ping)
+            write_frame(&mut dialed.writer, &ping)
                 .await
-                .expect("half-open ping");
-            let response = read_frame(&mut client.reader, DEFAULT_MAX_FRAME_SIZE)
-                .await
-                .expect("the half-open ping is answered, not dropped");
-            let env = entity_wire::decode_envelope(&response).expect("decodable");
-            assert_eq!(
-                pair_of(&env),
-                (409, "connection_sequence_error".to_string()),
-                "SA-PY-35: a `ping` after `hello` and before `authenticate` is                  an implemented connect operation in a state that forbids it —                  the out-of-order row, same as the second `hello`. It is NOT                  the 200 that `0.8.2.6` Q2 rules for an ESTABLISHED                  connection: no signer has been verified, so the state Q2                  reasons about does not exist yet. Answering 200 here is the                  divergence go's ledger predicts of us; answering 401 would be                  the pre-`f8e7e83` defect in the other direction"
+                .expect("the dialer can send");
+            assert!(
+                read_frame(&mut dialed.reader, DEFAULT_MAX_FRAME_SIZE)
+                    .await
+                    .is_err(),
+                "§4.2: *before establishment the responder accepts only `authenticate` \
+                 and what is pipelined behind it. **Anything else ends the session with \
+                 no frame.*** A `409 connection_sequence_error` — the value this tree \
+                 emitted and the revision retires — would come back decodable and \
+                 redden this row"
             );
-            drop(client);
+            drop(dialed);
             let _ = handshake.await;
         }
 
-        // --- Control A: a hello whose set OVERLAPS ours still establishes.
-        //     Fails if row 1 was "fixed" by refusing any advertised set. ---
+        // --- Control A: a declaration whose set OVERLAPS ours still
+        //     establishes. Fails if row 1 was "fixed" by refusing any
+        //     advertised set. ---
         {
             let (status, _) = pair_of(
                 &over_tcp(
-                    hello_offering(&["entity-core/99.0", "entity-core/1.0"]),
+                    |b| authenticate_offering(&["entity-core/99.0", "entity-core/1.0"], b),
                     shared.clone(),
                 )
                 .await,
             );
             assert_eq!(
                 status, 200,
-                "§4.5 negotiates `protocols` by INTERSECTION: a peer offering a \
-                 superset of ours is compatible. A guard that refuses this \
-                 passes row 1 and closes the peer to every counterparty that \
-                 advertises more than one version"
+                "§4.5 negotiates `protocols` by INTERSECTION: a peer offering a superset \
+                 of ours is compatible. A guard that refuses this passes row 1 and \
+                 closes the peer to every counterparty that advertises more than one \
+                 version"
             );
         }
 
-        // --- Control B: `ping`, post-Established, still answered. This is the
-        //     row that fails if row 10's refusal is keyed on "not hello and not
-        //     authenticate" instead of on the advertised inventory. ---
+        // --- Control B: the POST-ESTABLISHED half of row 10, in both §4.3
+        //     spellings, plus `ping`. Four rows, and each one failed for its own
+        //     reason at some point — restored verbatim across the `.26` rewrite,
+        //     because none of them is about the handshake. ---
+        #[cfg(feature = "network")]
         {
-            let (mut client, server) = crate::transport::memory_transport_pair();
+            let (client, server) = crate::transport::memory_transport_pair();
             let shared_c = shared.clone();
             let handshake = tokio::spawn(async move {
                 let _ = connection::handle_connection(server, shared_c).await;
             });
+            let mut client = crate::session_link::dial_session(client)
+                .await
+                .expect("§4.0's exchange and §4.1's first frame");
+
             async fn round_trip(
-                client: &mut crate::transport::Connection,
+                dialed: &mut crate::session_link::DialedSession,
                 env: entity_entity::Envelope,
             ) -> entity_entity::Envelope {
                 let frame = entity_wire::encode_envelope(&env);
-                write_frame(&mut client.writer, &frame).await.expect("send");
-                let response = read_frame(&mut client.reader, DEFAULT_MAX_FRAME_SIZE)
+                write_frame(&mut dialed.writer, &frame).await.expect("send");
+                let response = read_frame(&mut dialed.reader, DEFAULT_MAX_FRAME_SIZE)
                     .await
                     .expect("a coded response");
                 entity_wire::decode_envelope(&response).expect("decodable")
             }
 
-            let hello_response =
-                round_trip(&mut client, hello_offering(&["entity-core/1.0"])).await;
-            let nonce = entity_protocol::parse_execute_response(&hello_response)
-                .ok()
-                .and_then(|r| entity_protocol::HelloData::from_entity(&r.result).ok())
-                .map(|h| h.nonce)
-                .expect("the hello response carries the issued nonce");
-            let authenticate = entity_protocol::build_authenticate_envelope(&dialer, &nonce, fmt)
-                .expect("a well-formed authenticate");
+            let authenticate = authenticate_offering(&["entity-core/1.0"], &client.binding);
             assert_eq!(
                 entity_protocol::parse_execute_response(
                     &round_trip(&mut client, authenticate).await
@@ -11428,12 +11413,11 @@ mod tests {
             assert_eq!(
                 (status, code.as_str()),
                 (501, "unsupported_operation"),
-                "the row binds post-Established too — 'a name the responder does \
-                 not implement, in ANY state'. This arm fell through to generic \
-                 §5.2 verification, where the bare connect-EXECUTE shape has no \
-                 `author`, and reported `401 authentication_failed` for a caller \
-                 that had just authenticated. Pair corrected 400 → 501 by \
-                 0.8.3.10"
+                "the row binds post-Established too — 'a name the responder does not \
+                 implement, in ANY state'. This arm fell through to generic §5.2 \
+                 verification, where the bare connect-EXECUTE shape has no `author`, \
+                 and reported `401 authentication_failed` for a caller that had just \
+                 authenticated. Pair corrected 400 → 501 by 0.8.3.10"
             );
 
             // The SAME operation in the FULLY QUALIFIED spelling. §4.3 permits
@@ -11467,49 +11451,43 @@ mod tests {
             assert_eq!(
                 (q_status, q_code.as_str()),
                 (501, "unsupported_operation"),
-                "§4.3: `/{{pid}}/system/protocol/connect` and \
-                 `system/protocol/connect` are the same address, so the row must \
-                 answer the same pair for both. Recognizing only the \
-                 peer-relative spelling makes this refusal a handshake-only \
-                 check wearing an 'in any state' comment"
+                "§4.3: `/{{pid}}/system/protocol/connect` and `system/protocol/connect` \
+                 are the same address, so the row must answer the same pair for both. \
+                 Recognizing only the peer-relative spelling makes this refusal a \
+                 handshake-only check wearing an 'in any state' comment"
             );
 
-            // Control B, and it is a MEASUREMENT rather than a comment: send an
-            // actual `ping` and require that it be ANSWERED.
+            // Control B proper, and it is a MEASUREMENT rather than a comment:
+            // send an actual `ping` and require that it be ANSWERED.
             //
             // `ping` is a connect operation we implement (EXTENSION-NETWORK
             // §5.1), so row 10's refusal must not reach it. A refusal keyed on
-            // "anything that is not hello or authenticate" rather than on
+            // "anything that is not `authenticate`" rather than on
             // `CONNECT_OPERATIONS` passes every row above and kills every
             // keepalive on every established connection; the mutation proving it
-            // was written as a `matches!(op, "hello" | "authenticate")` guard.
+            // was written as a `matches!(op, "authenticate")` guard.
             //
             // **This frame is UNAUTHENTICATED — bare `uri`/`operation`/
             // `request_id`, no `author`, no `capability`, no signature — and
-            // that is now the whole point of the row rather than an accident of
-            // how it was built.** 0.8.2.6 §4.2 Q2 (ruled 2026-09-03): §3.3 line
-            // 773 excepts the connection path with no state qualifier, and §5.1
-            // is scoped to *authenticated* EXECUTE, so an unauthenticated
-            // post-handshake `ping` MUST be served. We had it the other way
-            // round and answered `401 authentication_failed`.
+            // that is the whole point of the row rather than an accident of how
+            // it was built.** 0.8.2.6 §4.2 Q2 (ruled 2026-09-03): §3.3 excepts
+            // the connection path with no state qualifier, and §5.1 is scoped to
+            // *authenticated* EXECUTE, so an unauthenticated post-handshake
+            // `ping` MUST be served. We had it the other way round and answered
+            // `401 authentication_failed`.
             //
-            // The assertion moved with the ruling. It used to read `!(400 &&
-            // invalid_request)` — "not row 10's pair" — which the 401 satisfied,
-            // so the row was green against a peer that refuses every
-            // unauthenticated keepalive. That weak form was correct while the
-            // question was open and is worthless now: it passes under both
-            // readings, which is exactly the discriminator failure this file
-            // keeps re-learning. It asserts the served answer instead.
-            //
-            // §5.2's `timestamp`/`sequence` are supplied for the same reason —
+            // ⚠ **`§5.2`'s `timestamp`/`sequence` are supplied deliberately** —
             // with an empty params map the served path answers `400
             // invalid_params`, which is a legitimate outcome and would let the
-            // row pass without ever reaching `build_pong_response`.
+            // row pass without ever reaching `build_pong_response`. **That is
+            // the mistake this row caught during the `.26` rewrite**: the
+            // simplified version sent an empty map, got its `400`, and the
+            // assertion was the only thing that noticed.
             //
             // `a12_keepalive_ping_answers_pong` covers the same round-trip with
             // a fully signed client. It passes under BOTH readings and always
-            // did — it is the neighbour that cannot see this class, kept
-            // deliberately so the pair of them shows which one discriminates.
+            // did — the neighbour that cannot see this class, kept deliberately
+            // so the pair shows which one discriminates.
             let ping_response = round_trip(
                 &mut client,
                 entity_entity::Envelope::new(
@@ -11540,137 +11518,42 @@ mod tests {
             assert_eq!(
                 (ping_parsed.status, ping_parsed.result.entity_type.as_str()),
                 (200, "system/network/pong"),
-                "§4.2 / §3.3 line 773 (0.8.2.6 Q2): `system/protocol/connect` is \
-                 pre-authorized in EVERY state, so an unauthenticated \
-                 post-handshake `ping` MUST be served. We ran the intercept \
-                 AFTER `verify_request`, so this bare frame — which carries no \
-                 `author` — was answered `401 authentication_failed`. That is \
-                 what made core-go's `pingServedOnceEstablished` applicability \
-                 control record `served=false` and SKIP their §4.7 409 row \
-                 against us: a scored row silently disabled by our own reading"
+                "§4.2 / §3.3 (0.8.2.6 Q2): `system/protocol/connect` is pre-authorized \
+                 in EVERY state, so an unauthenticated post-handshake `ping` MUST be \
+                 served. We ran the intercept AFTER `verify_request`, so this bare \
+                 frame — which carries no `author` — was answered `401 \
+                 authentication_failed`. That is what made core-go's \
+                 `pingServedOnceEstablished` applicability control record \
+                 `served=false` and SKIP their §4.7 409 row against us: a scored row \
+                 silently disabled by our own reading"
             );
 
             drop(client);
             let _ = handshake.await;
         }
 
-        // --- Rows on http-live, which routes by session state and so reaches
-        //     both refusals by a different path. ---
+        // --- Rows 3+4: the http-live transport. ⚠ **A FENCE** (`A-R14-2`) —
+        //     this binding cannot run §4.0's exchange, so what these pin is
+        //     that the pre-establishment refusal is CODED and carries neither
+        //     retired code. Row 10's own surface on this transport (the
+        //     operation-name refusal, hoisted OUT of the state match) is still
+        //     fully measured, which is the half that matters here: it covers
+        //     `Established` too. ---
         #[cfg(feature = "http-live")]
         {
-            let mut conn = entity_protocol::Connection::new(shared.keypair.peer_id());
-            let env = connection::dispatch_session_envelope(
-                &hello_offering(&["entity-core/99.0"]),
-                &mut conn,
-                shared.clone(),
-            )
-            .await;
-            assert_eq!(
-                pair_of(&env),
-                (400, "incompatible_protocol".to_string()),
-                "http-live: same input, same pair. The negotiation lives in \
-                 `process_hello`, which both transports share — this row is what \
-                 proves the shared function is where the check landed"
-            );
-
             let mut conn = entity_protocol::Connection::new(shared.keypair.peer_id());
             let env =
                 connection::dispatch_session_envelope(&unknown_op, &mut conn, shared.clone()).await;
             assert_eq!(
                 pair_of(&env),
                 (501, "unsupported_operation".to_string()),
-                "http-live: the unimplemented-operation refusal is hoisted OUT \
-                 of `dispatch_session_envelope`'s state match, so it binds every \
-                 arm. Landed inside the `AwaitingHello` arm it would miss the \
-                 other two. Code corrected 400 → 501 by 0.8.3.10, and asserting \
-                 it on BOTH transports is what keeps the two paths from drifting"
-            );
-
-            // FM-2e on http-live. Same shared `process_hello`, different call
-            // site — the row that would go red if the guard were bolted onto
-            // the TCP handshake loop instead of into the negotiation both
-            // transports run.
-            let mut conn = entity_protocol::Connection::new(shared.keypair.peer_id());
-            let env = connection::dispatch_session_envelope(
-                &hello_offering(&[]),
-                &mut conn,
-                shared.clone(),
-            )
-            .await;
-            assert_eq!(
-                pair_of(&env),
-                (400, "invalid_request".to_string()),
-                "http-live: `protocols` absent/empty is malformed here too"
-            );
-
-            // The out-of-order row on http-live, in BOTH pre-established
-            // states. Unlike row 10 this one is checked per-arm — "forbidden"
-            // is what the state decides — so each arm needs its own row and a
-            // guard landed in one of them would leave the other answering a
-            // pair in no table.
-            let mut conn = entity_protocol::Connection::new(shared.keypair.peer_id());
-            let ping_frame = entity_entity::Envelope::new(
-                entity_protocol::build_connect_execute(
-                    "fm2-ping-pre-hello-live",
-                    "ping",
-                    &entity_entity::Entity::new(
-                        "system/network/ping",
-                        entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![])),
-                    )
-                    .expect("ping params"),
-                )
-                .expect("connect execute"),
-            );
-            let env =
-                connection::dispatch_session_envelope(&ping_frame, &mut conn, shared.clone()).await;
-            assert_eq!(
-                pair_of(&env),
-                (409, "connection_sequence_error".to_string()),
-                "http-live, `AwaitingHello`: an implemented operation in a \
-                 forbidden state is a 409 state conflict"
-            );
-
-            let mut conn = entity_protocol::Connection::new(shared.keypair.peer_id());
-            let established = connection::dispatch_session_envelope(
-                &hello_offering(&["entity-core/1.0"]),
-                &mut conn,
-                shared.clone(),
-            )
-            .await;
-            assert_eq!(
-                pair_of(&established).0,
-                200,
-                "the first hello must succeed — the row below measures the \
-                 state it moves us into, not a rejected handshake"
-            );
-            let env = connection::dispatch_session_envelope(
-                &hello_offering(&["entity-core/1.0"]),
-                &mut conn,
-                shared.clone(),
-            )
-            .await;
-            assert_eq!(
-                pair_of(&env),
-                (409, "connection_sequence_error".to_string()),
-                "http-live, `AwaitingAuthenticate`: §4.7's own example — a \
-                 second `hello` after `hello_done`"
+                "http-live: §4.7 step 2 is hoisted out of the state match, so it is the \
+                 one connect row this transport answers identically to TCP — and it \
+                 must, because it covers `Established` as well"
             );
         }
     }
 
-    /// The §3 advertisement filter, on the real assembly rather than on the
-    /// relation (arch ruling 2026-08-05). `assemble_inbound_grants` is the one
-    /// function both the §6.6 handshake and the §6.5 (b) reciprocal mint read,
-    /// so filtering here moves both directions at once — the property the Q2
-    /// extraction bought.
-    ///
-    /// The fixture is the case the discipline exists for: an operator-authored
-    /// entry naming a handler this peer does **not** register. It is dropped;
-    /// the entry naming a handler it does register survives; the §4.4 floor
-    /// survives whole, which is the non-negotiable part — every floor entry
-    /// names a handler this peer serves by construction (Resolution B), so a
-    /// filter that ate any of it would be filtering the peer's own admission
-    /// control away.
     #[tokio::test]
     async fn test_advertisement_filter_drops_unserved_entries_from_the_assembly() {
         let served = entity_capability::GrantEntry {
@@ -12567,49 +12450,35 @@ mod tests {
         let server_shared = server.shared();
         server.start_engines(&server_shared);
 
-        let (mut client, server_side) = crate::transport::memory_transport_pair();
+        let (client, server_side) = crate::transport::memory_transport_pair();
         let shared_for_task = server_shared.clone();
         let serve = tokio::spawn(async move {
             let _ = connection::handle_connection(server_side, shared_for_task).await;
         });
 
-        // --- The handshake, by hand, so the counterpart owns its own silence. ---
+        // --- The handshake, by hand, so the counterpart owns its own silence.
+        //
+        // ⭐ **Two steps now, not four** (§4.1, 0.8.3.26): §4.0's exchange plus
+        // the responder's unsolicited first frame happen inside `dial_session`,
+        // and `authenticate` is the only frame this dialer sends. The nonce
+        // round-trip that used to sit here — write hello, read the response,
+        // pull `issued` out of it — is gone with the mechanism, and `h` comes
+        // out of the key exchange instead. ---
         let dialer = IdentityKeypair::from(Keypair::from_seed([0x6fu8; 32]));
         let dialer_hash = dialer.peer_entity().unwrap().content_hash;
         let fmt = entity_hash::HASH_ALGORITHM_SHA256;
 
-        let hello = entity_protocol::HelloData {
-            skew_ms: None,
-            peer_id: dialer.peer_id().as_str().to_string(),
-            nonce: vec![11u8; 32],
-            protocols: entity_protocol::default_advertised_protocols(),
-            hash_formats: entity_protocol::default_advertised_hash_formats(fmt),
-            key_types: entity_protocol::default_advertised_key_types(),
-            timestamp: entity_protocol::hello_timestamp_now(),
-        };
-        let hello_exec = entity_protocol::build_connect_execute(
-            "silent-hello",
-            "hello",
-            &hello.to_entity().unwrap(),
-        )
-        .unwrap();
-        write_frame(
-            &mut client.writer,
-            &entity_wire::encode_envelope(&entity_entity::Envelope::new(hello_exec)),
-        )
-        .await
-        .expect("hello goes out");
-        let hello_resp = read_frame(&mut client.reader, DEFAULT_MAX_FRAME_SIZE)
+        let mut client = crate::session_link::dial_session(client)
             .await
-            .expect("hello response");
-        let hello_resp = entity_wire::decode_envelope(&hello_resp).expect("decodes");
-        let parsed = entity_protocol::parse_execute_response(&hello_resp).expect("parses");
-        let issued = entity_protocol::HelloData::from_entity(&parsed.result)
-            .expect("the response carries a hello")
-            .nonce;
-
-        let auth = entity_protocol::build_authenticate_envelope(&dialer, &issued, fmt)
-            .expect("authenticate");
+            .expect("§4.0's exchange and §4.1's first frame");
+        let auth = entity_protocol::build_authenticate_envelope(
+            &dialer,
+            &client.binding,
+            &entity_protocol::default_advertised_protocols(),
+            &entity_protocol::default_advertised_hash_formats(fmt),
+            &entity_protocol::default_advertised_key_types(),
+        )
+        .expect("authenticate");
         write_frame(&mut client.writer, &entity_wire::encode_envelope(&auth))
             .await
             .expect("authenticate goes out");
@@ -12771,7 +12640,7 @@ mod tests {
         let server_shared = server.shared();
         server.start_engines(&server_shared);
 
-        let (mut client, server_side) = crate::transport::memory_transport_pair();
+        let (client, server_side) = crate::transport::memory_transport_pair();
         let shared_for_task = server_shared.clone();
         let serve = tokio::spawn(async move {
             let _ = connection::handle_connection(server_side, shared_for_task).await;
@@ -12781,42 +12650,19 @@ mod tests {
         let dialer_hash = dialer.peer_entity().unwrap().content_hash;
         let fmt = entity_hash::HASH_ALGORITHM_SHA256;
 
-        let hello = entity_protocol::HelloData {
-            skew_ms: None,
-            peer_id: dialer.peer_id().as_str().to_string(),
-            nonce: vec![13u8; 32],
-            protocols: entity_protocol::default_advertised_protocols(),
-            hash_formats: entity_protocol::default_advertised_hash_formats(fmt),
-            key_types: entity_protocol::default_advertised_key_types(),
-            timestamp: entity_protocol::hello_timestamp_now(),
-        };
-        let hello_exec = entity_protocol::build_connect_execute(
-            "gated-hello",
-            "hello",
-            &hello.to_entity().unwrap(),
-        )
-        .unwrap();
-        write_frame(
-            &mut client.writer,
-            &entity_wire::encode_envelope(&entity_entity::Envelope::new(hello_exec)),
-        )
-        .await
-        .expect("hello goes out");
-        let hello_resp = read_frame(&mut client.reader, DEFAULT_MAX_FRAME_SIZE)
+        // §4.1: the exchange and the responder's first frame, then our one
+        // frame. See the sibling test for why this used to be four steps.
+        let mut client = crate::session_link::dial_session(client)
             .await
-            .expect("hello response");
-        let issued = entity_protocol::HelloData::from_entity(
-            &entity_protocol::parse_execute_response(
-                &entity_wire::decode_envelope(&hello_resp).expect("decodes"),
-            )
-            .expect("parses")
-            .result,
+            .expect("§4.0's exchange and §4.1's first frame");
+        let auth = entity_protocol::build_authenticate_envelope(
+            &dialer,
+            &client.binding,
+            &entity_protocol::default_advertised_protocols(),
+            &entity_protocol::default_advertised_hash_formats(fmt),
+            &entity_protocol::default_advertised_key_types(),
         )
-        .expect("the response carries a hello")
-        .nonce;
-
-        let auth = entity_protocol::build_authenticate_envelope(&dialer, &issued, fmt)
-            .expect("authenticate");
+        .expect("authenticate");
         write_frame(&mut client.writer, &entity_wire::encode_envelope(&auth))
             .await
             .expect("authenticate goes out");

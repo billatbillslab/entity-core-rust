@@ -6820,3 +6820,134 @@ settled by our search"* and asked us to check them against the extension's own c
 (`ROUTING-2026-10-05-e` §2). We did; this is what the table says. ⚠ go's packet also reports the
 same whole-word search as finding `network_error` *"in neither"* spec repo, which is not what the
 search returns — it is in `EXTENSION-SUBSTITUTE` and `EXTENSION-NETWORK`. Correction routed.
+
+---
+
+## `A-R14-1` — §4.2's *"anything else ends the session with no frame"* and §4.7 step 2's *"in any state"* both reach an UNIMPLEMENTED connect operation before establishment, and they disagree
+
+**Passages.** Both are `[MUST]` and both are in `0.8.3.26`.
+
+§4.2, first bullet: *"**Before establishment the responder accepts only `authenticate` and what
+is pipelined behind it (0.8.3.26).** Anything else ends the session with no frame. A refused
+`authenticate` is answered, then the responder drains and closes; EXECUTEs pipelined behind it
+are discarded, never admitted."*
+
+§4.7's refusal order, step 2: *"**Operation** — a well-formed connect operation the responder
+does not implement: **`501 unsupported_operation`** (§3.3, §4.2), **in any state**."* And the
+table row restates the scope: *"a well-formed operation name the responder does not implement, in
+any state."*
+
+**The ambiguity.** A frame naming `frobnicate` on `system/protocol/connect`, arriving before
+establishment, satisfies both sentences. §4.2 says it ends the session with **no frame**; §4.7
+step 2 says it is refused **`501 unsupported_operation`**, and says so twice with an explicit
+state scope. The two answers are wire-observable and opposite — a coded response versus silence —
+and a caller distinguishes them trivially.
+
+The same question has a second, sharper form for an *implemented* operation. A `hello` or a
+`ping` before establishment is unambiguously §4.2's *anything else* (it is not step 2's subject,
+because the responder does implement it), so **that** input is silence under both readings. So
+the disagreement is confined to the unimplemented name, which is the narrower case and the one
+with a MUST-emit table row pointing at it.
+
+**What we shipped (interim).** **Step 2 wins for an unimplemented name; §4.2 governs everything
+else.** Concretely, before establishment:
+
+| input | ours |
+|---|---|
+| `authenticate` | §4.6 steps 0–3, coded refusal or the grant |
+| a name `CONNECT_OPERATIONS` does not contain | **`501 unsupported_operation`** (§4.7 step 2) |
+| an implemented name that is not `authenticate` (`hello`, `ping`, `renew`) | **the session ends, no frame** (§4.2) |
+| a non-connect EXECUTE | `401 authentication_failed` (§4.2 rule 4, §5.2a) |
+
+Reasons for taking step 2 rather than §4.2 on the contested input: the row is in §4.7's table,
+which *"declares itself the normative MUST-emit contract"*; its scope is stated twice and
+explicitly (*"in any state"*, in the ordered list and again in the row); and step 2 sits **above**
+step 3 (session state) in the refusal order, so an input that fails both is refused by step 2 by
+§4.7's own ordering rule. §4.2's sentence reads as being about *admission* — what the responder
+will act on — rather than about whether a refusal is emitted.
+
+⚠ **It is also the fail-safe choice for a caller and the fail-noisy one for us.** A `501` names a
+remedy; a silent close is indistinguishable from a network fault, which is the exact reason §4.6's
+status boundary requires *"the coded `401` EXECUTE_RESPONSE **before** it drains and closes."*
+That sentence is evidence for the reading, not just an argument for it.
+
+**Sites and gates.** `core/peer/src/connection.rs` —
+`unknown_connect_operation_refusal` (step 2, hoisted above every state match) and
+`implemented_connect_operation_other_than` (§4.2's silence). Rows:
+`a_fresh_sessions_first_frame_earns_the_three_coded_refusals` (rows 2 and 7) and
+`incompatible_protocol_and_unknown_connect_op_on_both_transports` (row 10 and row 2).
+
+**Ask.** Does §4.7 step 2's *"in any state"* reach a pre-establishment frame, or does §4.2's
+*"anything else ends the session with no frame"* take precedence there? **One sentence in either
+place settles it**, and the cheapest form is probably a clause on §4.2's bullet — *"except an
+unimplemented operation name, which is §4.7 step 2"* — or the converse on step 2.
+
+---
+
+## `A-R14-2` — §4.0 requires an ordered reliable byte stream and names `EXTENSION-NETWORK` as the definition of the `http` binding, which says nothing about where the key-exchange flights go
+
+**Passages.** `ENTITY-CORE-PROTOCOL` §4.0: *"**Every connection begins with a key exchange, and
+nothing crosses it in the clear `[MUST]` (0.8.3.26).** There is no plaintext mode."* And the
+transport sentence: *"**The transport is an ordered, reliable byte stream** — TCP, a WebSocket, a
+QUIC stream, a reliable ordered WebRTC data channel, or a binding that provides one
+(`EXTENSION-NETWORK` defines each, **including `http`**)."*
+
+`EXTENSION-NETWORK` §6.5.2's `http` conventions define how a **session identity** threads across
+stateless POSTs — the `X-Entity-Session` header, server-allocated, echoed by the client — and
+nothing about how §4.0's two flights (`offer ‖ len16(M1) ‖ M1` and `0x00 ‖ len16(M2) ‖ M2`) cross
+them. The profile is request/response per POST, half-duplex per connection (§6.5.2c Amendment
+3/7), so there is no byte stream to run the handshake over.
+
+**The ambiguity.** Three readings, and they are not variants of one answer:
+
+1. `http` **is** a session-bearing binding and the flights ride in POST bodies. Then
+   `EXTENSION-NETWORK` owes the framing: which request carries flight 1, what the response
+   carries, and whether later POSTs carry sealed transport messages or bare frames.
+2. `http` is **not** session-bearing under `.26` and carries no EXECUTE on a live session —
+   joining `http-poll`, which §6.5.1b already describes as *"no session, carries no EXECUTE"*.
+   Then the §6.5.2 live-`http` profile is withdrawn or narrowed and every peer that advertises it
+   stops.
+3. The session is **below** the POST — HTTPS/TLS is the ordered reliable stream, and §4.0 is
+   satisfied by the transport rather than run over it. This reading contradicts §4.0 as written
+   (the `ecs` exchange is mandatory and `tls13` is the *optional* binding, per `0.8.3.26` and the
+   channel draft's §9), and it is the one an implementer is most likely to reach for, so it is
+   worth refusing explicitly if it is wrong.
+
+**What we shipped (interim).** **Reading 2, as a fence rather than a removal.** This binding's
+handshake refuses and names the ask:
+
+- `HttpConnection::connect` returns a `ConnectionError` naming `A-R14-2` and the transports that
+  do work. ⛔ **The pre-`.26` body was deleted, not gated** — it ran the plaintext
+  `hello`/`authenticate` exchange over two POSTs and *completed a handshake*, which is exactly
+  the *"protection that can be negotiated off"* §4.0 deletes, reachable by choosing a transport
+  rather than by setting a flag.
+- `dispatch_session_envelope`'s pre-establishment arm answers `501 unsupported_operation` with a
+  coded envelope rather than closing — §4.6's status boundary does not lapse because the
+  handshake is unavailable.
+- The `http-poll` and `http`-listener **content** routes are untouched: they carry no session.
+
+⚠ **We did not design a framing, and that is deliberate.** Carrying flight 1 in the first POST
+body is the obvious shape and it would be *our* invention on a cross-impl surface; `AGENTS.md`
+forbids it and `EXTENSION-NETWORK` owns the binding.
+
+⚠ **A related pre-`.26` residue in the companion, part of the same ask rather than a second one:**
+`EXTENSION-NETWORK` §6.5.2's transport-profile shape declares `nonce_required: bool` and glosses
+it *"true for a live session (`ENTITY-CORE-PROTOCOL.md` §4.0); false for store-and-forward"* (two
+occurrences, §6.5.2 and the §6.5.2 worked example). §4.7 retires the issued nonce outright and
+forbids emitting `invalid_nonce`, so the field names a mechanism core no longer has. A peer
+reading it today cannot act on it either way.
+
+**Cost, stated.** Three gates at this seat are suspended, not deleted:
+`http_outbound_connect_completes_handshake`,
+`http_outbound_execute_via_send_execute_round_trip` and `http_outbound_p2p_bidirectional` — the
+post-handshake state capture, `send_execute` over an HTTP endpoint, and bidirectional HTTP-only
+p2p (go's `24de569` shapes). `http_outbound_connect_is_fenced_until_the_flights_have_a_home`
+stands in their place and asserts the refusal names the ask. The multi-profile **resolver** half
+needs no session and is still driven.
+
+**Ask.** (a) Is live `http` session-bearing under `.26`? (b) If yes, where do the flights go — and
+is that `EXTENSION-NETWORK`'s text to write? (c) Does `nonce_required` survive the retirement, and
+if not, what replaces it in the profile? (d) Is reading 3 — TLS-below-POST satisfies §4.0 —
+explicitly wrong? A sentence refusing it would be worth more than the other three answers
+combined, because it is the reading an implementer reaches first and it is silently insecure
+against a terminating proxy.

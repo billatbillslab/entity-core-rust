@@ -114,6 +114,9 @@ pub const TYPE_TREE_PARTIAL_RESULT: &str = "system/tree/partial-result";
 // Protocol
 pub const TYPE_HELLO: &str = "system/protocol/connect/hello";
 pub const TYPE_AUTHENTICATE: &str = "system/protocol/connect/authenticate";
+/// `0.8.3.26` §3.8 — the entity that replaced the issued nonce. Signed by its
+/// peer's identity key over its content hash (§4.6).
+pub const TYPE_SESSION_PROOF: &str = "system/protocol/connect/session-proof";
 pub const TYPE_EXECUTE: &str = "system/protocol/execute";
 pub const TYPE_EXECUTE_RESPONSE: &str = "system/protocol/execute/response";
 pub const TYPE_ERROR: &str = "system/protocol/error";

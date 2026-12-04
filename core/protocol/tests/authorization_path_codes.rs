@@ -62,7 +62,6 @@ fn every_variant() -> Vec<E> {
         E::UnsupportedHashType(0x7f),
         E::CapabilityFormatCodeMismatch(0x00, 0x01),
         E::AuthenticationFailed("probe"),
-        E::InvalidNonce("probe"),
         E::IdentityMismatch("probe"),
         E::ConnectionError("probe".into()),
     ]
@@ -183,7 +182,11 @@ fn the_default_follows_the_status_class() {
 fn every_variant_is_listed_here() {
     assert_eq!(
         every_variant().len(),
-        30,
+        // 30 → 29: `InvalidNonce` is DELETED (§4.7 *Retired*, 0.8.3.26 — the
+        // session's binding `h` replaces the issued nonce, and a peer MUST NOT
+        // emit the code). Removing a variant is breaking for the same reason
+        // adding one is, and the count moving down is the gate recording that.
+        29,
         "`ProtocolError` gained or lost a variant. Add it to `every_variant()` and \
          update this count — the sweep above is only as wide as this list, and a \
          variant missing from it is a variant nothing checks. (Adding a variant is \

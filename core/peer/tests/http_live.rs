@@ -23,7 +23,7 @@
 
 use std::sync::Arc;
 
-use entity_crypto::{IdentityKeypair, Keypair};
+use entity_crypto::Keypair;
 use entity_entity::{Entity, Envelope};
 use entity_hash::Hash;
 use entity_peer::http_live::{HttpLiveListener, NamespaceScope, ScopePredicate, SESSION_HEADER};
@@ -74,15 +74,26 @@ fn envelope_from_body(body: &[u8]) -> Envelope {
     decode_envelope(body).expect("response decodes as bare envelope")
 }
 
-/// Build a real HELLO EXECUTE envelope from the given keypair. Used to
-/// drive the session-correlated handshake tests.
+/// Build a connect-path EXECUTE envelope from the given keypair.
+///
+/// ⚠ **These tests measure the HTTP TRANSPORT contract — `X-Entity-Session`
+/// allocation and persistence (EXTENSION-NETWORK §6.5.2) — and not the
+/// handshake**, which is why they survive `0.8.3.26` intact while the handshake
+/// over this binding does not. The server answers HTTP `200` with a coded
+/// entity-protocol refusal (§6.5.2's status discipline: *"2xx ⇔ a response
+/// envelope is present, even if it carries an entity-protocol error"*), and the
+/// session id is allocated and echoed either way.
+///
+/// ⛔ **The handshake itself is FENCED on this transport** — §4.0 needs an
+/// ordered reliable byte stream and EXTENSION-NETWORK does not say how the
+/// flights cross stateless POSTs (`A-R14-2`). So this frame is a probe, not a
+/// handshake step, and it deliberately stays a `hello`: that is the shape a
+/// pre-`.26` client sends, and these rows are what prove the transport still
+/// answers it legibly rather than closing.
 fn build_hello_envelope(keypair: &Keypair) -> Envelope {
-    let mut nonce = vec![0u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
     let hello = HelloData {
         skew_ms: None,
         peer_id: keypair.peer_id().as_str().to_string(),
-        nonce,
         protocols: vec!["entity-core/1.0".to_string()],
         hash_formats: vec![],
         key_types: vec![],
@@ -237,8 +248,10 @@ async fn hello_envelope_round_trips_and_allocates_session() {
     let response_body = resp.bytes().await.expect("body reads").to_vec();
     let response_envelope = envelope_from_body(&response_body);
 
-    // Response root is a system/protocol/execute_response carrying
-    // the server's HELLO data as the result.
+    // Response root is a `system/protocol/execute_response`. ⚠ It carries the
+    // FENCE's coded refusal now, not a hello result — see
+    // `build_hello_envelope`. What this row asserts is unchanged: the transport
+    // answers with a decodable envelope.
     assert!(
         !response_envelope.root.entity_type.is_empty(),
         "response envelope root has a type"
@@ -271,9 +284,8 @@ async fn session_id_persists_across_two_posts() {
     let _ = resp1.bytes().await;
 
     // POST 2: pass the session header back. Server MUST echo the SAME
-    // ID (no fresh allocation). The body here is a hello again — the
-    // server will now reject it (state != AwaitingHello) but the
-    // session identity is what we're testing.
+    // ID (no fresh allocation). The body is a probe the server refuses
+    // either way; the session identity is what we're testing.
     let body2 = body_from_envelope(&build_hello_envelope(&client_keypair));
     let resp2 = client
         .post(&url)
@@ -2530,156 +2542,69 @@ async fn every_scope_predicate_surfaces_a_bare_foreign_peer_id() {
 // the lower-level surfaces are sound.
 
 use entity_peer::http_connection::HttpConnection;
-use entity_peer::remote::{
-    resolve_transport_address, send_execute, RemoteEndpoint, PROFILE_ID_PRIMARY_HTTP,
-};
+use entity_peer::remote::{resolve_transport_address, PROFILE_ID_PRIMARY_HTTP};
 use entity_peer::transport_profile::HttpProfileData;
 
-/// R1 — HttpConnection.connect runs HELLO/AUTHENTICATE over POST
-/// round-trips against a live HttpLiveListener and captures a
-/// post-handshake state with the remote's peer_id, identity hash, and
-/// granted capability. Gate test for the outbound-HTTP path.
+/// ⛔ **R1's three outbound-HTTP handshake gates are SUSPENDED, and this is
+/// the one test that stands in their place `[MUST]` (§4.0, 0.8.3.26).**
+///
+/// They were `http_outbound_connect_completes_handshake`,
+/// `http_outbound_execute_via_send_execute_round_trip` and
+/// `http_outbound_p2p_bidirectional` — the gates for the outbound-HTTP path,
+/// pinning the bidirectional and no-TCP-fallback shapes go landed at `24de569`.
+/// All three require a COMPLETED handshake over this binding, and §4.0 deleted
+/// plaintext mode: *"Every connection begins with a key exchange, and nothing
+/// crosses it in the clear."* EXTENSION-NETWORK §6.5.2 says how a session
+/// *identity* threads across stateless POSTs and nothing about how the two
+/// flights do, so there is no `h`, so §4.6's proof cannot be authored.
+///
+/// ⚠ **This is a real coverage loss and it is named rather than quietly
+/// dropped.** What is no longer exercised at this seat: `HttpConnection`'s
+/// post-handshake state capture, `send_execute` over an HTTP endpoint, and
+/// bidirectional HTTP-only p2p. `R-HTTP-1` on the architecture tracker carries
+/// it, and `A-R14-2` is the ruling it waits on. The *selection* half — the
+/// multi-profile resolver choosing an HTTP profile without falling back to TCP
+/// — does not need a session and is still driven, below.
+///
+/// What this row asserts meanwhile: the fence is reached, and it **names its
+/// own cause**. A `connect` that failed with a generic transport error would
+/// read to the next session as a broken listener rather than as a withdrawn
+/// surface.
 #[tokio::test]
-async fn http_outbound_connect_completes_handshake() {
+async fn http_outbound_connect_is_fenced_until_the_flights_have_a_home() {
     let (url, handle) = spawn_listener(50).await;
 
     let client_kp = Keypair::from_seed([51u8; 32]);
-    let http = HttpConnection::connect(
+    // `HttpConnection` is not `Debug`, so the `Err` is matched rather than
+    // `expect_err`'d.
+    let msg = match HttpConnection::connect(
         &url,
-        &IdentityKeypair::Ed25519(client_kp.clone_inner()),
+        &entity_crypto::IdentityKeypair::Ed25519(client_kp),
         entity_hash::HASH_ALGORITHM_SHA256,
     )
     .await
-    .expect("HTTP outbound handshake should complete");
-
-    // Remote peer_id is whatever the seed=50 peer derived.
-    let expected_remote_pid = Keypair::from_seed([50u8; 32]).peer_id().to_string();
-    assert_eq!(http.remote_peer_id(), &expected_remote_pid);
-    assert_ne!(http.remote_identity_hash(), Hash::zero());
-    // The granted cap is non-empty (default_connection_grants pinned by
-    // the connect-handler) — the entity has data bytes.
-    assert!(!http.capability().data.is_empty());
-
-    handle.abort();
-}
-
-/// R1 — send_execute over a `&dyn RemoteEndpoint` backed by
-/// HttpConnection performs an authenticated EXECUTE round-trip
-/// (POST in / POST out) and decodes the response. Smoke-tests the
-/// full envelope build → POST → response-parse pipeline through the
-/// trait, not just the raw transport.
-#[tokio::test]
-async fn http_outbound_execute_via_send_execute_round_trip() {
-    let (url, handle) = spawn_listener(52).await;
-
-    let client_kp = Keypair::from_seed([53u8; 32]);
-    let http = HttpConnection::connect(
-        &url,
-        &IdentityKeypair::Ed25519(client_kp.clone_inner()),
-        entity_hash::HASH_ALGORITHM_SHA256,
-    )
-    .await
-    .expect("connect");
-
-    // Build a tree:get params entity for the remote peer's `system/handler`
-    // prefix (a path that always resolves on a freshly-built peer because
-    // bootstrap handlers register under it). The exact response doesn't
-    // matter for this gate — what matters is "EXECUTE went out, response
-    // came back, status is a valid V7 §8.3 code" (200 or a structured
-    // 4xx). Anything else means the outbound HTTP transport broke
-    // somewhere we'd want to know about.
-    let remote_pid = Keypair::from_seed([52u8; 32]).peer_id().to_string();
-    let params_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
-        entity_ecf::text("path"),
-        entity_ecf::text(format!("/{}/system/handler", remote_pid)),
-    )]));
-    let params = Entity::new("system/tree/get-params", params_data).unwrap();
-
-    let resource = entity_capability::ResourceTarget {
-        targets: vec![format!("/{}/system/handler", remote_pid)],
-        exclude: vec![],
+    {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!(
+            "§4.0 admits no plaintext mode, and this binding has no place to put the \
+             key-exchange flights — a `connect` that SUCCEEDED here would be completing \
+             a handshake the revision deleted"
+        ),
     };
-    let no_chain = std::collections::HashMap::new();
-
-    let resp = send_execute(
-        &http as &dyn RemoteEndpoint,
-        &IdentityKeypair::Ed25519(client_kp.clone_inner()),
-        &format!("/{}/system/tree", remote_pid),
-        "get",
-        &params,
-        Some(&resource),
-        None,
-        None,
-        &no_chain,
-        None,
-    )
-    .await
-    .expect("send_execute over HttpConnection should succeed");
-
-    // The handler may return 200 (found) or 404 (path empty under bootstrap),
-    // but it MUST NOT be 0 (default) or a 5xx — those would indicate the
-    // outbound path itself failed.
     assert!(
-        resp.status >= 200 && resp.status < 500,
-        "execute returned implausible status {} — outbound HTTP path broken",
-        resp.status
+        msg.contains("A-R14-2"),
+        "the refusal MUST name the open ruling it waits on, or the next session reads \
+         it as a broken listener rather than as a withdrawn surface. Got: {msg}"
+    );
+    assert!(
+        msg.contains("tcp") && msg.contains("websocket"),
+        "and it MUST name the transports that DO work, because the operator's remedy \
+         is to dial one of them. Got: {msg}"
     );
 
     handle.abort();
 }
 
-/// R1 — bidirectional. Two peers each running HttpLiveListener. A→B and
-/// B→A both succeed. Pre-R1 this would fail because A's outbound
-/// would have no HTTP dispatcher. Class-G deadlock cannot recur on
-/// HTTP (separate POST goroutines, no shared in-flight state).
-#[tokio::test]
-async fn http_outbound_p2p_bidirectional() {
-    let (url_a, handle_a) = spawn_listener(60).await;
-    let (url_b, handle_b) = spawn_listener(61).await;
-
-    let kp_a = Keypair::from_seed([60u8; 32]);
-    let kp_b = Keypair::from_seed([61u8; 32]);
-    let pid_a = kp_a.peer_id().to_string();
-    let pid_b = kp_b.peer_id().to_string();
-
-    // A dials B (A as client, B's listener).
-    let a_to_b = HttpConnection::connect(
-        &url_b,
-        &IdentityKeypair::Ed25519(kp_a.clone_inner()),
-        entity_hash::HASH_ALGORITHM_SHA256,
-    )
-    .await
-    .expect("A→B HTTP connect");
-    assert_eq!(a_to_b.remote_peer_id(), &pid_b);
-
-    // B dials A (B as client, A's listener). Mirror-direction.
-    let b_to_a = HttpConnection::connect(
-        &url_a,
-        &IdentityKeypair::Ed25519(kp_b.clone_inner()),
-        entity_hash::HASH_ALGORITHM_SHA256,
-    )
-    .await
-    .expect("B→A HTTP connect");
-    assert_eq!(b_to_a.remote_peer_id(), &pid_a);
-
-    // Both directions had successful handshakes. Class-G structural
-    // proof: HttpConnection holds no shared in-flight state between
-    // calls (each `dispatch_envelope` is its own `reqwest` POST
-    // Future), so the bidirectional-symmetric-load deadlock that
-    // motivated RemoteConnection's multiplexed reader cannot recur.
-
-    handle_a.abort();
-    handle_b.abort();
-}
-
-/// R1 — multi-profile resolver picks the HTTP profile when only HTTP
-/// is published (Go's TestHTTPLive_P2P_OnlyHTTPProfile_NoTCPFallback
-/// shape). Regression guard: pre-R1, `resolve_transport_address`
-/// already decoded HTTP profile entities, but the dispatcher had no
-/// HTTP outbound — so an HTTP-only peer was unreachable. Now the
-/// resolved `http://...` URL routes through `HttpConnection` in
-/// `get_or_connect` (covered by the bidirectional test above);
-/// here we pin the resolver-side selection itself.
 #[tokio::test]
 async fn http_outbound_resolver_selects_http_profile_when_no_tcp() {
     let kp_a = Keypair::from_seed([70u8; 32]);

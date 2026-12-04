@@ -84,6 +84,23 @@ const RETIRED: &[(&str, &str)] = &[
     ("http_status", "defined nowhere; the status decides (`not_found` / `service_unavailable`)"),
     ("read_body", "defined nowhere; §3.3's 503 default is `service_unavailable`"),
     ("network_error", "EXTENSION-SUBSTITUTE uses it in prose but its §3.2 owned-codes list omits it — routed; interim is the 503 default"),
+    // ⛔ **The two §4.7 retires outright, and these are the only entries here
+    // the SPEC forbids by name `[MUST]` (§4.7 *Retired*, 0.8.3.26):** *"The
+    // session's binding `h` replaces the issued nonce, and before establishment
+    // nothing but `authenticate` is admitted and nothing else is answered
+    // (§4.2). Implementations MUST NOT emit either."* Every other row above is
+    // a spelling with no spec home; these two had homes and the homes were
+    // withdrawn.
+    //
+    // ⚠ **`invalid_nonce` is why this gate exists.** The handshake rewrite took
+    // out three of its four emission sites and left the fourth —
+    // `dispatch_request`'s RT-6 intercept — answering it on an established
+    // session, with every handshake test green. This file reported
+    // `connection_sequence_error` GONE and `invalid_nonce` present, which is
+    // what found it. A refusal path nobody re-read is invisible to every
+    // instrument except a code sweep.
+    ("invalid_nonce", "§4.7 retires it (0.8.3.26): `h` replaces the issued nonce. §4.2 makes a second `authenticate` `connection_already_established`"),
+    ("connection_sequence_error", "§4.7 retires it (0.8.3.26): before establishment §4.2 admits only `authenticate` and answers nothing else — the refusal is silence, not a code"),
 ];
 
 /// Every `code` spelling reachable from a refusal site in this workspace.
@@ -128,7 +145,6 @@ const FROZEN: &[&str] = &[
     "compromise_recovery_rejected",
     "connection_already_established",
     "connection_failed",
-    "connection_sequence_error",
     "content_store_requires_type_scope",
     "controller_invalid",
     "delegate_excluded",
@@ -164,7 +180,6 @@ const FROZEN: &[&str] = &[
     "invalid_kind",
     "invalid_manifest",
     "invalid_mode",
-    "invalid_nonce",
     "invalid_params",
     "invalid_parent",
     "invalid_path",

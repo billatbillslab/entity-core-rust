@@ -471,3 +471,96 @@ you already made, re-read the predicate, not the prose.
 Gate: `is_canonical_peer_id_reads_the_tables_not_what_this_peer_implements` (`core/capability`),
 with the `0x04` / `0xF0` / wrong-length controls. Grep for new consumers:
 `rg 'classify_form' core/ extensions/` — every hit owes an answer to *which column am I in*.
+
+---
+
+## The §4.0 session sits under the frame stream, and the adapter belongs at the STREAM's type
+
+**Symptom:** you are wiring an encrypted channel in and wondering which layer to change — the
+frame loop, each transport, or something else. Or a handshake test fails at *"read the responder's
+first frame"* in a file about keepalives.
+
+§4.0's `DATA` body is *"bytes of the §1.6 frame stream"* — a **stream**, not a frame per message.
+So the session is a transformation of the byte stream and belongs at the stream's *type*:
+`core/peer/src/session_link.rs` gives `core/session` (a leaf, no I/O) its only socket and exposes
+`SessionReader`/`SessionWriter` as `AsyncRead`/`AsyncWrite`. `read_frame`/`write_frame` then work
+**unchanged**, and tcp, websocket, memory, the punch wrapper and the relay wrapper all reach the
+session through `AsyncRead + AsyncWrite` without a line of change.
+
+⭐ **That choice is why the `0.8.3.26` flow inversion was not a rewrite of every transport.** The
+alternative — sealing one frame into one message at the frame loop — passes a small round-trip and
+then breaks on the first entity anyone stores, because §4.0 caps a message at 65,535 ciphertext
+bytes. `entity-core-py` shipped exactly that and their first gate run was **494 F of 1,717**: a
+66,285-byte response raised inside a handler, took the session with it, and ~450 checks cascaded
+off the dead connection (their `D-1`). **The split is the sender's and is invisible above the
+channel.**
+
+Four properties a stream adapter owes that a frame-per-message one never exercises, all gated in
+`core/peer/tests/session_link_stream.rs`:
+
+| property | why it bites |
+|---|---|
+| a frame spans several `DATA` messages | py's `D-1`, above |
+| several frames share one stream | a reader assuming one frame per message reads the first and strands the rest |
+| an **empty** `DATA` body is well-formed and is **not** EOF | `AsyncRead` returning 0 bytes means EOF, so forwarding an empty body up closes the connection |
+| `len16` is re-derived **after** each read | see below |
+
+⛔ **Re-derive the expected length after the read; never reuse the value from before it.** The
+first pass asks for 2 bytes — the `len16` — and on getting them `raw.len() == want` is true while
+the *message* has not started, so the stale `want` hands `Session::open` an **empty ciphertext**,
+which §4.0 kills the session for (*"outside 17–65,535"*). ⚠ **The symptom named nothing about the
+adapter**: 55 tests failed at *"read the responder's first frame"*, in files about keepalives,
+rendezvous and punch. Every handshake test in the tree reaches the adapter and none of them
+isolated it, which is how this survived to the suite — the isolating rows are what a bisect would
+otherwise cost an hour to reach.
+
+⭐ **A §4.11 forgery now requires the session keys, and that is a security property rather than a
+test problem.** The pre-`.26` `preadmission_refusal_vector.rs` injected a forged §1.6 length
+prefix through a byte-level **MITM** between a real dialer and a real acceptor; under an AEAD that
+proxy can neither read a frame the acceptor sent nor inject one it would accept. The injector is
+now the dialer's **own** `SessionWriter` — which is strictly closer to the threat model, because
+the only party that can forge a frame on a `.26` connection is one that completed the exchange.
+What sits *outside* the session is §4.0's own disposition (*"a malformed flight 1 … is closed with
+no byte"*), gated by `offer_at_the_first_byte_is_not_a_frame`: nearly the same bytes as the
+truncated-frame row, to the opposite answer, because **the difference is whether a key exists**.
+
+⚠ **`send_close` is a method that can exist with no caller, and nothing in the build says so.**
+§4.0 step 2's `CLOSE` had none here, so every session this peer ended reached the counterparty as
+step 4's **truncation** — outstanding requests failing `connection_broken` *"outcome unknown"*
+instead of the *"not admitted"* a clean close states. An unreferenced `pub` method is invisible to
+`make test` *and* to clippy, so a spec step with no implementation and a method with no caller look
+identical. Found by reading py's defect list (`D-3`), not by any gate of ours. Placement: **after**
+the response channel drains in the writer task (the loop ending IS §4.0's *"holds no admitted,
+unanswered request"*), and **immediately** on a pre-establishment refusal, where nothing has been
+admitted so the assertion is true by construction. `R-CLOSE-1` is the dialer half, still open.
+
+## Moving a check does not move its coverage — re-take a moved check's rows
+
+**Symptom:** a revision relocates a gate from one frame to another and you are porting the tests.
+
+`0.8.3.26` moved §4.6 step 0 and §4.7 steps 4–7 off `hello` onto `authenticate`, and the port
+found **three live defects, every one reachable only after the move** and every one sound before
+it *by ordering alone*:
+
+1. an `authenticate.peer_id` that does not decode answered `(400, <no registry code>)` —
+   `ProtocolError::Invalid` carries none. `process_hello` ran first and refused it correctly at
+   step 4, and §4.6 step 3's second half then forced the two `peer_id`s equal, so the wrong arm was
+   unreachable. §4.1 deleted **both** of the things keeping it so.
+2. a malformed `authenticate` answered `(400, authentication_failed)` — a pair in no §4.7 row. The
+   status came from the error and the code from the call-site default, so the two halves came from
+   different places and neither was checked against the table.
+3. §4.6 step 3's deleted second half (`authenticate.peer_id == hello.peer_id`) was written
+   `if let Some(hello_pid) = self.remote_peer_id`, which on a responder is `None` until the
+   function sets it. **Ported, it would have read as enforcement, cost nothing to keep, and
+   enforced nothing.**
+
+⛔ **The comment beside (1) had already named the hazard** — *"a guarantee that holds by
+coincidence of ordering reads exactly like one that holds by construction"* — and was describing
+the line above it. Nobody had reason to re-read it, because nothing had changed *at that line*.
+**What changed was what ran before it.**
+
+Enforcement: when a revision relocates a gate, drive every row of the old suite against the new
+surface rather than translating the fixtures. The §4.5 negotiation vectors in
+`core/peer/tests/peer_canon_v7_69.rs` are the worked example — nine rows, the same inputs, a
+different frame — and `an_authenticate_peer_id_form_this_peer_does_not_implement_is_unsupported_key_type`
+is the row that went red on the first run.

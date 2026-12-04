@@ -33,37 +33,44 @@ use entity_crypto::{IdentityKeypair, KeyType, Keypair};
 use entity_entity::{Envelope, TYPE_SIGNATURE};
 use entity_hash::{HASH_ALGORITHM_SHA256, HASH_ALGORITHM_SHA384};
 use entity_protocol::{
-    build_authenticate_envelope, build_connect_execute, default_advertised_hash_formats,
-    default_advertised_key_types, negotiate_active_format, Connection, HelloData, ProtocolError,
+    build_authenticate_envelope, default_advertised_hash_formats, default_advertised_key_types,
+    negotiate_active_format, Connection, ProtocolError,
 };
 
-/// Build a hello EXECUTE envelope from explicit advertised sets (the
+/// This session's binding `h` (§4.0). ⚠ **Every initiator leg in this file
+/// signs over it**, because `.26` replaced the issued nonce with it — the
+/// `nonce: Vec<u8>` parameter these helpers used to take is gone, and so is the
+/// hello response that carried its value.
+const BINDING: [u8; 32] = [0x6du8; 32];
+
+/// Build an `authenticate` EXECUTE envelope from explicit advertised sets (the
 /// low-level construction the disjoint-reject vectors need).
-fn hello_envelope(
-    peer_id: &str,
-    nonce: Vec<u8>,
+///
+/// ⭐ **This was `hello_envelope` until `0.8.3.26`, and the move is the whole
+/// delta in this file.** §4.1 deleted the initiator's `hello`, so §4.5's
+/// negotiation — the `hash_formats` single active value and the `key_types`
+/// accept-set — is read off `authenticate` (§4.6 step 0; §4.7 steps 6 and 7).
+/// The *vectors* are unchanged; the frame they ride on is not.
+fn authenticate_envelope(
+    initiator: &IdentityKeypair,
     hash_formats: Vec<String>,
     key_types: Vec<String>,
 ) -> Envelope {
-    let hello = HelloData {
-        skew_ms: None,
-        peer_id: peer_id.to_string(),
-        nonce,
-        protocols: vec!["entity-core/1.0".to_string()],
-        hash_formats,
-        key_types,
-        timestamp: entity_protocol::hello_timestamp_now(),
-    };
-    let hello_entity = hello.to_entity().expect("hello entity");
-    let exec =
-        build_connect_execute("nego-hello", "hello", &hello_entity).expect("connect execute");
-    Envelope::new(exec)
+    build_authenticate_envelope(
+        initiator,
+        &BINDING,
+        &["entity-core/1.0".to_string()],
+        &hash_formats,
+        &key_types,
+    )
+    .expect("authenticate envelope")
 }
 
-/// A responder `Connection` configured for the given home format.
+/// A responder `Connection` on an established session, configured for the
+/// given home format.
 fn responder(home_format: u8) -> Connection {
     let local = Keypair::from_seed([0x11; 32]);
-    let mut conn = Connection::new(local.peer_id());
+    let mut conn = Connection::for_session(local.peer_id(), BINDING, true);
     conn.set_local_advertisement(home_format, KeyType::Ed25519.label());
     conn
 }
@@ -74,23 +81,19 @@ fn responder(home_format: u8) -> Connection {
 
 /// `format_advertised`: the responder's hello response carries a non-empty
 /// `hash_formats` including the `ecfv1-sha256` floor (§4.5 default floor).
+///
+/// ⚠ **Read off the responder's OWN first frame now** (§4.1), not off a
+/// response to a hello: the responder advertises before it has heard anything,
+/// which is why `own_hello` exists.
 #[test]
 fn negotiate_format_1_format_advertised() {
-    let mut conn = responder(HASH_ALGORITHM_SHA256);
-    let remote = Keypair::from_seed([0x22; 32]);
-    let env = hello_envelope(
-        remote.peer_id().as_str(),
-        vec![3u8; 32],
-        vec!["ecfv1-sha256".to_string()],
-        vec!["ed25519".to_string()],
-    );
-    let (response, _req) = conn.process_hello(&env).expect("hello negotiates");
+    let advertised = responder(HASH_ALGORITHM_SHA256).own_hello();
     assert!(
-        !response.hash_formats.is_empty(),
+        !advertised.hash_formats.is_empty(),
         "responder advertises hash_formats"
     );
     assert!(
-        response.hash_formats.iter().any(|f| f == "ecfv1-sha256"),
+        advertised.hash_formats.iter().any(|f| f == "ecfv1-sha256"),
         "responder advertises the ecfv1-sha256 floor"
     );
 }
@@ -101,15 +104,14 @@ fn negotiate_format_1_format_advertised() {
 #[test]
 fn negotiate_format_1_disjoint_reject() {
     let mut conn = responder(HASH_ALGORITHM_SHA256);
-    let remote = Keypair::from_seed([0x22; 32]);
-    let env = hello_envelope(
-        remote.peer_id().as_str(),
-        vec![3u8; 32],
+    let remote = IdentityKeypair::Ed25519(Keypair::from_seed([0x22; 32]));
+    let env = authenticate_envelope(
+        &remote,
         vec!["ecfv1-fake-disjoint-format".to_string()],
         vec!["ed25519".to_string()],
     );
     let err = conn
-        .process_hello(&env)
+        .process_authenticate(&env)
         .expect_err("disjoint hash_formats rejected");
     assert!(
         matches!(err, ProtocolError::IncompatibleHashFormat),
@@ -128,21 +130,13 @@ fn negotiate_format_1_disjoint_reject() {
 /// `key_types` accept-set including `ed25519` (floor).
 #[test]
 fn negotiate_keytype_1_keytype_advertised() {
-    let mut conn = responder(HASH_ALGORITHM_SHA256);
-    let remote = Keypair::from_seed([0x22; 32]);
-    let env = hello_envelope(
-        remote.peer_id().as_str(),
-        vec![3u8; 32],
-        vec!["ecfv1-sha256".to_string()],
-        vec!["ed25519".to_string(), "ed448".to_string()],
-    );
-    let (response, _req) = conn.process_hello(&env).expect("hello negotiates");
+    let advertised = responder(HASH_ALGORITHM_SHA256).own_hello();
     assert!(
-        !response.key_types.is_empty(),
+        !advertised.key_types.is_empty(),
         "responder advertises key_types"
     );
     assert!(
-        response.key_types.iter().any(|k| k == "ed25519"),
+        advertised.key_types.iter().any(|k| k == "ed25519"),
         "responder advertises the ed25519 floor"
     );
 }
@@ -153,15 +147,14 @@ fn negotiate_keytype_1_keytype_advertised() {
 #[test]
 fn negotiate_keytype_1_disjoint_reject() {
     let mut conn = responder(HASH_ALGORITHM_SHA256);
-    let remote = Keypair::from_seed([0x22; 32]);
-    let env = hello_envelope(
-        remote.peer_id().as_str(),
-        vec![3u8; 32],
+    let remote = IdentityKeypair::Ed25519(Keypair::from_seed([0x22; 32]));
+    let env = authenticate_envelope(
+        &remote,
         vec!["ecfv1-sha256".to_string()],
         vec!["fake-disjoint-key-type".to_string()],
     );
     let err = conn
-        .process_hello(&env)
+        .process_authenticate(&env)
         .expect_err("disjoint key_types rejected");
     assert!(
         matches!(err, ProtocolError::UnsupportedKeyType(_)),
@@ -182,22 +175,26 @@ fn negotiate_keytype_1_disjoint_reject() {
 #[test]
 fn negotiate_active_sha384_responder_down_to_sha256() {
     let mut conn = responder(HASH_ALGORITHM_SHA384);
-    let remote = Keypair::from_seed([0x22; 32]);
+    let remote = IdentityKeypair::Ed25519(Keypair::from_seed([0x22; 32]));
     let initiator_formats = default_advertised_hash_formats(HASH_ALGORITHM_SHA256);
-    let env = hello_envelope(
-        remote.peer_id().as_str(),
-        vec![3u8; 32],
+    // The responder's advertised set, captured BEFORE the exchange — this is
+    // what its first frame carried and what the initiator negotiated from.
+    let advertised = conn.own_hello().hash_formats.clone();
+    let env = authenticate_envelope(
+        &remote,
         initiator_formats.clone(),
         default_advertised_key_types(),
     );
-    let (response, _req) = conn.process_hello(&env).expect("negotiates down");
+    conn.process_authenticate(&env).expect("negotiates down");
     assert_eq!(
         conn.active_hash_format, HASH_ALGORITHM_SHA256,
         "active format negotiates down to the SHA-256 floor"
     );
-    // Initiator re-derives the same active value from the response.
-    let initiator_active = negotiate_active_format(&initiator_formats, &response.hash_formats)
-        .expect("initiator derives active");
+    // The initiator derives the same active value from the FIRST FRAME's set.
+    // ⭐ The convergence is unchanged and the direction of information is: the
+    // responder used to answer with its set, and now it leads with it.
+    let initiator_active =
+        negotiate_active_format(&initiator_formats, &advertised).expect("initiator derives active");
     assert_eq!(
         initiator_active, HASH_ALGORITHM_SHA256,
         "both sides converge"
@@ -209,15 +206,14 @@ fn negotiate_active_sha384_responder_down_to_sha256() {
 #[test]
 fn negotiate_active_sha384_both_sha384() {
     let mut conn = responder(HASH_ALGORITHM_SHA384);
-    let remote = Keypair::from_seed([0x22; 32]);
+    let remote = IdentityKeypair::Ed25519(Keypair::from_seed([0x22; 32]));
     let initiator_formats = default_advertised_hash_formats(HASH_ALGORITHM_SHA384);
-    let env = hello_envelope(
-        remote.peer_id().as_str(),
-        vec![3u8; 32],
+    let env = authenticate_envelope(
+        &remote,
         initiator_formats.clone(),
         default_advertised_key_types(),
     );
-    conn.process_hello(&env).expect("negotiates up");
+    conn.process_authenticate(&env).expect("negotiates up");
     assert_eq!(
         conn.active_hash_format, HASH_ALGORITHM_SHA384,
         "active format negotiates up to SHA-384 when both support it"
@@ -235,58 +231,47 @@ fn run_handshake(responder_home: u8, initiator_home: u8) -> (u8, entity_hash::Ha
     let responder_kp = Keypair::from_seed([0x11; 32]);
     let initiator_kp = IdentityKeypair::Ed25519(Keypair::from_seed([0x22; 32]));
 
-    let mut conn = Connection::new(responder_kp.peer_id());
+    let mut conn = Connection::for_session(responder_kp.peer_id(), BINDING, true);
     conn.set_local_advertisement(responder_home, KeyType::Ed25519.label());
 
-    // Initiator → responder: hello.
+    // §4.1: the responder leads with its advertised set, in its first frame.
+    let responder_formats = conn.own_hello().hash_formats.clone();
+
+    // The initiator derives the active format from that frame and sends
+    // `authenticate` carrying its own set (§4.6 step 0) — one frame where there
+    // used to be two, and no nonce to carry back.
     let initiator_formats = default_advertised_hash_formats(initiator_home);
-    let hello_env = hello_envelope(
-        initiator_kp.peer_id().as_str(),
-        vec![7u8; 32],
+    let active = negotiate_active_format(&initiator_formats, &responder_formats)
+        .expect("initiator derives active");
+
+    let auth_env = authenticate_envelope(
+        &initiator_kp,
         initiator_formats.clone(),
         default_advertised_key_types(),
     );
-    let (response_hello, _req) = conn.process_hello(&hello_env).expect("hello negotiates");
 
-    // Initiator derives the active format from the response and authors
-    // its authenticate under it (§4.5a). The responder's issued nonce is
-    // carried in its hello response.
-    let active = negotiate_active_format(&initiator_formats, &response_hello.hash_formats)
-        .expect("initiator derives active");
-    assert_eq!(
-        active, conn.active_hash_format,
-        "initiator and responder converge on the active format"
-    );
-
-    let auth_env = build_authenticate_envelope(&initiator_kp, &response_hello.nonce, active)
-        .expect("initiator authors authenticate under active format");
-
-    // §4.5a: every entity the initiator authored on this connection is
-    // under the active format.
+    // ⛔ **§4.5a item 1b: the WHOLE of `authenticate` is at the floor**, so this
+    // loop no longer asserts the active format anywhere — and that is a real
+    // change of claim, not a relaxation. Pre-`.26` `authenticate` was the
+    // handshake's third frame, authored once a format had been negotiated; §4.1
+    // makes it the first thing the initiator says, so there is nothing to
+    // negotiate from and §4.7 names a supported non-floor format `400
+    // invalid_request` at step 4. ⚠ The *rest* of §4.5a item 1 is untouched:
+    // every entity authored on the connection AFTER establishment still follows
+    // the active format, which `m3_*_authors_sha384` below reaches through
+    // `conn.active_hash_format`.
     assert_eq!(
         auth_env.root.content_hash.algorithm, HASH_ALGORITHM_SHA256,
-        "EXECUTE root stays SHA-256 (process default; per-entity self-describing)"
+        "EXECUTE root at the floor"
     );
-    // ...with ONE exception: `system/peer` is pinned to the ECFv1-SHA-256
-    // floor whatever the active format (§4.5a item 1a, v7.77). The signature
-    // still follows the active format — item 1 is unchanged for everything
-    // that is not the identity entity. This loop asserted `active` for both
-    // until the ruling, which is the two-values-that-coincide shape item 1a
-    // exists to collapse.
     for (_h, e) in auth_env.included.iter() {
-        if e.entity_type == TYPE_SIGNATURE {
-            assert_eq!(
-                e.content_hash.algorithm, active,
-                "signature authored under the active format (§4.5a item 1)"
-            );
-        }
-        if e.entity_type == entity_types::TYPE_PEER {
-            assert_eq!(
-                e.content_hash.algorithm, HASH_ALGORITHM_SHA256,
-                "system/peer pinned to the floor (§4.5a item 1a)"
-            );
-        }
+        assert_eq!(
+            e.content_hash.algorithm, HASH_ALGORITHM_SHA256,
+            "§4.5a item 1b: every entity in `authenticate` is floor-authored — {}",
+            e.entity_type
+        );
     }
+    let _ = TYPE_SIGNATURE;
 
     // Responder → process authenticate. Must succeed (signature verifies
     // against the active-format authenticate hash) and capture the §1.8
@@ -294,6 +279,10 @@ fn run_handshake(responder_home: u8, initiator_home: u8) -> (u8, entity_hash::Ha
     let (_pid, _req) = conn
         .process_authenticate(&auth_env)
         .expect("authenticate verifies; M3 no longer cap-denies on cross-format");
+    assert_eq!(
+        active, conn.active_hash_format,
+        "initiator and responder converge on the active format"
+    );
     let grantee = conn
         .remote_identity_hash
         .expect("§1.8 authored signer captured");

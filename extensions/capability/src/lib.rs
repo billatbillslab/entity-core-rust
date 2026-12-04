@@ -80,8 +80,25 @@ struct PolicyEntry {
     ttl_ms: Option<u64>,
     /// ⛔ **S-15: the entry's own `expires_at`, set by `configure` from the
     /// configurer's token.** A token minted under this entry expires **no later
-    /// than** it (revision 14's `configure` bullet).
+    /// than** it (revision 14's `configure` bullet) — **while the entry is
+    /// `live`.** A dead entry's instant is in the past, and using it as a
+    /// ceiling would refuse with the wrong code (B C-9).
     expires_at: Option<u64>,
+    /// ⛔ **Revision 15 ruling 1 / keystone F98: a DEAD entry MATCHES and
+    /// GRANTS NOTHING** — expired, or its `parent` expired or revoked. It is
+    /// still an entry, so it still suppresses `default`; its `grants` are
+    /// emptied, which makes the §6.2 step-3 ceiling zero and `request` able to
+    /// mint nothing under it.
+    ///
+    /// ⚠ **This was `return None` — fall-through — and the comment here said so
+    /// and said it was fail-open, which keystone's F98 named and arch has now
+    /// ruled.** The shape: an operator's delegate `configure`s an entry that
+    /// RESTRICTS one peer; when the delegate's token is revoked the restriction
+    /// lapsed into `default`, or into no ceiling at all. Three seats were
+    /// fail-open here in the same way and all three said so — ⭐ **cohort
+    /// agreement on a reading that every seat had flagged as suspect**, which is
+    /// the shape [ADR-0012] warns about and the second time this arc has hit it.
+    live: bool,
 }
 
 /// `system/capability` handler implementing request / delegate / revoke.
@@ -226,7 +243,19 @@ impl CapabilityHandler {
             caller_cap.expires_at,
             policy.as_ref().and_then(|(e, _)| e.ttl_ms),
             req.ttl_ms,
-            policy.as_ref().and_then(|(e, _)| e.expires_at),
+            // ⛔ **A DEAD entry's `expires_at` is in the PAST and is not a
+            // ceiling** (B C-9: *"it does not make the token expire on
+            // arrival"*). Passing it would refuse with ruling 5's
+            // `capability_expired`, which says the caller asked for too long a
+            // lifetime — when what actually happened is that the entry's
+            // ceiling is now zero and the refusal owed is
+            // `scope_exceeds_authority` from the step-3 probe below.
+            // **Fail-closed either way; the CODE is the difference, and it is
+            // the thing the caller acts on.**
+            policy
+                .as_ref()
+                .filter(|(e, _)| e.live)
+                .and_then(|(e, _)| e.expires_at),
         );
 
         // ⛔ **The seam strip on this mint is DELETED — revision 11 withdrew
@@ -467,34 +496,28 @@ impl CapabilityHandler {
                 _ => {}
             }
         }
-        // ⛔ **AN EXPIRED ENTRY, OR ONE WHOSE `parent` FAILS, IS NO ENTRY
-        // `[MUST]`** (revision 14's S-15 `configure` bullet: *"A mint under an
-        // entry (`request`, the handshake, `renew`) **refuses an expired or
-        // revoked entry as no entry**, and its token's `expires_at` is no later
-        // than the entry's."*).
+        // ⛔ **AN EXPIRED ENTRY, OR ONE WHOSE `parent` FAILS, STILL MATCHES AND
+        // GRANTS NOTHING `[MUST]`** — revision 15 ruling 1, arch's answer to
+        // keystone's **F98**, which all five M1 builders hit independently and
+        // which this reader recorded as open and fail-open until now.
         //
-        // ⛔ **AND THAT WIDENS WHAT A `request` CAN MINT — keystone's F98, which
-        // all five M1 builders hit independently and which is OPEN at arch.**
+        // > *"A policy entry that is expired, or whose `parent` is expired or
+        // > revoked, **still matches and grants nothing.** It suppresses
+        // > `default`."*
         //
-        // > *"An operator's delegate `configure`s an entry that **restricts**
-        // > one peer, with narrow or empty grants that suppress a wider
-        // > `default`. When the delegate's token expires or is revoked, the
-        // > entry 'is no entry', and the peer gets `default`, or no ceiling at
-        // > all. **A restriction lapsing into a wider grant is fail-open.**"*
-        //
-        // ⚠ **We follow the text, as go and all five M1 peers do**: *no entry*
-        // means fall-through, because landed CAP-3 says *"Removal restores
-        // fallback"* and §6.2's resolution says a matching entry suppresses the
-        // fallback *"even when its `grants` array is empty"*. keystone asks arch
-        // to rule that such an entry **matches and grants nothing** — still
-        // suppressing the fallback, as an empty entry does — and **we support
-        // that reading.** Until arch rules, three seats are fail-open here in
-        // the same way and say so.
+        // ⭐ **The fail-open shape F98 named, for the record:** an operator's
+        // delegate `configure`s an entry that **restricts** one peer, with
+        // narrow or empty grants suppressing a wider `default`. Under the old
+        // *"no entry"* reading, revoking the delegate's token made the
+        // restriction lapse into `default` — **a restriction lapsing into a
+        // wider grant.** Emptying the grants instead makes the §6.2 step-3
+        // ceiling zero, so a `request` under a dead entry can mint nothing.
         //
         // ⚠ **The `parent` half is read from DURABLE state**, like the handler
         // grant's: an entry's parent is the configurer's token, and resolving it
         // from a request's view would let a caller carry a fresh copy of a
         // revoked parent and re-animate a ceiling.
+        let mut live = true;
         if let Some(exp) = expires_at {
             let verdict = entity_capability::capability_validity(
                 0,
@@ -505,10 +528,10 @@ impl CapabilityHandler {
             if !verdict.is_valid() {
                 tracing::debug!(
                     path = %path,
-                    "policy entry is past its own `expires_at` — no entry (S-15); falling \
-                     through, which is F98's open fail-open"
+                    "policy entry is past its own `expires_at` — it still MATCHES and \
+                     grants nothing (revision 15 ruling 1 / F98)"
                 );
-                return None;
+                live = false;
             }
         }
         if let Some(p) = parent {
@@ -521,17 +544,19 @@ impl CapabilityHandler {
                 tracing::debug!(
                     path = %path,
                     parent = %p,
-                    "policy entry's `parent` is revoked or unresolvable — no entry (S-15)"
+                    "policy entry's `parent` is revoked or unresolvable — it still \
+                     MATCHES and grants nothing (revision 15 ruling 1 / F98; S-15)"
                 );
-                return None;
+                live = false;
             }
         }
         // No `grants` key at all is not a policy entry we can consult — an
         // entry that carries `grants: []` IS one (the withdrawal form).
         Some(PolicyEntry {
-            grants: grants?,
+            grants: if live { grants? } else { Vec::new() },
             ttl_ms,
             expires_at,
+            live,
         })
     }
 

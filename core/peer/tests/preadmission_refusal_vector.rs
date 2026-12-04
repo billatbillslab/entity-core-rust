@@ -138,9 +138,7 @@
 use std::sync::Arc;
 
 use entity_peer::{connection, remote, transport, PeerBuilder, PeerShared};
-use entity_wire::{
-    decode_envelope, encode_envelope, read_frame, write_frame, DEFAULT_MAX_FRAME_SIZE,
-};
+use entity_wire::{decode_envelope, encode_envelope, read_frame, DEFAULT_MAX_FRAME_SIZE};
 
 /// A refusal as the caller sees it: the status and the decoded `code` key.
 #[derive(Debug, PartialEq, Eq)]
@@ -179,52 +177,76 @@ fn server() -> (Arc<PeerShared>, String) {
 }
 
 // ---------------------------------------------------------------------------
-// Group A — raw bytes, pre-handshake
+// Group A — raw bytes, pre-establishment (INSIDE the §4.0 session)
 // ---------------------------------------------------------------------------
+//
+// ⛔ **`0.8.3.26` MOVED THIS WHOLE SURFACE AND THE MOVE IS THE INTERESTING PART
+// `[MUST]` (§4.0).** *"Every connection begins with a key exchange, and nothing
+// crosses it in the clear … There is no plaintext mode."* So a §1.6 frame is no
+// longer the first thing a connection carries — flight 1 is — and the bytes
+// these rows forge cannot reach `read_frame` from outside the session at all.
+//
+// ⭐ **The consequence is a security property, not a test problem: a party that
+// cannot complete the key exchange can no longer forge a frame.** The forged
+// length prefix every row below depends on now requires the session keys, which
+// means an authenticated peer. §4.11's refusal surface is *inside* §4.0, and
+// what sits outside it is §4.0's own disposition — *"a malformed flight 1 … is
+// closed with no byte"* — which `offer_at_the_first_byte_is_not_a_frame` drives.
+//
+// ⚠ **This is also why the Group A2 TAP is gone.** It was a byte-level
+// man-in-the-middle between a real dialer and a real acceptor, and it worked
+// because the frame layer was on the wire. It is now under an AEAD: the tap can
+// neither read a frame the acceptor sent nor inject one it would accept. The
+// replacement is the dialer's **own** `SessionWriter`, which is the only thing
+// that can seal arbitrary bytes — and that is the honest shape, because it is
+// also the only thing an attacker could be.
 
-/// Write `bytes` verbatim as the first thing a connection ever sees, then read
-/// whatever the peer answers.
+/// Complete §4.0's exchange against a fresh acceptor and hand back the session
+/// halves plus the server task.
 ///
-/// **Raw, deliberately.** These rows forge a length *prefix*, which no endpoint
-/// API can express — `dispatch_raw` frames what it is handed, so a caller using
-/// it can never produce the input arm (c) is about. This is the raw-frame
-/// injection `entity-core-go` records as owed by their validate harness; it
-/// exists here.
-///
-/// Returns `None` when the peer answered nothing at all — which is the
-/// **silent-drop** and **bare-close** shape, and is the failure these rows are
-/// written to report as a failure rather than as a hang. The timeout is short
-/// and explicit for the same reason: against the default request deadline the
-/// drop reads as a slow suite rather than as a defect.
-async fn raw_first_frame(bytes: Vec<u8>, shared: Arc<PeerShared>) -> Option<Coded> {
-    let (mut client, srv) = transport::memory_transport_pair();
+/// ⚠ **Every read in these rows is under an explicit timeout.** A row here that
+/// hangs is worse than one that fails: the first draft of this file's `.26` port
+/// left the tap's frame-level reader in place, `perform_connect` never
+/// completed, and `cargo test` sat forever with two rows printing *"has been
+/// running for over 60 seconds"* — a wedged container rather than a red row.
+async fn dialed_session(
+    shared: Arc<PeerShared>,
+) -> (
+    entity_peer::session_link::DialedSession,
+    tokio::task::JoinHandle<()>,
+) {
+    let (client, srv) = transport::memory_transport_pair();
     let handshake = tokio::spawn(async move {
         // Returns Err after writing the refusal on every row here — the
         // connection closes, which §4.11 leaves to the peer and which is not
         // what these rows measure.
         let _ = connection::handle_connection(srv, shared).await;
     });
+    let dialed = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        entity_peer::session_link::dial_session(client),
+    )
+    .await
+    .expect("§4.0's exchange completes")
+    .expect("§4.0's exchange and §4.1's first frame");
+    (dialed, handshake)
+}
 
-    use tokio::io::AsyncWriteExt as _;
-    client
-        .writer
-        .write_all(&bytes)
-        .await
-        .expect("the dialer can write its first bytes");
-    client.writer.flush().await.expect("flush");
-
+/// Read one answer from the session, or `None` for a silent drop / bare close.
+///
+/// §4.11 makes those two distinct non-conformances; both are `None` here because
+/// both leave the caller with nothing to act on, and each row says which it got
+/// from its own message.
+async fn answer_within(
+    dialed: &mut entity_peer::session_link::DialedSession,
+    secs: u64,
+) -> Option<Coded> {
     let answered = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        read_frame(&mut client.reader, DEFAULT_MAX_FRAME_SIZE),
+        std::time::Duration::from_secs(secs),
+        read_frame(&mut dialed.reader, DEFAULT_MAX_FRAME_SIZE),
     )
     .await;
-    handshake.abort();
-
     let frame = match answered {
-        // A timeout is the silent drop; an `Err` is the bare close. §4.11 makes
-        // them distinct non-conformances, and both are `None` to this helper
-        // because both leave the caller with nothing to act on — the rows below
-        // say which one they got from the message.
         Err(_) | Ok(Err(_)) => return None,
         Ok(Ok(f)) => f,
     };
@@ -232,6 +254,81 @@ async fn raw_first_frame(bytes: Vec<u8>, shared: Arc<PeerShared>) -> Option<Code
     let resp = entity_protocol::parse_execute_response(&env)
         .expect("the refusal is an EXECUTE_RESPONSE (§4.11's emission shape)");
     Some(coded_from_response(&resp))
+}
+
+/// Write `bytes` verbatim as the first thing the SESSION ever carries, then read
+/// whatever the peer answers — the **handshake-site** emission, at the
+/// `authenticate` read.
+///
+/// **Raw, deliberately.** These rows forge a length *prefix*, which no endpoint
+/// API can express — `dispatch_raw` frames what it is handed, so a caller using
+/// it can never produce the input arm (c) is about. This is the raw-frame
+/// injection `entity-core-go` records as owed by their validate harness; it
+/// exists here, and after `.26` it requires the session keys to perform.
+async fn raw_in_session(bytes: Vec<u8>, shared: Arc<PeerShared>) -> Option<Coded> {
+    use tokio::io::AsyncWriteExt as _;
+    let (mut dialed, handshake) = dialed_session(shared).await;
+    dialed
+        .writer
+        .write_all(&bytes)
+        .await
+        .expect("the dialer can write on its own session");
+    dialed.writer.flush().await.expect("flush");
+    let got = answer_within(&mut dialed, 5).await;
+    handshake.abort();
+    got
+}
+
+/// ⭐ **§4.0 at the transport's FIRST BYTE — the row that replaced Group A's
+/// premise, and `CH-R6` from the other side.**
+///
+/// A forged §1.6 length prefix is what every row below sends *inside* the
+/// session. Sent *outside* it, as flight 1, it is not an `"ECS" 0x01` stream,
+/// and §4.0's disposition is absolute: *"A malformed flight 1 — wrong prefix … —
+/// is closed with no byte."*
+///
+/// ⚠ **No frame comes back, and that is conformant here while being a
+/// non-conformance three lines down.** The difference is whether a key exists:
+/// §4.6's status boundary requires a coded refusal *before* the close because
+/// *"a bare close is indistinguishable from a network fault"* — but flight 1 is
+/// pre-everything, and *"there is no key under which an answer could be
+/// authenticated."* This row and `a_truncated_frame_is_answered_400_invalid_request`
+/// send nearly the same bytes to opposite dispositions, which is why both exist.
+///
+/// ⭐ This is also our own `CH-R6` measured from the responder's side: we told go
+/// and keystone that `"ECS" 0x01` at a pre-session listener reads as a
+/// 1,162,040,065-byte length and is refused `FrameTooLarge` before the
+/// allocation. The symmetric hazard — a §1.6 frame at a session listener — is
+/// this row, and it must not allocate either.
+#[tokio::test]
+async fn offer_at_the_first_byte_is_not_a_frame() {
+    use tokio::io::AsyncWriteExt as _;
+    let (shared, _pid) = server();
+    let (mut client, srv) = transport::memory_transport_pair();
+    let handshake = tokio::spawn(async move {
+        let _ = connection::handle_connection(srv, shared).await;
+    });
+
+    // A 32 MiB length prefix and four bytes — Group A's oversize fixture,
+    // offered as flight 1.
+    let mut bytes = (32u32 * 1024 * 1024).to_be_bytes().to_vec();
+    bytes.extend_from_slice(b"\x00\x00\x00\x00");
+    client.writer.write_all(&bytes).await.expect("write");
+    client.writer.flush().await.expect("flush");
+    client.writer.shutdown().await.expect("half-close");
+
+    let answered = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_frame(&mut client.reader, DEFAULT_MAX_FRAME_SIZE),
+    )
+    .await;
+    handshake.abort();
+    assert!(
+        !matches!(answered, Ok(Ok(_))),
+        "§4.0: a malformed flight 1 is CLOSED WITH NO BYTE — there is no key under \
+         which an answer could be authenticated, so a peer that answers here is \
+         emitting an unauthenticated frame at a stream that is not this protocol"
+    );
 }
 
 /// Arm (c) — an oversize frame is `413 payload_too_large`, coded, before the
@@ -252,7 +349,7 @@ async fn an_oversize_frame_is_answered_413_before_the_close() {
     let mut bytes = (32u32 * 1024 * 1024).to_be_bytes().to_vec();
     bytes.extend_from_slice(b"\x00\x00\x00\x00");
 
-    let got = raw_first_frame(bytes, shared).await.expect(
+    let got = raw_in_session(bytes, shared).await.expect(
         "§4.11: an oversize frame MUST be answered with a coded frame. Nothing \
          came back, which is the bare close this peer shipped until 0.8.2.25 — \
          indistinguishable to the caller from a network fault, and the two \
@@ -287,47 +384,45 @@ async fn an_oversize_frame_is_answered_413_before_the_close() {
 /// distinguishes an ordinary disconnect from a §4.11 member — is unavailable to
 /// the caller. The clean-disconnect control below is the other half of that
 /// claim.
+///
+/// ⚠ **The EOF is now delivered by dropping the SESSION, not by half-closing a
+/// socket**, and the two are not interchangeable: the session's reader reports
+/// transport EOF as a read of zero bytes (§4.0 step 4's *truncated* transport),
+/// which is what `read_frame` then sees mid-payload.
 #[tokio::test]
 async fn a_truncated_frame_is_answered_400_invalid_request() {
+    use tokio::io::AsyncWriteExt as _;
     let (shared, _pid) = server();
+    let (mut dialed, handshake) = dialed_session(shared).await;
+
     let mut bytes = 64u32.to_be_bytes().to_vec();
     bytes.extend_from_slice(b"only ten b");
-
-    let (mut client, srv) = transport::memory_transport_pair();
-    let handshake = tokio::spawn(async move {
-        let _ = connection::handle_connection(srv, shared).await;
-    });
-    use tokio::io::AsyncWriteExt as _;
-    client
+    dialed
         .writer
         .write_all(&bytes)
         .await
         .expect("partial frame");
-    client.writer.flush().await.expect("flush");
-    // EOF mid-frame — the input this arm exists for.
-    //
-    // ⚠ `shutdown()`, never `drop()`. `tokio::io::split` keeps the underlying
-    // duplex alive through the OTHER half, so dropping the write half delivers
-    // **no EOF at all** and the server's payload read simply pends — which is
-    // indistinguishable from a conformant peer that has not answered yet. The
-    // first draft of this row used `drop` and failed as `Elapsed(())` against
-    // the correct implementation; the clean-disconnect control below used it too
-    // and was passing for that reason rather than for its own.
-    client.writer.shutdown().await.expect("half-close");
+    dialed.writer.flush().await.expect("flush");
 
-    let frame = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        read_frame(&mut client.reader, DEFAULT_MAX_FRAME_SIZE),
-    )
-    .await
-    .expect("§4.11: a truncated frame MUST be answered, not silently dropped")
-    .expect("§4.11: a truncated frame MUST be answered, not bare-closed");
+    // EOF mid-frame — the input this arm exists for. ⚠ **`send_close`, not a
+    // bare drop.** §4.0 step 3's `CLOSE` ends this direction and the acceptor
+    // reads it as end-of-stream mid-payload; dropping the writer while the
+    // reader half is still alive signals nothing, which is the same trap the
+    // pre-`.26` fixture documented one layer down (`tokio::io::split` keeps the
+    // duplex alive through the other half).
+    dialed
+        .writer
+        .send_close()
+        .await
+        .expect("close this direction");
+
+    let got = answer_within(&mut dialed, 5)
+        .await
+        .expect("§4.11: a truncated frame MUST be answered, not silently dropped or bare-closed");
     handshake.abort();
 
-    let env = decode_envelope(&frame).expect("decodable refusal");
-    let resp = entity_protocol::parse_execute_response(&env).expect("an EXECUTE_RESPONSE");
     assert_eq!(
-        coded_from_response(&resp),
+        got,
         Coded {
             status: 400,
             code: "invalid_request".to_string()
@@ -344,10 +439,10 @@ async fn a_truncated_frame_is_answered_400_invalid_request() {
 /// ⚠ **CONTROL for the arm above, and it is the one that could not be written
 /// before `read_frame` learned the difference.**
 ///
-/// A caller that connects and disconnects **at a frame boundary** owes nothing —
-/// it is an ordinary disconnect, not a refusal — and a peer that answers it is
-/// emitting a `400` at a socket that is already gone and calling a normal client
-/// lifecycle a protocol violation.
+/// A caller that completes the session and closes its direction **at a frame
+/// boundary** owes nothing — it is an ordinary disconnect, not a refusal — and a
+/// peer that answers it is emitting a `400` at a socket that is already gone and
+/// calling a normal client lifecycle a protocol violation.
 ///
 /// Without this row the truncated arm is satisfiable by *"answer `400` on any
 /// `UnexpectedEof`"*, which is one character of diff away and wrong. Verified by
@@ -357,181 +452,91 @@ async fn a_truncated_frame_is_answered_400_invalid_request() {
 #[tokio::test]
 async fn a_clean_disconnect_at_a_frame_boundary_is_not_a_refusal() {
     let (shared, _pid) = server();
-    let (client, srv) = transport::memory_transport_pair();
-    let handshake = tokio::spawn(async move {
-        let _ = connection::handle_connection(srv, shared).await;
-    });
+    let (mut dialed, handshake) = dialed_session(shared).await;
 
-    let mut reader = client.reader;
-    // EOF with zero bytes sent — a clean boundary. `shutdown()` for the reason
-    // spelled out at the truncated row: a dropped half of a `tokio::io::split`
-    // signals nothing, so `drop` here would make this row pass whether or not
-    // the peer distinguishes anything.
-    let mut writer = client.writer;
-    use tokio::io::AsyncWriteExt as _;
-    writer.shutdown().await.expect("clean half-close");
+    // §4.0 step 3 with nothing sent on this direction — a clean boundary.
+    dialed
+        .writer
+        .send_close()
+        .await
+        .expect("clean close of this direction");
 
-    let answered = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        read_frame(&mut reader, DEFAULT_MAX_FRAME_SIZE),
-    )
-    .await;
+    let spoke = answer_within(&mut dialed, 2).await.is_some();
     handshake.abort();
-
-    let spoke = matches!(answered, Ok(Ok(_)));
     assert!(
         !spoke,
-        "a peer that connects and leaves without sending a byte has refused \
-         nothing; §4.11 is about frames this peer REFUSES, and answering an \
+        "a peer that completes the session and leaves without sending a frame has \
+         refused nothing; §4.11 is about frames this peer REFUSES, and answering an \
          ordinary disconnect makes every client lifecycle look like a protocol \
          violation"
     );
 }
 
 // ---------------------------------------------------------------------------
-// Group A2 — raw bytes on an ESTABLISHED connection, through a tapping proxy
+// Group A2 — raw bytes on an ESTABLISHED session
 // ---------------------------------------------------------------------------
+//
+// ⭐ **Two emission sites, and this is still the second one.** The oversize and
+// truncated arms have two in this tree: `write_preadmission_refusal` at the
+// handshake's `authenticate` read (Group A), and `send_preadmission_refusal`
+// through the serial writer channel in the message loop (here). They share
+// `preadmission_disposition` — so the `(status, code)` table is measured once
+// and covers both — but the *emission* is different code on a different socket
+// half at a different point in the connection's life.
+//
+// ⛔ **Found by a mutation rather than by review, and the property survives
+// `.26`:** restoring the bare `Err` on the message loop's read arm — the exact
+// pre-`0.8.2.25` behaviour, the bare close §4.11 names as a non-conformance —
+// left every Group A row green. The site was unobserved, and a green suite said
+// otherwise.
+//
+// ⚠ **The TAP is gone and the injector is the dialer's own session.** See Group
+// A's header: a byte-level MITM cannot reach the frame layer through an AEAD.
+// What replaced it is strictly closer to the threat model — the only party that
+// can forge a frame on a `.26` connection is one that completed the exchange.
 
-/// A byte-level man-in-the-middle between a real dialer and a real acceptor.
-///
-/// # ⭐ Why this exists, and it was found by a mutation rather than by review
-///
-/// The oversize and truncated arms have **two** emission sites in this tree, not
-/// one: `write_preadmission_refusal` at the two handshake frame reads, and
-/// `send_preadmission_refusal` through the serial writer channel in the message
-/// loop. They share `preadmission_disposition` — so the `(status, code)` table is
-/// measured once and covers both — but the *emission* is different code on a
-/// different socket half at a different point in the connection's life.
-///
-/// Group A's rows drive only the **handshake** site, because that is the one a
-/// test can reach by writing bytes at a fresh `memory_transport_pair`. Restoring
-/// the bare `Err` on the message loop's read arm — the exact pre-`0.8.2.25`
-/// behaviour, the bare close §4.11 names as a non-conformance — left **all six**
-/// of the original rows green. The site was unobserved, and a green suite said
-/// otherwise.
-///
-/// A forged length prefix cannot go through `dispatch_raw`, which frames what it
-/// is handed. So the connection is built through a proxy: the dialer performs a
-/// genuine handshake end to end, and afterwards the test writes arbitrary bytes
-/// straight at the acceptor and reads whatever comes back. This is the
-/// raw-frame injection `entity-core-go` records as owed by their validate
-/// harness, on an established connection rather than a fresh one.
-struct Tap {
-    /// Raw bytes → the acceptor, bypassing the dialer entirely.
-    inject: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
-    /// Every frame the acceptor sent back, in order.
-    seen: Arc<tokio::sync::Mutex<Vec<Vec<u8>>>>,
-}
-
-impl Tap {
-    /// Wait for the acceptor to send one more frame than `already`, or give up.
-    async fn next_frame_after(&self, already: usize) -> Option<Vec<u8>> {
-        for _ in 0..500 {
-            {
-                let seen = self.seen.lock().await;
-                if seen.len() > already {
-                    return Some(seen[already].clone());
-                }
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        None
-    }
-    async fn frame_count(&self) -> usize {
-        self.seen.lock().await.len()
-    }
-}
-
-/// Stand a real acceptor up behind a tap and hand back an established dialer.
-async fn tapped_pair() -> (remote::RemoteConnection, Tap, String) {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-    let (shared, pid) = server();
-    // dialer <-> proxy, and proxy <-> acceptor.
-    let (dialer_side, proxy_to_dialer) = transport::memory_transport_pair();
-    let (proxy_to_server, server_side) = transport::memory_transport_pair();
-
-    tokio::spawn(async move {
-        let _ = connection::handle_connection(server_side, shared).await;
-    });
-
-    let to_server = Arc::new(tokio::sync::Mutex::new(proxy_to_server.writer));
-    let (inject, mut inject_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-    let seen: Arc<tokio::sync::Mutex<Vec<Vec<u8>>>> = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-
-    // dialer → acceptor, byte for byte. Byte-level rather than frame-level on
-    // purpose: the proxy must not normalize anything the dialer writes, or it
-    // would be testing the proxy's framing instead of the peer's.
-    let up = to_server.clone();
-    let mut from_dialer = proxy_to_dialer.reader;
-    tokio::spawn(async move {
-        let mut buf = [0u8; 8192];
-        loop {
-            match from_dialer.read(&mut buf).await {
-                // The dialer went away. Propagate the EOF rather than merely
-                // stopping: `tokio::io::split` halves signal nothing on drop, so
-                // without this the acceptor's read just pends and a row testing
-                // "EOF part-way through a frame" would time out against a
-                // perfectly conformant peer. Same trap as the Group A rows'
-                // `shutdown()`, one layer out.
-                Ok(0) | Err(_) => {
-                    let mut w = up.lock().await;
-                    let _ = w.shutdown().await;
-                    break;
-                }
-                Ok(n) => {
-                    let mut w = up.lock().await;
-                    if w.write_all(&buf[..n]).await.is_err() || w.flush().await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-
-    // Injection shares the write half with the copy task, so a forged prefix
-    // cannot land in the middle of one of the dialer's own frames.
-    let inj = to_server.clone();
-    tokio::spawn(async move {
-        while let Some(bytes) = inject_rx.recv().await {
-            let mut w = inj.lock().await;
-            let _ = w.write_all(&bytes).await;
-            let _ = w.flush().await;
-        }
-    });
-
-    // acceptor → dialer, recorded. Frame-level here because the recording is the
-    // whole point and the acceptor only ever writes whole frames.
-    let mut from_server = proxy_to_server.reader;
-    let mut to_dialer = proxy_to_dialer.writer;
-    let tapped = seen.clone();
-    tokio::spawn(async move {
-        while let Ok(f) = read_frame(&mut from_server, DEFAULT_MAX_FRAME_SIZE).await {
-            tapped.lock().await.push(f.clone());
-            if write_frame(&mut to_dialer, &f).await.is_err() {
-                break;
-            }
-        }
-    });
+/// Stand a real acceptor up, complete the handshake honestly, and hand back the
+/// session halves — ready for arbitrary bytes.
+async fn established_session() -> (
+    entity_peer::session_link::DialedSession,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::AsyncWriteExt as _;
+    let (shared, _pid) = server();
+    let (mut dialed, handshake) = dialed_session(shared).await;
 
     let client =
         entity_crypto::IdentityKeypair::Ed25519(entity_crypto::Keypair::from_seed([0xA4u8; 32]));
-    let endpoint =
-        remote::perform_connect(dialer_side, &client, entity_hash::HASH_ALGORITHM_SHA256)
-            .await
-            .expect("a genuine handshake, end to end, through the tap");
+    let auth = entity_protocol::build_authenticate_envelope(
+        &client,
+        &dialed.binding,
+        &entity_protocol::default_advertised_protocols(),
+        &entity_protocol::default_advertised_hash_formats(entity_hash::HASH_ALGORITHM_SHA256),
+        &entity_protocol::default_advertised_key_types(),
+    )
+    .expect("authenticate");
+    let frame = entity_wire::encode_envelope(&auth);
+    dialed
+        .writer
+        .write_all(&(frame.len() as u32).to_be_bytes())
+        .await
+        .expect("len");
+    dialed.writer.write_all(&frame).await.expect("authenticate");
+    dialed.writer.flush().await.expect("flush");
 
-    (endpoint, Tap { inject, seen }, pid)
+    let got = answer_within(&mut dialed, 10)
+        .await
+        .expect("the handshake completes honestly — every row below is post-establishment");
+    assert_eq!(
+        got.status, 200,
+        "a genuine handshake, end to end: these rows measure the MESSAGE LOOP's \
+         emission site and a failed authenticate would put them back on the \
+         handshake site, which Group A already covers"
+    );
+    (dialed, handshake)
 }
 
-fn coded_from_frame(frame: &[u8]) -> Coded {
-    let env = decode_envelope(frame).expect("the refusal is a decodable envelope");
-    let resp = entity_protocol::parse_execute_response(&env)
-        .expect("§4.11's emission shape is an EXECUTE_RESPONSE");
-    coded_from_response(&resp)
-}
-
-/// Arm (c) **on an established connection** — `413 payload_too_large`, coded,
+/// Arm (c) **on an established session** — `413 payload_too_large`, coded,
 /// through the message loop rather than the handshake.
 ///
 /// ⚠ **This row and its Group A twin are two sites, not one row driven twice.**
@@ -541,53 +546,59 @@ fn coded_from_frame(frame: &[u8]) -> Coded {
 /// converse holds for the handshake site.
 #[tokio::test]
 async fn an_oversize_frame_on_an_established_connection_is_answered_413() {
-    let (endpoint, tap, _pid) = tapped_pair().await;
-    let before = tap.frame_count().await;
+    use tokio::io::AsyncWriteExt as _;
+    let (mut dialed, handshake) = established_session().await;
 
     let mut bytes = (32u32 * 1024 * 1024).to_be_bytes().to_vec();
     bytes.extend_from_slice(b"\x00\x00\x00\x00");
-    tap.inject.send(bytes).expect("inject");
+    dialed.writer.write_all(&bytes).await.expect("inject");
+    dialed.writer.flush().await.expect("flush");
 
-    let frame = tap.next_frame_after(before).await.expect(
-        "§4.10(a) + §4.11: an oversize frame on an ESTABLISHED connection MUST \
-         be answered with a coded frame before the close. Nothing came back, \
-         which is the bare close — and note that the handshake-phase rows stay \
-         green against it, because they are a different emission site",
+    let got = answer_within(&mut dialed, 5).await.expect(
+        "§4.10(a) + §4.11: an oversize frame on an ESTABLISHED session MUST be \
+         answered with a coded frame before the close. Nothing came back, which is \
+         the bare close — and note that the handshake-phase rows stay green against \
+         it, because they are a different emission site",
     );
+    handshake.abort();
     assert_eq!(
-        coded_from_frame(&frame),
+        got,
         Coded {
             status: 413,
             code: "payload_too_large".to_string()
         },
     );
-    drop(endpoint);
 }
 
-/// Arm (a') **on an established connection** — a truncated frame is
+/// Arm (a') **on an established session** — a truncated frame is
 /// `400 invalid_request`, coded, and the peer then closes because the stream is
 /// desynchronized.
 #[tokio::test]
 async fn a_truncated_frame_on_an_established_connection_is_answered_400() {
-    let (endpoint, tap, _pid) = tapped_pair().await;
-    let before = tap.frame_count().await;
+    use tokio::io::AsyncWriteExt as _;
+    let (mut dialed, handshake) = established_session().await;
 
-    // A prefix promising 4096 bytes, followed by ten — and then the injector
-    // simply stops. The acceptor is left mid-frame.
+    // A prefix promising 4096 bytes, followed by ten — and then this direction
+    // closes. The acceptor is left mid-frame.
     let mut bytes = 4096u32.to_be_bytes().to_vec();
     bytes.extend_from_slice(b"only ten b");
-    tap.inject.send(bytes).expect("inject");
-    // Closing the dialer's half is what turns "a slow sender" into "EOF
-    // part-way through a frame" — the input this arm is about. §4.10's own
-    // §6.11(c) deadline answers the first and MUST NOT answer this.
-    drop(endpoint);
+    dialed.writer.write_all(&bytes).await.expect("inject");
+    dialed.writer.flush().await.expect("flush");
+    // §4.0 step 3 is what turns "a slow sender" into "EOF part-way through a
+    // frame" — the input this arm is about. §4.10's own §6.11(c) deadline
+    // answers the first and MUST NOT answer this.
+    dialed
+        .writer
+        .send_close()
+        .await
+        .expect("close this direction");
 
-    let frame = tap
-        .next_frame_after(before)
+    let got = answer_within(&mut dialed, 5)
         .await
         .expect("§4.11: a truncated frame MUST be answered, not bare-closed");
+    handshake.abort();
     assert_eq!(
-        coded_from_frame(&frame),
+        got,
         Coded {
             status: 400,
             code: "invalid_request".to_string()

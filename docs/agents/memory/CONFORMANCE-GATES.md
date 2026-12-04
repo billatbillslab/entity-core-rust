@@ -114,6 +114,69 @@ from here.** Memory is where a finding waits while it is still only prose.
   answered the question twice — a routing that offers only two options invites ratifying half
   of a sentence that should not have been written.
 
+## A DECLARATION nobody reads goes wrong silently, and a positive check cannot see it
+
+- ⛔ **A served type that declares a DELETED member is invisible to this entire
+  tree, and `assert!(registry.has("x"))` over a list is why.** *(Candidate: bit
+  us once, 2026-10-14, found by reading §3.8 against the code rather than by any
+  test.)* `system/protocol/connect/hello` declared a `nonce` that `0.8.3.26`
+  retired, plus a `compression` and an `encryption` §3.8 **never** listed;
+  `authenticate` declared a `nonce` and was missing five members. 2,966 tests
+  were green across all four lanes. **Nothing in the tree reads
+  `hello.compression`, so no code path could fail**, and a missing *declaration*
+  breaks nothing locally either — the only instrument that sees any of it is
+  `entity-core-go`'s `type_system.type_system_protocol_connect_*_match` and its
+  *"N ratified-core types missing from remote"*.
+  ⭐ **The mechanism is the shape of the check, not the diligence of the author:
+  a positive membership assertion cannot see a field nobody named.** The old
+  test asserted a list of names were present; every deleted member was outside
+  the list, so it passed. **Enforcement:** `core/types/tests/connect_types_match_3_8.rs`
+  compares each type as a **closed set** of `(member, optional)` pairs, so an
+  ADDED member fails too and whoever adds it must name the spec line.
+  ⚠ **Generalise the shape, not the instance:** any gate written as *"these are
+  present"* over a published descriptor is blind in the deletion direction. A
+  served type, a manifest's operation list, an advertised interface and a
+  `CANONICAL-DOCS.toml` entry are all that class. ⚠ **And a served type is
+  PUBLIC SURFACE** (`AGENTS.md`), so this is not cosmetic: the `nonce` member
+  told a conformant counterparty to populate a field for a challenge the
+  protocol no longer issues.
+
+## The §4.0 session layer's only instrument is keystone's known-answer set
+
+- ⭐ **`core/session` is gated against three independent implementations, and
+  nothing else in this repo can see a byte of it.** *(2026-10-14, the crate's
+  first build.)* go's `validate-complete.sh` drives frames **inside** a session
+  and never observes the handshake that carried them; all four `make` verbs are
+  same-side, and a same-side round trip passes with the wrong shape. The gate is
+  `entity-core-keystone`'s `ffi-generator/c-abi/conformance/session-vectors-draft.json`,
+  vendored to `test-vectors/v1/session-vectors-keystone-r14.json` and asserted
+  field by field in `core/session`'s `keystone_known_answer_vectors` module:
+  prologue, `M1`, `M2`, `h_after_m1`, the binding `h`, both `Split()` keys, the
+  `retry_k1` derivation and the seven transport rows **in order and per
+  direction**. The input seeds are
+  `ffi-generator/c-abi/spec/SESSION-VECTORS-DRAFT.md`'s table.
+- ⚠ **The independence claim is bounded, and the bound is in the module.**
+  keystone's C (libsodium) and Rust (RustCrypto) codecs were written
+  independently of each other and agree on all 60 fields; `entity-core-go`'s
+  `nnhfs-vectors-go.json` agrees on the handshake, `retry_k1` and transport
+  fields; the transport rows also equal a raw ChaCha20-Poly1305 recomputation.
+  **We share `ml-kem` 0.3.2 with keystone's Rust codec** — so agreement with the
+  C set and with go's is what carries independence here, and agreement with
+  keystone-rust alone would be two seats on one library ([ADR-0012]'s cohort
+  rule).
+- ⚠ **Assert the negative rows on LIVENESS, not on the error's name.** §4.0 cuts
+  two populations that look alike and are not: a protocol failure *"ends the
+  session with no byte sent"*, a caller mistake does not — and tearing down a
+  live session over local API misuse would hand any misuse a denial of service.
+  keystone records `-10` for the fourteen terminal rows and `-1` for the four
+  caller ones; our gate checks `SessionError::is_terminal()` **and** that
+  `Session::is_dead()` agrees, then proves the session still works and is still
+  at nonce 0 after each caller refusal.
+- ⚠ **The crafted-negative controls are not optional.** `SESSION-VECTORS-DRAFT.md`
+  requires that *"each crafted refusal has a control"*: without opening crafted
+  `01 61`, `01` and `02` successfully, a broken crafting helper makes all
+  fourteen terminal rows pass for the wrong reason.
+
 ## A green category is not evidence about a surface it does not check
 
 - **A green category is not evidence about a surface the category does not check.**
@@ -467,3 +530,54 @@ row leaves the pool full) and the script keeps them on separate peers for that
 reason. ⚠ **A diagnostic number that disagrees with the full script is the
 diagnostic's fault until bisected**, and the full script starts its own peers,
 which is why its runs were clean through all of this.
+
+---
+
+## A refusal path nobody re-read is invisible to every instrument except a code sweep
+
+**Symptom:** you have just rewritten a flow, every test is green, and you want to know what you
+missed.
+
+`status_code_vocabulary.rs` freezes the SET of `code` spellings this tree emits, and its
+two-sidedness is what earned its keep in the `0.8.3.26` round. The handshake rewrite retired two
+codes; it took out **three** of `invalid_nonce`'s four emission sites and left the fourth —
+`dispatch_request`'s RT-6 intercept, answering it on an *established* session. The gate reported
+`connection_sequence_error` **GONE** and `invalid_nonce` **present**, on a tree where every
+handshake test passed.
+
+⛔ **Nothing else could have reported it.** The unit suite was green because no test drove a second
+`authenticate` on an established session expecting a *new* code; clippy says nothing about a live
+string literal; and go's validator would have reported it as a red row this seat then had to
+diagnose from the outside. **The two-sided equality is the mechanism** — a code that *disappears*
+is as much a decision as one that appears, and the message asks for a sentence about which refusal
+path changed.
+
+⭐ **The generalisation: after a flow rewrite, the question "which refusal paths did I not
+re-read?" has exactly one instrument, and it is a sweep over emissions rather than over tests.**
+A test suite can only ask about paths somebody thought to drive.
+
+## Read a sibling's defect list BEFORE taking a measurement, not after
+
+**Symptom:** you are about to run the cross-impl validator on a surface a sibling has just built.
+
+`entity-core-py`'s first session gate run was `494 F` of 1,717 and they routed the five defects
+with the causes. Read before measuring, that list cost ten minutes and found a live defect here
+(`D-3`: `SessionWriter::send_close` with no caller — see `WIRE-AND-ENCODING.md`). Read after, it
+would have been a row to diagnose.
+
+Of their five at this seat: one was correct here by construction, one was **live and identical**,
+one was addressed by the same fix, and **two were worse here** — `audience` absent entirely where
+py had it emitted-but-uncompared (`R-AUDIENCE-1`), and §4.10 (e)/(f)/(h) unbuilt (`R-410-1`).
+
+⚠ **The two directions are not symmetric and the asymmetry is the useful part.** py's `audience`
+defect was *the field is checked for absence and never for value* — enforcement-shaped and
+vacuous, which is the expensive kind. Ours is *the field does not exist*, which is more obviously
+wrong and less dangerous for exactly that reason. **A sibling's defect list tells you which of
+your gaps are the dangerous shape**, and that is not something your own tree can tell you.
+
+⚠ **This is the payoff of the watermark candidate** recorded the round before: *"a counterpart's
+commits are a surface the watermark does not cover at all — read their tip's subject line too."*
+The round it was written, py had built the session with no packet and `git log` was the only
+instrument. The round after, py had routed, the watermark found it, and reading it first is what
+paid. **The candidate is promoted to the standing practice: scan a counterpart's outbox AND their
+tip before a measurement on a shared surface.**

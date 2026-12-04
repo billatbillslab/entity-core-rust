@@ -6,35 +6,50 @@
 //!
 //! The hello/authenticate data is the params entity inside the EXECUTE.
 
-use entity_crypto::{verify_for_key_type, IdentityKeypair, KeyType, PeerId};
-use entity_entity::{Entity, Envelope, TYPE_SIGNATURE};
+use entity_crypto::{IdentityKeypair, KeyType, PeerId};
+use entity_entity::{Entity, Envelope};
 use entity_hash::Hash;
-use entity_types::{SignatureData, TYPE_AUTHENTICATE, TYPE_EXECUTE, TYPE_HELLO};
+use entity_types::{TYPE_AUTHENTICATE, TYPE_EXECUTE, TYPE_HELLO};
 
 use crate::ProtocolError;
 
 /// Connection path — sole pre-authorized path (§4.2).
 pub const CONNECT_PATH: &str = "system/protocol/connect";
 
-/// Nonce size in bytes for handshake challenge (§4.3).
-const NONCE_SIZE: usize = 32;
-
 /// Connection state machine (§4.1).
+///
+/// ⛔ **Only the INITIATOR is ever in [`AwaitingHello`](ConnectionState::AwaitingHello),
+/// because the responder is the peer that speaks first `[MUST]` (§4.1,
+/// 0.8.3.26).** *"Immediately after `M2` the responder sends its first frame"* —
+/// so a responder's connection goes straight to `AwaitingAuthenticate` and there
+/// is no state in which it waits to be greeted. Pre-`.26` this enum ran the
+/// other way round and the responder's `AwaitingHello` was the state a
+/// `hello` EXECUTE arrived in; that EXECUTE no longer exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionState {
-    /// Waiting for hello.
+    /// **The initiator**, after the §4.0 key exchange, awaiting the responder's
+    /// first frame (§4.1). Never a responder state — see the type's note.
     AwaitingHello,
-    /// Hello received, waiting for authenticate.
+    /// Awaiting `authenticate`. The **responder** is here from the moment it
+    /// has sent its first frame; the initiator from the moment it has sent
+    /// `authenticate`.
     AwaitingAuthenticate,
     /// Fully connected.
     Established,
 }
 
-/// Parsed hello entity data.
+/// Parsed hello entity data — **the responder's declaration** (§3.8, §4.1).
+///
+/// ⛔ **There is no `nonce` member, and its absence is the mechanism `[MUST]`
+/// (§4.7 *Retired*, 0.8.3.26).** *"The session's binding `h` replaces the issued
+/// nonce."* A field here would be an undeclared extra member — MUST-ignore on
+/// the wire ([ADR-0002]) and therefore invisible — while making this type
+/// disagree with §3.8, which is the `R-NONCE-1` shape: the declarations were
+/// retired and the flow was not, so our encoder and our served type said
+/// different things for a day.
 #[derive(Debug, Clone)]
 pub struct HelloData {
     pub peer_id: String,
-    pub nonce: Vec<u8>,
     pub protocols: Vec<String>,
     /// `content_hash_format` strings (§8.2), preference-ordered. A
     /// **single active value** field (§4.5): the connection's active format
@@ -125,7 +140,6 @@ impl HelloData {
             .ok_or_else(|| ProtocolError::Invalid("hello data must be a map".into()))?;
 
         let mut peer_id = None;
-        let mut nonce = None;
         let mut protocols = Vec::new();
         let mut hash_formats: Option<Vec<String>> = None;
         let mut key_types: Option<Vec<String>> = None;
@@ -145,7 +159,6 @@ impl HelloData {
         for (k, v) in map {
             match k.as_text() {
                 Some("peer_id") => peer_id = v.as_text().map(|s| s.to_string()),
-                Some("nonce") => nonce = v.as_bytes().map(|b| b.to_vec()),
                 Some("protocols") => protocols = str_array(v),
                 Some("hash_formats") => hash_formats = Some(str_array(v)),
                 Some("key_types") => key_types = Some(str_array(v)),
@@ -178,6 +191,12 @@ impl HelloData {
         // decode loop above leaves a wrongly-typed `nonce` (text instead of
         // bytes) as `None`, which is the same input to this rule.
         //
+        // ⛔ **`nonce` is NOT in the list any more, and it is not merely
+        // tolerated — a peer MUST NOT emit it** (§4.7 *Retired*, 0.8.3.26).
+        // 0.8.3.14 had named it explicitly as a step-4 member here; `h`
+        // replaced it, so the comment below about the `invalid_nonce` row
+        // describes a code this tree no longer has.
+        //
         // ⚠ **The member list above is illustrative, and reading it as closed
         // is what cost this tree `0.8.3.22`.** §4.7 step 4 says so in terms:
         // *"§3.8's declarations define membership and the members named here
@@ -194,9 +213,6 @@ impl HelloData {
             skew_ms,
             peer_id: peer_id.ok_or(ProtocolError::InvalidRequest(
                 "hello.peer_id is required (§4.7 step 4)",
-            ))?,
-            nonce: nonce.ok_or(ProtocolError::InvalidRequest(
-                "hello.nonce is required and MUST be a byte string (§4.7 step 4)",
             ))?,
             protocols,
             // §4.5 defaults when the field is absent on the wire (pre-v7.69
@@ -262,13 +278,7 @@ impl HelloData {
     /// format and being refused at the floor check before reaching the step
     /// they test.
     pub fn to_entity(&self) -> Result<Entity, ProtocolError> {
-        let mut entries = vec![
-            (
-                entity_ecf::text("nonce"),
-                entity_ecf::Value::Bytes(self.nonce.clone()),
-            ),
-            (entity_ecf::text("peer_id"), entity_ecf::text(&self.peer_id)),
-        ];
+        let mut entries = vec![(entity_ecf::text("peer_id"), entity_ecf::text(&self.peer_id))];
 
         if !self.protocols.is_empty() {
             let arr: Vec<entity_ecf::Value> = self.protocols.iter().map(entity_ecf::text).collect();
@@ -322,54 +332,147 @@ impl HelloData {
     }
 }
 
-/// Parsed authenticate entity data.
+/// Parsed authenticate entity data — **the initiator's identity and
+/// declarations** (§3.8, §4.6).
+///
+/// ⛔ **`authenticate` carries the initiator's whole negotiation surface now,
+/// and `nonce` is gone `[MUST]` (§3.8, §4.7 *Retired*, 0.8.3.26).** Under the
+/// responder-first flow there is no initiator `hello` to carry `protocols`,
+/// `timestamp`, `hash_formats` or `key_types` — §4.6 step 0 reads them *here*,
+/// and §4.7 steps 5–7 order their refusals. A peer that moved the flow and left
+/// this type at its pre-`.26` shape would run §4.6 step 0 against fields that
+/// never arrive, which is the half of `R-NONCE-1` the type system cannot see on
+/// its own: every one of these is `Vec`/`u64`, so an omission is a *value*
+/// fault, not a compile error. The gate is
+/// `connect_types_match_3_8.rs`.
 #[derive(Debug, Clone)]
 pub struct AuthenticateData {
     pub peer_id: String,
     pub public_key: Vec<u8>,
-    pub nonce: Vec<u8>,
     pub key_type: String,
+    /// §3.8 required: the initiator's `protocols` (§4.5). Was the initiator
+    /// `hello`'s until `.26` moved the declaration here.
+    pub protocols: Vec<String>,
+    /// §3.8 required, and **informational** — §4.6 Hardening forbids refusing a
+    /// declaration for its value, *"including for clock skew"*. Non-`Option`
+    /// for `HelloData::timestamp`'s reason: the type is the enforcement point
+    /// for a required member.
+    pub timestamp: u64,
+    /// §3.8 optional. Absent on the wire defaults to `["ecfv1-sha256"]` (§4.5).
+    pub hash_formats: Vec<String>,
+    /// §3.8 optional, an **accept-set** (§4.5). Absent defaults to
+    /// `["ed25519"]`.
+    pub key_types: Vec<String>,
+    /// §3.8 optional — *"the initiator's capability for the responder"* (§4.4's
+    /// *Both ends grant by one rule*).
+    ///
+    /// ⚠ **Carried and parsed here; this peer does not yet MINT one.** §4.4
+    /// says *"a serving peer that dials sends `grant` with at least its
+    /// floor"*, and building the dialer-side mint is tracked separately rather
+    /// than half-done behind an `Option` that is always `None` — an optional
+    /// member we never emit is indistinguishable on the wire from one we
+    /// decided not to, which is the shape `AGENTS.md` names for routing
+    /// (*deliberately-not-sent reads identically to forgotten*).
+    ///
+    /// The member is a **bare CBOR map** `{token: system/hash}` — §3.8 types it
+    /// as a specific struct, not as `core/entity`, so it carries no
+    /// `{type, data, content_hash}` wrapper (`AGENTS.md`). This field is its one
+    /// `token` value; the token entity itself travels in `included`.
+    pub grant: Option<Hash>,
 }
 
 impl AuthenticateData {
     /// Parse authenticate data from an entity.
     pub fn from_entity(entity: &Entity) -> Result<Self, ProtocolError> {
+        // ⛔ **`InvalidRequest`, not `Invalid` — these three are §4.7 step 4
+        // structure and they had no registry code at all.** `ProtocolError::Invalid`
+        // carries none, so the pair that reached the wire was the CALL SITE's
+        // default — `(400, authentication_failed)` on this path, which appears
+        // in no row of §4.7 and tells a caller its credentials failed when they
+        // were never examined. That is the identical shape `0.8.3.14` corrected
+        // for an absent `nonce` field and `FM-1`/`FM-2` corrected twice over at
+        // neighbouring sites.
+        //
+        // ⚠ **It became reachable with the flow inversion.** Pre-`.26` a params
+        // entity of the wrong type arrived at `process_hello` first and
+        // `build_hello_response_envelope`'s call site defaulted to
+        // `invalid_request`, which is the conformant code by luck of which
+        // helper the frame hit. Measured by the catch-all row in
+        // `a_fresh_sessions_first_frame_earns_the_three_coded_refusals`.
         if entity.entity_type != TYPE_AUTHENTICATE {
-            return Err(ProtocolError::Invalid(format!(
-                "expected {}, got {}",
-                TYPE_AUTHENTICATE, entity.entity_type
-            )));
+            return Err(ProtocolError::InvalidRequest(
+                "authenticate params must be a system/protocol/connect/authenticate                  entity (§4.7 step 4)",
+            ));
         }
 
-        let value: ciborium::Value = ciborium::from_reader(entity.data.as_slice())
-            .map_err(|e| ProtocolError::Invalid(e.to_string()))?;
-        let map = value
-            .as_map()
-            .ok_or_else(|| ProtocolError::Invalid("authenticate data must be a map".into()))?;
+        let value: ciborium::Value =
+            ciborium::from_reader(entity.data.as_slice()).map_err(|_| {
+                ProtocolError::InvalidRequest(
+                    "authenticate data does not decode as CBOR (§4.7 step 4)",
+                )
+            })?;
+        let map = value.as_map().ok_or(ProtocolError::InvalidRequest(
+            "authenticate data must be a map (§4.7 step 4)",
+        ))?;
 
         let mut peer_id = None;
         let mut public_key = None;
-        let mut nonce = None;
         let mut key_type = None;
+        let mut protocols = Vec::new();
+        let mut timestamp = None;
+        let mut hash_formats: Option<Vec<String>> = None;
+        let mut key_types: Option<Vec<String>> = None;
+        let mut grant = None;
+
+        let str_array = |v: &ciborium::Value| -> Vec<String> {
+            v.as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_text().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
 
         for (k, v) in map {
             match k.as_text() {
                 Some("peer_id") => peer_id = v.as_text().map(|s| s.to_string()),
                 Some("public_key") => public_key = v.as_bytes().map(|b| b.to_vec()),
-                Some("nonce") => nonce = v.as_bytes().map(|b| b.to_vec()),
                 Some("key_type") => key_type = v.as_text().map(|s| s.to_string()),
+                Some("protocols") => protocols = str_array(v),
+                Some("timestamp") => {
+                    timestamp = v.as_integer().and_then(|i| u64::try_from(i).ok());
+                }
+                Some("hash_formats") => hash_formats = Some(str_array(v)),
+                Some("key_types") => key_types = Some(str_array(v)),
+                // A bare map `{token: system/hash}` — see the field's note. A
+                // malformed one reads as absent: `grant` is optional, and the
+                // responder's own grant does not depend on it.
+                Some("grant") => {
+                    grant = v.as_map().and_then(|m| {
+                        m.iter().find_map(|(gk, gv)| {
+                            (gk.as_text() == Some("token"))
+                                .then(|| gv.as_bytes().and_then(|b| Hash::from_bytes(b).ok()))
+                                .flatten()
+                        })
+                    });
+                }
                 _ => {}
             }
         }
 
         // §4.7 step 4 — structure, `400 invalid_request`. See the identical
         // block in `HelloData::from_entity` for why these are not
-        // `MissingField`. **The `nonce` member is the load-bearing one
-        // (0.8.3.14):** an absent `nonce` field matches both step 4 and the
-        // `invalid_nonce` row, and the revision rules it structure — *"An absent
-        // `nonce` field is structure, step 4"* — so it is `400 invalid_request`
-        // and NOT `401 invalid_nonce`. A nonce that is PRESENT and wrong is the
-        // §4.6 step-1 comparison, which keeps `401 invalid_nonce`.
+        // `MissingField`.
+        //
+        // ⛔ **`nonce` is no longer a member and no longer has a row** (§4.7
+        // *Retired*, 0.8.3.26). 0.8.3.14 had ruled an absent one *structure*
+        // against the `invalid_nonce` row it also matched; `h` replaced the
+        // mechanism, so neither the member nor the ruling survives. **`protocols`
+        // and `timestamp` are the members that took its place as the
+        // load-bearing ones here**, because §4.6 step 0 now reads the
+        // initiator's declarations off this entity and nothing else carries
+        // them.
         Ok(AuthenticateData {
             peer_id: peer_id.ok_or(ProtocolError::InvalidRequest(
                 "authenticate.peer_id is required (§4.7 step 4)",
@@ -377,11 +480,16 @@ impl AuthenticateData {
             public_key: public_key.ok_or(ProtocolError::InvalidRequest(
                 "authenticate.public_key is required (§4.7 step 4)",
             ))?,
-            nonce: nonce.ok_or(ProtocolError::InvalidRequest(
-                "authenticate.nonce is required and MUST be a byte string — absent is \
-                 structure, step 4, not the invalid_nonce row (§4.7; 0.8.3.14)",
-            ))?,
             key_type: key_type.unwrap_or_else(|| "ed25519".to_string()),
+            protocols,
+            timestamp: timestamp.ok_or(ProtocolError::InvalidRequest(
+                "authenticate.timestamp is required and MUST be an unsigned integer \
+                 (§3.8, §4.7 step 4)",
+            ))?,
+            // §4.5's absent-arm defaults, the same two `hello` takes.
+            hash_formats: hash_formats.unwrap_or_else(|| vec!["ecfv1-sha256".to_string()]),
+            key_types: key_types.unwrap_or_else(|| vec!["ed25519".to_string()]),
+            grant,
         })
     }
 }
@@ -423,7 +531,22 @@ pub fn default_advertised_protocols() -> Vec<String> {
 /// advertise (or refuses and does advertise) is a divergence from its own
 /// published contract, and two hand-kept lists are how that happens. `ping` is
 /// EXTENSION-NETWORK §5.1's keepalive, dispatched post-Established.
-pub const CONNECT_OPERATIONS: &[&str] = &["authenticate", "hello", "ping"];
+///
+/// ⭐ **`renew` is §4.4's third core operation** (`0.8.3.26`): *"On an
+/// established session only, with no `author` and no `capability` — it is the
+/// session's own operation (§4.2a). It returns what the `authenticate` exchange
+/// would deliver now."*
+///
+/// ⚠ **`renew` and `ping` are not the same KIND of entry, and this list does
+/// not distinguish them — which is a thing to know before reading it as a
+/// conformance inventory.** `renew` is core: §4.4 defines it and go's
+/// `handlers.handler_connect_operations_match` counts it as a **required**
+/// operation (*"missing required operations [renew]"*). `ping` is
+/// EXTENSION-NETWORK's, and §4.2 is explicit that *"this document defines no
+/// `ping` operation"* and that **a core-profile peer that omits it is
+/// conformant**. So a peer built from this tree without the network extension
+/// would still owe `renew` and not `ping`.
+pub const CONNECT_OPERATIONS: &[&str] = &["authenticate", "hello", "ping", "renew"];
 
 /// §4.5 `protocols` negotiation: the intersection MUST be non-empty.
 ///
@@ -503,25 +626,27 @@ pub struct Connection {
     pub local_peer_id: PeerId,
     pub remote_peer_id: Option<PeerId>,
     pub remote_public_key: Option<Vec<u8>>,
-    /// The challenge this peer ISSUED in its hello response — the value an
-    /// inbound `authenticate` must echo (§4.6 step 1).
+    /// **This session's binding `h`** — §4.0's final handshake hash, and the
+    /// only channel-binding value (§4.6).
     ///
-    /// ⚠ **Empty means consumed, and that is the whole single-use mechanism
-    /// `[MUST]` (§4.6 Hardening; 0.8.3.14).** *"Every admitted `authenticate` on
-    /// a connection holding a live nonce consumes it, whether it is accepted or
-    /// refused at any later step"* — one proof attempt per issued challenge — and
-    /// *"a connection whose nonce is consumed without establishing is dead to the
-    /// handshake."* `process_authenticate` therefore clears this field on
-    /// admission, before any step that can refuse, so the refusal paths cannot
-    /// forget to. A live nonce is `!local_nonce.is_empty()`; use
-    /// [`Connection::has_live_nonce`] rather than re-spelling that test.
+    /// ⛔ **This replaced the issued nonce outright `[MUST]` (§4.7 *Retired*,
+    /// 0.8.3.26).** *"The session's binding `h` replaces the issued nonce."*
+    /// What the nonce bought — one proof attempt, bound to this connection — `h`
+    /// buys better and without state: a proof over `h` *"cannot be replayed on
+    /// another session"*, and *"a proof is valid only received under its own
+    /// session's keys"*, so there is nothing to issue, nothing to consume, and
+    /// no `has_live_nonce` predicate for a refusal path to forget.
     ///
-    /// **A nonce does not expire by time.** A responder that bounds a half-open
-    /// connection's lifetime does so by closing the connection (§4.10), never by
-    /// invalidating the nonce on a connection it keeps open — so nothing but
-    /// consumption clears this.
-    pub local_nonce: Vec<u8>,
-    pub remote_nonce: Option<Vec<u8>>,
+    /// ⚠ **Compared against OUR OWN `h`, never a value read from a frame.** `h`
+    /// is computable from wire bytes and is not a secret — a binding taken from
+    /// anywhere but this peer's own session state is a value the sender chose.
+    /// [`entity_protocol::session_proof::verify`] takes it as a parameter for
+    /// that reason.
+    ///
+    /// Zero-filled on a [`Connection`] built without a session (the unit
+    /// fixtures below): there is no plaintext mode on the wire (§4.0), so a
+    /// live connection always sets it.
+    pub binding: [u8; 32],
     /// The remote's **authored** identity `content_hash` — the `signer`
     /// field of the verified authenticate signature (§4.6). This is the
     /// canonical grantee reference per V7 §1.8: the responder MUST use this
@@ -547,16 +672,17 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// A connection with no session bound yet — `binding` is zero and the state
+    /// is the **initiator's** `AwaitingHello` (§4.1). Live code reaches a
+    /// connection through [`Connection::for_session`]; this is the unit-fixture
+    /// door.
     pub fn new(local_peer_id: PeerId) -> Self {
-        let mut nonce = vec![0u8; NONCE_SIZE];
-        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
         Self {
             state: ConnectionState::AwaitingHello,
             local_peer_id,
             remote_peer_id: None,
             remote_public_key: None,
-            local_nonce: nonce,
-            remote_nonce: None,
+            binding: [0u8; 32],
             remote_identity_hash: None,
             local_hash_formats: default_advertised_hash_formats(entity_hash::HASH_ALGORITHM_SHA256),
             local_key_types: default_advertised_key_types(),
@@ -564,6 +690,21 @@ impl Connection {
             local_key_type: KeyType::Ed25519.label().to_string(),
             active_hash_format: entity_hash::HASH_ALGORITHM_SHA256,
         }
+    }
+
+    /// A connection over an established §4.0 session.
+    ///
+    /// `responder` selects the starting state, and the asymmetry is §4.1's:
+    /// the responder *"sends its first frame immediately after `M2`"*, so it
+    /// starts at [`ConnectionState::AwaitingAuthenticate`] and is **never** in
+    /// `AwaitingHello`; the initiator starts there, awaiting that frame.
+    pub fn for_session(local_peer_id: PeerId, binding: [u8; 32], responder: bool) -> Self {
+        let mut conn = Self::new(local_peer_id);
+        conn.binding = binding;
+        if responder {
+            conn.state = ConnectionState::AwaitingAuthenticate;
+        }
+        conn
     }
 
     /// Configure this connection's advertised negotiation surface from the
@@ -597,292 +738,243 @@ impl Connection {
         self.state == ConnectionState::Established
     }
 
-    /// Does this connection hold a **live issued nonce** (§4.6 step 1's
-    /// no-live-nonce arm; 0.8.3.14)?
-    ///
-    /// False in exactly two situations, and §4.7 gives both the same answer —
-    /// `401 invalid_nonce`, refused by the connection's **state**, ahead of §4.6
-    /// step 0: none has been issued yet (pre-hello), or the issued one has been
-    /// consumed by an earlier `authenticate` that did not establish.
-    pub fn has_live_nonce(&self) -> bool {
-        !self.local_nonce.is_empty()
-    }
-
     /// Check if a URI targets the connection path (pre-authorized).
     pub fn is_connect_path(uri: &str) -> bool {
         let path = entity_entity::EntityUri::normalize_path(uri);
         path == CONNECT_PATH || path.starts_with(&format!("{}/", CONNECT_PATH))
     }
 
-    /// Process a hello EXECUTE from the remote peer (§4.1).
+    /// **This peer's own `hello` declaration** — the root of the responder's
+    /// first frame (§3.8, §4.1, §4.4).
     ///
-    /// The envelope root must be an EXECUTE entity targeting system/protocol/connect
-    /// with operation "hello". The hello data is in the params entity.
+    /// ⛔ **There is no `process_hello` any more, and the deletion IS the
+    /// `R-FLOW-1` change `[MUST]` (§4.1, 0.8.3.26).** A responder does not
+    /// receive a `hello`: it *sends* one, unsolicited, as its first frame, and
+    /// *"it answers no request and receives no response."* What `process_hello`
+    /// used to do has split three ways —
     ///
-    /// Returns (our_hello_response, request_id).
-    pub fn process_hello(
+    /// | was | is now |
+    /// |---|---|
+    /// | author our hello | this function |
+    /// | §4.7 steps 4–7 on the initiator's declarations | [`Connection::process_authenticate`], because §4.6 step 0 reads them off `authenticate` |
+    /// | check the counterpart's hello | [`Connection::verify_responder_first_frame`], on the **initiator** |
+    ///
+    /// ⚠ **The negotiation did not move, it changed hands.** Pre-`.26` the
+    /// responder resolved the active format from the initiator's hello at the
+    /// handshake's *first* frame; now its own first frame goes out before it has
+    /// heard anything, so it advertises its set and resolves the active value at
+    /// `authenticate`. A responder that kept resolving early would be choosing
+    /// a format from its own preferences alone.
+    pub fn own_hello(&self) -> HelloData {
+        HelloData {
+            // ⛔ **S-8's declared `S`, and declaring it is the MUST** —
+            // *"declared in its documentation and its `hello` (`skew_ms`)"*.
+            // The value is `RECOMMENDED_SKEW_MS`, which is the same constant
+            // `Clocks::now()` verifies against, so what we advertise is what we
+            // enforce. ⚠ **A second literal here would be a declaration that
+            // drifts from the predicate**, which is the shape this tree pays
+            // for twice.
+            skew_ms: Some(entity_capability::RECOMMENDED_SKEW_MS),
+            peer_id: self.local_peer_id.as_str().to_string(),
+            // The field the `authenticate` gate reads, not a second hardcoded
+            // copy: a responder that refuses against one set and advertises
+            // another tells the initiator to retry with a version it will
+            // refuse again.
+            protocols: self.local_protocols.clone(),
+            hash_formats: self.local_hash_formats.clone(),
+            key_types: self.local_key_types.clone(),
+            // §3.8 declares it without `optional: true`, and §4.6 Hardening
+            // makes the value informational — *"a peer MUST NOT refuse a
+            // declaration for its value, including for clock skew"*.
+            timestamp: hello_timestamp_now(),
+        }
+    }
+
+    /// **The initiator's check of the responder's first frame — all of §4.7's
+    /// ordered list, in one call** `[MUST]` (§4.7 *"The initiator
+    /// authenticates the responder before it identifies itself"*, 0.8.3.26).
+    ///
+    /// On success the connection holds the responder's `peer_id`, identity hash
+    /// and public key, the active `content_hash_format` is negotiated, and the
+    /// state moves to `AwaitingAuthenticate`.
+    ///
+    /// ⛔ **Any failure ends the session with no frame, and that is not a
+    /// shortcut — it is the rule.** §4.7: *"Any failure ends the session with no
+    /// frame: the initiator is answering no request."* An initiator has nothing
+    /// to refuse *with*; there is no request_id to correlate a refusal to and no
+    /// row of §4.7's MUST-emit table that an initiator emits. Callers surface
+    /// these as a connection error.
+    ///
+    /// ⚠ **`expected_peer_id` is the peer the caller DIALED, and passing `None`
+    /// is a discovery dial.** §4.7: *"A dial by address alone is a discovery
+    /// dial: it authenticates **a** key, not one the caller chose. An
+    /// implementation never makes one implicitly; on one, it sends nothing after
+    /// the exchange until its caller has accepted the received `peer_id`"* —
+    /// trust on first use. So `None` here does not relax the check, it *defers*
+    /// the choice to the caller, and `Connection::remote_peer_id` is what the
+    /// caller then accepts or rejects.
+    pub fn verify_responder_first_frame(
         &mut self,
         envelope: &Envelope,
-    ) -> Result<(HelloData, String), ProtocolError> {
+        expected_peer_id: Option<&str>,
+    ) -> Result<HelloData, ProtocolError> {
         if self.state != ConnectionState::AwaitingHello {
             return Err(ProtocolError::ConnectionError(
-                "unexpected hello: not in AwaitingHello state".into(),
+                "the responder's first frame is only expected once, immediately after M2 \
+                 (§4.1)"
+                    .into(),
             ));
         }
 
-        // Unwrap the EXECUTE envelope
-        let exec = parse_connect_execute(&envelope.root)?;
+        // ── §4.7's list, in its order ─────────────────────────────────────
+        // *"the root is a `hello`; the proof's `peer_id` is the peer it dialed;
+        // `peer_id_of` the included `system/peer` (§7.4) equals it; its
+        // `key_type` is one the initiator can verify; the proof's `role` is
+        // `"responder"` and `binding` is the initiator's own `h`; the
+        // signature's `signer` is that `system/peer`'s content hash and the
+        // signature verifies against its key; the hello's `peer_id` equals the
+        // proof's and is canonical, and the hello carries every member §3.8
+        // declares without `optional: true`."*
 
-        if exec.uri != CONNECT_PATH {
-            return Err(ProtocolError::Invalid(format!(
-                "expected URI {}, got {}",
-                CONNECT_PATH, exec.uri
+        // 1 — the root is a `hello`. ⚠ **Not an EXECUTE and not a response**
+        // (§4.1), so this frame is the one position in the protocol where a
+        // third root type is admitted; §4.7's pre-admission row for *"a frame
+        // whose root entity is neither EXECUTE nor EXECUTE_RESPONSE"* is about
+        // frames offered as requests on an established session.
+        if envelope.root.entity_type != TYPE_HELLO {
+            return Err(ProtocolError::ConnectionError(format!(
+                "the responder's first frame must be rooted in a {} (§4.1), got {}",
+                TYPE_HELLO, envelope.root.entity_type
             )));
         }
-        if exec.operation != "hello" {
-            return Err(ProtocolError::Invalid(format!(
-                "expected operation hello, got {}",
-                exec.operation
-            )));
-        }
-
-        // Parse hello data from the params entity
-        let hello = HelloData::from_entity(&exec.params)?;
-
-        // ------------------------------------------------------------------
-        // §4.7 refusal order, steps 4 → 5 → 6 → 7 `[MUST]` (0.8.3.5, ordered
-        // 0.8.3.10, completed 0.8.3.14). The sequence below IS the order, and
-        // the only reason it reads like a list of unrelated gates is that each
-        // step is the first point at which the responder can know its fact:
-        //
-        //   4. structure      — a required field absent or not of its type; a
-        //                       `peer_id` that does not decode AS a peer-id; a
-        //                       `hello` authored under a supported non-floor
-        //                       format                   → 400 invalid_request
-        //   5. `protocols`    — non-empty, no intersection
-        //                                            → 400 incompatible_protocol
-        //   6. `hash_formats` — empty intersection → 400 incompatible_hash_format
-        //   7. key types      — the key type the `peer_id` encodes, its
-        //                       `hash_type` FORM (0.8.3.16), and the `key_types`
-        //                       accept-set        → 400 unsupported_key_type
-        //
-        // ⚠ **The key-type gate used to run FIRST, here, and that was the
-        // defect 0.8.3.10 names.** Steps 6 and 7 are ordered although neither
-        // depends on the other, precisely so that two conformant responders
-        // cannot answer `incompatible_hash_format` and `unsupported_key_type` to
-        // the same doubly-failing hello — a cross-peer divergence in a table
-        // clients key error handling off. Reordering this block is a wire-
-        // observable change; it is pinned by
-        // `hello_refusals_follow_the_4_7_order` below.
-        // ------------------------------------------------------------------
-
-        // Step 4 — structure. The hello entity's own authoring format: there is
-        // no active `content_hash_format` yet, so **both legs of `hello` are
-        // authored at the floor** `[MUST]` (§4.5a item 1a's reasoning, pinned
-        // for `hello` by 0.8.3.14 and §4.7's `unsupported_content_hash_format`
-        // paragraph). A format we do not support at all is the *pre-admission*
-        // row at step 1 and never reaches here (ingest refuses it); a SUPPORTED
-        // non-floor format is this step.
-        let hello_format = exec.params.content_hash.format_code();
-        if hello_format != entity_hash::HASH_ALGORITHM_SHA256 {
-            return Err(ProtocolError::InvalidRequest(
-                "hello MUST be authored under the floor content_hash_format \
-                 ECFv1-SHA-256 (0x00) — there is no negotiated active format yet \
-                 (§4.5a, §4.7 step 4; 0.8.3.14)",
+        // §4.5a item 1a: authored under the floor. There is no active format
+        // yet, so the value every party must read first is pinned.
+        if envelope.root.content_hash.format_code() != entity_hash::HASH_ALGORITHM_SHA256 {
+            return Err(ProtocolError::ConnectionError(
+                "the responder's first frame MUST be authored under the floor \
+                 content_hash_format ECFv1-SHA-256 (§4.5a item 1a)"
+                    .into(),
             ));
         }
+        let hello = HelloData::from_entity(&envelope.root)?;
 
-        // Step 4 — structure, continued: does `peer_id` decode AS a peer-id?
-        // This is the ONLY peer-id failure that is structure; the form facts
-        // below are step 7 (0.8.3.16: *"`invalid_request` only if it does not
-        // decode"*).
-        let remote_pid = PeerId::from(hello.peer_id.as_str());
-        let decoded_pid = remote_pid.decode().map_err(|_| {
-            ProtocolError::InvalidRequest(
-                "hello.peer_id does not decode as a peer-id (§4.7 step 4)",
-            )
+        // 2 — the proof, and the `system/peer` it is signed by. Located by
+        // type: §4.4's frame carries exactly one of each, and the proof is what
+        // names the identity, so nothing here may be selected by a hash the
+        // sender chose.
+        let proof_entity = envelope
+            .included
+            .values()
+            .find(|e| e.entity_type == crate::session_proof::TYPE_SESSION_PROOF)
+            .ok_or(ProtocolError::ConnectionError(
+                "the responder's first frame carries no session-proof (§4.4)".into(),
+            ))?;
+        let peer_entity = envelope
+            .included
+            .values()
+            .find(|e| e.entity_type == entity_types::TYPE_PEER)
+            .ok_or(ProtocolError::ConnectionError(
+                "the responder's first frame carries no system/peer (§4.4)".into(),
+            ))?;
+
+        // 3 — `peer_id_of` the included `system/peer` (§7.4), and 4 — its
+        // `key_type` is one this initiator can verify. Both come out of the
+        // peer entity rather than out of any declaration: on this leg there is
+        // no `authenticate.public_key` field to read (§4.6's note on why the
+        // two call sites differ).
+        let peer_data = entity_types::PeerData::from_entity(peer_entity).map_err(|e| {
+            ProtocolError::ConnectionError(format!(
+                "the responder's system/peer does not decode (§3.5): {e}"
+            ))
         })?;
+        let key_type = KeyType::from_label(&peer_data.key_type).map_err(|_| {
+            // §4.7: *"its `key_type` is one the initiator can verify."* An
+            // unknown label and a known-but-unaccepted one are the same fact
+            // from this end — we cannot verify the signature either way.
+            ProtocolError::ConnectionError(format!(
+                "the responder's key_type {:?} is not one this peer can verify (§4.7)",
+                peer_data.key_type
+            ))
+        })?;
+        if !self.local_key_types.iter().any(|k| k == key_type.label()) {
+            return Err(ProtocolError::UnsupportedKeyType(key_type.byte()));
+        }
+        let public_key = peer_data.public_key.clone();
+        let derived =
+            PeerId::from_public_key_with_key_type(&public_key, key_type).map_err(|e| {
+                ProtocolError::ConnectionError(format!(
+                    "the responder's system/peer does not yield a peer-id (§7.4): {e}"
+                ))
+            })?;
 
-        // §4.5 `protocols` negotiation — the intersection MUST be non-empty
-        // (§4.5's table), and §4.4 requires the refusal to be an explicit coded
-        // response: "The initiator does not need to infer negotiation failure
-        // from silence." Empty intersection → `400 incompatible_protocol`
-        // (§4.7 row 1).
-        //
-        // This ran nowhere until FM-2. We parsed `hello.protocols`, echoed a
-        // hardcoded set back, and validated only key_type / hash_formats /
-        // key_types — so a peer speaking no version we support completed the
-        // handshake and discovered it at its first EXECUTE, as some other
-        // failure. Ruled 2026-09-01: the trigger is normative today (offer only
-        // `entity-core/99.0`) and the row is a gap in all three trees, not the
-        // aspirational multi-version surface it reads as. **The row needs no
-        // spec change** — §4.5 already requires this check, so this is landed
-        // text, not FM-2's DRAFT.
-        //
-        // Ordered here — step 5, after structure and **ahead of both
-        // `hash_formats` and the key types** — by §4.7's refusal order
-        // (0.8.3.10): *"Every other hello field — the key type `peer_id`
-        // encodes, the `hash_formats` identifiers, the `key_types` vocabulary —
-        // is defined by the protocol version, so it is evaluated only once a
-        // version is shared."* When this comment first said "nothing pins it",
-        // nothing did; 0.8.3.5 pinned it and 0.8.3.10 ordered the two
-        // negotiation rows beneath it.
-        //
-        // FM-2e (0.8.2.4, normative): the absent/empty arm is refused FIRST,
-        // and with a different code. §4.5 — "A hello carrying no `protocols`
-        // field, or an empty list, MUST be rejected with `400 invalid_request`
-        // — it is a malformed request, not a version incompatibility." The
-        // order between these two `if`s is the whole ruling: run the
-        // intersection first and an empty set fails it, which reports
-        // `incompatible_protocol` to a caller that named no version and points
-        // it at the wrong remedy (change your version, rather than send the
-        // field). Absent and empty are one input here because the encoder omits
-        // the key for an empty list (`HelloData::to_entity`) and the decoder
-        // yields `vec![]` for an absent one — the same rule this repo already
-        // applies to optional arrays, arriving at a REQUIRED one.
-        if hello.protocols.is_empty() {
-            return Err(ProtocolError::InvalidRequest(
-                "hello.protocols is required and MUST be a non-empty set of §8.4 protocol \
-                 version identifiers (§4.5)",
+        // The peer we dialed. ⚠ **Checked against the PROOF's `peer_id`**, per
+        // §4.7's own ordering — the proof is the signed value, and the hello's
+        // `peer_id` is checked against *it* in step 7 below. Checking the hello
+        // first would bind the handshake to an unsigned field.
+        let proof = crate::session_proof::SessionProofData::from_entity(proof_entity)?;
+        if let Some(want) = expected_peer_id {
+            if proof.peer_id != want {
+                return Err(ProtocolError::ConnectionError(format!(
+                    "dialed {want} and the responder's proof names {} — \
+                     a dial names a peer (§4.7)",
+                    proof.peer_id
+                )));
+            }
+        }
+        if derived.as_str() != proof.peer_id {
+            return Err(ProtocolError::ConnectionError(
+                "the responder's system/peer does not derive the peer_id its proof claims \
+                 (§4.7)"
+                    .into(),
             ));
         }
-        if !protocols_compatible(&hello.protocols, &self.local_protocols) {
+
+        // 5 and 6 — `role`, `binding`, and the signature. One call, because
+        // §4.6's three expectations have one job each and a verifier that drops
+        // one passes every vector for the two it kept.
+        let verified = crate::session_proof::verify(
+            envelope,
+            proof_entity,
+            crate::session_proof::SessionRole::Responder,
+            &proof.peer_id,
+            &self.binding,
+            &public_key,
+            key_type,
+        )?;
+        // *"the signature's `signer` is that `system/peer`'s content hash"* —
+        // §4.7 names the entity, so the equality is asserted against the one we
+        // read the key out of, not merely against whatever `signer` pointed at.
+        if verified.identity_hash != peer_entity.content_hash {
+            return Err(ProtocolError::AuthenticationFailed(
+                "the proof signature's signer is not the included system/peer's content hash \
+                 (§4.7)",
+            ));
+        }
+
+        // 7 — the hello's `peer_id` equals the proof's, and is canonical.
+        if hello.peer_id != proof.peer_id {
+            return Err(ProtocolError::ConnectionError(
+                "the responder's hello.peer_id does not equal its proof's (§4.7)".into(),
+            ));
+        }
+        check_response_hello_peer_id(&hello.peer_id)?;
+
+        // §4.5 initiator-side negotiation: the active `content_hash_format` is
+        // the first entry in OUR preference order the responder also supports.
+        // The responder converges on the same value at `authenticate`, reading
+        // the set we send it there.
+        self.active_hash_format =
+            negotiate_active_format(&self.local_hash_formats, &hello.hash_formats)
+                .ok_or(ProtocolError::IncompatibleHashFormat)?;
+        if !protocols_compatible(&self.local_protocols, &hello.protocols) {
             return Err(ProtocolError::IncompatibleProtocol);
         }
 
-        // §4.5 hash_formats negotiation (single active value). The active
-        // `content_hash_format` is the first entry in the **initiator's**
-        // (remote's) order that we also support. Empty intersection →
-        // `400 incompatible_hash_format` (§4.7).
-        let active = negotiate_active_format(&hello.hash_formats, &self.local_hash_formats)
-            .ok_or(ProtocolError::IncompatibleHashFormat)?;
-        self.active_hash_format = active;
-
-        // ------------------------------------------------------------------
-        // Step 7 — key types. Two facts, one code (`400 unsupported_key_type`),
-        // and §4.7 puts them both here: *"the key type the hello's `peer_id`
-        // encodes, and the `key_types` accept-set (§4.5 mutual verifiability). A
-        // strict peer's refusal of a non-canonical `peer_id` **form** (§4.6 step
-        // 3) is a key-type fact and is ordered here, with its own code."*
-        // ------------------------------------------------------------------
-
-        // 7a — the FORM the presented `peer_id` declares. v7.66 §4.4 surface 6
-        // routes an unsupported key_type to the dedicated variant so the wire
-        // response carries the `400 unsupported_key_type` registry entry rather
-        // than the generic catch-all (what AGILITY-UNKNOWN-1 fails on at the
-        // cross-impl boundary).
-        //
-        // **`hash_type` is `unsupported_key_type`, not `invalid_request`
-        // `[MUST]` (0.8.3.16).** A `peer_id` naming an unallocated `hash_type`
-        // (`0x02+`), or an allocated one its `key_type` does not accept, decodes
-        // perfectly well — it is an *address* in a form this peer does not
-        // implement, and the caller's remedy is to present another form, not to
-        // fix a malformed frame. `classify_form` is the one place that table
-        // lives (`entity_crypto`).
-        //
-        // ⛔ **A WRONG-LENGTH digest is the same fact, and this site had it the
-        // other way round `[MUST]` (`X-6`).** It read *"the value does not
-        // decode as a peer-id of the form it declares, so it is step 4
-        // structure"* and answered `400 invalid_request`. §7.4 settles it:
-        // `decode_peer_id` returns does-not-decode **only** for invalid Base58,
-        // a malformed varint or an empty digest, and says so in terms — *"It
-        // does NOT check the form: `is_canonical_peer_id` (§5.2) does that."*
-        // A 33-byte Ed25519 digest decodes. What is wrong with it is that it is
-        // in a form §1.5 does not admit, which §4.7 step 7 names explicitly:
-        // *"A `peer_id` in a form §1.5 does not admit is a key-type fact and is
-        // refused here, with the same code."* So all three rejecting variants
-        // are **step 7**, and the only `invalid_request` left on this surface is
-        // a value `decode_peer_id` cannot decode at all — refused above, before
-        // we reach here.
-        //
-        // ⚠ **go completed the handshake on this input** (`Base58(01 00 ‖ 33
-        // B)`, go `766d51c`) and we refused it at the wrong step, so the cohort
-        // disagreed two ways at once on one value and no vector covered it
-        // until `C-16`. Gated by `wrong_length_hello_peer_id_is_step_7`.
-        //
-        // ⭐ **0.8.3.21 widened what reaches the `UnsupportedHashType` arm, and
-        // not one line here changed.** §1.5 now admits one `hash_type` per
-        // `key_type`, so the SHA-256 form of an Ed25519 key is no longer a
-        // peer-id and lands on that arm — *"a `peer_id` in a form §1.5 does not
-        // admit is a key-type fact and is refused here, with the same code"*
-        // (§4.7 step 7). That the unit cost this site nothing is the payoff of
-        // keeping the form table in `classify_form`: the handshake refusal, the
-        // `peers` predicate and `validate_absolute_path` all consult one table,
-        // so a change to §1.5 lands in one place and cannot be half-applied.
-        match decoded_pid.classify_form() {
-            entity_crypto::PeerIdForm::Supported => {}
-            entity_crypto::PeerIdForm::UnsupportedKeyType(b) => {
-                return Err(ProtocolError::UnsupportedKeyType(b));
-            }
-            entity_crypto::PeerIdForm::UnsupportedHashType(ht) => {
-                return Err(ProtocolError::UnsupportedHashType(ht));
-            }
-            entity_crypto::PeerIdForm::MalformedDigest { .. } => {
-                // Step 7, `400 unsupported_key_type` — the digest length is
-                // part of the form §1.5 declares for the `key_type`, so a
-                // contradiction is a key-type fact, not a structural one (X-6).
-                return Err(ProtocolError::UnsupportedKeyType(decoded_pid.key_type));
-            }
-        }
-
-        // 7b — §4.5 key_types accept-set, mutual verifiability: our own
-        // identity `key_type` MUST appear in the initiator's advertised
-        // set, else we cannot be verified by them → `400 unsupported_key_type`
-        // (the canonical earliest reject point per §4.5). The symmetric
-        // direction (our advertised set covering the initiator's key_type)
-        // is enforced at authenticate / peer_id decode as defense-in-depth.
-        if !hello.key_types.iter().any(|k| k == &self.local_key_type) {
-            let own_byte = KeyType::from_label(&self.local_key_type)
-                .map(|k| k.byte())
-                .unwrap_or(0xFE);
-            return Err(ProtocolError::UnsupportedKeyType(own_byte));
-        }
-
-        self.remote_peer_id = Some(remote_pid);
-        self.remote_nonce = Some(hello.nonce.clone());
+        self.remote_peer_id = Some(PeerId::from(proof.peer_id.as_str()));
+        self.remote_public_key = Some(public_key);
+        self.remote_identity_hash = Some(verified.identity_hash);
         self.state = ConnectionState::AwaitingAuthenticate;
-
-        // Build our hello response, advertising our negotiation surface.
-        Ok((
-            HelloData {
-                // ⛔ **S-8's declared `S`, and declaring it is the MUST** —
-                // *"declared in its documentation and its `hello`
-                // (`skew_ms`)"*. The value is `RECOMMENDED_SKEW_MS`, which is
-                // the same constant `Clocks::now()` verifies against, so what
-                // we advertise is what we enforce. ⚠ **A second literal here
-                // would be a declaration that drifts from the predicate**,
-                // which is the shape this tree pays for twice.
-                skew_ms: Some(entity_capability::RECOMMENDED_SKEW_MS),
-                peer_id: self.local_peer_id.as_str().to_string(),
-                nonce: self.local_nonce.clone(),
-                // The field the gate above reads, not a second hardcoded copy:
-                // a responder that rejects against one set and advertises
-                // another tells the initiator to retry with a version it will
-                // refuse again.
-                protocols: self.local_protocols.clone(),
-                hash_formats: self.local_hash_formats.clone(),
-                key_types: self.local_key_types.clone(),
-                // ⚠ **The RESPONSE leg carries it too, and that is a reading
-                // with a degree of freedom in it.** §4.7 step 4 is written as
-                // the responder's refusal of the *initiator's* hello, so it
-                // does not literally reach this entity — but §3.8 declares
-                // `timestamp` on the `hello` type without `optional: true`,
-                // and both legs are `hello` entities, so the required-member
-                // rule reaches both. Emitting it is conformant under either
-                // reading; `from_entity` *refusing* a response that omits it
-                // is only conformant under this one.
-                //
-                // Measured before taking it, not assumed: `entity-core-go`
-                // (`core/types/protocol.go` `Timestamp uint64` with no
-                // `omitempty`) and `entity-core-py` (`handlers/connect.py`)
-                // both emit the member on both legs, so the strict reading
-                // costs this cohort nothing today. Routed to arch for
-                // confirmation all the same — a reading nobody confirmed is
-                // the thing that silently diverges.
-                timestamp: hello_timestamp_now(),
-            },
-            exec.request_id,
-        ))
+        Ok(hello)
     }
 
     /// Process an authenticate EXECUTE from the remote peer (§4.1).
@@ -919,59 +1011,103 @@ impl Connection {
         }
 
         // ------------------------------------------------------------------
-        // §4.6 step 1's **no-live-nonce arm, evaluated BEFORE step 0**
-        // `[MUST]` (§4.6 step 1; §4.7 *"`authenticate`'s state is its nonce"*;
-        // 0.8.3.10, extended to the consumed case by 0.8.3.14).
+        // ⛔ **THE NO-LIVE-NONCE ARM IS GONE, AND NOTHING REPLACES IT AT THIS
+        // POSITION `[MUST]` (§4.7 *Retired*, 0.8.3.26).** The code it emitted —
+        // `401 invalid_nonce` — is one of two the revision forbids outright:
+        // *"The session's binding `h` replaces the issued nonce, and before
+        // establishment nothing but `authenticate` is admitted and nothing else
+        // is answered (§4.2). Implementations MUST NOT emit either."*
         //
-        // This is a **state** refusal, not a comparison of content: a connection
-        // holding no live issued nonce has no value of any field that makes this
-        // frame runnable, and §4.7's order puts state ahead of structure and
-        // ahead of §4.6's numbered steps. So it answers `401 invalid_nonce`
-        // whatever else the frame carries — an unsupported `key_type`, an absent
-        // `nonce` field, a bad signature. A nonce **mismatch** is the opposite
-        // kind of fact (a live nonce exists and the presented one differs) and
-        // keeps its place after step 0, below.
+        // ⚠ **It was not a check that became redundant; it was a STATE that
+        // stopped existing.** The arm answered two shapes: pre-hello (no nonce
+        // issued yet) and post-consumption (an earlier `authenticate` spent it).
+        // Under §4.1 neither is reachable — a responder has sent its first frame
+        // before it reads anything, so there is no pre-hello, and `h` is not
+        // consumable, so a second `authenticate` is simply §4.2's `409
+        // connection_already_established` by **state**. The only residue is
+        // `connection.rs`'s `prehello_authenticate_refusal`, deleted with this.
         //
-        // Reached in two shapes: pre-hello (never issued) and post-consumption (an
-        // earlier `authenticate` spent it without establishing). `connection.rs`
-        // intercepts the pre-hello and post-Established shapes earlier for the
-        // bare-frame reasons documented there; this arm is what makes the state
-        // machine answer correctly on its own, and it is the only thing that
-        // answers the post-consumption shape at all.
-        if !self.has_live_nonce() {
-            return Err(ProtocolError::InvalidNonce(
-                "no live issued nonce on this connection — hello must precede \
-                 authenticate, and the issued nonce is single-use (§4.6 step 1 / \
-                 Hardening; 0.8.3.14)",
+        // What runs here instead is §4.6 step 0 — the declarations — because
+        // `authenticate` is now the only frame the responder receives before it
+        // establishes, so §4.7 steps 4–7 are owed on *this* entity.
+        // ------------------------------------------------------------------
+
+        // §4.7 step 4 — structure. An absent or wrongly-typed declared field is
+        // `400 invalid_request` (see `AuthenticateData::from_entity`).
+        //
+        // §4.5a item 1b: `authenticate` is authored under the floor, like the
+        // responder's first frame — *"an `authenticate` authored under a
+        // supported format other than the floor"* is named in step 4's own
+        // member list. A format we do not support at all is the pre-admission
+        // row and never reaches here.
+        if exec.params.content_hash.format_code() != entity_hash::HASH_ALGORITHM_SHA256 {
+            return Err(ProtocolError::InvalidRequest(
+                "authenticate MUST be authored under the floor content_hash_format \
+                 ECFv1-SHA-256 (0x00) (§4.5a item 1b, §4.7 step 4)",
             ));
         }
-
-        // ⛔ **Consume the nonce HERE — on admission, before anything that can
-        // refuse `[MUST]` (§4.6 Hardening; 0.8.3.14).** *"Every admitted
-        // `authenticate` on a connection holding a live nonce consumes it,
-        // whether it is accepted or refused at any later step."* One proof
-        // attempt per issued challenge; after this line the connection is dead
-        // to the handshake unless this call establishes it — a second
-        // `authenticate` takes the state arm above (`401 invalid_nonce`) and a
-        // second `hello` is `409 connection_sequence_error` (the out-of-order
-        // row, `connection.rs`).
-        //
-        // **Placed ahead of the structure parse deliberately, and it is a
-        // cross-impl agreement rather than a free choice.** A structurally
-        // malformed authenticate arriving with a live nonce spends it: the frame
-        // was admitted, and the caller's remedy is to reconnect, not to retry on
-        // the same challenge. `entity-core-go` landed the same placement with
-        // driven vectors (`core/protocol/connect.go` `handleAuthenticate`,
-        // `TestRev3_Case{10,11,12,14}`), and the alternative is observable — a
-        // peer that consumed only on a proof attempt would ACCEPT the retry that
-        // go answers `401 invalid_nonce`. Writing the two differently is a
-        // divergence no same-side test can see.
-        let issued_nonce = std::mem::take(&mut self.local_nonce);
-
-        // §4.7 step 4 — structure. Parse authenticate data from the params
-        // entity; an absent or wrongly-typed required field is `400
-        // invalid_request` (see `AuthenticateData::from_entity`).
         let auth_data = AuthenticateData::from_entity(&exec.params)?;
+
+        // ------------------------------------------------------------------
+        // §4.6 step 0 — the declarations, ordered by §4.7 steps 5 → 6 → 7
+        // `[MUST]` (0.8.3.5, ordered 0.8.3.10).
+        //
+        // ⭐ **This block MOVED here from `process_hello`, and the move is the
+        // wire-observable half of `R-FLOW-1`.** The facts are the same and the
+        // entity carrying them is not: §4.6 step 0 names
+        // *"`authenticate.key_type` itself"* and §4.7 says *"Steps 4–7 are §4.6
+        // step 0; `authenticate` then runs §4.6 steps 1–3"*. A peer that
+        // inverted the flow and left these on a `hello` it no longer receives
+        // would admit any `protocols`, any `hash_formats` and any accept-set —
+        // and **every same-side test would still pass**, because our own
+        // initiator sends a compatible set. That is the cohort-blindness shape
+        // `hello.timestamp` taught: a gate nobody drives from the other side.
+        //
+        // ⚠ **Steps 6 and 7 are ordered although neither depends on the
+        // other** (0.8.3.10), so that two conformant responders never answer one
+        // doubly-failing input with two codes. Reordering this block is a
+        // wire-observable change; `authenticate_refusals_follow_the_4_7_order`
+        // pins it.
+        // ------------------------------------------------------------------
+
+        // Step 5 — `protocols`. Absent or empty is refused FIRST and with a
+        // different code (0.8.2.4): running the intersection first would report
+        // `incompatible_protocol` to a caller that named no version and point it
+        // at the wrong remedy. Absent and empty are one input because the
+        // encoder omits the key for an empty list and the decoder yields
+        // `vec![]` for an absent one.
+        if auth_data.protocols.is_empty() {
+            return Err(ProtocolError::InvalidRequest(
+                "authenticate.protocols is required and MUST be a non-empty set of §8.4 \
+                 protocol version identifiers (§4.5, §4.6 step 0)",
+            ));
+        }
+        if !protocols_compatible(&auth_data.protocols, &self.local_protocols) {
+            return Err(ProtocolError::IncompatibleProtocol);
+        }
+
+        // Step 6 — `hash_formats`. §4.5's single active value: the first entry
+        // in the **initiator's** order that we also support. This is the
+        // responder's half of the convergence — the initiator resolved the same
+        // value from our first frame's advertised set.
+        let active = negotiate_active_format(&auth_data.hash_formats, &self.local_hash_formats)
+            .ok_or(ProtocolError::IncompatibleHashFormat)?;
+        self.active_hash_format = active;
+
+        // Step 7b — the `key_types` accept-set, mutual verifiability: our own
+        // identity `key_type` MUST appear in the initiator's advertised set,
+        // else we cannot be verified by them. 7a — the form the presented
+        // `peer_id` declares — runs below, where the id is decoded.
+        if !auth_data
+            .key_types
+            .iter()
+            .any(|k| k == &self.local_key_type)
+        {
+            let own_byte = KeyType::from_label(&self.local_key_type)
+                .map(|k| k.byte())
+                .unwrap_or(0xFE);
+            return Err(ProtocolError::UnsupportedKeyType(own_byte));
+        }
 
         // ------------------------------------------------------------------
         // §4.6 proof-of-possession. The steps run in the spec's numbered order
@@ -993,9 +1129,33 @@ impl Connection {
         // MUST: a peer running the numbered steps without this hoist answered
         // `401 identity_mismatch` for an unknown key_type, which names the
         // wrong failure.
-        let decoded_pid = claimed_pid
-            .decode()
-            .map_err(|e| ProtocolError::Invalid(format!("authenticate peer_id decode: {e}")))?;
+        // §4.7 step 4 — structure: does `peer_id` decode AS a peer-id? This is
+        // the ONLY peer-id failure that is structure; the form facts below are
+        // step 7 (0.8.3.16: *"`invalid_request` only if it does not decode"*).
+        //
+        // ⛔ **This was `ProtocolError::Invalid`, which carries NO registry
+        // code, so the pair on the wire was `(400, <none>)` — in no row of
+        // §4.7** — and the flow inversion is what made it reachable. Pre-`.26`
+        // `process_hello` ran first on every live connection and refused an
+        // undecodable `peer_id` at step 4 with `InvalidRequest`, and §4.6 step
+        // 3's second half then forced `authenticate.peer_id == hello.peer_id`,
+        // so nothing undecodable could arrive here. **The arm was wrong the
+        // whole time and unreachable, and `.26` deleted both of the things that
+        // were keeping it unreachable.**
+        //
+        // ⭐ **Found by the test, not by reading** — the step-7 suite's own
+        // discriminator row (*"a value that does not decode AS a peer-id is
+        // structure"*), ported from the `hello` surface to this one, went red on
+        // the first run. That is the whole argument for re-taking a moved
+        // check's rows instead of trusting the port: the comment three stanzas
+        // down already said *"a guarantee that holds by coincidence of ordering
+        // reads exactly like one that holds by construction"*, and it was
+        // describing this line.
+        let decoded_pid = claimed_pid.decode().map_err(|_| {
+            ProtocolError::InvalidRequest(
+                "authenticate.peer_id does not decode as a peer-id (§4.7 step 4)",
+            )
+        })?;
 
         // ⭐ **The whole FORM, not just the `key_type` — `authenticate.peer_id`
         // is a `peer_id` field `[MUST]` (§1.5; `X-6`'s sweep).** §1.5 names
@@ -1032,51 +1192,51 @@ impl Connection {
         let remote_key_type = KeyType::from_byte(decoded_pid.key_type)
             .map_err(|_| ProtocolError::UnsupportedKeyType(decoded_pid.key_type))?;
 
-        // Step 1 — nonce echo (§4.6 step 1, §4.7 row 6 → 401 `invalid_nonce`).
-        // Replay resistance: the proof is bound to THIS connection's challenge.
-        // Compared against the challenge captured and consumed on admission
-        // above — `self.local_nonce` is already empty by now, which is the point.
-        if auth_data.nonce != issued_nonce {
-            return Err(ProtocolError::InvalidNonce(
-                "authenticate nonce does not echo the nonce issued in this connection's hello",
-            ));
-        }
-
-        // Step 2 — proof of possession (§4.6 step 2, §4.7 row 7 → 401
-        // `authentication_failed`). The signature targets the params
-        // (authenticate) entity, NOT the EXECUTE root. §4.6: "An **absent**
-        // signature and an **invalid** signature MUST both be rejected with
-        // status 401 `authentication_failed`" — so the two share one code here
-        // rather than surfacing `missing_signature` / `invalid_signature`. The
-        // pre-v7.61 spelling `invalid_signature` is superseded for this failure
-        // (§4.7) and MUST NOT be emitted on the connect path; it stays the §5.2
-        // capability-chain code, where 403 is correct.
-        let params_hash = exec.params.content_hash;
-        let sig_entity = envelope.find_signature_for(&params_hash).ok_or(
-            ProtocolError::AuthenticationFailed("no signature found for the authenticate entity"),
-        )?;
-        let sig_data = SignatureData::from_entity(sig_entity).map_err(|_| {
-            ProtocolError::AuthenticationFailed("malformed authenticate signature entity")
-        })?;
-
-        // v7.67 Phase 2 (MATRIX-M2): dispatch signature verification on the
-        // remote's key_type, decoded from its presented peer_id wire-prefix,
-        // rather than assuming Ed25519. `public_key` length is validated by
-        // `verify_for_key_type` against the decoded scheme. §4.6 step 2 says to
-        // verify against `authenticate.public_key` — the FIELD, not the key of
-        // whatever identity the envelope happens to carry as `signature.signer`.
-        // That distinction is what makes step 2 and step 3 separate checks.
-        verify_for_key_type(
-            remote_key_type,
+        // ------------------------------------------------------------------
+        // §4.6 steps 1 and 2 — **the session proof**, and this is what the
+        // nonce echo became `[MUST]` (§4.6, 0.8.3.26).
+        //
+        // ⛔ **Three expectations, one call, and no partial entry point.** §4.6
+        // gives each field of the proof a job — `role` defeats reflection,
+        // `binding` defeats replay onto another session, `peer_id` defeats a
+        // claim by another key — and *"a verifier that checks two of three
+        // still passes every positive vector and every negative vector for the
+        // two it kept."* `session_proof::verify` takes all three as parameters
+        // for that reason; dropping one here would be unobservable.
+        //
+        // ⭐ **This strictly dominates the nonce it replaced.** The nonce proved
+        // the caller had seen *our challenge on this connection*; `h` proves the
+        // caller completed *this key exchange*, which an on-path party cannot
+        // forge — §4.0's `NN` *"authenticates neither end: an active party that
+        // completes each half itself verifies every tag, and is defeated by
+        // §4.6's proofs over `h`"*. And there is no single-use bookkeeping to
+        // get wrong: a proof is *"valid only received under its own session's
+        // keys"*, so the session itself is the replay window.
+        //
+        // ⚠ **Verified against `authenticate.public_key` — the FIELD** (§4.6
+        // step 2), not against the key of whatever identity the envelope
+        // carries as `signature.signer`. That is what makes steps 2 and 3
+        // separate checks, and it is why `verify` takes the key from its caller:
+        // the initiator's leg reads it from the included `system/peer`, because
+        // there no declaration field exists.
+        // ------------------------------------------------------------------
+        let proof_entity = envelope
+            .included
+            .values()
+            .find(|e| e.entity_type == crate::session_proof::TYPE_SESSION_PROOF)
+            .ok_or(ProtocolError::AuthenticationFailed(
+                "authenticate carries no session-proof — §4.6 makes an absent proof and an \
+                 invalid one one code",
+            ))?;
+        let verified = crate::session_proof::verify(
+            envelope,
+            proof_entity,
+            crate::session_proof::SessionRole::Initiator,
+            &auth_data.peer_id,
+            &self.binding,
             pub_key,
-            &params_hash.to_bytes(),
-            &sig_data.signature,
-        )
-        .map_err(|_| {
-            ProtocolError::AuthenticationFailed(
-                "authenticate signature does not verify against authenticate.public_key",
-            )
-        })?;
+            remote_key_type,
+        )?;
 
         // Step 3 — identity binding (§4.6 step 3, §4.7 row 8 → 401
         // `identity_mismatch`). Step 2 proved possession of the key presented in
@@ -1098,21 +1258,22 @@ impl Connection {
             ));
         }
 
-        // Step 3, second half — §4.6's "The responder MUST also verify
-        // `authenticate.peer_id == hello.peer_id` for the same connection (the
-        // connection's claimed identity does not change mid-handshake;
-        // combined with step 3 this binds the whole handshake to one key)."
-        // §4.7 row 8 names this failure with the SAME code, so it is one check
-        // in two halves, not two rows. `remote_peer_id` is set by
-        // `process_hello` and cannot be `None` in `AwaitingAuthenticate`; the
-        // `if let` is total-function hygiene, not a permissive fallback.
-        if let Some(hello_pid) = self.remote_peer_id.as_ref() {
-            if hello_pid.as_str() != auth_data.peer_id.as_str() {
-                return Err(ProtocolError::IdentityMismatch(
-                    "authenticate peer_id does not match the peer_id presented in hello",
-                ));
-            }
-        }
+        // ⛔ **Step 3's "second half" is DELETED, not relaxed, and deleting it
+        // was the only honest option `[MUST]` (§4.6 step 3, 0.8.3.26).** The
+        // clause read *"the responder MUST also verify `authenticate.peer_id ==
+        // hello.peer_id` for the same connection"* — and §4.1 removed the
+        // initiator's `hello`, so there is no second value to compare. The
+        // sentence is gone from §4.6 and `grep` finds it nowhere in the spec.
+        //
+        // ⚠ **Left in place it would have become a vacuously-true check**: it
+        // was written `if let Some(hello_pid) = self.remote_peer_id` and on a
+        // responder that field is `None` until this function sets it, so the
+        // arm would never fire and every test would stay green. That is the
+        // worst residue of a flow change — a gate that reads as enforcement,
+        // costs nothing to keep, and enforces nothing. What binds the handshake
+        // to one key now is §4.6 step 1's `peer_id` expectation inside
+        // `session_proof::verify` (the proof names `authenticate.peer_id`) plus
+        // step 3 below (the id derives from the key).
 
         self.state = ConnectionState::Established;
         let remote_pid = PeerId::from(auth_data.peer_id.as_str());
@@ -1123,7 +1284,7 @@ impl Connection {
         // (just used to verify the authenticate signature). Capture it so
         // the connect handler uses it directly as the cap `grantee` rather
         // than re-deriving the identity entity under the local format.
-        self.remote_identity_hash = Some(sig_data.signer);
+        self.remote_identity_hash = Some(verified.identity_hash);
 
         Ok((remote_pid, exec.request_id))
     }
@@ -1264,27 +1425,82 @@ pub fn build_connect_execute_at(
     Entity::new(TYPE_EXECUTE, data).map_err(|e| ProtocolError::Invalid(e.to_string()))
 }
 
-/// Build an authenticate EXECUTE envelope with signature (§4.6).
+/// Build the **responder's first frame** — `hello` at the root, the proof and
+/// its signature in `included` (§4.1, §4.4, 0.8.3.26).
 ///
-/// The authenticate entity is wrapped in an EXECUTE targeting system/protocol/connect
-/// with operation "authenticate". The signature targets the authenticate entity.
+/// ⛔ **Its root is not an EXECUTE and not a response** (§4.1). *"It answers no
+/// request and receives no response"*, so there is no `request_id` and nothing
+/// correlates it; this is the one position in the protocol where a third root
+/// type crosses the wire.
+///
+/// ⛔ **Every entity here is authored at the ECFv1-SHA-256 floor** (§4.5a item
+/// 1a). There is no negotiated active format yet — the frame *is* what the
+/// initiator negotiates from — so the value every party must read first is
+/// pinned, exactly as the identity entity is. `HelloData::to_entity` and
+/// `session_proof::author` each pin their own; this function does not have to
+/// remember to, which is the `0.8.3.24` lesson applied (*a claim that holds by
+/// coincidence of a default reads exactly like one that holds by
+/// construction*).
+pub fn build_responder_first_frame(
+    keypair: &IdentityKeypair,
+    binding: &[u8; 32],
+    hello: &HelloData,
+) -> Result<Envelope, ProtocolError> {
+    let hello_entity = hello.to_entity()?;
+    let (peer_entity, proof_entity, sig_entity) = crate::session_proof::author(
+        keypair,
+        crate::session_proof::SessionRole::Responder,
+        binding,
+    )?;
+    let mut envelope = Envelope::new(hello_entity);
+    envelope.include(peer_entity);
+    envelope.include(proof_entity);
+    envelope.include(sig_entity);
+    Ok(envelope)
+}
+
+/// Build an `authenticate` EXECUTE envelope with the initiator's session proof
+/// (§4.6, §3.8, 0.8.3.26).
+///
+/// ⛔ **The signature targets the PROOF, not the authenticate entity `[MUST]`
+/// (§4.6 step 2).** *"a `system/signature` in `included` whose `target` is the
+/// proof's content hash"* — so `authenticate` itself is unsigned, and that is
+/// sound rather than a gap: the declaration crosses *inside* the session, where
+/// *"altering it fails the AEAD"*, and §4.6 says so in terms — *"It signs no
+/// declaration: every declaration crosses inside the session … and the only
+/// bytes sent before the keys, the offer, are in `h`."*
+///
+/// ⚠ **Pre-`.26` this signed the authenticate entity and echoed a nonce.** A
+/// peer that kept signing the declaration would still interoperate — the extra
+/// signature is an undeclared `included` member and MUST-ignore ([ADR-0002]) —
+/// but it would also keep the nonce's bookkeeping alive for no benefit, and
+/// §4.6 step 2 locates the signature it verifies **by its `target`**, so a
+/// second signature whose target is the declaration is a signature no
+/// counterpart looks for.
+///
+/// ⛔ **Authored at the floor, not at the active format** (§4.5a item 1b; §4.7:
+/// *"one in a supported non-floor format is `400 invalid_request` at step 4"*).
+/// This took an `active_format` argument when `authenticate` was the
+/// handshake's third frame and a format had already been negotiated; under
+/// §4.1 it is the *first* thing the initiator says, so there is nothing to
+/// negotiate from and the floor is the rule.
 pub fn build_authenticate_envelope(
     keypair: &IdentityKeypair,
-    remote_nonce: &[u8],
-    active_format: u8,
+    binding: &[u8; 32],
+    protocols: &[String],
+    hash_formats: &[String],
+    key_types: &[String],
 ) -> Result<Envelope, ProtocolError> {
     let peer_id = keypair.peer_id();
     let key_type_label = keypair.key_type().label();
 
-    // Build authenticate entity
-    let auth_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+    // §3.8's `authenticate`: five required members and two optional ones we
+    // advertise. `grant` is the third optional and is not emitted — see
+    // `AuthenticateData::grant`.
+    let mut entries = vec![
         (
             entity_ecf::text("key_type"),
             entity_ecf::text(key_type_label),
-        ),
-        (
-            entity_ecf::text("nonce"),
-            entity_ecf::Value::Bytes(remote_nonce.to_vec()),
         ),
         (
             entity_ecf::text("peer_id"),
@@ -1294,56 +1510,51 @@ pub fn build_authenticate_envelope(
             entity_ecf::text("public_key"),
             entity_ecf::Value::Bytes(keypair.public_key_bytes().to_vec()),
         ),
-    ]));
-
-    // §4.5a: author every entity transmitted on this connection under the
-    // negotiated active `content_hash_format`.
-    let auth_entity = Entity::new_with_format(TYPE_AUTHENTICATE, auth_data, active_format)
-        .map_err(|e| ProtocolError::Invalid(e.to_string()))?;
-
-    // The identity entity is the ONE exception to the line above: §4.5a item
-    // 1a pins `system/peer` to the ECFv1-SHA-256 floor unconditionally, so the
-    // `signature.signer` reference is the same bytes on every connection in
-    // the network rather than merely within this one.
-    let identity = keypair
-        .peer_entity()
-        .map_err(|e| ProtocolError::Invalid(e.to_string()))?;
-    let identity_hash = identity.content_hash;
-
-    // Sign the authenticate entity's content hash
-    let sig_bytes = keypair.sign(&auth_entity.content_hash.to_bytes());
-
-    // Build signature entity
-    let sig_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
         (
-            entity_ecf::text("algorithm"),
-            entity_ecf::text(key_type_label),
+            entity_ecf::text("timestamp"),
+            entity_ecf::uinteger(hello_timestamp_now()),
         ),
-        (
-            entity_ecf::text("signature"),
-            entity_ecf::Value::Bytes(sig_bytes.to_vec()),
-        ),
-        (
-            entity_ecf::text("signer"),
-            entity_ecf::Value::Bytes(identity_hash.to_bytes().to_vec()),
-        ),
-        (
-            entity_ecf::text("target"),
-            entity_ecf::Value::Bytes(auth_entity.content_hash.to_bytes().to_vec()),
-        ),
-    ]));
-    let sig_entity = Entity::new_with_format(TYPE_SIGNATURE, sig_data, active_format)
-        .map_err(|e| ProtocolError::Invalid(e.to_string()))?;
+    ];
+    entries.push((
+        entity_ecf::text("protocols"),
+        entity_ecf::Value::Array(protocols.iter().map(entity_ecf::text).collect()),
+    ));
+    // Optional arrays: **absent, never `[]`** (`AGENTS.md`) — for an optional
+    // array absent and empty are the same fact, so absent is the encoding, and
+    // emitting the key would change this entity's content hash against go's and
+    // py's for the same declaration.
+    if !hash_formats.is_empty() {
+        entries.push((
+            entity_ecf::text("hash_formats"),
+            entity_ecf::Value::Array(hash_formats.iter().map(entity_ecf::text).collect()),
+        ));
+    }
+    if !key_types.is_empty() {
+        entries.push((
+            entity_ecf::text("key_types"),
+            entity_ecf::Value::Array(key_types.iter().map(entity_ecf::text).collect()),
+        ));
+    }
 
-    // Wrap authenticate entity in an EXECUTE
+    let auth_entity = Entity::new_with_format(
+        TYPE_AUTHENTICATE,
+        entity_ecf::to_ecf(&entity_ecf::Value::Map(entries)),
+        entity_hash::HASH_ALGORITHM_SHA256,
+    )
+    .map_err(|e| ProtocolError::Invalid(e.to_string()))?;
+
+    let (peer_entity, proof_entity, sig_entity) = crate::session_proof::author(
+        keypair,
+        crate::session_proof::SessionRole::Initiator,
+        binding,
+    )?;
+
     let exec_entity = build_connect_execute("connect-authenticate", "authenticate", &auth_entity)?;
-
-    // Envelope: root = EXECUTE, included = [auth_entity, identity, signature]
     let mut envelope = Envelope::new(exec_entity);
     envelope.include(auth_entity);
-    envelope.include(identity);
+    envelope.include(peer_entity);
+    envelope.include(proof_entity);
     envelope.include(sig_entity);
-
     Ok(envelope)
 }
 
@@ -1351,63 +1562,173 @@ pub fn build_authenticate_envelope(
 // §4.6 / §4.7 connect-error contract tests
 // ---------------------------------------------------------------------------
 
-/// The V7 §4.7 MUST-emit `(status, code)` contract for the §4.6
-/// proof-of-possession failures, one test per numbered step.
+/// The §4.7 MUST-emit `(status, code)` contract for the §4.6 failures, one test
+/// per numbered step, **re-pointed at `authenticate` by `0.8.3.26`**.
+///
+/// ⭐ **Every negotiation row in this module used to be driven through
+/// `process_hello` and now drives `process_authenticate`, and that is not a
+/// mechanical port.** §4.1 deleted the initiator's `hello`, so §4.6 step 0 —
+/// *"`protocols` absent or empty … none in common … no common hash format … a
+/// key type either side cannot verify, **including `authenticate.key_type`
+/// itself**"* — reads the initiator's declarations off `authenticate`, and §4.7
+/// says so: *"Steps 4–7 are §4.6 step 0; `authenticate` then runs §4.6 steps
+/// 1–3."* A port that left these on a frame the responder no longer receives
+/// would have left four gates enforcing nothing, with **every row still green**.
 ///
 /// Every row here was verified by mutation: reverting the step it names to the
-/// pre-fix error reddens exactly that row. Before this suite existed the peer
-/// answered `403 invalid_signature` for steps 2 AND 3 and `400
-/// authentication_failed` for step 1 — three wrong pairs and two rows collapsed
-/// onto one code, which §4.7 forbids in as many words.
+/// pre-fix error reddens exactly that row.
 ///
 /// **Why these are hand-built rather than driven through
 /// [`build_authenticate_envelope`]:** each probe must vary exactly ONE field
 /// and leave every other field the shape a real authenticate carries. A helper
 /// that derives `peer_id` and `public_key` from the same keypair cannot express
-/// "these two disagree", which is the entire content of step 3.
+/// "these two disagree", which is the entire content of step 3 — and one that
+/// signs the proof it authors cannot express a reflected or replayed proof,
+/// which is the entire content of step 1.
 #[cfg(test)]
 mod connect_error_contract_tests {
     use super::*;
+    use crate::session_proof::SessionRole;
     use entity_crypto::Keypair;
+    use entity_types::TYPE_SIGNATURE;
 
     const FMT: u8 = entity_hash::HASH_ALGORITHM_SHA256;
+
+    /// This session's `h`. ⚠ **A fixture constant, and that is sound because
+    /// `h` is not a secret** — §4.6: *"`h` is computable from wire bytes … What
+    /// makes a proof unreplayable is that it is valid only received under its
+    /// own session's keys."* The session layer's own vectors
+    /// (`core/session/tests`) are what pin `h`'s derivation; this module pins
+    /// what the handshake does with it.
+    const BINDING: [u8; 32] = [0x5au8; 32];
+    /// A different session's `h` — the replay axis.
+    const OTHER_BINDING: [u8; 32] = [0xa5u8; 32];
 
     fn kp(seed: u8) -> IdentityKeypair {
         IdentityKeypair::Ed25519(Keypair::from_seed([seed; 32]))
     }
 
-    /// A hand-assembled authenticate envelope with every hostile axis exposed
-    /// independently. `sign_with` is the key that actually signs; `peer_id` and
-    /// `public_key` are what the authenticate *claims*. A conformant probe for
-    /// step N varies only the field step N reads.
-    struct Authenticate<'a> {
-        peer_id: &'a str,
-        public_key: Vec<u8>,
-        nonce: &'a [u8],
-        sign_with: &'a IdentityKeypair,
-        corrupt_sig: bool,
+    /// A responder on an established session, ready for `authenticate`.
+    ///
+    /// ⛔ **There is no hello leg to drive any more**, which is why every probe
+    /// below is one function call instead of two. A responder's first act was
+    /// its own first frame; by the time `process_authenticate` runs there is
+    /// nothing left of the handshake but this.
+    fn responder() -> Connection {
+        let mut conn = Connection::for_session(kp(1).peer_id(), BINDING, true);
+        conn.set_local_advertisement(FMT, KeyType::Ed25519.label());
+        conn
     }
 
-    impl Authenticate<'_> {
-        fn envelope(&self) -> Envelope {
-            let auth_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+    /// A hand-assembled `authenticate` envelope with every hostile axis exposed
+    /// independently. `sign_with` is the key that actually signs the **proof**;
+    /// `peer_id` and `public_key` are what the declaration *claims*;
+    /// `proof_role`, `proof_binding` and `proof_peer_id` are what the proof
+    /// claims. A conformant probe for step N varies only the field step N reads.
+    struct Authenticate<'a> {
+        peer_id: String,
+        public_key: Vec<u8>,
+        sign_with: &'a IdentityKeypair,
+        /// §4.6 step 1's anti-reflection axis. `Initiator` is correct.
+        proof_role: SessionRole,
+        /// §4.6 step 1's anti-replay axis. `BINDING` is correct.
+        proof_binding: &'a [u8],
+        /// §4.6 step 1's anti-impersonation axis. `None` means *the same value
+        /// the declaration claims*, which is correct.
+        proof_peer_id: Option<String>,
+        corrupt_sig: bool,
+        protocols: Vec<String>,
+        hash_formats: Vec<String>,
+        key_types: Vec<String>,
+        /// The format the `authenticate` entity is authored under. The floor is
+        /// correct (§4.5a item 1b).
+        format: u8,
+    }
+
+    impl<'a> Authenticate<'a> {
+        /// Every axis correct, for the key `remote` holds.
+        fn good(remote: &'a IdentityKeypair) -> Self {
+            Authenticate {
+                peer_id: remote.peer_id().as_str().to_string(),
+                public_key: remote.public_key_bytes(),
+                sign_with: remote,
+                proof_role: SessionRole::Initiator,
+                proof_binding: &BINDING,
+                proof_peer_id: None,
+                corrupt_sig: false,
+                protocols: vec!["entity-core/1.0".to_string()],
+                hash_formats: vec!["ecfv1-sha256".to_string()],
+                key_types: vec!["ed25519".to_string(), "ed448".to_string()],
+                format: FMT,
+            }
+        }
+
+        fn declaration(&self) -> Entity {
+            let mut entries = vec![
                 (
                     entity_ecf::text("key_type"),
                     entity_ecf::text(self.sign_with.key_type().label()),
                 ),
-                (
-                    entity_ecf::text("nonce"),
-                    entity_ecf::Value::Bytes(self.nonce.to_vec()),
-                ),
-                (entity_ecf::text("peer_id"), entity_ecf::text(self.peer_id)),
+                (entity_ecf::text("peer_id"), entity_ecf::text(&self.peer_id)),
                 (
                     entity_ecf::text("public_key"),
                     entity_ecf::Value::Bytes(self.public_key.clone()),
                 ),
-            ]));
-            let auth_entity = Entity::new_with_format(TYPE_AUTHENTICATE, auth_data, FMT).unwrap();
+                (
+                    entity_ecf::text("timestamp"),
+                    entity_ecf::uinteger(hello_timestamp_now()),
+                ),
+            ];
+            if !self.protocols.is_empty() {
+                entries.push((
+                    entity_ecf::text("protocols"),
+                    entity_ecf::Value::Array(self.protocols.iter().map(entity_ecf::text).collect()),
+                ));
+            }
+            if !self.hash_formats.is_empty() {
+                entries.push((
+                    entity_ecf::text("hash_formats"),
+                    entity_ecf::Value::Array(
+                        self.hash_formats.iter().map(entity_ecf::text).collect(),
+                    ),
+                ));
+            }
+            if !self.key_types.is_empty() {
+                entries.push((
+                    entity_ecf::text("key_types"),
+                    entity_ecf::Value::Array(self.key_types.iter().map(entity_ecf::text).collect()),
+                ));
+            }
+            Entity::new_with_format(
+                TYPE_AUTHENTICATE,
+                entity_ecf::to_ecf(&entity_ecf::Value::Map(entries)),
+                self.format,
+            )
+            .unwrap()
+        }
 
-            let mut sig_bytes = self.sign_with.sign(&auth_entity.content_hash.to_bytes());
+        fn envelope(&self) -> Envelope {
+            let auth_entity = self.declaration();
+
+            // The proof — built by hand for the same reason the declaration is:
+            // `session_proof::author` cannot express a reflected role or a
+            // foreign binding, which are two of step 1's three axes.
+            let proof_entity = crate::session_proof::SessionProofData {
+                role: self.proof_role,
+                peer_id: self
+                    .proof_peer_id
+                    .clone()
+                    .unwrap_or_else(|| self.peer_id.clone()),
+                binding: self.proof_binding.to_vec(),
+            }
+            .to_entity()
+            .unwrap();
+
+            // ⛔ **The signature targets the PROOF** (§4.6 step 2). Pre-`.26`
+            // it targeted the declaration; a probe that kept the old target
+            // would fail `find_signature_for` and read as an *absent* signature
+            // — one code for a different fact.
+            let mut sig_bytes = self.sign_with.sign(&proof_entity.content_hash.to_bytes());
             if self.corrupt_sig {
                 sig_bytes[0] ^= 0xFF;
             }
@@ -1427,7 +1748,7 @@ mod connect_error_contract_tests {
                 ),
                 (
                     entity_ecf::text("target"),
-                    entity_ecf::Value::Bytes(auth_entity.content_hash.to_bytes().to_vec()),
+                    entity_ecf::Value::Bytes(proof_entity.content_hash.to_bytes().to_vec()),
                 ),
             ]));
             let sig_entity = Entity::new_with_format(TYPE_SIGNATURE, sig_data, FMT).unwrap();
@@ -1437,35 +1758,17 @@ mod connect_error_contract_tests {
             let mut envelope = Envelope::new(exec);
             envelope.include(auth_entity);
             envelope.include(identity);
+            envelope.include(proof_entity);
             envelope.include(sig_entity);
             envelope
         }
     }
 
-    /// Drive a connection to `AwaitingAuthenticate` with `remote` as the hello
-    /// identity, then run `auth` through step 0-3. Returns the wire pair.
-    fn pair_for(
-        remote: &IdentityKeypair,
-        build: impl Fn(&Connection) -> Envelope,
-    ) -> (u32, String) {
-        let mut conn = Connection::new(kp(1).peer_id());
-        let hello = HelloData {
-            skew_ms: None,
-            peer_id: remote.peer_id().as_str().to_string(),
-            nonce: vec![42u8; 32],
-            protocols: vec!["entity-core/1.0".to_string()],
-            hash_formats: vec![],
-            key_types: vec![remote.key_type().label().to_string()],
-            timestamp: hello_timestamp_now(),
-        };
-        let hello_exec =
-            build_connect_execute("test-hello", "hello", &hello.to_entity().unwrap()).unwrap();
-        conn.process_hello(&Envelope::new(hello_exec))
-            .expect("hello leg must succeed — the probe measures the authenticate leg");
-
-        let envelope = build(&conn);
-        let err = conn
-            .process_authenticate(&envelope)
+    /// Drive one `authenticate` against a fresh responder and return the wire
+    /// `(status, code)` pair.
+    fn pair_for(envelope: &Envelope) -> (u32, String) {
+        let err = responder()
+            .process_authenticate(envelope)
             .expect_err("this input must be refused");
         (
             err.wire_status_code(),
@@ -1473,167 +1776,161 @@ mod connect_error_contract_tests {
         )
     }
 
-    /// §4.7 row 7 — an authenticate whose signature does not verify.
+    /// §4.7's proof-signature row — an `authenticate` whose proof signature does
+    /// not verify.
     ///
-    /// This is core-go's `connect_authenticate_bad_signature` input exactly:
-    /// a well-formed authenticate over the correct nonce whose signature bytes
-    /// are corrupted, so the responder REACHES step 2 and fails it rather than
+    /// A well-formed proof over the right `h` whose signature bytes are
+    /// corrupted, so the responder REACHES step 2 and fails it rather than
     /// short-circuiting on an absent signature.
     ///
     /// Mutation: restoring `ProtocolError::InvalidSignature` here yields
     /// `(403, "invalid_signature")` — the pre-v7.61 spelling at the
-    /// *authorization* status. Both halves of the pair are wrong and the test
-    /// fails on both.
+    /// *authorization* status. Both halves of the pair are wrong.
     #[test]
-    fn invalid_authenticate_signature_is_401_authentication_failed() {
+    fn invalid_proof_signature_is_401_authentication_failed() {
         let remote = kp(2);
-        let (status, code) = pair_for(&remote, |conn| {
-            Authenticate {
-                peer_id: remote.peer_id().as_str(),
-                public_key: remote.public_key_bytes(),
-                nonce: &conn.local_nonce,
-                sign_with: &remote,
-                corrupt_sig: true,
-            }
-            .envelope()
-        });
+        let mut a = Authenticate::good(&remote);
+        a.corrupt_sig = true;
         assert_eq!(
-            (status, code.as_str()),
-            (401, "authentication_failed"),
-            "§4.7 row 7: an invalid authenticate signature is a §4.6 step-2 \
-             proof-of-possession failure — 401, and `invalid_signature` is the \
+            pair_for(&a.envelope()),
+            (401, "authentication_failed".to_string()),
+            "§4.7's *Session binding, or absent or invalid proof signature* row: a §4.6 \
+             step-2 proof-of-possession failure is 401, and `invalid_signature` is the \
              superseded pre-v7.61 spelling"
         );
     }
 
-    /// §4.7 row 7, the absent-signature half. §4.6 step 2: "An **absent**
-    /// signature and an **invalid** signature MUST both be rejected with status
-    /// 401 `authentication_failed`" — one code for two inputs, deliberately.
+    /// The absent-signature half. §4.6 step 2: *"An **absent** signature and an
+    /// **invalid** one are both **401 `authentication_failed`**"* — one code for
+    /// two inputs, deliberately.
     ///
     /// Mutation: restoring `ProtocolError::MissingSignature` yields
-    /// `(403, "missing_signature")`, which is a code §4.7 does not list at a
-    /// status §4.6 forbids.
+    /// `(403, "missing_signature")`, a code §4.7 does not list at a status §4.6
+    /// forbids.
     #[test]
-    fn absent_authenticate_signature_is_401_authentication_failed() {
+    fn absent_proof_signature_is_401_authentication_failed() {
         let remote = kp(2);
-        let (status, code) = pair_for(&remote, |conn| {
-            let full = Authenticate {
-                peer_id: remote.peer_id().as_str(),
-                public_key: remote.public_key_bytes(),
-                nonce: &conn.local_nonce,
-                sign_with: &remote,
-                corrupt_sig: false,
+        let full = Authenticate::good(&remote).envelope();
+        // The same envelope minus the signature entity — the ONLY difference
+        // from the passing handshake.
+        let mut stripped = Envelope::new(full.root.clone());
+        for (_, e) in full.included.iter() {
+            if e.entity_type != TYPE_SIGNATURE {
+                stripped.include(e.clone());
             }
-            .envelope();
-            // Same envelope minus the signature entity — the ONLY difference
-            // from the passing handshake.
-            let mut stripped = Envelope::new(full.root.clone());
-            for (_, e) in full.included.iter() {
-                if e.entity_type != TYPE_SIGNATURE {
-                    stripped.include(e.clone());
-                }
-            }
-            stripped
-        });
-        assert_eq!((status, code.as_str()), (401, "authentication_failed"));
+        }
+        assert_eq!(
+            pair_for(&stripped),
+            (401, "authentication_failed".to_string())
+        );
     }
 
-    /// §4.7 row 8 — `peer_id` not derived from `public_key`, isolated.
+    /// ⛔ **The absent-PROOF half, which is a third input and had no row until
+    /// `.26`.** §4.6 step 2 names an absent signature; an envelope with a valid
+    /// signature over *nothing the responder can find* is the shape a peer that
+    /// kept signing the declaration produces, and it must land on the same code
+    /// rather than on a `MissingEntity`-flavoured 403.
+    #[test]
+    fn an_authenticate_with_no_proof_at_all_is_401_authentication_failed() {
+        let remote = kp(2);
+        let full = Authenticate::good(&remote).envelope();
+        let mut stripped = Envelope::new(full.root.clone());
+        for (_, e) in full.included.iter() {
+            if e.entity_type != crate::session_proof::TYPE_SESSION_PROOF {
+                stripped.include(e.clone());
+            }
+        }
+        assert_eq!(
+            pair_for(&stripped),
+            (401, "authentication_failed".to_string()),
+            "an `authenticate` carrying no session-proof proves nothing; §4.6 gives the \
+             absent case the same code as the invalid one"
+        );
+    }
+
+    /// ⭐ **§4.6 step 1's three axes, each driven ALONE with the other two
+    /// correct** — and this is the test the nonce never had.
     ///
-    /// **This is the input core-go's row-8 probe should carry and does not.**
+    /// ⛔ **Each field has one job and a verifier that drops one passes every
+    /// vector for the two it kept** (§4.6): `role` defeats reflection,
+    /// `binding` defeats replay onto another session, `peer_id` defeats a claim
+    /// by another key. So three rows, not one, and each one is the *only*
+    /// defect in its envelope.
+    ///
+    /// Mutation: deleting any single comparison inside `session_proof::verify`
+    /// reddens exactly one row here and leaves the other two green — which is
+    /// the property that makes this a step-1 suite rather than a step-1 test.
+    #[test]
+    fn each_session_proof_axis_refuses_alone() {
+        let remote = kp(2);
+        let other = kp(8);
+
+        // (a) REFLECTION — the responder's own proof, replayed back at it. An
+        // active party that completes each half of §4.0's `NN` handshake itself
+        // holds a valid proof from each end; `role` is the whole defence.
+        let mut a = Authenticate::good(&remote);
+        a.proof_role = SessionRole::Responder;
+        assert_eq!(
+            pair_for(&a.envelope()),
+            (401, "authentication_failed".to_string()),
+            "§4.6 step 1: a proof whose `role` is the counterpart's is a REFLECTED proof"
+        );
+
+        // (b) REPLAY onto another session — a proof over a different `h`, with
+        // a perfectly valid signature over it.
+        let mut a = Authenticate::good(&remote);
+        a.proof_binding = &OTHER_BINDING;
+        assert_eq!(
+            pair_for(&a.envelope()),
+            (401, "authentication_failed".to_string()),
+            "§4.6 step 1: `binding` is compared against THIS peer's own `h`, never \
+             against a value read from the frame — `h` is not a secret, so a binding \
+             taken from anywhere else is a value the sender chose"
+        );
+
+        // (c) A CLAIM BY ANOTHER KEY — the proof names a different peer than
+        // the declaration does, and is signed by the key that declaration
+        // presents. Without `peer_id` in the proof, a proof minted for one
+        // identity would authenticate another.
+        let mut a = Authenticate::good(&remote);
+        a.proof_peer_id = Some(other.peer_id().as_str().to_string());
+        assert_eq!(
+            pair_for(&a.envelope()),
+            (401, "authentication_failed".to_string()),
+            "§4.6 step 1: the proof's `peer_id` MUST be `authenticate.peer_id`"
+        );
+    }
+
+    /// §4.7's `identity_mismatch` row — `peer_id` not derived from
+    /// `public_key`, isolated.
+    ///
     /// The signature is made by the key whose `public_key` is presented, so
-    /// step 2 PASSES on its own terms (`verify(public_key, hash, sig)` holds)
-    /// and the only thing left to reject is the identity binding. That makes
-    /// this row a step-3 discriminator under every reading of §4.6's ordering —
-    /// which is what a conformance row for step 3 has to be.
+    /// step 2 PASSES on its own terms and the only thing left to reject is the
+    /// identity binding. That makes this row a step-3 discriminator under every
+    /// reading of §4.6's ordering — which is what a conformance row for step 3
+    /// has to be.
     ///
     /// Mutation: deleting the `verify_public_key_bytes` guard establishes the
     /// connection under a peer_id whose key the caller never proved, and this
     /// row goes red on the `expect_err`.
     #[test]
     fn peer_id_not_derived_from_public_key_is_401_identity_mismatch() {
-        let claimed = kp(2); // the identity presented in hello + authenticate
+        let claimed = kp(2); // the identity the declaration presents
         let actual = kp(3); // the key actually held and actually signing
-        let (status, code) = pair_for(&claimed, |conn| {
-            Authenticate {
-                peer_id: claimed.peer_id().as_str(),
-                public_key: actual.public_key_bytes(),
-                nonce: &conn.local_nonce,
-                // Signs with `actual`, whose public_key is the one presented —
-                // so step 2 is satisfied and step 3 is the sole ground.
-                sign_with: &actual,
-                corrupt_sig: false,
-            }
-            .envelope()
-        });
+        let claimed_pid = claimed.peer_id().as_str().to_string();
+        let mut a = Authenticate::good(&actual);
+        a.peer_id = claimed_pid.clone();
+        a.public_key = actual.public_key_bytes();
+        // The proof names what the declaration names, so step 1 passes and
+        // step 3 is the sole ground.
+        a.proof_peer_id = Some(claimed_pid);
         assert_eq!(
-            (status, code.as_str()),
-            (401, "identity_mismatch"),
-            "§4.6 step 3: possession of the presented key is proven, but that \
-             key does not derive the claimed peer_id — grants resolve by \
-             peer_id, so this is the check that stops a caller acting under \
-             another peer's identity"
+            pair_for(&a.envelope()),
+            (401, "identity_mismatch".to_string()),
+            "§4.6 step 3: possession of the presented key is proven, but that key does \
+             not derive the claimed peer_id — grants resolve by peer_id, so this is the \
+             check that stops a caller acting under another peer's identity"
         );
-    }
-
-    /// §4.7 row 8, second half — §4.6's "The responder MUST **also** verify
-    /// `authenticate.peer_id == hello.peer_id` for the same connection."
-    ///
-    /// A fully self-consistent authenticate (peer_id derives from public_key,
-    /// signature verifies) that names a DIFFERENT peer than the hello did.
-    /// Every per-entity check passes; only the cross-frame binding fails. This
-    /// check did not exist before this commit — the handshake could change its
-    /// claimed identity between hello and authenticate.
-    ///
-    /// Mutation: deleting the hello/authenticate comparison makes this the
-    /// only red row, and it establishes the connection under `switched`.
-    #[test]
-    fn authenticate_peer_id_disagreeing_with_hello_is_401_identity_mismatch() {
-        let hello_identity = kp(2);
-        let switched = kp(4); // internally consistent, but not who said hello
-        let (status, code) = pair_for(&hello_identity, |conn| {
-            Authenticate {
-                peer_id: switched.peer_id().as_str(),
-                public_key: switched.public_key_bytes(),
-                nonce: &conn.local_nonce,
-                sign_with: &switched,
-                corrupt_sig: false,
-            }
-            .envelope()
-        });
-        assert_eq!(
-            (status, code.as_str()),
-            (401, "identity_mismatch"),
-            "§4.6: the connection's claimed identity does not change \
-             mid-handshake"
-        );
-    }
-
-    /// §4.7 row 6 — a nonce that does not echo the one this connection issued.
-    ///
-    /// Not routed to us (go's wire row 6 covers only the *pre-hello* case, which
-    /// FM-1 already landed), but §4.6's status sentence names three failures —
-    /// "nonce mismatch, absent/invalid signature, identity mismatch" — so the
-    /// boundary is all three, not the two that were measured.
-    ///
-    /// Mutation: restoring `ProtocolError::ConnectionError` yields
-    /// `(400, "authentication_failed")`: a wrong status AND the wrong one of
-    /// the two 401 codes.
-    #[test]
-    fn wrong_authenticate_nonce_is_401_invalid_nonce() {
-        let remote = kp(2);
-        let (status, code) = pair_for(&remote, |_conn| {
-            Authenticate {
-                peer_id: remote.peer_id().as_str(),
-                public_key: remote.public_key_bytes(),
-                // A well-formed 32-byte nonce that is simply not ours.
-                nonce: &[7u8; 32],
-                sign_with: &remote,
-                corrupt_sig: false,
-            }
-            .envelope()
-        });
-        assert_eq!((status, code.as_str()), (401, "invalid_nonce"));
     }
 
     /// The step-2 / step-3 ORDERING pin, and the reason it is written down.
@@ -1641,235 +1938,367 @@ mod connect_error_contract_tests {
     /// core-go's `connect_authenticate_identity_mismatch` builds its probe by
     /// signing with the key whose `peer_id` is claimed while presenting a
     /// DIFFERENT key's `public_key`. Under §4.6's numbered order that input
-    /// fails **step 2** — `verify(authenticate.public_key, hash, sig)` is false,
-    /// because the signature was made by another key — and never reaches step 3.
-    /// core-go answers `identity_mismatch` because its implementation runs the
-    /// identity binding *before* the nonce and signature checks.
+    /// fails **step 2** — `verify(authenticate.public_key, hash, sig)` is false
+    /// — and never reaches step 3. core-go answers `identity_mismatch` because
+    /// its implementation runs the identity binding first.
     ///
     /// So the probe discriminates check ORDER, not the presence of step 3, and
-    /// §4.6 pins order only for "step 0 before step 3". Both seats implement
+    /// §4.6 pins order only for *"step 0 before step 3"*. Both seats implement
     /// three real checks; they disagree about which fires first. Routed as a
-    /// spec question rather than converged on — see
-    /// `docs/SPEC-AMBIGUITIES.md` (2026-09-01, §4.6 step ordering).
+    /// spec question rather than converged on — `docs/SPEC-AMBIGUITIES.md`.
     ///
-    /// This row exists so the reading is deliberate and one edit flips it: if
-    /// arch rules that step 3 precedes step 2, this assertion — and only this
-    /// assertion — changes to `identity_mismatch`.
+    /// This row exists so the reading is deliberate and one edit flips it.
     #[test]
     fn authenticate_signing_key_mismatch_is_step_2() {
         let claimed = kp(2);
         let other = kp(3);
-        let (status, code) = pair_for(&claimed, |conn| {
-            Authenticate {
-                peer_id: claimed.peer_id().as_str(),
-                public_key: other.public_key_bytes(),
-                nonce: &conn.local_nonce,
-                // Signs with the CLAIMED key while presenting the OTHER key —
-                // so the signature cannot verify against `public_key`.
-                sign_with: &claimed,
-                corrupt_sig: false,
-            }
-            .envelope()
-        });
+        let mut a = Authenticate::good(&claimed);
+        // Signs with the CLAIMED key while presenting the OTHER key — so the
+        // signature cannot verify against `public_key`.
+        a.public_key = other.public_key_bytes();
         assert_eq!(
-            (status, code.as_str()),
-            (401, "authentication_failed"),
-            "§4.6 runs step 2 (verify against authenticate.public_key) before \
-             step 3; this input fails step 2. The status is 401 under BOTH \
-             readings — only the code is at stake."
+            pair_for(&a.envelope()),
+            (401, "authentication_failed".to_string()),
+            "§4.6 runs step 2 (verify against authenticate.public_key) before step 3; \
+             this input fails step 2. The status is 401 under BOTH readings — only the \
+             code is at stake."
         );
     }
 
-    /// The control for the whole suite: the well-formed handshake still
-    /// establishes. Four new rejection paths landed in one function, and a
-    /// guard that refuses everything would make every row above pass.
+    /// The control for the whole suite: the well-formed `authenticate` still
+    /// establishes. A guard that refuses everything would make every row above
+    /// pass.
     #[test]
     fn a_well_formed_authenticate_still_establishes() {
         let remote = kp(2);
-        let mut conn = Connection::new(kp(1).peer_id());
-        let hello = HelloData {
-            skew_ms: None,
-            peer_id: remote.peer_id().as_str().to_string(),
-            nonce: vec![42u8; 32],
-            protocols: vec!["entity-core/1.0".to_string()],
-            hash_formats: vec![],
-            key_types: vec![remote.key_type().label().to_string()],
-            timestamp: hello_timestamp_now(),
-        };
-        let hello_exec =
-            build_connect_execute("test-hello", "hello", &hello.to_entity().unwrap()).unwrap();
-        conn.process_hello(&Envelope::new(hello_exec)).unwrap();
-
-        let auth = Authenticate {
-            peer_id: remote.peer_id().as_str(),
-            public_key: remote.public_key_bytes(),
-            nonce: &conn.local_nonce,
-            sign_with: &remote,
-            corrupt_sig: false,
-        }
-        .envelope();
+        let mut conn = responder();
         let (pid, _) = conn
-            .process_authenticate(&auth)
-            .expect("a valid authenticate must still establish the connection");
+            .process_authenticate(&Authenticate::good(&remote).envelope())
+            .expect("a valid authenticate must establish the connection");
         assert_eq!(pid, remote.peer_id());
         assert!(conn.is_established());
+        assert_eq!(
+            conn.remote_identity_hash,
+            Some(remote.peer_entity().unwrap().content_hash),
+            "§1.8 / §4.5a item 4: the grantee reference is the AUTHORED identity hash \
+             read off the verified signature, never re-derived locally"
+        );
     }
 
-    /// §4.5 / §4.7 row 1 (FM-2) — the `protocols` intersection MUST be
-    /// non-empty, and the three ways of getting that wrong are separated.
-    ///
-    /// The gap this closes: `process_hello` parsed `hello.protocols` and
-    /// checked nothing, so a peer speaking only `entity-core/99.0` completed
-    /// the handshake and failed at its first EXECUTE as something else. Arch
-    /// ruled it a live gap in all three trees on 2026-09-01 and noted the row
-    /// needs **no spec change** — §4.5's table already says
-    /// *"Intersection, must be non-empty"*.
-    ///
-    /// **Three rows, because "reject a disjoint set" has three near-misses and
-    /// only the first is what a one-row test measures:**
-    ///
-    /// - *disjoint* is the defect row. Mutation: delete the guard → `(0, "")`,
-    ///   the handshake proceeds.
-    /// - *overlapping* is the row that separates an **intersection** from an
-    ///   equality or a first-entry compare. A peer written as
-    ///   `initiator == responder` or `initiator[0] == responder[0]` passes the
-    ///   disjoint row and fails here — and it would refuse every future peer
-    ///   that advertises a superset, which is the shape §4.5 exists to permit.
-    /// - *omitted* is FM-2e, and it is the row that changed sides. `protocols`
-    ///   is the one negotiated field with **no default** (§4.5's table leaves
-    ///   that column `—` where `hash_formats` and `key_types` have one). We
-    ///   read that as "absence is not a claim to contradict" and accepted it;
-    ///   0.8.2.4 ruled the opposite — with no default there is no floor to fall
-    ///   back to, so absence is *malformed* rather than *unconstrained*. The row
-    ///   still discriminates, just between two codes instead of between accept
-    ///   and reject, which is the sharper test: `invalid_request` for a caller
-    ///   that named nothing, `incompatible_protocol` only for one that named a
-    ///   version we do not speak.
+    /// ⛔ **`build_authenticate_envelope` produces something this responder
+    /// accepts — the round-trip control, and it is not redundant with the row
+    /// above.** The hand-built fixture is what makes the hostile axes
+    /// expressible; it is also a second encoder, and a second encoder that
+    /// agrees with the decoder proves only that the two agree. This row drives
+    /// the **shipping** builder, which is the one a go or py responder reads.
     #[test]
-    fn hello_protocols_intersection_is_enforced_and_the_empty_set_is_malformed() {
-        fn outcome(offered: &[&str]) -> Result<HelloData, (u32, String)> {
-            let remote = kp(2);
-            let mut conn = Connection::new(kp(1).peer_id());
-            let hello = HelloData {
-                skew_ms: None,
-                peer_id: remote.peer_id().as_str().to_string(),
-                nonce: vec![42u8; 32],
-                protocols: offered.iter().map(|s| s.to_string()).collect(),
-                hash_formats: vec![],
-                key_types: vec![remote.key_type().label().to_string()],
-                timestamp: hello_timestamp_now(),
-            };
-            let exec =
-                build_connect_execute("row1-hello", "hello", &hello.to_entity().unwrap()).unwrap();
-            conn.process_hello(&Envelope::new(exec))
-                .map(|(response, _)| response)
-                .map_err(|e| {
-                    (
-                        e.wire_status_code(),
-                        e.wire_error_code().unwrap_or("<no registry code>").into(),
-                    )
-                })
-        }
+    fn the_shipping_builder_produces_an_acceptable_authenticate() {
+        let remote = kp(9);
+        let mut conn = responder();
+        let env = build_authenticate_envelope(
+            &remote,
+            &BINDING,
+            &default_advertised_protocols(),
+            &default_advertised_hash_formats(FMT),
+            &default_advertised_key_types(),
+        )
+        .expect("build");
+        let (pid, _) = conn
+            .process_authenticate(&env)
+            .expect("the authenticate this peer SENDS must be one it would accept");
+        assert_eq!(pid, remote.peer_id());
 
+        // And it is authored at the floor, whatever the home format (§4.5a item
+        // 1b) — the `0.8.3.24` shape, measured rather than assumed.
+        let params = crate::decode_execute_fields(&env.root.data).unwrap();
+        let _ = params;
+        let auth = env
+            .included
+            .values()
+            .find(|e| e.entity_type == TYPE_AUTHENTICATE)
+            .unwrap();
         assert_eq!(
-            outcome(&["entity-core/99.0"]).err(),
-            Some((400, "incompatible_protocol".to_string())),
-            "§4.5: the intersection is empty, so the responder speaks no version \
-             this initiator does. §4.4 requires it to say so with a coded \
-             response — 'The initiator does not need to infer negotiation \
-             failure from silence'"
+            auth.content_hash.format_code(),
+            entity_hash::HASH_ALGORITHM_SHA256,
+            "§4.5a item 1b: `authenticate` is authored at the floor"
+        );
+    }
+
+    /// ⛔ **The two retired codes are unreachable from this surface `[MUST]`
+    /// (§4.7 *Retired*, 0.8.3.26).** *"Implementations MUST NOT emit either."*
+    ///
+    /// ⚠ **This row is cheap and it is the one a reader will doubt, so it is
+    /// written as a sweep rather than as two assertions.** Every hostile axis
+    /// this module can express is driven, and none of them may produce
+    /// `invalid_nonce` or `connection_sequence_error`. A targeted
+    /// `assert_ne!(code, "invalid_nonce")` on one input would pass on a tree
+    /// that still emitted it from any of the other eleven.
+    ///
+    /// The structural half is elsewhere and is stronger: `ProtocolError` has no
+    /// variant for either code, and
+    /// `core/handler/tests/status_code_vocabulary.rs` freezes the set of
+    /// spellings this tree emits.
+    #[test]
+    fn no_refusal_on_this_surface_emits_a_retired_code() {
+        let remote = kp(2);
+        let other = kp(8);
+        let other_pid = other.peer_id();
+        let probes: Vec<(&str, Envelope)> = {
+            let mut v = Vec::new();
+            let mut a = Authenticate::good(&remote);
+            a.corrupt_sig = true;
+            v.push(("corrupt proof signature", a.envelope()));
+            let mut a = Authenticate::good(&remote);
+            a.proof_role = SessionRole::Responder;
+            v.push(("reflected proof", a.envelope()));
+            let mut a = Authenticate::good(&remote);
+            a.proof_binding = &OTHER_BINDING;
+            v.push(("proof from another session", a.envelope()));
+            let mut a = Authenticate::good(&remote);
+            a.proof_peer_id = Some(other_pid.as_str().to_string());
+            v.push(("proof naming another peer", a.envelope()));
+            let mut a = Authenticate::good(&remote);
+            a.protocols = vec![];
+            v.push(("no protocols", a.envelope()));
+            let mut a = Authenticate::good(&remote);
+            a.protocols = vec!["entity-core/99.0".to_string()];
+            v.push(("disjoint protocols", a.envelope()));
+            let mut a = Authenticate::good(&remote);
+            a.hash_formats = vec!["ecfv1-whirlpool".to_string()];
+            v.push(("no shared hash format", a.envelope()));
+            let mut a = Authenticate::good(&remote);
+            a.key_types = vec!["ed448".to_string()];
+            v.push(("accept-set excludes us", a.envelope()));
+            let mut a = Authenticate::good(&remote);
+            a.public_key = other.public_key_bytes();
+            v.push(("signing key mismatch", a.envelope()));
+            let mut a = Authenticate::good(&remote);
+            a.format = entity_hash::HASH_ALGORITHM_SHA384;
+            v.push(("authored above the floor", a.envelope()));
+            v
+        };
+        for (label, env) in &probes {
+            let (status, code) = pair_for(env);
+            assert!(
+                code != "invalid_nonce" && code != "connection_sequence_error",
+                "{label}: §4.7 retires both codes and MUST NOT emit either; got \
+                 ({status}, {code:?})"
+            );
+        }
+        assert_eq!(
+            probes.len(),
+            10,
+            "the sweep covers every axis this module has"
+        );
+    }
+
+    /// §4.5 / §4.6 step 0 — the `protocols` intersection MUST be non-empty, and
+    /// the three ways of getting that wrong are separated.
+    ///
+    /// ⭐ **Moved from `hello` to `authenticate` by `.26`**, and the three rows
+    /// are kept verbatim because the ruling behind each is unchanged:
+    ///
+    /// - *disjoint* is the defect row. Mutation: delete the guard → the
+    ///   handshake proceeds.
+    /// - *overlapping* separates an **intersection** from an equality or a
+    ///   first-entry compare. A peer written as `initiator == responder` passes
+    ///   the disjoint row and fails here — and would refuse every future peer
+    ///   advertising a superset, which is the shape §4.5 exists to permit.
+    /// - *omitted* is FM-2e. `protocols` is the one negotiated field with **no
+    ///   default**, so absence is *malformed* rather than *unconstrained*
+    ///   (0.8.2.4, folding SA-PY-31 against the reading two seats had shipped).
+    #[test]
+    fn authenticate_protocols_intersection_is_enforced_and_the_empty_set_is_malformed() {
+        let remote = kp(2);
+
+        let mut a = Authenticate::good(&remote);
+        a.protocols = vec!["entity-core/99.0".to_string()];
+        assert_eq!(
+            pair_for(&a.envelope()),
+            (400, "incompatible_protocol".to_string()),
+            "§4.5: the intersection is empty, so the responder speaks no version this \
+             initiator does, and §4.4 requires it to say so with a coded response"
         );
 
-        let response = outcome(&["entity-core/99.0", "entity-core/1.0"]).expect(
+        let mut a = Authenticate::good(&remote);
+        a.protocols = vec![
+            "entity-core/99.0".to_string(),
+            "entity-core/1.0".to_string(),
+        ];
+        responder().process_authenticate(&a.envelope()).expect(
             "a NON-EMPTY intersection is compatible — §4.5 negotiates by \
                      intersection, not by set equality and not on the first entry",
         );
 
-        // The echo reads the same field the gate did. A responder that rejects
-        // against one set and advertises another tells the initiator to retry
-        // with a version it will refuse again.
+        let mut a = Authenticate::good(&remote);
+        a.protocols = vec![];
         assert_eq!(
-            response.protocols,
-            default_advertised_protocols(),
-            "the hello response MUST advertise the set the gate is evaluated \
-             against; this row fails if the echo goes back to a hardcoded literal"
-        );
-
-        // FM-2e, and this row asserted the OPPOSITE until 0.8.2.4 folded
-        // SA-PY-31 against the reading two seats had shipped. It is kept as a
-        // discrimination between the two codes rather than rewritten to a bare
-        // `is_err()`: the defect the ruling forecloses is not "the empty set is
-        // accepted", it is "the empty set is answered `incompatible_protocol`",
-        // which is a pair §4.7 assigns to a different input and points the
-        // caller at the wrong remedy. Both mutations are red here — dropping
-        // the guard yields `Ok`, and folding it into `protocols_compatible`
-        // (the one-line "fix") yields `incompatible_protocol`.
-        assert_eq!(
-            outcome(&[]).err(),
-            Some((400, "invalid_request".to_string())),
-            "§4.5 (0.8.2.4): `protocols` is Required with no default, so an \
-             absent or empty list is a malformed hello — `400 invalid_request`, \
-             NOT `incompatible_protocol`, which can only be told to a caller \
-             that named a version"
+            pair_for(&a.envelope()),
+            (400, "invalid_request".to_string()),
+            "§4.5 (0.8.2.4): `protocols` is required with no default, so an absent or \
+             empty list is malformed — `400 invalid_request`, NOT \
+             `incompatible_protocol`, which can only be told to a caller that named a \
+             version"
         );
     }
 }
 
 // ---------------------------------------------------------------------------
-// §4.7 refusal ORDER + the 0.8.3.14 / 0.8.3.16 rows
+// §4.7 refusal ORDER on `authenticate`, and the initiator's own list
 // ---------------------------------------------------------------------------
 
-/// The rows `0.8.3.14` and `0.8.3.16` added to the connect surface, and the
-/// §4.7 **order** `0.8.3.10` made total.
+/// The §4.7 **order** `0.8.3.10` made total, re-pointed at `authenticate` by
+/// `0.8.3.26`, plus the `0.8.3.14` / `0.8.3.16` rows and §4.7's initiator list.
 ///
 /// These are deliberately kept apart from `connect_error_contract_tests` above,
 /// which drives one failure at a time. **The order can only be measured by an
 /// input that fails TWO steps at once** — §4.7 says so itself: *"A conformance
 /// check asserting a negotiation row — rather than this order — MUST present a
-/// hello that fails that dimension only … a check of the order presents the
-/// doubly-failing input deliberately."* Every probe below is doubly-failing on
-/// purpose, and each one was ANSWERED DIFFERENTLY by this tree before 0.8.3.10.
+/// declaration that fails that dimension only."* Every probe below is
+/// doubly-failing on purpose.
 #[cfg(test)]
 mod connect_refusal_order_tests {
     use super::*;
+    use crate::session_proof::SessionRole;
     use entity_crypto::Keypair;
 
     const FLOOR: u8 = entity_hash::HASH_ALGORITHM_SHA256;
+    const BINDING: [u8; 32] = [0x5au8; 32];
 
     fn kp(seed: u8) -> IdentityKeypair {
         IdentityKeypair::Ed25519(Keypair::from_seed([seed; 32]))
     }
 
-    /// A responder whose hello leg is about to be driven.
     fn responder() -> Connection {
-        let mut conn = Connection::new(kp(1).peer_id());
+        let mut conn = Connection::for_session(kp(1).peer_id(), BINDING, true);
         conn.set_local_advertisement(FLOOR, KeyType::Ed25519.label());
         conn
     }
 
-    /// Drive one hello and return the wire `(status, code)` pair, or `Ok(())`
-    /// when the hello is accepted.
-    fn hello_pair(
-        conn: &mut Connection,
-        hello: &HelloData,
+    /// An `authenticate` declaration built from raw map entries, so a probe can
+    /// author the shapes the shipping builder deliberately cannot — an absent
+    /// `timestamp`, a wrongly-typed one, an unrecognised `peer_id`.
+    ///
+    /// ⚠ **A test that can only build conformant input cannot measure a
+    /// required-member check.** That is precisely how `hello.timestamp` went
+    /// missing: every rust test drove `HelloData`, whose `Option` made the
+    /// omission representable and invisible at once.
+    struct RawAuth {
+        peer_id: String,
+        public_key: Vec<u8>,
+        key_type: String,
+        protocols: Option<entity_ecf::Value>,
+        timestamp: Option<entity_ecf::Value>,
+        hash_formats: Option<entity_ecf::Value>,
+        key_types: Option<entity_ecf::Value>,
         format: u8,
-    ) -> Result<(), (u32, String)> {
-        let entity = {
-            let built = hello.to_entity().unwrap();
-            // Re-author at `format` so the floor rule is drivable: `to_entity`
-            // emits the floor, which is the conformant shape.
-            //
-            // ⚠ That sentence used to read *"always emits the floor"* and was
-            // true only by coincidence — `to_entity` called `Entity::new`,
-            // which reads the process HOME format, so it emitted the floor
-            // exactly as long as the home happened to be the floor. It is now
-            // true by construction (`0.8.3.24`; see `HelloData::to_entity`),
-            // and the re-author here is what makes the non-floor arm reachable
-            // at all.
-            Entity::new_with_format(built.entity_type.as_str(), built.data, format).unwrap()
-        };
-        let exec = build_connect_execute("order-probe", "hello", &entity).unwrap();
-        conn.process_hello(&Envelope::new(exec))
+    }
+
+    impl RawAuth {
+        fn good(remote: &IdentityKeypair) -> Self {
+            RawAuth {
+                peer_id: remote.peer_id().as_str().to_string(),
+                public_key: remote.public_key_bytes(),
+                key_type: remote.key_type().label().to_string(),
+                protocols: Some(entity_ecf::Value::Array(vec![entity_ecf::text(
+                    "entity-core/1.0",
+                )])),
+                timestamp: Some(entity_ecf::uinteger(hello_timestamp_now())),
+                hash_formats: Some(entity_ecf::Value::Array(vec![entity_ecf::text(
+                    "ecfv1-sha256",
+                )])),
+                key_types: Some(entity_ecf::Value::Array(vec![
+                    entity_ecf::text("ed25519"),
+                    entity_ecf::text(remote.key_type().label()),
+                ])),
+                format: FLOOR,
+            }
+        }
+
+        /// Signed by `signer`'s key over the proof, with the proof naming
+        /// `self.peer_id`.
+        fn envelope(&self, signer: &IdentityKeypair) -> Envelope {
+            let mut entries = vec![
+                (
+                    entity_ecf::text("key_type"),
+                    entity_ecf::text(&self.key_type),
+                ),
+                (entity_ecf::text("peer_id"), entity_ecf::text(&self.peer_id)),
+                (
+                    entity_ecf::text("public_key"),
+                    entity_ecf::Value::Bytes(self.public_key.clone()),
+                ),
+            ];
+            for (k, v) in [
+                ("protocols", &self.protocols),
+                ("timestamp", &self.timestamp),
+                ("hash_formats", &self.hash_formats),
+                ("key_types", &self.key_types),
+            ] {
+                if let Some(v) = v {
+                    entries.push((entity_ecf::text(k), v.clone()));
+                }
+            }
+            let auth_entity = Entity::new_with_format(
+                TYPE_AUTHENTICATE,
+                entity_ecf::to_ecf(&entity_ecf::Value::Map(entries)),
+                self.format,
+            )
+            .unwrap();
+
+            let proof = crate::session_proof::SessionProofData {
+                role: SessionRole::Initiator,
+                peer_id: self.peer_id.clone(),
+                binding: BINDING.to_vec(),
+            }
+            .to_entity()
+            .unwrap();
+            let identity = signer.peer_entity().unwrap();
+            let sig = entity_types::SignatureData {
+                target: proof.content_hash,
+                signer: identity.content_hash,
+                algorithm: signer.key_type().label().to_string(),
+                signature: signer.sign(&proof.content_hash.to_bytes()),
+            };
+            let sig_entity = Entity::new_with_format(
+                entity_entity::TYPE_SIGNATURE,
+                entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                    (
+                        entity_ecf::text("algorithm"),
+                        entity_ecf::text(&sig.algorithm),
+                    ),
+                    (
+                        entity_ecf::text("signature"),
+                        entity_ecf::Value::Bytes(sig.signature.clone()),
+                    ),
+                    (
+                        entity_ecf::text("signer"),
+                        entity_ecf::Value::Bytes(sig.signer.to_bytes().to_vec()),
+                    ),
+                    (
+                        entity_ecf::text("target"),
+                        entity_ecf::Value::Bytes(sig.target.to_bytes().to_vec()),
+                    ),
+                ])),
+                FLOOR,
+            )
+            .unwrap();
+
+            let exec = build_connect_execute("order-probe", "authenticate", &auth_entity).unwrap();
+            let mut env = Envelope::new(exec);
+            env.include(auth_entity);
+            env.include(identity);
+            env.include(proof);
+            env.include(sig_entity);
+            env
+        }
+    }
+
+    /// Drive one `authenticate` and return the wire `(status, code)` pair, or
+    /// `Ok(())` when it is accepted.
+    fn auth_pair(raw: &RawAuth, signer: &IdentityKeypair) -> Result<(), (u32, String)> {
+        responder()
+            .process_authenticate(&raw.envelope(signer))
             .map(|_| ())
             .map_err(|e| {
                 (
@@ -1879,255 +2308,559 @@ mod connect_refusal_order_tests {
             })
     }
 
-    /// A hello that is acceptable in every dimension, which each probe then
-    /// breaks along exactly the axes it is measuring.
-    fn good_hello(remote: &IdentityKeypair) -> HelloData {
-        HelloData {
-            skew_ms: None,
-            peer_id: remote.peer_id().as_str().to_string(),
-            nonce: vec![9u8; 32],
-            protocols: vec!["entity-core/1.0".to_string()],
-            hash_formats: vec!["ecfv1-sha256".to_string()],
-            key_types: vec!["ed25519".to_string(), remote.key_type().label().to_string()],
-            timestamp: hello_timestamp_now(),
-        }
-    }
-
-    /// §4.7 refusal order, steps 5 → 6 → 7 `[MUST]` (0.8.3.5; ordered 0.8.3.10).
+    /// §4.7 refusal order, steps 4 → 5 → 6 → 7 `[MUST]` (0.8.3.5; ordered
+    /// 0.8.3.10; re-pointed at `authenticate` by 0.8.3.26).
     ///
-    /// ⚠ **This tree answered step 7 FIRST, and every row here was wrong.** The
-    /// `peer_id` key-type gate ran ahead of `protocols`, so a hello failing both
-    /// its protocol version and its key type was answered `unsupported_key_type`
-    /// — telling a caller to change its key when the two peers share no protocol
-    /// version at all, and diverging from a responder that evaluates in the
-    /// table's order. §4.7's own words for why the order exists: *"Leaving them
-    /// free lets one conformant responder answer `incompatible_hash_format` and
-    /// another `unsupported_key_type` to the same hello — the cross-peer
-    /// divergence §4.6's step order is pinned to prevent, in a table clients key
-    /// off."*
+    /// ⚠ **This tree answered step 7 FIRST once, and every row here was
+    /// wrong.** §4.7's own words for why the order exists: two conformant
+    /// responders must never answer `incompatible_hash_format` and
+    /// `unsupported_key_type` to the same doubly-failing input, *"in a table
+    /// clients key off"*.
     #[test]
-    fn hello_refusals_follow_the_4_7_order() {
+    fn authenticate_refusals_follow_the_4_7_order() {
         let remote = kp(2);
 
         // 5 before 6: no shared protocol AND no shared hash format.
-        let mut h = good_hello(&remote);
-        h.protocols = vec!["entity-core/99.0".to_string()];
-        h.hash_formats = vec!["ecfv1-whirlpool".to_string()];
+        let mut r = RawAuth::good(&remote);
+        r.protocols = Some(entity_ecf::Value::Array(vec![entity_ecf::text(
+            "entity-core/99.0",
+        )]));
+        r.hash_formats = Some(entity_ecf::Value::Array(vec![entity_ecf::text(
+            "ecfv1-whirlpool",
+        )]));
         assert_eq!(
-            hello_pair(&mut responder(), &h, FLOOR).unwrap_err(),
+            auth_pair(&r, &remote).unwrap_err(),
             (400, "incompatible_protocol".to_string()),
-            "step 5 precedes step 6: every other hello field is DEFINED by the \
+            "step 5 precedes step 6: every other declared field is DEFINED by the \
              protocol version, so it is evaluated only once a version is shared"
         );
 
         // 5 before 7: no shared protocol AND an accept-set that excludes us.
-        let mut h = good_hello(&remote);
-        h.protocols = vec!["entity-core/99.0".to_string()];
-        h.key_types = vec!["ed448".to_string()];
+        let mut r = RawAuth::good(&remote);
+        r.protocols = Some(entity_ecf::Value::Array(vec![entity_ecf::text(
+            "entity-core/99.0",
+        )]));
+        r.key_types = Some(entity_ecf::Value::Array(vec![entity_ecf::text("ed448")]));
         assert_eq!(
-            hello_pair(&mut responder(), &h, FLOOR).unwrap_err(),
+            auth_pair(&r, &remote).unwrap_err(),
             (400, "incompatible_protocol".to_string()),
             "step 5 precedes step 7 (the accept-set half)"
-        );
-
-        // ⛔ **5 before 7, the half that actually measures the reorder.** The
-        // probe above fails step 7 at the ACCEPT-SET, which already ran below
-        // `protocols` before 0.8.3.10 — so it passed under the wrong order too.
-        // The gate that ran FIRST was the one on the key type the `peer_id`
-        // ENCODES, so that is the axis a doubly-failing input has to break: a
-        // `peer_id` whose `key_type` byte this peer does not implement, in a
-        // hello that also shares no protocol version. Old order →
-        // `unsupported_key_type`; new order → `incompatible_protocol`.
-        let digest = remote.peer_id().decode().unwrap().digest;
-        let unknown_kt = entity_crypto::synthesize_peer_id_for_fixture(0x7F, 0x00, &digest);
-        let mut h = good_hello(&remote);
-        h.peer_id = unknown_kt.as_str().to_string();
-        h.protocols = vec!["entity-core/99.0".to_string()];
-        assert_eq!(
-            hello_pair(&mut responder(), &h, FLOOR).unwrap_err(),
-            (400, "incompatible_protocol".to_string()),
-            "step 5 precedes step 7: the `peer_id`'s own key type is a field \
-             DEFINED by the protocol version, so it is not evaluated until a \
-             version is shared. This is the exact pair that was \
-             `unsupported_key_type` before the reorder"
-        );
-
-        // And the same input WITHOUT the protocol failure still reaches step 7,
-        // so the reorder did not simply delete the gate.
-        let mut h = good_hello(&remote);
-        h.peer_id = unknown_kt.as_str().to_string();
-        assert_eq!(
-            hello_pair(&mut responder(), &h, FLOOR).unwrap_err(),
-            (400, "unsupported_key_type".to_string()),
-            "control: with a shared protocol version, the key type the `peer_id` \
-             encodes is still refused — at step 7, where it belongs"
         );
 
         // 6 before 7: no shared hash format AND an accept-set that excludes us.
         // Neither step depends on the other, which is exactly why the order is
         // pinned rather than left free (0.8.3.10).
-        let mut h = good_hello(&remote);
-        h.hash_formats = vec!["ecfv1-whirlpool".to_string()];
-        h.key_types = vec!["ed448".to_string()];
+        let mut r = RawAuth::good(&remote);
+        r.hash_formats = Some(entity_ecf::Value::Array(vec![entity_ecf::text(
+            "ecfv1-whirlpool",
+        )]));
+        r.key_types = Some(entity_ecf::Value::Array(vec![entity_ecf::text("ed448")]));
         assert_eq!(
-            hello_pair(&mut responder(), &h, FLOOR).unwrap_err(),
+            auth_pair(&r, &remote).unwrap_err(),
             (400, "incompatible_hash_format".to_string()),
             "step 6 precedes step 7, by the table's row order and nothing else"
         );
 
-        // 4 before everything: a structurally broken hello that ALSO fails
-        // steps 5, 6 and 7.
-        let mut h = good_hello(&remote);
-        h.protocols = vec![];
-        h.hash_formats = vec!["ecfv1-whirlpool".to_string()];
-        h.key_types = vec!["ed448".to_string()];
+        // 4 before everything: a structurally broken declaration that ALSO
+        // fails steps 5, 6 and 7.
+        let mut r = RawAuth::good(&remote);
+        r.timestamp = None;
+        r.protocols = Some(entity_ecf::Value::Array(vec![entity_ecf::text(
+            "entity-core/99.0",
+        )]));
+        r.hash_formats = Some(entity_ecf::Value::Array(vec![entity_ecf::text(
+            "ecfv1-whirlpool",
+        )]));
+        r.key_types = Some(entity_ecf::Value::Array(vec![entity_ecf::text("ed448")]));
         assert_eq!(
-            hello_pair(&mut responder(), &h, FLOOR).unwrap_err(),
+            auth_pair(&r, &remote).unwrap_err(),
             (400, "invalid_request".to_string()),
             "structure is step 4 and outranks all three negotiation rows"
         );
 
-        // The control: the same hello, unbroken, is ACCEPTED. Without it every
-        // row above is satisfied by a responder that refuses every hello.
+        // The control: the same declaration, unbroken, is ACCEPTED. Without it
+        // every row above is satisfied by a responder that refuses everything.
         assert!(
-            hello_pair(&mut responder(), &good_hello(&remote), FLOOR).is_ok(),
-            "control: a hello acceptable in every dimension must be accepted"
+            auth_pair(&RawAuth::good(&remote), &remote).is_ok(),
+            "control: a declaration acceptable in every dimension must be accepted"
         );
     }
 
-    /// §4.7 step 4 `[MUST]` (0.8.3.14) — **both legs of `hello` are authored at
+    /// §4.7 step 4 `[MUST]` (§4.5a item 1b) — **`authenticate` is authored at
     /// the floor**, and a *supported* non-floor format is `400 invalid_request`.
     ///
     /// There is no active `content_hash_format` until this very exchange selects
     /// one, so the value every party must read first cannot itself depend on the
     /// negotiation — the same reasoning that pins the `system/peer` identity
     /// entity to the floor (§4.5a item 1a). An UNSUPPORTED format is a different
-    /// input: it is the pre-admission row at step 1
-    /// (`unsupported_content_hash_format`) and never reaches this function.
+    /// input: the pre-admission row at step 1.
     #[test]
-    fn a_hello_authored_above_the_floor_is_invalid_request() {
+    fn an_authenticate_authored_above_the_floor_is_invalid_request() {
         let remote = kp(3);
+        let mut r = RawAuth::good(&remote);
+        r.format = entity_hash::HASH_ALGORITHM_SHA384;
+        r.hash_formats = Some(entity_ecf::Value::Array(vec![
+            entity_ecf::text("ecfv1-sha384"),
+            entity_ecf::text("ecfv1-sha256"),
+        ]));
+        // SHA-384 is a format this responder supports — nothing about the
+        // FORMAT is unsupported here. It is still refused, because
+        // `authenticate` is pinned to the floor regardless.
+        assert_eq!(
+            auth_pair(&r, &remote).unwrap_err(),
+            (400, "invalid_request".to_string()),
+            "§4.5a item 1b: an `authenticate` in a SUPPORTED non-floor format is step \
+             4 — the remedy is 're-author at the floor', not 'advertise another format'"
+        );
+
+        // Control: a floor-authored declaration advertising SHA-384 first is
+        // accepted, and the connection negotiates UP. The pin is on the FRAME,
+        // never on the connection.
         let mut conn = responder();
         conn.set_local_advertisement(entity_hash::HASH_ALGORITHM_SHA384, KeyType::Ed25519.label());
-        let mut h = good_hello(&remote);
-        h.hash_formats = vec!["ecfv1-sha384".to_string(), "ecfv1-sha256".to_string()];
-
-        // SHA-384 is a format this responder supports and advertises first — so
-        // nothing about the FORMAT is unsupported here. It is still refused,
-        // because `hello` is pinned to the floor regardless.
-        assert_eq!(
-            hello_pair(&mut conn, &h, entity_hash::HASH_ALGORITHM_SHA384).unwrap_err(),
-            (400, "invalid_request".to_string()),
-            "0.8.3.14: a `hello` in a SUPPORTED non-floor format is step 4, not \
-             step 1 — the remedy is 're-author at the floor', not 'advertise \
-             another format'"
-        );
-
-        // Control: the same peer, the same advertised preference for SHA-384,
-        // and a floor-authored hello — accepted, and the negotiated active
-        // format is SHA-384. The pin is on the HELLO, never on the connection.
-        assert!(
-            hello_pair(&mut conn, &h, FLOOR).is_ok(),
-            "control: the floor-authored hello is accepted"
-        );
+        r.format = FLOOR;
+        conn.process_authenticate(&r.envelope(&remote))
+            .expect("control: the floor-authored declaration is accepted");
         assert_eq!(
             conn.active_hash_format,
             entity_hash::HASH_ALGORITHM_SHA384,
-            "and the connection still negotiates UP to SHA-384 — pinning the \
-             hello does not pin the connection"
+            "and the connection still negotiates UP to SHA-384 — pinning the frame does \
+             not pin the connection"
         );
     }
 
-    /// §4.7 step 7 `[MUST]` (0.8.3.16) — a `peer_id` declaring a `hash_type`
-    /// this peer does not implement is **`400 unsupported_key_type`**, and
+    /// §4.7 step 7 `[MUST]` (0.8.3.16, `X-6`) — a `peer_id` whose declared FORM
+    /// §1.5 does not admit is **`400 unsupported_key_type`**, and
     /// `invalid_request` only if it does not decode.
     ///
-    /// 0.8.3.16's rule is that an **address** — a value the protocol dispatches
-    /// on or dereferences — is refused with the table's unsupported code for the
-    /// code it names, not with the malformed-request catch-all. This tree
-    /// answered `invalid_request` for every `hash_type` fault, because
-    /// `PeerId::validate` collapsed it into `InvalidPeerId` and the connect path
-    /// mapped that to the catch-all.
+    /// ⭐ **The rows are unchanged and the surface moved.** §1.5 binds *"wherever
+    /// a peer-id is presented: in a `peer_id` field (§4.6, §4.7 step 7)"*, and
+    /// `authenticate.peer_id` is now the only `peer_id` field the responder
+    /// reads — so the whole of `X-6`'s sweep lands here. ⚠ Before `.26` this
+    /// site was *"sound only by ORDERING"*: `process_hello` refused the form
+    /// first and §4.6 step 3's second half required the two to agree, so nothing
+    /// non-canonical reached the authenticate path in practice. **That ordering
+    /// is gone, and the check is now the only thing standing** — which is
+    /// exactly the hazard the old comment named: *a guarantee that holds by
+    /// coincidence of ordering reads exactly like one that holds by
+    /// construction.*
     #[test]
-    fn a_peer_id_hash_type_this_peer_does_not_implement_is_unsupported_key_type() {
+    fn an_authenticate_peer_id_form_this_peer_does_not_implement_is_unsupported_key_type() {
         let remote = kp(4);
         let digest = remote.peer_id().decode().unwrap().digest;
 
         // An Ed25519 peer-id re-spelled with hash_type 0x02 — unallocated. The
         // key type (0x01) is supported, which is the point: a diagnostic naming
         // the key type would send the operator after the wrong field.
-        let reserved_ht =
-            entity_crypto::synthesize_peer_id_for_fixture(KeyType::Ed25519.byte(), 0x02, &digest);
-        let mut h = good_hello(&remote);
-        h.peer_id = reserved_ht.as_str().to_string();
+        let mut r = RawAuth::good(&remote);
+        r.peer_id =
+            entity_crypto::synthesize_peer_id_for_fixture(KeyType::Ed25519.byte(), 0x02, &digest)
+                .as_str()
+                .to_string();
         assert_eq!(
-            hello_pair(&mut responder(), &h, FLOOR).unwrap_err(),
+            auth_pair(&r, &remote).unwrap_err(),
             (400, "unsupported_key_type".to_string()),
-            "0.8.3.16: an unallocated `hash_type` in a `peer_id` is a KEY-TYPE \
-             fact at step 7, not structure at step 4"
+            "0.8.3.16: an unallocated `hash_type` in a `peer_id` is a KEY-TYPE fact at \
+             step 7, not structure at step 4"
         );
 
-        // An ALLOCATED hash_type the declared key type does not accept: Ed448 in
-        // identity form (§1.5 pins Ed448 to SHA-256-form — its 57-byte key does
-        // not fit the identity shape). Same code: it is a form we do not
-        // implement.
-        let wrong_pair_ht =
-            entity_crypto::synthesize_peer_id_for_fixture(KeyType::Ed448.byte(), 0x00, &digest);
-        let mut h = good_hello(&remote);
-        h.peer_id = wrong_pair_ht.as_str().to_string();
-        h.key_types = vec!["ed25519".to_string()];
+        // An ALLOCATED hash_type the declared key type does not accept: Ed448
+        // in identity form (§1.5 pins Ed448 to SHA-256-form).
+        let mut r = RawAuth::good(&remote);
+        r.peer_id =
+            entity_crypto::synthesize_peer_id_for_fixture(KeyType::Ed448.byte(), 0x00, &digest)
+                .as_str()
+                .to_string();
         assert_eq!(
-            hello_pair(&mut responder(), &h, FLOOR).unwrap_err(),
+            auth_pair(&r, &remote).unwrap_err(),
             (400, "unsupported_key_type".to_string()),
-            "an allocated `hash_type` the `key_type` does not accept is the same \
-             fact and the same code"
+            "an allocated `hash_type` the `key_type` does not accept is the same fact \
+             and the same code"
         );
 
         // The discriminator: a value that does not decode AS a peer-id is
         // structure. Without this row the test is satisfied by a peer that
         // answers `unsupported_key_type` to every malformed peer-id, which
         // inverts 0.8.3.16's own exception.
-        let mut h = good_hello(&remote);
-        h.peer_id = "0O0O-not-base58-at-all".to_string();
+        let mut r = RawAuth::good(&remote);
+        r.peer_id = "0O0O-not-base58-at-all".to_string();
         assert_eq!(
-            hello_pair(&mut responder(), &h, FLOOR).unwrap_err(),
+            auth_pair(&r, &remote).unwrap_err(),
             (400, "invalid_request".to_string()),
             "0.8.3.16: `invalid_request` ONLY if it does not decode"
         );
 
-        // And a peer-id that decodes, in a form we implement, whose DIGEST
-        // length contradicts that form: **step 7, the same code** (X-6). The
-        // digest length is part of the form §1.5 declares for the `key_type`,
-        // and §7.4's `decode_peer_id` deliberately does not test it — so there
-        // is nothing structurally wrong with the value, only its form.
-        let short_digest =
-            entity_crypto::synthesize_peer_id_for_fixture(KeyType::Ed25519.byte(), 0x00, &[1u8; 8]);
-        let mut h = good_hello(&remote);
-        h.peer_id = short_digest.as_str().to_string();
+        // `C-16` / `X-6` on the exact wire value go measured: `Base58(01 00 ‖
+        // 33 B)` — an Ed25519 identity-form prefix with a **33-byte** digest
+        // where the declared form fixes 32.
+        //
+        // ⚠ **Three seats, three answers, and no vector until `C-16`.** go
+        // completed the handshake on this input (`766d51c`), py completes it
+        // too, and we refused it at step 4. The value is one byte away from
+        // valid and every same-side round-trip in the cohort passed, because no
+        // seat constructs one.
+        let mut r = RawAuth::good(&remote);
+        r.peer_id = entity_crypto::synthesize_peer_id_for_fixture(
+            KeyType::Ed25519.byte(),
+            0x00,
+            &[9u8; 33],
+        )
+        .as_str()
+        .to_string();
         assert_eq!(
-            hello_pair(&mut responder(), &h, FLOOR).unwrap_err(),
+            auth_pair(&r, &remote).unwrap_err(),
             (400, "unsupported_key_type".to_string()),
-            "a digest length contradicting the declared form is a KEY-TYPE fact at step 7 \
-             (X-6) — this row asserted `invalid_request` and that was the defect"
+            "§4.7 step 7: a 33-byte Ed25519 digest DECODES (§7.4 checks Base58, the \
+             varints and non-emptiness, not the form), so it is a peer-id-shaped value \
+             in a form §1.5 does not admit — never `invalid_request`"
         );
     }
 
-    /// ⭐ **`C-8` / `X-4` — the INITIATOR checks the response `hello`'s
-    /// `peer_id` form `[MUST]`.**
+    /// §4.7 step 4 — **`authenticate.timestamp` is a required unsigned
+    /// integer**, and its VALUE is never a reason to refuse.
     ///
-    /// ⚠ **No conformance vector reaches this, at any seat, and that is a fact
-    /// about the harness rather than the rule**: every probe in the cohort
-    /// dials, so no initiator is ever under test. `C-8` needs a responder-side
-    /// harness and nobody has one — *authored, not yet exercised*. So this test
-    /// drives the predicate directly, which is the honest thing a same-side
-    /// suite can do here, and it is the only gate the rule has.
+    /// ⭐ **This is `0.8.3.22`'s rule arriving at its new home.** `.26` moved
+    /// `timestamp` onto `authenticate` as a required member, so the four rows
+    /// `hello` earned transfer verbatim — and the reason to re-take them rather
+    /// than trust the port is the one `0.8.3.22` itself taught: *the enumeration
+    /// in the handler was a membership snapshot instead of §3.8.*
     ///
-    /// ⛔ **Both of this repo's initiators checked NOTHING — not the form, and
-    /// not that the value decodes** — so the bare-garbage row below is not a
-    /// hypothetical: a responder could hand us any text string and we would
-    /// carry it as a remote identity, and every later identity comparison
-    /// against it is undefined. `0.8.3.24`: *"A rule only one end of a
-    /// handshake checks lets two permissive peers agree on a defect."*
+    /// ⛔ **Row 3 is the one a skew check silently fails.** §4.6 Hardening: *"a
+    /// peer MUST NOT refuse a declaration for its value, including for clock
+    /// skew, and it is not an anti-replay input."* The anti-replay mechanism is
+    /// the session (§4.0, §4.2a) — and under `.26` it is no longer the nonce
+    /// either, so a freshness window here has even less to recommend it.
+    #[test]
+    fn authenticate_timestamp_is_a_required_unsigned_integer() {
+        let remote = kp(2);
+
+        // Row 1 — absent.
+        let mut r = RawAuth::good(&remote);
+        r.timestamp = None;
+        assert_eq!(
+            auth_pair(&r, &remote).unwrap_err(),
+            (400, "invalid_request".to_string()),
+            "§3.8 declares `timestamp` without `optional: true`, so absent is §4.7 step 4"
+        );
+
+        // Row 2 — present and not an unsigned integer.
+        let mut r = RawAuth::good(&remote);
+        r.timestamp = Some(entity_ecf::text("1700000000000"));
+        assert_eq!(
+            auth_pair(&r, &remote).unwrap_err(),
+            (400, "invalid_request".to_string()),
+            "step 4 covers `any declared field not of its declared type`, not only absence"
+        );
+
+        // Row 2b — a NEGATIVE integer is also not an unsigned one. Separate
+        // from row 2 because it decodes as an integer and only fails at the
+        // signedness, which an `as_integer()`-only check would admit.
+        let mut r = RawAuth::good(&remote);
+        r.timestamp = Some(entity_ecf::integer(-1));
+        assert_eq!(
+            auth_pair(&r, &remote).unwrap_err(),
+            (400, "invalid_request".to_string()),
+            "`unsigned` is part of the declared type"
+        );
+
+        // Row 3 — a year-stale timestamp is ACCEPTED.
+        let mut r = RawAuth::good(&remote);
+        r.timestamp = Some(entity_ecf::uinteger(
+            hello_timestamp_now().saturating_sub(365 * 24 * 60 * 60 * 1000),
+        ));
+        assert!(
+            auth_pair(&r, &remote).is_ok(),
+            "a stale timestamp is informational and MUST be accepted (§4.6 Hardening)"
+        );
+
+        // Row 4 — zero, the other value a presence check can confuse with
+        // absence. go's own note: a bare `uint64` struct field collapses the
+        // two, which is why presence is read from the params map.
+        let mut r = RawAuth::good(&remote);
+        r.timestamp = Some(entity_ecf::uinteger(0));
+        assert!(
+            auth_pair(&r, &remote).is_ok(),
+            "0 is a present unsigned integer, not an absent member"
+        );
+    }
+
+    // --- The initiator's side: §4.7's ordered list on the first frame ---
+
+    /// A responder's first frame, with every axis independently breakable.
+    struct FirstFrame<'a> {
+        /// The peer whose `system/peer` and key go in the frame.
+        peer: &'a IdentityKeypair,
+        /// Who signs the proof. `None` means `peer`.
+        sign_with: Option<&'a IdentityKeypair>,
+        role: SessionRole,
+        binding: Vec<u8>,
+        /// What the PROOF claims. `None` means `peer`'s own id.
+        proof_peer_id: Option<String>,
+        /// What the HELLO claims. `None` means `peer`'s own id.
+        hello_peer_id: Option<String>,
+        protocols: Vec<String>,
+        hash_formats: Vec<String>,
+        omit_proof: bool,
+        omit_peer_entity: bool,
+        root_is_hello: bool,
+    }
+
+    impl<'a> FirstFrame<'a> {
+        fn good(peer: &'a IdentityKeypair) -> Self {
+            FirstFrame {
+                peer,
+                sign_with: None,
+                role: SessionRole::Responder,
+                binding: BINDING.to_vec(),
+                proof_peer_id: None,
+                hello_peer_id: None,
+                protocols: vec!["entity-core/1.0".to_string()],
+                hash_formats: vec!["ecfv1-sha256".to_string()],
+                omit_proof: false,
+                omit_peer_entity: false,
+                root_is_hello: true,
+            }
+        }
+
+        fn envelope(&self) -> Envelope {
+            let own = self.peer.peer_id().as_str().to_string();
+            let hello = HelloData {
+                skew_ms: None,
+                peer_id: self.hello_peer_id.clone().unwrap_or_else(|| own.clone()),
+                protocols: self.protocols.clone(),
+                hash_formats: self.hash_formats.clone(),
+                key_types: vec!["ed25519".to_string()],
+                timestamp: hello_timestamp_now(),
+            };
+            let hello_entity = hello.to_entity().unwrap();
+            let root = if self.root_is_hello {
+                hello_entity.clone()
+            } else {
+                // The pre-`.26` shape: an EXECUTE_RESPONSE carrying the hello.
+                crate::build_execute_response("x", 200, hello_entity.clone())
+                    .unwrap()
+                    .root
+            };
+            let signer = self.sign_with.unwrap_or(self.peer);
+            let peer_entity = self.peer.peer_entity().unwrap();
+            let proof = crate::session_proof::SessionProofData {
+                role: self.role,
+                peer_id: self.proof_peer_id.clone().unwrap_or(own),
+                binding: self.binding.clone(),
+            }
+            .to_entity()
+            .unwrap();
+            let sig_entity = Entity::new_with_format(
+                entity_entity::TYPE_SIGNATURE,
+                entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                    (
+                        entity_ecf::text("algorithm"),
+                        entity_ecf::text(signer.key_type().label()),
+                    ),
+                    (
+                        entity_ecf::text("signature"),
+                        entity_ecf::Value::Bytes(signer.sign(&proof.content_hash.to_bytes())),
+                    ),
+                    (
+                        entity_ecf::text("signer"),
+                        entity_ecf::Value::Bytes(
+                            signer
+                                .peer_entity()
+                                .unwrap()
+                                .content_hash
+                                .to_bytes()
+                                .to_vec(),
+                        ),
+                    ),
+                    (
+                        entity_ecf::text("target"),
+                        entity_ecf::Value::Bytes(proof.content_hash.to_bytes().to_vec()),
+                    ),
+                ])),
+                FLOOR,
+            )
+            .unwrap();
+
+            let mut env = Envelope::new(root);
+            if !self.omit_peer_entity {
+                env.include(peer_entity);
+            }
+            if !self.omit_proof {
+                env.include(proof);
+            }
+            env.include(sig_entity);
+            env
+        }
+    }
+
+    fn initiator() -> Connection {
+        let mut conn = Connection::for_session(kp(1).peer_id(), BINDING, false);
+        conn.set_local_advertisement(FLOOR, KeyType::Ed25519.label());
+        conn
+    }
+
+    /// ⭐ **§4.7's initiator list, every axis driven alone `[MUST]`
+    /// (0.8.3.26).** *"The initiator authenticates the responder before it
+    /// identifies itself."*
+    ///
+    /// ⛔ **No conformance vector reaches any of this, at any seat, and that is
+    /// a fact about the harness rather than the rule**: every probe in the
+    /// cohort dials, so no initiator is ever under test. `C-8` needs a
+    /// responder-side harness and nobody has one. So this test drives the
+    /// predicate directly, which is the honest thing a same-side suite can do
+    /// — and it is the only gate the rule has.
+    ///
+    /// ⚠ **The control is load-bearing.** Every row is an `is_err`, so a
+    /// `verify_responder_first_frame` that refused everything would pass all of
+    /// them; the first assertion is the one that stops that.
+    #[test]
+    fn the_initiator_checks_every_axis_of_the_responders_first_frame() {
+        let them = kp(20);
+        let imposter = kp(21);
+        let their_pid = them.peer_id().as_str().to_string();
+
+        // The control, first: a correct frame is accepted, and it binds the
+        // identity the initiator will carry for the rest of the session.
+        let hello = initiator()
+            .verify_responder_first_frame(&FirstFrame::good(&them).envelope(), None)
+            .expect("control: a correct first frame MUST be accepted");
+        assert_eq!(hello.peer_id, their_pid);
+
+        let mut conn = initiator();
+        conn.verify_responder_first_frame(&FirstFrame::good(&them).envelope(), None)
+            .unwrap();
+        assert_eq!(
+            conn.remote_identity_hash,
+            Some(them.peer_entity().unwrap().content_hash),
+            "the identity hash is read off the verified signature, not re-derived"
+        );
+        assert_eq!(conn.state, ConnectionState::AwaitingAuthenticate);
+
+        // And the dialed-peer check: §4.7's *"the proof's `peer_id` is the peer
+        // it dialed"*.
+        assert!(
+            initiator()
+                .verify_responder_first_frame(&FirstFrame::good(&them).envelope(), Some(&their_pid))
+                .is_ok(),
+            "dialing the peer that answers is accepted"
+        );
+        assert!(
+            initiator()
+                .verify_responder_first_frame(
+                    &FirstFrame::good(&them).envelope(),
+                    Some(imposter.peer_id().as_str())
+                )
+                .is_err(),
+            "§4.7: *a dial names a peer* — a responder that proves a key the caller did \
+             not choose is refused, and a discovery dial is the deliberate `None` case"
+        );
+
+        // Each hostile axis, alone.
+        type Build<'a> = Box<dyn Fn() -> FirstFrame<'a> + 'a>;
+        let cases: Vec<(&str, Build)> = vec![
+            (
+                "the root is not a hello (the pre-`.26` EXECUTE_RESPONSE shape)",
+                Box::new(|| {
+                    let mut f = FirstFrame::good(&them);
+                    f.root_is_hello = false;
+                    f
+                }),
+            ),
+            (
+                "no session-proof",
+                Box::new(|| {
+                    let mut f = FirstFrame::good(&them);
+                    f.omit_proof = true;
+                    f
+                }),
+            ),
+            (
+                "no system/peer",
+                Box::new(|| {
+                    let mut f = FirstFrame::good(&them);
+                    f.omit_peer_entity = true;
+                    f
+                }),
+            ),
+            (
+                "a REFLECTED proof — role `initiator` on the responder's leg",
+                Box::new(|| {
+                    let mut f = FirstFrame::good(&them);
+                    f.role = SessionRole::Initiator;
+                    f
+                }),
+            ),
+            (
+                "a proof over ANOTHER session's h",
+                Box::new(|| {
+                    let mut f = FirstFrame::good(&them);
+                    f.binding = vec![0xa5u8; 32];
+                    f
+                }),
+            ),
+            (
+                "the proof names a peer the included system/peer does not derive",
+                Box::new(|| {
+                    let mut f = FirstFrame::good(&them);
+                    f.proof_peer_id = Some(imposter.peer_id().as_str().to_string());
+                    f
+                }),
+            ),
+            (
+                "the signature is by a key that is not the included system/peer's",
+                Box::new(|| {
+                    let mut f = FirstFrame::good(&them);
+                    f.sign_with = Some(&imposter);
+                    f
+                }),
+            ),
+            (
+                "the hello's peer_id disagrees with the proof's",
+                Box::new(|| {
+                    let mut f = FirstFrame::good(&them);
+                    f.hello_peer_id = Some(imposter.peer_id().as_str().to_string());
+                    f
+                }),
+            ),
+            (
+                "no shared protocol version",
+                Box::new(|| {
+                    let mut f = FirstFrame::good(&them);
+                    f.protocols = vec!["entity-core/99.0".to_string()];
+                    f
+                }),
+            ),
+            (
+                "no shared hash format",
+                Box::new(|| {
+                    let mut f = FirstFrame::good(&them);
+                    f.hash_formats = vec!["ecfv1-whirlpool".to_string()];
+                    f
+                }),
+            ),
+        ];
+        for (label, build) in &cases {
+            assert!(
+                initiator()
+                    .verify_responder_first_frame(&build().envelope(), None)
+                    .is_err(),
+                "{label}: §4.7 — *any failure ends the session with no frame*, and the \
+                 initiator MUST NOT identify itself to a responder it has not \
+                 authenticated"
+            );
+        }
+        assert_eq!(cases.len(), 10, "every axis §4.7 enumerates has a row");
+    }
+
+    /// ⭐ **`C-8` / `X-4` — the initiator checks the responder `hello`'s
+    /// `peer_id` FORM, and the predicate reads §1.5's TABLES rather than local
+    /// support.**
+    ///
+    /// ⛔ **This is `AGENTS.md`'s §1.5 two-questions rule.** Refusing an
+    /// *allocated* declared-form id here — which is what the obvious
+    /// implementation, `classify_form`, would do — would make us unable to
+    /// complete a handshake with a conformant ML-DSA-65 peer, while go and py
+    /// completed it.
     #[test]
     fn a_non_canonical_response_hello_peer_id_fails_the_handshake() {
         let ok = kp(11).peer_id().as_str().to_string();
@@ -2136,18 +2869,12 @@ mod connect_refusal_order_tests {
             "a canonical Ed25519 identity-form peer-id is accepted"
         );
 
-        // A declared-form ML-DSA-65 responder id: a peer-id on every peer
-        // (`X-5`), even though we cannot verify the algorithm. This row is here
-        // because the obvious implementation of this check — `classify_form` —
-        // would reject it and refuse a conformant responder.
         let mldsa = entity_crypto::synthesize_peer_id_for_fixture(0x03, 0x01, &[0x5au8; 32])
             .as_str()
             .to_string();
         assert!(
             check_response_hello_peer_id(&mldsa).is_ok(),
-            "the initiator's check is §1.5's FORM question, not a local-support one — \
-             refusing an allocated declared-form id here would make us unable to \
-             complete a handshake with a conformant ML-DSA-65 peer"
+            "the initiator's check is §1.5's FORM question, not a local-support one"
         );
 
         for (label, bad) in [
@@ -2174,342 +2901,83 @@ mod connect_refusal_order_tests {
         ] {
             assert!(
                 check_response_hello_peer_id(&bad).is_err(),
-                "{label}: the initiator MUST treat the handshake as failed — it recorded \
-                 this as a remote identity before X-4"
+                "{label}: the initiator MUST treat the handshake as failed"
             );
         }
     }
 
-    /// `C-16` / `X-6` on the exact wire value go measured: a `hello` whose
-    /// `peer_id` is `Base58(01 00 ‖ 33 B)` — an Ed25519 identity-form prefix
-    /// with a **33-byte** digest where the declared form fixes 32.
+    /// The sender half: what we put on the wire carries every §3.8 member, and
+    /// carries **no retired one**.
     ///
-    /// ⚠ **Three seats, three answers, and no vector until `C-16`.** go
-    /// **completed the handshake** on this input (`766d51c`), py completes it
-    /// too (go's `-e` §3 measured `200`), and we refused it at step 4 with
-    /// `invalid_request`. The value is one byte away from valid and every
-    /// same-side round-trip in the cohort passed, because no seat constructs
-    /// one: only a hostile or buggy initiator does, and nothing was probing it.
+    /// Driven over the ENCODED entity rather than over the struct, because
+    /// `0.8.3.22`'s defect was in `to_entity`'s `if let Some(ts)` — the struct
+    /// held the right intent at every site and the key never reached the map.
     #[test]
-    fn wrong_length_hello_peer_id_is_step_7() {
-        let remote = kp(7);
-        let thirty_three = [9u8; 33];
-        let pid = entity_crypto::synthesize_peer_id_for_fixture(
-            KeyType::Ed25519.byte(),
-            0x00,
-            &thirty_three,
-        );
-        let mut h = good_hello(&remote);
-        h.peer_id = pid.as_str().to_string();
-
-        assert_eq!(
-            hello_pair(&mut responder(), &h, FLOOR).unwrap_err(),
-            (400, "unsupported_key_type".to_string()),
-            "§4.7 step 7: a 33-byte Ed25519 digest DECODES (§7.4 checks Base58, the varints \
-             and non-emptiness, not the form), so it is a peer-id-shaped value in a form \
-             §1.5 does not admit — never `invalid_request`, and never admitted"
-        );
-    }
-
-    /// §4.7 step 4 `[MUST]` (0.8.3.14) — an **absent `nonce` field** is
-    /// structure, `400 invalid_request`, and specifically NOT the
-    /// `401 invalid_nonce` row it also matches.
-    ///
-    /// Two rows of §4.7 reach this one input and the revision picks step 4,
-    /// because the remedies differ: *send the field* versus *reconnect and
-    /// answer the challenge you were issued*. What this tree emitted was neither
-    /// — `MissingField` carries no registry entry, so it surfaced as the CALL
-    /// SITE's default code, which on the authenticate path is
-    /// `authentication_failed`: the pair `(400, authentication_failed)`, in no
-    /// row of the table, telling a caller its credentials failed when they were
-    /// never examined.
-    #[test]
-    fn an_absent_nonce_field_is_structure_not_the_invalid_nonce_row() {
-        let remote = kp(5);
-        let mut conn = responder();
-        let h = good_hello(&remote);
-        hello_pair(&mut conn, &h, FLOOR).expect("the hello leg must succeed");
-
-        // An authenticate with every field but `nonce`.
-        let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-            (
-                entity_ecf::text("key_type"),
-                entity_ecf::text(KeyType::Ed25519.label()),
-            ),
-            (
-                entity_ecf::text("peer_id"),
-                entity_ecf::text(remote.peer_id().as_str()),
-            ),
-            (
-                entity_ecf::text("public_key"),
-                entity_ecf::Value::Bytes(remote.public_key_bytes()),
-            ),
-        ]));
-        let auth_entity = Entity::new_with_format(TYPE_AUTHENTICATE, data, FLOOR).unwrap();
-        let exec = build_connect_execute("no-nonce-field", "authenticate", &auth_entity).unwrap();
-        let err = conn
-            .process_authenticate(&Envelope::new(exec))
-            .expect_err("an authenticate with no nonce field must be refused");
-        assert_eq!(
-            (
-                err.wire_status_code(),
-                err.wire_error_code().unwrap_or("<no registry code>")
-            ),
-            (400, "invalid_request"),
-            "0.8.3.14: *'An absent `nonce` field is structure, step 4'* — and \
-             not `(400, authentication_failed)`, which is the pair this tree \
-             emitted and which appears in no row of §4.7"
-        );
-    }
-
-    /// §4.6 Hardening `[MUST]` (0.8.3.14) — **an admitted `authenticate`
-    /// consumes the live nonce whether it is accepted or refused**, and the
-    /// no-live-nonce arm then answers `401 invalid_nonce` **before** step 0.
-    ///
-    /// One proof attempt per issued challenge. The second `authenticate` below
-    /// is byte-for-byte VALID — correct nonce, correct signature, correct
-    /// identity binding — and must still be refused, which is the only way to
-    /// see that the first refusal spent the challenge. Before this landed, a
-    /// caller could grind signature attempts against one issued nonce
-    /// indefinitely, on a connection the responder was holding open for it.
-    ///
-    /// The ordering half is in the same test because the two are one mechanism:
-    /// the refusal must be `401 invalid_nonce` and NOT step 0's
-    /// `unsupported_key_type`, even when the retry also carries an unsupported
-    /// key type — a connection with no live nonce has no value of any field that
-    /// makes the frame runnable, so **state precedes content** (§4.7).
-    #[test]
-    fn a_refused_authenticate_consumes_the_nonce_and_the_retry_is_invalid_nonce() {
-        let remote = kp(6);
-        let mut conn = responder();
-        hello_pair(&mut conn, &good_hello(&remote), FLOOR).expect("the hello leg must succeed");
-        let issued = conn.local_nonce.clone();
-        assert!(
-            conn.has_live_nonce(),
-            "the hello response issued a challenge"
-        );
-
-        // Attempt 1: refused at §4.6 step 1 — a nonce that is PRESENT and wrong.
-        let wrong =
-            build_authenticate_envelope(&remote, &[0xABu8; 32], FLOOR).expect("authenticate");
-        let err = conn
-            .process_authenticate(&wrong)
-            .expect_err("a mismatched nonce is refused");
-        assert_eq!(
-            (
-                err.wire_status_code(),
-                err.wire_error_code().unwrap_or("<none>")
-            ),
-            (401, "invalid_nonce"),
-            "a live nonce exists and the presented one differs — §4.6 step 1's \
-             COMPARISON arm, which keeps its place after step 0"
-        );
-        assert!(
-            !conn.has_live_nonce(),
-            "0.8.3.14: the refused attempt CONSUMED the challenge — this is the \
-             assertion the mechanism rests on"
-        );
-
-        // Attempt 2: a perfectly valid authenticate against the issued nonce.
-        // It must still be refused, by STATE.
-        let valid = build_authenticate_envelope(&remote, &issued, FLOOR).expect("authenticate");
-        let err = conn
-            .process_authenticate(&valid)
-            .expect_err("the challenge is spent; a second proof attempt is refused");
-        assert_eq!(
-            (
-                err.wire_status_code(),
-                err.wire_error_code().unwrap_or("<none>")
-            ),
-            (401, "invalid_nonce"),
-            "one proof attempt per issued challenge. A VALID authenticate is \
-             refused here, which is what distinguishes consumption from a \
-             comparison that happens to fail"
-        );
-        assert_ne!(
-            conn.state,
-            ConnectionState::Established,
-            "and the connection is dead to the handshake — the caller reconnects"
-        );
-
-        // The control, and it is the half a mutation survives on: the FIRST
-        // authenticate on a freshly-issued challenge establishes. Consuming the
-        // nonce one step too early — before the state arm, or at `hello` —
-        // satisfies every row above and breaks every handshake.
-        let mut fresh = responder();
-        hello_pair(&mut fresh, &good_hello(&remote), FLOOR).expect("hello");
-        let nonce = fresh.local_nonce.clone();
-        let good = build_authenticate_envelope(&remote, &nonce, FLOOR).expect("authenticate");
-        fresh
-            .process_authenticate(&good)
-            .expect("control: the first attempt on a live challenge establishes");
-        assert_eq!(fresh.state, ConnectionState::Established);
-    }
-
-    // --- §4.7 step 4: `hello.timestamp` (§3.8, §4.6; 0.8.3.22) ---
-
-    /// Build a hello entity from raw map entries, so a probe can author the
-    /// shapes `HelloData::to_entity` deliberately cannot — an absent
-    /// `timestamp`, or one that is not an unsigned integer.
-    ///
-    /// ⚠ **A test that can only build conformant input cannot measure a
-    /// required-member check.** That is precisely how this member went
-    /// missing: every rust test drove `HelloData`, whose `Option` made the
-    /// omission representable and invisible at once.
-    fn hello_entity_with_timestamp(
-        remote: &IdentityKeypair,
-        timestamp: Option<entity_ecf::Value>,
-    ) -> Entity {
-        let mut entries = vec![
-            (
-                entity_ecf::text("nonce"),
-                entity_ecf::Value::Bytes(vec![9u8; 32]),
-            ),
-            (
-                entity_ecf::text("peer_id"),
-                entity_ecf::text(remote.peer_id().as_str()),
-            ),
-            (
-                entity_ecf::text("protocols"),
-                entity_ecf::Value::Array(vec![entity_ecf::text("entity-core/1.0")]),
-            ),
-            (
-                entity_ecf::text("hash_formats"),
-                entity_ecf::Value::Array(vec![entity_ecf::text("ecfv1-sha256")]),
-            ),
-            (
-                entity_ecf::text("key_types"),
-                entity_ecf::Value::Array(vec![
-                    entity_ecf::text("ed25519"),
-                    entity_ecf::text(remote.key_type().label()),
-                ]),
-            ),
-        ];
-        if let Some(ts) = timestamp {
-            entries.push((entity_ecf::text("timestamp"), ts));
-        }
-        let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(entries));
-        Entity::new(TYPE_HELLO, data).unwrap()
-    }
-
-    fn drive_hello(conn: &mut Connection, entity: &Entity) -> Result<(), (u32, String)> {
-        let exec = build_connect_execute("ts-probe", "hello", entity).unwrap();
-        conn.process_hello(&Envelope::new(exec))
-            .map(|_| ())
-            .map_err(|e| {
-                (
-                    e.wire_status_code(),
-                    e.wire_error_code().unwrap_or("<no registry code>").into(),
-                )
-            })
-    }
-
-    /// ⭐ **The responder half of `0.8.3.22`** — and the half that keeps this
-    /// cohort honest, not just this peer conformant.
-    ///
-    /// `entity-browser-rust` found the sender half live: a real browser
-    /// dialling a real `entity-core-go` peer, refused `400 invalid_request` at
-    /// `hello` because rust emitted no `timestamp`
-    /// (`ROUTING-2026-10-02-a-entity-core-rust-every-rust-peer-is-refused-by-go-at-hello-and-rust-is-the-only-seat-of-three-that-omits-the-member`).
-    ///
-    /// ⛔ **Fixing only the sender would have left the blind spot in place.**
-    /// rust↔rust passed in both directions *because* our responder did not
-    /// enforce the member either — a missing required member is invisible to a
-    /// cohort uniformly permissive about it. The three rows are go's own cases,
-    /// taken as offered.
-    #[test]
-    fn hello_timestamp_is_a_required_unsigned_integer() {
-        let remote = kp(2);
-
-        // Row 1 — absent. The live shape: rust's own hello until this commit.
-        assert_eq!(
-            drive_hello(
-                &mut responder(),
-                &hello_entity_with_timestamp(&remote, None)
-            )
-            .unwrap_err(),
-            (400, "invalid_request".to_string()),
-            "§3.8 declares `timestamp` without `optional: true`, so absent is \
-             §4.7 step 4 — the exact input go @ 0d70141 refuses and every \
-             core-rust peer was sending"
-        );
-
-        // Row 2 — present and not an unsigned integer.
-        assert_eq!(
-            drive_hello(
-                &mut responder(),
-                &hello_entity_with_timestamp(&remote, Some(entity_ecf::text("1700000000000")))
-            )
-            .unwrap_err(),
-            (400, "invalid_request".to_string()),
-            "step 4 covers `any declared field not of its declared type`, not \
-             only absence"
-        );
-
-        // Row 2b — a NEGATIVE integer is also not an unsigned one. Separate
-        // from row 2 because it decodes as an integer and only fails at the
-        // signedness, which a `as_integer()`-only check would admit.
-        assert_eq!(
-            drive_hello(
-                &mut responder(),
-                &hello_entity_with_timestamp(&remote, Some(entity_ecf::integer(-1)))
-            )
-            .unwrap_err(),
-            (400, "invalid_request".to_string()),
-            "`unsigned` is part of the declared type"
-        );
-
-        // ⛔ Row 3 — **a year-stale timestamp is ACCEPTED**, and this is the
-        // row a skew check silently fails. §4.6: *"a responder MUST NOT refuse
-        // a `hello` for its value, including for clock skew, and it is not an
-        // anti-replay input."* The anti-replay mechanism is the nonce. A
-        // responder that grows a freshness window here breaks every peer with
-        // a wrong clock and buys nothing.
-        let stale = hello_timestamp_now().saturating_sub(365 * 24 * 60 * 60 * 1000);
-        drive_hello(
-            &mut responder(),
-            &hello_entity_with_timestamp(&remote, Some(entity_ecf::uinteger(stale))),
-        )
-        .expect("a stale timestamp is informational and MUST be accepted (§4.6)");
-
-        // Row 4 — zero, the other value a presence check can confuse with
-        // absence. go's own note: a bare `uint64` struct field collapses the
-        // two, which is why go reads presence from the params map.
-        drive_hello(
-            &mut responder(),
-            &hello_entity_with_timestamp(&remote, Some(entity_ecf::uinteger(0))),
-        )
-        .expect("0 is a present unsigned integer, not an absent member");
-    }
-
-    /// The sender half: what we put on the wire actually carries the member.
-    ///
-    /// Driven over the ENCODED entity rather than over the struct, because the
-    /// defect was in `to_entity`'s `if let Some(ts)` — the struct held the
-    /// right intent on paper at every site and the key never reached the map.
-    #[test]
-    fn an_emitted_hello_carries_the_timestamp_member() {
-        let remote = kp(2);
-        let entity = good_hello(&remote).to_entity().unwrap();
+    fn an_emitted_hello_carries_3_8s_members_and_no_nonce() {
+        let conn = {
+            let mut c = Connection::for_session(kp(2).peer_id(), BINDING, true);
+            c.set_local_advertisement(FLOOR, KeyType::Ed25519.label());
+            c
+        };
+        let entity = conn.own_hello().to_entity().unwrap();
         let value: ciborium::Value = ciborium::from_reader(entity.data.as_slice()).unwrap();
-        let ts = value
-            .as_map()
+        let map = value.as_map().unwrap().clone();
+        let key = |k: &str| map.iter().find(|(mk, _)| mk.as_text() == Some(k));
+
+        // ⛔ The retired member, and this is the assertion `R-NONCE-1` was
+        // opened for: the declarations retired `nonce` and the ENCODER kept
+        // emitting it, which no same-side round-trip could see because our own
+        // decoder ignored it.
+        assert!(
+            key("nonce").is_none(),
+            "§3.8 declares no `nonce` and §4.7 retires the mechanism (0.8.3.26) — an \
+             undeclared extra member is MUST-ignore on the wire ([ADR-0002]), which is \
+             exactly why emitting one is invisible until a counterparty compares the \
+             served type"
+        );
+        for retired in ["compression", "encryption"] {
+            assert!(key(retired).is_none(), "`{retired}` is not a §3.8 member");
+        }
+
+        for required in ["peer_id", "protocols", "timestamp"] {
+            assert!(
+                key(required).is_some(),
+                "§3.8 declares `{required}` without `optional: true`"
+            );
+        }
+        let n = key("timestamp")
             .unwrap()
-            .iter()
-            .find(|(k, _)| k.as_text() == Some("timestamp"))
-            .map(|(_, v)| v.clone())
-            .expect("every hello we emit carries `timestamp` (§3.8, 0.8.3.22)");
-        let n = ts
+            .1
             .as_integer()
             .and_then(|i| u64::try_from(i).ok())
-            .expect("and it is an unsigned integer, so a go/py responder admits it");
+            .expect("an unsigned integer, so a go/py peer admits it");
         assert!(
             n > 1_600_000_000_000,
             "a plausible ms-epoch value, not a placeholder: got {n}"
         );
 
-        // Round-trips through our own strict parser — the symmetry go's
-        // responder measures when a rust peer dials it.
+        // Round-trips through our own strict parser.
         assert_eq!(HelloData::from_entity(&entity).unwrap().timestamp, n);
+
+        // And the whole first frame is at the floor (§4.5a item 1a).
+        let frame =
+            build_responder_first_frame(&kp(2), &BINDING, &conn.own_hello()).expect("build");
+        assert_eq!(
+            frame.root.entity_type, TYPE_HELLO,
+            "§4.1: the root IS the hello"
+        );
+        assert_eq!(
+            frame.root.content_hash.format_code(),
+            FLOOR,
+            "§4.5a item 1a: the first frame is authored at the floor"
+        );
+        for e in frame.included.values() {
+            assert_eq!(
+                e.content_hash.format_code(),
+                FLOOR,
+                "every included entity too — {}",
+                e.entity_type
+            );
+        }
     }
 }

@@ -228,10 +228,25 @@ clean:
 # stack, and whoever makes that change is precisely the person not thinking
 # about workers. CI now holds them instead. They take no feature flags — the
 # feature list applies to `entity-peer` alone.
+#
+# ⛔ **`core/session` is named here EXPLICITLY, and that is the one row in this
+# lane that carries an argument rather than a convention.** §4.0 makes `ecs`
+# mandatory and has no classical-only fallback, and the stated reason is that it
+# is *"the only one a browser peer can complete"* — so `wasm32-unknown-unknown`
+# is the target that justifies the whole floor, not a nice-to-have. The cost is
+# ours alone and was measured before the pin: `ml-kem` needs `getrandom` 0.4
+# (feature `wasm_js`) beside our 0.2 (`js`), and the pair only builds because
+# `core/session/Cargo.toml`'s target table renames them. keystone's codec is a
+# `cdylib`, go is not wasm and py cannot be, so **this lane is the only place in
+# the ecosystem where the mandatory channel meets the target that makes it
+# mandatory** — our `CH-R1` to arch, and the row we offered to own. It will
+# arrive transitively once `core/peer` carries the session, and it is named now
+# so the coverage never depended on that happening.
 WASM_FEATURES := inbox,continuation,subscription,clock,revision,query,history,compute,handlers,identity,role,registry,discovery,type-system,content,signaling,network
 WASM_WORKER_CRATES := -p entity-wasm-worker-host -p entity-wasm-worker-proxy -p entity-wasm-worker-protocol
+WASM_SESSION_CRATE := -p entity-session
 wasm: toolchain
-	$(call RUN_TOOLCHAIN,cargo build --target wasm32-unknown-unknown -p entity-peer --no-default-features --features $(WASM_FEATURES) $(WASM_WORKER_CRATES))
+	$(call RUN_TOOLCHAIN,cargo build --target wasm32-unknown-unknown -p entity-peer --no-default-features --features $(WASM_FEATURES) $(WASM_WORKER_CRATES) $(WASM_SESSION_CRATE))
 
 # ----------------------------------------------------------------------------
 # Browser probes — runtime facts a compile cannot establish
