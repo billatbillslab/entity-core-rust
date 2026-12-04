@@ -607,7 +607,8 @@ fn prefix_upper_bound(prefix: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    // The index rows drive the index's synchronous storage primitives, which
+    // step 5 keeps; the content rows read through `load`.
     #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::test_suite;
@@ -753,7 +754,7 @@ mod tests {
         let cs = store.content_store();
         let entity = make_entity("test/binary", "some data with special chars");
         let hash = cs.put(entity.clone()).unwrap();
-        let retrieved = cs.get(&hash).unwrap();
+        let retrieved = test_suite::ready_now(cs.load(&hash)).unwrap().unwrap();
         assert_eq!(retrieved.data, entity.data);
         assert_eq!(retrieved.entity_type, entity.entity_type);
     }
@@ -912,11 +913,11 @@ mod tests {
 
             assert_eq!(cs.len(), 2);
             let h_a = li.get("path/a").unwrap();
-            let entity_a = cs.get(&h_a).unwrap();
+            let entity_a = test_suite::ready_now(cs.load(&h_a)).unwrap().unwrap();
             assert_eq!(entity_a.entity_type, "test/a");
 
             let h_b = li.get("path/b").unwrap();
-            let entity_b = cs.get(&h_b).unwrap();
+            let entity_b = test_suite::ready_now(cs.load(&h_b)).unwrap().unwrap();
             assert_eq!(entity_b.entity_type, "test/b");
 
             let entries = li.list("path/");

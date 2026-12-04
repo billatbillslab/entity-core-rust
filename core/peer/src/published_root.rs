@@ -196,6 +196,8 @@ impl PublishRootEngine {
     /// `predecessor` chains to it. Re-publishing an unchanged `root_hash` is a
     /// no-op (returns the existing head) so idempotent tree writes don't churn
     /// the chain. Returns the new (or unchanged) head hash.
+    // step 5: calls a synchronous form (K-63).
+    #[allow(clippy::disallowed_methods)]
     pub fn publish(&self, root_hash: Hash) -> Result<Hash, PublishedRootError> {
         self.publish_at(root_hash, now_ms())
     }
@@ -538,6 +540,8 @@ impl PublishRootHook {
     /// bootstrap rebuild that ran before this hook was registered) and so no
     /// change event is coming. A no-op when `root_hash` already matches the
     /// current head.
+    // step 5: calls a synchronous form (K-63).
+    #[allow(clippy::disallowed_methods)]
     pub fn publish_initial(&self, root_hash: Hash) -> Result<Hash, PublishedRootError> {
         match self.guarded_publish(root_hash) {
             Some(r) => r,
@@ -549,7 +553,23 @@ impl PublishRootHook {
         }
     }
 
+    /// [`Self::publish_initial`] through the awaited publisher. With a publish
+    /// in flight, the head is read through the read that waits and fails.
+    pub async fn publish_initial_async(&self, root_hash: Hash) -> Result<Hash, PublishedRootError> {
+        match self.guarded_publish_async(root_hash).await {
+            Some(r) => r,
+            None => self
+                .engine
+                .read_head_async()
+                .await?
+                .map(|(hash, _)| hash)
+                .ok_or(PublishedRootError::SignatureMissing),
+        }
+    }
+
     /// The current head hash, if anything has been published.
+    // step 5: calls a synchronous form (K-63).
+    #[allow(clippy::disallowed_methods)]
     pub fn current_head_hash(&self) -> Option<Hash> {
         self.engine.current_head_hash()
     }
@@ -955,7 +975,8 @@ impl ContentFetcher for HttpPollFetcher {
 
 #[cfg(test)]
 mod tests {
-    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    // Test code keeps the index's synchronous reads and writes, which step 5 keeps, and
+    // `StoreFetcher::serve`'s `ContentStore::get` (a synchronous `ContentFetcher`).
     #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_hash::invariant_signature_path;
@@ -1041,7 +1062,7 @@ mod tests {
         }
     }
 
-    fn build_published(
+    async fn build_published(
         bindings: BTreeMap<String, Hash>,
     ) -> (
         Arc<dyn ContentStore>,
@@ -1065,7 +1086,7 @@ mod tests {
             dummy_identity_hash(),
             format!("/{}/", peer_id),
         );
-        let head = engine.publish(root_hash).unwrap();
+        let head = engine.publish_async(root_hash).await.unwrap();
         (store, li, keypair, peer_id, head)
     }
 
@@ -1111,9 +1132,12 @@ mod tests {
     /// accepted). Satisfaction mode: in-process (GUIDE-CONFORMANCE §5.2b.1,
     /// *no knob exists*). **Mutation RUN 2026-11-02:** the head bound before
     /// `keep_ahead_via` in `publish` (bind, then keep) → red, `[false, false]`
-    /// — two head commits read, no signature found at either.
-    #[test]
-    fn publish_binds_the_signature_before_the_head() {
+    /// — two head commits read, no signature found at either. **Re-taken
+    /// 2026-11-18 (step 5 (c))**, the row now driving `publish_async` and
+    /// sampling the awaited writes: a head bind ahead of `keep_ahead_async` in
+    /// `publish_at_async` → red, `[false, true, false, true]`.
+    #[tokio::test]
+    async fn publish_binds_the_signature_before_the_head() {
         /// Reads the head's signature at the instant the head path is set.
         struct WatchHeadWrite {
             inner: Arc<entity_store::Unhooked>,
@@ -1126,16 +1150,18 @@ mod tests {
             observed: Mutex<Vec<bool>>,
         }
         impl WatchHeadWrite {
-            fn sample(&self, path: &str, head: Hash) {
+            async fn sample(&self, path: &str, head: Hash) {
                 if path != self.head_path {
                     return;
                 }
-                let verified = entity_handler::entity_at_pointer(
+                let verified = entity_handler::load_at_pointer(
                     self.inner.as_ref(),
                     self.store.as_ref(),
                     &self.peer_id,
                     &head,
                 )
+                .await
+                .unwrap()
                 .is_some_and(|sig| {
                     entity_handler::pointer_signature_verifies(&sig, &head, &self.signer)
                 });
@@ -1144,7 +1170,6 @@ mod tests {
         }
         impl LocationIndex for WatchHeadWrite {
             fn set(&self, path: &str, hash: Hash) {
-                self.sample(path, hash);
                 self.inner.set(path, hash)
             }
             fn get(&self, path: &str) -> Option<Hash> {
@@ -1198,8 +1223,6 @@ mod tests {
                 hash: Hash,
                 ctx: entity_store::EmitContext,
             ) -> entity_store::CascadeResult {
-                // `publish` writes through this one, not through `set`.
-                self.sample(path, hash);
                 self.inner.set_with_context(path, hash, ctx)
             }
             fn set_with_context_carrying(
@@ -1210,7 +1233,6 @@ mod tests {
                 carried: &std::collections::HashMap<Hash, entity_entity::Entity>,
                 binds: &std::collections::HashSet<Hash>,
             ) -> entity_store::CascadeResult {
-                self.sample(path, hash);
                 self.inner
                     .set_with_context_carrying(path, hash, ctx, carried, binds)
             }
@@ -1261,6 +1283,104 @@ mod tests {
                 self.inner
                     .compare_and_create_with_context(path, new_hash, ctx)
             }
+            // The awaited writes, which `publish_async` binds through: the
+            // head is sampled on these, and every one is forwarded so the
+            // trait's defaults (the synchronous writes) never run in front
+            // of the inner pipeline.
+            fn set_async<'a>(
+                &'a self,
+                path: &'a str,
+                hash: Hash,
+                ctx: entity_store::EmitContext,
+            ) -> entity_store::PipelineFuture<'a, entity_store::CascadeResult> {
+                Box::pin(async move {
+                    self.sample(path, hash).await;
+                    self.inner.set_async(path, hash, ctx).await
+                })
+            }
+            fn set_carrying_async<'a>(
+                &'a self,
+                path: &'a str,
+                hash: Hash,
+                ctx: entity_store::EmitContext,
+                carried: &'a std::collections::HashMap<Hash, entity_entity::Entity>,
+                binds: &'a std::collections::HashSet<Hash>,
+            ) -> entity_store::PipelineFuture<'a, entity_store::CascadeResult> {
+                Box::pin(async move {
+                    self.sample(path, hash).await;
+                    self.inner
+                        .set_carrying_async(path, hash, ctx, carried, binds)
+                        .await
+                })
+            }
+            fn keep_before_bind_async<'a>(
+                &'a self,
+                path: &'a str,
+                hash: Hash,
+                carried: &'a std::collections::HashMap<Hash, entity_entity::Entity>,
+                binds: &'a std::collections::HashSet<Hash>,
+            ) -> entity_store::PipelineFuture<'a, Vec<entity_store::PreBindRelease>> {
+                self.inner
+                    .keep_before_bind_async(path, hash, carried, binds)
+            }
+            fn merge_committed_async<'a>(
+                &'a self,
+                applied: &'a [(String, Hash)],
+            ) -> entity_store::PipelineFuture<'a, ()> {
+                self.inner.merge_committed_async(applied)
+            }
+            fn remove_async<'a>(
+                &'a self,
+                path: &'a str,
+                ctx: entity_store::EmitContext,
+            ) -> entity_store::PipelineFuture<'a, (Option<Hash>, entity_store::CascadeResult)>
+            {
+                self.inner.remove_async(path, ctx)
+            }
+            fn compare_and_swap_async<'a>(
+                &'a self,
+                path: &'a str,
+                expected: Hash,
+                new_hash: Hash,
+                ctx: entity_store::EmitContext,
+            ) -> entity_store::PipelineFuture<
+                'a,
+                Result<entity_store::CascadeResult, entity_store::CasError>,
+            > {
+                Box::pin(async move {
+                    self.sample(path, new_hash).await;
+                    self.inner
+                        .compare_and_swap_async(path, expected, new_hash, ctx)
+                        .await
+                })
+            }
+            fn compare_and_remove_async<'a>(
+                &'a self,
+                path: &'a str,
+                expected: Hash,
+                ctx: entity_store::EmitContext,
+            ) -> entity_store::PipelineFuture<
+                'a,
+                Result<(Hash, entity_store::CascadeResult), entity_store::CasError>,
+            > {
+                self.inner.compare_and_remove_async(path, expected, ctx)
+            }
+            fn compare_and_create_async<'a>(
+                &'a self,
+                path: &'a str,
+                new_hash: Hash,
+                ctx: entity_store::EmitContext,
+            ) -> entity_store::PipelineFuture<
+                'a,
+                Result<entity_store::CascadeResult, entity_store::CasError>,
+            > {
+                Box::pin(async move {
+                    self.sample(path, new_hash).await;
+                    self.inner
+                        .compare_and_create_async(path, new_hash, ctx)
+                        .await
+                })
+            }
         }
 
         let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
@@ -1291,10 +1411,11 @@ mod tests {
             dummy_identity_hash(),
             format!("/{}/", peer_id),
         );
-        engine.publish(root_hash).unwrap();
+        engine.publish_async(root_hash).await.unwrap();
         bindings.insert("b".to_string(), store.put(leaf_entity("b")).unwrap());
         let head = engine
-            .publish(build_trie(store.as_ref(), &bindings).unwrap())
+            .publish_async(build_trie(store.as_ref(), &bindings).unwrap())
+            .await
             .unwrap();
 
         let observed = watcher.observed.lock().unwrap().clone();
@@ -1387,8 +1508,8 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn publisher_increments_seq_and_chains() {
+    #[tokio::test]
+    async fn publisher_increments_seq_and_chains() {
         let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
             Arc::new(MemoryLocationIndex::new()),
@@ -1406,22 +1527,22 @@ mod tests {
         let root_a = Hash::compute("test", b"root-a");
         let root_b = Hash::compute("test", b"root-b");
 
-        let h0 = engine.publish(root_a).unwrap();
-        let (_, d0) = engine.current_head().unwrap();
+        let h0 = engine.publish_async(root_a).await.unwrap();
+        let (_, d0) = engine.read_head_async().await.unwrap().unwrap();
         assert_eq!(d0.seq, 0);
         assert!(d0.predecessor.is_none());
         assert_eq!(d0.root_hash, root_a);
 
-        let h1 = engine.publish(root_b).unwrap();
-        let (_, d1) = engine.current_head().unwrap();
+        let h1 = engine.publish_async(root_b).await.unwrap();
+        let (_, d1) = engine.read_head_async().await.unwrap().unwrap();
         assert_eq!(d1.seq, 1);
         assert_eq!(d1.predecessor, Some(h0));
         assert_eq!(d1.root_hash, root_b);
 
         // Re-publishing the same root is a no-op (no churn).
-        let h1_again = engine.publish(root_b).unwrap();
+        let h1_again = engine.publish_async(root_b).await.unwrap();
         assert_eq!(h1_again, h1);
-        assert_eq!(engine.current_head().unwrap().1.seq, 1);
+        assert_eq!(engine.read_head_async().await.unwrap().unwrap().1.seq, 1);
     }
 
     // ----- Consumer: verify + walk -----
@@ -1442,12 +1563,12 @@ mod tests {
         )
     }
 
-    #[test]
-    fn consumer_verifies_and_resolves_from_signed_root() {
+    #[tokio::test]
+    async fn consumer_verifies_and_resolves_from_signed_root() {
         let leaf = leaf_entity("alpha");
         let mut bindings = BTreeMap::new();
         bindings.insert("system/a".to_string(), leaf.content_hash);
-        let (store, li, keypair, peer_id, head) = build_published(bindings);
+        let (store, li, keypair, peer_id, head) = build_published(bindings).await;
         store.put(leaf.clone()).unwrap();
 
         let client = client_for(store, li, &keypair, &peer_id, head);
@@ -1460,9 +1581,9 @@ mod tests {
         assert!(client.resolve("system/absent").unwrap().is_none());
     }
 
-    #[test]
-    fn consumer_rejects_forged_root_signature() {
-        let (store, li, keypair, peer_id, head) = build_published(BTreeMap::new());
+    #[tokio::test]
+    async fn consumer_rejects_forged_root_signature() {
+        let (store, li, keypair, peer_id, head) = build_published(BTreeMap::new()).await;
         let client = client_for(store, li.clone(), &keypair, &peer_id, head);
         // Force a garbage signature entity (valid shape, wrong bytes).
         let bad_sig = SignatureData {
@@ -1479,9 +1600,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn consumer_rejects_missing_signature() {
-        let (store, li, keypair, peer_id, head) = build_published(BTreeMap::new());
+    #[tokio::test]
+    async fn consumer_rejects_missing_signature() {
+        let (store, li, keypair, peer_id, head) = build_published(BTreeMap::new()).await;
         let client = client_for(store, li, &keypair, &peer_id, head);
         *client.fetcher.forced_sig.lock().unwrap() = Some(None);
         match client.fetch_root() {
@@ -1490,8 +1611,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn consumer_rejects_seq_rollback() {
+    #[tokio::test]
+    async fn consumer_rejects_seq_rollback() {
         // Publish seq 0 then seq 1 in the same store.
         let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
@@ -1507,8 +1628,14 @@ mod tests {
             dummy_identity_hash(),
             format!("/{}/", peer_id),
         );
-        let h0 = engine.publish(Hash::compute("t", b"r0")).unwrap();
-        let h1 = engine.publish(Hash::compute("t", b"r1")).unwrap();
+        let h0 = engine
+            .publish_async(Hash::compute("t", b"r0"))
+            .await
+            .unwrap();
+        let h1 = engine
+            .publish_async(Hash::compute("t", b"r1"))
+            .await
+            .unwrap();
 
         let client = client_for(store, li, &keypair, &peer_id, h1);
         // Fetch the newer (seq 1) first → caches seq 1.
@@ -1524,15 +1651,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn consumer_rejects_host_fabricated_binding() {
+    #[tokio::test]
+    async fn consumer_rejects_host_fabricated_binding() {
         // The signed trie binds "system/a" → real leaf. A hostile host cannot
         // make resolve() return a different entity for "system/a" (the walk is
         // from the signed root) and cannot inject a binding for an unsigned key.
         let real = leaf_entity("real");
         let mut bindings = BTreeMap::new();
         bindings.insert("system/a".to_string(), real.content_hash);
-        let (store, li, keypair, peer_id, head) = build_published(bindings);
+        let (store, li, keypair, peer_id, head) = build_published(bindings).await;
         store.put(real.clone()).unwrap();
 
         let client = client_for(store, li, &keypair, &peer_id, head);
@@ -1545,12 +1672,12 @@ mod tests {
         assert!(client.resolve("system/evil").unwrap().is_none());
     }
 
-    #[test]
-    fn consumer_rejects_tampered_content() {
+    #[tokio::test]
+    async fn consumer_rejects_tampered_content() {
         let leaf = leaf_entity("honest");
         let mut bindings = BTreeMap::new();
         bindings.insert("system/a".to_string(), leaf.content_hash);
-        let (store, li, keypair, peer_id, head) = build_published(bindings);
+        let (store, li, keypair, peer_id, head) = build_published(bindings).await;
         store.put(leaf.clone()).unwrap();
 
         let client = client_for(store, li, &keypair, &peer_id, head);
@@ -1586,8 +1713,8 @@ mod tests {
     /// The control matters as much as the attack: a key the trie genuinely does
     /// not carry must still be `Ok(None)` afterwards, or the fix has traded a
     /// silent forgery for a loud absence.
-    #[test]
-    fn a_tampered_interior_node_is_a_mismatch_not_an_absence() {
+    #[tokio::test]
+    async fn a_tampered_interior_node_is_a_mismatch_not_an_absence() {
         // Enough keys that the root is a real interior node with children, so
         // the walk has to fetch and verify it before it can find anything.
         let leaves: Vec<Entity> = (0..8).map(|i| leaf_entity(&format!("leaf-{i}"))).collect();
@@ -1595,7 +1722,7 @@ mod tests {
         for (i, l) in leaves.iter().enumerate() {
             bindings.insert(format!("system/k{i}"), l.content_hash);
         }
-        let (store, li, keypair, peer_id, head) = build_published(bindings);
+        let (store, li, keypair, peer_id, head) = build_published(bindings).await;
         for l in &leaves {
             store.put(l.clone()).unwrap();
         }
@@ -1701,8 +1828,8 @@ mod tests {
     /// hash the trie holds. A declaration that does not describe the keys
     /// produces a path the peer does not have — confidently, which is what
     /// makes a wrong prefix worse than a missing one.
-    #[test]
-    fn the_declared_prefix_reconstructs_every_key_to_a_held_path() {
+    #[tokio::test]
+    async fn the_declared_prefix_reconstructs_every_key_to_a_held_path() {
         let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
             Arc::new(MemoryLocationIndex::new()),
@@ -1733,9 +1860,10 @@ mod tests {
             dummy_identity_hash(),
             declared.clone(),
         );
-        let head = engine.publish(root_hash).unwrap();
+        let head = engine.publish_async(root_hash).await.unwrap();
 
-        let published = PublishedRootData::from_entity(&store.get(&head).unwrap()).unwrap();
+        let published =
+            PublishedRootData::from_entity(&store.load(&head).await.unwrap().unwrap()).unwrap();
         assert_eq!(
             published.prefix, declared,
             "the published root MUST carry the prefix its keys are relative to"

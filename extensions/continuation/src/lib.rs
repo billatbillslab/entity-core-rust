@@ -4579,7 +4579,8 @@ fn error_result(status: u32, code: &str, message: &str) -> HandlerResult {
 
 #[cfg(test)]
 mod tests {
-    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    // Rows plant and read fixtures through the index's synchronous primitives
+    // (`LocationIndex::{get, set, list, ...}`), which step 5 keeps.
     #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_store::LocationIndex;
@@ -6055,7 +6056,12 @@ mod tests {
 
         // Verify entity persisted at path with correct type.
         let stored_hash = h.location_index.get(&path).expect("path bound");
-        let stored = h.content_store.get(&stored_hash).expect("entity stored");
+        let stored = h
+            .content_store
+            .load(&stored_hash)
+            .await
+            .unwrap()
+            .expect("entity stored");
         assert_eq!(stored.entity_type, entity_types::TYPE_CONTINUATION);
     }
 
@@ -6121,7 +6127,7 @@ mod tests {
 
         // A state-only rebinding: the same dispatch_capability, a decremented
         // remaining_executions.
-        let bound = cs.get(&li.get(&path).unwrap()).unwrap();
+        let bound = cs.load(&li.get(&path).unwrap()).await.unwrap().unwrap();
         let ciborium::Value::Map(mut fields) =
             ciborium::from_reader::<ciborium::Value, _>(bound.data.as_slice()).unwrap()
         else {
@@ -6380,7 +6386,9 @@ mod tests {
         let stored_hash = h.location_index.get(&path).expect("join path bound");
         let stored = h
             .content_store
-            .get(&stored_hash)
+            .load(&stored_hash)
+            .await
+            .unwrap()
             .expect("join entity stored");
         assert_eq!(stored.entity_type, entity_types::TYPE_CONTINUATION_JOIN);
     }
@@ -6469,11 +6477,15 @@ mod tests {
 
         // Phase: verify cap chain was persisted to content store (root + child).
         assert!(
-            h.content_store.get(&root.content_hash).is_some(),
+            h.content_store
+                .load(&root.content_hash)
+                .await
+                .unwrap()
+                .is_some(),
             "root cap should be persisted"
         );
         assert!(
-            h.content_store.get(&cap_hash).is_some(),
+            h.content_store.load(&cap_hash).await.unwrap().is_some(),
             "leaf cap should be persisted"
         );
     }
@@ -6549,7 +6561,12 @@ mod tests {
 
         // Round-trip: stored continuation should carry result_merge=true.
         let stored_hash = h.location_index.get(&path).expect("path bound");
-        let stored = h.content_store.get(&stored_hash).expect("entity stored");
+        let stored = h
+            .content_store
+            .load(&stored_hash)
+            .await
+            .unwrap()
+            .expect("entity stored");
         let val: ciborium::Value = ciborium::from_reader(stored.data.as_slice()).unwrap();
         let map = val.as_map().unwrap();
         let rm = map
@@ -6882,7 +6899,7 @@ mod tests {
             "ECFv1-SHA-256 hex has the 00 format-code prefix"
         );
         // The marker entity's content_hash matches the terminal segment.
-        let marker = h.content_store.get(&entry.hash).unwrap();
+        let marker = h.content_store.load(&entry.hash).await.unwrap().unwrap();
         assert_eq!(marker.entity_type, "system/runtime/chain-error-lost");
         assert_eq!(marker.content_hash.to_hex(), tail);
     }
@@ -6978,7 +6995,12 @@ mod tests {
             "non-path-safe reason routed to unspecified_error"
         );
         // Body still carries the raw `code` field.
-        let marker = h.content_store.get(&entries[0].hash).unwrap();
+        let marker = h
+            .content_store
+            .load(&entries[0].hash)
+            .await
+            .unwrap()
+            .unwrap();
         let v: ciborium::Value = ciborium::from_reader(marker.data.as_slice()).unwrap();
         let map = v.as_map().unwrap();
         let code = map
@@ -7016,7 +7038,12 @@ mod tests {
         );
         let entries = h.location_index.list(&prefix);
         assert_eq!(entries.len(), 1);
-        let marker = h.content_store.get(&entries[0].hash).unwrap();
+        let marker = h
+            .content_store
+            .load(&entries[0].hash)
+            .await
+            .unwrap()
+            .unwrap();
         let v: ciborium::Value = ciborium::from_reader(marker.data.as_slice()).unwrap();
         let map = v.as_map().unwrap();
         let mirror_field = map
@@ -7179,7 +7206,9 @@ mod tests {
         );
         let marker = h
             .content_store
-            .get(&entries[0].hash)
+            .load(&entries[0].hash)
+            .await
+            .unwrap()
             .expect("marker in store");
         assert_eq!(marker.entity_type, "system/runtime/chain-error-lost");
         let v: ciborium::Value = ciborium::from_reader(marker.data.as_slice()).unwrap();
@@ -7591,7 +7620,12 @@ mod tests {
             .get(&susp_path)
             .expect("suspended entity bound at path");
         assert_eq!(
-            h.content_store.get(&susp_hash).unwrap().entity_type,
+            h.content_store
+                .load(&susp_hash)
+                .await
+                .unwrap()
+                .unwrap()
+                .entity_type,
             "system/continuation/suspended"
         );
     }
@@ -7974,17 +8008,22 @@ mod tests {
     }
 
     /// Read the stored join entity back out of the tree, decoded.
-    fn loaded_join(h: &ContinuationHandler, path: &str) -> JoinData {
+    async fn loaded_join(h: &ContinuationHandler, path: &str) -> JoinData {
         let hash = h.location_index.get(path).expect("join present");
-        let entity = h.content_store.get(&hash).expect("join entity stored");
+        let entity = h
+            .content_store
+            .load(&hash)
+            .await
+            .unwrap()
+            .expect("join entity stored");
         decode_join(&entity).expect("decode join")
     }
 
     /// Rewrite the stored join's `round_started_ms` to `ago_ms` in the past,
     /// simulating a round that has been open that long — the same input a
     /// slow round produces, without sleeping in the suite.
-    fn backdate_join_round(h: &ContinuationHandler, path: &str, ago_ms: u64) {
-        let mut join = loaded_join(h, path);
+    async fn backdate_join_round(h: &ContinuationHandler, path: &str, ago_ms: u64) {
+        let mut join = loaded_join(h, path).await;
         let started = join
             .round_started_ms
             .expect("backdate: round not armed — the first slot should have armed it");
@@ -7995,12 +8034,19 @@ mod tests {
     }
 
     /// Decode every bound lost marker carrying `reason`.
-    fn lost_markers_with_reason(h: &ContinuationHandler, reason: &str) -> Vec<ciborium::Value> {
+    async fn lost_markers_with_reason(
+        h: &ContinuationHandler,
+        reason: &str,
+    ) -> Vec<ciborium::Value> {
         let prefix = format!("/{}/system/runtime/chain-errors/lost/", test_peer_id());
-        h.location_index
-            .list(&prefix)
+        let mut bodies = Vec::new();
+        for entry in h.location_index.list(&prefix) {
+            if let Some(ent) = h.content_store.load(&entry.hash).await.unwrap() {
+                bodies.push(ent);
+            }
+        }
+        bodies
             .into_iter()
-            .filter_map(|entry| h.content_store.get(&entry.hash))
             .filter_map(|ent| {
                 let v: ciborium::Value = ciborium::from_reader(ent.data.as_slice()).ok()?;
                 let m = v.as_map()?;
@@ -8069,7 +8115,7 @@ mod tests {
             "must not dispatch on an incomplete round"
         );
 
-        backdate_join_round(&h, &path, 5_000); // 5s open against a 50ms budget
+        backdate_join_round(&h, &path, 5_000).await; // 5s open against a 50ms budget
 
         // Round 2 opens: slot a arrives again — the dead round must be
         // reaped first or this slot lands in it and the join stays wedged.
@@ -8083,7 +8129,7 @@ mod tests {
         );
         assert_eq!(h.handle(&ctx).await.unwrap().status, STATUS_OK);
 
-        let markers = lost_markers_with_reason(&h, CODE_JOIN_INCOMPLETE);
+        let markers = lost_markers_with_reason(&h, CODE_JOIN_INCOMPLETE).await;
         assert_eq!(
             markers.len(),
             1,
@@ -8094,7 +8140,7 @@ mod tests {
             vec!["b".to_string()],
             "the abandoned round was short exactly b"
         );
-        let join = loaded_join(&h, &path);
+        let join = loaded_join(&h, &path).await;
         assert!(
             !join.received.contains_key("b"),
             "slot b survived the abandon — the round did not reset"
@@ -8158,7 +8204,7 @@ mod tests {
             mock.clone(),
         );
         assert_eq!(h.handle(&ctx).await.unwrap().status, STATUS_OK);
-        backdate_join_round(&h, &path_a, 5_000); // 5s open against a 50ms budget
+        backdate_join_round(&h, &path_a, 5_000).await; // 5s open against a 50ms budget
 
         // A's own arrival above already paid for one throttled sweep pass
         // (a no-op — A had not armed yet at that point). Reset the throttle
@@ -8179,7 +8225,7 @@ mod tests {
         );
         assert_eq!(h.handle(&ctx).await.unwrap().status, STATUS_OK);
 
-        let markers = lost_markers_with_reason(&h, CODE_JOIN_INCOMPLETE);
+        let markers = lost_markers_with_reason(&h, CODE_JOIN_INCOMPLETE).await;
         assert_eq!(
             markers.len(),
             1,
@@ -8191,7 +8237,7 @@ mod tests {
             "A's abandoned round was short exactly b"
         );
 
-        let join_a = loaded_join(&h, &path_a);
+        let join_a = loaded_join(&h, &path_a).await;
         assert!(
             join_a.received.is_empty(),
             "A's round must have been reset by the sweep, not left wedged"
@@ -8228,9 +8274,9 @@ mod tests {
             mock.clone(),
         );
         assert_eq!(h.handle(&ctx).await.unwrap().status, STATUS_OK);
-        assert_eq!(loaded_join(&h, &path).round_id, 0);
+        assert_eq!(loaded_join(&h, &path).await.round_id, 0);
 
-        backdate_join_round(&h, &path, 5_000);
+        backdate_join_round(&h, &path, 5_000).await;
 
         // Round 1 opens: slot a arrives tagged round 1. The touch reaps the
         // dead round 0 (round_id 0->1), then a(round 1) accumulates.
@@ -8244,7 +8290,7 @@ mod tests {
         );
         assert_eq!(h.handle(&ctx).await.unwrap().status, STATUS_OK);
         assert_eq!(
-            loaded_join(&h, &path).round_id,
+            loaded_join(&h, &path).await.round_id,
             1,
             "abandon should have advanced the round to 1"
         );
@@ -8275,10 +8321,10 @@ mod tests {
             "a mixed-generation round FIRED — the straggler bled across"
         );
         assert!(
-            !loaded_join(&h, &path).received.contains_key("b"),
+            !loaded_join(&h, &path).await.received.contains_key("b"),
             "the round-0 straggler b landed in round 1 — the §4.1 guard did not hold"
         );
-        let late = lost_markers_with_reason(&h, CODE_JOIN_LATE);
+        let late = lost_markers_with_reason(&h, CODE_JOIN_LATE).await;
         assert_eq!(late.len(), 1);
         assert_eq!(marker_join_slots(&late[0]), vec!["b".to_string()]);
 
@@ -8342,7 +8388,7 @@ mod tests {
         );
         assert_eq!(h.handle(&ctx).await.unwrap().status, STATUS_OK);
         assert_eq!(dispatched.lock().unwrap().len(), 1, "round 0 did not fire");
-        assert_eq!(loaded_join(&h, &path).round_id, 1);
+        assert_eq!(loaded_join(&h, &path).await.round_id, 1);
 
         // Untagged slots must be admitted despite round_id=1.
         let ctx = join_slot_advance_ctx(
@@ -8374,7 +8420,9 @@ mod tests {
             2,
             "the untagged round did not fire (admitted)"
         );
-        assert!(lost_markers_with_reason(&h, CODE_JOIN_LATE).is_empty());
+        assert!(lost_markers_with_reason(&h, CODE_JOIN_LATE)
+            .await
+            .is_empty());
     }
 
     /// No-silent-change: a deadline-less (wait-forever) join never turns a
@@ -8408,7 +8456,7 @@ mod tests {
 
         assert_eq!(dispatched.lock().unwrap().len(), 1);
         assert_eq!(
-            loaded_join(&h, &path).round_id,
+            loaded_join(&h, &path).await.round_id,
             0,
             "a deadline-less join advanced round_id on fire — must stay 0"
         );
@@ -8453,27 +8501,29 @@ mod tests {
         );
         assert_eq!(h.handle(&ctx).await.unwrap().status, STATUS_OK);
 
-        let dispatched = dispatched.lock().unwrap();
-        assert_eq!(
-            dispatched.len(),
-            1,
-            "the barrier did not fire — a delivered error still fills its slot"
-        );
-        let map = decoded_params_map(&dispatched[0]);
-        let bad = map_get(&map, "bad").expect("bad slot present").clone();
-        let bad_map = bad.as_map().unwrap();
-        let code = bad_map
-            .iter()
-            .find(|(k, _)| k.as_text() == Some("code"))
-            .and_then(|(_, v)| v.as_text());
-        assert_eq!(code, Some("compute_failed"), "error payload lost its shape");
-        assert_eq!(
-            map_get(&map, "good").and_then(|v| v.as_text()),
-            Some("clean-value"),
-            "clean slot was disturbed by its errored sibling"
-        );
+        {
+            let dispatched = dispatched.lock().unwrap();
+            assert_eq!(
+                dispatched.len(),
+                1,
+                "the barrier did not fire — a delivered error still fills its slot"
+            );
+            let map = decoded_params_map(&dispatched[0]);
+            let bad = map_get(&map, "bad").expect("bad slot present").clone();
+            let bad_map = bad.as_map().unwrap();
+            let code = bad_map
+                .iter()
+                .find(|(k, _)| k.as_text() == Some("code"))
+                .and_then(|(_, v)| v.as_text());
+            assert_eq!(code, Some("compute_failed"), "error payload lost its shape");
+            assert_eq!(
+                map_get(&map, "good").and_then(|v| v.as_text()),
+                Some("clean-value"),
+                "clean slot was disturbed by its errored sibling"
+            );
+        }
 
-        let markers = lost_markers_with_reason(&h, CODE_JOIN_ERROR_SLOT);
+        let markers = lost_markers_with_reason(&h, CODE_JOIN_ERROR_SLOT).await;
         assert_eq!(markers.len(), 1);
         assert_eq!(marker_join_slots(&markers[0]), vec!["bad".to_string()]);
     }
@@ -8508,7 +8558,7 @@ mod tests {
         );
         assert_eq!(h.handle(&ctx).await.unwrap().status, STATUS_OK);
 
-        backdate_join_round(&h, &path, 5_000);
+        backdate_join_round(&h, &path, 5_000).await;
 
         // Any subsequent touch reaps the expired round — here, slot "b" of
         // the next (fresh) round.

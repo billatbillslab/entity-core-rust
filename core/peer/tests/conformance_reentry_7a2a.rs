@@ -14,7 +14,7 @@
 //! one path where the caller hands it the chain on the wire.
 //! `2026-08-14-e-full-surface-three-way-and-rust-dispatch-outbound-502.md`.
 
-// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+// Test code keeps the index's synchronous reads and writes, which step 5 keeps.
 #![allow(clippy::disallowed_methods)]
 #![cfg(all(feature = "conformance", feature = "capability-handler"))]
 
@@ -431,12 +431,13 @@ async fn dispatch_outbound_roundtrip_op(
         granted,
         Granted::SelfNotTarget | Granted::UnresolvableIdentity
     ) {
-        entity_handler::record_issuance(
+        entity_handler::record_issuance_async(
             &a_pid,
             &cap_entity,
             a_shared.content_store.as_ref(),
-            a_shared.location_index.as_ref(),
+            a_shared.pipeline.as_ref(),
         )
+        .await
         .expect("A records the root it signed");
     }
 
@@ -474,11 +475,15 @@ async fn dispatch_outbound_roundtrip_op(
     // seen A's (or C's) `system/peer` entity in its store; they arrive in-band.
     let a_peer_entity = a_shared
         .content_store
-        .get(&a_identity_hash)
+        .load(&a_identity_hash)
+        .await
+        .unwrap()
         .expect("A holds its own identity entity");
     let b_peer_entity = b_shared
         .content_store
-        .get(&b_identity_hash)
+        .load(&b_identity_hash)
+        .await
+        .unwrap()
         .expect("B holds its own identity entity");
     let target_bytes = cap_entity.content_hash.to_bytes();
     let by_a = || {

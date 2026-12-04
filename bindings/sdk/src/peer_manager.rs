@@ -425,21 +425,21 @@ impl PeerManager {
     /// Discover handler interfaces registered on a peer. Called from
     /// WASM-only `render_dom` paths (execute_console).
     #[allow(dead_code)]
-    pub fn discover_handlers(&self, peer_id: &str) -> Vec<HandlerInfo> {
-        self.sdk
-            .peer(peer_id)
-            .map(|ctx| ctx.discover_handlers())
-            .unwrap_or_default()
+    pub fn discover_handlers(&self, peer_id: &str) -> crate::sdk::SdkFuture<Vec<HandlerInfo>> {
+        match self.sdk.peer(peer_id) {
+            Some(ctx) => ctx.discover_handlers(),
+            None => Box::pin(async { Ok(Vec::new()) }),
+        }
     }
 
     /// Discover type definitions registered on a peer (SDK-OPERATIONS §9.2).
     /// Mirrors [`discover_handlers`].
     #[allow(dead_code)]
-    pub fn discover_types(&self, peer_id: &str) -> Vec<TypeInfo> {
-        self.sdk
-            .peer(peer_id)
-            .map(|ctx| ctx.discover_types())
-            .unwrap_or_default()
+    pub fn discover_types(&self, peer_id: &str) -> crate::sdk::SdkFuture<Vec<TypeInfo>> {
+        match self.sdk.peer(peer_id) {
+            Some(ctx) => ctx.discover_types(),
+            None => Box::pin(async { Ok(Vec::new()) }),
+        }
     }
 
     /// List pending inbox entries on a peer (SDK-EXTENSION-OPERATIONS §7).
@@ -453,8 +453,15 @@ impl PeerManager {
 
     /// Read a specific inbox delivery by relative path (under `system/inbox/`).
     #[allow(dead_code)]
-    pub fn inbox_get(&self, peer_id: &str, relative_path: &str) -> Option<Entity> {
-        self.sdk.peer(peer_id)?.inbox_get(relative_path)
+    pub fn inbox_get(
+        &self,
+        peer_id: &str,
+        relative_path: &str,
+    ) -> crate::sdk::SdkFuture<Option<Entity>> {
+        match self.sdk.peer(peer_id) {
+            Some(ctx) => ctx.inbox_get(relative_path),
+            None => Box::pin(async { Ok(None) }),
+        }
     }
 
     /// History query on a peer (SDK-EXTENSION-OPERATIONS §5).
@@ -547,11 +554,14 @@ impl PeerManager {
 
     /// List active subscriptions on a peer (SDK-EXTENSION-OPERATIONS §3).
     #[allow(dead_code)]
-    pub fn list_subscriptions(&self, peer_id: &str) -> Vec<SubscriptionInfo> {
-        self.sdk
-            .peer(peer_id)
-            .map(|ctx| ctx.list_subscriptions())
-            .unwrap_or_default()
+    pub fn list_subscriptions(
+        &self,
+        peer_id: &str,
+    ) -> crate::sdk::SdkFuture<Vec<SubscriptionInfo>> {
+        match self.sdk.peer(peer_id) {
+            Some(ctx) => ctx.list_subscriptions(),
+            None => Box::pin(async { Ok(Vec::new()) }),
+        }
     }
 
     /// Explicit unsubscribe by id on a peer.
@@ -665,17 +675,6 @@ impl PeerManager {
         }
     }
 
-    /// Store an entity at a full qualified path (L0 direct).
-    ///
-    /// Prefer [`dispatch_write`](Self::dispatch_write) for state mutations —
-    /// this stays available for bootstrapping and tests.
-    #[allow(dead_code)]
-    #[deprecated(note = "use `put_entity_async`: it waits until the write is kept (K-55)")]
-    #[allow(deprecated)]
-    pub fn put_entity(&self, peer_id: &str, path: &str, entity: Entity) -> Option<Hash> {
-        self.sdk.peer(peer_id)?.store().put(path, entity).ok()
-    }
-
     /// [`Self::put_entity`], awaited (L0): kept before it returns, and the
     /// outcome says whether a consumer halted (K-55).
     pub async fn put_entity_async(
@@ -775,12 +774,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn tree_listing_returns_qualified_paths() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn tree_listing_returns_qualified_paths() {
         let pm = PeerManager::new();
         let pid = pm.primary_peer_id().to_string();
         let path = format!("/{}/docs/readme", pid);
-        pm.put_entity(&pid, &path, make_entity("test/t", "hello"));
+        pm.put_entity_async(&pid, &path, make_entity("test/t", "hello"))
+            .await
+            .unwrap();
         let entries = pm.tree_listing(&pid, &format!("/{}/docs/", pid));
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, format!("/{}/docs/readme", pid));
@@ -818,15 +819,19 @@ mod tests {
         assert_eq!(pm.generation(), 0);
     }
 
-    #[test]
-    fn put_entity_increments_generation() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn put_entity_increments_generation() {
         let pm = PeerManager::new();
         let pid = pm.primary_peer_id().to_string();
         let p1 = format!("/{}/test/a", pid);
         let p2 = format!("/{}/test/b", pid);
-        pm.put_entity(&pid, &p1, make_entity("t", "1"));
+        pm.put_entity_async(&pid, &p1, make_entity("t", "1"))
+            .await
+            .unwrap();
         assert_eq!(pm.generation(), 1);
-        pm.put_entity(&pid, &p2, make_entity("t", "2"));
+        pm.put_entity_async(&pid, &p2, make_entity("t", "2"))
+            .await
+            .unwrap();
         assert_eq!(pm.generation(), 2);
     }
 
@@ -854,11 +859,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn discover_handlers_finds_bootstrapped() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn discover_handlers_finds_bootstrapped() {
         let pm = PeerManager::new();
         let pid = pm.primary_peer_id();
-        let handlers = pm.discover_handlers(pid);
+        let handlers = pm.discover_handlers(pid).await.unwrap();
         assert!(
             !handlers.is_empty(),
             "should discover bootstrapped handlers"
@@ -878,11 +883,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn discover_handlers_sorted_by_pattern() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn discover_handlers_sorted_by_pattern() {
         let pm = PeerManager::new();
         let pid = pm.primary_peer_id();
-        let handlers = pm.discover_handlers(pid);
+        let handlers = pm.discover_handlers(pid).await.unwrap();
         for pair in handlers.windows(2) {
             assert!(
                 pair[0].pattern <= pair[1].pattern,
@@ -891,22 +896,22 @@ mod tests {
         }
     }
 
-    #[test]
-    fn discover_types_finds_bootstrapped() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn discover_types_finds_bootstrapped() {
         let pm = PeerManager::new();
         let pid = pm.primary_peer_id();
-        let types = pm.discover_types(pid);
+        let types = pm.discover_types(pid).await.unwrap();
         assert!(
             !types.is_empty(),
             "should discover bootstrapped type definitions"
         );
     }
 
-    #[test]
-    fn discover_types_sorted_by_type_path() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn discover_types_sorted_by_type_path() {
         let pm = PeerManager::new();
         let pid = pm.primary_peer_id();
-        let types = pm.discover_types(pid);
+        let types = pm.discover_types(pid).await.unwrap();
         for pair in types.windows(2) {
             assert!(
                 pair[0].type_path <= pair[1].type_path,
@@ -915,10 +920,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn discover_types_unknown_peer_returns_empty() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn discover_types_unknown_peer_returns_empty() {
         let pm = PeerManager::new();
-        let types = pm.discover_types("nonexistent-peer-id");
+        let types = pm.discover_types("nonexistent-peer-id").await.unwrap();
         assert!(types.is_empty());
     }
 
@@ -928,16 +933,24 @@ mod tests {
         assert!(pm.inbox_list("nonexistent-peer-id").is_empty());
     }
 
-    #[test]
-    fn list_subscriptions_empty_for_fresh_peer() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn list_subscriptions_empty_for_fresh_peer() {
         let pm = PeerManager::new();
-        assert!(pm.list_subscriptions(pm.primary_peer_id()).is_empty());
+        assert!(pm
+            .list_subscriptions(pm.primary_peer_id())
+            .await
+            .unwrap()
+            .is_empty());
     }
 
-    #[test]
-    fn list_subscriptions_unknown_peer_returns_empty() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn list_subscriptions_unknown_peer_returns_empty() {
         let pm = PeerManager::new();
-        assert!(pm.list_subscriptions("nonexistent-peer-id").is_empty());
+        assert!(pm
+            .list_subscriptions("nonexistent-peer-id")
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -959,7 +972,7 @@ mod tests {
             ])),
         )
         .unwrap();
-        ctx.store().put(&cfg_path, cfg).unwrap();
+        ctx.store().put_async(&cfg_path, cfg).await.unwrap();
 
         // L1 put through emit pathway so the history engine records.
         ctx.put(&path, Entity::new("test/v", to_ecf(&text("a"))).unwrap())
@@ -1005,17 +1018,18 @@ mod tests {
             .is_err());
     }
 
-    #[test]
-    fn inbox_routes_to_peer() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn inbox_routes_to_peer() {
         use entity_ecf::{text, to_ecf};
         let pm = PeerManager::new();
         let pid = pm.primary_peer_id().to_string();
         let path = format!("/{}/system/inbox/sub-1/note", pid);
-        pm.put_entity(
+        pm.put_entity_async(
             &pid,
             &path,
             Entity::new("test/note", to_ecf(&text("hi"))).unwrap(),
         )
+        .await
         .expect("seed put");
 
         let entries = pm.inbox_list(&pid);
@@ -1023,6 +1037,8 @@ mod tests {
 
         let got = pm
             .inbox_get(&pid, "sub-1/note")
+            .await
+            .unwrap()
             .expect("get should resolve");
         assert_eq!(got.entity_type, "test/note");
     }
@@ -1035,11 +1051,12 @@ mod tests {
         let pid = pm.primary_peer_id().to_string();
 
         let target = format!("/{}/app/test/article", pid);
-        pm.put_entity(
+        pm.put_entity_async(
             &pid,
             &target,
             Entity::new("test/article", to_ecf(&text("hi"))).unwrap(),
         )
+        .await
         .expect("put should succeed");
 
         let expr = Entity::new(
@@ -1065,11 +1082,12 @@ mod tests {
         let pid = pm.primary_peer_id().to_string();
 
         for i in 0..2 {
-            pm.put_entity(
+            pm.put_entity_async(
                 &pid,
                 &format!("/{}/app/test/widget-{}", pid, i),
                 Entity::new("test/widget", to_ecf(&text("x"))).unwrap(),
             )
+            .await
             .expect("put should succeed");
         }
 
@@ -1112,8 +1130,8 @@ mod tests {
         assert!(result.is_err(), "unknown peer should yield Err");
     }
 
-    #[test]
-    fn two_peer_routing_isolates_state() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn two_peer_routing_isolates_state() {
         let mut pm = PeerManager::new();
         let pid1 = pm.primary_peer_id().to_string();
 
@@ -1126,7 +1144,9 @@ mod tests {
 
         // Write to peer1's tree.
         let path1 = format!("/{}/test/data", pid1);
-        pm.put_entity(&pid1, &path1, make_entity("t", "from-peer1"));
+        pm.put_entity_async(&pid1, &path1, make_entity("t", "from-peer1"))
+            .await
+            .unwrap();
         assert!(pm.get_entity(&pid1, &path1).is_some());
 
         // Peer2 should NOT see peer1's data.
@@ -1134,7 +1154,9 @@ mod tests {
 
         // Write to peer2's tree.
         let path2 = format!("/{}/test/data", pid2);
-        pm.put_entity(&pid2, &path2, make_entity("t", "from-peer2"));
+        pm.put_entity_async(&pid2, &path2, make_entity("t", "from-peer2"))
+            .await
+            .unwrap();
         assert!(pm.get_entity(&pid2, &path2).is_some());
         assert!(pm.get_entity(&pid1, &path2).is_none());
     }

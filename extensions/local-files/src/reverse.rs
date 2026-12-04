@@ -12,7 +12,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use entity_content::{blob_chunk_size, create_blob_fastcdc, reassemble, reassemble_stream};
+use entity_content::{
+    blob_chunk_size, create_blob_fastcdc, reassemble_async, reassemble_stream_async,
+};
 use entity_entity::EntityUri;
 use entity_hash::Hash;
 use entity_store::{ChangeType, ContentStore, TreeChangeEvent};
@@ -214,16 +216,17 @@ async fn reverse_write_file(
     }
     let total_size = file_data.size;
     if total_size >= STREAMING_THRESHOLD {
-        let store = handler.content_store.clone();
-        let blob_hash = file_data.content;
-        crate::atomic::atomic_write_stream(fs_path, |w| {
-            reassemble_stream(&store, &blob_hash, w)
-                .map(|_| ())
-                .map_err(|e| std::io::Error::other(e.to_string()))
-        })
-        .map_err(|e| format!("write (stream): {e}"))?;
+        let (mut file, tmp_path) =
+            crate::atomic::open_stream_tmp(fs_path).map_err(|e| format!("write (stream): {e}"))?;
+        let filled = reassemble_stream_async(&handler.content_store, &file_data.content, &mut file)
+            .await
+            .map(|_| ())
+            .map_err(|e| std::io::Error::other(e.to_string()));
+        crate::atomic::finish_stream_tmp(fs_path, file, &tmp_path, filled)
+            .map_err(|e| format!("write (stream): {e}"))?;
     } else {
-        let bytes = reassemble(&handler.content_store, &file_data.content)
+        let bytes = reassemble_async(&handler.content_store, &file_data.content)
+            .await
             .map_err(|e| format!("reassemble: {e}"))?;
         crate::atomic::atomic_write(fs_path, &bytes).map_err(|e| format!("write: {e}"))?;
     }

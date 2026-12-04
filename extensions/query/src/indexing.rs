@@ -310,73 +310,89 @@ mod tests {
         Entity::new(type_str, entity_ecf::to_ecf(&entity_ecf::text(data_str))).unwrap()
     }
 
-    #[test]
-    fn test_set_updates_indexes() {
+    /// The indexer over a real pipeline: the road a write reaches it by.
+    fn indexed() -> (
+        Arc<MemoryContentStore>,
+        Arc<QueryIndexes>,
+        Arc<NotifyingLocationIndex>,
+    ) {
         let content_store = Arc::new(MemoryContentStore::new());
-        let base_index = Arc::new(MemoryLocationIndex::new());
         let indexes = Arc::new(QueryIndexes::new());
-        let indexing =
-            IndexingLocationIndex::new(base_index.clone(), content_store.clone(), indexes.clone());
-
-        let entity = make_entity("app/user", "alice");
-        let hash = content_store.put(entity).unwrap();
-        indexing.set("users/alice", hash);
-
-        // Verify index was updated synchronously
-        let results = indexes.query_type_index("app/user");
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].path, "users/alice");
+        let pipeline = dispatcher();
+        pipeline.register_hook(Arc::new(QueryIndexHook::new(
+            content_store.clone(),
+            indexes.clone(),
+            PEER,
+        )));
+        (content_store, indexes, pipeline)
     }
 
-    #[test]
-    fn test_remove_cleans_indexes() {
-        let content_store = Arc::new(MemoryContentStore::new());
-        let base_index = Arc::new(MemoryLocationIndex::new());
-        let indexes = Arc::new(QueryIndexes::new());
-        let indexing =
-            IndexingLocationIndex::new(base_index.clone(), content_store.clone(), indexes.clone());
+    #[tokio::test]
+    async fn test_set_updates_indexes() {
+        let (content_store, indexes, pipeline) = indexed();
 
         let entity = make_entity("app/user", "alice");
         let hash = content_store.put(entity).unwrap();
-        indexing.set("users/alice", hash);
+        pipeline
+            .set_async(&at("users/alice"), hash, ExecutionContext::default())
+            .await;
+
+        // Verify index was updated before the write returned
+        let results = indexes.query_type_index("app/user");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].path, at("users/alice"));
+    }
+
+    #[tokio::test]
+    async fn test_remove_cleans_indexes() {
+        let (content_store, indexes, pipeline) = indexed();
+
+        let entity = make_entity("app/user", "alice");
+        let hash = content_store.put(entity).unwrap();
+        pipeline
+            .set_async(&at("users/alice"), hash, ExecutionContext::default())
+            .await;
         assert_eq!(indexes.query_type_index("app/user").len(), 1);
 
-        indexing.remove("users/alice");
+        pipeline
+            .remove_async(&at("users/alice"), ExecutionContext::default())
+            .await;
         assert!(indexes.query_type_index("app/user").is_empty());
     }
 
-    #[test]
-    fn test_update_replaces_indexes() {
-        let content_store = Arc::new(MemoryContentStore::new());
-        let base_index = Arc::new(MemoryLocationIndex::new());
-        let indexes = Arc::new(QueryIndexes::new());
-        let indexing =
-            IndexingLocationIndex::new(base_index.clone(), content_store.clone(), indexes.clone());
+    #[tokio::test]
+    async fn test_update_replaces_indexes() {
+        let (content_store, indexes, pipeline) = indexed();
 
         let e1 = make_entity("app/user", "alice");
         let h1 = content_store.put(e1).unwrap();
-        indexing.set("path/x", h1);
+        pipeline
+            .set_async(&at("path/x"), h1, ExecutionContext::default())
+            .await;
         assert_eq!(indexes.query_type_index("app/user").len(), 1);
 
         let e2 = make_entity("app/order", "order1");
         let h2 = content_store.put(e2).unwrap();
-        indexing.set("path/x", h2);
+        pipeline
+            .set_async(&at("path/x"), h2, ExecutionContext::default())
+            .await;
         assert!(indexes.query_type_index("app/user").is_empty());
         assert_eq!(indexes.query_type_index("app/order").len(), 1);
     }
 
-    #[test]
-    fn test_same_hash_no_reindex() {
-        let content_store = Arc::new(MemoryContentStore::new());
-        let base_index = Arc::new(MemoryLocationIndex::new());
-        let indexes = Arc::new(QueryIndexes::new());
-        let indexing =
-            IndexingLocationIndex::new(base_index.clone(), content_store.clone(), indexes.clone());
+    #[tokio::test]
+    async fn test_same_hash_no_reindex() {
+        let (content_store, indexes, pipeline) = indexed();
 
         let entity = make_entity("app/user", "alice");
         let hash = content_store.put(entity).unwrap();
-        indexing.set("users/alice", hash);
-        indexing.set("users/alice", hash); // same hash — no-op
+        pipeline
+            .set_async(&at("users/alice"), hash, ExecutionContext::default())
+            .await;
+        // same hash — no-op
+        pipeline
+            .set_async(&at("users/alice"), hash, ExecutionContext::default())
+            .await;
 
         assert_eq!(indexes.query_type_index("app/user").len(), 1);
     }
@@ -544,25 +560,31 @@ mod tests {
 
     /// The losing side of a CAS must leave the query indexes untouched: a
     /// rejected compare-and-swap wrote nothing, so it must not re-index either.
-    #[test]
-    fn a_losing_cas_does_not_disturb_the_indexes() {
-        let content_store = Arc::new(MemoryContentStore::new());
-        let base = Arc::new(MemoryLocationIndex::new());
-        let indexes = Arc::new(QueryIndexes::new());
-        let indexing =
-            IndexingLocationIndex::new(base.clone(), content_store.clone(), indexes.clone());
+    #[tokio::test]
+    async fn a_losing_cas_does_not_disturb_the_indexes() {
+        let (content_store, indexes, pipeline) = indexed();
+        let p = at("p/x");
 
         let h1 = content_store.put(make_entity("app/user", "alice")).unwrap();
         let h2 = content_store
             .put(make_entity("app/order", "order1"))
             .unwrap();
-        indexing.set("p/x", h1);
+        pipeline
+            .set_async(&p, h1, ExecutionContext::default())
+            .await;
         assert_eq!(indexes.query_type_index("app/user").len(), 1);
 
         // Expect a value that is not there: the CAS must fail and change nothing.
         let stale = content_store.put(make_entity("app/user", "stale")).unwrap();
-        assert!(indexing.compare_and_swap("p/x", stale, h2).is_err());
-        assert_eq!(indexing.get("p/x"), Some(h1), "a losing CAS wrote anyway");
+        assert!(pipeline
+            .compare_and_swap_async(&p, stale, h2, ExecutionContext::default())
+            .await
+            .is_err());
+        assert_eq!(
+            pipeline.lookup(&p).await.unwrap(),
+            Some(h1),
+            "a losing CAS wrote anyway"
+        );
         assert_eq!(
             indexes.query_type_index("app/user").len(),
             1,
@@ -780,6 +802,19 @@ mod tests {
                 type_paths(&self.indexes, "app/cascaded"),
             ));
             Ok(())
+        }
+        fn on_tree_change_async<'a>(
+            &'a self,
+            event: &'a TreeChangeEvent,
+            _ctx: &'a mut ExecutionContext,
+        ) -> PipelineFuture<'a, Result<(), CascadeHalt>> {
+            Box::pin(async move {
+                self.seen.lock().unwrap().push((
+                    event.path.clone(),
+                    type_paths(&self.indexes, "app/cascaded"),
+                ));
+                Ok(())
+            })
         }
         fn name(&self) -> &str {
             "test/querier"

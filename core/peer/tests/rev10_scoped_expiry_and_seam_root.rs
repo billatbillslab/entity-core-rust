@@ -32,7 +32,7 @@
 //! is not sufficient on a peer with a `system/capability:request` handler,
 //! because `request` mints a **root**.
 
-// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+// Test code keeps the index's synchronous reads and writes, which step 5 keeps.
 #![allow(clippy::disallowed_methods)]
 #![cfg(feature = "capability-handler")]
 
@@ -114,11 +114,13 @@ async fn minted_token_for(
 
     let session = server_shared
         .tree
-        .get(&format!(
+        .load(&format!(
             "/{}/system/peer/session/{}",
             server_pid,
             client_identity.to_hex()
         ))
+        .await
+        .unwrap()
         .expect("the responder recorded what it minted");
     let minted = entity_peer::session_entity::PeerSession::from_entity(&session)
         .expect("the session entity decodes")
@@ -126,7 +128,9 @@ async fn minted_token_for(
         .expect("the granter-side session entity carries the minted capability");
     let token_entity = server_shared
         .content_store
-        .get(&minted.hash)
+        .load(&minted.hash)
+        .await
+        .unwrap()
         .expect("the minted token is in the responder's store");
     entity_capability::CapabilityToken::from_entity(&token_entity).expect("the token decodes")
 }

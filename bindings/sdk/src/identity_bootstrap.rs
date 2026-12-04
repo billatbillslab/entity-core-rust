@@ -223,43 +223,68 @@ impl<'a> IdentityOps<'a> {
         future_boxed(run_bootstrap(inputs, opts))
     }
 
-    /// Read whether the peer is bootstrapped. Sync L0 access — does
-    /// not dispatch.
-    pub fn bootstrap_status(&self) -> BootstrapStatus {
+    /// Read whether the peer is bootstrapped. L0 — does not dispatch.
+    ///
+    /// **Awaited, and `Err` when the peer-config cannot be read** (K-57): a
+    /// failed read is not *not bootstrapped*, and the answer decides whether a
+    /// ceremony or a restore writes a new peer-config over the old one. The
+    /// future is owning, like [`Self::bootstrap`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn bootstrap_status(
+        &self,
+    ) -> impl std::future::Future<Output = Result<BootstrapStatus, SdkError>> + Send + 'static {
         let ctx = self.ctx_ref();
-        bootstrap_status_owned(
-            ctx.peer_id(),
+        let (pid, id, tree) = (
+            ctx.peer_id().to_string(),
             ctx.identity_hash(),
-            ctx.peer().tree().as_ref(),
-        )
+            ctx.peer().tree().clone(),
+        );
+        async move { bootstrap_status_owned(&pid, id, &tree).await }
+    }
+
+    /// WASM variant — no `Send` bound.
+    #[cfg(target_arch = "wasm32")]
+    pub fn bootstrap_status(
+        &self,
+    ) -> impl std::future::Future<Output = Result<BootstrapStatus, SdkError>> + 'static {
+        let ctx = self.ctx_ref();
+        let (pid, id, tree) = (
+            ctx.peer_id().to_string(),
+            ctx.identity_hash(),
+            ctx.peer().tree().clone(),
+        );
+        async move { bootstrap_status_owned(&pid, id, &tree).await }
     }
 }
 
-/// Sync L0 status read against owned inputs. Shared by
-/// [`IdentityOps::bootstrap_status`] and the restore short-circuit
-/// path so the latter doesn't need to borrow `&PeerContext` from
-/// inside its `'static` future.
-pub(crate) fn bootstrap_status_owned(
+/// The status read against owned inputs. Shared by
+/// [`IdentityOps::bootstrap_status`], the ceremony's idempotency guard and the
+/// restore short-circuit, so none of them borrows `&PeerContext` from inside a
+/// `'static` future. `Err` when the peer-config cannot be read.
+pub(crate) async fn bootstrap_status_owned(
     peer_id: &str,
     identity_hash: Hash,
     tree: &TreeHandler,
-) -> BootstrapStatus {
+) -> Result<BootstrapStatus, SdkError> {
     let path = format!("/{}/{}", peer_id, "system/identity/peer-config");
-    let Some(entity) = tree.get(&path) else {
-        return BootstrapStatus {
+    let Some(entity) = tree.load(&path).await.map_err(|e| {
+        SdkError::HandlerError(format!("bootstrap status: {path} could not be read: {e}"))
+    })?
+    else {
+        return Ok(BootstrapStatus {
             bootstrapped: false,
             identity_hash,
             quorum_id: None,
             peer_config_path: None,
-        };
+        });
     };
     let quorum_id = decode_peer_config_trusts_quorum(&entity);
-    BootstrapStatus {
+    Ok(BootstrapStatus {
         bootstrapped: true,
         identity_hash,
         quorum_id,
         peer_config_path: Some(path),
-    }
+    })
 }
 
 /// Read `trusts_quorum` out of a peer-config entity. Returns `None`
@@ -315,7 +340,13 @@ async fn run_bootstrap(
 
     // ---- Idempotency guard ----
     if !opts.force {
-        if let Some(existing) = tree.get(&peer_config_path) {
+        let existing = tree.load(&peer_config_path).await.map_err(|e| {
+            SdkError::HandlerError(format!(
+                "bootstrap: {peer_config_path} could not be read, so whether this peer is \
+                 bootstrapped is unknown — nothing written: {e}"
+            ))
+        })?;
+        if let Some(existing) = existing {
             let quorum_id = decode_peer_config_trusts_quorum(&existing).ok_or_else(|| {
                 SdkError::HandlerError(
                     "bootstrap: peer-config present but malformed (no trusts_quorum)".into(),
@@ -364,11 +395,12 @@ async fn run_bootstrap(
     // ---- 4. Sign + bind signatures (BEFORE the cert binding) ----
     sign_and_bind_cert(
         content_store.as_ref(),
-        location_index.as_ref(),
+        shared.pipeline.as_ref(),
         &keypair,
         identity_hash,
         &cert_entity,
-    )?;
+    )
+    .await?;
 
     // ---- 5. Bind the cert ----
     let cert_path = format!(
@@ -560,9 +592,9 @@ fn build_controller_cert_properties(extra: &[(String, Value)]) -> Vec<(Value, Va
 /// signature."* A function that accepts a bare hash is one refactor away from
 /// being handed one off the wire, and nothing in its type says otherwise.
 /// Taking the entity means the recompute below is the only hash it can sign.
-fn sign_and_bind_cert(
+async fn sign_and_bind_cert(
     content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
+    pipeline: &dyn entity_store::WritePipeline,
     signer: &Keypair,
     signer_identity: Hash,
     cert: &entity_entity::Entity,
@@ -606,13 +638,16 @@ fn sign_and_bind_cert(
         .peer_entity()
         .map_err(|e| SdkError::HandlerError(format!("controller cert signer identity: {e}")))?;
     let window = entity_store::Retentions::new();
-    if let (Err(refusal), _) = entity_handler::keep_ahead(
+    if let (Err(refusal), _) = entity_handler::keep_ahead_async(
         &sig_entity,
         &identity,
         content_store,
-        location_index,
+        pipeline,
         &window,
-    ) {
+        entity_store::EmitContext::default(),
+    )
+    .await
+    {
         return Err(SdkError::HandlerError(format!(
             "controller cert signature was not kept: {}",
             refusal.message()
@@ -729,10 +764,10 @@ mod tests {
 
     /// Fresh peer reports not-bootstrapped; identity_hash is still
     /// populated (the local identity exists regardless of bootstrap).
-    #[test]
-    fn status_fresh_peer_reports_not_bootstrapped() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn status_fresh_peer_reports_not_bootstrapped() {
         let ctx = make_ctx();
-        let st = ctx.identity().bootstrap_status();
+        let st = ctx.identity().bootstrap_status().await.unwrap();
         assert!(!st.bootstrapped);
         assert!(st.quorum_id.is_none());
         assert!(st.peer_config_path.is_none());
@@ -790,7 +825,7 @@ mod tests {
             other => panic!("expected Bootstrapped, got {:?}", other),
         };
 
-        let st = ctx.identity().bootstrap_status();
+        let st = ctx.identity().bootstrap_status().await.unwrap();
         assert!(st.bootstrapped);
         assert_eq!(st.quorum_id, Some(quorum));
         assert!(st
@@ -891,5 +926,40 @@ mod tests {
             })
             .unwrap_or_default();
         assert_eq!(name, "my-test-quorum");
+    }
+
+    /// K-57: a peer-config that cannot be read is not *not bootstrapped*. The
+    /// status read is `Err`, and the ceremony refuses rather than writing a new
+    /// peer-config (and a new quorum) over the one it could not read.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_unreadable_peer_config_is_an_error_and_the_ceremony_writes_nothing() {
+        let store = std::sync::Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let ctx = PeerContextBuilder::new()
+            .generate_keypair()
+            .content_store(store.clone())
+            .build()
+            .expect("PeerContext build should succeed");
+        ctx.identity()
+            .bootstrap(BootstrapOptions::default())
+            .await
+            .expect("bootstrap");
+        let path = format!("/{}/system/identity/peer-config", ctx.peer_id());
+        let config = ctx
+            .store()
+            .hash_at(&path)
+            .expect("fixture: peer-config bound");
+
+        store.make_unreadable(config);
+        assert!(ctx.identity().bootstrap_status().await.is_err());
+        assert!(ctx
+            .identity()
+            .bootstrap(BootstrapOptions::default())
+            .await
+            .is_err());
+        assert_eq!(
+            ctx.store().hash_at(&path),
+            Some(config),
+            "the peer-config it could not read is not overwritten"
+        );
     }
 }

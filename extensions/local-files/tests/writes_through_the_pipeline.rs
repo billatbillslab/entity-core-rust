@@ -2,7 +2,8 @@
 //! pipeline, and its startup reads wait and fail. Driven through the real
 //! entry points: a dispatch, `add_root_async`, `load_async`.
 
-// Rows build fixtures with the synchronous writes until step 5 deletes them.
+// Rows plant and read fixtures through the index's synchronous primitives
+// (`LocationIndex::{get, set, list, ...}`), which step 5 keeps.
 #![allow(clippy::disallowed_methods)]
 
 use std::sync::Arc;
@@ -152,7 +153,10 @@ async fn an_unreadable_root_config_fails_load_async() {
     let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
     let index = Arc::new(MemoryLocationIndex::new());
     let first = LocalFilesHandler::new(TEST_PEER.to_string(), store.clone(), index.clone());
-    first.add_root("shared", root_cfg(tmp.path())).unwrap();
+    first
+        .add_root_async("shared", root_cfg(tmp.path()))
+        .await
+        .unwrap();
 
     let readable = LocalFilesHandler::new(TEST_PEER.to_string(), store.clone(), index.clone());
     assert_eq!(readable.load_async().await.unwrap(), 1, "control: it loads");

@@ -7,9 +7,6 @@
 //! dispositions, so a uniform per-primitive rule fails exactly one arm, and a
 //! test that exercises only one of them measures nothing.
 
-// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
-#![allow(clippy::disallowed_methods)]
-
 use std::collections::HashMap;
 
 use ciborium::Value;
@@ -277,8 +274,8 @@ fn assoc_out_of_range_index_is_index_out_of_range_on_both_magnitudes() {
     }
 }
 
-#[test]
-fn assoc_index_consumes_and_value_contains_the_same_error() {
+#[tokio::test]
+async fn assoc_index_consumes_and_value_contains_the_same_error() {
     // **THE discriminator (CV-4b / CV-4a).** One operation, one error value,
     // two positions, opposite outcomes — §3.5's flow-through table is a claim
     // about POSITIONS, so a rule applied per-primitive fails exactly one of
@@ -318,7 +315,11 @@ fn assoc_index_consumes_and_value_contains_the_same_error() {
     // The contained element is a bare `system/hash` and its referent is
     // resident — a dangling reference is not a materialized value.
     let h = hash_element(&items[1]);
-    let stored = cs.get(&h).expect("contained error is resident");
+    let stored = cs
+        .load(&h)
+        .await
+        .unwrap()
+        .expect("contained error is resident");
     assert_eq!(stored.entity_type, TYPE_ERROR);
 
     // …and it is CODE-ONLY. `message` is an in-flight diagnostic (§2.4) and
@@ -424,8 +425,8 @@ fn concat_element_type_mismatch_is_an_error_value() {
     assert_eq!(error_code_of(&got), "type_mismatch");
 }
 
-#[test]
-fn concat_treats_an_error_element_as_type_transparent() {
+#[tokio::test]
+async fn concat_treats_an_error_element_as_type_transparent() {
     // CV-5. The element-type check is the thing under test, so the fixture is
     // built the way the corpus builds it: the error must be a LIVE value, and a
     // frozen literal cannot carry one, so `[E]` is produced by an `assoc`.
@@ -478,7 +479,9 @@ fn concat_treats_an_error_element_as_type_transparent() {
     assert_eq!(items[0], entity_ecf::integer(1));
     assert_eq!(items[1], entity_ecf::integer(2));
     let stored = cs
-        .get(&hash_element(&items[2]))
+        .load(&hash_element(&items[2]))
+        .await
+        .unwrap()
         .expect("contained error is resident");
     assert_eq!(stored.entity_type, TYPE_ERROR);
 }
@@ -635,8 +638,8 @@ fn concat_reads_the_single_hash_shape_the_ruling_made_normative() {
 // group-by (§3.5, v3.25 C-1)
 // ---------------------------------------------------------------------------
 
-#[test]
-fn group_by_carries_the_key_and_orders_groups_by_first_appearance() {
+#[tokio::test]
+async fn group_by_carries_the_key_and_orders_groups_by_first_appearance() {
     // CV-1. The result is an array of `system/compute/group{key, members}` —
     // the key is IN the result. Mutation run: returning bare arrays of members
     // (v3.24's array-of-arrays, which the fold lost) fails at the entity-type
@@ -661,7 +664,9 @@ fn group_by_carries_the_key_and_orders_groups_by_first_appearance() {
     let mut seen: Vec<(i128, Vec<i128>)> = Vec::new();
     for g in &groups {
         let entity = cs
-            .get(&hash_element(g))
+            .load(&hash_element(g))
+            .await
+            .unwrap()
             .expect("each group is a resident entity");
         assert_eq!(entity.entity_type, TYPE_GROUP);
         let data = decode_data(&entity).expect("group data decodes");
@@ -788,8 +793,8 @@ fn the_four_primitives_declare_their_spec_pinned_input_types() {
 /// them apart. Mutation: give the SA-1 arm of `contained_element` its own
 /// `content_hash` instead of re-canonicalizing to code-only, and this fails on
 /// the byte compare while both arms still "contain".
-#[test]
-fn map_output_element_contains_in_both_error_forms_with_identical_bytes() {
+#[tokio::test]
+async fn map_output_element_contains_in_both_error_forms_with_identical_bytes() {
     let cs = MemoryContentStore::new();
     let li = MemoryLocationIndex::new();
     let coll = cs.put(lit_array(ints(&[1, 2]))).unwrap();
@@ -836,7 +841,9 @@ fn map_output_element_contains_in_both_error_forms_with_identical_bytes() {
 
     // And what is contained is code-only, resident, and followable.
     let stored = cs
-        .get(&hash_element(&minted_items[0]))
+        .load(&hash_element(&minted_items[0]))
+        .await
+        .unwrap()
         .expect("the contained error is made resident, not left dangling");
     assert_eq!(stored.entity_type, TYPE_ERROR);
     let data = decode_data(&stored).expect("error data decodes");

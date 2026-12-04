@@ -368,11 +368,11 @@ async fn dispatch(
         Request::DiscoverHandlers {
             request_id,
             peer_id,
-        } => handle_discover_handlers(state, request_id, peer_id),
+        } => handle_discover_handlers(state, request_id, peer_id).await,
         Request::DiscoverTypes {
             request_id,
             peer_id,
-        } => handle_discover_types(state, request_id, peer_id),
+        } => handle_discover_types(state, request_id, peer_id).await,
         Request::RegisterBackendPeer {
             request_id,
             peer_id,
@@ -1751,7 +1751,7 @@ async fn handle_count(
     }
 }
 
-fn handle_discover_handlers(
+async fn handle_discover_handlers(
     state: Rc<RefCell<WorkerState>>,
     request_id: RequestId,
     peer_id: String,
@@ -1781,18 +1781,21 @@ fn handle_discover_handlers(
     // projection is what made the Worker arm unable to answer *is X installed*
     // while the Direct arm could (`K-29`, `entity-browser-rust`). The sort order
     // is the SDK's: by binding.
-    let wire: Vec<WireHandlerInfo> = peer_ctx
-        .discover_handler_bindings()
-        .into_iter()
-        .map(WireHandlerInfo::from)
-        .collect();
+    // An owning future: the state borrow ends before the read waits. A
+    // manifest that cannot be read is an error on the wire, never a handler
+    // missing from it (K-57).
+    let read = peer_ctx.discover_handler_bindings();
+    drop(st);
     Response::DiscoverHandlers {
         request_id,
-        result: Ok(wire),
+        result: read
+            .await
+            .map(|list| list.into_iter().map(WireHandlerInfo::from).collect())
+            .map_err(WireError::from),
     }
 }
 
-fn handle_discover_types(
+async fn handle_discover_types(
     state: Rc<RefCell<WorkerState>>,
     request_id: RequestId,
     peer_id: String,
@@ -1816,14 +1819,14 @@ fn handle_discover_types(
             }
         }
     };
-    let wire: Vec<WireTypeInfo> = peer_ctx
-        .discover_types()
-        .into_iter()
-        .map(WireTypeInfo::from)
-        .collect();
+    let read = peer_ctx.discover_types();
+    drop(st);
     Response::DiscoverTypes {
         request_id,
-        result: Ok(wire),
+        result: read
+            .await
+            .map(|list| list.into_iter().map(WireTypeInfo::from).collect())
+            .map_err(WireError::from),
     }
 }
 

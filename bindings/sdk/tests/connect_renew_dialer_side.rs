@@ -182,7 +182,10 @@ fn status_and_code(r: &entity_handler::HandlerResult) -> (u32, Option<String>) {
 /// The `held_capability` hash on `local`'s session row for `remote` — the
 /// standing credential `outbound_sub_dispatch_authorized` reads, so a row can
 /// say *the renewed one*, not *some token*.
-fn session_held_capability(local: &PeerContext, remote: &PeerContext) -> Option<entity_hash::Hash> {
+async fn session_held_capability(
+    local: &PeerContext,
+    remote: &PeerContext,
+) -> Option<entity_hash::Hash> {
     let shared = local.peer_shared();
     let path = format!(
         "/{}/system/peer/session/{}",
@@ -190,7 +193,11 @@ fn session_held_capability(local: &PeerContext, remote: &PeerContext) -> Option<
         remote.peer_shared().identity_hash.to_hex()
     );
     let h = shared.location_index.get(&path)?;
-    let e = shared.content_store.get(&h)?;
+    let e = shared
+        .content_store
+        .load(&h)
+        .await
+        .expect("a session row read")?;
     entity_peer::session_entity::PeerSession::from_entity(&e)
         .ok()?
         .held_capability
@@ -215,7 +222,10 @@ async fn a_grant_authored_after_the_dial_is_presented_after_one_renew_on_the_dia
 
     let path = format!("/{a_pid}/files/r1/note.md");
     let shared_note = note("shared after the handshake");
-    a.store().put(&path, shared_note.clone()).unwrap();
+    a.store()
+        .put_async(&path, shared_note.clone())
+        .await
+        .unwrap();
 
     within("dial", b.connect_to(&format!("memory://{a_pid}")))
         .await
@@ -288,7 +298,10 @@ async fn a_renew_over_a_connection_the_counterpart_dialled_is_ok_and_its_grant_i
 
     let path = format!("/{a_pid}/files/r2/note.md");
     let shared_note = note("shared with the peer that accepted");
-    a.store().put(&path, shared_note.clone()).unwrap();
+    a.store()
+        .put_async(&path, shared_note.clone())
+        .await
+        .unwrap();
 
     within("dial", a.connect_to(&format!("memory://{b_pid}")))
         .await
@@ -372,7 +385,8 @@ async fn after_a_renew_a_handler_sub_dispatch_presents_the_renewed_grant_from_th
     let remote_prefix = format!("/{a_pid}/files/k32/");
     let from_a = note("from A, shared after the connection");
     a.store()
-        .put(&format!("{remote_prefix}notes.md"), from_a.clone())
+        .put_async(&format!("{remote_prefix}notes.md"), from_a.clone())
+        .await
         .unwrap();
     within("A commit", a.revision().commit(remote_prefix.clone()))
         .await
@@ -381,7 +395,8 @@ async fn after_a_renew_a_handler_sub_dispatch_presents_the_renewed_grant_from_th
     // A pull merges INTO a local head, so B has one.
     let local_prefix = format!("/{b_pid}/files/k32/");
     b.store()
-        .put(&format!("{local_prefix}seed"), note("B's own"))
+        .put_async(&format!("{local_prefix}seed"), note("B's own"))
+        .await
         .unwrap();
     within("B commit", b.revision().commit(local_prefix.clone()))
         .await
@@ -391,6 +406,7 @@ async fn after_a_renew_a_handler_sub_dispatch_presents_the_renewed_grant_from_th
         .await
         .expect("B dials A");
     let handshake_held = session_held_capability(&b, &a)
+        .await
         .expect("the dial wrote B's session row for A with the handshake's grant");
 
     // THEN A shares the prefix's versions with B.
@@ -437,7 +453,7 @@ async fn after_a_renew_a_handler_sub_dispatch_presents_the_renewed_grant_from_th
         "A's record arrived under B's own prefix"
     );
     assert_eq!(
-        session_held_capability(&b, &a),
+        session_held_capability(&b, &a).await,
         Some(token),
         "the session row's held_capability is the RENEWED token — the credential a \
          handler sub-dispatch presents (K-32)"

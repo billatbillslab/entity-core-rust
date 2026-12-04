@@ -186,11 +186,7 @@ impl RegisteredHandler {
                         .iter()
                         .any(|e| e.hash == grant);
                     if !still_installed {
-                        entity_handler::drop_issuance_record(
-                            pid,
-                            &grant,
-                            self.location_index.as_ref(),
-                        );
+                        drop_issuance_record_now(pid, &grant, self.location_index.as_ref());
                     }
                 }
             }
@@ -303,27 +299,64 @@ impl PeerContext {
     ///   pattern (either in the tree or the dispatch index).
     /// - **500** `partial_registration_failure` — a write step failed after
     ///   compensation. The tree and dispatch index are left clean.
+    ///
+    /// Returns an **owning** future (K-57): the collision check, the grant's
+    /// issuance record and its signature keep read and write through the roads
+    /// that wait and fail. A collision check that cannot read the index is an
+    /// error, never *free*.
     pub fn register_handler(
         &self,
         spec: HandlerSpec,
         body: HandlerBody,
-    ) -> Result<RegisteredHandler, SdkError> {
-        validate_spec(&spec)?;
+    ) -> crate::sdk::SdkFuture<RegisteredHandler> {
+        let pid = self.peer_id().to_string();
+        let peer = self.peer();
+        let index = peer.location_index().clone();
+        let registry = peer.handler_registry().clone();
+        let store = peer.content_store().clone();
+        let pipeline = self.peer_shared().pipeline.clone();
+        let keypair = peer
+            .keypair()
+            .as_ed25519()
+            .expect("entity-sdk peers are Ed25519-only (Ed448 backends use core PeerBuilder)")
+            .clone_inner();
+        let generation = self.generation.clone();
+        Box::pin(async move {
+            register_handler_owned(
+                spec, body, pid, index, registry, store, pipeline, keypair, generation,
+            )
+            .await
+        })
+    }
+}
 
-        let pid = self.peer_id();
+#[allow(clippy::too_many_arguments)]
+async fn register_handler_owned(
+    spec: HandlerSpec,
+    body: HandlerBody,
+    pid: String,
+    index: Arc<dyn LocationIndex>,
+    registry: Arc<entity_handler::HandlerRegistry>,
+    store: Arc<dyn ContentStore>,
+    pipeline: Arc<dyn entity_store::WritePipeline>,
+    keypair: Keypair,
+    generation: Arc<std::sync::atomic::AtomicU64>,
+) -> Result<RegisteredHandler, SdkError> {
+    {
+        validate_spec(&spec)?;
         let bare = &spec.pattern;
         let interface_rel = format!("system/handler/{}", bare);
         let interface_path = format!("/{}/{}", pid, interface_rel);
         let handler_path = format!("/{}/{}", pid, bare);
         let grant_path = format!("/{}/system/capability/grants/{}", pid, bare);
 
-        let peer = self.peer();
-        let index = peer.location_index().clone();
-        let registry = peer.handler_registry().clone();
-        let store = peer.content_store().clone();
-
         // Collision check — both sides of the invariant.
-        if index.get(&handler_path).is_some() || registry.get(&handler_path).is_some() {
+        let bound = index.probe(&handler_path).await.map_err(|e| {
+            internal_err(format!(
+                "{handler_path} could not be read for the collision check: {e}"
+            ))
+        })?;
+        if bound || registry.get(&handler_path).is_some() {
             return Err(SdkError::Conflict {
                 status: 409,
                 code: Some("pattern_collision".into()),
@@ -377,13 +410,14 @@ impl PeerContext {
         let scope = spec.internal_scope.clone().unwrap_or_default();
         if let Err(e) = write_handler_grant(
             scope,
-            peer.keypair()
-                .as_ed25519()
-                .expect("entity-sdk peers are Ed25519-only (Ed448 backends use core PeerBuilder)"),
+            &keypair,
             &store,
             &index,
+            pipeline.as_ref(),
             &grant_path,
-        ) {
+        )
+        .await
+        {
             index.remove(&handler_path);
             index.remove(&interface_path);
             return Err(internal_err(e));
@@ -404,7 +438,7 @@ impl PeerContext {
         registry.register(adapter);
 
         // Increment generation so watchers see the tree mutations.
-        self.bump_generation();
+        generation.fetch_add(1, Ordering::Relaxed);
 
         Ok(RegisteredHandler {
             pattern: handler_path,
@@ -424,6 +458,21 @@ impl PeerContext {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Drop `root`'s issuance record over the synchronous index, for a `close`
+/// that runs from `Drop` and cannot await (K-57). The kernel's synchronous
+/// `drop_issuance_record` goes in step 5; this is its body over the index
+/// methods step 5 keeps. Dropping a record is not revocation.
+pub(crate) fn drop_issuance_record_now(
+    pid: &str,
+    root: &entity_hash::Hash,
+    index: &dyn LocationIndex,
+) {
+    let path = entity_hash::issuance_record_path(pid, root);
+    if index.get(&path) == Some(*root) {
+        index.remove(&path);
+    }
+}
 
 fn validate_spec(spec: &HandlerSpec) -> Result<(), SdkError> {
     if spec.pattern.is_empty() {
@@ -498,11 +547,12 @@ fn build_handler_entity(interface_rel: &str) -> Result<Entity, String> {
 /// `/{pid}/system/capability/grants/{bare}`. Mirrors the core's
 /// `create_handler_grant` (§6.9) — token entity + signature entity in the
 /// content store, binding in the tree.
-fn write_handler_grant(
+async fn write_handler_grant(
     scope: Vec<GrantEntry>,
     keypair: &Keypair,
     content_store: &Arc<dyn ContentStore>,
     location_index: &Arc<dyn LocationIndex>,
+    pipeline: &dyn entity_store::WritePipeline,
     grant_path: &str,
 ) -> Result<(), String> {
     let peer_entity = keypair.peer_entity().map_err(|e| e.to_string())?;
@@ -529,12 +579,13 @@ fn write_handler_grant(
     // ⛔ -K §5.1: a handler grant is a root this peer signs and a handler can
     // present (a continuation's `dispatch_capability`), so it is recorded —
     // the same rule as the core's `create_handler_grant`.
-    entity_handler::record_issuance(
+    entity_handler::record_issuance_async(
         keypair.peer_id().as_str(),
         &cap_entity,
         content_store.as_ref(),
-        location_index.as_ref(),
+        pipeline,
     )
+    .await
     .map_err(|e| e.to_string())?;
     let cap_hash = cap_entity.content_hash;
 
@@ -580,13 +631,16 @@ fn write_handler_grant(
     // below, does.
     let identity = keypair.peer_entity().map_err(|e| e.to_string())?;
     let window = entity_store::Retentions::new();
-    if let (Err(refusal), _) = entity_handler::keep_ahead(
+    if let (Err(refusal), _) = entity_handler::keep_ahead_async(
         &sig_entity,
         &identity,
         content_store.as_ref(),
-        location_index.as_ref(),
+        pipeline,
         &window,
-    ) {
+        entity_store::EmitContext::default(),
+    )
+    .await
+    {
         return Err(format!(
             "handler grant signature was not kept: {}",
             refusal.message()
@@ -624,13 +678,14 @@ mod tests {
         HandlerSpec::new(pattern, "test-handler", vec![OperationSpec::new("ping")])
     }
 
-    #[test]
-    fn register_handler_writes_all_three_entities() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn register_handler_writes_all_three_entities() {
         let ctx = make_peer_context();
         let pid = ctx.peer_id().to_string();
 
         let handle = ctx
             .register_handler(basic_spec("app/test/reg"), noop_body())
+            .await
             .expect("register should succeed");
 
         let store = ctx.store();
@@ -654,12 +709,13 @@ mod tests {
     /// pure-functional handler without a grant registered it un-dispatchable; it
     /// only worked because the dispatcher had a fall-through, which 0.8.3.13
     /// closes.
-    #[test]
-    fn register_handler_without_internal_scope_still_writes_an_empty_grant() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn register_handler_without_internal_scope_still_writes_an_empty_grant() {
         let ctx = make_peer_context();
         let pid = ctx.peer_id().to_string();
         let h = ctx
             .register_handler(basic_spec("app/test/nogr"), noop_body())
+            .await
             .expect("register should succeed");
         let grant_path = format!("/{}/system/capability/grants/app/test/nogr", pid);
         assert_eq!(
@@ -695,8 +751,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn register_handler_with_internal_scope_writes_grant() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn register_handler_with_internal_scope_writes_grant() {
         let ctx = make_peer_context();
         let pid = ctx.peer_id().to_string();
 
@@ -707,6 +763,7 @@ mod tests {
 
         let _h = ctx
             .register_handler(spec, noop_body())
+            .await
             .expect("register should succeed");
 
         let grant_path = format!("/{}/system/capability/grants/app/test/gr", pid);
@@ -716,54 +773,60 @@ mod tests {
         );
     }
 
-    #[test]
-    fn register_handler_pattern_collision_returns_409() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn register_handler_pattern_collision_returns_409() {
         let ctx = make_peer_context();
         let _h = ctx
             .register_handler(basic_spec("app/test/dup"), noop_body())
+            .await
             .expect("first register should succeed");
 
         let err = ctx
             .register_handler(basic_spec("app/test/dup"), noop_body())
+            .await
             .expect_err("duplicate should fail");
         assert!(matches!(err, SdkError::Conflict { status: 409, .. }));
     }
 
-    #[test]
-    fn register_handler_rejects_leading_slash_pattern() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn register_handler_rejects_leading_slash_pattern() {
         let ctx = make_peer_context();
         let err = ctx
             .register_handler(basic_spec("/app/nope"), noop_body())
+            .await
             .expect_err("leading-slash pattern should fail");
         assert!(matches!(err, SdkError::BadRequest { status: 400, .. }));
     }
 
-    #[test]
-    fn register_handler_rejects_empty_pattern() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn register_handler_rejects_empty_pattern() {
         let ctx = make_peer_context();
         let spec = HandlerSpec::new("", "n", vec![OperationSpec::new("op")]);
         let err = ctx
             .register_handler(spec, noop_body())
+            .await
             .expect_err("empty pattern should fail");
         assert!(matches!(err, SdkError::BadRequest { status: 400, .. }));
     }
 
-    #[test]
-    fn register_handler_rejects_empty_operations() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn register_handler_rejects_empty_operations() {
         let ctx = make_peer_context();
         let spec = HandlerSpec::new("app/test/noops", "n", vec![]);
         let err = ctx
             .register_handler(spec, noop_body())
+            .await
             .expect_err("empty operations should fail");
         assert!(matches!(err, SdkError::BadRequest { status: 400, .. }));
     }
 
-    #[test]
-    fn register_handler_close_removes_tree_entries() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn register_handler_close_removes_tree_entries() {
         let ctx = make_peer_context();
         let pid = ctx.peer_id().to_string();
         let handle = ctx
             .register_handler(basic_spec("app/test/close"), noop_body())
+            .await
             .expect("register should succeed");
         let iface_path = handle.interface_path().to_string();
         let handler_path = handle.pattern().to_string();
@@ -783,14 +846,15 @@ mod tests {
         let _ = pid; // suppress unused binding
     }
 
-    #[test]
-    fn register_handler_drop_closes() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn register_handler_drop_closes() {
         let ctx = make_peer_context();
         let iface_path;
         let handler_path;
         {
             let handle = ctx
                 .register_handler(basic_spec("app/test/drop"), noop_body())
+                .await
                 .expect("register should succeed");
             iface_path = handle.interface_path().to_string();
             handler_path = handle.pattern().to_string();
@@ -807,11 +871,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn register_handler_close_idempotent() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn register_handler_close_idempotent() {
         let ctx = make_peer_context();
         let handle = ctx
             .register_handler(basic_spec("app/test/idem"), noop_body())
+            .await
             .expect("register should succeed");
         handle.close();
         handle.close(); // Second call: no-op, must not panic.
@@ -836,6 +901,7 @@ mod tests {
 
         let _h = ctx
             .register_handler(basic_spec("app/test/dispatch"), body)
+            .await
             .expect("register should succeed");
 
         let params = Entity::new(

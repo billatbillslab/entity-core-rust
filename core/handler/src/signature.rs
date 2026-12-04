@@ -241,6 +241,8 @@ pub async fn load_identity_for_peer_id(
 /// pinned registry, a declaring destination). No field is compared; the
 /// `signer` member is read only as [`identity_for_peer_id`]'s lookup hint for
 /// a SHA-256-form peer_id, whose key appears nowhere else.
+// step 5: calls a synchronous form (K-63).
+#[allow(clippy::disallowed_methods)]
 pub fn pointer_signed_by_peer_id(
     location_index: &dyn LocationIndex,
     content_store: &dyn ContentStore,
@@ -527,6 +529,8 @@ pub fn verify_keep_request(request: &KeepRequest<'_>) -> Result<(), KeepRefusal>
 /// `keep`'s store, once every check its road owes has passed: the identity,
 /// then the signature at its signer's invariant pointer — unless one that
 /// verifies is already there (`stored: false`).
+// step 5: calls a synchronous form (K-63).
+#[allow(clippy::disallowed_methods)]
 pub fn store_kept(
     request: &KeepRequest<'_>,
     content_store: &dyn ContentStore,
@@ -556,6 +560,8 @@ pub fn store_kept(
 /// [`keep_signature`] for an in-process keeper holding the signer's identity
 /// as an entity rather than as a carried map. The identity is judged as its
 /// data — the same bytes a request would carry.
+// step 5: calls a synchronous form (K-63).
+#[allow(clippy::disallowed_methods)]
 pub fn keep_with_identity(
     signature: &Entity,
     identity: &Entity,
@@ -975,14 +981,15 @@ fn identity_as_carried(data: &[u8]) -> Result<(PeerData, usize), KeepRefusal> {
 
 #[cfg(test)]
 mod tests {
-    // Rows build fixtures with the synchronous writes until step 5 deletes them
+    // Rows build fixtures with the index's synchronous `set` and read it with
+    // `get`, storage primitives step 5 keeps.
     #![allow(clippy::disallowed_methods)]
     //! C §6's `keep` rows and the read recipe's, driven at the function every
     //! keeper and the `system/signature` handler call. The wire rows are go's
     //! (`security.signature_keep_*`); these pin the order and the predicates.
     use super::*;
     use entity_crypto::Keypair;
-    use entity_store::{MemoryContentStore, MemoryLocationIndex};
+    use entity_store::{MemoryContentStore, MemoryLocationIndex, Unhooked};
 
     fn sig_entity(signer: Hash, target: Hash, bytes: Vec<u8>) -> Entity {
         SignatureData {
@@ -996,7 +1003,7 @@ mod tests {
 
     struct F {
         cs: MemoryContentStore,
-        li: MemoryLocationIndex,
+        li: Unhooked,
         r: Retentions,
         kp: Keypair,
         id: Entity,
@@ -1012,7 +1019,7 @@ mod tests {
             Entity::new("test/statement", entity_ecf::to_ecf(&entity_ecf::text("T"))).unwrap();
         F {
             cs: MemoryContentStore::new(),
-            li: MemoryLocationIndex::new(),
+            li: Unhooked::new(std::sync::Arc::new(MemoryLocationIndex::new())),
             r: Retentions::new(),
             kp,
             id,
@@ -1035,8 +1042,16 @@ mod tests {
             self.li
                 .set(&format!("/{}/app/t", self.pid), self.target.content_hash);
         }
-        fn keep(&self, sig: &Entity, identity: &[u8]) -> Result<Kept, KeepRefusal> {
-            keep_signature(sig, identity, &self.cs, &self.li, &self.r)
+        async fn keep(&self, sig: &Entity, identity: &[u8]) -> Result<Kept, KeepRefusal> {
+            keep_signature_async(
+                sig,
+                identity,
+                &self.cs,
+                &self.li,
+                &self.r,
+                EmitContext::default(),
+            )
+            .await
         }
         fn pointer(&self) -> Option<Hash> {
             self.li.get(&invariant_signature_path(
@@ -1055,21 +1070,21 @@ mod tests {
         ))
     }
 
-    #[test]
-    fn keep_stores_what_verifies_over_a_held_target_and_the_identity_with_it() {
+    #[tokio::test]
+    async fn keep_stores_what_verifies_over_a_held_target_and_the_identity_with_it() {
         let f = f();
         f.hold();
         let sig = f.genuine();
-        let kept = f.keep(&sig, &f.id.data).unwrap();
+        let kept = f.keep(&sig, &f.id.data).await.unwrap();
         assert!(kept.stored);
         assert_eq!(f.pointer(), Some(sig.content_hash));
         assert!(f.cs.has(&f.id.content_hash), "keep stores the identity");
         // Again: a verifying signature is already there.
-        assert!(!f.keep(&sig, &f.id.data).unwrap().stored);
+        assert!(!f.keep(&sig, &f.id.data).await.unwrap().stored);
     }
 
-    #[test]
-    fn keep_order_request_shape_then_identity_then_key_type_then_bytes_then_held() {
+    #[tokio::test]
+    async fn keep_order_request_shape_then_identity_then_key_type_then_bytes_then_held() {
         let f = f();
         // Nothing held, and every earlier check failing too: each row fails
         // TWO steps and must answer the earlier one.
@@ -1081,7 +1096,10 @@ mod tests {
             entity_ecf::Value::Bytes(f.kp.public_key_bytes().to_vec()),
         )]);
         assert_eq!(
-            f.keep(&s_plus_l_or_junk, &no_kt).unwrap_err().status_code(),
+            f.keep(&s_plus_l_or_junk, &no_kt)
+                .await
+                .unwrap_err()
+                .status_code(),
             (400, "invalid_params")
         );
         // identity that does not hash to signer AND an unsupported key type →
@@ -1091,27 +1109,31 @@ mod tests {
             ("public_key", entity_ecf::Value::Bytes(vec![1; 32])),
         ]);
         assert_eq!(
-            f.keep(&f.genuine(), &mldsa).unwrap_err().status_code(),
+            f.keep(&f.genuine(), &mldsa)
+                .await
+                .unwrap_err()
+                .status_code(),
             (400, "signature_unverified")
         );
         // A junk signature over an UNHELD target → signature_unverified, not
         // 404: the bytes are checked before the peer's state is read.
         assert_eq!(
             f.keep(&s_plus_l_or_junk, &f.id.data)
+                .await
                 .unwrap_err()
                 .status_code(),
             (400, "signature_unverified")
         );
         // A genuine signature over an unheld target → 404.
         assert_eq!(
-            f.keep(&f.genuine(), &f.id.data).unwrap_err(),
+            f.keep(&f.genuine(), &f.id.data).await.unwrap_err(),
             KeepRefusal::TargetNotHeld
         );
         assert_eq!(f.pointer(), None);
     }
 
-    #[test]
-    fn an_identity_with_a_third_member_is_not_the_identity_signer_names() {
+    #[tokio::test]
+    async fn an_identity_with_a_third_member_is_not_the_identity_signer_names() {
         let f = f();
         f.hold();
         let three = map(vec![
@@ -1123,7 +1145,10 @@ mod tests {
             ),
         ]);
         assert_eq!(
-            f.keep(&f.genuine(), &three).unwrap_err().status_code(),
+            f.keep(&f.genuine(), &three)
+                .await
+                .unwrap_err()
+                .status_code(),
             (400, "signature_unverified")
         );
         // And signer = the hash of THAT three-member map: still refused — the
@@ -1133,42 +1158,42 @@ mod tests {
         let t = f.target.content_hash;
         let relabelled = sig_entity(three_id.content_hash, t, f.kp.sign(&t.to_bytes()).to_vec());
         assert_eq!(
-            f.keep(&relabelled, &three).unwrap_err().status_code(),
+            f.keep(&relabelled, &three).await.unwrap_err().status_code(),
             (400, "signature_unverified")
         );
         assert_eq!(f.pointer(), None, "nothing is stored");
     }
 
-    #[test]
-    fn keep_repairs_junk_and_leaves_a_genuine_signature_alone() {
+    #[tokio::test]
+    async fn keep_repairs_junk_and_leaves_a_genuine_signature_alone() {
         let f = f();
         f.hold();
         let t = f.target.content_hash;
         let junk = sig_entity(f.id.content_hash, t, vec![0x5a; 64]);
         f.cs.put(junk.clone()).unwrap();
         f.li.set(&invariant_signature_path(&f.pid, &t), junk.content_hash);
-        let kept = f.keep(&f.genuine(), &f.id.data).unwrap();
+        let kept = f.keep(&f.genuine(), &f.id.data).await.unwrap();
         assert!(kept.stored, "junk at the pointer is repaired");
         assert_eq!(f.pointer(), Some(f.genuine().content_hash));
     }
 
-    #[test]
-    fn held_is_visible_retention_never_content_store_presence() {
+    #[tokio::test]
+    async fn held_is_visible_retention_never_content_store_presence() {
         let f = f();
         // In the content store, bound nowhere, retained by nothing → not held.
         f.cs.put(f.target.clone()).unwrap();
         assert_eq!(
-            f.keep(&f.genuine(), &f.id.data).unwrap_err(),
+            f.keep(&f.genuine(), &f.id.data).await.unwrap_err(),
             KeepRefusal::TargetNotHeld
         );
         // Retained by a declared effect → held.
         f.r.retain("compute/install:/p", f.target.content_hash);
-        assert!(f.keep(&f.genuine(), &f.id.data).unwrap().stored);
+        assert!(f.keep(&f.genuine(), &f.id.data).await.unwrap().stored);
         // The effect ends → not held again (the signature stays; nothing
         // removes a kept signature at a keeper's request).
         f.r.release("compute/install:/p");
         assert_eq!(
-            f.keep(&f.genuine(), &f.id.data).unwrap_err(),
+            f.keep(&f.genuine(), &f.id.data).await.unwrap_err(),
             KeepRefusal::TargetNotHeld
         );
     }

@@ -1107,7 +1107,8 @@ fn apply_closure_to_two_values(
 
 #[cfg(test)]
 mod tests {
-    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    // Rows build fixtures with the index's synchronous reads and writes
+    // (storage primitives the lock names; they stay).
     #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_store::{ContentStore, LocationIndex, MemoryContentStore, MemoryLocationIndex};
@@ -1263,8 +1264,8 @@ mod tests {
         assert_eq!(stored_hash, target_hash);
     }
 
-    #[test]
-    fn test_builtin_store_with_primitive_value_wraps_primitive_any() {
+    #[tokio::test]
+    async fn test_builtin_store_with_primitive_value_wraps_primitive_any() {
         // SA-9: bare-primitive evaluation result is wrapped in primitive/any.
         let cs = MemoryContentStore::new();
         let li = MemoryLocationIndex::new();
@@ -1300,7 +1301,11 @@ mod tests {
         assert!(result.is_truthy());
         let stored_path = format!("/{}/app/primitive/at", TEST_PID);
         let stored_hash = li.get(&stored_path).expect("path bound");
-        let stored_entity = cs.get(&stored_hash).expect("entity present");
+        let stored_entity = cs
+            .load(&stored_hash)
+            .await
+            .unwrap()
+            .expect("entity present");
         // SA-9 wrap target.
         assert_eq!(stored_entity.entity_type, "primitive/any");
     }
@@ -1317,7 +1322,7 @@ mod tests {
 
     /// Assert the entity bound at `path` is a code-only `compute/error` with
     /// `code` — exactly one field, and byte-identical to the minted form.
-    fn assert_code_only_error_at(
+    async fn assert_code_only_error_at(
         cs: &MemoryContentStore,
         li: &MemoryLocationIndex,
         path: &str,
@@ -1326,7 +1331,11 @@ mod tests {
         let stored_hash = li.get(path).unwrap_or_else(|| {
             panic!("SA-9 store must WRITE the error, but nothing is bound at {path}")
         });
-        let stored = cs.get(&stored_hash).expect("stored entity present");
+        let stored = cs
+            .load(&stored_hash)
+            .await
+            .unwrap()
+            .expect("stored entity present");
         assert_eq!(stored.entity_type, TYPE_ERROR);
 
         let data = decode_data(&stored).expect("decodable error data");
@@ -1363,8 +1372,8 @@ mod tests {
     /// code-only and IS written to the path, and the store succeeds. An apply
     /// short-circuits the operands it *consumes*; a builtin's write payload is
     /// not one of them.
-    #[test]
-    fn test_store_error_value_writes_code_only_minted_form() {
+    #[tokio::test]
+    async fn test_store_error_value_writes_code_only_minted_form() {
         let cs = MemoryContentStore::new();
         let li = MemoryLocationIndex::new();
         let included = HashMap::new();
@@ -1405,7 +1414,8 @@ mod tests {
             &li,
             &format!("/{}/app/error/minted", TEST_PID),
             ComputeError::DivisionByZero.code(),
-        );
+        )
+        .await;
     }
 
     /// §2131 worked example — **SA-1 value form.** An authored `compute/error`
@@ -1414,8 +1424,8 @@ mod tests {
     /// store succeeds and writes code-only. The diagnostic `message`/`at` the
     /// literal carries are stripped — the written entity is NOT the value's own
     /// entity, which is what makes two peers writing the same error converge.
-    #[test]
-    fn test_store_error_value_writes_code_only_sa1_value_form() {
+    #[tokio::test]
+    async fn test_store_error_value_writes_code_only_sa1_value_form() {
         let cs = MemoryContentStore::new();
         let li = MemoryLocationIndex::new();
         let included = HashMap::new();
@@ -1460,7 +1470,8 @@ mod tests {
             &li,
             &format!("/{}/app/error/value-form", TEST_PID),
             "stored_before_write",
-        );
+        )
+        .await;
 
         // Re-canonicalization actually happened — the value's own entity (with
         // message/at in its bytes) is NOT what got written.

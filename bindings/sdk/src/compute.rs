@@ -333,32 +333,41 @@ impl<'a> ComputeOps<'a> {
     /// reads from the tree path the install handler binds metadata at
     /// (`/{peer_id}/system/compute/processes/`).
     ///
-    /// Sync L0 access — no dispatch, no capability check. Caller is
-    /// expected to be the peer owner.
-    pub fn list(&self) -> Vec<InstalledSubgraph> {
-        let store = self.ctx.store();
+    /// L0 — no dispatch, no capability check. Caller is expected to be the
+    /// peer owner. Owning, and awaited: a subtree that cannot be read is
+    /// `Err`, never a shorter list (K-57).
+    pub fn list(&self) -> crate::sdk::SdkFuture<Vec<InstalledSubgraph>> {
+        let reads = crate::sdk::OwnedReads::of(self.ctx);
         let prefix = format!("/{}/{}", self.ctx.peer_id(), PROCESSES_PREFIX);
-        store
-            .list_entities(&prefix)
-            .into_iter()
-            .filter_map(|(path, entity)| decode_subgraph_entity(&path, &entity))
-            .collect()
+        Box::pin(async move {
+            Ok(reads
+                .list_entities(&prefix)
+                .await?
+                .into_iter()
+                .filter_map(|(path, entity)| decode_subgraph_entity(&path, &entity))
+                .collect())
+        })
     }
 
-    /// Read the subgraph metadata at `subgraph_path`. Returns `None`
-    /// when no entity is bound there or when the bound entity is not
-    /// a `system/compute/subgraph`.
+    /// Read the subgraph metadata at `subgraph_path`. `Ok(None)` when no
+    /// entity is bound there or when the bound entity is not a
+    /// `system/compute/subgraph`; `Err` when it cannot be read (K-57).
     ///
     /// Like [`Self::list`], this is an SDK-side helper that bypasses
     /// dispatch and reads the tree directly.
-    pub fn show(&self, subgraph_path: &str) -> Option<InstalledSubgraph> {
+    pub fn show(&self, subgraph_path: &str) -> crate::sdk::SdkFuture<Option<InstalledSubgraph>> {
         let qualified = if subgraph_path.starts_with('/') {
             subgraph_path.to_string()
         } else {
             format!("/{}/{}", self.ctx.peer_id(), subgraph_path)
         };
-        let entity = self.ctx.store().get(&qualified)?;
-        decode_subgraph_entity(&qualified, &entity)
+        let reads = crate::sdk::OwnedReads::of(self.ctx);
+        Box::pin(async move {
+            Ok(reads
+                .load(&qualified)
+                .await?
+                .and_then(|entity| decode_subgraph_entity(&qualified, &entity)))
+        })
     }
 }
 
@@ -695,7 +704,8 @@ mod tests {
         let path = format!("/{}/not-an-expr", pid);
         let data = entity_ecf::to_ecf(&entity_ecf::text("hello"));
         ctx.store()
-            .put(&path, Entity::new("app/note", data).unwrap())
+            .put_async(&path, Entity::new("app/note", data).unwrap())
+            .await
             .unwrap();
 
         let r = ctx.compute().eval(path, EvalOptions::default()).await;
@@ -722,7 +732,8 @@ mod tests {
             entity_ecf::integer(42),
         )]));
         ctx.store()
-            .put(&path, Entity::new("compute/literal", lit_data).unwrap())
+            .put_async(&path, Entity::new("compute/literal", lit_data).unwrap())
+            .await
             .unwrap();
 
         let r = ctx
@@ -751,7 +762,8 @@ mod tests {
             entity_ecf::text("hello"),
         )]));
         ctx.store()
-            .put(&path, Entity::new("compute/literal", lit_data).unwrap())
+            .put_async(&path, Entity::new("compute/literal", lit_data).unwrap())
+            .await
             .unwrap();
 
         let r = ctx
@@ -782,36 +794,39 @@ mod tests {
     }
 
     /// `list` on a fresh peer returns no subgraphs.
-    #[test]
-    fn list_fresh_peer_is_empty() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn list_fresh_peer_is_empty() {
         let ctx = make_ctx();
-        let entries = ctx.compute().list();
+        let entries = ctx.compute().list().await.unwrap();
         assert!(entries.is_empty(), "fresh peer → no subgraphs");
     }
 
     /// `show` on an unknown path returns None.
-    #[test]
-    fn show_missing_returns_none() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn show_missing_returns_none() {
         let ctx = make_ctx();
         let pid = ctx.peer_id().to_string();
         let r = ctx
             .compute()
-            .show(&format!("/{}/system/compute/processes/no-such", pid));
+            .show(&format!("/{}/system/compute/processes/no-such", pid))
+            .await
+            .unwrap();
         assert!(r.is_none());
     }
 
     /// `show` against an entity that's bound but not a subgraph type
     /// returns None — the decoder filters by entity_type.
-    #[test]
-    fn show_wrong_type_returns_none() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn show_wrong_type_returns_none() {
         let ctx = make_ctx();
         let pid = ctx.peer_id().to_string();
         let path = format!("/{}/system/compute/processes/foo", pid);
         let data = entity_ecf::to_ecf(&entity_ecf::text("decoy"));
         ctx.store()
-            .put(&path, Entity::new("app/note", data).unwrap())
+            .put_async(&path, Entity::new("app/note", data).unwrap())
+            .await
             .unwrap();
-        let r = ctx.compute().show(&path);
+        let r = ctx.compute().show(&path).await.unwrap();
         assert!(r.is_none(), "non-subgraph entity must not decode");
     }
 }

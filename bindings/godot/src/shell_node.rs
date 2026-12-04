@@ -121,9 +121,7 @@ impl PeerBinding for GodotPeerBinding {
         })
     }
 
-    // K-55: a synchronous engine-facing call over the deprecated L0 write; moves to the
-    // awaited write with browser-rust's step-5 work (`StoreAccess::put_async`).
-    #[allow(deprecated)]
+    // The awaited L0 write, waited on (K-57): kept before this returns.
     fn put_entity(
         &self,
         peer_id: &str,
@@ -158,15 +156,14 @@ impl PeerBinding for GodotPeerBinding {
         // serialized CBOR.
         let entity = entity_entity::Entity::new(entity_type, vec![0xF6])
             .map_err(|e| format!("put: entity construct failed: {}", e))?;
-        ctx.store()
-            .put(path, entity)
+        let put = ctx.store().put_async(path, entity);
+        peer.wait_on(put)
+            .ok_or_else(|| "put: no runtime, or the write was dropped".to_string())?
             .map_err(|e| format!("put: store write failed: {}", e))?;
         Ok(())
     }
 
-    // K-55: a synchronous engine-facing call over the deprecated L0 write; moves to the
-    // awaited write with browser-rust's step-5 work (`StoreAccess::put_async`).
-    #[allow(deprecated)]
+    // The awaited L0 removal, waited on (K-57).
     fn remove_entity(&self, peer_id: &str, path: &str) {
         if peer_id != self.peer_id {
             return;
@@ -175,7 +172,10 @@ impl PeerBinding for GodotPeerBinding {
         let Some(ctx) = peer.peer_ctx() else {
             return;
         };
-        let _ = ctx.store().remove(path);
+        let remove = ctx.store().remove_async(path);
+        if let Some(Err(e)) = peer.wait_on(remove) {
+            godot_error!("EntityShell: remove {}: {}", path, e);
+        }
     }
 
     // primary_arm: defaults to "local" — matches Godot's single-peer
@@ -286,16 +286,22 @@ impl PeerBinding for GodotPeerBinding {
         if peer_id != self.peer_id {
             return Box::pin(async move { Ok(Vec::new()) });
         }
-        let rows = match self.peer_node.bind().peer_ctx() {
-            Some(ctx) => ctx
-                .compute()
-                .list()
+        let Some(list) = self
+            .peer_node
+            .bind()
+            .peer_ctx()
+            .map(|ctx| ctx.compute().list())
+        else {
+            return Box::pin(async move { Ok(Vec::new()) });
+        };
+        Box::pin(async move {
+            Ok(list
+                .await
+                .map_err(|e| e.to_string())?
                 .into_iter()
                 .map(|s| (s.subgraph_path, s.root_expression_path, s.status))
-                .collect(),
-            None => Vec::new(),
-        };
-        Box::pin(async move { Ok(rows) })
+                .collect())
+        })
     }
 
     fn compute_show(
@@ -307,9 +313,19 @@ impl PeerBinding for GodotPeerBinding {
         if peer_id != self.peer_id {
             return Box::pin(async move { Ok(None) });
         }
-        let rows = self.peer_node.bind().peer_ctx().and_then(|ctx| {
-            let s = ctx.compute().show(&subgraph_path)?;
-            Some(vec![
+        let Some(show) = self
+            .peer_node
+            .bind()
+            .peer_ctx()
+            .map(|ctx| ctx.compute().show(&subgraph_path))
+        else {
+            return Box::pin(async move { Ok(None) });
+        };
+        Box::pin(async move {
+            let Some(s) = show.await.map_err(|e| e.to_string())? else {
+                return Ok(None);
+            };
+            Ok(Some(vec![
                 ("subgraph".into(), s.subgraph_path),
                 ("root expression".into(), s.root_expression_path),
                 ("result path".into(), s.result_path),
@@ -319,9 +335,8 @@ impl PeerBinding for GodotPeerBinding {
                     "installation grant".into(),
                     short_hash(&s.installation_grant),
                 ),
-            ])
-        });
-        Box::pin(async move { Ok(rows) })
+            ]))
+        })
     }
 
     fn bootstrap_identity(
@@ -351,38 +366,51 @@ impl PeerBinding for GodotPeerBinding {
         })
     }
 
-    fn bootstrap_status(&self, peer_id: &str) -> Vec<(String, String)> {
+    fn bootstrap_status(
+        &self,
+        peer_id: &str,
+    ) -> entity_shell::runtime::BoxFuture<'static, Result<Vec<(String, String)>, String>> {
         if peer_id != self.peer_id {
-            return Vec::new();
+            return Box::pin(async { Ok(Vec::new()) });
         }
-        let peer = self.peer_node.bind();
-        let Some(ctx) = peer.peer_ctx() else {
-            return Vec::new();
+        let Some(ctx) = self.peer_node.bind().peer_ctx_arc() else {
+            return Box::pin(async { Ok(Vec::new()) });
         };
-        let s = ctx.identity().bootstrap_status();
-        let mut rows = vec![
-            ("bootstrapped".into(), s.bootstrapped.to_string()),
-            ("identity".into(), short_hash(&s.identity_hash)),
-        ];
-        if let Some(q) = s.quorum_id {
-            rows.push(("quorum".into(), short_hash(&q)));
-        }
-        if let Some(p) = s.peer_config_path {
-            rows.push(("peer config".into(), p));
-        }
-        rows
+        let fut = ctx.identity().bootstrap_status();
+        Box::pin(async move {
+            let s = fut.await.map_err(|e| e.to_string())?;
+            let mut rows = vec![
+                ("bootstrapped".into(), s.bootstrapped.to_string()),
+                ("identity".into(), short_hash(&s.identity_hash)),
+            ];
+            if let Some(q) = s.quorum_id {
+                rows.push(("quorum".into(), short_hash(&q)));
+            }
+            if let Some(p) = s.peer_config_path {
+                rows.push(("peer config".into(), p));
+            }
+            Ok(rows)
+        })
     }
 
-    fn export_identity_bundle(&self, peer_id: &str) -> Result<Vec<u8>, String> {
+    fn export_identity_bundle(
+        &self,
+        peer_id: &str,
+    ) -> entity_shell::runtime::BoxFuture<'static, Result<Vec<u8>, String>> {
         if peer_id != self.peer_id {
-            return Err("bootstrap export: wrong peer".into());
+            return Box::pin(async { Err("bootstrap export: wrong peer".into()) });
         }
-        let peer = self.peer_node.bind();
-        let ctx = peer
-            .peer_ctx()
-            .ok_or_else(|| "bootstrap export: peer not started".to_string())?;
-        let bundle = ctx.identity().export_bundle().map_err(|e| e.to_string())?;
-        bundle.to_cbor().map_err(|e| e.to_string())
+        let Some(ctx) = self.peer_node.bind().peer_ctx_arc() else {
+            return Box::pin(async { Err("bootstrap export: peer not started".into()) });
+        };
+        Box::pin(async move {
+            let bundle = ctx
+                .identity()
+                .export_bundle()
+                .await
+                .map_err(|e| e.to_string())?;
+            bundle.to_cbor().map_err(|e| e.to_string())
+        })
     }
 
     fn restore_identity_bundle(

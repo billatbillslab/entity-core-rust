@@ -38,9 +38,9 @@ const SITES: &[(&str, usize, &str)] = &[
     ),
     (
         "bindings/sdk/src/sdk.rs",
-        3,
-        "the owner self-cap (a standing principal), and `mint_chain_capability` in its \
-         synchronous and awaited forms (K-56)",
+        2,
+        "the owner self-cap (a standing principal), and `mint_chain_capability_async` \
+         (K-56; the synchronous mint is deleted, step 5)",
     ),
     (
         "bindings/sdk/src/subscription.rs",

@@ -16,7 +16,7 @@
 //! tests, so the same harness applies to future IndexedDB or other
 //! durable backends once their stores plug into the same traits.
 
-// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+// The rows bind and read through `LocationIndex::{set, get}`, which step 5 keeps.
 #![allow(clippy::disallowed_methods)]
 #![cfg(feature = "sqlite")]
 
@@ -41,8 +41,8 @@ fn build_peer(db_path: &Path) -> Peer {
 /// Sanity: the SQLite backend roundtrips an entity across stop/start.
 /// If this fails, the durable-store wiring itself is broken and none of
 /// the more specific restart tests are meaningful.
-#[test]
-fn sqlite_backend_persists_entity_across_restart() {
+#[tokio::test]
+async fn sqlite_backend_persists_entity_across_restart() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("peer.sqlite");
 
@@ -72,7 +72,9 @@ fn sqlite_backend_persists_entity_across_restart() {
 
     let entity = peer
         .content_store()
-        .get(&recovered)
+        .load(&recovered)
+        .await
+        .unwrap()
         .expect("entity bytes survive restart");
     assert_eq!(entity.data, b"hello restart");
 }
@@ -221,8 +223,8 @@ fn attestation_index_rebuilds_from_tree_after_restart() {
 /// transitions through phases, so we don't test cross-restart equality
 /// here (it WILL differ because `last_phase_transition` advances each
 /// build). What matters is the entity exists and reports `ready`.
-#[test]
-fn peer_self_status_reports_ready_after_build() {
+#[tokio::test]
+async fn peer_self_status_reports_ready_after_build() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("peer.sqlite");
 
@@ -236,7 +238,9 @@ fn peer_self_status_reports_ready_after_build() {
         .expect("system/peer/self/status MUST be bound after build()");
     let entity = peer
         .content_store()
-        .get(&hash)
+        .load(&hash)
+        .await
+        .unwrap()
         .expect("status entity bytes present");
     assert_eq!(entity.entity_type, "system/peer/self/status");
 

@@ -213,6 +213,8 @@ impl PeerLink for PeerNetworkLink {
         execute_fn(uri.to_string(), operation.to_string(), params, opts).await
     }
 
+    // step 5: calls a synchronous form (K-63).
+    #[allow(clippy::disallowed_methods)]
     fn mint_deliver_token(&self, deliver_uri: &str) -> Result<(Entity, Entity, Entity), String> {
         // Self-owned deliver token: granter == grantee == the local peer
         // (the peer both subscribes and receives). No expiry — lifecycle

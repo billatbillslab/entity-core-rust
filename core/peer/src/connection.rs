@@ -3061,6 +3061,8 @@ pub(crate) async fn dispatch_request_on_session(
 }
 
 /// [`dispatch_request_on_session`]'s dispatch, inside its write scope.
+// step 5: calls a synchronous form (K-63).
+#[allow(clippy::disallowed_methods)]
 async fn dispatch_request_unsaved(
     envelope: &Envelope,
     shared: Arc<PeerShared>,
@@ -6494,9 +6496,13 @@ pub(crate) async fn outbound_sub_dispatch_authorized(
     }
 
     // A bit, not a verdict. Nothing below consults `candidates` again.
-    let relax_peers = candidates
-        .iter()
-        .any(|cand| presented_credential_relaxes_peers(shared, cand, included, target_peer));
+    let mut relax_peers = false;
+    for cand in &candidates {
+        if presented_credential_relaxes_peers(shared, cand, included, target_peer).await? {
+            relax_peers = true;
+            break;
+        }
+    }
 
     // --- The gate: the executing handler's grant ---------------------------
     Ok(match ceiling {
@@ -6548,16 +6554,19 @@ pub(crate) async fn outbound_sub_dispatch_authorized(
 /// failure, because §1.4's disposition for a credential failing any of these is
 /// that it **relaxes nothing and the handler grant gates unrelaxed**, not that
 /// the dispatch is refused outright.
+///
+/// ⛔ **`Err` is a chain link that could not be READ** — the caller refuses
+/// `500 storage_error`; it is never a credential that relaxes nothing.
 #[allow(clippy::too_many_arguments)]
-fn presented_credential_relaxes_peers(
+async fn presented_credential_relaxes_peers(
     shared: &OutboundGate<'_>,
     cap_entity: &entity_entity::Entity,
     included: &HashMap<entity_hash::Hash, entity_entity::Entity>,
     target_peer: &str,
-) -> bool {
+) -> Result<bool, entity_store::StoreError> {
     let token = match entity_capability::CapabilityToken::from_entity(cap_entity) {
         Ok(t) => t,
-        Err(_) => return false,
+        Err(_) => return Ok(false),
     };
 
     // (a) The authority `granter`-roots at the TARGET peer (§3.6).
@@ -6588,7 +6597,7 @@ fn presented_credential_relaxes_peers(
 
     // (b) `grantee` resolves to the LOCAL peer's identity.
     if token.grantee != shared.identity_hash {
-        return false;
+        return Ok(false);
     }
 
     // (c) The chain's STRUCTURE verifies: signatures, linkage, attenuation
@@ -6617,30 +6626,32 @@ fn presented_credential_relaxes_peers(
     // local store — so a chain that will travel with the EXECUTE is a chain that
     // verifies here.
     //
-    // step 5: a synchronous callback of `entity_protocol::collect_chain_bundle`;
-    // they stay synchronous until that walk can wait. A link it cannot read fails the
-    // bundle, so the credential relaxes nothing (the gate refuses).
+    // `collect_chain_bundle`'s resolver is synchronous, so the links it asks
+    // for are loaded first (`load_for_sync_walk`). ⛔ **A link that could not be
+    // READ is `Err`** — the caller's `500 storage_error` — never a chain that
+    // does not resolve (which relaxes nothing and leaves the gate unrelaxed).
+    //
+    // step 5: the pointer half (`locate`) is the index's synchronous `get`,
+    // which step 5 keeps; a pointer it cannot read is a missing signature, so
+    // the bundle fails and the credential relaxes nothing (fail-closed).
     #[allow(clippy::disallowed_methods)]
-    let resolve = |h: &entity_hash::Hash| -> Option<entity_entity::Entity> {
-        if h == &cap_entity.content_hash {
-            return Some(cap_entity.clone());
-        }
-        included
-            .get(h)
-            .cloned()
-            .or_else(|| shared.content_store.get(h))
+    let walked = entity_store::load_for_sync_walk(shared.content_store, included, |resolve| {
+        entity_protocol::collect_chain_bundle(
+            &cap_entity.content_hash,
+            |h| {
+                if h == &cap_entity.content_hash {
+                    return Some(cap_entity.clone());
+                }
+                resolve(h)
+            },
+            |p| shared.location_index.get(p),
+        )
+    })
+    .await?;
+    let mut bundle = match walked {
+        Ok(b) => b.into_iter().collect::<std::collections::BTreeMap<_, _>>(),
+        Err(_) => return Ok(false),
     };
-    // step 5: the pointer half of the same synchronous walk callback. A
-    // signature pointer it cannot read is a missing signature, so the bundle
-    // fails and the credential relaxes nothing (fail-closed).
-    #[allow(clippy::disallowed_methods)]
-    let mut bundle =
-        match entity_protocol::collect_chain_bundle(&cap_entity.content_hash, resolve, |p| {
-            shared.location_index.get(p)
-        }) {
-            Ok(b) => b.into_iter().collect::<std::collections::BTreeMap<_, _>>(),
-            Err(_) => return false,
-        };
     // Verify against the SAME set the far side will: `collect_chain_bundle`
     // finds a detached §5.5 signature only through the location index, and a
     // §7a.2a signature rides in-band — it is in `included` and bound at no
@@ -6732,7 +6743,7 @@ fn presented_credential_relaxes_peers(
         )
         .is_ok()
     }) {
-        return false;
+        return Ok(false);
     }
 
     // (c2) §1.4 *"Root granter under multi-signature"* `[MUST]` (0.8.2.19 / E3).
@@ -6760,15 +6771,15 @@ fn presented_credential_relaxes_peers(
         Ok(chain) => match chain.last() {
             Some((_, root_fields)) => {
                 if matches!(root_fields.granter, entity_capability::Granter::Multi(_)) {
-                    return false;
+                    return Ok(false);
                 }
             }
-            None => return false,
+            None => return Ok(false),
         },
-        Err(_) => return false,
+        Err(_) => return Ok(false),
     }
 
-    true
+    Ok(true)
 }
 
 /// `ceiling` bounds §5.2's resource dimension for sub-dispatches made through
@@ -6904,32 +6915,44 @@ pub fn make_execute_fn(
                     // control that proves the fail-closed still bites
                     // (`unresolvable_granter_identity_still_fails_the_bundle`).
                     // Both refusals happen before the dial either way.
-                    // step 5: a synchronous callback of
-                    // `entity_protocol::collect_chain_bundle`; they stay
-                    // synchronous until that walk can wait. A link it cannot read is §4.3's
-                    // `chain_unreachable` below (refused, nothing sent).
-                    #[allow(clippy::disallowed_methods)]
-                    let resolve_chain = |h: &entity_hash::Hash| -> Option<entity_entity::Entity> {
-                        if let Some(cap) = opts.capability.as_ref() {
-                            if &cap.content_hash == h {
-                                return Some(cap.clone());
-                            }
-                        }
-                        included
-                            .get(h)
-                            .cloned()
-                            .or_else(|| shared.content_store.get(h))
-                    };
-                    // step 5: the pointer half of the same synchronous walk
-                    // callback; a signature pointer it cannot read fails the
-                    // bundle (`chain_unreachable`, nothing sent).
+                    //
+                    // `collect_chain_bundle`'s resolver is synchronous, so the
+                    // links it asks for are loaded first (`load_for_sync_walk`):
+                    // `included`, then the store. ⛔ **A link that could not be
+                    // READ is `500 storage_error`**, nothing sent — never §4.3's
+                    // `chain_unreachable`, which names a chain that is not held.
+                    //
+                    // step 5: the pointer half (`locate`) is the index's
+                    // synchronous `get`, which step 5 keeps; a signature pointer
+                    // it cannot read fails the bundle (`chain_unreachable`,
+                    // nothing sent).
                     #[allow(clippy::disallowed_methods)]
                     let (dispatch_cap, mut chain_bundle) = match opts.capability.as_ref() {
-                        Some(cap) => match entity_protocol::collect_chain_bundle(
-                            &cap.content_hash,
-                            resolve_chain,
-                            |p| shared.location_index.get(p),
-                        ) {
+                        Some(cap) => match entity_store::load_for_sync_walk(
+                            shared.content_store.as_ref(),
+                            &included,
+                            |resolve| {
+                                entity_protocol::collect_chain_bundle(
+                                    &cap.content_hash,
+                                    |h| {
+                                        if &cap.content_hash == h {
+                                            return Some(cap.clone());
+                                        }
+                                        resolve(h)
+                                    },
+                                    |p| shared.location_index.get(p),
+                                )
+                            },
+                        )
+                        .await
+                        {
+                            Err(e) => {
+                                return Ok(entity_handler::store_refusal_result(
+                                    &e,
+                                    "remote dispatch: the dispatch capability's chain",
+                                ))
+                            }
+                            Ok(walked) => match walked {
                             Ok(bundle) => (Some(cap), bundle),
                             Err(e) => {
                                 // EXTENSION-CONTINUATION v1.22 §4.3: a bundler
@@ -6954,6 +6977,7 @@ pub fn make_execute_fn(
                                     "chain_unreachable".to_string(),
                                 ));
                             }
+                            },
                         },
                         None => (None, empty_bundle),
                     };
@@ -7084,22 +7108,25 @@ pub fn make_execute_fn(
                         // signs and the remote presents back here, so it is
                         // recorded before it leaves; a record that does not
                         // land delivers no token (the sync fallback below).
-                        match crate::remote::generate_result_deliver_token(
+                        let minted = match crate::remote::generate_result_deliver_token(
                             &shared.keypair,
                             conn.remote_identity_hash(),
                             &dt.uri,
                             &dt.operation,
                             window_end,
-                        )
-                        .and_then(|p| {
-                            entity_handler::record_issuance(
+                        ) {
+                            Ok(p) => entity_handler::record_issuance_async(
                                 shared.peer_id.as_str(),
                                 &p.deliver_token,
                                 shared.content_store.as_ref(),
-                                shared.location_index.as_ref(),
-                            )?;
-                            Ok(p)
-                        }) {
+                                shared.pipeline.as_ref(),
+                            )
+                            .await
+                            .map(|()| p)
+                            .map_err(PeerError::from),
+                            Err(e) => Err(e),
+                        };
+                        match minted {
                             Ok(p) => Some(p),
                             Err(e) => {
                                 tracing::warn!(
@@ -9262,7 +9289,7 @@ mod reentry_grant_tests {
 
 #[cfg(test)]
 mod marker_injection_tests {
-    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    // Test code keeps the index's synchronous reads and writes, which step 5 keeps.
     #![allow(clippy::disallowed_methods)]
     use super::*;
 
@@ -9374,7 +9401,9 @@ mod marker_injection_tests {
         // that got the hashing rule reversed.
         let marker = shared
             .content_store
-            .get(&bound.unwrap())
+            .load(&bound.unwrap())
+            .await
+            .unwrap()
             .expect("marker entity missing from the store");
         let body: ciborium::Value = ciborium::from_reader(marker.data.as_slice()).unwrap();
         let field = |key: &str| -> Option<String> {

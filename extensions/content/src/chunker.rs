@@ -322,8 +322,6 @@ fn hash_to_bstr(h: &Hash) -> ciborium::Value {
 
 #[cfg(test)]
 mod tests {
-    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
-    #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_store::MemoryContentStore;
 
@@ -331,21 +329,21 @@ mod tests {
         Arc::new(MemoryContentStore::new())
     }
 
-    #[test]
-    fn fixed_size_round_trip_single_chunk() {
+    #[tokio::test]
+    async fn fixed_size_round_trip_single_chunk() {
         let s = store();
         let raw = b"hello world".to_vec();
         let blob_hash = create_blob_fixed(&s, &raw, 1024).unwrap();
-        let blob = s.get(&blob_hash).expect("blob present");
+        let blob = s.load(&blob_hash).await.unwrap().expect("blob present");
         assert_eq!(blob.entity_type, TYPE_CONTENT_BLOB);
     }
 
-    #[test]
-    fn fixed_size_multi_chunk_matches_chunk_count() {
+    #[tokio::test]
+    async fn fixed_size_multi_chunk_matches_chunk_count() {
         let s = store();
         let raw = vec![0xAB; 10_000];
         let blob_hash = create_blob_fixed(&s, &raw, 4096).unwrap();
-        let blob = s.get(&blob_hash).unwrap();
+        let blob = s.load(&blob_hash).await.unwrap().unwrap();
         let v: ciborium::Value = ciborium::from_reader(blob.data.as_slice()).unwrap();
         let m = v.as_map().unwrap();
         let chunks = m
@@ -372,14 +370,14 @@ mod tests {
         assert_eq!(after_len - before_len, 2);
     }
 
-    #[test]
-    fn fastcdc_smaller_than_min_produces_single_chunk() {
+    #[tokio::test]
+    async fn fastcdc_smaller_than_min_produces_single_chunk() {
         let s = store();
         // 4 MiB target → min = 1 MiB. A 1 KiB input falls into the
         // short-final-chunk path immediately.
         let raw = vec![0u8; 1024];
         let blob_hash = create_blob_fastcdc(&s, &raw, 4 * 1024 * 1024).unwrap();
-        let blob = s.get(&blob_hash).unwrap();
+        let blob = s.load(&blob_hash).await.unwrap().unwrap();
         let v: ciborium::Value = ciborium::from_reader(blob.data.as_slice()).unwrap();
         let m = v.as_map().unwrap();
         let chunks = m
@@ -390,8 +388,8 @@ mod tests {
         assert_eq!(chunks.len(), 1);
     }
 
-    #[test]
-    fn fastcdc_stream_produces_byte_identical_chunks_to_buffered() {
+    #[tokio::test]
+    async fn fastcdc_stream_produces_byte_identical_chunks_to_buffered() {
         // L4 cross-impl conformance: the streaming chunker MUST produce
         // byte-identical chunks to the buffered chunker on the same
         // input (DOMAIN-LOCAL-FILES v1.3 L4 + CONTENT v3.5 §3.6.5).
@@ -422,8 +420,8 @@ mod tests {
 
         // Verify chunk-list identity too (paranoia: same hash could
         // hide divergent chunk counts if blob shape were different).
-        let blob_buf = s1.get(&buffered_hash).unwrap();
-        let blob_stream = s2.get(&stream_hash).unwrap();
+        let blob_buf = s1.load(&buffered_hash).await.unwrap().unwrap();
+        let blob_stream = s2.load(&stream_hash).await.unwrap().unwrap();
         assert_eq!(blob_buf.data, blob_stream.data, "blob data byte-identical");
     }
 
@@ -530,8 +528,8 @@ mod tests {
         assert!(chunker.blob().is_ok());
     }
 
-    #[test]
-    fn fastcdc_edit_stability_property() {
+    #[tokio::test]
+    async fn fastcdc_edit_stability_property() {
         // Inserting a single byte in the middle of a large pseudo-random
         // stream MUST leave most chunks before and after the edit
         // boundary intact (that's the FastCDC value proposition). Use a
@@ -550,14 +548,14 @@ mod tests {
 
         let target = 4096;
         let blob_a_hash = create_blob_fastcdc(&s, &raw, target).unwrap();
-        let blob_a = s.get(&blob_a_hash).unwrap();
+        let blob_a = s.load(&blob_a_hash).await.unwrap().unwrap();
         let chunks_a = chunks_of(&blob_a);
 
         // Insert one byte in the middle.
         let mut raw_edit = raw.clone();
         raw_edit.insert(raw.len() / 2, 0xFF);
         let blob_b_hash = create_blob_fastcdc(&s, &raw_edit, target).unwrap();
-        let blob_b = s.get(&blob_b_hash).unwrap();
+        let blob_b = s.load(&blob_b_hash).await.unwrap().unwrap();
         let chunks_b = chunks_of(&blob_b);
 
         // The first chunk MUST be byte-identical (boundary is content-

@@ -2745,7 +2745,8 @@ mod tests {
         let from_owner = note("from the owner");
         owner
             .store()
-            .put(&format!("{remote_prefix}notes.md"), from_owner.clone())
+            .put_async(&format!("{remote_prefix}notes.md"), from_owner.clone())
+            .await
             .unwrap();
         owner
             .revision()
@@ -2757,7 +2758,8 @@ mod tests {
         let local_prefix = format!("/{follower_pid}/files/k27/");
         follower
             .store()
-            .put(&format!("{local_prefix}seed"), note("the follower's own"))
+            .put_async(&format!("{local_prefix}seed"), note("the follower's own"))
+            .await
             .unwrap();
         follower
             .revision()
@@ -2832,7 +2834,10 @@ mod tests {
         // dependent — keep the test prefix non-empty.)
         let data = entity_ecf::to_ecf(&entity_ecf::text("hello"));
         let entity = Entity::new("app/note", data).unwrap();
-        ctx.store().put(&format!("{}note", prefix), entity).unwrap();
+        ctx.store()
+            .put_async(&format!("{}note", prefix), entity)
+            .await
+            .unwrap();
 
         let commit = ctx
             .revision()
@@ -2929,10 +2934,11 @@ mod tests {
 
         let data = entity_ecf::to_ecf(&entity_ecf::text("hello"));
         ctx.store()
-            .put(
+            .put_async(
                 &format!("{}note", prefix),
                 Entity::new("app/note", data).unwrap(),
             )
+            .await
             .unwrap();
         let c = ctx.revision().commit(prefix.clone()).await.expect("commit");
 
@@ -2972,10 +2978,11 @@ mod tests {
         // Seed two entities + two commits.
         let data1 = entity_ecf::to_ecf(&entity_ecf::text("one"));
         ctx.store()
-            .put(
+            .put_async(
                 &format!("{}n1", prefix),
                 Entity::new("app/note", data1).unwrap(),
             )
+            .await
             .unwrap();
         let c1 = ctx
             .revision()
@@ -2985,10 +2992,11 @@ mod tests {
 
         let data2 = entity_ecf::to_ecf(&entity_ecf::text("two"));
         ctx.store()
-            .put(
+            .put_async(
                 &format!("{}n2", prefix),
                 Entity::new("app/note", data2).unwrap(),
             )
+            .await
             .unwrap();
         let c2 = ctx
             .revision()
@@ -3040,10 +3048,11 @@ mod tests {
 
         let data = entity_ecf::to_ecf(&entity_ecf::text("seed"));
         ctx.store()
-            .put(
+            .put_async(
                 &format!("{}n", prefix),
                 Entity::new("app/note", data).unwrap(),
             )
+            .await
             .unwrap();
         let c = ctx.revision().commit(prefix.clone()).await.expect("commit");
 
@@ -3088,10 +3097,11 @@ mod tests {
 
         let data = entity_ecf::to_ecf(&entity_ecf::text("hi"));
         ctx.store()
-            .put(
+            .put_async(
                 &format!("{}n", prefix),
                 Entity::new("app/note", data).unwrap(),
             )
+            .await
             .unwrap();
         let c = ctx.revision().commit(prefix.clone()).await.expect("commit");
 
@@ -3144,10 +3154,11 @@ mod tests {
 
         let data = entity_ecf::to_ecf(&entity_ecf::text("leaf"));
         ctx.store()
-            .put(
+            .put_async(
                 &format!("{}n", prefix),
                 Entity::new("app/note", data).unwrap(),
             )
+            .await
             .unwrap();
         let c = ctx.revision().commit(prefix.clone()).await.expect("commit");
 

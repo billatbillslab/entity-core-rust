@@ -274,7 +274,7 @@ pub(crate) fn mark_connection_closed(
 
 #[cfg(test)]
 mod tests {
-    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    // Test code keeps the index's synchronous reads and writes, which step 5 keeps.
     #![allow(clippy::disallowed_methods)]
     use super::*;
 
@@ -326,8 +326,8 @@ mod tests {
         assert_eq!(transport_label("no-scheme"), "unknown");
     }
 
-    #[test]
-    fn mark_closed_preserves_attachment_fields_and_is_idempotent() {
+    #[tokio::test]
+    async fn mark_closed_preserves_attachment_fields_and_is_idempotent() {
         let cs = entity_store::MemoryContentStore::new();
         let li = entity_store::MemoryLocationIndex::new();
         let remote_hash = entity_hash::Hash::compute("test", b"remote");
@@ -349,9 +349,10 @@ mod tests {
         );
 
         mark_connection_closed(&cs, &li, "localPeer", &remote_hash);
-        let closed = li
-            .get(&path)
-            .and_then(|h| cs.get(&h))
+        let closed = cs
+            .load(&li.get(&path).expect("closed record bound"))
+            .await
+            .unwrap()
             .and_then(|e| ConnectionData::from_entity(&e).ok())
             .expect("closed record readable");
         assert_eq!(closed.status, CONNECTION_STATUS_CLOSED);
@@ -375,8 +376,8 @@ mod tests {
     /// is a read-modify-write, and *"a record of how I WAS attached"* that
     /// dropped the binding would answer the question §4.3 added the field for
     /// with silence.
-    #[test]
-    fn the_record_names_the_binding_and_the_closed_record_keeps_it() {
+    #[tokio::test]
+    async fn the_record_names_the_binding_and_the_closed_record_keeps_it() {
         let cs = entity_store::MemoryContentStore::new();
         let li = entity_store::MemoryLocationIndex::new();
         let remote_hash = entity_hash::Hash::compute("test", b"remote-chan");
@@ -392,10 +393,11 @@ mod tests {
         )
         .expect("active write");
 
-        let channel_of = |p: &str| -> Option<String> {
-            let d = li
-                .get(p)
-                .and_then(|h| cs.get(&h))
+        let channel_of = async |p: &str| -> Option<String> {
+            let d = cs
+                .load(&li.get(p)?)
+                .await
+                .unwrap()
                 .and_then(|e| ConnectionData::from_entity(&e).ok())?;
             match d.parameters? {
                 ciborium::Value::Map(m) => m.iter().find_map(|(k, v)| match (k, v) {
@@ -408,7 +410,7 @@ mod tests {
             }
         };
         assert_eq!(
-            channel_of(&path).as_deref(),
+            channel_of(&path).await.as_deref(),
             Some("ecs"),
             "CH-PY-3: the field is written for `ecs` too — a default would make *ran on \
              ecs* and *the peer did not write the field* one observable"
@@ -416,7 +418,7 @@ mod tests {
 
         mark_connection_closed(&cs, &li, "localPeer", &remote_hash);
         assert_eq!(
-            channel_of(&path).as_deref(),
+            channel_of(&path).await.as_deref(),
             Some("ecs"),
             "the closed record still answers which binding it ran over"
         );
@@ -436,7 +438,7 @@ mod tests {
         )
         .expect("active write");
         assert_eq!(
-            channel_of(&p2),
+            channel_of(&p2).await,
             None,
             "`http-poll` runs no §4.0 session, so there is no binding to name and \
              writing `ecs` would record something that did not happen"

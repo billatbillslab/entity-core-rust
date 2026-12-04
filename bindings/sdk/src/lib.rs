@@ -26,6 +26,7 @@
 /// dispatch/wire/binding hooks). Direct-arm install_inspect_sink
 /// wiring. Worker-arm parallel lives on
 /// `entity_wasm_worker_proxy::WorkerProxy`.
+pub mod body_copy;
 pub mod inspect;
 pub mod peer_manager;
 pub mod register_handler;
@@ -117,7 +118,7 @@ pub use sdk::{
     content_remove_if_unbound, ChangeType, ContentRemoveOutcome, EntitySDK, FieldInfo, HandlerInfo,
     HistoryQueryOptions, HistoryQueryResult, HistoryTransition, InspectDispatchEvent,
     InspectWireDirection, InspectWireEvent, PeerContext, PeerContextBuilder, PeerMetadata,
-    QueryMatch, QueryResults, SdkError, TreeChangeEvent, TypeInfo, WriteOutcome,
+    QueryMatch, QueryResults, SdkError, SdkFuture, TreeChangeEvent, TypeInfo, WriteOutcome,
 };
 pub use subscription::{
     RawSubscriptionHandle, SubscribeLimits, SubscribeOptions, SubscriptionInfo, SubscriptionOps,

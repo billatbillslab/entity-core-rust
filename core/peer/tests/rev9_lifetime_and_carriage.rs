@@ -30,7 +30,7 @@
 //! with non-empty grants. That is go's
 //! `security.carriage_operator_chain_signatures_bound_nowhere`.
 
-// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+// Test code keeps the index's synchronous reads and writes, which step 5 keeps.
 #![allow(clippy::disallowed_methods)]
 #![cfg(feature = "capability-handler")]
 
@@ -123,7 +123,9 @@ async fn every_capability_the_handshake_mints_carries_an_expiry() {
     );
     let session = server_shared
         .tree
-        .get(&session_path)
+        .load(&session_path)
+        .await
+        .unwrap()
         .expect("the responder recorded what it minted");
     let decoded = entity_peer::session_entity::PeerSession::from_entity(&session)
         .expect("the session entity decodes");
@@ -132,7 +134,9 @@ async fn every_capability_the_handshake_mints_carries_an_expiry() {
         .expect("granter-side session entity carries the minted capability");
     let token_entity = server_shared
         .content_store
-        .get(&minted.hash)
+        .load(&minted.hash)
+        .await
+        .unwrap()
         .expect("the minted token is in the responder's store");
     let token = entity_capability::CapabilityToken::from_entity(&token_entity)
         .expect("the minted token decodes");

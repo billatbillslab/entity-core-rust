@@ -5043,7 +5043,8 @@ fn ecf_key_cmp(a: &entity_ecf::Value, b: &entity_ecf::Value) -> std::cmp::Orderi
 
 #[cfg(test)]
 mod tests {
-    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    // Rows build fixtures with the index's synchronous reads and writes
+    // (storage primitives the lock names; they stay).
     #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_handler::HandlerContext;
@@ -6836,7 +6837,9 @@ mod tests {
 
             let cfg_path = rev_config_path(&peer, &test_ph(spelling));
             let stored = store
-                .get(&li.get(&cfg_path).expect("config bound"))
+                .load(&li.get(&cfg_path).expect("config bound"))
+                .await
+                .unwrap()
                 .unwrap();
             let cfg = engine::decode_revision_config(&stored.data).unwrap();
             assert_eq!(cfg.prefix, absolute, "stored absolute, from {spelling:?}");

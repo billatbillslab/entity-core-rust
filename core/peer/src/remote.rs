@@ -2498,6 +2498,8 @@ pub const PROFILE_ID_PRIMARY_HTTP: &str = "primary-http";
 /// a string at each call site is how the two drift. Public for the SDK, which
 /// needs the delivering engine's identity to mint a conformant `deliver_token`
 /// (`EXTENSION-SUBSCRIPTION` §1.2 / `ENTITY-CORE-PROTOCOL` §1.4).
+// step 5: calls a synchronous form (K-63).
+#[allow(clippy::disallowed_methods)]
 pub fn resolve_peer_identity_hash(
     peer_id: &str,
     content_store: &dyn ContentStore,
@@ -2505,7 +2507,30 @@ pub fn resolve_peer_identity_hash(
     local_peer_id: &str,
 ) -> Option<Hash> {
     let hex = resolve_peer_id_hex(peer_id, content_store, location_index, local_peer_id)?;
-    if hex.len() % 2 != 0 || hex.is_empty() {
+    identity_hash_from_hex(&hex)
+}
+
+/// [`resolve_peer_identity_hash`] through reads that may wait and fail
+/// ([`load_peer_id_hex`]): `Ok(None)` when neither source resolves, and ⛔
+/// **`Err` when a session or a profile could not be READ** — never *cannot
+/// resolve*.
+pub async fn load_peer_identity_hash(
+    peer_id: &str,
+    content_store: &dyn ContentStore,
+    location_index: &dyn LocationIndex,
+    local_peer_id: &str,
+) -> Result<Option<Hash>, entity_store::StoreError> {
+    Ok(
+        load_peer_id_hex(peer_id, content_store, location_index, local_peer_id)
+            .await?
+            .and_then(|hex| identity_hash_from_hex(&hex)),
+    )
+}
+
+/// The `{peer_id_hex}` path segment as the identity [`Hash`] it names — one
+/// decoding, both forms.
+fn identity_hash_from_hex(hex: &str) -> Option<Hash> {
+    if !hex.len().is_multiple_of(2) || hex.is_empty() {
         return None;
     }
     let mut bytes = vec![0u8; hex.len() / 2];
@@ -3161,7 +3186,7 @@ pub async fn perform_connect_with_dispatch(
         .map_err(PeerError::Storage);
         // ⛔ -K §5.1: the reciprocal root is recorded BEFORE it leaves the
         // peer; a record that does not land sends nothing (the Err arm below).
-        let recorded = assembled
+        let built = assembled
             .and_then(|assembled| {
                 build_reentry_grant_envelope(
                     keypair,
@@ -3174,14 +3199,20 @@ pub async fn perform_connect_with_dispatch(
                 let cap = reentry_grant_cap(&grant).ok_or_else(|| {
                     PeerError::ConnectionError("reentry grant carries no unique capability".into())
                 })?;
-                entity_handler::record_issuance(
-                    shared.peer_id.as_str(),
-                    &cap,
-                    shared.content_store.as_ref(),
-                    shared.location_index.as_ref(),
-                )?;
-                Ok(grant)
+                Ok((grant, cap))
             });
+        let recorded = match built {
+            Ok((grant, cap)) => entity_handler::record_issuance_async(
+                shared.peer_id.as_str(),
+                &cap,
+                shared.content_store.as_ref(),
+                shared.pipeline.as_ref(),
+            )
+            .await
+            .map(|()| grant)
+            .map_err(PeerError::from),
+            Err(e) => Err(e),
+        };
         // ⛔ …and KEPT before it leaves: the record is a write, and the frame
         // is output (`PLAN-2026-11-17-b` §1). A record that did not land sends
         // nothing, exactly as a record refused at `record_issuance` does.

@@ -78,6 +78,10 @@ pub type DispatchExecuteFn<'a> = Box<
         + 'a,
 >;
 
+/// A synchronous read of a body by hash: `None` when it is not there (or, under
+/// `entity_store::load_for_sync_walk`, not loaded yet).
+pub type BodyResolver<'a> = &'a dyn Fn(&Hash) -> Option<Entity>;
+
 pub struct EvalContext<'a> {
     pub content_store: &'a dyn ContentStore,
     pub location_index: &'a dyn LocationIndex,
@@ -117,6 +121,12 @@ pub struct EvalContext<'a> {
     /// dispatch_capability is None to use ctx.capability, or Some(entity) to override
     /// (used by §3.2 voluntary restriction via the `capability` field).
     pub dispatch_execute: Option<DispatchExecuteFn<'a>>,
+    /// Where the evaluator reads a body by hash, when the caller supplies it:
+    /// a resolver over what an awaited caller loaded
+    /// (`entity_store::load_for_sync_walk`), so a body this peer could not
+    /// read refuses the evaluation there rather than reading as absent here.
+    /// `None` reads the content store synchronously.
+    pub bodies: Option<BodyResolver<'a>>,
 }
 
 impl<'a> EvalContext<'a> {
@@ -139,6 +149,7 @@ impl<'a> EvalContext<'a> {
             authorized_data_hashes: HashSet::new(),
             subgraph_root: None,
             dispatch_execute: None,
+            bodies: None,
         }
     }
 
@@ -170,12 +181,36 @@ impl<'a> EvalContext<'a> {
         self
     }
 
+    /// Read every body through `bodies` (see [`Self::bodies`]).
+    pub fn with_bodies(mut self, bodies: Option<BodyResolver<'a>>) -> Self {
+        self.bodies = bodies;
+        self
+    }
+
+    /// ⛔ **The evaluator's one read of a body by hash**: through
+    /// [`Self::bodies`] when the caller supplied it, else the store.
+    pub fn read_body(&self, hash: &Hash) -> Option<Entity> {
+        match self.bodies {
+            Some(bodies) => bodies(hash),
+            None => self.read_body_unawaited(hash),
+        }
+    }
+
+    // step 5: an evaluation entered with no resolver — the handler's `eval`
+    // and the entity-native dispatch, which dispatch (`dispatch_execute`) and
+    // so cannot be re-run under `load_for_sync_walk` — reads the store
+    // synchronously. ⚠ An unreadable body reads as absent here.
+    #[allow(clippy::disallowed_methods)]
+    fn read_body_unawaited(&self, hash: &Hash) -> Option<Entity> {
+        self.content_store.get(hash)
+    }
+
     pub fn resolve(&self, hash: &Hash) -> Option<Entity> {
         resolve(
             hash,
             self.included,
             &self.encountered,
-            self.content_store,
+            &|h| self.read_body(h),
             &self.authorized_data_hashes,
         )
     }
@@ -185,7 +220,7 @@ impl<'a> EvalContext<'a> {
             hash,
             self.included,
             &self.encountered,
-            self.content_store,
+            &|h| self.read_body(h),
             &self.authorized_data_hashes,
             label,
         )

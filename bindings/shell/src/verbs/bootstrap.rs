@@ -21,7 +21,7 @@
 use tokio::sync::mpsc;
 
 use crate::binding::PeerBinding;
-use crate::result::{DispatchChunk, InfoRow, ShellError, VerbOutput};
+use crate::result::{DispatchChunk, ShellError, VerbOutput};
 use crate::runtime::BoxFuture;
 use crate::shell::Shell;
 
@@ -39,8 +39,8 @@ where
 {
     match args.first().copied() {
         None => bootstrap_ceremony(shell, &[], binding, spawn),
-        Some("status") => Ok(status_op(shell.peer_id(), binding)),
-        Some("export") => Ok(export_op(shell.peer_id(), binding)),
+        Some("status") => Ok(status_op(shell.peer_id(), binding, spawn)),
+        Some("export") => Ok(export_op(shell.peer_id(), binding, spawn)),
         Some("import") => import(shell, &args[1..], binding, spawn),
         Some(first) if first.starts_with("--") => bootstrap_ceremony(shell, args, binding, spawn),
         Some(other) => Err(ShellError::unknown(format!(
@@ -139,41 +139,59 @@ where
 }
 
 // ---------------------------------------------------------------------------
-// bootstrap status                       (sync L0)
+// bootstrap status                       (async L0)
 // ---------------------------------------------------------------------------
 
-/// Verb-op (§8.1). Sync status read — `Info` rows from the binding.
-pub fn status_op(peer_id: &str, binding: &dyn PeerBinding) -> VerbOutput {
-    let rows = binding.bootstrap_status(peer_id);
-    VerbOutput::Info(
-        rows.into_iter()
-            .map(|(label, value)| InfoRow::labeled(label, value))
-            .collect(),
-    )
+/// Verb-op (§8.1). Status read, streamed: the binding's read may wait, and
+/// one that cannot read the peer-config fails rather than answering *not
+/// bootstrapped* (K-57).
+pub fn status_op<S>(peer_id: &str, binding: &dyn PeerBinding, spawn: S) -> VerbOutput
+where
+    S: FnOnce(BoxFuture<'static, ()>),
+{
+    let (tx, rx) = mpsc::channel::<DispatchChunk>(2);
+    let _ = tx.try_send(DispatchChunk::Dispatched("→ bootstrap status".into()));
+    let fut = binding.bootstrap_status(peer_id);
+    spawn(Box::pin(async move {
+        let chunk = match fut.await {
+            Ok(rows) => DispatchChunk::Complete(render_labeled_rows(&rows)),
+            Err(e) => {
+                DispatchChunk::Failed(ShellError::dispatch(format!("✗ bootstrap status → {}", e)))
+            }
+        };
+        let _ = tx.send(chunk).await;
+    }));
+    VerbOutput::Dispatch(rx)
 }
 
 // ---------------------------------------------------------------------------
-// bootstrap export                       (sync; produces hex)
+// bootstrap export                       (async; produces hex)
 // ---------------------------------------------------------------------------
 
-/// Verb-op (§8.1). Export the identity bundle and render as a sized
-/// hex Message. Failure surfaces as `ShellError::dispatch` since the
-/// binding call is synchronous.
-pub fn export_op(peer_id: &str, binding: &dyn PeerBinding) -> VerbOutput {
-    match binding.export_identity_bundle(peer_id) {
-        Ok(bytes) => VerbOutput::Message(format!(
-            "bundle: {} bytes\n{}",
-            bytes.len(),
-            encode_hex(&bytes)
-        )),
-        // The verb-parser's signature is Result<VerbOutput, ShellError>;
-        // here in the op we render a Message inline since the caller
-        // path is sync. Errors stringify into a Message prefixed with
-        // "bootstrap export:" so the user sees the failure verbatim
-        // without a separate error rendering — matches the existing
-        // sync-error-as-message pattern used by `disconnect` etc.
-        Err(e) => VerbOutput::Message(format!("bootstrap export: {}", e)),
-    }
+/// Verb-op (§8.1). Export the identity bundle and stream it as a sized hex
+/// block. The export reads the identity stack through reads that may wait and
+/// fail (K-57).
+pub fn export_op<S>(peer_id: &str, binding: &dyn PeerBinding, spawn: S) -> VerbOutput
+where
+    S: FnOnce(BoxFuture<'static, ()>),
+{
+    let (tx, rx) = mpsc::channel::<DispatchChunk>(2);
+    let _ = tx.try_send(DispatchChunk::Dispatched("→ bootstrap export".into()));
+    let fut = binding.export_identity_bundle(peer_id);
+    spawn(Box::pin(async move {
+        let chunk = match fut.await {
+            Ok(bytes) => DispatchChunk::Complete(format!(
+                "bundle: {} bytes\n{}",
+                bytes.len(),
+                encode_hex(&bytes)
+            )),
+            Err(e) => {
+                DispatchChunk::Failed(ShellError::dispatch(format!("✗ bootstrap export → {}", e)))
+            }
+        };
+        let _ = tx.send(chunk).await;
+    }));
+    VerbOutput::Dispatch(rx)
 }
 
 // ---------------------------------------------------------------------------
@@ -310,7 +328,7 @@ mod tests {
 
     struct StubBinding {
         bootstrap_result: Mutex<Option<RowsResult>>,
-        status_result: Vec<(String, String)>,
+        status_result: Result<Vec<(String, String)>, String>,
         export_result: Mutex<Option<Result<Vec<u8>, String>>>,
         restore_result: Mutex<Option<RowsResult>>,
         last_threshold: Mutex<Option<usize>>,
@@ -321,7 +339,7 @@ mod tests {
         fn empty() -> Self {
             Self {
                 bootstrap_result: Mutex::new(None),
-                status_result: Vec::new(),
+                status_result: Ok(Vec::new()),
                 export_result: Mutex::new(None),
                 restore_result: Mutex::new(None),
                 last_threshold: Mutex::new(None),
@@ -370,16 +388,25 @@ mod tests {
             Box::pin(async move { r })
         }
 
-        fn bootstrap_status(&self, _peer_id: &str) -> Vec<(String, String)> {
-            self.status_result.clone()
+        fn bootstrap_status(
+            &self,
+            _peer_id: &str,
+        ) -> BoxFuture<'static, Result<Vec<(String, String)>, String>> {
+            let r = self.status_result.clone();
+            Box::pin(async move { r })
         }
 
-        fn export_identity_bundle(&self, _peer_id: &str) -> Result<Vec<u8>, String> {
-            self.export_result
+        fn export_identity_bundle(
+            &self,
+            _peer_id: &str,
+        ) -> BoxFuture<'static, Result<Vec<u8>, String>> {
+            let r = self
+                .export_result
                 .lock()
                 .unwrap()
                 .clone()
-                .expect("test setup forgot to populate export_result")
+                .expect("test setup forgot to populate export_result");
+            Box::pin(async move { r })
         }
 
         fn restore_identity_bundle(
@@ -504,26 +531,36 @@ mod tests {
 
     // ---------- status ----------
 
-    #[test]
-    fn status_when_not_bootstrapped_returns_single_row() {
-        let b = StubBinding {
-            status_result: vec![("bootstrapped".into(), "false".into())],
-            ..StubBinding::empty()
-        };
-        match bootstrap(&shell(), &["status"], &b, |_| {}).unwrap() {
-            VerbOutput::Info(rows) => {
-                assert_eq!(rows.len(), 1);
-                assert_eq!(rows[0].label.as_deref(), Some("bootstrapped"));
-                assert_eq!(rows[0].value, "false");
+    /// The streamed answer: `Dispatched`, then the one terminal chunk.
+    fn terminal(out: VerbOutput) -> DispatchChunk {
+        match out {
+            VerbOutput::Dispatch(mut rx) => {
+                let _ = rx.try_recv().unwrap();
+                drive_recv(&mut rx).expect("a terminal chunk")
             }
             other => panic!("unexpected variant: {:?}", other),
         }
     }
 
     #[test]
+    fn status_when_not_bootstrapped_returns_single_row() {
+        let b = StubBinding {
+            status_result: Ok(vec![("bootstrapped".into(), "false".into())]),
+            ..StubBinding::empty()
+        };
+        match terminal(bootstrap(&shell(), &["status"], &b, drive).unwrap()) {
+            DispatchChunk::Complete(s) => {
+                assert!(s.contains("bootstrapped"));
+                assert!(s.contains("false"));
+            }
+            other => panic!("expected Complete, got {:?}", other),
+        }
+    }
+
+    #[test]
     fn status_when_bootstrapped_returns_multi_row() {
         let b = StubBinding {
-            status_result: vec![
+            status_result: Ok(vec![
                 ("bootstrapped".into(), "true".into()),
                 ("identity".into(), "abc1234".into()),
                 ("quorum".into(), "def5678".into()),
@@ -531,16 +568,30 @@ mod tests {
                     "peer config".into(),
                     "/p1/system/identity/peer-config".into(),
                 ),
-            ],
+            ]),
             ..StubBinding::empty()
         };
-        match bootstrap(&shell(), &["status"], &b, |_| {}).unwrap() {
-            VerbOutput::Info(rows) => {
-                assert_eq!(rows.len(), 4);
-                assert_eq!(rows[0].value, "true");
-                assert_eq!(rows[2].label.as_deref(), Some("quorum"));
+        match terminal(bootstrap(&shell(), &["status"], &b, drive).unwrap()) {
+            DispatchChunk::Complete(s) => {
+                assert!(s.contains("true"));
+                assert!(s.contains("def5678"));
+                assert!(s.contains("/p1/system/identity/peer-config"));
             }
-            other => panic!("unexpected variant: {:?}", other),
+            other => panic!("expected Complete, got {:?}", other),
+        }
+    }
+
+    /// K-57: a status the binding could not read fails; it is never rendered
+    /// as *not bootstrapped*.
+    #[test]
+    fn status_that_cannot_be_read_fails() {
+        let b = StubBinding {
+            status_result: Err("peer-config could not be read".into()),
+            ..StubBinding::empty()
+        };
+        match terminal(bootstrap(&shell(), &["status"], &b, drive).unwrap()) {
+            DispatchChunk::Failed(err) => assert!(err.message.contains("could not be read")),
+            other => panic!("expected Failed, got {:?}", other),
         }
     }
 
@@ -550,25 +601,25 @@ mod tests {
     fn export_success_returns_hex_message_with_size() {
         let b = StubBinding::empty();
         *b.export_result.lock().unwrap() = Some(Ok(vec![0xDE, 0xAD, 0xBE, 0xEF]));
-        match bootstrap(&shell(), &["export"], &b, |_| {}).unwrap() {
-            VerbOutput::Message(s) => {
+        match terminal(bootstrap(&shell(), &["export"], &b, drive).unwrap()) {
+            DispatchChunk::Complete(s) => {
                 assert!(s.starts_with("bundle: 4 bytes"));
                 assert!(s.contains("deadbeef"));
             }
-            other => panic!("unexpected variant: {:?}", other),
+            other => panic!("expected Complete, got {:?}", other),
         }
     }
 
     #[test]
-    fn export_error_surfaces_as_message() {
+    fn export_error_surfaces_as_failed() {
         let b = StubBinding::empty();
         *b.export_result.lock().unwrap() = Some(Err("not_bootstrapped".into()));
-        match bootstrap(&shell(), &["export"], &b, |_| {}).unwrap() {
-            VerbOutput::Message(s) => {
-                assert!(s.contains("not_bootstrapped"));
-                assert!(s.starts_with("bootstrap export:"));
+        match terminal(bootstrap(&shell(), &["export"], &b, drive).unwrap()) {
+            DispatchChunk::Failed(err) => {
+                assert!(err.message.contains("not_bootstrapped"));
+                assert!(err.message.contains("bootstrap export"));
             }
-            other => panic!("unexpected variant: {:?}", other),
+            other => panic!("expected Failed, got {:?}", other),
         }
     }
 

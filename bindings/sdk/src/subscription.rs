@@ -231,7 +231,9 @@ impl Drop for L1SubscriptionHandle {
         // so future events matching our subscription_id drop on the
         // floor even if the unsubscribe RPC is still in flight.
         self.registered.close();
-        entity_handler::drop_issuance_record(
+        // A `Drop` cannot await: the record goes over the synchronous index
+        // (`drop_issuance_record_now`, K-57).
+        crate::register_handler::drop_issuance_record_now(
             self.shared.peer_id.as_str(),
             &self.delivery_grant,
             self.shared.location_index.as_ref(),
@@ -345,7 +347,9 @@ impl Drop for RawSubscriptionHandle {
         // Fire-and-forget unsubscribe to the owning engine (remote for
         // cross-peer, local otherwise). No delivery handler to close — the
         // deliver_uri is a caller-owned handler, not an SDK-internal one.
-        entity_handler::drop_issuance_record(
+        // A `Drop` cannot await: the record goes over the synchronous index
+        // (`drop_issuance_record_now`, K-57).
+        crate::register_handler::drop_issuance_record_now(
             self.shared.peer_id.as_str(),
             &self.delivery_grant,
             self.shared.location_index.as_ref(),
@@ -764,18 +768,13 @@ impl PeerContext {
         //   at this peer (`entity://{peer_id}/system/sdk/subs/{nonce}`),
         //   so the remote engine's deliver_fn routes the dispatch
         //   through its outbound connection pool to this peer.
-        let deliver_uri = register_result
-            .as_ref()
-            .map(|r| {
-                if remote_pid.is_some() {
-                    format!("entity://{}", r.pattern().trim_start_matches('/'))
-                } else {
-                    r.pattern().to_string()
-                }
-            })
-            .unwrap_or_default();
         async move {
-            let registered = register_result?;
+            let registered = register_result.await?;
+            let deliver_uri = if remote_pid.is_some() {
+                format!("entity://{}", registered.pattern().trim_start_matches('/'))
+            } else {
+                registered.pattern().to_string()
+            };
             // ⛔ K-56: the mint runs in the subscribe's write scope, which its
             // dispatch joins, so the remote send's `commit_now` keeps the
             // token's issuance record before the frame leaves (-K §5.1).
@@ -788,8 +787,9 @@ impl PeerContext {
                     &deliver_uri,
                     delivering_engine_identity(&shared, remote_pid.as_deref()),
                     &shared.content_store,
-                    &shared.location_index,
-                )?;
+                    shared.pipeline.as_ref(),
+                )
+                .await?;
 
                 // Build the subscribe params entity. ECF-sorted output
                 // is produced by `to_ecf`; field-insert order here is
@@ -1033,8 +1033,9 @@ impl PeerContext {
                     &deliver_uri,
                     delivering_engine_identity(&shared, remote_pid.as_deref()),
                     &shared.content_store,
-                    &shared.location_index,
-                )?;
+                    shared.pipeline.as_ref(),
+                )
+                .await?;
 
                 // §2.2 vocabulary — the raw path takes the same names and owes the
                 // same check; validating only the typed entry point would leave the
@@ -1197,28 +1198,26 @@ impl SubscriptionInfo {
 impl PeerContext {
     /// List active subscriptions on this peer by reading
     /// `/{peer_id}/system/subscription/{id}` entities. L0 store access —
-    /// sync, no capability check (subscriptions are peer-local metadata).
+    /// no capability check (subscriptions are peer-local metadata).
+    /// Owning, and awaited: a subscription that cannot be read is `Err`,
+    /// never left off the list (K-57).
     ///
     /// Useful for debugging or "show all subscriptions" UI; doesn't
     /// replace [`PeerContext::subscribe`], which is the canonical way
     /// to start one.
-    pub fn list_subscriptions(&self) -> Vec<SubscriptionInfo> {
-        let store = self.store();
+    pub fn list_subscriptions(&self) -> crate::sdk::SdkFuture<Vec<SubscriptionInfo>> {
+        let reads = crate::sdk::OwnedReads::of(self);
         let prefix = format!("/{}/system/subscription/", self.peer_id());
-        let entries = store.list(&prefix);
-
-        let mut subs = Vec::new();
-        for entry in entries {
-            let entity = match store.get(&entry.path) {
-                Some(e) => e,
-                None => continue,
-            };
-            if let Some(info) = SubscriptionInfo::from_entity(&entity) {
-                subs.push(info);
-            }
-        }
-        subs.sort_by(|a, b| a.subscription_id.cmp(&b.subscription_id));
-        subs
+        Box::pin(async move {
+            let mut subs: Vec<SubscriptionInfo> = reads
+                .list_entities(&prefix)
+                .await?
+                .iter()
+                .filter_map(|(_, entity)| SubscriptionInfo::from_entity(entity))
+                .collect();
+            subs.sort_by(|a, b| a.subscription_id.cmp(&b.subscription_id));
+            Ok(subs)
+        })
     }
 
     /// Explicit unsubscribe by id — escape hatch for cases where the
@@ -1278,7 +1277,7 @@ impl<'a> SubscriptionOps<'a> {
 
     /// List active subscriptions on this peer. See
     /// [`PeerContext::list_subscriptions`].
-    pub fn list(&self) -> Vec<SubscriptionInfo> {
+    pub fn list(&self) -> crate::sdk::SdkFuture<Vec<SubscriptionInfo>> {
         self.ctx.list_subscriptions()
     }
 
@@ -1567,12 +1566,12 @@ fn subscribe_not_kept(e: &entity_store::StoreError) -> SdkError {
     .unwrap_or_else(|| SdkError::HandlerError(format!("subscribe not kept: {e}")))
 }
 
-fn mint_delivery_grant(
+async fn mint_delivery_grant(
     keypair: &Keypair,
     deliver_uri: &str,
     delivering_engine: Hash,
     content_store: &Arc<dyn ContentStore>,
-    location_index: &Arc<dyn entity_store::LocationIndex>,
+    pipeline: &dyn entity_store::WritePipeline,
 ) -> Result<(Entity, Hash), SdkError> {
     // Identity hash: the content hash of the peer's identity entity.
     let peer_entity = keypair
@@ -1614,12 +1613,13 @@ fn mint_delivery_grant(
     // ⛔ -K §5.1: the delivery grant is a root this peer signs and the
     // delivering engine presents back to our inbox, so it is recorded before
     // it leaves in the subscribe params.
-    entity_handler::record_issuance(
+    entity_handler::record_issuance_async(
         keypair.peer_id().as_str(),
         &token_entity,
         content_store.as_ref(),
-        location_index.as_ref(),
+        pipeline,
     )
+    .await
     .map_err(|e| SdkError::HandlerError(format!("put grant: {}", e)))?;
     let token_hash = token_entity.content_hash;
 
@@ -1695,11 +1695,11 @@ const SDK_SUBS: &str = "system/sdk/subs/";
 /// 2026-11-16, three swept subscriptions → three notifications built and three
 /// local deliveries dispatched to handlers that no longer exist, per matching
 /// write (`a_swept_subscription_no_longer_routes_and_binds_no_lost_marker`).
-pub(crate) fn sweep_previous_sessions(
+pub(crate) async fn sweep_previous_sessions(
     peer: &entity_peer::Peer,
     shared: &PeerShared,
     peer_id: &str,
-) -> usize {
+) -> Result<usize, SdkError> {
     #[cfg(feature = "subscription")]
     let engine = peer.subscription_engine();
     #[cfg(not(feature = "subscription"))]
@@ -1708,8 +1708,25 @@ pub(crate) fn sweep_previous_sessions(
     let local_deliver = format!("/{peer_id}/{SDK_SUBS}");
     let sub_prefix = format!("/{peer_id}/system/subscription/");
     let mut removed = 0usize;
-    for entry in index.list(&sub_prefix) {
-        let Some(sub) = shared.content_store.get(&entry.hash) else {
+    // K-57: read through the reads that wait and fail. A subscription that
+    // cannot be read cannot be shown to be the last session's, and one left
+    // in place routes to a handler that no longer exists: the start fails,
+    // as a start over an unreadable subscription does in the kernel (step 4).
+    let unreadable = |e: entity_store::StoreError| {
+        SdkError::HandlerError(format!(
+            "sdk: the previous session's subscriptions under {sub_prefix} could not be read: {e}"
+        ))
+    };
+    let entries = entity_store::scan_all(index, &sub_prefix)
+        .await
+        .map_err(unreadable)?;
+    for entry in entries {
+        let Some(sub) = shared
+            .content_store
+            .load(&entry.hash)
+            .await
+            .map_err(unreadable)?
+        else {
             continue;
         };
         let Ok(v) = ciborium::from_reader::<ciborium::Value, _>(sub.data.as_slice()) else {
@@ -1747,7 +1764,10 @@ pub(crate) fn sweep_previous_sessions(
         format!("/{peer_id}/system/handler/{SDK_SUBS}"),
         format!("/{peer_id}/system/capability/grants/{SDK_SUBS}"),
     ] {
-        for entry in index.list(&prefix) {
+        for entry in entity_store::scan_all(index, &prefix)
+            .await
+            .map_err(unreadable)?
+        {
             if index.remove(&entry.path).is_some() {
                 removed += 1;
             }
@@ -1760,7 +1780,7 @@ pub(crate) fn sweep_previous_sessions(
             "sdk: removed a previous session's subscriptions from the tree"
         );
     }
-    removed
+    Ok(removed)
 }
 
 #[cfg(test)]
@@ -1841,7 +1861,10 @@ mod tests {
             .expect("subscribe should succeed");
 
         let target = format!("{}one", prefix);
-        ctx.store().put(&target, make_entity("t", "hello")).unwrap();
+        ctx.store()
+            .put_async(&target, make_entity("t", "hello"))
+            .await
+            .unwrap();
         pump().await;
 
         let events = received.lock().unwrap().clone();
@@ -1887,7 +1910,8 @@ mod tests {
 
         let target = format!("{}one", prefix);
         ctx.store()
-            .put(&target, make_entity("t", "payload-body"))
+            .put_async(&target, make_entity("t", "payload-body"))
+            .await
             .unwrap();
         pump().await;
 
@@ -1938,9 +1962,15 @@ mod tests {
             .expect("subscribe should succeed");
 
         let target = format!("{}one", prefix);
-        ctx.store().put(&target, make_entity("t", "hello")).unwrap();
+        ctx.store()
+            .put_async(&target, make_entity("t", "hello"))
+            .await
+            .unwrap();
         pump().await;
-        assert!(ctx.store().remove(&target), "remove should drop the entry");
+        assert!(
+            ctx.store().remove_async(&target).await.unwrap().0,
+            "remove should drop the entry"
+        );
         pump().await;
 
         let events = received.lock().unwrap().clone();
@@ -1977,7 +2007,8 @@ mod tests {
             .expect("subscribe should succeed");
 
         ctx.store()
-            .put(&format!("{}a", prefix), make_entity("t", "1"))
+            .put_async(&format!("{}a", prefix), make_entity("t", "1"))
+            .await
             .unwrap();
         pump().await;
         assert_eq!(received.lock().unwrap().len(), 1);
@@ -1986,7 +2017,8 @@ mod tests {
         pump().await;
 
         ctx.store()
-            .put(&format!("{}b", prefix), make_entity("t", "2"))
+            .put_async(&format!("{}b", prefix), make_entity("t", "2"))
+            .await
             .unwrap();
         pump().await;
         assert_eq!(
@@ -2013,10 +2045,11 @@ mod tests {
             .expect("subscribe should succeed");
 
         ctx.store()
-            .put(
+            .put_async(
                 &format!("/{}/app/test/l1_other/x", pid),
                 make_entity("t", "x"),
             )
+            .await
             .unwrap();
         pump().await;
         assert!(received.lock().unwrap().is_empty());
@@ -2073,7 +2106,7 @@ mod tests {
     #[tokio::test]
     async fn list_subscriptions_empty_on_fresh_peer() {
         let ctx = make_peer_context();
-        assert!(ctx.list_subscriptions().is_empty());
+        assert!(ctx.list_subscriptions().await.unwrap().is_empty());
     }
 
     // -- D3: subscribe_at (Godot ask, Go-symmetric naming) --
@@ -2193,11 +2226,15 @@ mod tests {
             "K-56: the delivery grant was minted outside any scope, so nothing \
              kept its record before the token left"
         );
-        assert_eq!(ctx_b.list_subscriptions().len(), 1, "control: B holds it");
+        assert_eq!(
+            ctx_b.list_subscriptions().await.unwrap().len(),
+            1,
+            "control: B holds it"
+        );
         drop(handle);
 
         // Refused: no token leaves whose record was not kept.
-        let before = ctx_b.list_subscriptions().len();
+        let before = ctx_b.list_subscriptions().await.unwrap().len();
         commit.refuse.store(true, Ordering::SeqCst);
         let refused = ctx_a
             .subscribe_at(
@@ -2222,6 +2259,8 @@ mod tests {
         assert!(
             ctx_b
                 .list_subscriptions()
+                .await
+                .unwrap()
                 .iter()
                 .all(|s| !s.pattern.contains("/app/k56/refused/")),
             "B accepted a token whose issuance record A never kept (had {before})"
@@ -2288,7 +2327,7 @@ mod tests {
 
         // List on B confirms B owns the subscription state — the engine
         // accepted + persisted it locally even though A initiated.
-        let subs_on_b = ctx_b.list_subscriptions();
+        let subs_on_b = ctx_b.list_subscriptions().await.unwrap();
         assert_eq!(
             subs_on_b.len(),
             1,
@@ -2307,11 +2346,16 @@ mod tests {
                 "/{}/system/subscription/{}",
                 b_pid, subs_on_b[0].subscription_id
             );
-            let sub_entity = b_shared_for_assert
+            let sub_hash = b_shared_for_assert
                 .location_index
                 .get(&sub_path)
-                .and_then(|h| b_shared_for_assert.content_store.get(&h))
                 .expect("B persisted the subscription it accepted");
+            let sub_entity = b_shared_for_assert
+                .content_store
+                .load(&sub_hash)
+                .await
+                .expect("a read")
+                .expect("B holds the subscription body");
             // Field-decoded rather than via `entity-subscription`'s decoder:
             // the SDK does not depend on that crate directly and the crate DAG
             // is not worth bending for one test read.
@@ -2328,7 +2372,9 @@ mod tests {
                 .expect("subscription carries its deliver_token hash");
             b_shared_for_assert
                 .content_store
-                .get(&token_hash)
+                .load(&token_hash)
+                .await
+                .expect("a read")
                 .expect("B holds the deliver_token it accepted")
         };
         let cap =
@@ -2378,7 +2424,7 @@ mod tests {
         drop(handle);
         pump().await;
         pump().await;
-        let remaining = ctx_b.list_subscriptions();
+        let remaining = ctx_b.list_subscriptions().await.unwrap();
         assert!(
             remaining.is_empty(),
             "B's engine should have removed subscription after A's handle drop"
@@ -2408,7 +2454,10 @@ mod tests {
             .expect("subscribe_at(self_id, ...) should succeed via local path");
 
         let target = format!("{}one", prefix);
-        ctx.store().put(&target, make_entity("t", "hi")).unwrap();
+        ctx.store()
+            .put_async(&target, make_entity("t", "hi"))
+            .await
+            .unwrap();
         pump().await;
 
         let events = received.lock().unwrap().clone();
@@ -2427,14 +2476,21 @@ mod tests {
         let shared = ctx.peer_shared();
         let sub_id = ctx
             .list_subscriptions()
+            .await
+            .unwrap()
             .first()
             .map(|s| s.subscription_id.clone())
             .expect("the local subscription is registered");
-        let sub_entity = shared
+        let sub_hash = shared
             .location_index
             .get(&format!("/{}/system/subscription/{}", pid, sub_id))
-            .and_then(|h| shared.content_store.get(&h))
             .expect("subscription entity persisted locally");
+        let sub_entity = shared
+            .content_store
+            .load(&sub_hash)
+            .await
+            .expect("a read")
+            .expect("subscription body held locally");
         let v: ciborium::Value =
             ciborium::from_reader(sub_entity.data.as_slice()).expect("subscription decodes");
         let token_hash = v
@@ -2446,10 +2502,14 @@ mod tests {
                     .and_then(|b| Hash::from_bytes(b).ok())
             })
             .expect("subscription carries its deliver_token hash");
-        let cap = entity_capability::CapabilityToken::from_entity(
-            &shared.content_store.get(&token_hash).expect("token stored"),
-        )
-        .expect("deliver_token decodes");
+        let token = shared
+            .content_store
+            .load(&token_hash)
+            .await
+            .expect("a read")
+            .expect("token stored");
+        let cap =
+            entity_capability::CapabilityToken::from_entity(&token).expect("deliver_token decodes");
         assert_eq!(
             cap.grantee, shared.identity_hash,
             "local subscription: the delivering engine is this peer, so the              self-grant is the CONFORMANT shape here"
@@ -2471,7 +2531,7 @@ mod tests {
             .await
             .expect("subscribe should succeed");
 
-        let subs = ctx.list_subscriptions();
+        let subs = ctx.list_subscriptions().await.unwrap();
         assert_eq!(subs.len(), 1, "one active subscription expected");
         let info = &subs[0];
         assert_eq!(info.pattern, format!("{}*", prefix));
@@ -2496,7 +2556,7 @@ mod tests {
             .await
             .unwrap();
 
-        let subs = ctx.list_subscriptions();
+        let subs = ctx.list_subscriptions().await.unwrap();
         assert_eq!(subs.len(), 3);
         for pair in subs.windows(2) {
             assert!(pair[0].subscription_id <= pair[1].subscription_id);
@@ -2513,7 +2573,7 @@ mod tests {
             .await
             .expect("subscribe should succeed");
         let id = handle.subscription_id().to_string();
-        assert_eq!(ctx.list_subscriptions().len(), 1);
+        assert_eq!(ctx.list_subscriptions().await.unwrap().len(), 1);
 
         // Explicit unsubscribe by id removes the tree entry.
         ctx.unsubscribe(&id)
@@ -2524,7 +2584,7 @@ mod tests {
         drop(handle);
 
         assert!(
-            ctx.list_subscriptions().is_empty(),
+            ctx.list_subscriptions().await.unwrap().is_empty(),
             "no active subscriptions after explicit unsubscribe"
         );
     }
@@ -2573,7 +2633,10 @@ mod tests {
             .expect("subscribe_with_options should succeed");
 
         let target = format!("{}one", prefix);
-        ctx.store().put(&target, make_entity("t", "hello")).unwrap();
+        ctx.store()
+            .put_async(&target, make_entity("t", "hello"))
+            .await
+            .unwrap();
         pump().await;
 
         let events = received.lock().unwrap().clone();
@@ -2706,14 +2769,14 @@ mod tests {
             entity_ecf::integer(1),
         )]));
         let e1 = Entity::new("primitive/any", data.clone()).unwrap();
-        ctx.store().put(&path, e1).unwrap();
+        ctx.store().put_async(&path, e1).await.unwrap();
         let data2 = entity_ecf::to_ecf(&ciborium::Value::Map(vec![(
             entity_ecf::text("v"),
             entity_ecf::integer(2),
         )]));
         let e2 = Entity::new("primitive/any", data2).unwrap();
-        ctx.store().put(&path, e2).unwrap();
-        let _ = ctx.store().remove(&path);
+        ctx.store().put_async(&path, e2).await.unwrap();
+        ctx.store().remove_async(&path).await.unwrap();
 
         // Let the engine flush deliveries.
         for _ in 0..50 {
@@ -2773,7 +2836,7 @@ mod tests {
                 entity_ecf::integer(i),
             )]));
             let e = Entity::new("primitive/any", data).unwrap();
-            ctx.store().put(&path, e).unwrap();
+            ctx.store().put_async(&path, e).await.unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
 
@@ -2799,8 +2862,8 @@ mod tests {
             .await
             .unwrap();
 
-        let flat = ctx.list_subscriptions();
-        let via_scope = ctx.subscription().list();
+        let flat = ctx.list_subscriptions().await.unwrap();
+        let via_scope = ctx.subscription().list().await.unwrap();
         assert_eq!(flat.len(), via_scope.len(), "scope.list matches flat list");
         assert_eq!(flat.len(), 1);
     }
@@ -2817,7 +2880,7 @@ mod tests {
             .await
             .unwrap();
         let id = handle.subscription_id().to_string();
-        assert_eq!(ctx.subscription().list().len(), 1);
+        assert_eq!(ctx.subscription().list().await.unwrap().len(), 1);
 
         ctx.subscription()
             .unsubscribe(&id)
@@ -2825,7 +2888,40 @@ mod tests {
             .expect("scope.unsubscribe should succeed");
         drop(handle);
 
-        assert!(ctx.subscription().list().is_empty());
+        assert!(ctx.subscription().list().await.unwrap().is_empty());
+    }
+
+    /// K-57: a subscription the sweep cannot read cannot be shown to be the
+    /// last session's. Read synchronously it was skipped and left to route to a
+    /// handler that no longer exists; now the sweep is `Err` (and the start
+    /// fails), and nothing is removed.
+    #[cfg(feature = "subscription")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_sweep_refuses_a_subscription_it_cannot_read() {
+        let store = std::sync::Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let ctx = PeerContextBuilder::new()
+            .generate_keypair()
+            .content_store(store.clone())
+            .build()
+            .unwrap();
+        let pid = ctx.peer_id().to_string();
+        let _h = ctx
+            .subscribe(format!("/{pid}/app/test/unreadable/*"), |_| {})
+            .await
+            .unwrap();
+        let prefix = format!("/{pid}/system/subscription/");
+        #[allow(clippy::disallowed_methods)] // the fixture's census, not a decision
+        let bound = ctx.peer_shared().location_index.list(&prefix);
+        assert_eq!(bound.len(), 1, "fixture: one subscription bound");
+
+        store.make_unreadable(bound[0].hash);
+        let shared = ctx.peer_shared();
+        assert!(sweep_previous_sessions(ctx.peer(), &shared, &pid)
+            .await
+            .is_err());
+        #[allow(clippy::disallowed_methods)]
+        let after = ctx.peer_shared().location_index.list(&prefix);
+        assert_eq!(after.len(), 1, "nothing it could not read was removed");
     }
 
     /// ⛔ `B-153` H3: the sweep that removes a previous session's subscriptions
@@ -2957,10 +3053,11 @@ mod tests {
         let markers_before = chain_errors(&ctx);
         for i in 0..3 {
             ctx.store()
-                .put(
+                .put_async(
                     &format!("/{pid}/app/test/swept/s{i}/write"),
                     make_entity("test/v", &format!("w{i}")),
                 )
+                .await
                 .unwrap();
         }
         for _ in 0..200 {
@@ -2979,10 +3076,11 @@ mod tests {
             "a swept subscription still matched {routed} writes"
         );
         ctx.store()
-            .put(
+            .put_async(
                 &format!("/{pid}/app/test/live/write"),
                 make_entity("test/v", "live"),
             )
+            .await
             .unwrap();
         for _ in 0..200 {
             tokio::task::yield_now().await;
@@ -3001,10 +3099,11 @@ mod tests {
             "a swept subscription bound {markers} chain-error markers into the durable tree"
         );
         ctx.store()
-            .put(
+            .put_async(
                 &format!("/{pid}/app/test/foreign/write"),
                 make_entity("test/v", "foreign"),
             )
+            .await
             .unwrap();
         assert!(
             matched.lock().unwrap().iter().any(|id| id == foreign_id),

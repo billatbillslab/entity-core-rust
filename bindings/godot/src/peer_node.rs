@@ -199,6 +199,23 @@ impl RuntimeRef {
     fn is_set(&self) -> bool {
         !matches!(self, RuntimeRef::Unset)
     }
+
+    /// Run `fut` on this runtime and wait for its answer: the spawn +
+    /// blocking-recv pattern `execute` uses, for a synchronous engine-facing
+    /// call over an SDK read that waits (K-57). `None` when no runtime is
+    /// wired or the task was dropped. Not for anything that needs a
+    /// `process()` tick to finish.
+    fn wait_on<T: Send + 'static>(
+        &self,
+        fut: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> Option<T> {
+        let handle = self.handle()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        handle.spawn(async move {
+            let _ = tx.send(fut.await);
+        });
+        rx.recv().ok()
+    }
 }
 
 /// A Godot Node wrapping an Entity Core peer.
@@ -814,13 +831,22 @@ impl EntityPeer {
             });
 
         let pattern_key = handler_spec.pattern.clone();
-        match ctx.register_handler(handler_spec, body) {
-            Ok(handle) => {
+        match self
+            .runtime
+            .wait_on(ctx.register_handler(handler_spec, body))
+        {
+            Some(Ok(handle)) => {
                 self.registered_handlers.insert(pattern_key, handle);
                 true
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 godot_error!("EntityPeer.register_handler: {}", e);
+                false
+            }
+            None => {
+                godot_error!(
+                    "EntityPeer.register_handler: no runtime, or the registration was dropped"
+                );
                 false
             }
         }
@@ -1539,7 +1565,24 @@ impl EntityPeer {
                 return false;
             }
         };
-        ctx.is_operator_class_for(&hash, &target_pattern.to_string())
+        // Fails closed: an unreadable link or no runtime is `false`, with the
+        // reason logged (K-57).
+        match self
+            .runtime
+            .wait_on(ctx.is_operator_class_for(&hash, &target_pattern.to_string()))
+        {
+            Some(Ok(answer)) => answer,
+            Some(Err(e)) => {
+                godot_error!("EntityPeer.is_operator_class_for: {}", e);
+                false
+            }
+            None => {
+                godot_error!(
+                    "EntityPeer.is_operator_class_for: no runtime, or the read was dropped"
+                );
+                false
+            }
+        }
     }
 
     // -----------------------------------------------------------------
@@ -1595,11 +1638,18 @@ impl EntityPeer {
                 .ok()
                 .and_then(|n| if n > 0 { Some(n as u64) } else { None })
         };
-        match ctx.mint_cross_peer_chain_capability(
+        let mint = ctx.mint_cross_peer_chain_capability(
             &remote_peer_id.to_string(),
             grant_entries,
             expires_opt,
-        ) {
+        );
+        let Some(minted) = self.runtime.wait_on(mint) else {
+            godot_error!(
+                "EntityPeer.mint_cross_peer_chain_capability: no runtime, or the mint was dropped"
+            );
+            return Variant::nil();
+        };
+        match minted {
             Ok(leaf) => EntityData::from_entity(&leaf).to_variant(),
             Err(e) => {
                 godot_error!("EntityPeer.mint_cross_peer_chain_capability: {}", e);
@@ -1636,7 +1686,15 @@ impl EntityPeer {
                 return out;
             }
         };
-        match ctx.bundle_cross_peer_chain(&entity) {
+        let ctx = ctx.clone();
+        let Some(bundled) = self
+            .runtime
+            .wait_on(async move { ctx.bundle_cross_peer_chain(&entity).await })
+        else {
+            godot_error!("EntityPeer.bundle_cross_peer_chain: no runtime, or the walk was dropped");
+            return out;
+        };
+        match bundled {
             Ok(bundle) => {
                 for (hash, ent) in bundle {
                     let mut pair = VarDictionary::new();
@@ -1815,6 +1873,15 @@ impl EntityPeer {
         self.ctx.clone()
     }
 
+    /// Wait on `fut` on this peer's runtime ([`RuntimeRef::wait_on`]): for a
+    /// synchronous engine-facing call over an SDK operation that waits (K-57).
+    pub(crate) fn wait_on<T: Send + 'static>(
+        &self,
+        fut: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> Option<T> {
+        self.runtime.wait_on(fut)
+    }
+
     /// Crate-internal accessor for the peer's tokio runtime handle.
     /// Used by `shell_node::EntityShell` to spawn async verb producer
     /// tasks (`connect`/`exec`/`query`/`count` return
@@ -1907,11 +1974,11 @@ impl EntityPeer {
     }
 
     /// Put an entity into the tree. Returns the content hash as PackedByteArray.
-    /// L0 — sync, peer-owner authority, bypasses dispatch.
+    /// L0 — peer-owner authority, bypasses dispatch. Synchronous for the
+    /// engine: it waits on the awaited write (`StoreAccess::put_async`, K-57),
+    /// so the write is kept before this returns; a halt is logged, the
+    /// binding stands.
     #[func]
-    // K-55: a synchronous engine-facing call over the deprecated L0 write; moves to the
-    // awaited write with browser-rust's step-5 work (`StoreAccess::put_async`).
-    #[allow(deprecated)]
     fn tree_put(
         &self,
         path: GString,
@@ -1931,8 +1998,19 @@ impl EntityPeer {
             }
         };
 
-        match ctx.store().put(&path.to_string(), entity) {
-            Ok(hash) => {
+        let put = ctx.store().put_async(&path.to_string(), entity);
+        match self.runtime.wait_on(put).unwrap_or_else(|| {
+            Err(entity_sdk::SdkError::HandlerError(
+                "no runtime, or the write was dropped".into(),
+            ))
+        }) {
+            Ok((hash, outcome)) => {
+                if !matches!(outcome, entity_sdk::WriteOutcome::Committed) {
+                    godot_error!(
+                        "EntityPeer: tree put landed, a consumer halted: {:?}",
+                        outcome
+                    );
+                }
                 let bytes = hash.to_bytes();
                 let mut result = PackedByteArray::new();
                 result.extend(bytes.iter().copied());
@@ -1955,17 +2033,28 @@ impl EntityPeer {
     }
 
     /// Remove an entity at a path. Returns true if removed, false if no-op.
-    /// L0 sync; bumps the generation counter on success.
+    /// L0; waits on the awaited removal (`StoreAccess::remove_async`, K-57),
+    /// which bumps the generation counter on success.
     #[func]
-    // K-55: a synchronous engine-facing call over the deprecated L0 write; moves to the
-    // awaited write with browser-rust's step-5 work (`StoreAccess::put_async`).
-    #[allow(deprecated)]
     fn tree_remove(&self, path: GString) -> bool {
         let Some(ctx) = &self.ctx else {
             godot_error!("EntityPeer: not started");
             return false;
         };
-        ctx.store().remove(&path.to_string())
+        match self
+            .runtime
+            .wait_on(ctx.store().remove_async(&path.to_string()))
+        {
+            Some(Ok((removed, _))) => removed,
+            Some(Err(e)) => {
+                godot_error!("EntityPeer: tree remove failed: {}", e);
+                false
+            }
+            None => {
+                godot_error!("EntityPeer: tree remove: no runtime, or the write was dropped");
+                false
+            }
+        }
     }
 
     /// List tree paths under a prefix. Returns a PackedStringArray.
@@ -2135,13 +2224,21 @@ impl EntityPeer {
         // entity MUST be locally available — for cross-peer caps minted
         // by this peer via `mint_cross_peer_chain_capability` (T3.0.g),
         // it always is.
-        let cap_entity = match ctx.peer_shared().content_store.get(&cap_hash) {
-            Some(e) => e,
-            None => {
+        let cap_entity = match self.load_held(&ctx, cap_hash) {
+            Ok(Some(e)) => e,
+            Ok(None) => {
                 godot_error!(
                     "EntityPeer.execute_async_with_capability: capability entity not in \
                      local content store for hash {} — was the cap minted on this peer?",
                     cap_hash
+                );
+                return None;
+            }
+            Err(e) => {
+                godot_error!(
+                    "EntityPeer.execute_async_with_capability: capability entity {}: {}",
+                    cap_hash,
+                    e
                 );
                 return None;
             }
@@ -2250,13 +2347,21 @@ impl EntityPeer {
             }
         };
         let ctx = self.ctx.as_ref()?.clone();
-        let cap_entity = match ctx.peer_shared().content_store.get(&cap_hash) {
-            Some(e) => e,
-            None => {
+        let cap_entity = match self.load_held(&ctx, cap_hash) {
+            Ok(Some(e)) => e,
+            Ok(None) => {
                 godot_error!(
                     "EntityPeer.execute_async_with_options: capability entity not in \
                      local content store for hash {} — was the cap minted on this peer?",
                     cap_hash
+                );
+                return None;
+            }
+            Err(e) => {
+                godot_error!(
+                    "EntityPeer.execute_async_with_options: capability entity {}: {}",
+                    cap_hash,
+                    e
                 );
                 return None;
             }
@@ -2411,13 +2516,21 @@ impl EntityPeer {
             }
         };
         let ctx = self.ctx.as_ref()?.clone();
-        let cap_entity = match ctx.peer_shared().content_store.get(&cap_hash) {
-            Some(e) => e,
-            None => {
+        let cap_entity = match self.load_held(&ctx, cap_hash) {
+            Ok(Some(e)) => e,
+            Ok(None) => {
                 godot_error!(
                     "EntityPeer.tree_put_async_cross_peer: capability entity not in \
                      local content store for hash {}",
                     cap_hash
+                );
+                return None;
+            }
+            Err(e) => {
+                godot_error!(
+                    "EntityPeer.tree_put_async_cross_peer: capability entity {}: {}",
+                    cap_hash,
+                    e
                 );
                 return None;
             }
@@ -2783,9 +2896,10 @@ impl EntityPeer {
         let ctx = self.ctx.as_ref()?.clone();
         let rt = self.runtime.handle()?;
         rt.spawn(async move {
-            // PeerContext::discover_handlers is sync; wrap to fit the
-            // tokio::spawn signature without changing call shape.
-            let raw = OpResultRaw::HandlerList(ctx.discover_handlers());
+            let raw = match ctx.discover_handlers().await {
+                Ok(list) => OpResultRaw::HandlerList(list),
+                Err(e) => OpResultRaw::Err(e.to_string()),
+            };
             if let Ok(mut s) = slot.lock() {
                 *s = Some(raw);
             }
@@ -2802,7 +2916,6 @@ impl EntityPeer {
     /// Each field Dictionary:
     ///   { name: String, type_ref: String, optional: bool }
     ///
-    /// Sync underneath; same arm-parity note as `discover_handlers`.
     #[func]
     fn discover_types(&mut self) -> Option<Gd<PeerOpFuture>> {
         if !self.check_async_preconditions("discover_types") {
@@ -2812,7 +2925,10 @@ impl EntityPeer {
         let ctx = self.ctx.as_ref()?.clone();
         let rt = self.runtime.handle()?;
         rt.spawn(async move {
-            let raw = OpResultRaw::TypeList(ctx.discover_types());
+            let raw = match ctx.discover_types().await {
+                Ok(list) => OpResultRaw::TypeList(list),
+                Err(e) => OpResultRaw::Err(e.to_string()),
+            };
             if let Ok(mut s) = slot.lock() {
                 *s = Some(raw);
             }
@@ -3640,8 +3756,14 @@ impl EntityPeer {
         let Some(ctx) = self.ctx.as_ref() else {
             return arr;
         };
-        for s in ctx.compute().list() {
-            arr.push(&crate::compute_ops::installed_subgraph_to_dict(&s).to_variant());
+        match self.runtime.wait_on(ctx.compute().list()) {
+            Some(Ok(list)) => {
+                for s in list {
+                    arr.push(&crate::compute_ops::installed_subgraph_to_dict(&s).to_variant());
+                }
+            }
+            Some(Err(e)) => godot_error!("EntityPeer.compute_list: {}", e),
+            None => godot_error!("EntityPeer.compute_list: no runtime, or the read was dropped"),
         }
         arr
     }
@@ -3710,15 +3832,27 @@ impl EntityPeer {
         Some(fut)
     }
 
-    /// Sync L0 read of bootstrap status. Returns Dictionary:
+    /// L0 read of bootstrap status, waited on. Returns Dictionary:
     ///   { bootstrapped: bool, identity_hash: PBA,
     ///     quorum_id: PBA|null, peer_config_path: String|null }
+    /// An empty Dictionary (with a `godot_error!`) when the peer-config
+    /// cannot be read — never `bootstrapped: false` (K-57).
     #[func]
     fn bootstrap_status(&self) -> VarDictionary {
         let Some(ctx) = self.ctx.as_ref() else {
             return VarDictionary::new();
         };
-        crate::bootstrap_ops::bootstrap_status_to_dict(ctx.identity().bootstrap_status())
+        match self.runtime.wait_on(ctx.identity().bootstrap_status()) {
+            Some(Ok(st)) => crate::bootstrap_ops::bootstrap_status_to_dict(st),
+            Some(Err(e)) => {
+                godot_error!("EntityPeer.bootstrap_status: {}", e);
+                VarDictionary::new()
+            }
+            None => {
+                godot_error!("EntityPeer.bootstrap_status: no runtime, or the read was dropped");
+                VarDictionary::new()
+            }
+        }
     }
 
     /// Export the local peer's identity stack as a portable bundle
@@ -3737,10 +3871,20 @@ impl EntityPeer {
             godot_error!("EntityPeer.export_identity_bundle: peer not started");
             return out;
         };
-        let bundle = match ctx.identity().export_bundle() {
-            Ok(b) => b,
-            Err(e) => {
+        let ctx = ctx.clone();
+        let bundle = match self
+            .runtime
+            .wait_on(async move { ctx.identity().export_bundle().await })
+        {
+            Some(Ok(b)) => b,
+            Some(Err(e)) => {
                 godot_error!("EntityPeer.export_identity_bundle: {}", e);
+                return out;
+            }
+            None => {
+                godot_error!(
+                    "EntityPeer.export_identity_bundle: no runtime, or the export was dropped"
+                );
                 return out;
             }
         };
@@ -3807,9 +3951,20 @@ impl EntityPeer {
         let Some(ctx) = self.ctx.as_ref() else {
             return Variant::nil();
         };
-        match ctx.compute().show(&subgraph_path.to_string()) {
-            Some(s) => crate::compute_ops::installed_subgraph_to_dict(&s).to_variant(),
-            None => Variant::nil(),
+        match self
+            .runtime
+            .wait_on(ctx.compute().show(&subgraph_path.to_string()))
+        {
+            Some(Ok(Some(s))) => crate::compute_ops::installed_subgraph_to_dict(&s).to_variant(),
+            Some(Ok(None)) => Variant::nil(),
+            Some(Err(e)) => {
+                godot_error!("EntityPeer.compute_show: {}", e);
+                Variant::nil()
+            }
+            None => {
+                godot_error!("EntityPeer.compute_show: no runtime, or the read was dropped");
+                Variant::nil()
+            }
         }
     }
 
@@ -4105,7 +4260,10 @@ impl EntityPeer {
         let rt = self.runtime.handle()?;
         let path_owned = relative_path.to_string();
         rt.spawn(async move {
-            let raw = OpResultRaw::Entity(ctx.inbox_get(&path_owned));
+            let raw = match ctx.inbox_get(&path_owned).await {
+                Ok(entity) => OpResultRaw::Entity(entity),
+                Err(e) => OpResultRaw::Err(e.to_string()),
+            };
             if let Ok(mut s) = slot.lock() {
                 *s = Some(raw);
             }
@@ -4260,6 +4418,21 @@ impl EntityPeer {
 // ---------------------------------------------------------------------------
 
 impl EntityPeer {
+    /// The entity `hash` names, read through the awaited load and waited on
+    /// (K-57): `Ok(None)` when this peer does not hold it, `Err` when it holds
+    /// it and cannot read it — never the same answer.
+    fn load_held(
+        &self,
+        ctx: &Arc<PeerContext>,
+        hash: entity_hash::Hash,
+    ) -> Result<Option<entity_entity::Entity>, String> {
+        let store = ctx.peer_shared().content_store.clone();
+        self.runtime
+            .wait_on(async move { store.load(&hash).await })
+            .ok_or_else(|| "no runtime, or the read was dropped".to_string())?
+            .map_err(|e| format!("could not be read: {e}"))
+    }
+
     /// Local peer_id as a String for path construction. None if not started.
     fn peer_id_for_path(&self) -> Option<String> {
         self.ctx.as_ref().map(|c| c.peer_id().to_string())

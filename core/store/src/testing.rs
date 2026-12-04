@@ -26,13 +26,22 @@ use crate::{ContentStore, Header, LoadFuture, MemoryContentStore, StoreError, LA
 ///
 /// Use it to prove a caller asks *is it held* with `has`, never with
 /// `get(..).is_some()`, which cannot tell *not in memory* from *absent*.
+///
+/// A body is also cold when a test says so ([`make_cold`](Self::make_cold)),
+/// whatever its size: the knob that outlives the size line (K-64). With
+/// [`set_loads_wait_once`](Self::set_loads_wait_once) on, a cold body's `load`
+/// **pends once** before it answers, as IndexedDB's does, so a native row can
+/// see a caller that does not wait.
 #[derive(Default)]
 pub struct ColdBodiesStore {
     inner: MemoryContentStore,
     cold_misses: AtomicUsize,
     loads: AtomicUsize,
+    waited: AtomicUsize,
     unreadable: Mutex<HashSet<Hash>>,
+    cold: Mutex<HashSet<Hash>>,
     full: std::sync::atomic::AtomicBool,
+    loads_wait_once: std::sync::atomic::AtomicBool,
 }
 
 impl ColdBodiesStore {
@@ -57,6 +66,25 @@ impl ColdBodiesStore {
         self.unreadable.lock().unwrap().insert(hash);
     }
 
+    /// Make `hash` **cold** whatever its size: held, `has` and `header`
+    /// answer, a synchronous `get` misses (counted), and `load` reads it
+    /// (counted, and waiting once if [`set_loads_wait_once`](Self::set_loads_wait_once)).
+    pub fn make_cold(&self, hash: Hash) {
+        self.cold.lock().unwrap().insert(hash);
+    }
+
+    /// While on, a `load` of a cold body returns `Pending` once (waking its
+    /// task) before it answers, as a read from disk does. Off by default:
+    /// a row that polls once must ask for it.
+    pub fn set_loads_wait_once(&self, on: bool) {
+        self.loads_wait_once.store(on, Ordering::Relaxed);
+    }
+
+    /// `load`s that pended before answering (see [`set_loads_wait_once`](Self::set_loads_wait_once)).
+    pub fn waited(&self) -> usize {
+        self.waited.load(Ordering::Relaxed)
+    }
+
     /// Refuse every `put` of a hash not held as a full store does
     /// ([`StoreError::Full`], nothing written) until set back.
     pub fn set_full(&self, on: bool) {
@@ -65,6 +93,32 @@ impl ColdBodiesStore {
 
     fn is_unreadable(&self, hash: &Hash) -> bool {
         self.unreadable.lock().unwrap().contains(hash)
+    }
+
+    fn is_cold(&self, entity: &Entity) -> bool {
+        entity.data.len() > LARGE_BODY_BYTES
+            || self.cold.lock().unwrap().contains(&entity.content_hash)
+    }
+}
+
+/// A ready value that pends once first, waking its task, as a disk read does.
+struct WaitOnce<T> {
+    value: Option<T>,
+    pended: bool,
+}
+
+impl<T: Unpin> std::future::Future for WaitOnce<T> {
+    type Output = T;
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<T> {
+        if !self.pended {
+            self.pended = true;
+            cx.waker().wake_by_ref();
+            return std::task::Poll::Pending;
+        }
+        std::task::Poll::Ready(self.value.take().expect("polled after Ready"))
     }
 }
 
@@ -83,7 +137,7 @@ impl ContentStore for ColdBodiesStore {
             return None;
         }
         let entity = self.inner.get(hash)?;
-        if entity.data.len() > LARGE_BODY_BYTES {
+        if self.is_cold(&entity) {
             self.cold_misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
@@ -105,11 +159,15 @@ impl ContentStore for ColdBodiesStore {
             )))));
         }
         let entity = self.inner.get(hash);
-        if entity
-            .as_ref()
-            .is_some_and(|e| e.data.len() > LARGE_BODY_BYTES)
-        {
+        if entity.as_ref().is_some_and(|e| self.is_cold(e)) {
             self.loads.fetch_add(1, Ordering::Relaxed);
+            if self.loads_wait_once.load(Ordering::Relaxed) {
+                self.waited.fetch_add(1, Ordering::Relaxed);
+                return Box::pin(WaitOnce {
+                    value: Some(Ok(entity)),
+                    pended: false,
+                });
+            }
         }
         Box::pin(std::future::ready(Ok(entity)))
     }
@@ -219,6 +277,7 @@ impl crate::LocationIndex for ScopeProbe {
 pub struct UnreadableUnder {
     inner: crate::MemoryLocationIndex,
     unreadable: String,
+    armed: std::sync::atomic::AtomicBool,
 }
 
 impl UnreadableUnder {
@@ -226,11 +285,19 @@ impl UnreadableUnder {
         Self {
             inner: crate::MemoryLocationIndex::new(),
             unreadable: unreadable.into(),
+            armed: std::sync::atomic::AtomicBool::new(true),
         }
     }
 
+    /// Refuse (`true`, the default) or answer (`false`) the waiting reads
+    /// under the prefix: so a row can boot a peer over a readable index and
+    /// then make it fail, since a boot read that fails stops the start.
+    pub fn set_armed(&self, on: bool) {
+        self.armed.store(on, Ordering::Relaxed);
+    }
+
     fn refuses(&self, path: &str) -> bool {
-        path.starts_with(&self.unreadable)
+        self.armed.load(Ordering::Relaxed) && path.starts_with(&self.unreadable)
     }
 
     fn refusal<'a, T: Send + 'a>(&self) -> crate::IndexFuture<'a, T> {
@@ -387,5 +454,44 @@ mod tests {
             .expect("load reads a cold body");
         assert_eq!(loaded.data.len(), LARGE_BODY_BYTES + 1);
         assert_eq!((store.cold_misses(), store.loads()), (1, 1));
+    }
+
+    /// K-64: a small body a test makes cold is cold, and with the mode on its
+    /// `load` pends once before it answers, while a warm body's never does.
+    #[test]
+    fn a_body_made_cold_is_cold_and_its_load_waits_once_when_asked() {
+        let store = ColdBodiesStore::new();
+        let warm = store.put(entity(16)).unwrap();
+        let cold = store.put(entity(17)).unwrap();
+        store.make_cold(cold);
+
+        assert!(store.get(&warm).is_some());
+        assert!(
+            store.has(&cold) && store.get(&cold).is_none(),
+            "held, not in memory"
+        );
+        assert_eq!(store.cold_misses(), 1);
+
+        // Mode off: answers at once.
+        let loaded = futures_lite_block_on(store.load(&cold)).unwrap().unwrap();
+        assert_eq!(loaded.content_hash, cold);
+
+        store.set_loads_wait_once(true);
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut f = store.load(&cold);
+        assert!(
+            f.as_mut().poll(&mut cx).is_pending(),
+            "a cold load waits once"
+        );
+        match f.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(Ok(Some(e))) => assert_eq!(e.content_hash, cold),
+            other => panic!("then answers: {:?}", other.map(|r| r.map(|o| o.is_some()))),
+        }
+        assert!(
+            futures_lite_block_on(store.load(&warm)).unwrap().is_some(),
+            "a warm body never waits"
+        );
+        assert_eq!((store.loads(), store.waited()), (2, 1));
     }
 }

@@ -74,6 +74,7 @@ use ciborium::Value;
 use entity_entity::Entity;
 use entity_hash::Hash;
 use entity_types::{TYPE_ATTESTATION, TYPE_IDENTITY_PEER_CONFIG, TYPE_QUORUM, TYPE_SIGNATURE};
+use std::sync::Arc;
 
 /// Current Bundle CBOR schema version. Bump on incompatible wire
 /// changes; readers reject unknown versions.
@@ -338,74 +339,24 @@ impl<'a> IdentityOps<'a> {
     /// `system/peer` entity, all quorums, all identity-context
     /// attestations, all signatures, label, and caller-supplied
     /// properties.
-    pub fn export_bundle(&self) -> Result<IdentityBundle, SdkError> {
-        let ctx = self.ctx_ref();
-        let pid = ctx.peer_id().to_string();
+    ///
+    /// Returns an **owning** future, like [`Self::restore_from_bundle`]. The
+    /// stack is read through reads that may wait and fail: a quorum, an
+    /// attestation or a signature that cannot be read fails the export rather
+    /// than leaving it out of the bundle (K-57).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn export_bundle(
+        &self,
+    ) -> impl std::future::Future<Output = Result<IdentityBundle, SdkError>> + Send + 'static {
+        run_export(ExportInputs::from_ctx(self.ctx_ref()))
+    }
 
-        // Pre-condition: peer must be bootstrapped (peer-config
-        // present). Without it, there's nothing meaningful to export.
-        let st = self.bootstrap_status();
-        if !st.bootstrapped {
-            return Err(SdkError::HandlerError(
-                "export_bundle: not_bootstrapped — call bootstrap() first".into(),
-            ));
-        }
-
-        let identity_hash = ctx.identity_hash();
-        let store = ctx.store();
-        let kp = ctx.peer().keypair();
-
-        // Local peer entity — the source of identity_hash.
-        let identity_entity = ctx
-            .peer()
-            .content_store()
-            .get(&identity_hash)
-            .or_else(|| {
-                // If not in content store, mint from the keypair.
-                // Same content hash since the entity is deterministic.
-                kp.peer_entity().ok()
-            })
-            .ok_or_else(|| {
-                SdkError::HandlerError("export_bundle: local peer entity unavailable".into())
-            })?;
-
-        // Walk subtrees. Each list returns paths; we resolve via
-        // store.list_entities for path + entity pairs.
-        let quorums = list_typed(&store, &format!("/{}/system/quorum/", pid), TYPE_QUORUM);
-        let mut attestations: Vec<Entity> = Vec::new();
-        for sub in &[
-            "system/identity/internal/cert/",
-            "system/identity/public/cert/",
-            "system/identity/relationships/",
-        ] {
-            attestations.extend(list_typed(
-                &store,
-                &format!("/{}/{}", pid, sub),
-                TYPE_ATTESTATION,
-            ));
-        }
-        let signatures = list_typed(
-            &store,
-            &format!("/{}/system/signature/", pid),
-            TYPE_SIGNATURE,
-        );
-
-        // Read label from peer-config if present.
-        let label = st
-            .peer_config_path
-            .as_deref()
-            .and_then(|p| store.get(p))
-            .and_then(|e| extract_label_from_peer_config(&e));
-
-        Ok(IdentityBundle {
-            identity_hash,
-            identity_entity,
-            quorums,
-            attestations,
-            signatures,
-            label,
-            properties: vec![],
-        })
+    /// WASM variant — no `Send` bound.
+    #[cfg(target_arch = "wasm32")]
+    pub fn export_bundle(
+        &self,
+    ) -> impl std::future::Future<Output = Result<IdentityBundle, SdkError>> + 'static {
+        run_export(ExportInputs::from_ctx(self.ctx_ref()))
     }
 
     /// Restore an identity stack from a Bundle. Idempotent: re-running
@@ -494,7 +445,7 @@ async fn run_restore_from_bundle(
 
     // Short-circuit on already-bootstrapped: matches the
     // bootstrap idempotency shape.
-    let st = bootstrap_status_owned(&pid, local_id, tree.as_ref());
+    let st = bootstrap_status_owned(&pid, local_id, tree.as_ref()).await?;
     if st.bootstrapped {
         return Ok(BootstrapResult::AlreadyBootstrapped {
             identity_hash: local_id,
@@ -551,14 +502,27 @@ async fn run_restore_from_bundle(
         let sig = entity_types::SignatureData::from_entity(s).map_err(|e| {
             SdkError::HandlerError(format!("restore: signature entity malformed: {e}"))
         })?;
-        let identity = cs.get(&sig.signer).ok_or_else(|| {
+        let identity = cs.load(&sig.signer).await.map_err(|e| {
+            SdkError::HandlerError(format!(
+                "restore: the identity signature {} names could not be read: {e}",
+                s.content_hash
+            ))
+        })?;
+        let identity = identity.ok_or_else(|| {
             SdkError::HandlerError(format!(
                 "restore: the identity signature {} names is not in the bundle",
                 s.content_hash
             ))
         })?;
-        let (kept, _effect) =
-            entity_handler::keep_ahead(s, &identity, cs.as_ref(), li.as_ref(), &window);
+        let (kept, _effect) = entity_handler::keep_ahead_async(
+            s,
+            &identity,
+            cs.as_ref(),
+            shared.pipeline.as_ref(),
+            &window,
+            entity_store::EmitContext::default(),
+        )
+        .await;
         kept.map_err(|r| {
             SdkError::HandlerError(format!("restore: signature not kept: {}", r.message()))
         })?;
@@ -675,22 +639,129 @@ fn hex_segment(h: &Hash) -> String {
 /// whose type doesn't match. Order is whatever the location index
 /// returns; the bundle CBOR encoding doesn't depend on order beyond
 /// the surrounding deterministic sort.
-fn list_typed(
-    store: &crate::sdk::StoreAccess<'_>,
+/// What [`IdentityOps::export_bundle`] reads, owned, so its future borrows
+/// nothing.
+struct ExportInputs {
+    peer_id: String,
+    identity_hash: Hash,
+    /// The peer entity minted from the keypair: the same content hash, for a
+    /// store that does not hold it.
+    minted_identity: Option<Entity>,
+    tree: Arc<entity_tree::TreeHandler>,
+    content_store: Arc<dyn entity_store::ContentStore>,
+    location_index: Arc<dyn entity_store::LocationIndex>,
+}
+
+impl ExportInputs {
+    fn from_ctx(ctx: &crate::sdk::PeerContext) -> Self {
+        Self {
+            peer_id: ctx.peer_id().to_string(),
+            identity_hash: ctx.identity_hash(),
+            minted_identity: ctx.peer().keypair().peer_entity().ok(),
+            tree: ctx.peer().tree().clone(),
+            content_store: ctx.peer().content_store().clone(),
+            location_index: ctx.peer().location_index().clone(),
+        }
+    }
+}
+
+async fn run_export(inputs: ExportInputs) -> Result<IdentityBundle, SdkError> {
+    let ExportInputs {
+        peer_id: pid,
+        identity_hash,
+        minted_identity,
+        tree,
+        content_store,
+        location_index,
+    } = inputs;
+
+    // Pre-condition: peer must be bootstrapped (peer-config present).
+    // Without it, there's nothing meaningful to export.
+    let st = bootstrap_status_owned(&pid, identity_hash, &tree).await?;
+    if !st.bootstrapped {
+        return Err(SdkError::HandlerError(
+            "export_bundle: not_bootstrapped — call bootstrap() first".into(),
+        ));
+    }
+
+    // Local peer entity — the source of identity_hash. If the store does
+    // not hold it, mint it from the keypair (deterministic, same hash).
+    let identity_entity = content_store
+        .load(&identity_hash)
+        .await
+        .map_err(|e| {
+            SdkError::HandlerError(format!(
+                "export_bundle: the local peer entity could not be read: {e}"
+            ))
+        })?
+        .or(minted_identity)
+        .ok_or_else(|| {
+            SdkError::HandlerError("export_bundle: local peer entity unavailable".into())
+        })?;
+
+    let (cs, li) = (content_store.as_ref(), location_index.as_ref());
+    let quorums = list_typed(cs, li, &format!("/{}/system/quorum/", pid), TYPE_QUORUM).await?;
+    let mut attestations: Vec<Entity> = Vec::new();
+    for sub in &[
+        "system/identity/internal/cert/",
+        "system/identity/public/cert/",
+        "system/identity/relationships/",
+    ] {
+        attestations
+            .extend(list_typed(cs, li, &format!("/{}/{}", pid, sub), TYPE_ATTESTATION).await?);
+    }
+    let signatures = list_typed(
+        cs,
+        li,
+        &format!("/{}/system/signature/", pid),
+        TYPE_SIGNATURE,
+    )
+    .await?;
+
+    // Read label from peer-config if present.
+    let peer_config = match st.peer_config_path.as_deref() {
+        Some(p) => tree.load(p).await.map_err(|e| {
+            SdkError::HandlerError(format!("export_bundle: {p} could not be read: {e}"))
+        })?,
+        None => None,
+    };
+    let label = peer_config.and_then(|e| extract_label_from_peer_config(&e));
+
+    Ok(IdentityBundle {
+        identity_hash,
+        identity_entity,
+        quorums,
+        attestations,
+        signatures,
+        label,
+        properties: vec![],
+    })
+}
+
+/// Every entity of `expected_type` under `prefix`. `Err` when the subtree
+/// cannot be read: a bundle short of a quorum or a signature would restore a
+/// different identity, and nobody would be told (K-57).
+async fn list_typed(
+    content_store: &dyn entity_store::ContentStore,
+    location_index: &dyn entity_store::LocationIndex,
     prefix: &str,
     expected_type: &str,
-) -> Vec<Entity> {
-    store
-        .list_entities(prefix)
-        .into_iter()
-        .filter_map(|(_path, e)| {
+) -> Result<Vec<Entity>, SdkError> {
+    let unreadable = |e: entity_store::StoreError| {
+        SdkError::HandlerError(format!("export_bundle: {prefix} could not be read: {e}"))
+    };
+    let mut out = Vec::new();
+    for entry in entity_store::scan_all(location_index, prefix)
+        .await
+        .map_err(unreadable)?
+    {
+        if let Some(e) = content_store.load(&entry.hash).await.map_err(unreadable)? {
             if e.entity_type == expected_type {
-                Some(e)
-            } else {
-                None
+                out.push(e);
             }
-        })
-        .collect()
+        }
+    }
+    Ok(out)
 }
 
 fn extract_label_from_peer_config(entity: &Entity) -> Option<String> {
@@ -819,10 +890,10 @@ mod tests {
     }
 
     /// Export on a non-bootstrapped peer is rejected.
-    #[test]
-    fn export_pre_bootstrap_fails() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn export_pre_bootstrap_fails() {
         let ctx = make_ctx();
-        let r = ctx.identity().export_bundle();
+        let r = ctx.identity().export_bundle().await;
         match r {
             Err(SdkError::HandlerError(msg)) if msg.contains("not_bootstrapped") => {}
             other => panic!("expected not_bootstrapped, got {:?}", other),
@@ -841,7 +912,7 @@ mod tests {
             .await
             .expect("bootstrap");
 
-        let bundle = ctx.identity().export_bundle().expect("export");
+        let bundle = ctx.identity().export_bundle().await.expect("export");
         assert_eq!(bundle.identity_hash, ctx.identity_hash());
         assert_eq!(bundle.identity_entity.entity_type, "system/peer");
         assert!(!bundle.quorums.is_empty(), "1-of-1 bootstrap → 1 quorum");
@@ -903,7 +974,7 @@ mod tests {
             .bootstrap(BootstrapOptions::default())
             .await
             .expect("bootstrap A");
-        let bundle = ctx_a.identity().export_bundle().expect("export A");
+        let bundle = ctx_a.identity().export_bundle().await.expect("export A");
 
         // Different peer (different keypair); same bundle.
         let ctx_b = make_ctx();
@@ -923,7 +994,7 @@ mod tests {
             .bootstrap(BootstrapOptions::default())
             .await
             .expect("bootstrap");
-        let bundle = ctx.identity().export_bundle().expect("export");
+        let bundle = ctx.identity().export_bundle().await.expect("export");
         let r = ctx
             .identity()
             .restore_from_bundle(&bundle)
@@ -958,7 +1029,7 @@ mod tests {
             } => (quorum_id, controller_cert),
             other => panic!("expected Bootstrapped, got {:?}", other),
         };
-        let bundle = ctx_a.identity().export_bundle().expect("export A");
+        let bundle = ctx_a.identity().export_bundle().await.expect("export A");
         let bundle_bytes = bundle.to_cbor().expect("encode");
 
         // Peer B: same keypair, fresh tree. Reconstruct via the
@@ -992,7 +1063,7 @@ mod tests {
             other => panic!("expected Bootstrapped, got {:?}", other),
         }
         // Status confirms.
-        let st = ctx_b.identity().bootstrap_status();
+        let st = ctx_b.identity().bootstrap_status().await.unwrap();
         assert!(st.bootstrapped);
         assert_eq!(st.quorum_id, Some(qid_a));
     }

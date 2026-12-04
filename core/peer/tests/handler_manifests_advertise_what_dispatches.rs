@@ -18,8 +18,8 @@ use std::collections::BTreeSet;
 use entity_crypto::Keypair;
 use entity_peer::PeerBuilder;
 
-#[test]
-fn every_registered_handlers_manifest_lists_exactly_its_operations() {
+#[tokio::test]
+async fn every_registered_handlers_manifest_lists_exactly_its_operations() {
     let peer = PeerBuilder::new()
         .keypair(Keypair::from_seed([0x21; 32]))
         .build()
@@ -36,7 +36,7 @@ fn every_registered_handlers_manifest_lists_exactly_its_operations() {
             .unwrap_or(&pattern)
             .to_string();
         let manifest_path = format!("/{pid}/system/handler/{bare}");
-        let Some(manifest) = peer.tree().get(&manifest_path) else {
+        let Some(manifest) = peer.tree().load(&manifest_path).await.unwrap() else {
             drift.push(format!(
                 "{bare}: registered, and no manifest at {manifest_path}"
             ));

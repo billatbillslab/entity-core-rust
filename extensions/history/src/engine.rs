@@ -119,7 +119,7 @@ impl HistoryEngine {
         tokio::spawn(async move {
             loop {
                 match events_rx.recv().await {
-                    Ok(event) => engine.process_event(&event),
+                    Ok(event) => engine.process_event(&event).await,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         tracing::warn!(skipped = n, "history engine lagged");
                     }
@@ -141,7 +141,7 @@ impl HistoryEngine {
         wasm_bindgen_futures::spawn_local(async move {
             loop {
                 match events_rx.recv().await {
-                    Ok(event) => engine.process_event(&event),
+                    Ok(event) => engine.process_event(&event).await,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         tracing::warn!(skipped = n, "history engine lagged");
                     }
@@ -273,9 +273,23 @@ impl HistoryEngine {
         self.process_event_inner(event, Some(ctx));
     }
 
-    /// Process a single tree change event (legacy path without cascade context).
-    pub fn process_event(&self, event: &TreeChangeEvent) {
-        self.process_event_inner(event, None);
+    /// Process a single tree change event (legacy path without cascade
+    /// context): the awaited recorder, with a fresh context. ⛔ A config or a
+    /// head this peer could not read halts the recorder (logged; this road
+    /// has no caller to answer), never a transition under the wrong config or
+    /// a chain cut off at its head.
+    pub async fn process_event(&self, event: &TreeChangeEvent) {
+        if let Err(halt) = self
+            .on_tree_change_async(event, &mut ExecutionContext::default())
+            .await
+        {
+            tracing::warn!(
+                path = %event.path,
+                code = %halt.wire_code,
+                "history: the recorder halted: {}",
+                halt.error_message
+            );
+        }
     }
 
     /// ⛔ **ONE recorder decision, both roads** — whether `event` is recorded
@@ -858,7 +872,8 @@ fn config_name_of(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    // Rows build fixtures with the index's synchronous reads and writes
+    // (storage primitives the lock names; they stay).
     #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_store::{EmitContext, MemoryContentStore, MemoryLocationIndex};
@@ -1204,8 +1219,8 @@ mod tests {
 
     // --- process_event integration ---
 
-    #[test]
-    fn test_process_event_creates_transition() {
+    #[tokio::test]
+    async fn test_process_event_creates_transition() {
         let pid = test_peer_id();
         let (store, li) = make_stores();
         let engine = make_engine(store.clone(), li.clone());
@@ -1213,7 +1228,7 @@ mod tests {
         store_config(&*store, &*li, "all", "docs/*", true);
 
         let event = make_event(&format!("/{}/docs/readme", pid), ChangeType::Created);
-        engine.process_event(&event);
+        engine.process_event(&event).await;
 
         // Verify head pointer was created
         let head_path = format!("/{}/system/history/head/{}/docs/readme", pid, pid);
@@ -1221,7 +1236,7 @@ mod tests {
 
         // Verify transition entity
         let head_hash = li.get(&head_path).unwrap();
-        let transition = store.get(&head_hash).unwrap();
+        let transition = store.load(&head_hash).await.unwrap().unwrap();
         assert_eq!(
             transition.entity_type,
             entity_types::TYPE_HISTORY_TRANSITION
@@ -1240,8 +1255,8 @@ mod tests {
         assert_eq!(event_field, "created");
     }
 
-    #[test]
-    fn test_recursion_prevention() {
+    #[tokio::test]
+    async fn test_recursion_prevention() {
         let pid = test_peer_id();
         let (store, li) = make_stores();
         let engine = make_engine(store.clone(), li.clone());
@@ -1253,7 +1268,7 @@ mod tests {
             &format!("/{}/system/history/head/docs/readme", pid),
             ChangeType::Created,
         );
-        engine.process_event(&event);
+        engine.process_event(&event).await;
 
         // No head pointer for this path
         let head_path = format!(
@@ -1263,8 +1278,8 @@ mod tests {
         assert!(li.get(&head_path).is_none());
     }
 
-    #[test]
-    fn test_transition_chaining() {
+    #[tokio::test]
+    async fn test_transition_chaining() {
         let pid = test_peer_id();
         let (store, li) = make_stores();
         let engine = make_engine(store.clone(), li.clone());
@@ -1276,18 +1291,18 @@ mod tests {
 
         // First event
         let event1 = make_event(&path, ChangeType::Created);
-        engine.process_event(&event1);
+        engine.process_event(&event1).await;
         let first_hash = li.get(&head_path).unwrap();
 
         // Second event
         let event2 = make_event(&path, ChangeType::Modified);
-        engine.process_event(&event2);
+        engine.process_event(&event2).await;
         let second_hash = li.get(&head_path).unwrap();
 
         assert_ne!(first_hash, second_hash, "head should update");
 
         // Verify chaining: second transition should have previous = first
-        let second_transition = store.get(&second_hash).unwrap();
+        let second_transition = store.load(&second_hash).await.unwrap().unwrap();
         let val: ciborium::Value =
             ciborium::from_reader(second_transition.data.as_slice()).unwrap();
         let map = val.as_map().unwrap();
@@ -1302,8 +1317,8 @@ mod tests {
         assert_eq!(prev_hash, first_hash);
     }
 
-    #[test]
-    fn test_event_type_filtering() {
+    #[tokio::test]
+    async fn test_event_type_filtering() {
         let pid = test_peer_id();
         let (store, li) = make_stores();
         let engine = make_engine(store.clone(), li.clone());
@@ -1329,31 +1344,31 @@ mod tests {
 
         // Modified event should be skipped
         let event = make_event(&path, ChangeType::Modified);
-        engine.process_event(&event);
+        engine.process_event(&event).await;
         assert!(li.get(&head_path).is_none(), "modified should be filtered");
 
         // Created event should be recorded
         let event = make_event(&path, ChangeType::Created);
-        engine.process_event(&event);
+        engine.process_event(&event).await;
         assert!(li.get(&head_path).is_some(), "created should be recorded");
     }
 
-    #[test]
-    fn test_no_config_no_recording() {
+    #[tokio::test]
+    async fn test_no_config_no_recording() {
         let pid = test_peer_id();
         let (store, li) = make_stores();
         let engine = make_engine(store.clone(), li.clone());
 
         // No config stored — events should not be recorded
         let event = make_event(&format!("/{}/docs/readme", pid), ChangeType::Created);
-        engine.process_event(&event);
+        engine.process_event(&event).await;
 
         let head_path = format!("/{}/system/history/head/{}/docs/readme", pid, pid);
         assert!(li.get(&head_path).is_none());
     }
 
-    #[test]
-    fn test_context_fields_preserved() {
+    #[tokio::test]
+    async fn test_context_fields_preserved() {
         let pid = test_peer_id();
         let (store, li) = make_stores();
         let engine = make_engine(store.clone(), li.clone());
@@ -1381,11 +1396,11 @@ mod tests {
                 ..Default::default()
             }),
         };
-        engine.process_event(&event);
+        engine.process_event(&event).await;
 
         let head_path = format!("/{}/system/history/head/{}/docs/readme", pid, pid);
         let head_hash = li.get(&head_path).unwrap();
-        let transition = store.get(&head_hash).unwrap();
+        let transition = store.load(&head_hash).await.unwrap().unwrap();
 
         let val: ciborium::Value = ciborium::from_reader(transition.data.as_slice()).unwrap();
         let map = val.as_map().unwrap();
@@ -1466,6 +1481,9 @@ mod tests {
         inner: MemoryLocationIndex,
         path: String,
         failed: std::sync::atomic::AtomicBool,
+        /// The synchronous read of `path` fails first too (answers none), as
+        /// the synchronous road read a failure.
+        fails_get: bool,
     }
 
     impl LocationIndex for FailsFirstLookup {
@@ -1473,6 +1491,12 @@ mod tests {
             self.inner.set(path, hash)
         }
         fn get(&self, path: &str) -> Option<Hash> {
+            if self.fails_get
+                && path == self.path
+                && !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                return None;
+            }
             self.inner.get(path)
         }
         fn has(&self, path: &str) -> bool {
@@ -1527,6 +1551,7 @@ mod tests {
                 inner: MemoryLocationIndex::new(),
                 path: head.clone(),
                 failed: std::sync::atomic::AtomicBool::new(!unreadable),
+                fails_get: false,
             });
             store_config(&*store, &*inner, "all", "docs/*", true);
             inner.set(&head, prior);
@@ -1542,7 +1567,7 @@ mod tests {
                 assert!(cascade.is_complete(), "control: {cascade:?}");
                 let now = inner.get(&head).unwrap();
                 assert_ne!(now, prior, "control: a transition was recorded");
-                let t = store.get(&now).unwrap();
+                let t = store.load(&now).await.unwrap().unwrap();
                 let val: ciborium::Value = ciborium::from_reader(t.data.as_slice()).unwrap();
                 let previous = val
                     .as_map()
@@ -1559,6 +1584,58 @@ mod tests {
                 "an unreadable head must halt, not start a new chain"
             );
             assert_eq!(inner.get(&head), Some(prior), "the head was rebound");
+        }
+    }
+
+    /// ⛔ **The broadcast road (`process_event`) is the awaited recorder: over
+    /// a head this peer cannot read it records nothing and the head is kept**
+    /// (step 5 (c)). Before: it ran the synchronous recorder, which read the
+    /// failed head as none and bound a transition with no `previous` over
+    /// it. Control: a readable head is linked.
+    #[tokio::test]
+    async fn the_broadcast_road_over_an_unreadable_head_keeps_the_chain() {
+        let pid = test_peer_id();
+        let path = format!("/{pid}/docs/readme");
+        let head = format!("/{pid}/system/history/head{path}");
+        let prior = Hash::compute("t", b"the prior transition");
+        for unreadable in [false, true] {
+            let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+            let inner: Arc<dyn LocationIndex> = Arc::new(FailsFirstLookup {
+                inner: MemoryLocationIndex::new(),
+                path: head.clone(),
+                failed: std::sync::atomic::AtomicBool::new(!unreadable),
+                fails_get: true,
+            });
+            store_config(&*store, &*inner, "all", "docs/*", true);
+            inner.set(&head, prior);
+            let engine = HistoryEngine::new(
+                store.clone(),
+                entity_store::Unhooked::over(inner.clone()),
+                pid.clone(),
+                test_identity_hash(),
+            );
+            engine
+                .process_event(&make_event(&path, ChangeType::Modified))
+                .await;
+            if !unreadable {
+                let now = inner.get(&head).unwrap();
+                assert_ne!(now, prior, "control: a transition was recorded");
+                let t = store.load(&now).await.unwrap().unwrap();
+                let val: ciborium::Value = ciborium::from_reader(t.data.as_slice()).unwrap();
+                let previous = val
+                    .as_map()
+                    .unwrap()
+                    .iter()
+                    .find(|(k, _)| k.as_text() == Some("previous"))
+                    .map(|(_, v)| v.as_bytes().unwrap().to_vec());
+                assert_eq!(previous, Some(prior.to_bytes().to_vec()), "control: linked");
+                continue;
+            }
+            assert_eq!(
+                inner.get(&head),
+                Some(prior),
+                "an unreadable head started a new chain over the old one"
+            );
         }
     }
 

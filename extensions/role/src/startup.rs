@@ -291,7 +291,8 @@ pub fn startup_role_assignment(
 
 #[cfg(test)]
 mod tests {
-    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    // Rows plant and read fixtures through the index's synchronous primitives
+    // (`LocationIndex::{get, set, list, ...}`), which step 5 keeps.
     #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_capability::{IdScope, PathScope};
@@ -336,8 +337,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn startup_definition_persists_role_entity() {
+    #[tokio::test]
+    async fn startup_definition_persists_role_entity() {
         let (cs, li, _kp, _id, prefix) = fixture();
         let hash = startup_role_definition(
             &cs,
@@ -351,13 +352,13 @@ mod tests {
         .unwrap();
         let path = format!("{}{}", prefix, path_role_definition("admin", "operator"));
         assert_eq!(li.get(&path), Some(hash));
-        let entity = cs.get(&hash).unwrap();
+        let entity = cs.load(&hash).await.unwrap().unwrap();
         let role = RoleData::from_entity(&entity).unwrap();
         assert_eq!(role.name, "operator");
     }
 
-    #[test]
-    fn startup_assignment_issues_root_cap_with_real_grantee() {
+    #[tokio::test]
+    async fn startup_assignment_issues_root_cap_with_real_grantee() {
         let (cs, li, kp, identity_hash, prefix) = fixture();
         startup_role_definition(
             &cs,
@@ -382,7 +383,7 @@ mod tests {
         )
         .unwrap();
         assert!(result.assignment_path.ends_with("/operator"));
-        let cap_entity = cs.get(&result.token_hash).unwrap();
+        let cap_entity = cs.load(&result.token_hash).await.unwrap().unwrap();
         let token = CapabilityToken::from_entity(&cap_entity).unwrap();
         assert!(token.parent.is_none(), "startup caps must be root");
         assert_eq!(
@@ -406,7 +407,7 @@ mod tests {
             path_role_derived_link("admin", &alice_seg, "operator")
         );
         let link_hash = li.get(&link_path).expect("linkage entity bound");
-        let link_entity = cs.get(&link_hash).unwrap();
+        let link_entity = cs.load(&link_hash).await.unwrap().unwrap();
         let link = RoleDerivedTokenLinkData::from_entity(&link_entity).unwrap();
         assert_eq!(link.token_hash, result.token_hash);
     }

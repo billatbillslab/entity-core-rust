@@ -955,7 +955,8 @@ fn config_name_of(path: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    // Rows build fixtures with the index's synchronous reads and writes
+    // (storage primitives the lock names; they stay).
     #![allow(clippy::disallowed_methods)]
     /// The merge waits now (PLAN-2026-11-18-a step 3); a test drives one to
     /// completion and expects no failed read.
@@ -1256,9 +1257,10 @@ mod tests {
         assert_eq!(result.merged_bindings["a"], h1); // local wins
     }
 
-    #[test]
-    fn test_conflict_storage_with_supersedes() {
+    #[tokio::test]
+    async fn test_conflict_storage_with_supersedes() {
         let (store, li) = stores();
+        let pipeline = entity_store::Unhooked::over(std::sync::Arc::new(li));
 
         let info = ConflictInfo {
             path: "foo/bar".to_string(),
@@ -1270,17 +1272,35 @@ mod tests {
         };
 
         let ph = crate::prefix_hash(&crate::resolve_prefix("data/", "peer1"));
-        let h1 =
-            store_conflict(&store, &li, &ph, &info, Hash::zero(), Hash::zero(), "peer1").unwrap();
+        let h1 = store_conflict_async(
+            &store,
+            pipeline.as_ref(),
+            &ph,
+            &info,
+            Hash::zero(),
+            Hash::zero(),
+            "peer1",
+        )
+        .await
+        .unwrap();
         assert!(h1 != Hash::zero());
 
         // Store again — should supersede
-        let h2 =
-            store_conflict(&store, &li, &ph, &info, Hash::zero(), Hash::zero(), "peer1").unwrap();
+        let h2 = store_conflict_async(
+            &store,
+            pipeline.as_ref(),
+            &ph,
+            &info,
+            Hash::zero(),
+            Hash::zero(),
+            "peer1",
+        )
+        .await
+        .unwrap();
         assert!(h2 != Hash::zero());
 
         // The second conflict should have a supersedes field pointing to h1
-        let entity = store.get(&h2).unwrap();
+        let entity = store.load(&h2).await.unwrap().unwrap();
         let val: ciborium::Value = ciborium::from_reader(entity.data.as_slice()).unwrap();
         let map = val.as_map().unwrap();
         let has_supersedes = map.iter().any(|(k, _)| k.as_text() == Some("supersedes"));

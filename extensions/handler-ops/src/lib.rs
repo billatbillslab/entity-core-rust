@@ -1002,6 +1002,8 @@ impl HandlersHandler {
     }
 
     /// `keep_ahead`, awaited when the pipeline is wired.
+    // step 5: calls a synchronous form (K-63).
+    #[allow(clippy::disallowed_methods)]
     async fn keep_ahead(
         &self,
         signature: &Entity,
@@ -1035,6 +1037,8 @@ impl HandlersHandler {
     }
 
     /// `keep_chain`, awaited when the pipeline is wired.
+    // step 5: calls a synchronous form (K-63).
+    #[allow(clippy::disallowed_methods)]
     async fn keep_chain(
         &self,
         chain: &[Entity],
@@ -1065,6 +1069,8 @@ impl HandlersHandler {
     }
 
     /// The grant's issuance record (`record_issuance`), awaited when the pipeline is wired.
+    // step 5: calls a synchronous form (K-63).
+    #[allow(clippy::disallowed_methods)]
     async fn note_issuance(&self, root: &Entity) -> Result<(), entity_store::StoreError> {
         match &self.pipeline {
             Some(pipeline) => {
@@ -1250,7 +1256,8 @@ fn parse_handler_resource_pattern(qualified_resource: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    // Test code keeps `ContentStore::get` and the synchronous writes until step 5 deletes them.
+    // Rows plant and read fixtures through the index's synchronous primitives
+    // (`LocationIndex::{get, set, list, ...}`), which step 5 keeps.
     #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_capability::{GrantEntry, IdScope, PathScope};
@@ -1638,7 +1645,12 @@ mod tests {
             .location_index
             .get(&format!("/{}/{}", pid, pattern))
             .unwrap();
-        let manifest_ent = handler.content_store.get(&manifest_h).unwrap();
+        let manifest_ent = handler
+            .content_store
+            .load(&manifest_h)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(manifest_ent.entity_type, "system/handler");
         let manifest_data = decode_data(&manifest_ent).unwrap();
         assert_eq!(
@@ -1691,7 +1703,7 @@ mod tests {
             .location_index
             .get(&format!("/{}/system/capability/grants/app/no-scope", pid))
             .expect("grant installed at /system/capability/grants/{pattern}");
-        let grant_ent = handler.content_store.get(&grant_h).unwrap();
+        let grant_ent = handler.content_store.load(&grant_h).await.unwrap().unwrap();
         let token = entity_capability::CapabilityToken::from_entity(&grant_ent)
             .expect("grant decodes as a capability token");
         assert!(
@@ -1862,7 +1874,7 @@ mod tests {
             .location_index
             .get(&format!("/{}/system/capability/grants/app/chain", pid))
             .unwrap();
-        let grant_ent = handler.content_store.get(&grant_h).unwrap();
+        let grant_ent = handler.content_store.load(&grant_h).await.unwrap().unwrap();
         let token = entity_capability::CapabilityToken::from_entity(&grant_ent).unwrap();
         assert_eq!(
             token.minted_under,
@@ -2139,7 +2151,7 @@ mod tests {
             .get(&format!("/{}/system/capability/grants/app/timed", TEST_PID))
             .unwrap();
         let token = entity_capability::CapabilityToken::from_entity(
-            &handler.content_store.get(&grant_h).unwrap(),
+            &handler.content_store.load(&grant_h).await.unwrap().unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -2167,7 +2179,12 @@ mod tests {
             ))
             .unwrap();
         let token2 = entity_capability::CapabilityToken::from_entity(
-            &handler.content_store.get(&grant_h2).unwrap(),
+            &handler
+                .content_store
+                .load(&grant_h2)
+                .await
+                .unwrap()
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(

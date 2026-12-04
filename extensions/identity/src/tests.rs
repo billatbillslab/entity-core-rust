@@ -7,7 +7,8 @@
 //! kind+function topology dispatch, chain walking, §9.4 fail-closed
 //! recovery validation, peer-config + cap issuance.
 
-// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+// Rows plant and read fixtures through the index's synchronous primitives
+// (`LocationIndex::{get, set, list, ...}`), which step 5 keeps.
 #![allow(clippy::disallowed_methods)]
 
 use entity_store::WritePipeline as _;
@@ -849,7 +850,12 @@ async fn create_quorum_preserves_name_and_metadata_for_canonical_path() {
     );
 
     // Round-trip via from_entity: name and metadata both persist.
-    let entity = h.content_store.get(&bound).expect("quorum in store");
+    let entity = h
+        .content_store
+        .load(&bound)
+        .await
+        .unwrap()
+        .expect("quorum in store");
     let decoded = QuorumData::from_entity(&entity).unwrap();
     assert_eq!(decoded.name.as_deref(), Some("acme-founders-quorum"));
     assert!(decoded.metadata.is_some(), "metadata MUST round-trip");
@@ -1266,7 +1272,12 @@ async fn pr7_configure_issues_cap_per_live_controller_under_quorum() {
     );
     let cap_hash_bytes = caps[0].as_bytes().expect("cap is hash bytes");
     let cap_hash = Hash::from_bytes(cap_hash_bytes).expect("decode cap hash");
-    let cap_entity = h.content_store.get(&cap_hash).expect("cap in store");
+    let cap_entity = h
+        .content_store
+        .load(&cap_hash)
+        .await
+        .unwrap()
+        .expect("cap in store");
     let cap_token = entity_capability::CapabilityToken::from_entity(&cap_entity).unwrap();
     assert_eq!(
         cap_token.grantee, ctrl_peer,
@@ -1535,7 +1546,9 @@ async fn pr13_peer_to_controller_cap_bound_at_canonical_path() {
         .expect("v3.6 I-7: cap signature MUST be bound at V7 invariant pointer path");
     let sig_entity = h
         .content_store
-        .get(&sig_hash_bound)
+        .load(&sig_hash_bound)
+        .await
+        .unwrap()
         .expect("sig entity in store");
     assert_eq!(
         sig_entity.entity_type, "system/signature",
@@ -1767,9 +1780,10 @@ async fn item_36_configure_ignores_an_unverified_controller() {
         .expect("caps field");
     assert_eq!(caps.len(), 1, "one cap: the unsigned cert controls nothing");
     let cap_hash = Hash::from_bytes(caps[0].as_bytes().unwrap()).unwrap();
-    let cap =
-        entity_capability::CapabilityToken::from_entity(&h.content_store.get(&cap_hash).unwrap())
-            .unwrap();
+    let cap = entity_capability::CapabilityToken::from_entity(
+        &h.content_store.load(&cap_hash).await.unwrap().unwrap(),
+    )
+    .unwrap();
     assert_eq!(cap.grantee, h.peer("ctrl"), "to the genuine controller");
 }
 
@@ -3742,9 +3756,9 @@ fn carried_signatures(h: &Harness, target: &Hash, names: &[&str]) -> HashMap<Has
 /// N verifies as G's with nothing carried. Bound with no keeper — and that is
 /// what rust did, binding first and keeping nothing — G stays [I], and
 /// the stranger's carried signature is never kept.
-#[test]
-fn item_34_a_synced_update_keeps_for_the_resolved_set() {
-    let run = |carry: bool| -> (bool, bool) {
+#[tokio::test]
+async fn item_34_a_synced_update_keeps_for_the_resolved_set() {
+    let run = |carry: bool| async move {
         let mut h = Harness::new();
         h.add_peer("k1", 10);
         h.add_peer("p", 41);
@@ -3789,13 +3803,14 @@ fn item_34_a_synced_update_keeps_for_the_resolved_set() {
             HashMap::new()
         };
         let li = sync_dispatcher(&h);
-        li.set_with_context_carrying(
+        li.set_carrying_async(
             &h.qualify(&path_quorum_event(&g, &u)),
             u,
             Default::default(),
             &carried,
             &HashSet::from([u]),
-        );
+        )
+        .await;
         let stranger_kp = h.keypairs.get("stranger").unwrap();
         let stranger_kept = h
             .location_index
@@ -3806,7 +3821,7 @@ fn item_34_a_synced_update_keeps_for_the_resolved_set() {
             .is_some();
         (h.verifies_as(g, "by-n", &["n"]), stranger_kept)
     };
-    let (took_effect, stranger_kept) = run(true);
+    let (took_effect, stranger_kept) = run(true).await;
     assert!(
         took_effect,
         "the synced update took effect: P's signature was kept"
@@ -3815,7 +3830,7 @@ fn item_34_a_synced_update_keeps_for_the_resolved_set() {
         !stranger_kept,
         "a non-entitled carried signature is not kept"
     );
-    let (took_effect, _) = run(false);
+    let (took_effect, _) = run(false).await;
     assert!(
         !took_effect,
         "control: nothing carried → nothing kept → G is still [I]"
@@ -3826,9 +3841,9 @@ fn item_34_a_synced_update_keeps_for_the_resolved_set() {
 /// An IDENTITY cert under quorum Q, signed K-of-N, arrives by sync carrying
 /// its signatures → afterwards `identity_verify_cert` passes with nothing
 /// carried. Control: carried nothing → not valid.
-#[test]
-fn item_34_a_synced_identity_cert_verifies_with_nothing_carried() {
-    let run = |carry: bool| -> bool {
+#[tokio::test]
+async fn item_34_a_synced_identity_cert_verifies_with_nothing_carried() {
+    let run = |carry: bool| async move {
         let mut h = Harness::new();
         h.add_peer("k1", 10);
         h.add_peer("k2", 11);
@@ -3857,13 +3872,14 @@ fn item_34_a_synced_identity_cert_verifies_with_nothing_carried() {
             HashMap::new()
         };
         let li = sync_dispatcher(&h);
-        li.set_with_context_carrying(
+        li.set_carrying_async(
             &h.qualify(&path_public_cert(&c)),
             c,
             Default::default(),
             &carried,
             &HashSet::from([c]),
-        );
+        )
+        .await;
         let empty = HashMap::new();
         let ictx = IdentityCtx {
             attestation_index: &h.attestation_index,
@@ -3876,8 +3892,11 @@ fn item_34_a_synced_identity_cert_verifies_with_nothing_carried() {
         };
         identity_verify_cert(&c, &cert, &ictx).is_ok()
     };
-    assert!(run(true), "the synced cert's carried signatures were kept");
-    assert!(!run(false), "control: nothing carried → not valid");
+    assert!(
+        run(true).await,
+        "the synced cert's carried signatures were kept"
+    );
+    assert!(!run(false).await, "control: nothing carried → not valid");
 }
 
 /// ⛔ **One sync carries the quorum AND its chain, bound in the worst order**
@@ -3888,8 +3907,8 @@ fn item_34_a_synced_identity_cert_verifies_with_nothing_carried() {
 /// while neither Q nor U1 is bound, so a keeper that selects from bound state
 /// alone keeps nothing for it → afterwards S2's statement verifies as Q's
 /// with nothing carried.
-#[test]
-fn item_34_a_sync_carrying_the_quorum_and_its_chain_keeps_in_any_bind_order() {
+#[tokio::test]
+async fn item_34_a_sync_carrying_the_quorum_and_its_chain_keeps_in_any_bind_order() {
     let mut h = Harness::new();
     for (n, seed) in [("s0", 50), ("s1", 51), ("s2", 52)] {
         h.add_peer(n, seed);
@@ -3940,7 +3959,8 @@ fn item_34_a_sync_carrying_the_quorum_and_its_chain_keeps_in_any_bind_order() {
         (h.qualify(&path_quorum_event(&q, &u1)), u1),
         (h.qualify(&path_quorum(&q)), q),
     ] {
-        li.set_with_context_carrying(&path, hash, Default::default(), &carried, &binds);
+        li.set_carrying_async(&path, hash, Default::default(), &carried, &binds)
+            .await;
     }
     assert!(
         h.verifies_as(q, "by-s2", &["s2"]),
@@ -3960,9 +3980,9 @@ fn item_34_a_sync_carrying_the_quorum_and_its_chain_keeps_in_any_bind_order() {
 /// selecting U2's entitled set from it would let the caller choose X →
 /// nothing is kept at X's pointer for U2. **Control:** the same merge binding
 /// U1 as well → X's signature is kept, in either bind order.
-#[test]
-fn item_42_a_keeper_selects_from_what_the_merge_binds_not_what_it_carries() {
-    let run = |bind_u1: bool, u1_first: bool| -> bool {
+#[tokio::test]
+async fn item_42_a_keeper_selects_from_what_the_merge_binds_not_what_it_carries() {
+    let run = |bind_u1: bool, u1_first: bool| async move {
         let mut h = Harness::new();
         h.add_peer("s0", 60);
         h.add_peer("x", 61);
@@ -4003,7 +4023,8 @@ fn item_42_a_keeper_selects_from_what_the_merge_binds_not_what_it_carries() {
             (true, false) => (vec![u2_write, u1_write], HashSet::from([u1, u2])),
         };
         for (path, hash) in writes {
-            li.set_with_context_carrying(&path, hash, Default::default(), &carried, &binds);
+            li.set_carrying_async(&path, hash, Default::default(), &carried, &binds)
+                .await;
         }
         let x_kp = h.keypairs.get("x").unwrap();
         h.location_index
@@ -4014,15 +4035,15 @@ fn item_42_a_keeper_selects_from_what_the_merge_binds_not_what_it_carries() {
             .is_some()
     };
     assert!(
-        !run(false, false),
+        !run(false, false).await,
         "a predecessor the merge only carries selects nothing: X's signature over U2 is not kept"
     );
     assert!(
-        run(true, true),
+        run(true, true).await,
         "control: the merge binds U1 first → X's signature over U2 is kept"
     );
     assert!(
-        run(true, false),
+        run(true, false).await,
         "control: the merge binds U2 before U1 → kept all the same (one write's order changes nothing)"
     );
 }
@@ -4036,9 +4057,9 @@ fn item_42_a_keeper_selects_from_what_the_merge_binds_not_what_it_carries() {
 /// nothing; the arrival pass then found the cert unsigned and unbound it.
 /// → the cert stays bound and the publish seeds the entry for hk, in either
 /// bind order.
-#[test]
-fn a_controller_cert_merged_with_its_quorum_keeps_its_signers_and_stays_bound() {
-    let run = |cert_first: bool| -> (bool, bool) {
+#[tokio::test]
+async fn a_controller_cert_merged_with_its_quorum_keeps_its_signers_and_stays_bound() {
+    let run = |cert_first: bool| async move {
         let mut h = Harness::new();
         h.add_peer("a", 70);
         h.add_peer("hk", 71);
@@ -4109,21 +4130,22 @@ fn a_controller_cert_merged_with_its_quorum_keeps_its_signers_and_stays_bound() 
         };
         let binds = HashSet::from([cert, q, publish]);
         for (path, hash) in &writes {
-            li.set_with_context_carrying(path, *hash, Default::default(), &carried, &binds);
+            li.set_carrying_async(path, *hash, Default::default(), &carried, &binds)
+                .await;
         }
-        li.merge_committed(&writes);
+        li.merge_committed_async(&writes).await;
         (
             h.location_index.get(&cert_w.0) == Some(cert),
             h.cached(&h.peer("hk")) == Some(publish),
         )
     };
     assert_eq!(
-        run(true),
+        run(true).await,
         (true, true),
         "the cert binding BEFORE its quorum: (cert stays bound, publish seeds the entry)"
     );
     assert_eq!(
-        run(false),
+        run(false).await,
         (true, true),
         "control: the quorum binding first — the same verdict"
     );
@@ -4683,21 +4705,26 @@ async fn configure_grantees(h: &Harness, handler: &IdentityHandler, q: Hash) -> 
         .expect("handle ok");
     assert_eq!(status_code(&r), (STATUS_OK, String::new()), "configure");
     let v: Value = ciborium::from_reader(r.result.data.as_slice()).unwrap();
-    v.as_map()
+    let caps = v
+        .as_map()
         .and_then(|m| {
             m.iter()
                 .find(|(k, _)| k.as_text() == Some("local_peer_to_controller_caps"))
         })
         .and_then(|(_, v)| v.as_array().cloned())
-        .expect("caps field")
-        .iter()
-        .map(|c| {
-            let cap = Hash::from_bytes(c.as_bytes().unwrap()).unwrap();
-            entity_capability::CapabilityToken::from_entity(&h.content_store.get(&cap).unwrap())
-                .unwrap()
-                .grantee
-        })
-        .collect()
+        .expect("caps field");
+    let mut grantees = Vec::new();
+    for c in caps {
+        let cap = Hash::from_bytes(c.as_bytes().unwrap()).unwrap();
+        grantees.push(
+            entity_capability::CapabilityToken::from_entity(
+                &h.content_store.load(&cap).await.unwrap().unwrap(),
+            )
+            .unwrap()
+            .grantee,
+        );
+    }
+    grantees
 }
 
 /// Q = [k1, k2], K = 2, certified `ctrl` as its controller (public). Q′ =
@@ -5504,22 +5531,30 @@ async fn a_foreign_quorums_controller_cert_mints_this_agent_no_cap() {
     );
 }
 
-fn read_pc(h: &Harness) -> crate::data::PeerConfigData {
-    let pc = h
+async fn read_pc(h: &Harness) -> crate::data::PeerConfigData {
+    let pc_hash = h
         .location_index
         .get(&h.qualify(crate::paths::PATH_PEER_CONFIG))
-        .and_then(|x| h.content_store.get(&x))
+        .expect("peer_config bound");
+    let pc = h
+        .content_store
+        .load(&pc_hash)
+        .await
+        .unwrap()
         .expect("peer_config bound");
     crate::data::PeerConfigData::from_entity(&pc).unwrap()
 }
 
-fn cap_token_for(h: &Harness, grantee: Hash) -> entity_capability::CapabilityToken {
+async fn cap_token_for(h: &Harness, grantee: Hash) -> entity_capability::CapabilityToken {
     let path = h.qualify(&format!(
         "system/capability/grants/identity/peer-to-controller/{}",
         entity_attestation::hex_segment(&grantee)
     ));
     let cap = h.location_index.get(&path).expect("cap bound");
-    entity_capability::CapabilityToken::from_entity(&h.content_store.get(&cap).unwrap()).unwrap()
+    entity_capability::CapabilityToken::from_entity(
+        &h.content_store.load(&cap).await.unwrap().unwrap(),
+    )
+    .unwrap()
 }
 
 /// ⛔ **IDENTITY repair set §7.6 — what a check set must drive.** A
@@ -5556,7 +5591,7 @@ async fn s76_a_callers_record_carries_the_link_and_a_revoked_one_mints_nothing()
     let r = handler.handle(&ctx).await.expect("handle ok");
     assert_eq!(status_code(&r), (STATUS_OK, String::new()), "configure");
 
-    let pc = read_pc(&h);
+    let pc = read_pc(&h).await;
     let link = presented.to_entity().unwrap().content_hash;
     assert_eq!(
         pc.minted_under,
@@ -5569,7 +5604,7 @@ async fn s76_a_callers_record_carries_the_link_and_a_revoked_one_mints_nothing()
         "rule 1: no later than the caller's"
     );
     let ctrl = h.peer("ctrl");
-    let cap = cap_token_for(&h, ctrl);
+    let cap = cap_token_for(&h, ctrl).await;
     assert!(
         cap.parent.is_none() && cap.minted_under.is_none(),
         "rule 2: no link on the cap"
@@ -5599,15 +5634,17 @@ async fn s76_a_callers_record_carries_the_link_and_a_revoked_one_mints_nothing()
     );
 
     // Revoke the caller's token; the next arrival mints nothing.
-    assert!(entity_handler::write_revocation_marker(
+    entity_handler::write_revocation_marker_async(
         &h.local_peer_id,
         &link,
         h.local_identity_hash,
         None,
         1,
         h.content_store.as_ref(),
-        h.location_index.as_ref(),
-    ));
+        &entity_store::Unhooked::new(h.location_index.clone()),
+    )
+    .await
+    .expect("the marker landed");
     h.add_peer("late", 61);
     let late = h.peer("late");
     let cert = h.add_identity_cert(
@@ -5660,24 +5697,26 @@ fn s76_presented(h: &Harness, expires_at: Option<u64>) -> entity_capability::Cap
 
 /// Bind a revocation marker for `target` and run the cascade hook over it,
 /// as the tree's dispatcher does after the bind.
-fn s76_revoke_and_fire(
+async fn s76_revoke_and_fire(
     h: &Harness,
     hook: &crate::link_cascade::PeerConfigLinkCascade,
     target: Hash,
 ) {
     use entity_store::SyncTreeHook;
-    assert!(entity_handler::write_revocation_marker(
+    entity_handler::write_revocation_marker_async(
         &h.local_peer_id,
         &target,
         h.local_identity_hash,
         None,
         1,
         h.content_store.as_ref(),
-        h.location_index.as_ref(),
-    ));
+        &entity_store::Unhooked::new(h.location_index.clone()),
+    )
+    .await
+    .expect("the marker landed");
     let path = entity_hash::revocation_marker_path(&h.local_peer_id, &target);
     let marker = h.location_index.get(&path).unwrap();
-    hook.on_tree_change(
+    hook.on_tree_change_async(
         &entity_store::TreeChangeEvent {
             path,
             hash: marker,
@@ -5688,6 +5727,7 @@ fn s76_revoke_and_fire(
         },
         &mut entity_store::ExecutionContext::default(),
     )
+    .await
     .unwrap();
 }
 
@@ -5711,7 +5751,7 @@ async fn s76_revoking_the_records_link_revokes_the_controller_caps_minted_from_i
         "fixture: the record minted ctrl's cap"
     );
     assert_eq!(
-        cap_token_for(&h, ctrl).expires_at,
+        cap_token_for(&h, ctrl).await.expires_at,
         None,
         "item 4: no expiry to bound it"
     );
@@ -5736,13 +5776,14 @@ async fn s76_revoking_the_records_link_revokes_the_controller_caps_minted_from_i
         &h,
         &hook,
         entity_hash::Hash::sha256_over_bytes(b"another token"),
-    );
+    )
+    .await;
     assert!(
         h.cap_live_for(ctrl),
         "control: another token's marker revokes nothing"
     );
 
-    s76_revoke_and_fire(&h, &hook, presented.to_entity().unwrap().content_hash);
+    s76_revoke_and_fire(&h, &hook, presented.to_entity().unwrap().content_hash).await;
     assert!(
         !h.cap_live_for(ctrl),
         "§7.6 item 4: the record's link is revoked, so the cap minted from it is"
@@ -5775,7 +5816,7 @@ async fn s76_a_peer_own_record_is_never_cascaded() {
         .expect("handle ok");
     assert_eq!(status_code(&r), (STATUS_OK, String::new()));
     assert_eq!(
-        read_pc(&h).minted_under,
+        read_pc(&h).await.minted_under,
         None,
         "fixture: the peer's own act"
     );
@@ -5785,7 +5826,8 @@ async fn s76_a_peer_own_record_is_never_cascaded() {
         &h,
         &hook,
         entity_hash::Hash::sha256_over_bytes(b"any token"),
-    );
+    )
+    .await;
     assert!(h.cap_live_for(ctrl), "a peer-own record has no link to end");
 }
 
@@ -5823,7 +5865,7 @@ async fn s76_a_record_born_dead_is_capability_expired_and_writes_nothing() {
         "control: a live record"
     );
     let bound = h.location_index.get(&pc_path).unwrap();
-    let cap_before = cap_token_for(&h, ctrl);
+    let cap_before = cap_token_for(&h, ctrl).await;
     let r = s76_configure_as_caller(&h, &handler, q, &dead).await;
     assert_eq!(
         status_code(&r),
@@ -5838,7 +5880,7 @@ async fn s76_a_record_born_dead_is_capability_expired_and_writes_nothing() {
         Some(bound),
         "record unchanged"
     );
-    assert_eq!(cap_token_for(&h, ctrl), cap_before, "cap unchanged");
+    assert_eq!(cap_token_for(&h, ctrl).await, cap_before, "cap unchanged");
 }
 
 /// §7.6 rule 1 / §6.0f: the peer's own `configure` records no link; a
@@ -5876,7 +5918,7 @@ async fn s76_the_peers_own_configure_records_no_link_and_an_unattributed_one_is_
         .await
         .unwrap();
     assert_eq!(status_code(&r), (STATUS_OK, String::new()));
-    let pc = read_pc(&h);
+    let pc = read_pc(&h).await;
     assert_eq!((pc.expires_at, pc.minted_under), (None, None));
 }
 
@@ -5910,13 +5952,15 @@ async fn item49_a_synced_recovery_keeps_the_cached_publishs_set_too() {
     let path = h.qualify(&path_public_cert(&rec));
     h.location_index.remove(&path);
     let carried = carried_signatures(&h, &rec, &["n", "k1", "k2"]);
-    sync_dispatcher(&h).set_with_context_carrying(
-        &path,
-        rec,
-        Default::default(),
-        &carried,
-        &HashSet::from([rec]),
-    );
+    sync_dispatcher(&h)
+        .set_carrying_async(
+            &path,
+            rec,
+            Default::default(),
+            &carried,
+            &HashSet::from([rec]),
+        )
+        .await;
     assert_eq!(
         process(&h, &handler, rec).await,
         (STATUS_OK, None),
@@ -5997,8 +6041,8 @@ fn r79_hash(t: &entity_capability::CapabilityToken) -> Hash {
 }
 
 /// The cap bound at `grantee`'s slot now.
-fn r79_slot(h: &Harness, grantee: Hash) -> Hash {
-    r79_hash(&cap_token_for(h, grantee))
+async fn r79_slot(h: &Harness, grantee: Hash) -> Hash {
+    r79_hash(&cap_token_for(h, grantee).await)
 }
 
 fn r79_marked(h: &Harness, cap: Hash) -> bool {
@@ -6022,10 +6066,10 @@ async fn r79_two_records(
     let (p1, p2) = (r79_caller(h, 1), r79_caller(h, 2));
     let r = s76_configure_as_caller(h, handler, q, &p1).await;
     assert_eq!(status_code(&r), (STATUS_OK, String::new()), "P1 configures");
-    let k1 = r79_slot(h, ctrl);
+    let k1 = r79_slot(h, ctrl).await;
     let r = s76_configure_as_caller(h, handler, q, &p2).await;
     assert_eq!(status_code(&r), (STATUS_OK, String::new()), "P2 configures");
-    let k1b = r79_slot(h, ctrl);
+    let k1b = r79_slot(h, ctrl).await;
     (p1, k1, p2, k1b)
 }
 
@@ -6039,7 +6083,7 @@ async fn r79_a_replaced_records_cap_is_revoked_with_its_own_link() {
     let hook = crate::link_cascade::PeerConfigLinkCascade::new(handler.clone());
     let (p1, k1, _, k1b) = r79_two_records(&h, &handler, q).await;
     assert_ne!(k1, k1b, "fixture: two caps");
-    s76_revoke_and_fire(&h, &hook, r79_hash(&p1));
+    s76_revoke_and_fire(&h, &hook, r79_hash(&p1)).await;
     assert!(
         r79_marked(&h, k1),
         "K1's link is revoked, so K1 is (§7.9 rule 2)"
@@ -6062,7 +6106,7 @@ async fn r79_a_later_records_revocation_leaves_an_earlier_records_cap() {
         k1, k1b,
         "§7.9 rule 4: a mint that would reproduce a cap another link holds takes a later created_at"
     );
-    s76_revoke_and_fire(&h, &hook, r79_hash(&p2));
+    s76_revoke_and_fire(&h, &hook, r79_hash(&p2)).await;
     assert!(r79_marked(&h, k1b), "K1′'s link is revoked");
     assert!(!r79_marked(&h, k1), "K1's link holds: not over-revoked");
 }
@@ -6079,10 +6123,10 @@ async fn r79_same_terms_configures_in_one_millisecond_mint_distinct_caps() {
     for n in 0..40u64 {
         let r = s76_configure_as_caller(&h, &handler, q, &r79_caller(&h, 100 + 2 * n)).await;
         assert_eq!(status_code(&r), (STATUS_OK, String::new()));
-        let a = r79_slot(&h, ctrl);
+        let a = r79_slot(&h, ctrl).await;
         let r = s76_configure_as_caller(&h, &handler, q, &r79_caller(&h, 101 + 2 * n)).await;
         assert_eq!(status_code(&r), (STATUS_OK, String::new()));
-        if r79_slot(&h, ctrl) == a {
+        if r79_slot(&h, ctrl).await == a {
             same += 1;
         }
     }
@@ -6120,12 +6164,12 @@ async fn r79_a_revoked_cap_does_not_lock_the_controller_out() {
     let p1 = r79_caller(&h, 1);
     let r = s76_configure_as_caller(&h, &handler, q, &p1).await;
     assert_eq!(status_code(&r), (STATUS_OK, String::new()));
-    let k1 = r79_slot(&h, ctrl);
-    s76_revoke_and_fire(&h, &hook, r79_hash(&p1));
+    let k1 = r79_slot(&h, ctrl).await;
+    s76_revoke_and_fire(&h, &hook, r79_hash(&p1)).await;
     assert!(r79_marked(&h, k1), "fixture: K1 revoked");
     let r = s76_configure_as_caller(&h, &handler, q, &r79_caller(&h, 2)).await;
     assert_eq!(status_code(&r), (STATUS_OK, String::new()));
-    let k2 = r79_slot(&h, ctrl);
+    let k2 = r79_slot(&h, ctrl).await;
     assert_ne!(k2, k1, "a new cap");
     assert!(!r79_marked(&h, k2), "and it is live");
 }
@@ -6143,7 +6187,7 @@ async fn r79_a_record_minted_under_a_controller_cap_ends_with_it() {
     let p = r79_caller(&h, 1);
     let r = s76_configure_as_caller(&h, &handler, q, &p).await;
     assert_eq!(status_code(&r), (STATUS_OK, String::new()));
-    let k1_token = cap_token_for(&h, ctrl);
+    let k1_token = cap_token_for(&h, ctrl).await;
     let k1 = r79_hash(&k1_token);
     let r = s76_configure_as_caller(&h, &handler, q, &k1_token).await;
     assert_eq!(
@@ -6152,14 +6196,14 @@ async fn r79_a_record_minted_under_a_controller_cap_ends_with_it() {
         "ctrl configures under K1"
     );
     assert_eq!(
-        read_pc(&h).minted_under,
+        read_pc(&h).await.minted_under,
         Some(k1),
         "fixture: the link is K1"
     );
-    let k2 = r79_slot(&h, ctrl);
+    let k2 = r79_slot(&h, ctrl).await;
     assert_ne!(k1, k2);
     assert!(!r79_marked(&h, k1) && !r79_marked(&h, k2), "both live");
-    s76_revoke_and_fire(&h, &hook, r79_hash(&p));
+    s76_revoke_and_fire(&h, &hook, r79_hash(&p)).await;
     assert!(r79_marked(&h, k1), "K1's link is revoked");
     assert!(
         r79_marked(&h, k2),
@@ -6302,7 +6346,8 @@ async fn an_arrival_that_does_not_verify_is_unbound_and_one_that_does_stays() {
         h.qualify(&path_public_cert(&signed)),
     );
     arrival_dispatcher(&h, &handler)
-        .merge_committed(&[(pu.clone(), unsigned), (ps.clone(), signed)]);
+        .merge_committed_async(&[(pu.clone(), unsigned), (ps.clone(), signed)])
+        .await;
     assert_eq!(
         h.location_index.get(&pu),
         None,
@@ -6327,7 +6372,7 @@ async fn an_arrival_that_does_not_verify_is_unbound_and_one_that_does_stays() {
 /// and X refused and unbound, in BOTH orders.
 #[tokio::test]
 async fn two_statements_reading_one_entry_have_one_verdict_in_both_bind_orders() {
-    let run = |r_first: bool| {
+    let run = |r_first: bool| async move {
         let mut h = Harness::new();
         for (n, seed) in [("a", 80), ("hk", 81), ("b", 82), ("k1", 83), ("to", 84)] {
             h.add_peer(n, seed);
@@ -6352,7 +6397,9 @@ async fn two_statements_reading_one_entry_have_one_verdict_in_both_bind_orders()
             vec![xw.clone(), rw.clone()]
         };
         let handler = Arc::new(h.handler());
-        arrival_dispatcher(&h, &handler).merge_committed(&merge);
+        arrival_dispatcher(&h, &handler)
+            .merge_committed_async(&merge)
+            .await;
         (
             h.location_index.get(&rw.0) == Some(r),
             h.cached(&k1) == Some(pub_q),
@@ -6360,12 +6407,12 @@ async fn two_statements_reading_one_entry_have_one_verdict_in_both_bind_orders()
         )
     };
     assert_eq!(
-        run(true),
+        run(true).await,
         (true, true, false),
         "R first: (R bound, the entry for k1 Q's publish, X bound)"
     );
     assert_eq!(
-        run(false),
+        run(false).await,
         (true, true, false),
         "X first — the same verdicts: X is judged again once R moves the entry it read"
     );
@@ -6408,7 +6455,9 @@ async fn item54_on_arrival_a_publish_seeds_before_a_recovery_in_the_same_merge_i
         None,
         "fixture: no entry before the merge"
     );
-    arrival_dispatcher(&h, &handler).merge_committed(&merge);
+    arrival_dispatcher(&h, &handler)
+        .merge_committed_async(&merge)
+        .await;
     assert_eq!(
         h.cached(&handle),
         Some(own),
@@ -6443,7 +6492,7 @@ async fn item55_on_arrival_a_retirement_by_another_quorum_is_unbound_and_revokes
         &["z"],
     );
     let pf = h.qualify(&path_public_cert(&foreign));
-    li.merge_committed(&[(pf.clone(), foreign)]);
+    li.merge_committed_async(&[(pf.clone(), foreign)]).await;
     assert_eq!(h.location_index.get(&pf), None, "Q′'s retirement: unbound");
     assert!(h.cap_live_for(ctrl), "and the cap is untouched");
 
@@ -6452,7 +6501,7 @@ async fn item55_on_arrival_a_retirement_by_another_quorum_is_unbound_and_revokes
         &["k1", "k2"],
     );
     let po = h.qualify(&path_public_cert(&own));
-    li.merge_committed(&[(po.clone(), own)]);
+    li.merge_committed_async(&[(po.clone(), own)]).await;
     assert_eq!(
         h.location_index.get(&po),
         Some(own),
@@ -6467,17 +6516,19 @@ async fn item55_on_arrival_a_retirement_by_another_quorum_is_unbound_and_revokes
 
 impl Harness {
     /// A public agent cert `by` signed, bound and then merged: was it kept?
-    fn agent_cert_by_is_kept(&mut self, by: &str, to: &str) -> (bool, String) {
+    async fn agent_cert_by_is_kept(&mut self, by: &str, to: &str) -> (bool, String) {
         let cert = self.add_identity_cert(by, to, "agent", "public", &[by], None);
         let path = self.qualify(&path_public_cert(&cert));
         let handler = Arc::new(self.handler());
-        arrival_dispatcher(self, &handler).merge_committed(&[(path.clone(), cert)]);
+        arrival_dispatcher(self, &handler)
+            .merge_committed_async(&[(path.clone(), cert)])
+            .await;
         (self.location_index.get(&path) == Some(cert), path)
     }
 
     /// A lifecycle event signed by `sign_with`, bound at `tier`, then merged:
     /// was it kept?
-    fn lifecycle_is_kept(
+    async fn lifecycle_is_kept(
         &mut self,
         att: AttestationData,
         internal: bool,
@@ -6496,7 +6547,9 @@ impl Harness {
         self.attestation_index.insert(hash, att);
         self.sign_with(&hash, sign_with);
         let handler = Arc::new(self.handler());
-        arrival_dispatcher(self, &handler).merge_committed(&[(path.clone(), hash)]);
+        arrival_dispatcher(self, &handler)
+            .merge_committed_async(&[(path.clone(), hash)])
+            .await;
         self.location_index.get(&path) == Some(hash)
     }
 }
@@ -6536,13 +6589,13 @@ async fn s9_2_confines_the_controllers_that_are_not_the_handle() {
     h.identity_hashes.insert("q2".into(), q2);
     h.add_identity_cert("q2", "c", "controller", "internal", &["a2"], None);
     assert!(
-        h.agent_cert_by_is_kept("c", "x1").0,
+        h.agent_cert_by_is_kept("c", "x1").await.0,
         "three-key: the handle's public agent cert is kept, a foreign quorum's internal cert for it notwithstanding"
     );
     let (c, k1) = (h.peer("c"), h.peer("k1"));
     let ho = lifecycle_event(KIND_IDENTITY_ROTATION_HANDOFF, c, k1, cert, None, 0);
     assert!(
-        h.lifecycle_is_kept(ho, false, &["c", "k1"]),
+        h.lifecycle_is_kept(ho, false, &["c", "k1"]).await,
         "three-key: a dual-signed handoff of the handle is kept"
     );
 
@@ -6563,7 +6616,7 @@ async fn s9_2_confines_the_controllers_that_are_not_the_handle() {
     let ctl = h.add_identity_cert("q4", "c4", "controller", "internal", &["a4"], None);
     h.add_identity_cert("c4", "i", "identifier", "internal", &["c4"], None);
     h.trust_quorum(q4);
-    let (kept, path) = h.agent_cert_by_is_kept("c4", "x1");
+    let (kept, path) = h.agent_cert_by_is_kept("c4", "x1").await;
     assert!(
         !kept,
         "four-key: a public agent cert signed by the internal controller is unbound on arrival"
@@ -6577,16 +6630,16 @@ async fn s9_2_confines_the_controllers_that_are_not_the_handle() {
         "four-key, invoked road: the same refusal, and the pair"
     );
     assert!(
-        h.agent_cert_by_is_kept("i", "x2").0,
+        h.agent_cert_by_is_kept("i", "x2").await.0,
         "four-key control: one signed by the identifier is kept, so the refusal above is §9.2's"
     );
     let ret = lifecycle_event(KIND_IDENTITY_RETIREMENT, q4, h.peer("c4"), ctl, None, 0);
     assert!(
-        h.lifecycle_is_kept(ret, true, &["a4"]),
+        h.lifecycle_is_kept(ret, true, &["a4"]).await,
         "fixture: Q4 retires c4's cert"
     );
     assert!(
-        !h.agent_cert_by_is_kept("c4", "x3").0,
+        !h.agent_cert_by_is_kept("c4", "x3").await.0,
         "four-key: a RETIRED internal controller stays confined"
     );
 }
@@ -6834,7 +6887,7 @@ async fn r710_a_controller_cap_ends_no_later_than_its_cert() {
     let mut want = vec![h.peer("ctrl"), h.peer("ctrl_new")];
     want.sort();
     assert_eq!(grantees, want, "fixture: both controllers are minted");
-    let k = cap_token_for(&h, h.peer("ctrl_new"));
+    let k = cap_token_for(&h, h.peer("ctrl_new")).await;
     assert_eq!(
         k.expires_at,
         Some(t),
@@ -6847,7 +6900,7 @@ async fn r710_a_controller_cap_ends_no_later_than_its_cert() {
         "refused after T, past the declared skew"
     );
     assert_eq!(
-        cap_token_for(&h, h.peer("ctrl")).expires_at,
+        cap_token_for(&h, h.peer("ctrl")).await.expires_at,
         None,
         "a cert with no expires_at imposes none"
     );
@@ -6863,7 +6916,10 @@ async fn r710_an_arriving_controller_cert_bounds_its_cap_too() {
     let t = f_now() + 60_000;
     let cert = f_controller_cert(&mut h, q, "ctrl_new", Some(t));
     assert_eq!(process(&h, &handler, cert).await, (STATUS_OK, None));
-    assert_eq!(cap_token_for(&h, h.peer("ctrl_new")).expires_at, Some(t));
+    assert_eq!(
+        cap_token_for(&h, h.peer("ctrl_new")).await.expires_at,
+        Some(t)
+    );
 }
 
 /// ⛔ **§7.10 amended — the bound is the holder's ROAD** (repair set §7.12,
@@ -6949,7 +7005,7 @@ async fn r710_a_renewal_created_here_mints_the_new_cap() {
     let cert = f_controller_cert(&mut h, q, "ctrl_new", Some(t));
     let handler = h.handler();
     let _ = configure_grantees(&h, &handler, q).await;
-    let k = cap_token_for(&h, h.peer("ctrl_new"));
+    let k = cap_token_for(&h, h.peer("ctrl_new")).await;
     assert_eq!(k.expires_at, Some(t), "fixture: K ends at T");
 
     let predecessor = h.attestation_index.get(&cert).unwrap();
@@ -6976,7 +7032,7 @@ async fn r710_a_renewal_created_here_mints_the_new_cap() {
     let r = handler.handle(&ctx).await.expect("handle ok");
     assert_eq!(status_code(&r), (STATUS_OK, String::new()), "the renewal");
 
-    let k2 = cap_token_for(&h, h.peer("ctrl_new"));
+    let k2 = cap_token_for(&h, h.peer("ctrl_new")).await;
     assert_ne!(
         r79_hash(&k2),
         r79_hash(&k),
@@ -7001,7 +7057,7 @@ async fn r711_a_recovery_ends_the_superseded_keys_cap_and_mints_the_new_keys() {
     let (ctrl, ctrl_new) = (h.peer("ctrl"), h.peer("ctrl_new"));
     let handler = h.handler();
     assert_eq!(configure_grantees(&h, &handler, q).await, vec![ctrl]);
-    let k_c = r79_slot(&h, ctrl);
+    let k_c = r79_slot(&h, ctrl).await;
 
     let foreign = h.bind_signed(
         lifecycle_event(
@@ -7088,12 +7144,12 @@ async fn r712_a_handoff_arriving_by_sync_moves_the_controller_cap() {
     let (ctrl, ctrl_new) = (h.peer("ctrl"), h.peer("ctrl_new"));
     let handler = Arc::new(h.handler());
     assert_eq!(configure_grantees(&h, &handler, q).await, vec![ctrl]);
-    let k_c = r79_slot(&h, ctrl);
+    let k_c = r79_slot(&h, ctrl).await;
     let li = arrival_dispatcher(&h, &handler);
 
     let ho = g_handoff(&mut h, "ctrl", "ctrl_new", cert);
     let p = h.qualify(&path_public_cert(&ho));
-    li.merge_committed(&[(p.clone(), ho)]);
+    li.merge_committed_async(&[(p.clone(), ho)]).await;
     assert_eq!(h.location_index.get(&p), Some(ho), "fixture: H is kept");
     assert!(h.cap_live_for(ctrl_new), "the new key is minted the cap");
     assert!(r79_marked(&h, k_c), "the old key's cap is marked");
@@ -7108,7 +7164,7 @@ async fn r712_a_handoff_created_locally_moves_the_controller_cap() {
     let (ctrl, ctrl_new) = (h.peer("ctrl"), h.peer("ctrl_new"));
     let handler = h.handler();
     assert_eq!(configure_grantees(&h, &handler, q).await, vec![ctrl]);
-    let k_c = r79_slot(&h, ctrl);
+    let k_c = r79_slot(&h, ctrl).await;
 
     let ho = lifecycle_event(
         KIND_IDENTITY_ROTATION_HANDOFF,
@@ -7195,13 +7251,13 @@ async fn r712_a_handoff_under_another_quorum_mints_and_marks_nothing() {
     let (ctrl, ctrl_new) = (h.peer("ctrl"), h.peer("ctrl_new"));
     let handler = Arc::new(h.handler());
     assert_eq!(configure_grantees(&h, &handler, q).await, vec![ctrl]);
-    let k_c = r79_slot(&h, ctrl);
+    let k_c = r79_slot(&h, ctrl).await;
     h.identity_hashes.insert("q2".into(), q2);
     let theirs = h.add_identity_cert("q2", "ctrl", "controller", "public", &["z"], None);
     let li = arrival_dispatcher(&h, &handler);
     let ho = g_handoff(&mut h, "ctrl", "ctrl_new", theirs);
     let p = h.qualify(&path_public_cert(&ho));
-    li.merge_committed(&[(p.clone(), ho)]);
+    li.merge_committed_async(&[(p.clone(), ho)]).await;
     assert_eq!(h.location_index.get(&p), Some(ho), "fixture: H is kept");
     assert!(!h.cap_live_for(ctrl_new), "no cap is minted");
     assert!(!r79_marked(&h, k_c), "none is marked");
@@ -7225,7 +7281,7 @@ async fn r712_a_recovery_after_a_handoff_ends_the_new_keys_cap() {
         h.cap_live_for(ctrl_new),
         "fixture: the handoff moved the cap"
     );
-    let k_new = r79_slot(&h, ctrl_new);
+    let k_new = r79_slot(&h, ctrl_new).await;
 
     let r = h.bind_signed(
         lifecycle_event(KIND_IDENTITY_ROTATION_RECOVERY, q, rec, cert, Some(ctrl), 0),
@@ -7256,7 +7312,7 @@ async fn r712_a_key_holding_by_a_second_cert_keeps_its_cap_across_a_handoff() {
     h.sign_with(&second, &["k1", "k2"]);
     let handler = h.handler();
     assert_eq!(configure_grantees(&h, &handler, q).await, vec![ctrl]);
-    let k_c = r79_slot(&h, ctrl);
+    let k_c = r79_slot(&h, ctrl).await;
     let ho = g_handoff(&mut h, "ctrl", "ctrl_new", cert);
     assert_eq!(process(&h, &handler, ho).await, (STATUS_OK, None), "H");
     assert!(h.cap_live_for(ctrl_new), "fixture: the new key is minted");
@@ -7279,7 +7335,10 @@ async fn r712_a_handoffs_cap_ends_no_later_than_the_cert_it_rotated() {
     let _ = configure_grantees(&h, &handler, q).await;
     let ho = g_handoff(&mut h, "k_old", "ctrl_new", c);
     assert_eq!(process(&h, &handler, ho).await, (STATUS_OK, None), "H");
-    assert_eq!(cap_token_for(&h, h.peer("ctrl_new")).expires_at, Some(t));
+    assert_eq!(
+        cap_token_for(&h, h.peer("ctrl_new")).await.expires_at,
+        Some(t)
+    );
 }
 
 /// ⛔ **A REVOCATION of C reaches the key handed off from it** (§7.11 rule 2
@@ -7295,7 +7354,7 @@ async fn r712_a_revocation_or_retirement_of_c_ends_the_handed_off_keys_cap() {
         let _ = configure_grantees(&h, &handler, q).await;
         let ho = g_handoff(&mut h, "ctrl", "ctrl_new", cert);
         assert_eq!(process(&h, &handler, ho).await, (STATUS_OK, None), "H");
-        let k_new = r79_slot(&h, ctrl_new);
+        let k_new = r79_slot(&h, ctrl_new).await;
         if retire {
             let r = h.bind_signed(
                 lifecycle_event(KIND_IDENTITY_RETIREMENT, q, h.peer("ctrl"), cert, None, 0),
@@ -7565,7 +7624,7 @@ async fn r714_a_revocation_arriving_by_sync_ends_the_controller_cap() {
     let ctrl = h.peer("ctrl");
     let handler = Arc::new(h.handler());
     assert_eq!(configure_grantees(&h, &handler, q).await, vec![ctrl]);
-    let k_c = r79_slot(&h, ctrl);
+    let k_c = r79_slot(&h, ctrl).await;
     let li = arrival_dispatcher(&h, &handler);
 
     let weak = h.bind_signed(
@@ -7576,14 +7635,16 @@ async fn r714_a_revocation_arriving_by_sync_ends_the_controller_cap() {
         },
         &["k1"],
     );
-    li.merge_committed(&[(h.qualify(&path_public_cert(&weak)), weak)]);
+    li.merge_committed_async(&[(h.qualify(&path_public_cert(&weak)), weak)])
+        .await;
     assert!(
         h.cap_live_for(ctrl),
         "control: an unverified revocation ends nothing"
     );
 
     let rev = h.bind_signed(h_revocation(q, cert), &["k1", "k2"]);
-    li.merge_committed(&[(h.qualify(&path_public_cert(&rev)), rev)]);
+    li.merge_committed_async(&[(h.qualify(&path_public_cert(&rev)), rev)])
+        .await;
     assert!(r79_marked(&h, k_c), "K_C is marked");
     assert!(!h.cap_live_for(ctrl));
 }
@@ -7944,7 +8005,7 @@ async fn step4_the_link_cascade_that_cannot_list_its_index_halts_the_marker_writ
         let p1 = r79_caller(&h, 1);
         let r = s76_configure_as_caller(&h, &handler, q, &p1).await;
         assert_eq!(status_code(&r), (STATUS_OK, String::new()), "P1 configures");
-        let k1 = r79_slot(&h, h.peer("ctrl"));
+        let k1 = r79_slot(&h, h.peer("ctrl")).await;
         if armed {
             flaky.arm(h.qualify("system/identity/granted-controller-caps/"));
         }

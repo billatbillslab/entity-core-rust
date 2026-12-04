@@ -5,7 +5,8 @@
 //! the §2.2.1 fail-closed admission gate, and cohort-stable byte-equal
 //! content-hash fixtures (the cross-impl convergence pins).
 
-// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+// Rows plant and read fixtures through the index's synchronous primitives
+// (`LocationIndex::{get, set, list, ...}`), which step 5 keeps.
 #![allow(clippy::disallowed_methods)]
 
 use entity_ecf::{text, Value};
@@ -400,14 +401,12 @@ mod handler_tests {
         // prefix, and decode back to the observed peers.
         let entries = li.list(&candidate_prefix(PEER, "mock"));
         assert_eq!(entries.len(), 2, "both candidates in the tree");
-        let mut peers: Vec<Option<String>> = entries
-            .iter()
-            .map(|e| {
-                let h = li.get(&e.path).unwrap();
-                let ent = cs.get(&h).unwrap();
-                CandidateData::from_entity(&ent).unwrap().peer_id
-            })
-            .collect();
+        let mut peers: Vec<Option<String>> = Vec::new();
+        for e in &entries {
+            let h = li.get(&e.path).unwrap();
+            let ent = cs.load(&h).await.unwrap().unwrap();
+            peers.push(CandidateData::from_entity(&ent).unwrap().peer_id);
+        }
         peers.sort();
         assert_eq!(peers, vec![None, Some("z6MkPeerA".to_string())]);
     }
@@ -481,7 +480,11 @@ mod handler_tests {
         handler.handle(&scan_ctx("mock")).await.unwrap();
         let entries = li.list(&candidate_prefix(PEER, "mock"));
         assert_eq!(entries.len(), 1);
-        let bound = cs.get(&li.get(&entries[0].path).unwrap()).unwrap();
+        let bound = cs
+            .load(&li.get(&entries[0].path).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             CandidateData::from_entity(&bound).unwrap().endpoint_hint,
             text("moved")

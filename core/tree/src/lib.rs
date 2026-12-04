@@ -2989,8 +2989,9 @@ impl TreeError {
 
 #[cfg(test)]
 mod tests {
-    // Rows build fixtures with the synchronous writes until step 5 deletes
-    // them (PLAN-2026-11-18-a step 4); the step-4 rows drive the awaited ones.
+    // Rows write and read through the toolkit's awaited forms; some still read
+    // or bind the index directly with its synchronous storage primitives
+    // (`get`, `set`, …), which step 5 keeps.
     #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_capability::ResourceTarget;
@@ -3147,81 +3148,98 @@ mod tests {
     // Direct API tests (existing)
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn test_put_get() {
+    #[tokio::test]
+    async fn test_put_get() {
         let tree = make_tree();
         let entity = make_entity("test/type", "hello");
-        let hash = tree.put(&qp("test/path"), entity.clone()).unwrap();
-        let got = tree.get(&qp("test/path")).unwrap();
+        let hash = tree
+            .put_async(&qp("test/path"), entity.clone())
+            .await
+            .unwrap()
+            .0;
+        let got = tree.load(&qp("test/path")).await.unwrap().unwrap();
         assert_eq!(got.content_hash, entity.content_hash);
         assert_eq!(got.content_hash, hash);
     }
 
-    #[test]
-    fn test_get_missing() {
+    #[tokio::test]
+    async fn test_get_missing() {
         let tree = make_tree();
-        assert!(tree.get(&qp("nonexistent")).is_none());
+        assert!(tree.load(&qp("nonexistent")).await.unwrap().is_none());
     }
 
-    #[test]
-    fn test_get_by_hash() {
+    #[tokio::test]
+    async fn test_get_by_hash() {
         let tree = make_tree();
         let entity = make_entity("test/type", "hello");
-        let hash = tree.put(&qp("test/path"), entity).unwrap();
-        assert!(tree.get_by_hash(&hash).is_some());
-        assert!(tree.get_by_hash(&Hash::zero()).is_none());
+        let hash = tree.put_async(&qp("test/path"), entity).await.unwrap().0;
+        assert!(tree.load_by_hash(&hash).await.unwrap().is_some());
+        assert!(tree.load_by_hash(&Hash::zero()).await.unwrap().is_none());
     }
 
-    #[test]
-    fn test_has() {
+    #[tokio::test]
+    async fn test_has() {
         let tree = make_tree();
-        assert!(!tree.has(&qp("test/path")));
-        tree.put(&qp("test/path"), make_entity("test", "data"))
+        assert!(!tree.location_index.probe(&qp("test/path")).await.unwrap());
+        tree.put_async(&qp("test/path"), make_entity("test", "data"))
+            .await
             .unwrap();
-        assert!(tree.has(&qp("test/path")));
+        assert!(tree.location_index.probe(&qp("test/path")).await.unwrap());
     }
 
-    #[test]
-    fn test_remove() {
+    #[tokio::test]
+    async fn test_remove() {
         let tree = make_tree();
         let entity = make_entity("test/type", "hello");
-        tree.put(&qp("test/path"), entity.clone()).unwrap();
-        let removed = tree.remove(&qp("test/path"));
+        tree.put_async(&qp("test/path"), entity.clone())
+            .await
+            .unwrap();
+        let (removed, _) = tree.remove_async(&qp("test/path")).await.unwrap();
         assert!(removed.is_some());
-        assert_eq!(removed.unwrap().content_hash, entity.content_hash);
-        assert!(!tree.has(&qp("test/path")));
+        assert_eq!(removed.unwrap(), entity.content_hash);
+        assert!(!tree.location_index.probe(&qp("test/path")).await.unwrap());
     }
 
-    #[test]
-    fn test_remove_missing() {
+    #[tokio::test]
+    async fn test_remove_missing() {
         let tree = make_tree();
-        assert!(tree.remove(&qp("nonexistent")).is_none());
+        assert!(tree
+            .remove_async(&qp("nonexistent"))
+            .await
+            .unwrap()
+            .0
+            .is_none());
     }
 
-    #[test]
-    fn test_list() {
+    #[tokio::test]
+    async fn test_list() {
         let tree = make_tree();
-        tree.put(&qp("system/handler/a"), make_entity("test", "a"))
+        tree.put_async(&qp("system/handler/a"), make_entity("test", "a"))
+            .await
             .unwrap();
-        tree.put(&qp("system/handler/b"), make_entity("test", "b"))
+        tree.put_async(&qp("system/handler/b"), make_entity("test", "b"))
+            .await
             .unwrap();
-        tree.put(&qp("system/tree"), make_entity("test", "c"))
+        tree.put_async(&qp("system/tree"), make_entity("test", "c"))
+            .await
             .unwrap();
 
-        let entries = tree.list(&qp("system/handler/"));
+        let entries = entity_store::scan_all(tree.location_index.as_ref(), &qp("system/handler/"))
+            .await
+            .unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].path, qp("system/handler/a"));
         assert_eq!(entries[1].path, qp("system/handler/b"));
     }
 
-    #[test]
-    fn test_put_overwrite() {
+    #[tokio::test]
+    async fn test_put_overwrite() {
         let tree = make_tree();
         let e1 = make_entity("test", "first");
         let e2 = make_entity("test", "second");
-        tree.put(&qp("path"), e1).unwrap();
-        tree.put(&qp("path"), e2.clone()).unwrap();
-        let got = tree.get(&qp("path")).unwrap();
+        tree.put_async(&qp("path"), e1).await.unwrap();
+        tree.put_async(&qp("path"), e2.clone()).await.unwrap();
+        let got = tree.load(&qp("path")).await.unwrap().unwrap();
         assert_eq!(got.content_hash, e2.content_hash);
     }
 
@@ -3240,15 +3258,18 @@ mod tests {
     // Listing tests
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn test_listing_basic() {
+    #[tokio::test]
+    async fn test_listing_basic() {
         let tree = make_tree();
-        tree.put(&qp("local/files/a.txt"), make_entity("test", "a"))
+        tree.put_async(&qp("local/files/a.txt"), make_entity("test", "a"))
+            .await
             .unwrap();
-        tree.put(&qp("local/files/b.txt"), make_entity("test", "b"))
+        tree.put_async(&qp("local/files/b.txt"), make_entity("test", "b"))
+            .await
             .unwrap();
 
-        let result = tree.handle_listing(&qp("local/files/")).unwrap();
+        let ctx = make_handler_context("get", None, Some(vec![qp("local/files/")]));
+        let result = tree.handle(&ctx).await.unwrap();
         assert_eq!(result.status, 200);
         assert_eq!(result.result.entity_type, entity_types::TYPE_TREE_LISTING);
 
@@ -3258,16 +3279,21 @@ mod tests {
         assert_eq!(i128::from(count), 2);
     }
 
-    #[test]
-    fn test_listing_groups_children() {
+    #[tokio::test]
+    async fn test_listing_groups_children() {
         let tree = make_tree();
-        tree.put(&qp("dir/a"), make_entity("test", "a")).unwrap();
-        tree.put(&qp("dir/sub/b"), make_entity("test", "b"))
+        tree.put_async(&qp("dir/a"), make_entity("test", "a"))
+            .await
             .unwrap();
-        tree.put(&qp("dir/sub/c"), make_entity("test", "c"))
+        tree.put_async(&qp("dir/sub/b"), make_entity("test", "b"))
+            .await
+            .unwrap();
+        tree.put_async(&qp("dir/sub/c"), make_entity("test", "c"))
+            .await
             .unwrap();
 
-        let result = tree.handle_listing(&qp("dir/")).unwrap();
+        let ctx = make_handler_context("get", None, Some(vec![qp("dir/")]));
+        let result = tree.handle(&ctx).await.unwrap();
         let val = decode_cbor(&result.result.data);
         let map = val.as_map().unwrap();
 
@@ -3287,10 +3313,11 @@ mod tests {
         assert_eq!(sub_children.as_bool(), Some(true));
     }
 
-    #[test]
-    fn test_listing_empty_prefix() {
+    #[tokio::test]
+    async fn test_listing_empty_prefix() {
         let tree = make_tree();
-        let result = tree.handle_listing(&qp("nonexistent/")).unwrap();
+        let ctx = make_handler_context("get", None, Some(vec![qp("nonexistent/")]));
+        let result = tree.handle(&ctx).await.unwrap();
         let val = decode_cbor(&result.result.data);
         let map = val.as_map().unwrap();
         let count = cbor_map_get(map, "count").as_integer().unwrap();
@@ -3305,7 +3332,9 @@ mod tests {
     async fn test_handler_get_entity() {
         let tree = make_tree();
         let entity = make_entity("test/type", "hello");
-        tree.put(&qp("docs/readme"), entity.clone()).unwrap();
+        tree.put_async(&qp("docs/readme"), entity.clone())
+            .await
+            .unwrap();
 
         let ctx = make_handler_context("get", None, Some(vec![qp("docs/readme")]));
         let result = tree.handle(&ctx).await.unwrap();
@@ -3324,7 +3353,9 @@ mod tests {
     #[tokio::test]
     async fn test_handler_get_listing() {
         let tree = make_tree();
-        tree.put(&qp("docs/a"), make_entity("test", "a")).unwrap();
+        tree.put_async(&qp("docs/a"), make_entity("test", "a"))
+            .await
+            .unwrap();
         let ctx = make_handler_context("get", None, Some(vec![qp("docs/")]));
         let result = tree.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_OK);
@@ -3433,7 +3464,10 @@ mod tests {
                  py bind unbindable here, and the subtree stops replicating at the seam"
             );
             assert!(
-                tree.get(&qp(&format!("docs/a{probe}b"))).is_some(),
+                tree.load(&qp(&format!("docs/a{probe}b")))
+                    .await
+                    .unwrap()
+                    .is_some(),
                 "{what}: the binding landed — `200` with nothing bound is the quiet \
                  version of the same refusal"
             );
@@ -3512,7 +3546,7 @@ mod tests {
             let r = tree.handle(&ctx).await.unwrap();
             assert_eq!(r.status, STATUS_OK, "{label}: no write rule, so 200");
             assert_eq!(
-                tree.get(&slot).map(|b| b.content_hash),
+                tree.load(&slot).await.unwrap().map(|b| b.content_hash),
                 Some(e.content_hash),
                 "{label}: lands as given — nothing is relocated, nothing is permanent"
             );
@@ -3643,11 +3677,14 @@ mod tests {
             cbor_map_get(err.as_map().unwrap(), "code").as_text(),
             Some("invalid_params")
         );
-        assert!(!tree.has(&path), "a refused config binds nothing");
+        assert!(
+            !tree.location_index.probe(&path).await.unwrap(),
+            "a refused config binds nothing"
+        );
 
         let ctx = make_handler_context("put", Some(put("project/")), Some(vec![path.clone()]));
         assert_eq!(tree.handle(&ctx).await.unwrap().status, STATUS_OK);
-        assert!(tree.has(&path));
+        assert!(tree.location_index.probe(&path).await.unwrap());
     }
 
     #[tokio::test]
@@ -3682,7 +3719,7 @@ mod tests {
         );
 
         // Verify entity was stored
-        let stored = tree.get(&qp("docs/readme")).unwrap();
+        let stored = tree.load(&qp("docs/readme")).await.unwrap().unwrap();
         assert_eq!(stored.content_hash, inner.content_hash);
 
         // Verify response contains content_hash
@@ -3696,7 +3733,8 @@ mod tests {
     #[tokio::test]
     async fn test_handler_put_remove_binding() {
         let tree = make_tree();
-        tree.put(&qp("docs/readme"), make_entity("test", "data"))
+        tree.put_async(&qp("docs/readme"), make_entity("test", "data"))
+            .await
             .unwrap();
 
         // Put with null entity → remove
@@ -3712,7 +3750,7 @@ mod tests {
         assert_eq!(cbor_map_get(map, "removed").as_bool(), Some(true));
 
         // Verify binding is gone
-        assert!(!tree.has(&qp("docs/readme")));
+        assert!(!tree.location_index.probe(&qp("docs/readme")).await.unwrap());
     }
 
     #[tokio::test]
@@ -3809,7 +3847,7 @@ mod tests {
     async fn test_handler_put_cas_match_succeeds() {
         let tree = make_tree();
         let e1 = make_entity("test", "v1");
-        let h1 = tree.put(&qp("cas/path"), e1.clone()).unwrap();
+        let h1 = tree.put_async(&qp("cas/path"), e1.clone()).await.unwrap().0;
 
         let e2 = make_entity("test", "v2");
         let params = put_params_with_expected(Some(&e2), Some(h1));
@@ -3817,7 +3855,11 @@ mod tests {
         let result = tree.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_OK);
         assert_eq!(
-            tree.get(&qp("cas/path")).unwrap().content_hash,
+            tree.load(&qp("cas/path"))
+                .await
+                .unwrap()
+                .unwrap()
+                .content_hash,
             e2.content_hash
         );
     }
@@ -3867,7 +3909,7 @@ mod tests {
                 Some("invalid_request"),
                 "a non-decoding entity is the generic structurally-invalid case"
             );
-            assert!(!tree.has(&qp("bad/decode")));
+            assert!(!tree.location_index.probe(&qp("bad/decode")).await.unwrap());
         }
 
         // Row 2 — the entity is well-formed and its content hash addresses
@@ -3903,7 +3945,7 @@ mod tests {
             let val = decode_cbor(&result.result.data);
             let map = val.as_map().unwrap();
             assert_eq!(cbor_map_get(map, "code").as_text(), Some("hash_mismatch"));
-            assert!(!tree.has(&qp("bad/hash")));
+            assert!(!tree.location_index.probe(&qp("bad/hash")).await.unwrap());
         }
 
         // Row 3 — the CAS race. Same token, different status, different
@@ -3912,7 +3954,8 @@ mod tests {
         // the pair is visible as a pair.
         {
             let tree = make_tree();
-            tree.put(&qp("cas/pair"), make_entity("test", "v1"))
+            tree.put_async(&qp("cas/pair"), make_entity("test", "v1"))
+                .await
                 .unwrap();
             let wrong = Hash::compute("test", &entity_ecf::to_ecf(&entity_ecf::text("stale")));
             let params = put_params_with_expected(Some(&make_entity("test", "v2")), Some(wrong));
@@ -3933,7 +3976,8 @@ mod tests {
         // ordering, so this is the one that pins it.
         {
             let tree = make_tree();
-            tree.put(&qp("cas/tampered"), make_entity("test", "v1"))
+            tree.put_async(&qp("cas/tampered"), make_entity("test", "v1"))
+                .await
                 .unwrap();
             let e = make_entity("test", "v2");
             let wrong = Hash::compute("test", &entity_ecf::to_ecf(&entity_ecf::text("other")));
@@ -4158,10 +4202,16 @@ mod tests {
                     Some("invalid_request"),
                     "clause `{label}` is the structural row"
                 );
-                assert!(!tree.has(&qp("p/x")), "clause `{label}` stored something");
+                assert!(
+                    !tree.location_index.probe(&qp("p/x")).await.unwrap(),
+                    "clause `{label}` stored something"
+                );
             } else {
                 assert_eq!(result.status, STATUS_OK, "row `{label}` must be admitted");
-                assert!(tree.has(&qp("p/x")), "row `{label}` must bind");
+                assert!(
+                    tree.location_index.probe(&qp("p/x")).await.unwrap(),
+                    "row `{label}` must bind"
+                );
             }
         }
 
@@ -4252,7 +4302,7 @@ mod tests {
                 "{label}: a well-formed hash we cannot verify is §4.7 row 5, \
                  not the structural row"
             );
-            assert!(!tree.has(&qp("fmt/x")));
+            assert!(!tree.location_index.probe(&qp("fmt/x")).await.unwrap());
         }
     }
 
@@ -4303,7 +4353,7 @@ mod tests {
             "a submission that is both malformed and mis-hashed is the STRUCTURAL row; \
              answering hash_mismatch means the ladder is running backwards"
         );
-        assert!(!tree.has(&qp("both/faults")));
+        assert!(!tree.location_index.probe(&qp("both/faults")).await.unwrap());
     }
 
     /// The containment that makes the `put` validate branch's non-mismatch arm
@@ -4333,7 +4383,7 @@ mod tests {
     async fn test_handler_put_cas_mismatch_returns_409() {
         let tree = make_tree();
         let e1 = make_entity("test", "v1");
-        tree.put(&qp("cas/path"), e1).unwrap();
+        tree.put_async(&qp("cas/path"), e1).await.unwrap();
 
         let wrong = Hash::compute("test", &entity_ecf::to_ecf(&entity_ecf::text("wrong")));
         let e2 = make_entity("test", "v2");
@@ -4358,7 +4408,7 @@ mod tests {
         let val = decode_cbor(&result.result.data);
         let map = val.as_map().unwrap();
         assert_eq!(cbor_map_get(map, "code").as_text(), Some("hash_mismatch"));
-        assert!(!tree.has(&qp("cas/missing")));
+        assert!(!tree.location_index.probe(&qp("cas/missing")).await.unwrap());
     }
 
     #[tokio::test]
@@ -4366,7 +4416,7 @@ mod tests {
         // Backward compat: no expected_hash → unconditional put.
         let tree = make_tree();
         let e1 = make_entity("test", "v1");
-        tree.put(&qp("cas/path"), e1).unwrap();
+        tree.put_async(&qp("cas/path"), e1).await.unwrap();
 
         let e2 = make_entity("test", "v2");
         let params = put_params_with_expected(Some(&e2), None);
@@ -4374,7 +4424,11 @@ mod tests {
         let result = tree.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_OK);
         assert_eq!(
-            tree.get(&qp("cas/path")).unwrap().content_hash,
+            tree.load(&qp("cas/path"))
+                .await
+                .unwrap()
+                .unwrap()
+                .content_hash,
             e2.content_hash
         );
     }
@@ -4383,20 +4437,20 @@ mod tests {
     async fn test_handler_put_cas_remove_match_succeeds() {
         let tree = make_tree();
         let e1 = make_entity("test", "v1");
-        let h1 = tree.put(&qp("cas/path"), e1).unwrap();
+        let h1 = tree.put_async(&qp("cas/path"), e1).await.unwrap().0;
 
         let params = put_params_with_expected(None, Some(h1));
         let ctx = make_handler_context("put", Some(params), Some(vec![qp("cas/path")]));
         let result = tree.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_OK);
-        assert!(!tree.has(&qp("cas/path")));
+        assert!(!tree.location_index.probe(&qp("cas/path")).await.unwrap());
     }
 
     #[tokio::test]
     async fn test_handler_put_cas_remove_mismatch_returns_409() {
         let tree = make_tree();
         let e1 = make_entity("test", "v1");
-        tree.put(&qp("cas/path"), e1).unwrap();
+        tree.put_async(&qp("cas/path"), e1).await.unwrap();
 
         let wrong = Hash::compute("test", &entity_ecf::to_ecf(&entity_ecf::text("wrong")));
         let params = put_params_with_expected(None, Some(wrong));
@@ -4404,7 +4458,7 @@ mod tests {
         let result = tree.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_CONFLICT);
         // Binding still present
-        assert!(tree.has(&qp("cas/path")));
+        assert!(tree.location_index.probe(&qp("cas/path")).await.unwrap());
     }
 
     #[tokio::test]
@@ -4418,7 +4472,11 @@ mod tests {
         let result = tree.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_OK);
         assert_eq!(
-            tree.get(&qp("cas/fresh")).unwrap().content_hash,
+            tree.load(&qp("cas/fresh"))
+                .await
+                .unwrap()
+                .unwrap()
+                .content_hash,
             e.content_hash
         );
     }
@@ -4429,7 +4487,11 @@ mod tests {
         // hash_mismatch (the create precondition is "path is unbound").
         let tree = make_tree();
         let e1 = make_entity("test", "first");
-        let h1 = tree.put(&qp("cas/taken"), e1.clone()).unwrap();
+        let h1 = tree
+            .put_async(&qp("cas/taken"), e1.clone())
+            .await
+            .unwrap()
+            .0;
 
         let e2 = make_entity("test", "second");
         let params = put_params_with_expected(Some(&e2), Some(Hash::zero()));
@@ -4440,7 +4502,14 @@ mod tests {
         let map = val.as_map().unwrap();
         assert_eq!(cbor_map_get(map, "code").as_text(), Some("hash_mismatch"));
         // Binding unchanged.
-        assert_eq!(tree.get(&qp("cas/taken")).unwrap().content_hash, h1);
+        assert_eq!(
+            tree.load(&qp("cas/taken"))
+                .await
+                .unwrap()
+                .unwrap()
+                .content_hash,
+            h1
+        );
     }
 
     #[tokio::test]
@@ -4459,7 +4528,7 @@ mod tests {
             cbor_map_get(val.as_map().unwrap(), "code").as_text(),
             Some("not_found")
         );
-        assert!(!tree.has(&qp("cas/never")));
+        assert!(!tree.location_index.probe(&qp("cas/never")).await.unwrap());
     }
 
     /// D §4 *"The path check first"*: a removal by a caller that may not
@@ -4475,7 +4544,7 @@ mod tests {
         let peer = test_peer_id();
         let bound = qp("locked/bound");
         let e = Entity::new("test/x", entity_ecf::to_ecf(&entity_ecf::text("v"))).unwrap();
-        tree.put(&bound, e.clone()).unwrap();
+        tree.put_async(&bound, e.clone()).await.unwrap();
         let cap = CapabilityToken {
             minted_under: None,
             grants: vec![GrantEntry {
@@ -4507,7 +4576,10 @@ mod tests {
                 );
             }
         }
-        assert_eq!(tree.get(&bound).unwrap().content_hash, e.content_hash);
+        assert_eq!(
+            tree.load(&bound).await.unwrap().unwrap().content_hash,
+            e.content_hash
+        );
     }
 
     #[tokio::test]
@@ -4516,14 +4588,14 @@ mod tests {
         // → 409 (you expected absent but the path has a binding).
         let tree = make_tree();
         let e1 = make_entity("test", "v1");
-        tree.put(&qp("cas/exists"), e1).unwrap();
+        tree.put_async(&qp("cas/exists"), e1).await.unwrap();
 
         let params = put_params_with_expected(None, Some(Hash::zero()));
         let ctx = make_handler_context("put", Some(params), Some(vec![qp("cas/exists")]));
         let result = tree.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_CONFLICT);
         // Binding still present.
-        assert!(tree.has(&qp("cas/exists")));
+        assert!(tree.location_index.probe(&qp("cas/exists")).await.unwrap());
     }
 
     // -----------------------------------------------------------------------
@@ -4541,7 +4613,8 @@ mod tests {
         tree.location_index
             .set(&format!("/{pid}/system/tree/root/{pid}/project"), fake_root);
         // Also seed real bindings — the fast path should still win.
-        tree.put(&format!("/{}/project/a", pid), make_entity("t", "a"))
+        tree.put_async(&format!("/{}/project/a", pid), make_entity("t", "a"))
+            .await
             .unwrap();
 
         let ctx = make_handler_context("snapshot", None, Some(vec![format!("/{}/project/", pid)]));
@@ -4579,9 +4652,10 @@ mod tests {
         let tree = make_tree();
         let e1 = make_entity("test", "alpha");
         let e2 = make_entity("test", "beta");
-        tree.put(&qp("docs/a"), e1.clone()).unwrap();
-        tree.put(&qp("docs/b"), e2.clone()).unwrap();
-        tree.put(&qp("other/c"), make_entity("test", "gamma"))
+        tree.put_async(&qp("docs/a"), e1.clone()).await.unwrap();
+        tree.put_async(&qp("docs/b"), e2.clone()).await.unwrap();
+        tree.put_async(&qp("other/c"), make_entity("test", "gamma"))
+            .await
             .unwrap();
 
         let ctx = make_handler_context("snapshot", None, Some(vec![qp("docs/")]));
@@ -4878,7 +4952,9 @@ mod tests {
         };
 
         let tree = make_tree();
-        tree.put(&qp("app/a"), make_entity("t", "a")).unwrap();
+        tree.put_async(&qp("app/a"), make_entity("t", "a"))
+            .await
+            .unwrap();
 
         let absent = tree
             .handle(&external_ctx("get", None, None, wide()))
@@ -4971,9 +5047,11 @@ mod tests {
     async fn a_listing_omits_a_child_the_callers_grant_excludes() {
         let tree = make_tree();
         let peer = test_peer_id();
-        tree.put(&qp("app/public"), make_entity("t", "public"))
+        tree.put_async(&qp("app/public"), make_entity("t", "public"))
+            .await
             .unwrap();
-        tree.put(&qp("app/secret"), make_entity("t", "secret"))
+        tree.put_async(&qp("app/secret"), make_entity("t", "secret"))
+            .await
             .unwrap();
         let cap = prefix_cap_excluding_secret(&peer);
 
@@ -5045,9 +5123,12 @@ mod tests {
     async fn a_serve_bound_narrower_than_the_caller_refuses_the_path_the_caller_covers() {
         let tree = make_tree();
         let peer = test_peer_id();
-        tree.put(&qp("app/public"), make_entity("t", "public"))
+        tree.put_async(&qp("app/public"), make_entity("t", "public"))
+            .await
             .unwrap();
-        tree.put(&qp("other/doc"), make_entity("t", "doc")).unwrap();
+        tree.put_async(&qp("other/doc"), make_entity("t", "doc"))
+            .await
+            .unwrap();
 
         // A caller granted everything under this peer — the principal half
         // passes on both paths below.
@@ -5136,9 +5217,11 @@ mod tests {
     async fn an_extract_omits_a_binding_the_callers_grant_excludes() {
         let tree = make_tree();
         let peer = test_peer_id();
-        tree.put(&qp("app/public"), make_entity("t", "public"))
+        tree.put_async(&qp("app/public"), make_entity("t", "public"))
+            .await
             .unwrap();
-        tree.put(&qp("app/secret"), make_entity("t", "secret"))
+        tree.put_async(&qp("app/secret"), make_entity("t", "secret"))
+            .await
             .unwrap();
         let cap = prefix_cap_excluding_secret(&peer);
 
@@ -5218,9 +5301,11 @@ mod tests {
     async fn a_snapshot_root_omits_a_binding_the_callers_grant_excludes() {
         let tree = make_tree();
         let peer = test_peer_id();
-        tree.put(&qp("app/public"), make_entity("t", "public"))
+        tree.put_async(&qp("app/public"), make_entity("t", "public"))
+            .await
             .unwrap();
-        tree.put(&qp("app/secret"), make_entity("t", "secret"))
+        tree.put_async(&qp("app/secret"), make_entity("t", "secret"))
+            .await
             .unwrap();
         let cap = prefix_cap_excluding_secret(&peer);
 
@@ -5291,9 +5376,11 @@ mod tests {
     async fn snapshot_under_a_scoped_cap_does_not_take_the_tracked_root_fast_path() {
         let tree = make_tree();
         let peer = test_peer_id();
-        tree.put(&qp("app/public"), make_entity("t", "public"))
+        tree.put_async(&qp("app/public"), make_entity("t", "public"))
+            .await
             .unwrap();
-        tree.put(&qp("app/secret"), make_entity("t", "secret"))
+        tree.put_async(&qp("app/secret"), make_entity("t", "secret"))
+            .await
             .unwrap();
 
         // Arm the fast path as `RootTrackerEngine` does — the UNFILTERED root
@@ -5441,7 +5528,8 @@ mod tests {
 
         // Row 1 — extract.
         let tree = make_tree();
-        tree.put(&qp("app/public"), make_entity("t", "public"))
+        tree.put_async(&qp("app/public"), make_entity("t", "public"))
+            .await
             .unwrap();
         let ctx = external_ctx(
             "extract",
@@ -5520,7 +5608,8 @@ mod tests {
     async fn the_per_entry_extract_filter_asks_about_get_too() {
         let tree = make_tree();
         let peer = test_peer_id();
-        tree.put(&qp("app/public"), make_entity("t", "public"))
+        tree.put_async(&qp("app/public"), make_entity("t", "public"))
+            .await
             .unwrap();
         let cap = entity_capability::CapabilityToken {
             minted_under: None,
@@ -5583,8 +5672,12 @@ mod tests {
         let tree = make_tree();
         let peer = test_peer_id();
         // Source: two bindings, which will land at app/public and app/secret.
-        tree.put(&qp("src/public"), make_entity("t", "p")).unwrap();
-        tree.put(&qp("src/secret"), make_entity("t", "s")).unwrap();
+        tree.put_async(&qp("src/public"), make_entity("t", "p"))
+            .await
+            .unwrap();
+        tree.put_async(&qp("src/secret"), make_entity("t", "s"))
+            .await
+            .unwrap();
         let snap_ctx = make_handler_context("snapshot", None, Some(vec![qp("src/")]));
         let snap = tree.handle(&snap_ctx).await.unwrap();
         let snap_hash = tree.content_store.put(snap.result).unwrap();
@@ -5613,10 +5706,10 @@ mod tests {
         // it would write `app/public`, then refuse at `app/secret`, and report a
         // 403 over a half-applied tree.
         assert!(
-            !tree.has(&qp("app/public")),
+            !tree.location_index.probe(&qp("app/public")).await.unwrap(),
             "§12.1: a refused merge is atomic — the in-grant sibling must not be written"
         );
-        assert!(!tree.has(&qp("app/secret")));
+        assert!(!tree.location_index.probe(&qp("app/secret")).await.unwrap());
     }
 
     /// CONTROL for the row above: the same merge with every target in grant
@@ -5625,7 +5718,9 @@ mod tests {
     async fn a_fully_in_grant_merge_still_applies() {
         let tree = make_tree();
         let peer = test_peer_id();
-        tree.put(&qp("src/public"), make_entity("t", "p")).unwrap();
+        tree.put_async(&qp("src/public"), make_entity("t", "p"))
+            .await
+            .unwrap();
         let snap_ctx = make_handler_context("snapshot", None, Some(vec![qp("src/")]));
         let snap = tree.handle(&snap_ctx).await.unwrap();
         let snap_hash = tree.content_store.put(snap.result).unwrap();
@@ -5646,7 +5741,7 @@ mod tests {
         );
         let result = tree.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_OK);
-        assert!(tree.has(&qp("app/public")));
+        assert!(tree.location_index.probe(&qp("app/public")).await.unwrap());
     }
 
     /// §5.2's subject rule at the `put` half — the WRITE form of `F68`/`CP-12a`,
@@ -5678,7 +5773,7 @@ mod tests {
         assert_eq!(result.status, STATUS_BAD_REQUEST);
         assert_eq!(error_code(&result), "path_required");
         assert!(
-            !tree.has(&qp("app/secret")),
+            !tree.location_index.probe(&qp("app/secret")).await.unwrap(),
             "nothing may be bound at a path the authorizer never evaluated"
         );
     }
@@ -5737,8 +5832,12 @@ mod tests {
         for op in ["get", "snapshot", "extract"] {
             // --- the discriminator: a resource that NAMED a target and excluded it
             let tree = make_tree();
-            tree.put(&qp("app/a"), make_entity("t", "a")).unwrap();
-            tree.put(&qp("app/b"), make_entity("t", "b")).unwrap();
+            tree.put_async(&qp("app/a"), make_entity("t", "a"))
+                .await
+                .unwrap();
+            tree.put_async(&qp("app/b"), make_entity("t", "b"))
+                .await
+                .unwrap();
             let mut ctx = make_handler_context(op, None, Some(vec![qp("app/a")]));
             if let Some(rt) = ctx.resource_target.as_mut() {
                 rt.exclude = vec![qp("app/a")];
@@ -5786,7 +5885,9 @@ mod tests {
         // `get`'s absent case specifically, because it is the one the collapse
         // turned into a disclosure: assert it is the LISTING, not merely a 200.
         let tree = make_tree();
-        tree.put(&qp("app/a"), make_entity("t", "a")).unwrap();
+        tree.put_async(&qp("app/a"), make_entity("t", "a"))
+            .await
+            .unwrap();
         let mut listing_ctx = make_handler_context("get", None, None);
         listing_ctx.suffix = "/".to_string();
         let listing = tree.handle(&listing_ctx).await.unwrap();
@@ -5824,7 +5925,9 @@ mod tests {
     #[tokio::test]
     async fn a_resource_naming_no_targets_is_the_absent_case() {
         let tree = make_tree();
-        tree.put(&qp("app/a"), make_entity("t", "a")).unwrap();
+        tree.put_async(&qp("app/a"), make_entity("t", "a"))
+            .await
+            .unwrap();
         let mut ctx = make_handler_context("get", None, Some(vec![]));
         ctx.suffix = "/".to_string();
         // `make_handler_context` builds `Some(rt)` from `Some(vec![])`, which is
@@ -5849,8 +5952,12 @@ mod tests {
     #[tokio::test]
     async fn two_effective_get_targets_are_ambiguous_resource() {
         let tree = make_tree();
-        tree.put(&qp("app/a"), make_entity("t", "a")).unwrap();
-        tree.put(&qp("app/b"), make_entity("t", "b")).unwrap();
+        tree.put_async(&qp("app/a"), make_entity("t", "a"))
+            .await
+            .unwrap();
+        tree.put_async(&qp("app/b"), make_entity("t", "b"))
+            .await
+            .unwrap();
         let ctx = make_handler_context("get", None, Some(vec![qp("app/a"), qp("app/b")]));
         let result = tree.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_BAD_REQUEST);
@@ -5860,8 +5967,12 @@ mod tests {
     #[tokio::test]
     async fn test_handler_snapshot_determinism() {
         let tree = make_tree();
-        tree.put(&qp("data/x"), make_entity("test", "x")).unwrap();
-        tree.put(&qp("data/y"), make_entity("test", "y")).unwrap();
+        tree.put_async(&qp("data/x"), make_entity("test", "x"))
+            .await
+            .unwrap();
+        tree.put_async(&qp("data/y"), make_entity("test", "y"))
+            .await
+            .unwrap();
 
         let ctx1 = make_handler_context("snapshot", None, Some(vec![qp("data/")]));
         let r1 = tree.handle(&ctx1).await.unwrap();
@@ -5875,8 +5986,12 @@ mod tests {
     #[tokio::test]
     async fn test_handler_snapshot_full_tree() {
         let tree = make_tree();
-        tree.put(&qp("a"), make_entity("test", "a")).unwrap();
-        tree.put(&qp("b"), make_entity("test", "b")).unwrap();
+        tree.put_async(&qp("a"), make_entity("test", "a"))
+            .await
+            .unwrap();
+        tree.put_async(&qp("b"), make_entity("test", "b"))
+            .await
+            .unwrap();
 
         // Empty prefix = full tree
         let params =
@@ -5903,9 +6018,15 @@ mod tests {
         let tree = make_tree();
 
         // Create base snapshot: a, b, c
-        tree.put(&qp("data/a"), make_entity("test", "a1")).unwrap();
-        tree.put(&qp("data/b"), make_entity("test", "b1")).unwrap();
-        tree.put(&qp("data/c"), make_entity("test", "c1")).unwrap();
+        tree.put_async(&qp("data/a"), make_entity("test", "a1"))
+            .await
+            .unwrap();
+        tree.put_async(&qp("data/b"), make_entity("test", "b1"))
+            .await
+            .unwrap();
+        tree.put_async(&qp("data/c"), make_entity("test", "c1"))
+            .await
+            .unwrap();
 
         let snap1_ctx = make_handler_context("snapshot", None, Some(vec![qp("data/")]));
         let snap1 = tree.handle(&snap1_ctx).await.unwrap();
@@ -5913,9 +6034,13 @@ mod tests {
         let snap1_hash = tree.content_store.put(snap1.result.clone()).unwrap();
 
         // Modify tree: remove b, change c, add d
-        tree.remove(&qp("data/b"));
-        tree.put(&qp("data/c"), make_entity("test", "c2")).unwrap();
-        tree.put(&qp("data/d"), make_entity("test", "d1")).unwrap();
+        tree.remove_async(&qp("data/b")).await.unwrap();
+        tree.put_async(&qp("data/c"), make_entity("test", "c2"))
+            .await
+            .unwrap();
+        tree.put_async(&qp("data/d"), make_entity("test", "d1"))
+            .await
+            .unwrap();
 
         let snap2_ctx = make_handler_context("snapshot", None, Some(vec![qp("data/")]));
         let snap2 = tree.handle(&snap2_ctx).await.unwrap();
@@ -5989,7 +6114,9 @@ mod tests {
             ))),
             test_peer_id(),
         );
-        tree.put(&qp("data/a"), make_entity("test", "a1")).unwrap();
+        tree.put_async(&qp("data/a"), make_entity("test", "a1"))
+            .await
+            .unwrap();
         let snap_ctx = make_handler_context("snapshot", None, Some(vec![qp("data/")]));
         let snap = tree.handle(&snap_ctx).await.unwrap();
         let snap_hash = tree.content_store.put(snap.result.clone()).unwrap();
@@ -6045,10 +6172,11 @@ mod tests {
                 test_peer_id(),
             );
             for i in 0..48 {
-                tree.put(
+                tree.put_async(
                     &qp(&format!("data/{i}")),
                     make_entity("test", &format!("v{i}")),
                 )
+                .await
                 .unwrap();
             }
             let snap = tree
@@ -6135,8 +6263,12 @@ mod tests {
         let tree = make_tree();
 
         // Create source snapshot with entries
-        tree.put(&qp("src/a"), make_entity("test", "a")).unwrap();
-        tree.put(&qp("src/b"), make_entity("test", "b")).unwrap();
+        tree.put_async(&qp("src/a"), make_entity("test", "a"))
+            .await
+            .unwrap();
+        tree.put_async(&qp("src/b"), make_entity("test", "b"))
+            .await
+            .unwrap();
 
         let snap_ctx = make_handler_context("snapshot", None, Some(vec![qp("src/")]));
         let snap = tree.handle(&snap_ctx).await.unwrap();
@@ -6166,8 +6298,8 @@ mod tests {
         assert_eq!(i128::from(skipped), 0);
 
         // Verify paths were written
-        assert!(tree.has(&qp("dest/a")));
-        assert!(tree.has(&qp("dest/b")));
+        assert!(tree.location_index.probe(&qp("dest/a")).await.unwrap());
+        assert!(tree.location_index.probe(&qp("dest/b")).await.unwrap());
     }
 
     #[tokio::test]
@@ -6175,11 +6307,13 @@ mod tests {
         let tree = make_tree();
 
         // Pre-existing entry
-        tree.put(&qp("data/x"), make_entity("test", "existing"))
+        tree.put_async(&qp("data/x"), make_entity("test", "existing"))
+            .await
             .unwrap();
 
         // Source snapshot with conflicting entry
-        tree.put(&qp("snap/x"), make_entity("test", "incoming"))
+        tree.put_async(&qp("snap/x"), make_entity("test", "incoming"))
+            .await
             .unwrap();
         let snap_ctx = make_handler_context("snapshot", None, Some(vec![qp("snap/")]));
         let snap = tree.handle(&snap_ctx).await.unwrap();
@@ -6209,7 +6343,7 @@ mod tests {
         assert_eq!(conflicts.len(), 1);
 
         // Existing value should not be overwritten
-        let existing = tree.get(&qp("data/x")).unwrap();
+        let existing = tree.load(&qp("data/x")).await.unwrap().unwrap();
         assert_eq!(existing, make_entity("test", "existing"));
     }
 
@@ -6218,9 +6352,11 @@ mod tests {
         let tree = make_tree();
         let existing = make_entity("test", "existing");
         let incoming = make_entity("test", "incoming");
-        tree.put(&qp("data/x"), existing).unwrap();
+        tree.put_async(&qp("data/x"), existing).await.unwrap();
 
-        tree.put(&qp("snap/x"), incoming.clone()).unwrap();
+        tree.put_async(&qp("snap/x"), incoming.clone())
+            .await
+            .unwrap();
         let snap_ctx = make_handler_context("snapshot", None, Some(vec![qp("snap/")]));
         let snap = tree.handle(&snap_ctx).await.unwrap();
         let snap_hash = tree.content_store.put(snap.result).unwrap();
@@ -6249,7 +6385,7 @@ mod tests {
         assert_eq!(i128::from(applied), 1);
 
         // Source should win
-        let stored = tree.get(&qp("data/x")).unwrap();
+        let stored = tree.load(&qp("data/x")).await.unwrap().unwrap();
         assert_eq!(stored.content_hash, incoming.content_hash);
 
         let conflicts = cbor_map_get(map, "conflicts").as_map().unwrap();
@@ -6264,9 +6400,12 @@ mod tests {
     async fn test_handler_merge_target_wins() {
         let tree = make_tree();
         let existing = make_entity("test", "existing");
-        tree.put(&qp("data/x"), existing.clone()).unwrap();
+        tree.put_async(&qp("data/x"), existing.clone())
+            .await
+            .unwrap();
 
-        tree.put(&qp("snap/x"), make_entity("test", "incoming"))
+        tree.put_async(&qp("snap/x"), make_entity("test", "incoming"))
+            .await
             .unwrap();
         let snap_ctx = make_handler_context("snapshot", None, Some(vec![qp("snap/")]));
         let snap = tree.handle(&snap_ctx).await.unwrap();
@@ -6295,7 +6434,7 @@ mod tests {
         assert_eq!(i128::from(skipped), 1);
 
         // Existing should remain
-        let stored = tree.get(&qp("data/x")).unwrap();
+        let stored = tree.load(&qp("data/x")).await.unwrap().unwrap();
         assert_eq!(stored.content_hash, existing.content_hash);
     }
 
@@ -6303,7 +6442,9 @@ mod tests {
     async fn test_handler_merge_dry_run() {
         let tree = make_tree();
 
-        tree.put(&qp("src/a"), make_entity("test", "a")).unwrap();
+        tree.put_async(&qp("src/a"), make_entity("test", "a"))
+            .await
+            .unwrap();
         let snap_ctx = make_handler_context("snapshot", None, Some(vec![qp("src/")]));
         let snap = tree.handle(&snap_ctx).await.unwrap();
         let snap_hash = tree.content_store.put(snap.result).unwrap();
@@ -6329,7 +6470,7 @@ mod tests {
         assert_eq!(i128::from(applied), 1);
 
         // But no actual write
-        assert!(!tree.has(&qp("dest/a")));
+        assert!(!tree.location_index.probe(&qp("dest/a")).await.unwrap());
     }
 
     // -----------------------------------------------------------------------
@@ -6499,7 +6640,7 @@ mod tests {
             ("canonical control", make_entity("test/canon", "a")),
         ] {
             let source = make_tree();
-            let true_hash = source.put(&qp("src/a"), ent.clone()).unwrap();
+            let true_hash = source.put_async(&qp("src/a"), ent.clone()).await.unwrap().0;
             assert_eq!(
                 true_hash, ent.content_hash,
                 "{label}: fixture is self-consistent"
@@ -6532,7 +6673,9 @@ mod tests {
                 "{label}: the binding names the source hash"
             );
             let got = target
-                .get(&qp("dest/a"))
+                .load(&qp("dest/a"))
+                .await
+                .unwrap()
                 .unwrap_or_else(|| panic!("{label}: merged path resolves to content"));
             assert_eq!(got.content_hash, true_hash, "{label}: same entity");
             assert_eq!(
@@ -6581,7 +6724,7 @@ mod tests {
         }
         let ent = make_entity("test/synced", "a");
         let source = make_tree();
-        source.put(&qp("src/a"), ent.clone()).unwrap();
+        source.put_async(&qp("src/a"), ent.clone()).await.unwrap();
         let ex = source
             .handle(&make_handler_context(
                 "extract",
@@ -6739,8 +6882,14 @@ mod tests {
             }
         }
         let source = make_tree();
-        source.put(&qp("src/a"), make_entity("test", "a")).unwrap();
-        source.put(&qp("src/b"), make_entity("test", "b")).unwrap();
+        source
+            .put_async(&qp("src/a"), make_entity("test", "a"))
+            .await
+            .unwrap();
+        source
+            .put_async(&qp("src/b"), make_entity("test", "b"))
+            .await
+            .unwrap();
         let ex = source
             .handle(&make_handler_context(
                 "extract",
@@ -6982,7 +7131,7 @@ mod tests {
     async fn a_merge_with_no_prefix_binds_its_relative_paths_in_this_peers_namespace() {
         let ent = make_entity("test/synced", "rel");
         let source = make_tree();
-        source.put(&qp("src/a"), ent.clone()).unwrap();
+        source.put_async(&qp("src/a"), ent.clone()).await.unwrap();
         let ex = source
             .handle(&make_handler_context(
                 "extract",
@@ -7021,7 +7170,7 @@ mod tests {
     async fn a_miskeyed_source_envelope_is_refused_not_silently_re_addressed() {
         let source = make_tree();
         let ent = make_entity("test/canon", "a");
-        source.put(&qp("src/a"), ent.clone()).unwrap();
+        source.put_async(&qp("src/a"), ent.clone()).await.unwrap();
         let ex = source
             .handle(&make_handler_context(
                 "extract",
@@ -7064,7 +7213,7 @@ mod tests {
         let (code, _) = entity_handler::decode_error_entity(&res.result).unwrap();
         assert_eq!(code.as_deref(), Some("hash_mismatch"));
         assert!(
-            !target.has(&qp("dest/a")),
+            !target.location_index.probe(&qp("dest/a")).await.unwrap(),
             "a refused envelope writes nothing"
         );
     }
@@ -7080,7 +7229,8 @@ mod tests {
     async fn a_merge_refuses_a_source_envelope_of_another_type_and_names_the_upstream_code() {
         let source = make_tree();
         source
-            .put(&qp("src/a"), make_entity("test/canon", "a"))
+            .put_async(&qp("src/a"), make_entity("test/canon", "a"))
+            .await
             .unwrap();
         let ex = source
             .handle(&make_handler_context(
@@ -7154,7 +7304,7 @@ mod tests {
             (STATUS_BAD_REQUEST, Some("invalid_params"))
         );
         assert!(
-            !target.has(&qp("dest/a")),
+            !target.location_index.probe(&qp("dest/a")).await.unwrap(),
             "a refused envelope writes nothing"
         );
 
@@ -7163,7 +7313,7 @@ mod tests {
             res.status, STATUS_OK,
             "control: the extract envelope merges"
         );
-        assert!(target.has(&qp("dest/a")));
+        assert!(target.location_index.probe(&qp("dest/a")).await.unwrap());
     }
 
     // -----------------------------------------------------------------------
@@ -7175,8 +7325,8 @@ mod tests {
         let tree = make_tree();
         let e1 = make_entity("test", "alpha");
         let e2 = make_entity("test", "beta");
-        tree.put(&qp("data/a"), e1).unwrap();
-        tree.put(&qp("data/b"), e2).unwrap();
+        tree.put_async(&qp("data/a"), e1).await.unwrap();
+        tree.put_async(&qp("data/b"), e2).await.unwrap();
 
         let ctx = make_handler_context("extract", None, Some(vec![qp("data/")]));
         let result = tree.handle(&ctx).await.unwrap();
@@ -7205,11 +7355,14 @@ mod tests {
     #[tokio::test]
     async fn test_handler_extract_with_paths_filter() {
         let tree = make_tree();
-        tree.put(&qp("data/a"), make_entity("test", "alpha"))
+        tree.put_async(&qp("data/a"), make_entity("test", "alpha"))
+            .await
             .unwrap();
-        tree.put(&qp("data/b"), make_entity("test", "beta"))
+        tree.put_async(&qp("data/b"), make_entity("test", "beta"))
+            .await
             .unwrap();
-        tree.put(&qp("data/c"), make_entity("test", "gamma"))
+        tree.put_async(&qp("data/c"), make_entity("test", "gamma"))
+            .await
             .unwrap();
 
         let params = entity_ecf::Value::Map(vec![(
@@ -7261,7 +7414,8 @@ mod tests {
     #[tokio::test]
     async fn a_malformed_extract_subpath_is_400_and_an_absent_one_is_omitted() {
         let tree = make_tree();
-        tree.put(&qp("data/a"), make_entity("test", "alpha"))
+        tree.put_async(&qp("data/a"), make_entity("test", "alpha"))
+            .await
             .unwrap();
 
         let drive = |paths: Vec<&str>| {
@@ -7331,7 +7485,8 @@ mod tests {
     async fn a_malformed_merge_target_prefix_is_400_and_writes_nothing() {
         let source = make_tree();
         source
-            .put(&qp("src/a"), make_entity("test", "alpha"))
+            .put_async(&qp("src/a"), make_entity("test", "alpha"))
+            .await
             .unwrap();
         let snap = source
             .handle(&make_handler_context(
@@ -7404,9 +7559,11 @@ mod tests {
         let tree = make_tree();
 
         // Set up initial data
-        tree.put(&qp("app/config"), make_entity("test", "config-v1"))
+        tree.put_async(&qp("app/config"), make_entity("test", "config-v1"))
+            .await
             .unwrap();
-        tree.put(&qp("app/data"), make_entity("test", "data-v1"))
+        tree.put_async(&qp("app/data"), make_entity("test", "data-v1"))
+            .await
             .unwrap();
 
         // Snapshot before
@@ -7415,9 +7572,11 @@ mod tests {
         let snap1_hash = tree.content_store.put(snap1.result).unwrap();
 
         // Modify
-        tree.put(&qp("app/data"), make_entity("test", "data-v2"))
+        tree.put_async(&qp("app/data"), make_entity("test", "data-v2"))
+            .await
             .unwrap();
-        tree.put(&qp("app/new"), make_entity("test", "new-entry"))
+        tree.put_async(&qp("app/new"), make_entity("test", "new-entry"))
+            .await
             .unwrap();
 
         // Snapshot after
@@ -7501,7 +7660,7 @@ mod tests {
         let result = tree.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_OK);
 
-        let got = tree.get(&qp("foreign/fmt")).expect("bound");
+        let got = tree.load(&qp("foreign/fmt")).await.unwrap().expect("bound");
         assert_eq!(
             got.content_hash, foreign.content_hash,
             "the peer re-derived a reference it did not author"
@@ -7566,7 +7725,7 @@ mod tests {
         // nothing was stored and nothing was bound, so no address the
         // submitter did not choose came into existence.
         assert!(
-            !tree.has(&qp("local/fmt")),
+            !tree.location_index.probe(&qp("local/fmt")).await.unwrap(),
             "the peer authored a hash the submitter did not provide"
         );
     }
@@ -7625,7 +7784,7 @@ mod tests {
                 "content_hash as {label} is the structural row"
             );
             assert!(
-                !tree.has(&qp("bad/ch")),
+                !tree.location_index.probe(&qp("bad/ch")).await.unwrap(),
                 "nothing may be stored for {label}"
             );
         }
@@ -7666,7 +7825,7 @@ mod tests {
             "a content_hash that does not match the bytes must be refused"
         );
         assert!(
-            tree.get(&qp("forged/fmt")).is_none(),
+            tree.load(&qp("forged/fmt")).await.unwrap().is_none(),
             "nothing may be bound"
         );
     }
@@ -7817,10 +7976,12 @@ mod tests {
         // write leaves the first unbound.
         let source = make_tree();
         source
-            .put(&qp("src/a"), make_entity("test/synced", "a"))
+            .put_async(&qp("src/a"), make_entity("test/synced", "a"))
+            .await
             .unwrap();
         source
-            .put(&qp("src/b"), make_entity("test/synced", "b"))
+            .put_async(&qp("src/b"), make_entity("test/synced", "b"))
+            .await
             .unwrap();
         let ex = source
             .handle(&make_handler_context(

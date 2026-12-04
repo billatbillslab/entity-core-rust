@@ -406,7 +406,14 @@ impl Engine {
         let entries = entity_store::scan_all(self.location_index.as_ref(), &prefix).await?;
         let mut stored = Vec::with_capacity(entries.len());
         for entry in entries {
-            if let Some(entity) = self.content_store.load(&entry.hash).await? {
+            // Named by its path: the operator's question is *which* subscription.
+            let body = self.content_store.load(&entry.hash).await.map_err(|e| {
+                entity_store::StoreError::Internal(format!(
+                    "the subscription at {} is held and could not be read: {e}",
+                    entry.path
+                ))
+            })?;
+            if let Some(entity) = body {
                 stored.push(entity);
             }
         }
@@ -1334,7 +1341,8 @@ fn now_nanos() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    // Rows build fixtures with the synchronous writes until step 5 deletes them.
+    // Rows plant and read fixtures through the index's synchronous primitives
+    // (`LocationIndex::{get, set, list, ...}`), which step 5 keeps.
     #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_store::LocationIndex;
@@ -1460,8 +1468,8 @@ mod tests {
         assert!(matches!(action, LimitAction::Terminate(_)));
     }
 
-    #[test]
-    fn a2_emit_hook_fires_on_matched_subscription() {
+    #[tokio::test]
+    async fn a2_emit_hook_fires_on_matched_subscription() {
         // GUIDE-INSPECTABILITY v1.2 §2.1 #6: emit hook fires once per
         // matched subscription after notification entity is built.
         let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
@@ -1509,7 +1517,7 @@ mod tests {
             context: None,
         };
         let mut ctx = ExecutionContext::default();
-        engine.on_tree_change(&event, &mut ctx).unwrap();
+        engine.on_tree_change_async(&event, &mut ctx).await.unwrap();
 
         let evts = captured.lock().unwrap();
         assert_eq!(evts.len(), 1, "exactly one emit event expected");
@@ -1587,7 +1595,7 @@ mod tests {
             let (_, kept) = entity_store::scope::run(async {
                 entity_store::scope::enlist(&deferred);
                 let mut ctx = ExecutionContext::default();
-                engine.on_tree_change(&event, &mut ctx).unwrap();
+                engine.on_tree_change_async(&event, &mut ctx).await.unwrap();
                 assert_eq!(
                     emitted.load(std::sync::atomic::Ordering::Relaxed),
                     0,
@@ -1658,7 +1666,8 @@ mod tests {
             context: None,
         };
         engine
-            .on_tree_change(&event, &mut ExecutionContext::default())
+            .on_tree_change_async(&event, &mut ExecutionContext::default())
+            .await
             .unwrap();
         for _ in 0..500 {
             if probe.writes().len() > before {
@@ -1744,8 +1753,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn b1_sync_hook_binds_marker_on_max_events_terminate() {
+    #[tokio::test]
+    async fn b1_sync_hook_binds_marker_on_max_events_terminate() {
         // EXTENSION-SUBSCRIPTION §4.7: when limit-suppression terminates a
         // subscription, a `lost`-variant chain-error marker MUST bind at
         // `system/runtime/chain-errors/lost/{chain_id}/{subscription_id}/{reason}/{marker_hash}`.
@@ -1796,7 +1805,7 @@ mod tests {
             chain_id: Some("chain-xyz".to_string()),
             ..Default::default()
         };
-        engine.on_tree_change(&event, &mut ctx).unwrap();
+        engine.on_tree_change_async(&event, &mut ctx).await.unwrap();
 
         let prefix = "/peer1/system/runtime/chain-errors/lost/chain-xyz/sub-1/max_events_reached/";
         let bound = index.list(prefix);
@@ -1808,8 +1817,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn b1_sync_hook_binds_marker_on_missing_token() {
+    #[tokio::test]
+    async fn b1_sync_hook_binds_marker_on_missing_token() {
         // EXTENSION-SUBSCRIPTION §4.7 capability-rejection: token referenced
         // by the subscription is not in the content store.
         let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
@@ -1837,7 +1846,7 @@ mod tests {
         let mut ctx = ExecutionContext::default();
         // No chain_id propagated — marker should fall back to subscription_id
         // as the chain segment per chain_error.rs fallback behavior.
-        engine.on_tree_change(&event, &mut ctx).unwrap();
+        engine.on_tree_change_async(&event, &mut ctx).await.unwrap();
 
         let prefix = "/peer1/system/runtime/chain-errors/lost/sub-missing-token/sub-missing-token/capability_denied/";
         let bound = index.list(prefix);
@@ -1859,8 +1868,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_sync_hook_include_payload_attaches_entity() {
+    #[tokio::test]
+    async fn test_sync_hook_include_payload_attaches_entity() {
         // PROPOSAL-CONVERGENT-MIRRORING §2: when include_payload is set, the
         // changed entity must be attached to DeliveryRequest.included keyed by
         // the new hash. When not set, included must be empty.
@@ -1916,7 +1925,7 @@ mod tests {
             context: None,
         };
         let mut ctx = ExecutionContext::default();
-        engine.on_tree_change(&event, &mut ctx).unwrap();
+        engine.on_tree_change_async(&event, &mut ctx).await.unwrap();
 
         let works = drain_all(&engine);
         assert_eq!(works.len(), 2, "two deliveries expected");
@@ -1943,8 +1952,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_sync_hook_include_payload_skips_on_delete() {
+    #[tokio::test]
+    async fn test_sync_hook_include_payload_skips_on_delete() {
         // No new_hash on delete → no entity to bundle, even if opted in.
         let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
@@ -1985,15 +1994,15 @@ mod tests {
             context: None,
         };
         let mut ctx = ExecutionContext::default();
-        engine.on_tree_change(&event, &mut ctx).unwrap();
+        engine.on_tree_change_async(&event, &mut ctx).await.unwrap();
 
         let works = drain_all(&engine);
         assert_eq!(works.len(), 1, "delete should still fire notification");
         assert!(works[0].request.included.is_empty(), "no entity on delete");
     }
 
-    #[test]
-    fn test_sync_hook_queues_delivery() {
+    #[tokio::test]
+    async fn test_sync_hook_queues_delivery() {
         // Verify that on_tree_change queues a delivery request for a matching
         // subscription.  We read from the delivery channel to confirm.
         let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
@@ -2034,7 +2043,7 @@ mod tests {
             context: None,
         };
         let mut ctx = ExecutionContext::default();
-        engine.on_tree_change(&event, &mut ctx).unwrap();
+        engine.on_tree_change_async(&event, &mut ctx).await.unwrap();
 
         // The delivery work should be queued on this sub's shard.
         let works = drain_all(&engine);
@@ -2043,8 +2052,8 @@ mod tests {
         assert!(works[0].request.deliver_uri.contains("user/inbox"));
     }
 
-    #[test]
-    fn test_sync_hook_cascade_suppression() {
+    #[tokio::test]
+    async fn test_sync_hook_cascade_suppression() {
         let engine = make_engine();
         engine.register(make_sub_data("sub-1", "app/*"));
 
@@ -2060,7 +2069,7 @@ mod tests {
             cascade_depth: CASCADE_DEPTH_SUBSCRIPTION_SUPPRESS,
             ..Default::default()
         };
-        engine.on_tree_change(&event, &mut ctx).unwrap();
+        engine.on_tree_change_async(&event, &mut ctx).await.unwrap();
 
         // Should not have queued anything
         assert!(
@@ -2069,8 +2078,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_sync_hook_self_guard() {
+    #[tokio::test]
+    async fn test_sync_hook_self_guard() {
         let engine = make_engine();
         engine.register(make_sub_data("sub-1", "*"));
 
@@ -2084,7 +2093,7 @@ mod tests {
             context: None,
         };
         let mut ctx = ExecutionContext::default();
-        engine.on_tree_change(&event, &mut ctx).unwrap();
+        engine.on_tree_change_async(&event, &mut ctx).await.unwrap();
 
         // Should not have queued anything
         assert!(
@@ -2093,8 +2102,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_sync_hook_event_filter() {
+    #[tokio::test]
+    async fn test_sync_hook_event_filter() {
         let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
         let engine = Arc::new(Engine::new(
@@ -2144,7 +2153,7 @@ mod tests {
             context: None,
         };
         let mut ctx = ExecutionContext::default();
-        engine.on_tree_change(&event, &mut ctx).unwrap();
+        engine.on_tree_change_async(&event, &mut ctx).await.unwrap();
 
         assert!(
             drain_all(&engine).is_empty(),

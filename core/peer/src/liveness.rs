@@ -309,7 +309,7 @@ pub(crate) fn write_connected_status(
 
 #[cfg(test)]
 mod tests {
-    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    // Test code keeps the index's synchronous reads and writes, which step 5 keeps.
     #![allow(clippy::disallowed_methods)]
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -381,14 +381,14 @@ mod tests {
             .unwrap()
     }
 
-    fn status_of(shared: &PeerShared, remote_hash: &Hash) -> Option<PeerStatusData> {
+    async fn status_of(shared: &PeerShared, remote_hash: &Hash) -> Option<PeerStatusData> {
         let path = format!(
             "/{}/{}",
             shared.peer_id.as_str(),
             PeerStatusData::relative_path(remote_hash)
         );
         let h = shared.location_index.get(&path)?;
-        let e = shared.content_store.get(&h)?;
+        let e = shared.content_store.load(&h).await.unwrap()?;
         PeerStatusData::from_entity(&e).ok()
     }
 
@@ -406,8 +406,8 @@ mod tests {
     /// liveness when a different connection is currently bound for the
     /// peer (a concurrent re-establishment that already wrote its own
     /// connected).
-    #[test]
-    fn a12_demotion_no_clobber() {
+    #[tokio::test]
+    async fn a12_demotion_no_clobber() {
         let peer = test_peer(0x51);
         let shared = peer.shared();
         let remote_kp = Keypair::from_seed([0x52; 32]);
@@ -426,7 +426,9 @@ mod tests {
         // The stale conn fails and tries to demote. Guard must skip.
         demote_peer_on_transport_error(&shared, &remote_pid, &stale, "stale write failed");
 
-        let d = status_of(&shared, &remote_hash).expect("status entity vanished");
+        let d = status_of(&shared, &remote_hash)
+            .await
+            .expect("status entity vanished");
         assert_eq!(
             d.status, PEER_STATUS_CONNECTED,
             "stale demotion clobbered live connected"
@@ -444,8 +446,8 @@ mod tests {
     /// §A1 idempotency under concurrent re-entry: many threads observing
     /// the SAME failed connection produce exactly one demotion, ending at
     /// suspect with the failed conn evicted.
-    #[test]
-    fn a12_demotion_idempotent_under_concurrent_reentry() {
+    #[tokio::test]
+    async fn a12_demotion_idempotent_under_concurrent_reentry() {
         let peer = test_peer(0x53);
         let shared = peer.shared();
         let remote_kp = Keypair::from_seed([0x54; 32]);
@@ -475,7 +477,9 @@ mod tests {
             h.join().unwrap();
         }
 
-        let d = status_of(&shared, &remote_hash).expect("status entity vanished");
+        let d = status_of(&shared, &remote_hash)
+            .await
+            .expect("status entity vanished");
         assert_eq!(d.status, PEER_STATUS_SUSPECT);
         assert_eq!(
             d.reason.as_deref(),
@@ -490,8 +494,8 @@ mod tests {
     /// §6.11(b) reentry conns are a binding too: a failed inbound-reentry
     /// endpoint demotes (and unregisters) when it is still the registered
     /// one.
-    #[test]
-    fn a12_demotion_covers_reentry_binding() {
+    #[tokio::test]
+    async fn a12_demotion_covers_reentry_binding() {
         let peer = test_peer(0x55);
         let shared = peer.shared();
         let remote_kp = Keypair::from_seed([0x56; 32]);
@@ -505,7 +509,9 @@ mod tests {
 
         demote_peer_on_transport_error(&shared, &remote_pid, &reentry, "reentry send failed");
 
-        let d = status_of(&shared, &remote_hash).expect("status entity vanished");
+        let d = status_of(&shared, &remote_hash)
+            .await
+            .expect("status entity vanished");
         assert_eq!(d.status, PEER_STATUS_SUSPECT);
         assert!(
             shared.remote.get_inbound(&remote_pid).is_none(),
@@ -518,8 +524,8 @@ mod tests {
     /// stamp forward. Re-stamping on escalation would restart the
     /// derived §2.2 curve at `min_ms` every time the peer fails a
     /// little harder — the backoff would never actually back off.
-    #[test]
-    fn a12_failing_since_opens_once_and_survives_escalation() {
+    #[tokio::test]
+    async fn a12_failing_since_opens_once_and_survives_escalation() {
         let peer = test_peer(0x58);
         let shared = peer.shared();
         let remote_kp = Keypair::from_seed([0x59; 32]);
@@ -534,7 +540,9 @@ mod tests {
         seed_connected(&shared, &remote_pid, &remote_hash);
 
         demote_peer_on_transport_error(&shared, &remote_pid, &first_conn, "first failure");
-        let opened = status_of(&shared, &remote_hash).expect("status entity vanished");
+        let opened = status_of(&shared, &remote_hash)
+            .await
+            .expect("status entity vanished");
         assert_eq!(opened.status, PEER_STATUS_SUSPECT);
         let episode_start = opened
             .failing_since
@@ -553,7 +561,9 @@ mod tests {
         shared.remote.insert_endpoint(&remote_pid, redial.clone());
         demote_peer_on_transport_error(&shared, &remote_pid, &redial, "still failing");
 
-        let escalated = status_of(&shared, &remote_hash).expect("status entity vanished");
+        let escalated = status_of(&shared, &remote_hash)
+            .await
+            .expect("status entity vanished");
         assert_eq!(
             escalated.failing_since,
             Some(episode_start),
@@ -565,8 +575,8 @@ mod tests {
     /// `failing_since`, clearing it. A stamp surviving a re-establish
     /// would have the next failure resume a stale curve instead of
     /// starting a fresh one.
-    #[test]
-    fn a12_recovery_clears_the_failure_episode() {
+    #[tokio::test]
+    async fn a12_recovery_clears_the_failure_episode() {
         let peer = test_peer(0x5a);
         let shared = peer.shared();
         let remote_kp = Keypair::from_seed([0x5b; 32]);
@@ -580,6 +590,7 @@ mod tests {
         demote_peer_on_transport_error(&shared, &remote_pid, &conn, "failed");
         assert!(
             status_of(&shared, &remote_hash)
+                .await
                 .and_then(|d| d.failing_since)
                 .is_some(),
             "precondition: an episode is open"
@@ -594,7 +605,9 @@ mod tests {
             None,
         );
 
-        let recovered = status_of(&shared, &remote_hash).expect("status entity vanished");
+        let recovered = status_of(&shared, &remote_hash)
+            .await
+            .expect("status entity vanished");
         assert_eq!(recovered.status, PEER_STATUS_CONNECTED);
         assert_eq!(
             recovered.failing_since, None,
@@ -604,8 +617,8 @@ mod tests {
 
     /// R6-f analog: a peer never writes a liveness entity keyed by its
     /// own peer_id.
-    #[test]
-    fn a12_write_skips_self_status() {
+    #[tokio::test]
+    async fn a12_write_skips_self_status() {
         let peer = test_peer(0x57);
         let shared = peer.shared();
         let self_hash = shared.identity_hash;
@@ -617,7 +630,7 @@ mod tests {
             &PeerStatusData::bare(shared.peer_id.as_str(), PEER_STATUS_CONNECTED),
         );
         assert!(
-            status_of(&shared, &self_hash).is_none(),
+            status_of(&shared, &self_hash).await.is_none(),
             "self-status must not be written"
         );
     }

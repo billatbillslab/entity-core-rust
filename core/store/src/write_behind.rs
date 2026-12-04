@@ -3340,7 +3340,8 @@ mod unsaved_bound_tests {
 /// and a failed batch lands none of them.
 #[cfg(test)]
 mod scope_tests {
-    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    // The rows drive the index's synchronous storage primitives (`set`, `get`,
+    // `list`, …), which step 5 keeps.
     #![allow(clippy::disallowed_methods)]
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -3422,7 +3423,7 @@ mod scope_tests {
             locations.set("/p/b", h);
             locations.remove("/p/b");
             (
-                content.get(&h).is_some(),
+                content.load(&h).await.unwrap().is_some(),
                 content.header(&h).is_some(),
                 locations.get("/p/a"),
                 locations.list("/p/").len(),

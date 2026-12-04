@@ -205,10 +205,17 @@ fn chain_step(entity: &Entity, earliest: &mut Option<u64>) -> ChainStep {
 
 #[cfg(test)]
 mod tests {
-    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    // The rows read the marker's binding with the index's synchronous `get`,
+    // a storage primitive step 5 keeps.
     #![allow(clippy::disallowed_methods)]
     use super::*;
-    use entity_store::{MemoryContentStore, MemoryLocationIndex};
+    use entity_store::{MemoryContentStore, MemoryLocationIndex, Unhooked};
+    use std::sync::Arc;
+
+    /// The awaited write's pipeline: the bare index, no consumer.
+    fn pipeline() -> Unhooked {
+        Unhooked::new(Arc::new(MemoryLocationIndex::new()))
+    }
 
     const PEER: &str = "testPeerAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
@@ -218,36 +225,24 @@ mod tests {
         Hash::compute("system/peer", b"local")
     }
 
-    #[test]
-    fn a_marker_is_written_and_a_second_call_is_a_no_op() {
+    #[tokio::test]
+    async fn a_marker_is_written_and_a_second_call_is_a_no_op() {
         let cs = MemoryContentStore::new();
-        let li = MemoryLocationIndex::new();
+        let li = pipeline();
         let token = Hash::compute("t", b"tok");
 
-        assert!(write_revocation_marker(
-            PEER,
-            &token,
-            this_peer(),
-            None,
-            1_000,
-            &cs,
-            &li
-        ));
+        write_revocation_marker_async(PEER, &token, this_peer(), None, 1_000, &cs, &li)
+            .await
+            .expect("the marker is written");
         let bound = li
             .get(&revocation_marker_path(PEER, &token))
             .expect("the marker is bound");
 
         // A second sweep — an exclude after an unassign — must not try to
         // overwrite it, because the grow-only reservation would refuse that.
-        assert!(write_revocation_marker(
-            PEER,
-            &token,
-            this_peer(),
-            None,
-            2_000,
-            &cs,
-            &li
-        ));
+        write_revocation_marker_async(PEER, &token, this_peer(), None, 2_000, &cs, &li)
+            .await
+            .expect("the marker is written");
         assert_eq!(
             li.get(&revocation_marker_path(PEER, &token)),
             Some(bound),
@@ -255,16 +250,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_marker_records_who_revoked_and_the_chains_earliest_expiry() {
+    #[tokio::test]
+    async fn the_marker_records_who_revoked_and_the_chains_earliest_expiry() {
         let cs = MemoryContentStore::new();
-        let li = MemoryLocationIndex::new();
+        let li = pipeline();
         let token = Hash::compute("t", b"tok");
         let by = Hash::compute("system/peer", b"operator");
 
-        write_revocation_marker(PEER, &token, by, Some(42), 1_000, &cs, &li);
+        write_revocation_marker_async(PEER, &token, by, Some(42), 1_000, &cs, &li)
+            .await
+            .expect("the marker is written");
         let hash = li.get(&revocation_marker_path(PEER, &token)).unwrap();
-        let entity = cs.get(&hash).unwrap();
+        let entity = cs.load(&hash).await.unwrap().unwrap();
         let value: ciborium::Value = ciborium::from_reader(entity.data.as_slice()).unwrap();
         let map = value.as_map().unwrap();
         let field = |k: &str| map.iter().find(|(key, _)| key.as_text() == Some(k));
@@ -282,14 +279,16 @@ mod tests {
 
     /// A marker for a capability with no `expires_at` is **permanent** — the
     /// absent field is the signal, not a zero.
-    #[test]
-    fn an_absent_expiry_leaves_the_marker_permanent() {
+    #[tokio::test]
+    async fn an_absent_expiry_leaves_the_marker_permanent() {
         let cs = MemoryContentStore::new();
-        let li = MemoryLocationIndex::new();
+        let li = pipeline();
         let token = Hash::compute("t", b"tok");
-        write_revocation_marker(PEER, &token, this_peer(), None, 1_000, &cs, &li);
+        write_revocation_marker_async(PEER, &token, this_peer(), None, 1_000, &cs, &li)
+            .await
+            .expect("the marker is written");
         let hash = li.get(&revocation_marker_path(PEER, &token)).unwrap();
-        let entity = cs.get(&hash).unwrap();
+        let entity = cs.load(&hash).await.unwrap().unwrap();
         let value: ciborium::Value = ciborium::from_reader(entity.data.as_slice()).unwrap();
         assert!(
             !value

@@ -2,9 +2,6 @@
 //! `ingest` end-to-end against an in-memory content store and assert the
 //! v3.5 `path_required` tightening.
 
-// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
-#![allow(clippy::disallowed_methods)]
-
 use std::sync::Arc;
 
 use ciborium::Value;
@@ -247,8 +244,8 @@ fn ingest_envelope_mode_inlines_root_and_validates_included_hashes() {
     // §11.1 MUST: envelope mode result inlines `root`.
     assert!(v.get("root").is_some(), "envelope mode must inline root");
     // Both entities are now retrievable from the content store.
-    assert!(store.get(&root_hash).is_some());
-    assert!(store.get(&extra_hash).is_some());
+    assert!(block_on(store.load(&root_hash)).unwrap().is_some());
+    assert!(block_on(store.load(&extra_hash)).unwrap().is_some());
     let _ = root_entity;
     let _ = extra_entity;
 }

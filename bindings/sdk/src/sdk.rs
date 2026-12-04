@@ -928,6 +928,77 @@ pub enum SdkError {
     },
 }
 
+/// Poll `fut` once: its answer if it has one now, `None` if it would wait.
+/// For a synchronous caller over a store whose reads answer at once
+/// (in-memory, SQLite), and nothing else.
+pub(crate) fn ready_now<F: std::future::Future>(fut: F) -> Option<F::Output> {
+    let mut fut = std::pin::pin!(fut);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match fut.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(v) => Some(v),
+        std::task::Poll::Pending => None,
+    }
+}
+
+/// An **owning** SDK future: it holds the peer, not `&PeerContext`, so a
+/// caller can spawn it or return it from a `'static` boundary. `Send` on
+/// native, where the stores' futures are; not on wasm.
+#[cfg(not(target_arch = "wasm32"))]
+pub type SdkFuture<T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, SdkError>> + Send + 'static>>;
+/// An **owning** SDK future (wasm: not `Send`).
+#[cfg(target_arch = "wasm32")]
+pub type SdkFuture<T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, SdkError>> + 'static>>;
+
+/// The L0 reads that wait and fail, over handles the caller owns: what an
+/// [`SdkFuture`] reads the tree through. **`Err` is a read that failed, never
+/// absence** (K-57).
+#[derive(Clone)]
+pub(crate) struct OwnedReads {
+    tree: Arc<entity_tree::TreeHandler>,
+    content: Arc<dyn entity_store::ContentStore>,
+    index: Arc<dyn entity_store::LocationIndex>,
+}
+
+impl OwnedReads {
+    pub(crate) fn of(ctx: &PeerContext) -> Self {
+        Self {
+            tree: ctx.peer.tree().clone(),
+            content: ctx.peer.content_store().clone(),
+            index: ctx.peer.location_index().clone(),
+        }
+    }
+
+    /// The entity at `path`: `Ok(None)` when unbound or not held.
+    pub(crate) async fn load(&self, path: &str) -> Result<Option<Entity>, SdkError> {
+        self.tree
+            .load(path)
+            .await
+            .map_err(|e| SdkError::HandlerError(format!("{path} could not be read: {e}")))
+    }
+
+    /// Every (path, entity) under `prefix` whose body this peer holds.
+    pub(crate) async fn list_entities(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<(String, Entity)>, SdkError> {
+        let unreadable = |e: entity_store::StoreError| {
+            SdkError::HandlerError(format!("{prefix} could not be read: {e}"))
+        };
+        let mut out = Vec::new();
+        for entry in entity_store::scan_all(self.index.as_ref(), prefix)
+            .await
+            .map_err(unreadable)?
+        {
+            if let Some(entity) = self.content.load(&entry.hash).await.map_err(unreadable)? {
+                out.push((entry.path, entity));
+            }
+        }
+        Ok(out)
+    }
+}
+
 impl SdkError {
     /// Map a handler status code + optional substrate `code` + message into an SdkError.
     /// Returns None for success codes (2xx, 3xx).
@@ -1497,8 +1568,10 @@ impl PeerContextBuilder {
         // its own commit, visible before it was kept. A boot that is not kept
         // is a build that failed: nothing of it landed.
         let (booted, kept) = entity_store::scope::run(async {
+            // The awaited build: on IndexedDB or OPFS a boot read may wait.
             let mut peer = builder
-                .build()
+                .build_async()
+                .await
                 .map_err(|e| SdkError::PeerBuild(e.to_string()))?;
             // Install grant resolver before any `shared()` snapshot — each
             // `PeerShared` clone captures the resolver at clone time
@@ -1521,12 +1594,14 @@ impl PeerContextBuilder {
                 shared.identity_hash,
                 shared.content_store.as_ref(),
                 shared.location_index.as_ref(),
+                shared.pipeline.as_ref(),
                 &shared.retentions,
-            )?;
+            )
+            .await?;
 
             // Before anything of this session subscribes: a durable store still
             // holds the last session's (`subscription::sweep_previous_sessions`).
-            crate::subscription::sweep_previous_sessions(&peer, &shared, &peer_id_string);
+            crate::subscription::sweep_previous_sessions(&peer, &shared, &peer_id_string).await?;
             Ok::<_, SdkError>((peer, shared, owner_self_cap, owner_capability_hash))
         })
         .await;
@@ -1654,7 +1729,9 @@ impl PeerContextBuilder {
         // gate on a caller-specified-path cap (e.g., role's RL2) treat
         // the SDK caller as fully authorized. Matches Go's
         // mintOwnerSelfCap (workbench-go entitysdk/app.go:782).
-        let (owner_self_cap, owner_capability_hash) = mint_owner_self_cap(
+        // Polled once, as the sweep below is: this build's stores answer at
+        // once, and one that would make the mint wait is refused.
+        let (owner_self_cap, owner_capability_hash) = ready_now(mint_owner_self_cap(
             shared
                 .keypair
                 .as_ed25519()
@@ -1662,12 +1739,33 @@ impl PeerContextBuilder {
             shared.identity_hash,
             shared.content_store.as_ref(),
             shared.location_index.as_ref(),
+            shared.pipeline.as_ref(),
             &shared.retentions,
-        )?;
+        ))
+        .unwrap_or_else(|| {
+            Err(SdkError::PeerBuild(
+                "owner self-cap: a store made the mint wait — build this peer with build_async"
+                    .into(),
+            ))
+        })?;
 
         // Before anything of this session subscribes: a durable store still
         // holds the last session's (`subscription::sweep_previous_sessions`).
-        crate::subscription::sweep_previous_sessions(&peer, &shared, &peer_id_string);
+        // The synchronous build makes in-memory and SQLite peers, whose reads
+        // answer at once; a store that makes the sweep wait belongs on
+        // `build_async`, and is refused here rather than skipped.
+        ready_now(crate::subscription::sweep_previous_sessions(
+            &peer,
+            &shared,
+            &peer_id_string,
+        ))
+        .unwrap_or_else(|| {
+            Err(SdkError::HandlerError(
+                "sdk: the previous session's subscriptions could not be read without waiting \
+                 — build this peer with build_async"
+                    .into(),
+            ))
+        })?;
         Ok(PeerContext {
             peer,
             shared,
@@ -1699,11 +1797,17 @@ impl PeerContextBuilder {
 /// Where the owner self-cap is bound, under the peer: SDK-internal (§11.5.7).
 const OWNER_SELF_CAP_PATH: &str = "system/sdk/owner-self-cap";
 
-fn mint_owner_self_cap(
+///
+/// Awaited (K-57): last session's cap, its issuance record and the signature
+/// keep are read and written through the reads and writes that wait and fail.
+/// A stored cap that cannot be read fails the build; it is never answered as
+/// *no cap* and re-minted over.
+async fn mint_owner_self_cap(
     keypair: &Keypair,
     identity_hash: Hash,
     content_store: &dyn entity_store::ContentStore,
     location_index: &dyn entity_store::LocationIndex,
+    pipeline: &dyn entity_store::WritePipeline,
     retentions: &entity_store::Retentions,
 ) -> Result<(entity_capability::CapabilityToken, Hash), SdkError> {
     let now_ms = web_time::SystemTime::now()
@@ -1776,7 +1880,10 @@ fn mint_owner_self_cap(
     // `created_at`, an unchanged cap has the stored hash, and the puts below
     // write nothing. A cap whose grants changed (a new build) is minted now.
     let cap_path = format!("/{}/{}", keypair.peer_id(), OWNER_SELF_CAP_PATH);
-    let stored = location_index.get(&cap_path);
+    let unreadable = |e: entity_store::StoreError| {
+        SdkError::PeerBuild(format!("owner self-cap: {cap_path} could not be read: {e}"))
+    };
+    let stored = location_index.lookup(&cap_path).await.map_err(unreadable)?;
     let mint = |created_at: u64| -> Result<(entity_capability::CapabilityToken, Entity), SdkError> {
         let token = entity_capability::CapabilityToken {
             minted_under: None,
@@ -1794,8 +1901,11 @@ fn mint_owner_self_cap(
             .map_err(|e| SdkError::PeerBuild(format!("encode owner self-cap: {}", e)))?;
         Ok((token, entity))
     };
-    let previous = stored
-        .and_then(|h| content_store.get(&h))
+    let stored_entity = match stored {
+        Some(h) => content_store.load(&h).await.map_err(unreadable)?,
+        None => None,
+    };
+    let previous = stored_entity
         .and_then(|e| entity_capability::CapabilityToken::from_entity(&e).ok())
         .map(|t| t.created_at);
     // ⛔ Never last session's cap once it is REVOKED (W-B7): markers are the
@@ -1813,18 +1923,25 @@ fn mint_owner_self_cap(
             },
         )
     };
-    let (token, cap_entity) = match previous.map(mint).transpose()? {
+    let candidate = previous.map(mint).transpose()?;
+    let holds_record = match &candidate {
+        Some((_, entity)) => entity_handler::holds_issuance_record_async(
+            &peer_id,
+            &entity.content_hash,
+            location_index,
+        )
+        .await
+        .map_err(unreadable)?,
+        None => false,
+    };
+    let (token, cap_entity) = match candidate {
         // -K §5.1: and never one whose issuance record this peer no longer
         // holds — a tree that kept the cap and lost the record is the
         // restart K5 makes honor nothing issued before it.
         Some((token, entity))
             if Some(entity.content_hash) == stored
                 && !revoked(&entity.content_hash)
-                && entity_handler::holds_issuance_record(
-                    &peer_id,
-                    &entity.content_hash,
-                    location_index,
-                ) =>
+                && holds_record =>
         {
             (token, entity)
         }
@@ -1832,7 +1949,8 @@ fn mint_owner_self_cap(
     };
     // ⛔ -K §5.1: the owner self-cap is a root this peer signs and presents
     // to itself as a standing principal, so it carries an issuance record.
-    entity_handler::record_issuance(&peer_id, &cap_entity, content_store, location_index)
+    entity_handler::record_issuance_async(&peer_id, &cap_entity, content_store, pipeline)
+        .await
         .map_err(|e| SdkError::PeerBuild(format!("persist owner self-cap: {}", e)))?;
     location_index.set(&cap_path, cap_entity.content_hash);
 
@@ -1870,13 +1988,14 @@ fn mint_owner_self_cap(
         .peer_entity()
         .map_err(|e| SdkError::PeerBuild(format!("owner self-cap identity: {}", e)))?;
     retentions.retain(OWNER_SELF_CAP_EFFECT, cap_hash);
-    entity_handler::keep_with_identity(
+    entity_handler::keep_with_identity_async(
         &sig_entity,
         &identity,
         content_store,
-        location_index,
+        pipeline,
         retentions,
     )
+    .await
     .map_err(|e| SdkError::PeerBuild(format!("keep owner self-cap signature: {e:?}")))?;
 
     Ok((token, cap_hash))
@@ -1901,6 +2020,10 @@ pub enum ContentRemoveOutcome {
     StillBound,
     /// The hash was already absent from the content store. No change.
     Absent,
+    /// Refused: the live set could not be established — the index or a body
+    /// on the path to `hash` could not be read. A body that cannot be read
+    /// may name `hash`, so nothing is removed (K-57). No change.
+    Unchecked,
 }
 
 /// Remove `hash` from `content_store` **iff** nothing live names it: no path in
@@ -1924,13 +2047,18 @@ pub enum ContentRemoveOutcome {
 ///
 /// The scan is `O(reachable entities)` and stops at the first path to `hash`;
 /// keep it off hot paths.
-pub fn content_remove_if_unbound(
+pub async fn content_remove_if_unbound(
     content_store: &dyn entity_store::ContentStore,
     location_index: &dyn entity_store::LocationIndex,
     hash: &Hash,
 ) -> ContentRemoveOutcome {
-    if is_live(content_store, location_index, hash) {
-        return ContentRemoveOutcome::StillBound;
+    match is_live(content_store, location_index, hash).await {
+        Ok(true) => return ContentRemoveOutcome::StillBound,
+        Ok(false) => {}
+        Err(e) => {
+            tracing::warn!(%hash, error = %e, "content_remove: the live set could not be read — not removed");
+            return ContentRemoveOutcome::Unchecked;
+        }
     }
     if content_store.remove(hash) {
         ContentRemoveOutcome::Removed
@@ -1940,22 +2068,28 @@ pub fn content_remove_if_unbound(
 }
 
 /// Is `target` bound, or reachable from a bound entity through hash references?
-fn is_live(
+///
+/// **`Err` when it cannot say** (K-57): an index that cannot be scanned, or a
+/// held body that cannot be read. Read synchronously, a large body not in
+/// memory was `None`, counted as a body that names nothing, and the blob it
+/// reached was removed. A body this store does not hold (`Ok(None)`) names
+/// nothing here and is skipped.
+async fn is_live(
     content_store: &dyn entity_store::ContentStore,
     location_index: &dyn entity_store::LocationIndex,
     target: &Hash,
-) -> bool {
-    let mut stack: Vec<Hash> = location_index
-        .list("")
+) -> Result<bool, entity_store::StoreError> {
+    let mut stack: Vec<Hash> = entity_store::scan_all(location_index, "")
+        .await?
         .into_iter()
         .map(|e| e.hash)
         .collect();
     if stack.iter().any(|h| h == target) {
-        return true;
+        return Ok(true);
     }
     let mut seen: std::collections::HashSet<Hash> = stack.iter().copied().collect();
     while let Some(h) = stack.pop() {
-        let Some(entity) = content_store.get(&h) else {
+        let Some(entity) = content_store.load(&h).await? else {
             continue;
         };
         let Ok(value) = ciborium::from_reader::<ciborium::Value, _>(entity.data.as_slice()) else {
@@ -1965,14 +2099,14 @@ fn is_live(
         hash_references(&value, &mut named);
         for n in named {
             if &n == target {
-                return true;
+                return Ok(true);
             }
             if seen.insert(n) {
                 stack.push(n);
             }
         }
     }
-    false
+    Ok(false)
 }
 
 /// Every byte string in `value`, at any depth, that parses as a `system/hash`.
@@ -2574,19 +2708,17 @@ impl EntitySDK {
         async move { resolved?.await }
     }
 
-    /// Handlers registered on `peer_id`. Sync underneath; returned as a
-    /// detached ready future for cross-arm shape parity.
+    /// Handlers registered on `peer_id`.
     pub fn discover_handlers(
         &self,
         peer_id: &str,
     ) -> impl std::future::Future<Output = Result<Vec<HandlerInfo>, SdkError>> + 'static {
         let r = self.peer_or_err(peer_id).map(|pc| pc.discover_handlers());
-        async move { r }
+        async move { r?.await }
     }
 
     /// Handlers on `peer_id` keyed by binding path — see
-    /// [`PeerContext::discover_handler_bindings`]. Sync underneath; detached
-    /// ready future for parity.
+    /// [`PeerContext::discover_handler_bindings`].
     pub fn discover_handler_bindings(
         &self,
         peer_id: &str,
@@ -2595,17 +2727,16 @@ impl EntitySDK {
         let r = self
             .peer_or_err(peer_id)
             .map(|pc| pc.discover_handler_bindings());
-        async move { r }
+        async move { r?.await }
     }
 
-    /// Types registered on `peer_id`. Sync underneath; detached ready
-    /// future for parity.
+    /// Types registered on `peer_id`.
     pub fn discover_types(
         &self,
         peer_id: &str,
     ) -> impl std::future::Future<Output = Result<Vec<TypeInfo>, SdkError>> + 'static {
         let r = self.peer_or_err(peer_id).map(|pc| pc.discover_types());
-        async move { r }
+        async move { r?.await }
     }
 
     /// Total entities in `peer_id`'s content store. Sync + O(1); detached
@@ -2639,7 +2770,7 @@ impl EntitySDK {
     }
 
     /// Read a specific inbox delivery on `peer_id` by path relative to
-    /// `system/inbox/`. Sync underneath; detached ready future for parity.
+    /// `system/inbox/`.
     pub fn inbox_get(
         &self,
         peer_id: &str,
@@ -2648,7 +2779,7 @@ impl EntitySDK {
         let r = self
             .peer_or_err(peer_id)
             .map(|pc| pc.inbox_get(relative_path));
-        async move { r }
+        async move { r?.await }
     }
 
     /// Storage backend kind for `peer_id`'s PeerContext — one of
@@ -3199,7 +3330,7 @@ impl PeerContext {
     /// **Persistence and revocation.** The cap is content-addressed and
     /// content-store-persisted; its signature lands as a sibling entity.
     /// This helper does **not** bind the cap at a tree path — use
-    /// [`mint_chain_capability_bound`](Self::mint_chain_capability_bound)
+    /// [`mint_chain_capability_bound_async`](Self::mint_chain_capability_bound_async)
     /// when you need V7 §5.1 `is_revoked` walks to find the root.
     ///
     /// Returns `Err(SdkError::HandlerError(...))` for an empty
@@ -3266,31 +3397,6 @@ impl PeerContext {
         Ok((cap_entity, sig_entity))
     }
 
-    #[deprecated(
-        note = "use `mint_chain_capability_async`: it keeps the issuance record before the token is handed back (K-56)"
-    )]
-    pub fn mint_chain_capability(
-        &self,
-        grants: Vec<entity_capability::GrantEntry>,
-    ) -> Result<Entity, SdkError> {
-        let (cap_entity, sig_entity) = self.chain_capability_and_signature(grants)?;
-        // ⛔ -K §5.1: a chain capability is a root this peer signs and later
-        // presents to itself as a standing principal, so it is recorded.
-        entity_handler::record_issuance(
-            self.shared.peer_id.as_str(),
-            &cap_entity,
-            self.shared.content_store.as_ref(),
-            self.shared.location_index.as_ref(),
-        )
-        .map_err(|e| SdkError::HandlerError(format!("persist chain cap: {}", e)))?;
-        self.shared
-            .content_store
-            .put(sig_entity)
-            .map_err(|e| SdkError::HandlerError(format!("persist chain cap signature: {}", e)))?;
-
-        Ok(cap_entity)
-    }
-
     /// ⭐ [`Self::mint_chain_capability`], awaited (K-56's remainder): the
     /// issuance record and the signature are written in a write scope that
     /// **commits before the token is handed back**, so on a store that keeps
@@ -3344,38 +3450,6 @@ impl PeerContext {
         .await;
         written?;
         commit.map_err(|e| sdk_error_of_store(&e, "chain cap: not kept"))?;
-        Ok(cap_entity)
-    }
-
-    /// Bound variant of [`mint_chain_capability`](Self::mint_chain_capability):
-    /// mints the cap and binds it at `tree_path` so V7 §5.1
-    /// `is_revoked` walks can find the root. Use for chains whose
-    /// dispatch caps are long-lived.
-    ///
-    /// Convention: `system/capability/grants/chain/{chain-id}` keeps
-    /// chain caps under a discoverable subtree. The path is opaque
-    /// to the capability system itself (V7 §5.1 calls it
-    /// implementation-defined for non-handler-grant capabilities).
-    ///
-    /// Matches Go SDK's `AppPeer.MintChainCapabilityBound` in
-    /// `workbench-go/entitysdk/capability_mint.go:110`.
-    #[deprecated(note = "use `mint_chain_capability_bound_async` (K-56)")]
-    pub fn mint_chain_capability_bound(
-        &self,
-        grants: Vec<entity_capability::GrantEntry>,
-        tree_path: impl Into<String>,
-    ) -> Result<Entity, SdkError> {
-        let tree_path = tree_path.into();
-        if tree_path.is_empty() {
-            return Err(SdkError::HandlerError(
-                "mint_chain_capability_bound requires a non-empty tree path".into(),
-            ));
-        }
-        #[allow(deprecated)]
-        let cap_entity = self.mint_chain_capability(grants)?;
-        self.shared
-            .location_index
-            .set(&tree_path, cap_entity.content_hash);
         Ok(cap_entity)
     }
 
@@ -3616,22 +3690,47 @@ impl PeerContext {
     /// to surface "this operation will fail" UX *before* dispatching,
     /// without re-implementing the chain walk.
     ///
-    /// Returns `false` on any chain-walk failure (unreachable parent,
+    /// `Ok(false)` on any chain-walk failure (unreachable parent,
     /// malformed cap entity, multi-sig root). Fails closed — never
-    /// returns `true` on uncertainty.
+    /// `true` on uncertainty. **`Err` when a link this peer holds cannot be
+    /// read** (K-57): that is not an answer about the chain.
     ///
-    /// Per Dom feedback (Ask (c)). Thin pass-through to
-    /// `entity_protocol::is_operator_class_for`; the SDK boundary is
-    /// the right place to consult it so app code doesn't reach into
-    /// `entity_protocol` directly.
-    pub fn is_operator_class_for(&self, cap_hash: &Hash, target_pattern: &str) -> bool {
+    /// Per Dom feedback (Ask (c)). The chain is loaded through the awaited
+    /// read, then judged by `entity_protocol::is_operator_class_for` over what
+    /// was loaded; the SDK boundary is the right place to consult it so app
+    /// code doesn't reach into `entity_protocol` directly.
+    pub fn is_operator_class_for(&self, cap_hash: &Hash, target_pattern: &str) -> SdkFuture<bool> {
+        /// Deeper than any chain the kernel's walk accepts.
+        const MAX_LINKS: usize = 64;
         let content_store = self.shared.content_store.clone();
-        entity_protocol::is_operator_class_for(
-            cap_hash,
-            target_pattern,
-            &self.shared.identity_hash,
-            |h| content_store.get(h),
-        )
+        let root = self.shared.identity_hash;
+        let (leaf, target) = (*cap_hash, target_pattern.to_string());
+        Box::pin(async move {
+            let mut chain: std::collections::HashMap<Hash, Entity> =
+                std::collections::HashMap::new();
+            let mut next = Some(leaf);
+            while let Some(h) = next.take() {
+                if chain.len() >= MAX_LINKS || chain.contains_key(&h) {
+                    break;
+                }
+                let Some(link) = content_store.load(&h).await.map_err(|e| {
+                    SdkError::HandlerError(format!("capability {h} could not be read: {e}"))
+                })?
+                else {
+                    break;
+                };
+                next = entity_capability::CapabilityToken::from_entity(&link)
+                    .ok()
+                    .and_then(|t| t.parent);
+                chain.insert(h, link);
+            }
+            Ok(entity_protocol::is_operator_class_for(
+                &leaf,
+                &target,
+                &root,
+                |h| chain.get(h).cloned(),
+            ))
+        })
     }
 
     /// Get entity at path — dispatched through system/tree handler.
@@ -4175,12 +4274,13 @@ impl PeerContext {
     /// survives ([`content_remove_if_unbound`]; REVISION 3.17 H-1). The scan
     /// is O(reachable entities); call it off the hot path (e.g. behind a
     /// debounce), not per keystroke.
-    pub fn content_remove(&self, hash: &Hash) -> ContentRemoveOutcome {
+    pub async fn content_remove(&self, hash: &Hash) -> ContentRemoveOutcome {
         content_remove_if_unbound(
             self.peer.content_store().as_ref(),
             self.peer.location_index().as_ref(),
             hash,
         )
+        .await
     }
 
     // -- Handler discovery --
@@ -4192,14 +4292,14 @@ impl PeerContext {
     /// ⚠ Identifies each handler only by [`HandlerInfo::pattern`], which is
     /// advertisement. To ask *is X installed*, use
     /// [`discover_handler_bindings`](Self::discover_handler_bindings).
-    pub fn discover_handlers(&self) -> Vec<HandlerInfo> {
-        let mut handlers: Vec<HandlerInfo> = self
-            .discover_handler_bindings()
-            .into_iter()
-            .map(|(_, info)| info)
-            .collect();
-        handlers.sort_by(|a, b| a.pattern.cmp(&b.pattern));
-        handlers
+    pub fn discover_handlers(&self) -> SdkFuture<Vec<HandlerInfo>> {
+        let bindings = self.discover_handler_bindings();
+        Box::pin(async move {
+            let mut handlers: Vec<HandlerInfo> =
+                bindings.await?.into_iter().map(|(_, info)| info).collect();
+            handlers.sort_by(|a, b| a.pattern.cmp(&b.pattern));
+            Ok(handlers)
+        })
     }
 
     /// Every handler manifest on this peer, keyed by its **binding** — the
@@ -4210,26 +4310,26 @@ impl PeerContext {
     /// an advertisement-only glob and differs for `system/content` and
     /// `system/type/constraint`. Join on the binding, never the pattern
     /// (`K-28`, `entity-browser-rust`).
-    pub fn discover_handler_bindings(&self) -> Vec<(String, HandlerInfo)> {
-        let store = self.store();
+    ///
+    /// Owning, and awaited: a manifest that cannot be read is `Err`, never a
+    /// handler left off the list — *is X installed* is answered from this, and
+    /// a dropped manifest reads as *not installed* (K-57).
+    pub fn discover_handler_bindings(&self) -> SdkFuture<Vec<(String, HandlerInfo)>> {
+        let reads = OwnedReads::of(self);
         let prefix = format!("/{}/system/handler/", self.peer_id_string);
-        let mut handlers = Vec::new();
-
-        for entry in store.list(&prefix) {
-            let Some(binding) = entry.path.strip_prefix(&prefix) else {
-                continue;
-            };
-            let entity = match store.get(&entry.path) {
-                Some(e) => e,
-                None => continue,
-            };
-            if let Some(info) = HandlerInfo::from_entity(&entity) {
-                handlers.push((binding.to_string(), info));
-            }
-        }
-
-        handlers.sort_by(|a, b| a.0.cmp(&b.0));
-        handlers
+        Box::pin(async move {
+            let mut handlers: Vec<(String, HandlerInfo)> = reads
+                .list_entities(&prefix)
+                .await?
+                .into_iter()
+                .filter_map(|(path, entity)| {
+                    let binding = path.strip_prefix(&prefix)?.to_string();
+                    HandlerInfo::from_entity(&entity).map(|info| (binding, info))
+                })
+                .collect();
+            handlers.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok(handlers)
+        })
     }
 
     // -- Inbox introspection (SDK-EXTENSION-OPERATIONS §7) --
@@ -4250,14 +4350,16 @@ impl PeerContext {
     /// `system/inbox/`. e.g. `inbox_get("sub-1/event-42")` reads the
     /// fully qualified path `/{pid}/system/inbox/sub-1/event-42`.
     ///
-    /// Returns `None` if no entity is bound at that path.
-    pub fn inbox_get(&self, relative_path: &str) -> Option<Entity> {
+    /// `Ok(None)` if no entity is bound at that path; `Err` if it cannot be
+    /// read (K-57).
+    pub fn inbox_get(&self, relative_path: &str) -> SdkFuture<Option<Entity>> {
         let path = format!(
             "/{}/system/inbox/{}",
             self.peer_id_string,
             relative_path.trim_start_matches('/')
         );
-        self.store().get(&path)
+        let reads = OwnedReads::of(self);
+        Box::pin(async move { reads.load(&path).await })
     }
 
     /// Deliver `params` into the inbox at `target_path`. Wraps
@@ -4351,24 +4453,22 @@ impl PeerContext {
     /// SDK-OPERATIONS §9.2.
     ///
     /// Uses L0 store access (type registry is peer-internal metadata).
-    pub fn discover_types(&self) -> Vec<TypeInfo> {
-        let store = self.store();
+    ///
+    /// Owning, and awaited: a type that cannot be read is `Err`, never left
+    /// off the list (K-57).
+    pub fn discover_types(&self) -> SdkFuture<Vec<TypeInfo>> {
+        let reads = OwnedReads::of(self);
         let prefix = format!("/{}/system/type/", self.peer_id_string);
-        let entries = store.list(&prefix);
-        let mut types = Vec::new();
-
-        for entry in entries {
-            let entity = match store.get(&entry.path) {
-                Some(e) => e,
-                None => continue,
-            };
-            if let Some(info) = TypeInfo::from_entity(&entity) {
-                types.push(info);
-            }
-        }
-
-        types.sort_by(|a, b| a.type_path.cmp(&b.type_path));
-        types
+        Box::pin(async move {
+            let mut types: Vec<TypeInfo> = reads
+                .list_entities(&prefix)
+                .await?
+                .iter()
+                .filter_map(|(_, entity)| TypeInfo::from_entity(entity))
+                .collect();
+            types.sort_by(|a, b| a.type_path.cmp(&b.type_path));
+            Ok(types)
+        })
     }
 
     // -- Wake signal --
@@ -4643,13 +4743,6 @@ impl<'a> Scope<'a> {
             .await
     }
 
-    /// Store an entity at a relative path (L0 — direct store access).
-    #[deprecated(note = "use `put_async` (K-55)")]
-    #[allow(deprecated)]
-    pub fn put(&self, relative: &str, entity: Entity) -> Result<Hash, SdkError> {
-        self.peer_ctx.store().put(&self.resolve(relative), entity)
-    }
-
     /// List entries under a relative prefix (L0 — direct store access).
     pub fn list(&self, relative: &str) -> Vec<LocationEntry> {
         self.peer_ctx.store().list(&self.resolve(relative))
@@ -4667,13 +4760,6 @@ impl<'a> Scope<'a> {
             .store()
             .remove_async(&self.resolve(relative))
             .await
-    }
-
-    /// Remove an entity at a relative path (L0 — direct store access).
-    #[deprecated(note = "use `remove_async` (K-55)")]
-    #[allow(deprecated)]
-    pub fn remove(&self, relative: &str) -> bool {
-        self.peer_ctx.store().remove(&self.resolve(relative))
     }
 
     /// Create a sub-scope with an additional prefix segment.
@@ -4992,9 +5078,11 @@ pub struct ContentLookup {
 }
 
 impl ContentLookup {
-    /// Look up an entity by its content hash.
+    /// Look up an entity by its content hash, synchronously: from the store
+    /// when it answers at once, from the copy a read that had to wait filled
+    /// (`crate::body_copy`, B-161); `None` for this frame while it is read.
     pub fn get_by_hash(&self, hash: &Hash) -> Option<Entity> {
-        self.store.get(hash)
+        crate::body_copy::read_held(&self.store, hash).entity()
     }
 
     /// Whether the content store holds an entity for this hash, without
@@ -5040,9 +5128,25 @@ pub struct StoreAccess<'a> {
 }
 
 impl<'a> StoreAccess<'a> {
-    /// Get the entity at an absolute path.
+    /// Get the entity at an absolute path — **the synchronous L0 read a
+    /// render draws from** (B-161, K-57). The binding is read from the index;
+    /// the body from the store when it answers at once, else from the copy a
+    /// read that had to wait fills (`crate::body_copy`): `None` for this frame
+    /// while it is read, and [`crate::body_copy::generation`] advances when it
+    /// lands. ⛔ `None` is not *absent* when [`Self::has`] says held: never
+    /// answer it with a write. [`Self::read`] says which.
     pub fn get(&self, path: &str) -> Option<Entity> {
-        self.peer_ctx.peer.tree().get(path)
+        self.read(path).entity()
+    }
+
+    /// [`Self::get`], saying which of the four answers it is: here, still being
+    /// read, held and unreadable, or not held (`None`: nothing bound).
+    pub fn read(&self, path: &str) -> crate::body_copy::HeldRead {
+        #[allow(clippy::disallowed_methods)] // the synchronous index read step 5 keeps
+        let Some(hash) = self.peer_ctx.peer.location_index().get(path) else {
+            return crate::body_copy::HeldRead::NotHeld;
+        };
+        crate::body_copy::read_held(self.peer_ctx.peer.content_store(), &hash)
     }
 
     /// Get an entity directly by its content hash, bypassing the path index.
@@ -5057,7 +5161,7 @@ impl<'a> StoreAccess<'a> {
     /// (e.g., the hash was from a deletion event, or the entity has
     /// been garbage-collected).
     pub fn get_by_hash(&self, hash: &Hash) -> Option<Entity> {
-        self.peer_ctx.peer.content_store().get(hash)
+        crate::body_copy::read_held(self.peer_ctx.peer.content_store(), hash).entity()
     }
 
     /// Clone-friendly content lookup handle suitable for spawned tasks
@@ -5105,76 +5209,6 @@ impl<'a> StoreAccess<'a> {
         }
     }
 
-    /// Store an entity at an absolute path.
-    ///
-    /// ⚠ **Synchronous: it discards what the write's consumers did**, so a
-    /// halted write reports success, and on a store that commits later
-    /// (IndexedDB) the write is visible before it is kept. Use
-    /// [`Self::put_async`]; this is deleted with the synchronous write (K-55).
-    #[deprecated(
-        note = "use `put_async`: it waits until the write is kept and reports a halt (K-55)"
-    )]
-    pub fn put(&self, path: &str, entity: Entity) -> Result<Hash, SdkError> {
-        let hash = self
-            .peer_ctx
-            .peer
-            .tree()
-            .put(path, entity)
-            .map_err(|e| SdkError::TreeError(e.to_string()))?;
-        self.peer_ctx.generation.fetch_add(1, Ordering::Relaxed);
-        Ok(hash)
-    }
-
-    /// Store a content-addressed entity with **no tree binding**, keyed by
-    /// its own content hash. Returns that hash.
-    ///
-    /// The write half of [`Self::get_by_hash`]. Use it for an entity that is
-    /// named by hash and by nothing else — a `system/content` blob or chunk
-    /// behind a pointer payload, or an application's own document under
-    /// `PROPOSAL-APP-CONVENTION-APPLICATION` §2.1 R3. Idempotent, because the
-    /// key *is* the content: the same bytes stored twice are stored once.
-    ///
-    /// ⛔ **Content nothing REACHES is eligible for collection once orphan GC
-    /// lands, so make whatever must be held reachable from a binding** —
-    /// bound itself, or named by hash from an entity that is, transitively.
-    /// The rule is reachability, not a name of its own: a file's chunks are
-    /// held through its blob and the file entity, and a version history's
-    /// through its `head` binding, though no binding names a chunk. Nothing
-    /// collects unreachable content today and nothing promises it never will:
-    /// `OpfsContentStore` defers orphan GC *"until a consumer needs it"*, and
-    /// `entity-registry`'s `local_name.rs` already relies on *"a failed
-    /// pointer-write leaves an orphan body, GC'd later"*. For an app's own
-    /// document that means a bound release entity whose `system/hash` names
-    /// it, which is what R3's shape gives you anyway.
-    ///
-    /// L0, like every method on this handle: it bypasses handler dispatch and
-    /// capability checks. It adds **no authority** — whoever holds the
-    /// `PeerContext` can already reach the content store — and there is no
-    /// tree binding for a capability check to be *about*.
-    ///
-    /// ⚠ **Does not bump `generation`.** [`Self::put`] bumps it because a tree
-    /// binding changed; a keyless put changes no tree, and a render loop
-    /// polling `generation` would redraw for nothing.
-    ///
-    /// ⛔ **The carried `content_hash` is recomputed before the store sees it,
-    /// and a mismatch is refused.** The content store keys by the hash the
-    /// entity *carries* and skips a put whose key it already holds, so an
-    /// entity whose hash does not match its `{type, data}` would sit under
-    /// another entity's name — and shadow the real one when it arrived. With
-    /// no tree binding there is no later reader to notice; the worker's
-    /// `ContentPut` hands this method a hash that crossed a wire.
-    #[deprecated(note = "use `put_content_async`: it waits until the content is kept (K-55)")]
-    pub fn put_content(&self, entity: Entity) -> Result<Hash, SdkError> {
-        entity
-            .validate()
-            .map_err(|e| SdkError::TreeError(format!("content store put: {e}")))?;
-        self.peer_ctx
-            .peer
-            .content_store()
-            .put(entity)
-            .map_err(|e| SdkError::TreeError(format!("content store put: {e}")))
-    }
-
     /// [`Self::put_content`], awaited: the content is stored in a write scope
     /// and kept before this returns (K-55). `Err` with the refusal's pair when
     /// the store refused it or its commit (`507` / `500`).
@@ -5210,6 +5244,34 @@ impl<'a> StoreAccess<'a> {
     /// held entity that could not be read — never absence.
     pub async fn load_by_hash(&self, hash: &Hash) -> entity_store::LoadResult {
         self.peer_ctx.peer.content_store().load(hash).await
+    }
+
+    /// [`Self::get`] for a caller that can await: the entity at an absolute
+    /// path, through the index's waiting read and the body's. `Err` is a
+    /// binding or a body that could not be read — never absence (K-57).
+    pub async fn load(&self, path: &str) -> entity_store::LoadResult {
+        self.peer_ctx.peer.tree().load(path).await
+    }
+
+    /// [`Self::list_entities`] for a caller that can await: every (path,
+    /// entity) pair under `prefix`, read through `scan_all` and `load`. A
+    /// binding whose body this peer does not hold is left out, as there; an
+    /// index or a body that cannot be read is `Err`, where the synchronous
+    /// form drops it silently (K-57).
+    pub async fn list_entities_async(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<(String, Entity)>, entity_store::StoreError> {
+        let content = self.peer_ctx.peer.content_store();
+        let mut out = Vec::new();
+        for entry in
+            entity_store::scan_all(self.peer_ctx.peer.location_index().as_ref(), prefix).await?
+        {
+            if let Some(entity) = content.load(&entry.hash).await? {
+                out.push((entry.path, entity));
+            }
+        }
+        Ok(out)
     }
 
     /// List entries under a prefix.
@@ -5292,18 +5354,6 @@ impl<'a> StoreAccess<'a> {
             }
             Ok((removed.is_some(), outcome))
         }
-    }
-
-    /// Remove an entity at a path.
-    #[deprecated(
-        note = "use `remove_async`: it waits until the removal is kept and reports a halt (K-55)"
-    )]
-    pub fn remove(&self, path: &str) -> bool {
-        let removed = self.peer_ctx.peer.location_index().remove(path);
-        if removed.is_some() {
-            self.peer_ctx.generation.fetch_add(1, Ordering::Relaxed);
-        }
-        removed.is_some()
     }
 
     // -- Reactive observation (L0 — bypasses dispatch) --
@@ -5558,7 +5608,7 @@ mod tests {
     /// recording for paths matching `pattern`. The history engine's emit
     /// hook checks the cached config table on every tree change.
     #[cfg(not(target_arch = "wasm32"))]
-    fn seed_history_config(ctx: &PeerContext, pattern: &str) {
+    async fn seed_history_config(ctx: &PeerContext, pattern: &str) {
         use entity_ecf::Value;
         let pid = ctx.peer_id();
         let cfg_path = format!("/{}/system/history/config/test-cfg", pid);
@@ -5567,7 +5617,7 @@ mod tests {
             (entity_ecf::text("pattern"), entity_ecf::text(pattern)),
         ]));
         let cfg_entity = Entity::new("system/history/config", data).unwrap();
-        ctx.store().put(&cfg_path, cfg_entity).unwrap();
+        ctx.store().put_async(&cfg_path, cfg_entity).await.unwrap();
     }
 
     fn make_sdk() -> EntitySDK {
@@ -5831,12 +5881,13 @@ mod tests {
         assert!(!ctx.store().has("nonexistent/path"));
     }
 
-    #[test]
-    fn tree_list_returns_qualified_paths() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn tree_list_returns_qualified_paths() {
         let ctx = make_peer_context();
         let path = format!("/{}/docs/readme", ctx.peer_id());
         ctx.store()
-            .put(&path, make_entity("test/t", "hello"))
+            .put_async(&path, make_entity("test/t", "hello"))
+            .await
             .unwrap();
         let entries = ctx.store().list(&format!("/{}/docs/", ctx.peer_id()));
         assert_eq!(entries.len(), 1);
@@ -5866,8 +5917,8 @@ mod tests {
         assert!(ctx.path_count() > 0);
     }
 
-    #[test]
-    fn content_remove_refuses_bound_and_reaps_unbound() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn content_remove_refuses_bound_and_reaps_unbound() {
         use entity_entity::Entity;
         let ctx = make_peer_context();
         let store = ctx.store();
@@ -5876,21 +5927,27 @@ mod tests {
         // A value bound at a path is in the content store.
         let e1 = Entity::new("app/test/save", b"v1".to_vec()).unwrap();
         let h1 = e1.content_hash;
-        store.put(&p, e1).unwrap();
+        store.put_async(&p, e1).await.unwrap();
         // Refused while the path still binds it (pitfall #1).
-        assert_eq!(ctx.content_remove(&h1), ContentRemoveOutcome::StillBound);
+        assert_eq!(
+            ctx.content_remove(&h1).await,
+            ContentRemoveOutcome::StillBound
+        );
 
         // Overwrite the path → h1 is now superseded / unbound.
         let e2 = Entity::new("app/test/save", b"v2".to_vec()).unwrap();
         let h2 = e2.content_hash;
-        store.put(&p, e2).unwrap();
+        store.put_async(&p, e2).await.unwrap();
         assert_ne!(h1, h2);
 
         // h1 is now reclaimable; h2 (the live binding) is still refused.
-        assert_eq!(ctx.content_remove(&h1), ContentRemoveOutcome::Removed);
-        assert_eq!(ctx.content_remove(&h2), ContentRemoveOutcome::StillBound);
+        assert_eq!(ctx.content_remove(&h1).await, ContentRemoveOutcome::Removed);
+        assert_eq!(
+            ctx.content_remove(&h2).await,
+            ContentRemoveOutcome::StillBound
+        );
         // A second reclaim of h1 is now a no-op (already gone).
-        assert_eq!(ctx.content_remove(&h1), ContentRemoveOutcome::Absent);
+        assert_eq!(ctx.content_remove(&h1).await, ContentRemoveOutcome::Absent);
     }
 
     /// REVISION 3.17 DRAFT 3 H-1 (`REV-RETAIN-CLOSURE`'s shape): a version is
@@ -5898,8 +5955,8 @@ mod tests {
     /// → file record → blob. After the file is overwritten at its path, the old
     /// record and blob are bound nowhere, and a binding-only reclaim reaped them
     /// out from under the retained version. Both are still live.
-    #[test]
-    fn content_remove_keeps_every_byte_a_retained_version_names() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn content_remove_keeps_every_byte_a_retained_version_names() {
         use entity_entity::Entity;
         let ctx = make_peer_context();
         let store = ctx.store();
@@ -5920,7 +5977,7 @@ mod tests {
         let file = Entity::new("app/test/file", map(vec![("blob", bstr(&blob_h))])).unwrap();
         let file_h = file.content_hash;
         let file_path = format!("/{pid}/app/test/doc");
-        store.put(&file_path, file).unwrap();
+        store.put_async(&file_path, file).await.unwrap();
         let trie = Entity::new("system/tree/node", map(vec![("doc", bstr(&file_h))])).unwrap();
         let trie_h = cs.put(trie).unwrap();
         let version = Entity::new(
@@ -5932,11 +5989,11 @@ mod tests {
         )
         .unwrap();
         let head_path = format!("/{pid}/system/revision/test/head");
-        store.put(&head_path, version).unwrap();
+        store.put_async(&head_path, version).await.unwrap();
 
         // Overwrite the file: the earlier record and its blob are bound nowhere.
         let later = Entity::new("app/test/file", map(vec![("blob", bstr(&trie_h))])).unwrap();
-        store.put(&file_path, later).unwrap();
+        store.put_async(&file_path, later).await.unwrap();
         assert!(ctx
             .peer
             .location_index()
@@ -5945,15 +6002,15 @@ mod tests {
             .all(|e| e.hash != file_h));
 
         assert_eq!(
-            ctx.content_remove(&file_h),
+            ctx.content_remove(&file_h).await,
             ContentRemoveOutcome::StillBound
         );
         assert_eq!(
-            ctx.content_remove(&blob_h),
+            ctx.content_remove(&blob_h).await,
             ContentRemoveOutcome::StillBound
         );
         assert!(
-            cs.get(&blob_h).is_some(),
+            cs.load(&blob_h).await.expect("a read").is_some(),
             "the retained version's bytes survive"
         );
 
@@ -5963,11 +6020,14 @@ mod tests {
         // name the earlier record too, which is the same rule.)
         let orphan = Entity::new("system/content/blob", b"named by nothing".to_vec()).unwrap();
         let orphan_h = cs.put(orphan).unwrap();
-        assert_eq!(ctx.content_remove(&orphan_h), ContentRemoveOutcome::Removed);
+        assert_eq!(
+            ctx.content_remove(&orphan_h).await,
+            ContentRemoveOutcome::Removed
+        );
     }
 
-    #[test]
-    fn content_remove_keeps_a_deduped_blob_shared_by_another_path() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn content_remove_keeps_a_deduped_blob_shared_by_another_path() {
         use entity_entity::Entity;
         let ctx = make_peer_context();
         let store = ctx.store();
@@ -5977,18 +6037,76 @@ mod tests {
         // Two paths bind the SAME bytes → one deduped blob, one hash.
         let a = Entity::new("app/test/save", b"shared".to_vec()).unwrap();
         let h = a.content_hash;
-        store.put(&pa, a).unwrap();
+        store.put_async(&pa, a).await.unwrap();
         let b = Entity::new("app/test/save", b"shared".to_vec()).unwrap();
         assert_eq!(b.content_hash, h);
-        store.put(&pb, b).unwrap();
+        store.put_async(&pb, b).await.unwrap();
 
         // Unbind /…/a; /…/b still binds the shared hash → must NOT reap.
-        store.remove(&pa);
-        assert_eq!(ctx.content_remove(&h), ContentRemoveOutcome::StillBound);
+        store.remove_async(&pa).await.unwrap();
+        assert_eq!(
+            ctx.content_remove(&h).await,
+            ContentRemoveOutcome::StillBound
+        );
 
         // Unbind /…/b too → now safely reclaimable.
-        store.remove(&pb);
-        assert_eq!(ctx.content_remove(&h), ContentRemoveOutcome::Removed);
+        store.remove_async(&pb).await.unwrap();
+        assert_eq!(ctx.content_remove(&h).await, ContentRemoveOutcome::Removed);
+    }
+
+    /// K-57: a body on the path to `hash` that cannot be read may name it, so
+    /// the reclaim refuses. Read synchronously, the unreadable record was
+    /// `None`, counted as naming nothing, and the blob it reaches was removed.
+    #[tokio::test(flavor = "current_thread")]
+    async fn content_remove_refuses_when_a_body_on_the_path_cannot_be_read() {
+        use entity_entity::Entity;
+        use entity_store::{ContentStore, LocationIndex};
+        let store = entity_store::testing::ColdBodiesStore::new();
+        let index = entity_store::MemoryLocationIndex::new();
+        let blob = Entity::new("system/blob", b"bytes".to_vec()).unwrap();
+        let blob_h = store.put(blob).unwrap();
+        let record = Entity::new(
+            "app/test/record",
+            to_ecf(&ciborium::Value::Map(vec![(
+                text("blob"),
+                ciborium::Value::Bytes(blob_h.to_bytes().to_vec()),
+            )])),
+        )
+        .unwrap();
+        let record_h = store.put(record).unwrap();
+        #[allow(clippy::disallowed_methods)] // a fixture's binding, not a write path
+        index.set("/p/app/test/record", record_h);
+        assert_eq!(
+            content_remove_if_unbound(&store, &index, &blob_h).await,
+            ContentRemoveOutcome::StillBound
+        );
+
+        store.make_unreadable(record_h);
+        assert_eq!(
+            content_remove_if_unbound(&store, &index, &blob_h).await,
+            ContentRemoveOutcome::Unchecked
+        );
+        assert!(
+            store.has(&blob_h),
+            "a blob an unreadable body may name is kept"
+        );
+    }
+
+    /// K-57: an index that cannot be scanned cannot say what is bound.
+    #[tokio::test(flavor = "current_thread")]
+    async fn content_remove_refuses_when_the_index_cannot_be_scanned() {
+        use entity_entity::Entity;
+        use entity_store::ContentStore;
+        let store = entity_store::MemoryContentStore::new();
+        let index = entity_store::testing::UnreadableUnder::new("");
+        let h = store
+            .put(Entity::new("system/blob", b"orphan".to_vec()).unwrap())
+            .unwrap();
+        assert_eq!(
+            content_remove_if_unbound(&store, &index, &h).await,
+            ContentRemoveOutcome::Unchecked
+        );
+        assert!(store.has(&h));
     }
 
     #[test]
@@ -5997,21 +6115,27 @@ mod tests {
         assert_eq!(ctx.store().generation(), 0);
     }
 
-    #[test]
-    fn tree_put_increments_generation() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn tree_put_increments_generation() {
         let ctx = make_peer_context();
         let p1 = format!("/{}/test/a", ctx.peer_id());
         let p2 = format!("/{}/test/b", ctx.peer_id());
-        ctx.store().put(&p1, make_entity("t", "1")).unwrap();
+        ctx.store()
+            .put_async(&p1, make_entity("t", "1"))
+            .await
+            .unwrap();
         assert_eq!(ctx.store().generation(), 1);
-        ctx.store().put(&p2, make_entity("t", "2")).unwrap();
+        ctx.store()
+            .put_async(&p2, make_entity("t", "2"))
+            .await
+            .unwrap();
         assert_eq!(ctx.store().generation(), 2);
     }
 
-    #[test]
-    fn discover_handlers_finds_system_tree() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn discover_handlers_finds_system_tree() {
         let ctx = make_peer_context();
-        let handlers = ctx.discover_handlers();
+        let handlers = ctx.discover_handlers().await.unwrap();
         assert!(
             !handlers.is_empty(),
             "should discover bootstrapped handlers"
@@ -6023,10 +6147,10 @@ mod tests {
         assert!(!tree.operations.is_empty());
     }
 
-    #[test]
-    fn discover_handlers_sorted() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn discover_handlers_sorted() {
         let ctx = make_peer_context();
-        let handlers = ctx.discover_handlers();
+        let handlers = ctx.discover_handlers().await.unwrap();
         for pair in handlers.windows(2) {
             assert!(
                 pair[0].pattern <= pair[1].pattern,
@@ -6035,17 +6159,92 @@ mod tests {
         }
     }
 
+    /// K-57: a link of the chain this peer holds and cannot read is `Err`,
+    /// never an answer about the chain.
+    #[tokio::test(flavor = "current_thread")]
+    async fn is_operator_class_for_refuses_a_link_it_cannot_read() {
+        let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let ctx = PeerContextBuilder::new()
+            .generate_keypair()
+            .content_store(store.clone())
+            .build()
+            .unwrap();
+        let cap = ctx.owner_capability_hash();
+        assert!(ctx
+            .is_operator_class_for(&cap, "system/capability/grants/foo")
+            .await
+            .is_ok());
+        store.make_unreadable(cap);
+        assert!(ctx
+            .is_operator_class_for(&cap, "system/capability/grants/foo")
+            .await
+            .is_err());
+    }
+
+    /// K-57: last session's owner self-cap that cannot be read fails the
+    /// mint; it is never answered as *no cap* and re-minted over.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_owner_self_cap_mint_refuses_a_stored_cap_it_cannot_read() {
+        let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let ctx = PeerContextBuilder::new()
+            .generate_keypair()
+            .content_store(store.clone())
+            .build()
+            .unwrap();
+        let shared = ctx.peer_shared();
+        let mint = || {
+            mint_owner_self_cap(
+                shared.keypair.as_ed25519().unwrap(),
+                shared.identity_hash,
+                shared.content_store.as_ref(),
+                shared.location_index.as_ref(),
+                shared.pipeline.as_ref(),
+                &shared.retentions,
+            )
+        };
+        let (_, again) = mint()
+            .await
+            .expect("fixture: a readable stored cap is reused");
+        assert_eq!(again, ctx.owner_capability_hash(), "fixture: the same cap");
+
+        store.make_unreadable(again);
+        assert!(mint().await.is_err());
+    }
+
+    /// K-57: *is X installed* is answered from this list, so a manifest that
+    /// cannot be read is an error, never a handler that is not there.
+    #[tokio::test(flavor = "current_thread")]
+    async fn discover_handler_bindings_refuses_a_manifest_it_cannot_read() {
+        let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let ctx = PeerContextBuilder::new()
+            .generate_keypair()
+            .content_store(store.clone())
+            .build()
+            .unwrap();
+        let listed = ctx.discover_handler_bindings().await.unwrap();
+        assert!(!listed.is_empty(), "fixture: the peer has handlers");
+        let prefix = format!("/{}/system/handler/", ctx.peer_id());
+        let manifest = ctx
+            .store()
+            .hash_at(&format!("{prefix}{}", listed[0].0))
+            .expect("fixture: bound");
+
+        store.make_unreadable(manifest);
+        assert!(ctx.discover_handler_bindings().await.is_err());
+        assert!(ctx.discover_handlers().await.is_err());
+    }
+
     /// `K-28`: the binding is what a call resolves through, so it is what
     /// *is X installed* must read. Every binding is unique and the walk
     /// returns the same population `discover_handlers` does. ⚠ The SDK's test
     /// peer bootstraps neither handler whose pattern differs from its binding
     /// (the K-21a pair), so this row cannot show the two keys diverging; the
     /// population equality is `core/peer`'s K-21a gate.
-    #[test]
-    fn discover_handler_bindings_keys_on_the_binding_not_the_pattern() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn discover_handler_bindings_keys_on_the_binding_not_the_pattern() {
         let ctx = make_peer_context();
-        let bound = ctx.discover_handler_bindings();
-        assert_eq!(bound.len(), ctx.discover_handlers().len());
+        let bound = ctx.discover_handler_bindings().await.unwrap();
+        assert_eq!(bound.len(), ctx.discover_handlers().await.unwrap().len());
         let keys: Vec<&str> = bound.iter().map(|(b, _)| b.as_str()).collect();
         let mut sorted = keys.clone();
         sorted.sort();
@@ -6054,20 +6253,20 @@ mod tests {
         assert!(keys.contains(&"system/tree"));
     }
 
-    #[test]
-    fn discover_types_finds_bootstrapped() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn discover_types_finds_bootstrapped() {
         let ctx = make_peer_context();
-        let types = ctx.discover_types();
+        let types = ctx.discover_types().await.unwrap();
         assert!(
             !types.is_empty(),
             "should discover bootstrapped type definitions"
         );
     }
 
-    #[test]
-    fn discover_types_sorted() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn discover_types_sorted() {
         let ctx = make_peer_context();
-        let types = ctx.discover_types();
+        let types = ctx.discover_types().await.unwrap();
         for pair in types.windows(2) {
             assert!(
                 pair[0].type_path <= pair[1].type_path,
@@ -6298,8 +6497,8 @@ mod tests {
     /// ⛔ W-B7: last session's cap is reused only while it is not revoked. A
     /// revoked one is revoked for good (markers are the sole authority), and
     /// reusing it refused every SDK dispatch at every later build.
-    #[test]
-    fn a_revoked_owner_self_cap_is_not_reused_at_a_restart() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_revoked_owner_self_cap_is_not_reused_at_a_restart() {
         let unique = web_time::SystemTime::now()
             .duration_since(web_time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -6318,15 +6517,17 @@ mod tests {
         let first = {
             let ctx = build();
             let shared = ctx.peer_shared();
-            assert!(entity_handler::write_revocation_marker(
+            entity_handler::write_revocation_marker_async(
                 &pid,
                 &ctx.owner_capability_hash,
                 shared.identity_hash,
                 None,
                 1,
                 shared.content_store.as_ref(),
-                shared.location_index.as_ref(),
-            ));
+                shared.pipeline.as_ref(),
+            )
+            .await
+            .expect("the revocation marker is written");
             ctx.owner_capability_hash
         };
         let ctx = build();
@@ -6419,10 +6620,11 @@ mod tests {
             .await
             .unwrap();
         ctx.store()
-            .put(
+            .put_async(
                 &format!("/{pid}/app/test/live/one"),
                 make_entity("test/v", "x"),
             )
+            .await
             .unwrap();
         for _ in 0..50 {
             tokio::task::yield_now().await;
@@ -6435,8 +6637,8 @@ mod tests {
         assert_eq!(count(&ctx, "system/subscription/"), 1);
     }
 
-    #[test]
-    fn sqlite_backed_peer_persists_tree_across_restarts() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn sqlite_backed_peer_persists_tree_across_restarts() {
         // First session: build a peer with a sqlite-backed tree, write
         // an entity, drop. Second session: rebuild over the same path
         // with the same seed, confirm the entity is still there.
@@ -6460,7 +6662,8 @@ mod tests {
                 .build()
                 .expect("first-session sqlite build");
             ctx.store()
-                .put(&target, make_entity("test/v", "hello"))
+                .put_async(&target, make_entity("test/v", "hello"))
+                .await
                 .unwrap();
         }
 
@@ -6505,13 +6708,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn inbox_list_finds_seeded_delivery() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn inbox_list_finds_seeded_delivery() {
         let ctx = make_peer_context();
         let pid = ctx.peer_id().to_string();
         let path = format!("/{}/system/inbox/test-delivery", pid);
         ctx.store()
-            .put(&path, make_entity("test/delivery", "payload"))
+            .put_async(&path, make_entity("test/delivery", "payload"))
+            .await
             .unwrap();
 
         let entries = ctx.inbox_list();
@@ -6539,6 +6743,8 @@ mod tests {
         // Round-trip through inbox_get with the relative form.
         let got = ctx
             .inbox_get("note-channel/rid-42")
+            .await
+            .unwrap()
             .expect("inbox_get should resolve");
         assert_eq!(got.entity_type, "test/message");
     }
@@ -6566,26 +6772,29 @@ mod tests {
         assert_eq!(ctx.inbox_list().len(), 2);
     }
 
-    #[test]
-    fn inbox_get_round_trips_seeded_delivery() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn inbox_get_round_trips_seeded_delivery() {
         let ctx = make_peer_context();
         let pid = ctx.peer_id().to_string();
         let path = format!("/{}/system/inbox/sub-1/event-42", pid);
         ctx.store()
-            .put(&path, make_entity("test/delivery", "hello"))
+            .put_async(&path, make_entity("test/delivery", "hello"))
+            .await
             .unwrap();
 
         let got = ctx
             .inbox_get("sub-1/event-42")
+            .await
+            .unwrap()
             .expect("delivery should be found");
         assert_eq!(got.entity_type, "test/delivery");
 
         // Leading-slash form also resolves correctly.
-        let got2 = ctx.inbox_get("/sub-1/event-42");
+        let got2 = ctx.inbox_get("/sub-1/event-42").await.unwrap();
         assert!(got2.is_some(), "leading slash should be tolerated");
 
         // Missing path → None.
-        assert!(ctx.inbox_get("nonexistent").is_none());
+        assert!(ctx.inbox_get("nonexistent").await.unwrap().is_none());
     }
 
     /// PEER-GENERAL SITE CACHE — §4a verification (do-it-right probe).
@@ -6656,7 +6865,7 @@ mod tests {
         let pid = ctx.peer_id().to_string();
         let path = format!("/{}/app/test/history-target", pid);
 
-        seed_history_config(&ctx, &format!("/{}/app/test/*", pid));
+        seed_history_config(&ctx, &format!("/{}/app/test/*", pid)).await;
 
         // L1 put — goes through dispatch + emit pathway, which is what
         // the history engine hooks. L0 store().put() bypasses the hook.
@@ -6695,7 +6904,7 @@ mod tests {
         let pid = ctx.peer_id().to_string();
         let path = format!("/{}/app/test/events-filter", pid);
 
-        seed_history_config(&ctx, &format!("/{}/app/test/*", pid));
+        seed_history_config(&ctx, &format!("/{}/app/test/*", pid)).await;
 
         ctx.put(&path, make_entity("test/v", "v1")).await.unwrap();
         ctx.put(&path, make_entity("test/v", "v2")).await.unwrap();
@@ -6747,7 +6956,7 @@ mod tests {
         let pid = ctx.peer_id().to_string();
         let path = format!("/{}/app/test/before-filter", pid);
 
-        seed_history_config(&ctx, &format!("/{}/app/test/*", pid));
+        seed_history_config(&ctx, &format!("/{}/app/test/*", pid)).await;
 
         ctx.put(&path, make_entity("test/v", "early"))
             .await
@@ -6806,7 +7015,7 @@ mod tests {
         let pid = ctx.peer_id().to_string();
         let path = format!("/{}/app/test/since-filter", pid);
 
-        seed_history_config(&ctx, &format!("/{}/app/test/*", pid));
+        seed_history_config(&ctx, &format!("/{}/app/test/*", pid)).await;
         ctx.put(&path, make_entity("test/v", "v1")).await.unwrap();
         ctx.put(&path, make_entity("test/v", "v2")).await.unwrap();
         ctx.put(&path, make_entity("test/v", "v3")).await.unwrap();
@@ -6845,7 +7054,7 @@ mod tests {
         let ctx = make_peer_context();
         let pid = ctx.peer_id().to_string();
         let path = format!("/{}/app/test/combined-filter", pid);
-        seed_history_config(&ctx, &format!("/{}/app/test/*", pid));
+        seed_history_config(&ctx, &format!("/{}/app/test/*", pid)).await;
 
         // Mix of created + updated; 4 writes total.
         ctx.put(&path, make_entity("test/v", "a")).await.unwrap();
@@ -6893,7 +7102,7 @@ mod tests {
         let pid = ctx.peer_id().to_string();
         let path = format!("/{}/app/test/rollback-target", pid);
 
-        seed_history_config(&ctx, &format!("/{}/app/test/*", pid));
+        seed_history_config(&ctx, &format!("/{}/app/test/*", pid)).await;
 
         let v1 = make_entity("test/v", "v1");
         let v1_hash = v1.content_hash;
@@ -6935,17 +7144,19 @@ mod tests {
 
         for i in 0..3 {
             ctx.store()
-                .put(
+                .put_async(
                     &format!("/{}/app/test/article-{}", pid, i),
                     Entity::new("test/article", to_ecf(&text("body"))).unwrap(),
                 )
+                .await
                 .unwrap();
         }
         ctx.store()
-            .put(
+            .put_async(
                 &format!("/{}/app/test/note-1", pid),
                 Entity::new("test/note", to_ecf(&text("note"))).unwrap(),
             )
+            .await
             .unwrap();
 
         let expr = Entity::new(
@@ -6971,16 +7182,18 @@ mod tests {
 
         let target = format!("/{}/app/test/article-1", pid);
         ctx.store()
-            .put(
+            .put_async(
                 &target,
                 Entity::new("test/article", to_ecf(&text("hi"))).unwrap(),
             )
+            .await
             .unwrap();
         ctx.store()
-            .put(
+            .put_async(
                 &format!("/{}/app/test/note-1", pid),
                 Entity::new("test/note", to_ecf(&text("hello"))).unwrap(),
             )
+            .await
             .unwrap();
 
         let expr = Entity::new(
@@ -7011,12 +7224,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn discover_types_includes_handler_definition() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn discover_types_includes_handler_definition() {
         // Every peer bootstraps `system/handler` and `system/type` themselves
         // as type entities; either one is enough to prove the read path works.
         let ctx = make_peer_context();
-        let types = ctx.discover_types();
+        let types = ctx.discover_types().await.unwrap();
         let names: Vec<&str> = types.iter().map(|t| t.type_path.as_str()).collect();
         assert!(
             names
@@ -7160,23 +7373,32 @@ mod tests {
         assert!(sdk.peer("nonexistent").is_none());
     }
 
-    #[test]
-    fn multi_peer_generation_aggregates() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn multi_peer_generation_aggregates() {
         let mut sdk = make_sdk();
         let kp = Keypair::generate();
         let peer2_id = sdk.create_peer(kp, PeerConfig::default(), None).unwrap();
 
         assert_eq!(sdk.generation(), 0);
-        sdk.default_peer()
+        let default = sdk.default_peer();
+        default
             .store()
-            .put("/{}/test/a", make_entity("t", "1"))
-            .ok();
+            .put_async(
+                &format!("/{}/test/a", default.peer_id()),
+                make_entity("t", "1"),
+            )
+            .await
+            .expect("put on the default peer");
         assert_eq!(sdk.generation(), 1);
-        sdk.peer(&peer2_id)
-            .unwrap()
+        let peer2 = sdk.peer(&peer2_id).unwrap();
+        peer2
             .store()
-            .put("/{}/test/b", make_entity("t", "2"))
-            .ok();
+            .put_async(
+                &format!("/{}/test/b", peer2.peer_id()),
+                make_entity("t", "2"),
+            )
+            .await
+            .expect("put on the second peer");
         assert_eq!(sdk.generation(), 2);
     }
 
@@ -7345,52 +7567,58 @@ mod tests {
 
     // -- StoreAccess (L0) tests --
 
-    #[test]
-    fn store_access_put_and_get() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn store_access_put_and_get() {
         let ctx = make_peer_context();
         let pid = ctx.peer_id().to_string();
         let store = ctx.store();
         let path = format!("/{}/test/store_access", pid);
-        store.put(&path, make_entity("t", "hello")).unwrap();
+        store
+            .put_async(&path, make_entity("t", "hello"))
+            .await
+            .unwrap();
         let entity = store.get(&path);
         assert!(entity.is_some());
     }
 
-    #[test]
-    fn store_access_list_has_remove() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn store_access_list_has_remove() {
         let ctx = make_peer_context();
         let pid = ctx.peer_id().to_string();
         let store = ctx.store();
         let path = format!("/{}/test/l0/item", pid);
-        store.put(&path, make_entity("t", "x")).unwrap();
+        store.put_async(&path, make_entity("t", "x")).await.unwrap();
         assert!(store.has(&path));
         let entries = store.list(&format!("/{}/test/l0/", pid));
         assert_eq!(entries.len(), 1);
-        assert!(store.remove(&path));
+        assert!(store.remove_async(&path).await.unwrap().0);
         assert!(!store.has(&path));
     }
 
-    #[test]
-    fn store_access_increments_generation() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn store_access_increments_generation() {
         let ctx = make_peer_context();
         let pid = ctx.peer_id().to_string();
         let store = ctx.store();
         assert_eq!(ctx.store().generation(), 0);
         store
-            .put(&format!("/{}/test/gen", pid), make_entity("t", "1"))
+            .put_async(&format!("/{}/test/gen", pid), make_entity("t", "1"))
+            .await
             .unwrap();
         assert_eq!(ctx.store().generation(), 1);
     }
 
-    #[test]
-    fn store_access_get_by_hash_round_trips_put_hash() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn store_access_get_by_hash_round_trips_put_hash() {
         let ctx = make_peer_context();
         let pid = ctx.peer_id().to_string();
         let store = ctx.store();
         let entity = make_entity("app/state/test", "payload");
         let hash = store
-            .put(&format!("/{}/test/by_hash", pid), entity.clone())
-            .unwrap();
+            .put_async(&format!("/{}/test/by_hash", pid), entity.clone())
+            .await
+            .unwrap()
+            .0;
         let looked_up = store.get_by_hash(&hash).expect("entity resolvable by hash");
         assert_eq!(looked_up.entity_type, entity.entity_type);
         assert_eq!(looked_up.data, entity.data);
@@ -7407,14 +7635,17 @@ mod tests {
     /// `put_content` is `get_by_hash`'s write half, and it binds **no path**.
     /// Both halves are asserted in one test on purpose: a content put that
     /// quietly bound a key would pass the round-trip and fail the tree.
-    #[test]
-    fn put_content_round_trips_by_hash_and_binds_no_path() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn put_content_round_trips_by_hash_and_binds_no_path() {
         let ctx = make_peer_context();
         let store = ctx.store();
         let before = store.list("").len();
 
         let entity = make_entity("system/content/blob", "unnamed bytes");
-        let hash = store.put_content(entity.clone()).expect("content put");
+        let hash = store
+            .put_content_async(entity.clone())
+            .await
+            .expect("content put");
 
         let back = store
             .get_by_hash(&hash)
@@ -7431,13 +7662,16 @@ mod tests {
 
     /// The same bytes stored twice are stored once, because the key *is* the
     /// content. This is what lets a caller put without checking first.
-    #[test]
-    fn put_content_is_idempotent_on_the_same_bytes() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn put_content_is_idempotent_on_the_same_bytes() {
         let ctx = make_peer_context();
         let store = ctx.store();
         let entity = make_entity("system/content/blob", "same bytes");
-        let a = store.put_content(entity.clone()).expect("first");
-        let b = store.put_content(entity).expect("second");
+        let a = store
+            .put_content_async(entity.clone())
+            .await
+            .expect("first");
+        let b = store.put_content_async(entity).await.expect("second");
         assert_eq!(a, b, "content-addressed: one hash, one entity");
     }
 
@@ -7445,12 +7679,13 @@ mod tests {
     /// `generation` — a render loop polling it would redraw for nothing.
     /// Paired with `store_access_increments_generation`, which pins the
     /// opposite for `put`.
-    #[test]
-    fn put_content_does_not_bump_generation() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn put_content_does_not_bump_generation() {
         let ctx = make_peer_context();
         assert_eq!(ctx.store().generation(), 0);
         ctx.store()
-            .put_content(make_entity("system/content/blob", "quiet"))
+            .put_content_async(make_entity("system/content/blob", "quiet"))
+            .await
             .expect("content put");
         assert_eq!(
             ctx.store().generation(),
@@ -7462,8 +7697,8 @@ mod tests {
     /// ⛔ An entity whose carried hash is not its own is refused, and nothing
     /// is stored under either hash. Otherwise the forged key would shadow the
     /// entity that really has that hash, since the store skips a held key.
-    #[test]
-    fn put_content_refuses_an_entity_whose_hash_is_not_its_own() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn put_content_refuses_an_entity_whose_hash_is_not_its_own() {
         let ctx = make_peer_context();
         let store = ctx.store();
         let victim = make_entity("system/content/blob", "the real bytes");
@@ -7472,7 +7707,7 @@ mod tests {
         forged.content_hash = victim.content_hash;
 
         assert!(
-            store.put_content(forged).is_err(),
+            store.put_content_async(forged).await.is_err(),
             "a mismatched hash is refused"
         );
         assert!(
@@ -7482,7 +7717,8 @@ mod tests {
         assert!(!store.has_content(&honest_hash), "nor under the honest one");
 
         let h = store
-            .put_content(victim.clone())
+            .put_content_async(victim.clone())
+            .await
             .expect("the real entity still lands");
         assert_eq!(store.get_by_hash(&h).expect("held").data, victim.data);
     }
@@ -7543,8 +7779,10 @@ mod tests {
         let path = format!("{prefix}unreadable");
         let hash = ctx
             .store()
-            .put(&path, Entity::new("app/blob", vec![3u8; 64]).unwrap())
-            .unwrap();
+            .put_async(&path, Entity::new("app/blob", vec![3u8; 64]).unwrap())
+            .await
+            .unwrap()
+            .0;
         cold.make_unreadable(hash);
 
         let is_storage_error = |e: &SdkError| matches!(e, SdkError::Internal { status: 500, code: Some(c), .. } if c == "storage_error");
@@ -7586,8 +7824,8 @@ mod tests {
     /// `has` asks *is it held*, never *is it in memory*: a large body a store
     /// keeps on disk (`ColdBodiesStore`) is still at its path, and asking
     /// costs no body read.
-    #[test]
-    fn has_is_true_for_a_held_body_that_is_not_in_memory() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn has_is_true_for_a_held_body_that_is_not_in_memory() {
         let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
         let ctx = PeerContextBuilder::new()
             .generate_keypair()
@@ -7596,7 +7834,7 @@ mod tests {
             .expect("build");
         let path = format!("/{}/data/large", ctx.peer_id());
         let large = Entity::new("app/blob", vec![1u8; entity_store::LARGE_BODY_BYTES + 1]).unwrap();
-        let hash = ctx.store().put(&path, large).unwrap();
+        let hash = ctx.store().put_async(&path, large).await.unwrap().0;
         let misses = cold.cold_misses();
 
         assert!(ctx.store().has(&path), "held at its path");
@@ -7619,14 +7857,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn content_lookup_clone_resolves_after_original_dropped() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn content_lookup_clone_resolves_after_original_dropped() {
         let ctx = make_peer_context();
         let pid = ctx.peer_id().to_string();
         let hash = ctx
             .store()
-            .put(&format!("/{}/test/cl", pid), make_entity("t", "x"))
-            .unwrap();
+            .put_async(&format!("/{}/test/cl", pid), make_entity("t", "x"))
+            .await
+            .unwrap()
+            .0;
         // Take a handle, drop the StoreAccess borrow, and confirm the
         // clone still resolves the entity — proves the handle is
         // callback-safe (no borrow of PeerContext retained).
@@ -7659,40 +7899,44 @@ mod tests {
         assert_eq!(scope.resolve(""), format!("/{}/app/browser", pid));
     }
 
-    #[test]
-    fn scope_put_and_get() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn scope_put_and_get() {
         let ctx = make_peer_context();
         let scope = ctx.scope("app/test");
         scope
-            .put("settings", make_entity("app/state/setting", "dark"))
+            .put_async("settings", make_entity("app/state/setting", "dark"))
+            .await
             .unwrap();
         let entity = scope.get("settings");
         assert!(entity.is_some());
         assert_eq!(entity.unwrap().entity_type, "app/state/setting");
     }
 
-    #[test]
-    fn scope_list() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn scope_list() {
         let ctx = make_peer_context();
         let scope = ctx.scope("app/test/items");
-        scope.put("a", make_entity("t", "1")).unwrap();
-        scope.put("b", make_entity("t", "2")).unwrap();
+        scope.put_async("a", make_entity("t", "1")).await.unwrap();
+        scope.put_async("b", make_entity("t", "2")).await.unwrap();
         let entries = scope.list("");
         assert_eq!(entries.len(), 2);
     }
 
-    #[test]
-    fn scope_has_and_remove() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn scope_has_and_remove() {
         let ctx = make_peer_context();
         let scope = ctx.scope("app/test");
-        scope.put("temp", make_entity("t", "x")).unwrap();
+        scope
+            .put_async("temp", make_entity("t", "x"))
+            .await
+            .unwrap();
         assert!(scope.has("temp"));
-        assert!(scope.remove("temp"));
+        assert!(scope.remove_async("temp").await.unwrap().0);
         assert!(!scope.has("temp"));
     }
 
-    #[test]
-    fn scope_sub_scope() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn scope_sub_scope() {
         let ctx = make_peer_context();
         let pid = ctx.peer_id().to_string();
         let ws = ctx.scope("app/browser/workspace");
@@ -7703,18 +7947,20 @@ mod tests {
         );
 
         // Put via sub-scope, read via parent scope.
-        win.put("state", make_entity("t", "hello")).unwrap();
+        win.put_async("state", make_entity("t", "hello"))
+            .await
+            .unwrap();
         assert!(ws.has("windows/1/state"));
     }
 
-    #[test]
-    fn scope_increments_generation() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn scope_increments_generation() {
         let ctx = make_peer_context();
         let scope = ctx.scope("app/test");
         assert_eq!(ctx.store().generation(), 0);
-        scope.put("x", make_entity("t", "1")).unwrap();
+        scope.put_async("x", make_entity("t", "1")).await.unwrap();
         assert_eq!(ctx.store().generation(), 1);
-        scope.remove("x");
+        scope.remove_async("x").await.unwrap();
         assert_eq!(ctx.store().generation(), 2);
     }
 
@@ -7906,8 +8152,8 @@ mod tests {
         assert_eq!(h1, h2, "owner_capability_hash must be stable for one peer");
     }
 
-    #[test]
-    fn owner_capability_hash_matches_persisted_entity() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn owner_capability_hash_matches_persisted_entity() {
         // The accessor must return the content hash of the cap entity
         // that mint_owner_self_cap put into the content store. This
         // pins the post-condition: consumers can use the hash to fetch
@@ -7918,7 +8164,9 @@ mod tests {
         let fetched = ctx
             .shared
             .content_store
-            .get(&hash)
+            .load(&hash)
+            .await
+            .expect("a read")
             .expect("owner capability entity must be persisted at build time");
         assert_eq!(
             fetched.content_hash, hash,
@@ -8063,10 +8311,11 @@ mod tests {
 
         // Write a matching path.
         ctx.store()
-            .put(
+            .put_async(
                 &format!("/{}/app/test/item", pid),
                 make_entity("t", "hello"),
             )
+            .await
             .unwrap();
 
         // Should receive the event.
@@ -8086,15 +8335,17 @@ mod tests {
 
         // Write to a non-matching path.
         ctx.store()
-            .put(&format!("/{}/other/path", pid), make_entity("t", "hello"))
+            .put_async(&format!("/{}/other/path", pid), make_entity("t", "hello"))
+            .await
             .unwrap();
 
         // Write to a matching path.
         ctx.store()
-            .put(
+            .put_async(
                 &format!("/{}/app/test/item", pid),
                 make_entity("t", "world"),
             )
+            .await
             .unwrap();
 
         // First received event should be the matching one.
@@ -8116,10 +8367,11 @@ mod tests {
         }
         // Ensure no panic and cleanup happened.
         ctx.store()
-            .put(
+            .put_async(
                 &format!("/{}/app/test/after_drop", pid),
                 make_entity("t", "ok"),
             )
+            .await
             .unwrap();
     }
 
@@ -8135,7 +8387,8 @@ mod tests {
 
         // Write and give the background task a moment to process.
         ctx.store()
-            .put(&format!("/{}/app/test/item", pid), make_entity("t", "x"))
+            .put_async(&format!("/{}/app/test/item", pid), make_entity("t", "x"))
+            .await
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
@@ -8409,10 +8662,10 @@ mod tests {
     /// `mint_chain_capability` rejects an empty grants list rather
     /// than silently producing an unusable cap. Matches Go's 400
     /// invalid_grants.
-    #[test]
-    fn mint_chain_capability_empty_grants_rejects() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn mint_chain_capability_empty_grants_rejects() {
         let ctx = make_peer_context();
-        let r = ctx.mint_chain_capability(vec![]);
+        let r = ctx.mint_chain_capability_async(vec![]).await;
         assert!(
             matches!(r, Err(SdkError::HandlerError(_))),
             "empty grants must produce an error, got {:?}",
@@ -8424,8 +8677,8 @@ mod tests {
     /// cap entity. Probes: cap entity is content-addressed, granter
     /// == grantee == local identity_hash, signature lookup at the
     /// signed-content-hash succeeds.
-    #[test]
-    fn mint_chain_capability_self_cap_round_trips() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn mint_chain_capability_self_cap_round_trips() {
         let ctx = make_peer_context();
         let me = ctx.identity_hash();
         // Narrow scope: tree:get on app/* only.
@@ -8439,7 +8692,8 @@ mod tests {
             allowances: None,
         }];
         let cap_entity = ctx
-            .mint_chain_capability(grants)
+            .mint_chain_capability_async(grants)
+            .await
             .expect("mint should succeed with non-empty grants");
 
         // Cap entity is in the content store at its content_hash.
@@ -8483,7 +8737,8 @@ mod tests {
             allowances: None,
         }];
         let cap_entity = ctx
-            .mint_chain_capability_bound(grants, tree_path.clone())
+            .mint_chain_capability_bound_async(grants, tree_path.clone())
+            .await
             .expect("bound mint should succeed");
 
         // Tree path now binds to the cap entity's hash.
@@ -8496,8 +8751,8 @@ mod tests {
 
     /// Empty tree path on the bound variant produces an error rather
     /// than binding at the empty string.
-    #[test]
-    fn mint_chain_capability_bound_empty_path_rejects() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn mint_chain_capability_bound_empty_path_rejects() {
         let ctx = make_peer_context();
         let grants = vec![entity_capability::GrantEntry {
             readable: true,
@@ -8508,7 +8763,7 @@ mod tests {
             constraints: None,
             allowances: None,
         }];
-        let r = ctx.mint_chain_capability_bound(grants, "");
+        let r = ctx.mint_chain_capability_bound_async(grants, "").await;
         assert!(matches!(r, Err(SdkError::HandlerError(_))));
     }
     // -- Step 4: the awaited L0 writes and the awaited mint (K-55, K-56) -------
@@ -8586,8 +8841,8 @@ mod tests {
 
     /// ⛔ **An awaited L0 put and content put on a store whose commit is
     /// refused answer `507 storage_full`**, never success (store DRAFT 2
-    /// §5.1: *refused*); the synchronous put answered `Ok(hash)` for the same
-    /// write. With the store keeping again, each answers committed.
+    /// §5.1: *refused*); the deleted synchronous put answered `Ok(hash)` for
+    /// the same write. With the store keeping again, each answers committed.
     #[tokio::test]
     #[allow(deprecated)]
     async fn the_awaited_l0_writes_answer_a_refused_commit_as_507() {
@@ -8606,10 +8861,6 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(refusal_pair(&e), Some((507, Some("storage_full"))), "{e}");
-        assert!(
-            ctx.store().put(&path, doc.clone()).is_ok(),
-            "the synchronous put reports success for the same write"
-        );
         // Not asserted here: a refused REMOVAL. This double defers content
         // only, and a removal stores none; `remove_async` maps its commit
         // exactly as `put_async` does (`TreeHandler::remove_async`).
@@ -8623,7 +8874,7 @@ mod tests {
 
     /// ⛔ **K-56's remainder: the awaited mint hands back no token whose
     /// record was not kept.** On a store whose commit is refused the mint is
-    /// `Err` (`507`), where the synchronous mint returned the token with its
+    /// `Err` (`507`), where the deleted synchronous mint returned the token with its
     /// record still queued — a token root trust refuses the first time it is
     /// presented here. Once the store keeps, the token comes back and its
     /// record is held.
@@ -8646,10 +8897,6 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(refusal_pair(&e), Some((507, Some("storage_full"))), "{e}");
-        assert!(
-            ctx.mint_chain_capability(grants.clone()).is_ok(),
-            "the synchronous mint returns the token anyway"
-        );
 
         store.refusing.store(false, Ordering::Relaxed);
         let cap = ctx.mint_chain_capability_async(grants).await.unwrap();

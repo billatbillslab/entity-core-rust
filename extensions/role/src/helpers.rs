@@ -220,6 +220,8 @@ fn sync_listing(location_index: &dyn LocationIndex, prefix: &str) -> Vec<Locatio
 /// refused it, and nothing is revoked.** ⚠ A chain link that cannot be read
 /// gives no `expires_at` — a PERMANENT marker, the direction
 /// `write_revocation_marker` documents as safe.
+// step 5: calls a synchronous form (K-63).
+#[allow(clippy::disallowed_methods)]
 pub(crate) async fn write_marker_on(
     road: Road,
     content_store: &dyn ContentStore,

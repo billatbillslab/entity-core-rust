@@ -1626,3 +1626,16 @@ review measured it (`-18-e` K-60). The fix went to the mechanism (`fail_stop_has
 written as a condition ("on a medium whose synchronous read answers unbound…"). **Enforcement:**
 `sqlite::tests::an_undecodable_index_record_is_an_error_or_a_stop_never_an_unbound_path` (red if `get` or `list`
 tolerates the row again).
+
+## A red `make test` is not a count, and a boot that fails closed breaks fixtures that boot over a failing double (2026-11-18, step 5 (b))
+
+**`make test` (`cargo test`) stops at the first test binary that fails.** Step 5 (b)'s first run read
+*229 passed / 1 failed*: one binary's count, and three more failures sat behind it. **On a red, re-run with
+`cargo test --release --no-fail-fast`** before reading a number or fixing anything, so the fix covers the whole set.
+
+**Making a boot read fail the start breaks every row that boots a peer over a double whose reads fail**:
+`UnreadableUnder` was built to fail on the waiting reads, and the boot only now makes them. Those four rows tested
+something after boot (a CLI bind, the published-root head, a handshake, an HTTP poll). Their failures named the
+boot (`BuildError("boot binding … refused")`), not what each row tests. **Arm the double after the build**:
+`UnreadableUnder::set_armed(false)`, build, `set_armed(true)`. ⚠ Never weaken the boot rule to keep such a row
+green: a boot over an index it cannot read is exactly what the rule exists to stop.

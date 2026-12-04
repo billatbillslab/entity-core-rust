@@ -13,6 +13,66 @@ release. Published numbers are oracle-pinned and reproducible.
 
 Development lands on `dev`; `master` carries the last release.
 
+### Changed — the event roads and the dispatch checks read through reads that wait
+
+**Breaking: yes.**
+- `entity_history::HistoryEngine::process_event` is `async`.
+- `entity_compute::resolve::{resolve, resolve_or_error}` take a read closure instead of a `ContentStore`.
+- New awaited siblings: `Peer::{publish_root_async, publish_root_with_prefix_async,
+  publish_root_with_prefix_at_async}` and `entity_peer::remote::load_peer_identity_hash`.
+
+**Behaviour, on a store that fails.** Each of these decided something wrong and now refuses or halts:
+- **clock:** the advance on the broadcast road halts over a counter it cannot read and keeps the counter. It
+  used to restart the counter from zero.
+- **history:** the recorder keeps the chain over a head it cannot read.
+- **compute:** a reactive re-evaluation over a body it cannot read halts `500 storage_error` and keeps the
+  result. It used to write `not_found` over the result.
+- **revision:** auto-version over a snapshot node it cannot read halts `500 storage_error`. It used to report
+  `500 internal_error`, which was counted as an invariant violation.
+- **dispatch:** an unreadable link in a request's dispatch capability is `500 storage_error`. It used to be
+  `chain_unreachable`.
+- **credentials:** an unreadable link of a held credential is `500 storage_error`. It used to be refused
+  `403 capability_denied`.
+
+### Changed — a peer's boot can wait for storage, and a boot read that fails stops the start
+
+**Breaking: in behaviour.** `entity_peer::PeerBuilder::build_async` is new: every read the boot makes waits and
+can fail, and every binding it writes goes through the write pipeline's awaited write. `PeerBuilder::build` stays
+and runs `build_async` once without waiting. Over memory and SQLite, whose reads answer at once, it builds as before.
+Over a store whose read would wait, it returns `PeerError::BuildError` naming `build_async`. On wasm the SDK's
+`build_async` now awaits it.
+
+A boot now **fails to start**, instead of starting without what it could not read, when the store holds one of
+these records and cannot read it:
+- a tree tracking config (`system/tree/tracking-config/*`); it was skipped, leaving its prefix untracked;
+- a compute process (`system/compute/processes/*`); it was skipped, so it never re-evaluated;
+- a local-files root config (`system/config/local/files/*`); the root was not served;
+- a handler's own grant (`system/capability/grants/*`), whose issuance record is renewed at every start; it was
+  not renewed, so the grant was refused when presented;
+- the seed policy entry's install-once check; a failed read counted as *not there*, so the entry was written over
+  the bound one.
+
+A boot binding that the pipeline refuses, or whose write-time consumer fails, also fails the start. A consumer that
+halts on purpose is logged, as before.
+
+New: `entity_tree::root_tracker::RootTrackerEngine::tracked_root_async`,
+`entity_peer::published_root::PublishRootHook::publish_initial_async`. A failed subscription load now names the
+subscription's path.
+
+### Removed — the SDK's synchronous writes
+
+**Breaking: yes.** Removed: `StoreAccess::{put, put_content, remove}`, `Scope::{put, remove}`,
+`PeerManager::put_entity`, `PeerContext::{mint_chain_capability, mint_chain_capability_bound}`, each deprecated in
+favour of its `_async` form below. Use `put_async`, `put_content_async`, `remove_async`, `put_entity_async`,
+`mint_chain_capability_async` and `mint_chain_capability_bound_async`: each waits until the write is kept and
+reports what happened. The removed synchronous forms answered success for a write the store refused.
+
+- `entity_store::testing::ColdBodiesStore` (feature `testing`) gains `make_cold(hash)`, which makes a body cold
+  whatever its size, and `set_loads_wait_once(true)`, under which a cold body's `load` returns `Pending` once
+  before it answers, as a read from disk does. `waited()` counts those loads.
+- `entity_local_files::atomic::{open_stream_tmp, finish_stream_tmp}`: the two halves of `atomic_write_stream`, for
+  a fill that awaits.
+
 ### Changed — every write can wait, and says what it did
 
 **Breaking: yes.** Writes now run their write-time consumers in a form that can wait for storage, and every

@@ -198,14 +198,11 @@ pub(crate) fn load_scope(
 /// Resolve a scope-related hash via envelope-included first, content store
 /// second (v3.19b N6 + the §4.2 tier-1 envelope-included path for the deferred
 /// N7 cross-peer arrival).
-// step 5: the evaluator stays synchronous (a trampoline under `stacker`; step 4 kept it,
-// it cannot wait without a redesign). ⚠ An unreadable body here reads as absent.
-#[allow(clippy::disallowed_methods)]
 fn resolve_scope_entity(hash: &Hash, ctx: &EvalContext<'_>) -> Option<Entity> {
     if let Some(e) = ctx.included.get(hash) {
         return Some(e.clone());
     }
-    ctx.content_store.get(hash)
+    ctx.read_body(hash)
 }
 
 /// Decode a single kind-tagged binding. **Eager:** an unresolvable entity

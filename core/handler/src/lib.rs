@@ -1567,7 +1567,8 @@ pub enum HandlerError {
 
 #[cfg(test)]
 mod tests {
-    // Rows build fixtures with the synchronous writes until step 5 deletes them
+    // Rows build fixtures with the index's synchronous `set`, a storage
+    // primitive step 5 keeps.
     #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_store::{MemoryContentStore, MemoryLocationIndex};
@@ -1631,51 +1632,65 @@ mod tests {
 
     // --- Resolve handler tests ---
 
-    #[test]
-    fn test_resolve_exact_match_registry() {
+    #[tokio::test]
+    async fn test_resolve_exact_match_registry() {
         let reg = HandlerRegistry::new();
         reg.register(test_handler("system/tree"));
         let store = MemoryContentStore::new();
         let index = MemoryLocationIndex::new();
-        let result = resolve_handler("system/tree", &store, &index, &reg).unwrap();
+        let result = load_resolved_handler("system/tree", &store, &index, &reg)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(result.pattern, "system/tree");
         assert_eq!(result.suffix, "");
     }
 
-    #[test]
-    fn test_resolve_prefix_match() {
+    #[tokio::test]
+    async fn test_resolve_prefix_match() {
         let reg = HandlerRegistry::new();
         reg.register(test_handler("system/tree"));
         let store = MemoryContentStore::new();
         let index = MemoryLocationIndex::new();
-        let result = resolve_handler("system/tree/instances/backup", &store, &index, &reg).unwrap();
+        let result = load_resolved_handler("system/tree/instances/backup", &store, &index, &reg)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(result.pattern, "system/tree");
         assert_eq!(result.suffix, "/instances/backup");
     }
 
-    #[test]
-    fn test_resolve_longest_prefix() {
+    #[tokio::test]
+    async fn test_resolve_longest_prefix() {
         let reg = HandlerRegistry::new();
         reg.register(test_handler("local"));
         reg.register(test_handler("local/files"));
         let store = MemoryContentStore::new();
         let index = MemoryLocationIndex::new();
-        let result = resolve_handler("local/files/readme.md", &store, &index, &reg).unwrap();
+        let result = load_resolved_handler("local/files/readme.md", &store, &index, &reg)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(result.pattern, "local/files");
         assert_eq!(result.suffix, "/readme.md");
     }
 
-    #[test]
-    fn test_resolve_no_match() {
+    #[tokio::test]
+    async fn test_resolve_no_match() {
         let reg = HandlerRegistry::new();
         reg.register(test_handler("system/tree"));
         let store = MemoryContentStore::new();
         let index = MemoryLocationIndex::new();
-        assert!(resolve_handler("local/processes/shell", &store, &index, &reg).is_none());
+        assert!(
+            load_resolved_handler("local/processes/shell", &store, &index, &reg)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
-    #[test]
-    fn test_resolve_with_tree() {
+    #[tokio::test]
+    async fn test_resolve_with_tree() {
         let reg = HandlerRegistry::new();
         reg.register(test_handler("system/tree"));
         let store = MemoryContentStore::new();
@@ -1689,7 +1704,10 @@ mod tests {
         let hash = store.put(handler_entity).unwrap();
         index.set("system/tree", hash);
 
-        let result = resolve_handler("system/tree", &store, &index, &reg).unwrap();
+        let result = load_resolved_handler("system/tree", &store, &index, &reg)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(result.pattern, "system/tree");
         assert!(
             result.handler.is_some(),
@@ -1698,8 +1716,8 @@ mod tests {
         assert!(result.manifest.is_some(), "tree manifest also recorded");
     }
 
-    #[test]
-    fn test_resolve_tree_only_no_compiled_handler() {
+    #[tokio::test]
+    async fn test_resolve_tree_only_no_compiled_handler() {
         // V7 §6.6: tree is the source of truth. A handler entity in the tree
         // without a compiled implementation in the registry MUST resolve so
         // entity-native dispatch can take over. Regression for the issue
@@ -1718,8 +1736,11 @@ mod tests {
         let hash = store.put(handler_entity).unwrap();
         index.set("system/validate/entity-native/multi", hash);
 
-        let result = resolve_handler("system/validate/entity-native/multi", &store, &index, &reg)
-            .expect("tree-only handler must resolve per V7 §6.6");
+        let result =
+            load_resolved_handler("system/validate/entity-native/multi", &store, &index, &reg)
+                .await
+                .unwrap()
+                .expect("tree-only handler must resolve per V7 §6.6");
         assert_eq!(result.pattern, "system/validate/entity-native/multi");
         assert!(result.handler.is_none(), "no compiled handler — tree-only");
         assert!(
@@ -1764,8 +1785,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_resolve_compiled_takes_priority_over_tree_at_same_prefix() {
+    #[tokio::test]
+    async fn test_resolve_compiled_takes_priority_over_tree_at_same_prefix() {
         // V7 §6.5: compiled handlers in the registry take priority over
         // tree-walked entity-native handlers at the same prefix.
         let reg = HandlerRegistry::new();
@@ -1780,7 +1801,10 @@ mod tests {
         let hash = store.put(handler_entity).unwrap();
         index.set("system/tree", hash);
 
-        let result = resolve_handler("system/tree", &store, &index, &reg).unwrap();
+        let result = load_resolved_handler("system/tree", &store, &index, &reg)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(result.handler.is_some(), "compiled wins at same prefix");
         assert!(
             result.manifest.is_some(),
@@ -1790,39 +1814,50 @@ mod tests {
 
     // --- Absolute path resolution tests ---
 
-    #[test]
-    fn test_resolve_absolute_path() {
+    #[tokio::test]
+    async fn test_resolve_absolute_path() {
         // Absolute paths start with "/" — splitting produces ["", "peer", "system", "tree"]
         // The backward walk must handle the empty first segment correctly.
         let reg = HandlerRegistry::new();
         reg.register(test_handler("/peer123/system/tree"));
         let store = MemoryContentStore::new();
         let index = MemoryLocationIndex::new();
-        let result = resolve_handler("/peer123/system/tree", &store, &index, &reg).unwrap();
+        let result = load_resolved_handler("/peer123/system/tree", &store, &index, &reg)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(result.pattern, "/peer123/system/tree");
         assert_eq!(result.suffix, "");
     }
 
-    #[test]
-    fn test_resolve_absolute_path_with_suffix() {
+    #[tokio::test]
+    async fn test_resolve_absolute_path_with_suffix() {
         let reg = HandlerRegistry::new();
         reg.register(test_handler("/peer123/system/tree"));
         let store = MemoryContentStore::new();
         let index = MemoryLocationIndex::new();
         let result =
-            resolve_handler("/peer123/system/tree/data/readme", &store, &index, &reg).unwrap();
+            load_resolved_handler("/peer123/system/tree/data/readme", &store, &index, &reg)
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(result.pattern, "/peer123/system/tree");
         assert_eq!(result.suffix, "/data/readme");
     }
 
-    #[test]
-    fn test_resolve_absolute_no_match() {
+    #[tokio::test]
+    async fn test_resolve_absolute_no_match() {
         let reg = HandlerRegistry::new();
         reg.register(test_handler("/peerA/system/tree"));
         let store = MemoryContentStore::new();
         let index = MemoryLocationIndex::new();
         // Different peer prefix — should not match
-        assert!(resolve_handler("/peerB/system/tree", &store, &index, &reg).is_none());
+        assert!(
+            load_resolved_handler("/peerB/system/tree", &store, &index, &reg)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     // --- HandlerResult tests ---

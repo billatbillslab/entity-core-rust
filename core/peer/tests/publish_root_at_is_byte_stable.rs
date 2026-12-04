@@ -6,16 +6,13 @@
 //! committed corpus moved on every regeneration. `publish_root_with_prefix_at`
 //! takes the instant; this pins that it is the only input that was moving.
 
-// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
-#![allow(clippy::disallowed_methods)]
-
 use entity_crypto::Keypair;
 use entity_entity::Entity;
 use entity_peer::PeerBuilder;
 
 const AT: u64 = 1_790_000_000_000;
 
-fn head_of(published_at: Option<u64>) -> (entity_hash::Hash, u64) {
+async fn head_of(published_at: Option<u64>) -> (entity_hash::Hash, u64) {
     let peer = PeerBuilder::new()
         .keypair(Keypair::from_seed([0x03; 32]))
         .build()
@@ -28,35 +25,40 @@ fn head_of(published_at: Option<u64>) -> (entity_hash::Hash, u64) {
     .content_hash;
     let prefix = format!("/{}/", peer.peer_id());
     let head = match published_at {
-        Some(at) => peer.publish_root_with_prefix_at(root, prefix, at),
-        None => peer.publish_root_with_prefix(root, prefix),
+        Some(at) => {
+            peer.publish_root_with_prefix_at_async(root, prefix, at)
+                .await
+        }
+        None => peer.publish_root_with_prefix_async(root, prefix).await,
     }
     .expect("publish");
     let entity = peer
         .shared()
         .content_store
-        .get(&head)
+        .load(&head)
+        .await
+        .unwrap()
         .expect("head is stored");
     let data = entity_types::PublishedRootData::from_entity(&entity).expect("decodes");
     (head, data.published_at)
 }
 
-#[test]
-fn two_peers_from_one_seed_publish_one_head_at_one_instant() {
-    let (a, a_at) = head_of(Some(AT));
-    let (b, _) = head_of(Some(AT));
+#[tokio::test]
+async fn two_peers_from_one_seed_publish_one_head_at_one_instant() {
+    let (a, a_at) = head_of(Some(AT)).await;
+    let (b, _) = head_of(Some(AT)).await;
     assert_eq!(a_at, AT, "the instant supplied is the instant signed");
     assert_eq!(a, b, "same key, same root, same instant ⇒ same head");
 
     // Control: the instant is load-bearing, so a different one moves the head —
     // else the equality above could hold because the field is ignored.
-    let (c, _) = head_of(Some(AT + 1));
+    let (c, _) = head_of(Some(AT + 1)).await;
     assert_ne!(a, c, "published_at is part of the signed root");
 }
 
-#[test]
-fn publish_without_an_instant_still_reads_the_clock() {
-    let (_, at) = head_of(None);
+#[tokio::test]
+async fn publish_without_an_instant_still_reads_the_clock() {
+    let (_, at) = head_of(None).await;
     assert!(
         at > AT,
         "publish_root_with_prefix stamps now, not a fixed value"

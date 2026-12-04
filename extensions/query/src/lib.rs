@@ -861,7 +861,8 @@ fn build_envelope_result(root: Entity, included: HashMap<Hash, Entity>) -> Entit
 
 #[cfg(test)]
 mod tests {
-    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    // Rows build fixtures with the index's synchronous `set` (a storage
+    // primitive the lock names; it stays).
     #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_handler::STATUS_OK;
@@ -876,15 +877,10 @@ mod tests {
         let content_store = Arc::new(MemoryContentStore::new());
         let location_index = Arc::new(MemoryLocationIndex::new());
         let indexes = Arc::new(QueryIndexes::new());
-        let indexing = Arc::new(indexing::IndexingLocationIndex::new(
-            location_index.clone() as Arc<dyn LocationIndex>,
-            content_store.clone() as Arc<dyn ContentStore>,
-            indexes.clone(),
-        ));
         let handler = QueryHandler::new(
             indexes.clone(),
             content_store.clone() as Arc<dyn ContentStore>,
-            indexing as Arc<dyn LocationIndex>,
+            location_index.clone() as Arc<dyn LocationIndex>,
             "test_peer".to_string(),
         );
         (indexes, content_store, location_index, handler)
@@ -1277,10 +1273,7 @@ mod tests {
         let hash = cold.put(large.clone()).unwrap();
         li.set("/test_peer/docs/big", hash);
         indexes.add_entries_for_entity("/test_peer/docs/big", &large);
-        assert!(
-            cold.get(&hash).is_none(),
-            "the double keeps it out of memory"
-        );
+        let loads = cold.loads();
 
         let ctx = make_find_ctx(entity_ecf::cbor_map! {
             "type_filter" => entity_ecf::text("app/doc"),
@@ -1302,6 +1295,10 @@ mod tests {
         let matches = field(&root, "matches").unwrap();
         let first = &matches.as_array().unwrap()[0];
         assert_eq!(field(first, "type").unwrap().as_text(), Some("app/doc"));
+        assert!(
+            cold.loads() > loads,
+            "the double keeps it out of memory: the body was read from 'disk'"
+        );
     }
 
     #[tokio::test]
@@ -2032,15 +2029,10 @@ mod sqlite_handler_tests {
         let location_index: Arc<dyn LocationIndex> = Arc::new(store.location_index());
         let indexes: Arc<dyn QueryIndexStore> =
             Arc::new(crate::sqlite_index::SqliteQueryIndexes::new(store.connection()).unwrap());
-        let indexing: Arc<dyn LocationIndex> = Arc::new(indexing::IndexingLocationIndex::new(
-            location_index.clone(),
-            content_store.clone(),
-            indexes.clone(),
-        ));
         let handler = QueryHandler::new(
             indexes.clone(),
             content_store.clone(),
-            indexing,
+            location_index.clone(),
             "test_peer".to_string(),
         );
         (indexes, content_store, location_index, handler)

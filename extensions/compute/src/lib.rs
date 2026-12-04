@@ -217,6 +217,8 @@ impl ComputeHandler {
 
     /// Keep `chain` under `effect`: through the pipeline's awaited keep when
     /// there is one.
+    // step 5: calls a synchronous form (K-63).
+    #[allow(clippy::disallowed_methods)]
     async fn keep(
         &self,
         chain: &[Entity],
@@ -1673,7 +1675,8 @@ fn make_error_entity(code: &str, message: &str) -> Entity {
 
 #[cfg(test)]
 mod entity_native_tests {
-    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    // Rows build fixtures with the index's synchronous reads and writes
+    // (storage primitives the lock names; they stay).
     #![allow(clippy::disallowed_methods)]
     use super::*;
 
@@ -1824,7 +1827,7 @@ mod entity_native_tests {
         let grant = wildcard_grant();
         let ctx = make_handler_context("run");
 
-        let result = dispatch_entity_native(
+        let result = block_on(dispatch_entity_native_async(
             "app/echo/expr",
             &grant,
             cs.clone(),
@@ -1832,7 +1835,7 @@ mod entity_native_tests {
             TEST_PID,
             &ctx,
             None,
-        )
+        ))
         .expect("dispatch ok");
 
         assert_eq!(result.status, 200);
@@ -1855,9 +1858,16 @@ mod entity_native_tests {
         let grant = wildcard_grant();
         let ctx = make_handler_context("run");
 
-        let result =
-            dispatch_entity_native("app/echo/missing", &grant, cs, li, TEST_PID, &ctx, None)
-                .expect("dispatch ok");
+        let result = block_on(dispatch_entity_native_async(
+            "app/echo/missing",
+            &grant,
+            cs,
+            li,
+            TEST_PID,
+            &ctx,
+            None,
+        ))
+        .expect("dispatch ok");
         assert_eq!(result.status, STATUS_NOT_FOUND);
         // Transport failure → substrate `system/protocol/error` (not the
         // `compute/error` value type), so callers extract `code` uniformly.
@@ -1926,8 +1936,16 @@ mod entity_native_tests {
         let grant = wildcard_grant();
         let ctx = make_handler_context("run");
 
-        let result = dispatch_entity_native("app/echo/expr", &grant, cs, li, TEST_PID, &ctx, None)
-            .expect("dispatch ok");
+        let result = block_on(dispatch_entity_native_async(
+            "app/echo/expr",
+            &grant,
+            cs,
+            li,
+            TEST_PID,
+            &ctx,
+            None,
+        ))
+        .expect("dispatch ok");
         assert_eq!(result.status, STATUS_BAD_REQUEST);
         // Transport failure → substrate `system/protocol/error` (not the
         // `compute/error` value type), so callers extract `code` uniformly.
@@ -1951,7 +1969,7 @@ mod entity_native_tests {
         let grant = wildcard_grant();
         let ctx = make_handler_context("run");
 
-        let result = dispatch_entity_native(
+        let result = block_on(dispatch_entity_native_async(
             "app/echo/expr",
             &grant,
             cs,
@@ -1959,7 +1977,7 @@ mod entity_native_tests {
             TEST_PID,
             &ctx,
             Some("primitive/integer"),
-        )
+        ))
         .expect("dispatch ok");
         assert_eq!(result.status, 200);
         assert_eq!(result.result.entity_type, "primitive/integer");
@@ -1982,8 +2000,16 @@ mod entity_native_tests {
         let grant = wildcard_grant();
         let ctx = make_handler_context("run");
 
-        let result = dispatch_entity_native("app/echo/expr", &grant, cs, li, TEST_PID, &ctx, None)
-            .expect("dispatch ok");
+        let result = block_on(dispatch_entity_native_async(
+            "app/echo/expr",
+            &grant,
+            cs,
+            li,
+            TEST_PID,
+            &ctx,
+            None,
+        ))
+        .expect("dispatch ok");
         assert_eq!(result.status, 200);
         assert_eq!(result.result.entity_type, "primitive/any");
         let v: ciborium::Value =
@@ -2138,8 +2164,16 @@ mod entity_native_tests {
         let grant = wildcard_grant();
         let ctx = make_handler_context("run");
 
-        let result = dispatch_entity_native("app/echo/expr", &grant, cs, li, TEST_PID, &ctx, None)
-            .expect("dispatch ok");
+        let result = block_on(dispatch_entity_native_async(
+            "app/echo/expr",
+            &grant,
+            cs,
+            li,
+            TEST_PID,
+            &ctx,
+            None,
+        ))
+        .expect("dispatch ok");
         assert_eq!(
             result.status, 200,
             "evaluated compute/error must surface at 200"
@@ -2891,7 +2925,9 @@ mod entity_native_tests {
         let f = ReleaseFixture::new();
         let (l, l_ent, l_sig) = f.link(None, 1);
         let path = f.install(&l, &[&l_ent, &l_sig]);
-        let bound = f.cs.get(&f.li.get(&path).unwrap()).unwrap();
+        let bound = block_on(f.cs.load(&f.li.get(&path).unwrap()))
+            .unwrap()
+            .unwrap();
         let Some(Value::Map(mut fields)) = decode_data(&bound) else {
             panic!("the subgraph decodes")
         };
@@ -3095,8 +3131,8 @@ mod entity_native_tests {
 
         // Sanity: the entities are NOT in the store yet — without the fix,
         // navigation pointing at hash_a/hash_b after dispatch would fail.
-        assert!(cs.get(&hash_a).is_none());
-        assert!(cs.get(&hash_b).is_none());
+        assert!(cs.load(&hash_a).await.unwrap().is_none());
+        assert!(cs.load(&hash_b).await.unwrap().is_none());
 
         // Mock exec_fn that returns a HandlerResult bundling both entities
         // in `included` (no envelope wrapping needed for this test — the
@@ -3179,11 +3215,11 @@ mod entity_native_tests {
         // content store — this is what makes compute's downstream
         // navigation (e.g., walking a returned root's children) work.
         assert!(
-            cs.get(&hash_a).is_some(),
+            cs.load(&hash_a).await.unwrap().is_some(),
             "PROPOSAL §2: included entity (hash_a) MUST be absorbed by dispatch"
         );
         assert!(
-            cs.get(&hash_b).is_some(),
+            cs.load(&hash_b).await.unwrap().is_some(),
             "PROPOSAL §2: included entity (hash_b) MUST be absorbed by dispatch"
         );
     }

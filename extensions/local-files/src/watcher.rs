@@ -687,15 +687,16 @@ pub(crate) fn disk_says_gone(root: &std::path::Path, path: &std::path::Path) -> 
 
 #[cfg(test)]
 mod tests {
-    // Rows build fixtures with the synchronous writes until step 5 deletes them.
+    // Rows plant and read fixtures through the index's synchronous primitives
+    // (`LocationIndex::{get, set, list, ...}`), which step 5 keeps.
     #![allow(clippy::disallowed_methods)]
     use super::{disk_says_gone, flush_pending, FsEvent};
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
     /// ⛔ **The watcher's task flushes in its own write scope**
-    /// (`PLAN-2026-11-18-a` step 1). Driven through [`super::Watcher::start`]
-    /// on an empty root, so the seed flush writes nothing and every binding
+    /// (`PLAN-2026-11-18-a` step 1). Driven through [`super::Watcher::start_writes`]
+    /// over the awaited pipeline, on an empty root, so the seed flush writes nothing and every binding
     /// comes from the spawned loop. Unscoped, each was visible before it was
     /// kept.
     #[tokio::test]
@@ -712,11 +713,14 @@ mod tests {
             include: vec![],
             publish_descriptors: false,
         };
-        let watcher = super::Watcher::start(
+        let watcher = super::Watcher::start_writes(
             mapping,
             10,
             Arc::new(entity_store::MemoryContentStore::new()),
-            probe.clone(),
+            crate::writes::TreeWrites {
+                index: probe.clone(),
+                pipeline: Some(Arc::new(entity_store::Unhooked::new(probe.clone()))),
+            },
             pid.to_string(),
             Arc::new(crate::stat_cache::StatCache::new()),
         )

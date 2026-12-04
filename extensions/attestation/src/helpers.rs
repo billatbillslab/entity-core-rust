@@ -105,6 +105,8 @@ pub fn verify_specific_signer(
 /// it returns:** §4.0 calls it `find_signature_by_signer`, and that NAME is
 /// one `signature_lookup_sites.rs` refuses because an `Option`-returning
 /// locator by it was F159. This answers a bool and verifies every candidate.
+// step 5: calls a synchronous form (K-63).
+#[allow(clippy::disallowed_methods)]
 pub fn signature_by_signer_found(target: &Hash, signer: &Hash, ctx: &AttestationCtx) -> bool {
     let Some(identity) = resolve_identity(signer, ctx.included, ctx.content_store) else {
         return false;

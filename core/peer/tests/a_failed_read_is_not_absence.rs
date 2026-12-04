@@ -5,8 +5,8 @@
 //! real entry point, and asserts the storage pair — never the answer the
 //! absence used to produce.
 
-// Test code keeps `ContentStore::get` and the synchronous writes until step 5
-// deletes them (PLAN-2026-11-18-a steps 3 and 4).
+// Test code keeps the index's synchronous reads and writes, which step 5 keeps;
+// one row drives the synchronous `Peer::publish_root`, the form it tests.
 #![allow(clippy::disallowed_methods)]
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -243,7 +243,7 @@ async fn an_unreadable_published_root_head_refuses_the_publish_rather_than_forki
     match server.peer.publish_root(root_c) {
         Ok(h) => {
             let data = entity_types::PublishedRootData::from_entity(
-                &server.shared.content_store.get(&h).unwrap(),
+                &server.shared.content_store.load(&h).await.unwrap().unwrap(),
             )
             .unwrap();
             panic!(
@@ -259,20 +259,22 @@ async fn an_unreadable_published_root_head_refuses_the_publish_rather_than_forki
     server.task.abort();
 }
 
-/// A server whose index's waiting reads fail under `/{pid}/{rel}` (its
-/// synchronous reads still answer, so boot and the fixtures bind as before).
+/// A server whose index's waiting reads fail under `/{pid}/{rel}` once it has
+/// booted: readable for the boot, since a boot read that fails stops the start.
 async fn start_unreadable_under(rel: &str) -> Server {
     let pid = Keypair::from_seed([SERVER_SEED; 32]).peer_id().to_string();
     let registry = MemoryTransportRegistry::new();
     let index = Arc::new(entity_store::testing::UnreadableUnder::new(format!(
         "/{pid}/{rel}"
     )));
+    index.set_armed(false);
     let peer = PeerBuilder::new()
         .keypair(Keypair::from_seed([SERVER_SEED; 32]))
         .with_seed_policy(wildcard())
-        .location_index(index)
+        .location_index(index.clone())
         .build()
         .unwrap();
+    index.set_armed(true);
     let shared = peer.shared();
     let listener = MemoryListener::bind(pid.clone(), registry.clone()).unwrap();
     peer.start_engines(&shared);
@@ -382,16 +384,24 @@ async fn an_unreadable_head_publishes_nothing_on_the_awaited_cascade() {
         .build()
         .unwrap();
     let pid = peer.peer_id().to_string();
-    let first = peer.published_root_head().expect("boot published a head");
+    let first = peer
+        .published_root_head_async()
+        .await
+        .unwrap()
+        .expect("boot published a head");
 
     assert_eq!(put_through_dispatch(&peer, &pid, "app/a", "a").await, 200);
-    let second = peer.published_root_head().expect("a head");
+    let second = peer
+        .published_root_head_async()
+        .await
+        .unwrap()
+        .expect("a head");
     assert_ne!(second, first, "control: a put under the prefix republishes");
 
     store.make_unreadable(second);
     assert_eq!(put_through_dispatch(&peer, &pid, "app/b", "b").await, 200);
     assert_eq!(
-        peer.published_root_head(),
+        peer.published_root_head_async().await.unwrap(),
         Some(second),
         "a head that could not be read was read as no head, and a new chain began"
     );
@@ -405,20 +415,219 @@ async fn an_unreadable_head_publishes_nothing_on_the_awaited_cascade() {
 #[tokio::test]
 async fn an_unreadable_head_binding_publishes_nothing_on_the_awaited_cascade() {
     let pid = Keypair::from_seed([SERVER_SEED; 32]).peer_id().to_string();
+    // Readable for the boot (a boot read that fails stops the start), then not.
+    let index = Arc::new(entity_store::testing::UnreadableUnder::new(
+        entity_peer::published_root::published_root_head_path(&pid),
+    ));
+    index.set_armed(false);
     let peer = PeerBuilder::new()
         .keypair(Keypair::from_seed([SERVER_SEED; 32]))
-        .location_index(Arc::new(entity_store::testing::UnreadableUnder::new(
-            entity_peer::published_root::published_root_head_path(&pid),
-        )))
+        .location_index(index.clone())
         .with_published_root("app/")
         .build()
         .unwrap();
-    let first = peer.published_root_head().expect("boot published a head");
+    let first = peer
+        .published_root_head_async()
+        .await
+        .unwrap()
+        .expect("boot published a head");
+    index.set_armed(true);
     assert_eq!(put_through_dispatch(&peer, &pid, "app/a", "a").await, 200);
+    // The instrument reads below the rule: disarmed, so the awaited read
+    // answers what is bound rather than the failure the row injects.
+    index.set_armed(false);
     assert_eq!(
-        peer.published_root_head(),
+        peer.published_root_head_async().await.unwrap(),
         Some(first),
         "a head binding that could not be read was read as no head, or the \
          synchronous publisher ran on the awaited cascade"
+    );
+}
+
+/// How the A-minted credential reaches B's outbound gate in [`outbound_drive`].
+#[derive(Clone, Copy)]
+enum Carried {
+    /// As the dispatch's `opts.capability`: the bundle `make_execute_fn`
+    /// assembles before the dial walks its chain.
+    AsTheDispatchCapability,
+    /// As the standing credential B's session with A holds: §1.4 PD-2's
+    /// candidate, walked by `presented_credential_relaxes_peers` alone.
+    AsTheHeldSessionCredential,
+}
+
+/// B sub-dispatches `system/validate/echo` to peer A (never running) under a
+/// handler grant that cannot reach A, holding a credential A minted for B —
+/// single-sig, rooted at A, A's signature at A's §3.5 pointer in B's tree, and
+/// **A's identity in B's store, not carried**. With `unreadable`, that
+/// identity is held and cannot be read.
+///
+/// `Ok` is the answer the gate (or the bundler) minted before the dial;
+/// `Err(text)` is the dispatch reaching the connection attempt — there is no
+/// peer A, so that transport error IS *allowed* — or a `HandlerError`.
+async fn outbound_drive(
+    carried: Carried,
+    unreadable: bool,
+) -> Result<(u32, Option<String>), String> {
+    use entity_capability::{CapabilityToken, Granter};
+    let store = Arc::new(ColdBodiesStore::new());
+    let b = PeerBuilder::new()
+        .keypair(Keypair::from_seed([0xb7; 32]))
+        .content_store(store.clone())
+        .build()
+        .unwrap();
+    let shared = b.shared();
+    let b_identity = shared.identity_hash;
+
+    let a_kp = Keypair::from_seed([0xa7; 32]);
+    let a_pid = a_kp.peer_id().to_string();
+    let a_entity = a_kp.peer_entity().unwrap();
+    let a_identity = a_entity.content_hash;
+    shared.content_store.put(a_entity).unwrap();
+
+    let cap = CapabilityToken {
+        minted_under: None,
+        grants: vec![GrantEntry {
+            readable: true,
+            handlers: PathScope::new(vec!["system/validate/echo".into()]),
+            resources: PathScope::new(vec!["*".into()]),
+            operations: IdScope::new(vec!["echo".into()]),
+            peers: Some(IdScope::all()),
+            constraints: None,
+            allowances: None,
+        }],
+        granter: Granter::Single(a_identity),
+        grantee: b_identity,
+        parent: None,
+        created_at: 0,
+        expires_at: None,
+        not_before: None,
+        delegation_caveats: None,
+    }
+    .to_entity()
+    .unwrap();
+    shared.content_store.put(cap.clone()).unwrap();
+    let sig = entity_types::SignatureData {
+        target: cap.content_hash,
+        signer: a_identity,
+        signature: a_kp.sign(&cap.content_hash.to_bytes()).to_vec(),
+    }
+    .to_entity()
+    .unwrap();
+    let sig_hash = shared.content_store.put(sig).unwrap();
+    shared.location_index.set(
+        &entity_hash::invariant_signature_path(&a_pid, &cap.content_hash),
+        sig_hash,
+    );
+    if let Carried::AsTheHeldSessionCredential = carried {
+        let session = entity_peer::session_entity::PeerSession::new_held(
+            a_pid.clone(),
+            a_identity,
+            None,
+            entity_peer::session_entity::CapabilityRef {
+                hash: cap.content_hash,
+                chain: vec![cap.content_hash],
+            },
+            0,
+            None,
+        );
+        let h = shared.content_store.put(session.to_entity()).unwrap();
+        shared
+            .location_index
+            .set(&format!("/{}/{}", b.peer_id(), session.path_for()), h);
+    }
+    if unreadable {
+        store.make_unreadable(a_identity);
+    }
+
+    // The §6.9 bootstrap default: wide on Dimensions 1-3, `peers` absent, so
+    // only the credential's Dimension-4 relaxation reaches A.
+    let ceiling = CapabilityToken {
+        minted_under: None,
+        grants: entity_capability::unrestricted_handler_scope(),
+        granter: Granter::Single(b_identity),
+        grantee: b_identity,
+        parent: None,
+        created_at: 0,
+        expires_at: None,
+        not_before: None,
+        delegation_caveats: None,
+    };
+    let execute_fn = entity_peer::connection::make_execute_fn(
+        shared.clone(),
+        Some(b_identity),
+        HashMap::new(),
+        None,
+        None,
+        entity_peer::connection::DispatchCeiling::Handler(Some(Box::new(ceiling))),
+    );
+    let opts = entity_handler::ExecuteOptions {
+        capability: match carried {
+            Carried::AsTheDispatchCapability => Some(cap),
+            Carried::AsTheHeldSessionCredential => None,
+        },
+        resource: None::<ResourceTarget>,
+        ..Default::default()
+    };
+    let params = Entity::new("primitive/any", entity_ecf::to_ecf(&entity_ecf::text("x"))).unwrap();
+    match execute_fn(
+        format!("entity://{a_pid}/system/validate/echo"),
+        "echo".into(),
+        params,
+        opts,
+    )
+    .await
+    {
+        Ok(r) => Ok((
+            r.status,
+            entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c),
+        )),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// ⛔ Step 5 (c): **a dispatch capability whose granter identity is held and
+/// cannot be read refuses `(500, storage_error)` before the dial** — the
+/// bundler walks the chain through `load`. Read as absent, it was §4.3's
+/// `chain_unreachable`, which names a chain this peer does not hold. The
+/// control (readable) bundles and reaches the dial.
+///
+/// **Mutation RUN 2026-11-18:** the bundler's `Err(StoreError)` arm answering
+/// `HandlerError::Internal("chain_unreachable")` → red.
+#[tokio::test]
+async fn an_unreadable_link_of_the_dispatch_capability_is_a_storage_error_not_chain_unreachable() {
+    let control = outbound_drive(Carried::AsTheDispatchCapability, false).await;
+    assert!(
+        control.is_err() && !control.as_ref().unwrap_err().contains("chain_unreachable"),
+        "control: a readable chain bundles, relaxes Dimension 4 and reaches the dial: {control:?}"
+    );
+    assert_eq!(
+        outbound_drive(Carried::AsTheDispatchCapability, true).await,
+        Ok((500, Some("storage_error".to_string()))),
+        "a held link that could not be read is the storage pair, never chain_unreachable"
+    );
+}
+
+/// ⛔ Step 5 (c): **§1.4 PD-2's standing credential whose granter identity is
+/// held and cannot be read refuses `(500, storage_error)`** — the credential's
+/// chain is walked through `load`. Read as absent, the credential *relaxed
+/// nothing*, and the unrelaxed handler grant answered `403
+/// capability_denied`: a refusal blaming the caller's authority for a read
+/// that failed. The control (readable) relaxes and reaches the dial.
+///
+/// **Mutation RUN 2026-11-18:** `presented_credential_relaxes_peers`' walk
+/// answering `Ok(false)` on a read that failed → red, `(403,
+/// capability_denied)`.
+#[tokio::test]
+async fn an_unreadable_link_of_the_held_credential_is_a_storage_error_not_a_denial() {
+    let control = outbound_drive(Carried::AsTheHeldSessionCredential, false).await;
+    assert!(
+        control.is_err(),
+        "control: the held credential relaxes Dimension 4 and the dispatch reaches the dial: \
+         {control:?}"
+    );
+    assert_eq!(
+        outbound_drive(Carried::AsTheHeldSessionCredential, true).await,
+        Ok((500, Some("storage_error".to_string()))),
+        "a held link that could not be read is the storage pair, never 403"
     );
 }

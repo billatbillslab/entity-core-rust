@@ -146,30 +146,34 @@ async fn sub_dispatch(
     // signature kept at the §3.5 pointer the way install keeps it. A standing
     // capability that does not verify now refuses outright (class 3), so an
     // unsigned fixture would measure that instead of row 1.
-    let armed = principal.map(|g| {
-        let cap = token(g).to_entity().unwrap();
-        let sig = entity_types::SignatureData {
-            target: cap.content_hash,
-            signer: identity,
-            signature: kp.sign(&cap.content_hash.to_bytes()).to_vec(),
+    let armed = match principal {
+        None => None,
+        Some(g) => {
+            let cap = token(g).to_entity().unwrap();
+            let sig = entity_types::SignatureData {
+                target: cap.content_hash,
+                signer: identity,
+                signature: kp.sign(&cap.content_hash.to_bytes()).to_vec(),
+            }
+            .to_entity()
+            .unwrap();
+            let sig_hash = shared.content_store.put(sig).unwrap();
+            shared.location_index.set(
+                &entity_hash::invariant_signature_path(&pid, &cap.content_hash),
+                sig_hash,
+            );
+            // -K §5.1: and its issuance record, as a production mint writes it.
+            entity_handler::record_issuance_async(
+                &pid,
+                &cap,
+                shared.content_store.as_ref(),
+                shared.pipeline.as_ref(),
+            )
+            .await
+            .unwrap();
+            Some(cap)
         }
-        .to_entity()
-        .unwrap();
-        let sig_hash = shared.content_store.put(sig).unwrap();
-        shared.location_index.set(
-            &entity_hash::invariant_signature_path(&pid, &cap.content_hash),
-            sig_hash,
-        );
-        // -K §5.1: and its issuance record, as a production mint writes it.
-        entity_handler::record_issuance(
-            &pid,
-            &cap,
-            shared.content_store.as_ref(),
-            shared.location_index.as_ref(),
-        )
-        .unwrap();
-        cap
-    });
+    };
     let opts = entity_handler::ExecuteOptions {
         capability: armed,
         resource,

@@ -13,7 +13,7 @@
 //! - a record cannot un-revoke;
 //! - an `authenticate` whose record write fails delivers no token.
 
-// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+// Test code keeps the index's synchronous reads and writes, which step 5 keeps.
 #![allow(clippy::disallowed_methods)]
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -166,11 +166,13 @@ async fn k_a_handshake_token_is_honored_with_its_record_and_refused_once_it_is_d
     let link = connect(&server).await.expect("handshake");
     let (cap, carried) = token_of(&link);
     assert!(
-        entity_handler::holds_issuance_record(
+        entity_handler::holds_issuance_record_async(
             &server.pid,
             &cap.content_hash,
             server.shared.location_index.as_ref()
-        ),
+        )
+        .await
+        .unwrap(),
         "-K §4.2: the token the handshake minted is recorded"
     );
     assert_eq!(
@@ -178,11 +180,13 @@ async fn k_a_handshake_token_is_honored_with_its_record_and_refused_once_it_is_d
         200,
         "control: with its record the token is honored"
     );
-    entity_handler::drop_issuance_record(
+    entity_handler::drop_issuance_record_async(
         &server.pid,
         &cap.content_hash,
-        server.shared.location_index.as_ref(),
-    );
+        server.shared.pipeline.as_ref(),
+    )
+    .await
+    .expect("the record is dropped");
     assert_eq!(
         get_under(&server, &link, &cap, &carried, "k-dropped").await,
         denied(),
@@ -218,15 +222,17 @@ async fn k_a_restart_under_the_same_key_honors_nothing_issued_before_it() {
     let before = start(None).await;
     let link_a = connect(&before).await.expect("handshake");
     let (a, a_carried) = token_of(&link_a);
-    assert!(entity_handler::write_revocation_marker(
+    entity_handler::write_revocation_marker_async(
         &before.pid,
         &a.content_hash,
         before.shared.identity_hash,
         None,
         entity_capability::wall_clock_ms(),
         before.shared.content_store.as_ref(),
-        before.shared.location_index.as_ref(),
-    ));
+        before.shared.pipeline.as_ref(),
+    )
+    .await
+    .expect("the marker is written");
     let link_b = connect(&before).await.expect("second handshake");
     let (b, b_carried) = token_of(&link_b);
     assert_ne!(
@@ -277,27 +283,30 @@ async fn k_a_record_cannot_unrevoke() {
     let server = start(None).await;
     let link = connect(&server).await.expect("handshake");
     let (cap, carried) = token_of(&link);
-    assert!(entity_handler::write_revocation_marker(
+    entity_handler::write_revocation_marker_async(
         &server.pid,
         &cap.content_hash,
         server.shared.identity_hash,
         None,
         entity_capability::wall_clock_ms(),
         server.shared.content_store.as_ref(),
-        server.shared.location_index.as_ref(),
-    ));
+        server.shared.pipeline.as_ref(),
+    )
+    .await
+    .expect("the marker is written");
     let revoked = (403, Some("capability_revoked".to_string()));
     assert_eq!(
         get_under(&server, &link, &cap, &carried, "k-revoked").await,
         revoked,
         "a marked root with its record held is revoked"
     );
-    entity_handler::record_issuance(
+    entity_handler::record_issuance_async(
         &server.pid,
         &cap,
         server.shared.content_store.as_ref(),
-        server.shared.location_index.as_ref(),
+        server.shared.pipeline.as_ref(),
     )
+    .await
     .unwrap();
     assert_eq!(
         get_under(&server, &link, &cap, &carried, "k-rebound").await,
@@ -323,21 +332,26 @@ async fn k_an_authenticate_whose_record_write_fails_delivers_no_token() {
         err.contains("507") && err.contains("storage_full"),
         "-K: the refusal is the storage pair, never a 400 blaming the caller: {err}"
     );
-    assert!(
-        server
-            .shared
-            .location_index
-            .list(&format!("/{}/system/capability/issued/", server.pid))
-            .iter()
-            .all(|e| {
-                let client_identity = client().peer_entity().unwrap().content_hash;
-                server.shared.content_store.get(&e.hash).is_none_or(|t| {
+    let client_identity = client().peer_entity().unwrap().content_hash;
+    for e in server
+        .shared
+        .location_index
+        .list(&format!("/{}/system/capability/issued/", server.pid))
+    {
+        assert!(
+            server
+                .shared
+                .content_store
+                .load(&e.hash)
+                .await
+                .unwrap()
+                .is_none_or(|t| {
                     entity_capability::CapabilityToken::from_entity(&t)
                         .map_or(true, |t| t.grantee != client_identity)
-                })
-            }),
-        "and no record names a token for this client"
-    );
+                }),
+            "and no record names a token for this client"
+        );
+    }
     cold.set_full(false);
     assert!(
         connect(&server).await.is_ok(),

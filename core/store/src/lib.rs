@@ -172,6 +172,8 @@ pub trait PreBindHook: Send + Sync {
         carried: &'a HashMap<Hash, Entity>,
         binds: &'a HashSet<Hash>,
     ) -> PipelineFuture<'a, Option<PreBindRelease>> {
+        // step 5 deletes: the synchronous form this default delegates to (K-63).
+        #[allow(clippy::disallowed_methods)]
         Box::pin(std::future::ready(
             self.before_bind(path, hash, carried, binds),
         ))
@@ -208,6 +210,8 @@ pub trait PostMergeHook: Send + Sync {
     /// [`Self::after_merge`] as an awaited merge runs it. **The default is the
     /// synchronous form**; a pass that reads stored bodies overrides it.
     fn after_merge_async<'a>(&'a self, applied: &'a [(String, Hash)]) -> PipelineFuture<'a, ()> {
+        // step 5 deletes: the synchronous form this default delegates to (K-63).
+        #[allow(clippy::disallowed_methods)]
         self.after_merge(applied);
         Box::pin(std::future::ready(()))
     }
@@ -268,6 +272,8 @@ pub trait SyncTreeHook: Send + Sync {
         event: &'a TreeChangeEvent,
         ctx: &'a mut ExecutionContext,
     ) -> PipelineFuture<'a, Result<(), CascadeHalt>> {
+        // step 5 deletes: the synchronous form this default delegates to (K-63).
+        #[allow(clippy::disallowed_methods)]
         Box::pin(std::future::ready(self.on_tree_change(event, ctx)))
     }
 }
@@ -2753,6 +2759,19 @@ mod tests {
     /// so a constant suffices here without pulling in entity-crypto.
     const TEST_PEER: &str = "testPeerAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
+    /// Poll an awaited write once: over a memory index with consumers that
+    /// read nothing stored, it never waits.
+    fn now<F: std::future::Future>(f: F) -> F::Output {
+        let mut f = std::pin::pin!(f);
+        match f
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        {
+            std::task::Poll::Ready(v) => v,
+            std::task::Poll::Pending => panic!("an awaited write over a memory index pended"),
+        }
+    }
+
     fn notifying_index() -> (NotifyingLocationIndex, Arc<Mutex<Vec<TreeChangeEvent>>>) {
         let inner = Arc::new(MemoryLocationIndex::new());
         let events: Arc<Mutex<Vec<TreeChangeEvent>>> = Arc::new(Mutex::new(Vec::new()));
@@ -2810,25 +2829,25 @@ mod tests {
         let carried: HashMap<Hash, Entity> = [(e.content_hash, e)].into_iter().collect();
         let h = Hash::compute("t", &entity_ecf::to_ecf(&entity_ecf::text("stmt")));
         let path = format!("/{}/synced/a", TEST_PEER);
-        index.set_with_context_carrying(
+        now(index.set_carrying_async(
             &path,
             h,
             ExecutionContext::default(),
             &carried,
             &HashSet::from([h]),
-        );
+        ));
         assert_eq!(
             *log.lock().unwrap(),
             ["before bound=false carried=1", "release bound=true"]
         );
         let other = format!("/{}/synced/b", TEST_PEER);
-        index.set_with_context_carrying(
+        now(index.set_carrying_async(
             &other,
             h,
             ExecutionContext::default(),
             &HashMap::new(),
             &HashSet::from([h]),
-        );
+        ));
         assert_eq!(
             log.lock().unwrap().len(),
             2,
@@ -2992,7 +3011,7 @@ mod tests {
 
         let hash = Hash::compute("t", &entity_ecf::to_ecf(&entity_ecf::text("v")));
         let path = format!("/{}/test/path", TEST_PEER);
-        let cr = index.set_with_context(&path, hash, ExecutionContext::default());
+        let cr = now(index.set_async(&path, hash, ExecutionContext::default()));
 
         assert!(cr.binding_committed);
         assert!(!cr.is_complete());
@@ -3017,7 +3036,7 @@ mod tests {
 
         let hash = Hash::compute("t", &entity_ecf::to_ecf(&entity_ecf::text("v")));
         let path = format!("/{}/test/path", TEST_PEER);
-        let cr = index.set_with_context(&path, hash, ExecutionContext::default());
+        let cr = now(index.set_async(&path, hash, ExecutionContext::default()));
 
         assert!(cr.is_complete());
         assert_eq!(cr.consumers_completed, vec!["hook-a", "hook-b"]);
@@ -3036,7 +3055,7 @@ mod tests {
 
         // A write made from a consumer running at the limit.
         let _at_limit = cascade_depth::enter(index.id(), CASCADE_DEPTH_LIMIT);
-        let cr = index.set_with_context(&path, hash, ExecutionContext::default());
+        let cr = now(index.set_async(&path, hash, ExecutionContext::default()));
 
         assert!(!cr.binding_committed);
         assert!(!cr.is_complete());
@@ -3080,7 +3099,7 @@ mod tests {
             .unwrap()
             .insert("chain-near-limit".into(), CASCADE_DEPTH_LIMIT);
 
-        let cr = index.set_with_context(&path, hash, ctx());
+        let cr = now(index.set_async(&path, hash, ctx()));
         assert!(!cr.binding_committed);
         assert_eq!(
             cr.consumers_halted[0].wire_code,
@@ -3092,7 +3111,7 @@ mod tests {
         );
 
         index.inner.set(&path, hash);
-        let (removed, cr) = index.remove_with_context(&path, ctx());
+        let (removed, cr) = now(index.remove_async(&path, ctx()));
         assert!(removed.is_none() && !cr.binding_committed);
         assert!(
             index.get(&path).is_some(),
@@ -3105,7 +3124,7 @@ mod tests {
             .lock()
             .unwrap()
             .insert("chain-near-limit".into(), 0);
-        let cr = index.set_with_context(&format!("{path}-2"), hash, ctx());
+        let cr = now(index.set_async(&format!("{path}-2"), hash, ctx()));
         assert!(cr.binding_committed);
     }
 

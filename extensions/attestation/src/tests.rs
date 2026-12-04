@@ -7,7 +7,9 @@
 //! cross-impl conformance baseline. When local Rust impl passes, run interop
 //! against Go/Python.
 
-// Rows build fixtures with the synchronous writes until step 5 deletes them.
+// Rows plant and read fixtures through the index's synchronous primitives
+// (`LocationIndex::{get, set, list, ...}`, which step 5 keeps), and one row drives
+// `AttestationIndex::try_load`, which step 5 (d) deletes with its arm.
 #![allow(clippy::disallowed_methods)]
 
 use std::collections::HashMap;
@@ -532,8 +534,8 @@ fn tv_a8_helper_explicitly_validates_signature() {
 // entity to the tree..." Per the Rust-failures review item #4.
 // ===========================================================================
 
-#[test]
-fn invariant_i1_hook_populates_index_on_external_tree_put() {
+#[tokio::test]
+async fn invariant_i1_hook_populates_index_on_external_tree_put() {
     use crate::hook::AttestationIndexHook;
     use entity_store::{ChangeType, ExecutionContext, SyncTreeHook, TreeChangeEvent};
 
@@ -578,7 +580,8 @@ fn invariant_i1_hook_populates_index_on_external_tree_put() {
         change_type: ChangeType::Created,
         context: None,
     };
-    hook.on_tree_change(&event, &mut ExecutionContext::default())
+    hook.on_tree_change_async(&event, &mut ExecutionContext::default())
+        .await
         .expect("hook should succeed");
 
     // Per §I1: the index entry MUST be present after the write.

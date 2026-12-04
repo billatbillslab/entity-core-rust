@@ -39,9 +39,6 @@
 //! authority, and treating a constituent as the granter lets any single
 //! signer's target confer the whole group's grant.
 
-// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
-#![allow(clippy::disallowed_methods)]
-
 use entity_capability::{
     CapabilityToken, GrantEntry, Granter, IdScope, MultiGranter, PathScope, ResourceTarget,
 };
@@ -106,7 +103,9 @@ async fn drive(root: Root) -> Result<(u32, String), ()> {
     let b_identity = shared.identity_hash;
     let b_peer_entity = shared
         .content_store
-        .get(&b_identity)
+        .load(&b_identity)
+        .await
+        .unwrap()
         .expect("B holds its own identity entity");
 
     // A — the target. Never runs; only its identity and signatures matter.

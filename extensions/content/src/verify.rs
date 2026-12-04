@@ -329,8 +329,6 @@ fn value_to_u64(v: &Value) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
-    #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::chunker::{create_blob_fastcdc, create_blob_fixed};
     use entity_store::MemoryContentStore;
@@ -339,18 +337,18 @@ mod tests {
         Arc::new(MemoryContentStore::new())
     }
 
-    #[test]
-    fn fixed_round_trip_reassembles_to_input() {
+    #[tokio::test]
+    async fn fixed_round_trip_reassembles_to_input() {
         let s = store();
         let raw: Vec<u8> = (0..10_000).map(|i| (i & 0xFF) as u8).collect();
         let h = create_blob_fixed(&s, &raw, 4096).unwrap();
-        verify_content(&s, &h).unwrap();
-        let back = reassemble(&s, &h).unwrap();
+        verify_content_async(&s, &h).await.unwrap();
+        let back = reassemble_async(&s, &h).await.unwrap();
         assert_eq!(back, raw);
     }
 
-    #[test]
-    fn fastcdc_round_trip_reassembles_to_input() {
+    #[tokio::test]
+    async fn fastcdc_round_trip_reassembles_to_input() {
         let s = store();
         let mut rng_state: u64 = 0xC0FFEE;
         let mut raw = vec![0u8; 1 << 16];
@@ -361,13 +359,13 @@ mod tests {
             *b = (rng_state >> 24) as u8;
         }
         let h = create_blob_fastcdc(&s, &raw, 4096).unwrap();
-        verify_content(&s, &h).unwrap();
-        let back = reassemble(&s, &h).unwrap();
+        verify_content_async(&s, &h).await.unwrap();
+        let back = reassemble_async(&s, &h).await.unwrap();
         assert_eq!(back, raw);
     }
 
-    #[test]
-    fn blob_chunk_size_reads_field_from_manifest() {
+    #[tokio::test]
+    async fn blob_chunk_size_reads_field_from_manifest() {
         // v1.3 Amendment 3 §5.5: the circuit-breaker recompute reads
         // chunk_size off the incoming blob entity. Prove the accessor
         // returns the value used at chunking time.
@@ -377,24 +375,24 @@ mod tests {
         let target_b: usize = 8192;
         let blob_a_hash = crate::chunker::create_blob_fastcdc(&s, &raw, target_a).unwrap();
         let blob_b_hash = crate::chunker::create_blob_fastcdc(&s, &raw, target_b).unwrap();
-        let blob_a = s.get(&blob_a_hash).unwrap();
-        let blob_b = s.get(&blob_b_hash).unwrap();
+        let blob_a = s.load(&blob_a_hash).await.unwrap().unwrap();
+        let blob_b = s.load(&blob_b_hash).await.unwrap().unwrap();
         assert_eq!(blob_chunk_size(&blob_a).unwrap() as usize, target_a);
         assert_eq!(blob_chunk_size(&blob_b).unwrap() as usize, target_b);
     }
 
-    #[test]
-    fn verify_detects_missing_chunk() {
+    #[tokio::test]
+    async fn verify_detects_missing_chunk() {
         let s = store();
         let raw = vec![0xAAu8; 8192];
         let h = create_blob_fixed(&s, &raw, 4096).unwrap();
         // Yank the first chunk back out.
-        let blob = s.get(&h).unwrap();
+        let blob = s.load(&h).await.unwrap().unwrap();
         let v: Value = ciborium::from_reader(blob.data.as_slice()).unwrap();
         let arr = v.get("chunks").unwrap().as_array().unwrap().clone();
         let first_chunk_hash = decode_hash_record(&arr[0]).unwrap();
         s.remove(&first_chunk_hash);
-        let err = verify_content(&s, &h).unwrap_err();
+        let err = verify_content_async(&s, &h).await.unwrap_err();
         matches!(err, VerifyError::ChunkMissing(_));
     }
 

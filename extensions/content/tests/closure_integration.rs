@@ -7,9 +7,6 @@
 //! target). The sequencer drains the closure by dispatching
 //! `system/content:get` until the local store mirrors the remote.
 
-// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
-#![allow(clippy::disallowed_methods)]
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -104,16 +101,21 @@ impl Dispatcher for RemoteStoreDispatcher {
         for h in asked {
             // Pending-sync handling: defer this entity by returning it
             // in `missing` until its counter reaches zero.
-            let mut pending = self.pending_sync.lock().unwrap();
-            if let Some(remaining) = pending.get_mut(&h) {
-                if *remaining > 0 {
-                    *remaining -= 1;
-                    missing.push(h);
-                    continue;
+            let deferred = {
+                let mut pending = self.pending_sync.lock().unwrap();
+                match pending.get_mut(&h) {
+                    Some(remaining) if *remaining > 0 => {
+                        *remaining -= 1;
+                        true
+                    }
+                    _ => false,
                 }
+            };
+            if deferred {
+                missing.push(h);
+                continue;
             }
-            drop(pending);
-            match self.remote.get(&h) {
+            match self.remote.load(&h).await.unwrap() {
                 Some(entity) => {
                     included.insert(h, entity);
                     found.push(h);
@@ -177,7 +179,9 @@ async fn ensure_closure_local_only_happy_path() {
         .expect("closure should complete");
 
     // Closure is now locally complete — assert by reassembling.
-    let bytes = entity_content::reassemble(&local, &blob_hash).unwrap();
+    let bytes = entity_content::reassemble_async(&local, &blob_hash)
+        .await
+        .unwrap();
     assert_eq!(bytes, payload, "reassembled bytes match remote");
 }
 
@@ -192,7 +196,7 @@ async fn ensure_closure_skips_already_local_blob() {
     let blob_hash = build_remote_blob_and_return_hash(&remote, &payload);
 
     // Pre-populate the local store with the blob entity (only).
-    let blob_entity = remote.get(&blob_hash).unwrap();
+    let blob_entity = remote.load(&blob_hash).await.unwrap().unwrap();
     local.put(blob_entity).unwrap();
 
     let dispatcher = RemoteStoreDispatcher::new(remote.clone());
@@ -270,7 +274,9 @@ async fn ensure_closure_batches_at_get_batch_size() {
         .await
         .unwrap();
 
-    let bytes = entity_content::reassemble(&local, &blob_hash).unwrap();
+    let bytes = entity_content::reassemble_async(&local, &blob_hash)
+        .await
+        .unwrap();
     assert_eq!(bytes, payload);
 
     let batches = dispatcher.last_batch_sizes.lock().unwrap().clone();
@@ -297,7 +303,9 @@ async fn ensure_closure_redrives_missing_until_complete() {
 
     let payload = vec![0x33u8; 200 * 1024];
     let blob_hash = create_blob_fixed(&remote, &payload, 64 * 1024).unwrap();
-    let (_total, chunks) = entity_content::blob_chunk_hashes(&remote, &blob_hash).unwrap();
+    let (_total, chunks) = entity_content::blob_chunk_hashes_async(&remote, &blob_hash)
+        .await
+        .unwrap();
     assert!(chunks.len() >= 2, "need ≥2 chunks for redrive test");
 
     let dispatcher = RemoteStoreDispatcher::new(remote.clone());
@@ -308,7 +316,9 @@ async fn ensure_closure_redrives_missing_until_complete() {
         .await
         .expect("closure should complete after redrive");
 
-    let bytes = entity_content::reassemble(&local, &blob_hash).unwrap();
+    let bytes = entity_content::reassemble_async(&local, &blob_hash)
+        .await
+        .unwrap();
     assert_eq!(bytes, payload);
 }
 
@@ -336,7 +346,9 @@ async fn ensure_closure_returns_pending_sync_after_max_retries() {
 
     let payload = vec![0x11u8; 200 * 1024];
     let blob_hash = build_remote_blob_and_return_hash(&remote, &payload);
-    let (_total, chunks) = entity_content::blob_chunk_hashes(&remote, &blob_hash).unwrap();
+    let (_total, chunks) = entity_content::blob_chunk_hashes_async(&remote, &blob_hash)
+        .await
+        .unwrap();
 
     let dispatcher = RemoteStoreDispatcher::new(remote.clone());
     // Mark every chunk as effectively-never-fulfilled (deferrals > retry cap).
@@ -373,9 +385,11 @@ async fn ensure_closure_503_response_redrives_at_next_iteration() {
             params: Entity,
             _opts: ExecuteOptions,
         ) -> Result<HandlerResult, HandlerError> {
-            let mut emitted = self.emitted_503.lock().unwrap();
-            if !*emitted {
-                *emitted = true;
+            let first = {
+                let mut emitted = self.emitted_503.lock().unwrap();
+                !std::mem::replace(&mut *emitted, true)
+            };
+            if first {
                 let err = Entity::new(
                     "system/protocol/error",
                     entity_ecf::to_ecf(&entity_ecf::cbor_map! {
@@ -386,12 +400,11 @@ async fn ensure_closure_503_response_redrives_at_next_iteration() {
                 .unwrap();
                 return Ok(HandlerResult::error(STATUS_UNAVAILABLE, err));
             }
-            drop(emitted);
             let asked = decode_request_hashes(&params);
             let mut found: Vec<Hash> = Vec::new();
             let mut included = std::collections::HashMap::new();
             for h in asked {
-                if let Some(entity) = self.remote.get(&h) {
+                if let Some(entity) = self.remote.load(&h).await.unwrap() {
                     included.insert(h, entity);
                     found.push(h);
                 }
@@ -417,10 +430,14 @@ async fn ensure_closure_503_response_redrives_at_next_iteration() {
         .await
         .expect("should redrive past 503");
 
-    let bytes = entity_content::reassemble(&local, &blob_hash).unwrap();
+    let bytes = entity_content::reassemble_async(&local, &blob_hash)
+        .await
+        .unwrap();
     assert_eq!(bytes, payload);
 }
 
+// step 5: the fixture asserts the synchronous form step 5 deletes; goes with it.
+#[allow(clippy::disallowed_methods)]
 #[tokio::test]
 async fn reassemble_async_reads_chunks_the_store_keeps_on_disk() {
     let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
@@ -483,6 +500,8 @@ fn blob_with_a_cold_manifest(store: &Arc<dyn ContentStore>) -> (Hash, Vec<u8>) {
 
 /// ⛔ `B-153` M1: `reassemble_async` reads a held manifest that is cold. It read
 /// the manifest with a sync `get` and said `BlobMissing` for a file the store holds.
+// step 5: the fixture asserts the synchronous form step 5 deletes; goes with it.
+#[allow(clippy::disallowed_methods)]
 #[tokio::test]
 async fn reassemble_async_reads_a_manifest_the_store_keeps_on_disk() {
     let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());

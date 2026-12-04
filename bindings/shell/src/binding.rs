@@ -320,18 +320,26 @@ pub trait PeerBinding {
         Box::pin(async { Err("bootstrap: not supported by this binding".into()) })
     }
 
-    /// Sync L0 status read. Returns labeled rows describing the
-    /// current bootstrap state (`bootstrapped`, `identity`, `quorum`,
-    /// `peer_config`). Default returns empty.
-    fn bootstrap_status(&self, _peer_id: &str) -> Vec<(String, String)> {
-        Vec::new()
+    /// L0 status read. Resolves to labeled rows describing the current
+    /// bootstrap state (`bootstrapped`, `identity`, `quorum`,
+    /// `peer_config`). Awaited: a peer-config that cannot be read is an
+    /// `Err`, never *not bootstrapped* (K-57). Default resolves to empty.
+    fn bootstrap_status(
+        &self,
+        _peer_id: &str,
+    ) -> crate::runtime::BoxFuture<'static, Result<Vec<(String, String)>, String>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 
-    /// Export this peer's identity as a portable CBOR bundle. Returns
-    /// the encoded bytes ready for hex-encoding by the verb. Default
-    /// returns an error.
-    fn export_identity_bundle(&self, _peer_id: &str) -> Result<Vec<u8>, String> {
-        Err("bootstrap export: not supported by this binding".into())
+    /// Export this peer's identity as a portable CBOR bundle. Resolves
+    /// to the encoded bytes ready for hex-encoding by the verb. Awaited:
+    /// the stack is read through reads that may wait and fail (K-57).
+    /// Default resolves to an error.
+    fn export_identity_bundle(
+        &self,
+        _peer_id: &str,
+    ) -> crate::runtime::BoxFuture<'static, Result<Vec<u8>, String>> {
+        Box::pin(async { Err("bootstrap export: not supported by this binding".into()) })
     }
 
     /// Decode CBOR-encoded bundle bytes + restore the identity stack.

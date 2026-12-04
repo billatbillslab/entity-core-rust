@@ -3,7 +3,8 @@
 //! Each function takes a trait object so the same test logic runs against
 //! Memory, SQLite, and any future backend.
 
-// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+// The index rows drive the index's synchronous storage primitives (`get`, `set`,
+// `list`, …), which step 5 keeps; the content rows read through `load`.
 #![allow(clippy::disallowed_methods)]
 
 use crate::{CasError, ContentStore, Header, LoadFuture, LoadResult, LocationIndex};
@@ -37,7 +38,7 @@ pub fn ready_now(f: LoadFuture<'_>) -> LoadResult {
 pub fn test_content_store_put_get(cs: &dyn ContentStore) {
     let entity = make_entity("test/type", "hello");
     let hash = cs.put(entity.clone()).unwrap();
-    let retrieved = cs.get(&hash).unwrap();
+    let retrieved = ready_now(cs.load(&hash)).unwrap().unwrap();
     assert_eq!(retrieved.content_hash, entity.content_hash);
     assert_eq!(retrieved.entity_type, "test/type");
 }
@@ -69,7 +70,7 @@ pub fn test_content_store_len(cs: &dyn ContentStore) {
 }
 
 pub fn test_content_store_get_missing(cs: &dyn ContentStore) {
-    assert!(cs.get(&Hash::zero()).is_none());
+    assert!(ready_now(cs.load(&Hash::zero())).unwrap().is_none());
 }
 
 pub fn test_content_store_put_overwrite(cs: &dyn ContentStore) {
@@ -87,9 +88,9 @@ pub fn test_content_store_multiple_entities(cs: &dyn ContentStore) {
     let h2 = cs.put(e2).unwrap();
     let h3 = cs.put(e3).unwrap();
     assert_eq!(cs.len(), 3);
-    assert!(cs.get(&h1).is_some());
-    assert!(cs.get(&h2).is_some());
-    assert!(cs.get(&h3).is_some());
+    assert!(ready_now(cs.load(&h1)).unwrap().is_some());
+    assert!(ready_now(cs.load(&h2)).unwrap().is_some());
+    assert!(ready_now(cs.load(&h3)).unwrap().is_some());
 }
 
 // --- LocationIndex tests ---

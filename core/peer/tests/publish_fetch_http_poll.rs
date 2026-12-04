@@ -129,7 +129,10 @@ async fn setup_publisher(seed: u8) -> Harness {
     // Real signed root committing to the served tree (see divergence #1).
     let root = entity_tree::trie::build_trie(shared.content_store.as_ref(), &bindings)
         .expect("build trie");
-    let head = server.publish_root(root).expect("publish signed root");
+    let head = server
+        .publish_root_async(root)
+        .await
+        .expect("publish signed root");
 
     let listener = HttpLiveListener::bind_poll("127.0.0.1:0", "")
         .await

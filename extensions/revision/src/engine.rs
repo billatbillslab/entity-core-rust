@@ -178,16 +178,48 @@ impl RevisionEngine {
     /// that does filter pays a trie rebuild per emit, which is the cost §6.1
     /// requires; the alternative is minting version identities that disagree
     /// across peers.
+    // step 5 deletes: the synchronous road's (`next_version`);
+    // [`Self::filtered_root_async`] is the awaited one.
+    #[allow(clippy::disallowed_methods)]
     fn filtered_root(&self, tracked_root: Hash, config: &RevisionConfig) -> Result<Hash, String> {
         if config.exclude.is_empty() && config.exclude_types.is_empty() {
             return Ok(tracked_root);
         }
+        let store = self.content_store.as_ref();
+        let bindings =
+            trie::collect_all_bindings_whole(store, tracked_root).map_err(|e| e.to_string())?;
+        trie::build_trie(store, &self.filter_bindings(bindings, config))
+    }
 
+    /// [`Self::filtered_root`] through the walk that waits and fails: ⛔ a
+    /// trie node this peer could not READ halts `storage_error`, never a
+    /// version over a snapshot missing its subtree.
+    async fn filtered_root_async(
+        &self,
+        tracked_root: Hash,
+        config: &RevisionConfig,
+    ) -> Result<Hash, entity_store::CascadeHalt> {
+        if config.exclude.is_empty() && config.exclude_types.is_empty() {
+            return Ok(tracked_root);
+        }
+        let store = self.content_store.as_ref();
+        let bindings = trie::collect_all_bindings_async(store, tracked_root)
+            .await
+            .map_err(|e| self.walk_halt(e, tracked_root))?;
+        trie::build_trie(store, &self.filter_bindings(bindings, config))
+            .map_err(|e| self.invariant_halt(e))
+    }
+
+    /// ⛔ **ONE filter, both roads**: `bindings` without what the config's
+    /// `exclude` / `exclude_types` name.
+    fn filter_bindings(
+        &self,
+        bindings: std::collections::BTreeMap<String, Hash>,
+        config: &RevisionConfig,
+    ) -> std::collections::BTreeMap<String, Hash> {
         let store = self.content_store.as_ref();
         let mut filtered = std::collections::BTreeMap::new();
-        for (relative, hash) in
-            trie::collect_all_bindings_whole(store, tracked_root).map_err(|e| e.to_string())?
-        {
+        for (relative, hash) in bindings {
             if config.exclude.iter().any(|p| glob_match(p, &relative)) {
                 continue;
             }
@@ -206,7 +238,18 @@ impl RevisionEngine {
             }
             filtered.insert(relative, hash);
         }
-        trie::build_trie(store, &filtered)
+        filtered
+    }
+
+    /// A snapshot walk that did not complete: a node not READ halts
+    /// `storage_error`; a node not HELD is the invariant halt it always was.
+    fn walk_halt(&self, e: trie::TrieWalkError, root: Hash) -> entity_store::CascadeHalt {
+        match e {
+            trie::TrieWalkError::Unreadable(e) => {
+                self.storage_halt(&e, &format!("the snapshot trie at {root}"))
+            }
+            not_held => self.invariant_halt(format!("the snapshot trie at {root}: {not_held}")),
+        }
     }
 
     /// `root`, with every path `parent_root` binds and `root` does not bound to
@@ -214,6 +257,9 @@ impl RevisionEngine {
     /// `commit_logic::perform_commit` applies (`augment_bindings_with_markers`).
     /// Returns `root` untouched when nothing is missing, so the common write
     /// (an edit, an add) builds no second trie.
+    // step 5 deletes: the synchronous road's (`next_version`);
+    // [`Self::with_deletion_markers_async`] is the awaited one.
+    #[allow(clippy::disallowed_methods)]
     fn with_deletion_markers(&self, root: Hash, parent_root: Hash) -> Result<Hash, String> {
         let store = self.content_store.as_ref();
         // Whole or refused (K-58): a lost subtree would read as deletions.
@@ -225,6 +271,28 @@ impl RevisionEngine {
         }
         let augmented = crate::augment_bindings_with_markers(current, &parent, store);
         trie::build_trie(store, &augmented)
+    }
+
+    /// [`Self::with_deletion_markers`] through the walks that wait and fail:
+    /// whole or refused (K-58), and ⛔ a node this peer could not READ halts
+    /// `storage_error` — a lost subtree would read as deletions.
+    async fn with_deletion_markers_async(
+        &self,
+        root: Hash,
+        parent_root: Hash,
+    ) -> Result<Hash, entity_store::CascadeHalt> {
+        let store = self.content_store.as_ref();
+        let parent = trie::collect_all_bindings_async(store, parent_root)
+            .await
+            .map_err(|e| self.walk_halt(e, parent_root))?;
+        let current = trie::collect_all_bindings_async(store, root)
+            .await
+            .map_err(|e| self.walk_halt(e, root))?;
+        if parent.keys().all(|p| current.contains_key(p)) {
+            return Ok(root);
+        }
+        let augmented = crate::augment_bindings_with_markers(current, &parent, store);
+        trie::build_trie(store, &augmented).map_err(|e| self.invariant_halt(e))
     }
 
     /// Execute the per-write auto-version algorithm for one config
@@ -367,7 +435,9 @@ impl RevisionEngine {
 
     /// ⛔ **ONE emit decision, both roads** (§6.1): the revision entry to
     /// advance the head to, or `None` when the head already records this
-    /// root (dedup).
+    /// root (dedup). The awaited road's is [`Self::next_version_async`]; the
+    /// two share [`Self::filter_bindings`] and [`version_entry`].
+    // step 5 deletes: the synchronous road's.
     fn next_version(
         &self,
         config: &RevisionConfig,
@@ -399,21 +469,29 @@ impl RevisionEngine {
             None => version_root,
         };
 
-        // Dedup: if current head already records this root, nothing to do.
-        if let Some(entry) = &head_entry {
-            if entry.root == version_root {
-                return Ok(None);
-            }
-        }
+        version_entry(version_root, current_head, head_entry.as_ref())
+    }
 
-        // Build the new revision entry.
-        let mut parents: Vec<Hash> = current_head.into_iter().collect();
-        trie::sorted_parents(&mut parents);
-        build_revision_entry(&RevisionEntryData {
-            root: version_root,
-            parents,
-        })
-        .map(Some)
+    /// [`Self::next_version`] through the snapshot walks that wait and fail
+    /// ([`Self::filtered_root_async`], [`Self::with_deletion_markers_async`]):
+    /// the same decision, every step in the same order.
+    async fn next_version_async(
+        &self,
+        config: &RevisionConfig,
+        tracked_root: Hash,
+        current_head: Option<Hash>,
+        head_entry: Option<RevisionEntryData>,
+    ) -> Result<Option<Entity>, entity_store::CascadeHalt> {
+        let version_root = self.filtered_root_async(tracked_root, config).await?;
+        let version_root = match &head_entry {
+            Some(head) => {
+                self.with_deletion_markers_async(version_root, head.root)
+                    .await?
+            }
+            None => version_root,
+        };
+        version_entry(version_root, current_head, head_entry.as_ref())
+            .map_err(|e| self.invariant_halt(e))
     }
 
     /// [`Self::auto_version_once`] through the reads and writes that wait.
@@ -461,8 +539,8 @@ impl RevisionEngine {
                 None => None,
             };
             let Some(entry) = self
-                .next_version(config, tracked_root, current_head, head_entry)
-                .map_err(|e| self.invariant_halt(e))?
+                .next_version_async(config, tracked_root, current_head, head_entry)
+                .await?
             else {
                 return Ok(());
             };
@@ -549,6 +627,30 @@ impl RevisionEngine {
         }
         !(event.path == self.root_path_exact || event.path.starts_with(&self.root_path_prefix))
     }
+}
+
+/// ⛔ **ONE dedup and build, both roads** (§6.1): `None` when the head already
+/// records `version_root`, else the entry chained from `current_head`.
+fn version_entry(
+    version_root: Hash,
+    current_head: Option<Hash>,
+    head_entry: Option<&RevisionEntryData>,
+) -> Result<Option<Entity>, String> {
+    // Dedup: if current head already records this root, nothing to do.
+    if let Some(entry) = head_entry {
+        if entry.root == version_root {
+            return Ok(None);
+        }
+    }
+
+    // Build the new revision entry.
+    let mut parents: Vec<Hash> = current_head.into_iter().collect();
+    trie::sorted_parents(&mut parents);
+    build_revision_entry(&RevisionEntryData {
+        root: version_root,
+        parents,
+    })
+    .map(Some)
 }
 
 /// An auto-version-enabled `system/revision/config`, or `None`.
@@ -1478,7 +1580,8 @@ pub fn tracking_config_path(local_peer_id: &str, canonical: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    // Rows build fixtures with the index's synchronous reads and writes
+    // (storage primitives the lock names; they stay).
     #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_hash::Hash;
@@ -1610,8 +1713,8 @@ mod tests {
         Some((prefix?, enabled.unwrap_or(false)))
     }
 
-    #[test]
-    fn coordination_creates_tracking_config_on_auto_version_enable() {
+    #[tokio::test]
+    async fn coordination_creates_tracking_config_on_auto_version_enable() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
         let hook = ConfigCoordinationHook::new(
@@ -1634,19 +1737,19 @@ mod tests {
             context: None,
         };
         let mut ctx = ExecutionContext::default();
-        let _ = hook.on_tree_change(&event, &mut ctx);
+        let _ = hook.on_tree_change_async(&event, &mut ctx).await;
 
         let tc_path = tracking_config_path_for(&peer_id, "project/");
         let tc_hash = li.get(&tc_path).expect("tracking-config should be created");
-        let tc_entity = store.get(&tc_hash).expect("tc entity");
+        let tc_entity = store.load(&tc_hash).await.unwrap().expect("tc entity");
         let (pfx, enabled) = decode_tracking_config_entity(&tc_entity).unwrap();
         // Carried absolute (H-5: a path is absolute at every layer).
         assert_eq!(pfx, format!("/{peer_id}/project/"));
         assert!(enabled);
     }
 
-    #[test]
-    fn coordination_disables_tracking_config_on_auto_version_false() {
+    #[tokio::test]
+    async fn coordination_disables_tracking_config_on_auto_version_false() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
         let hook = ConfigCoordinationHook::new(
@@ -1666,17 +1769,19 @@ mod tests {
             change_type: ChangeType::Created,
             context: None,
         };
-        let _ = hook.on_tree_change(&event, &mut ExecutionContext::default());
+        let _ = hook
+            .on_tree_change_async(&event, &mut ExecutionContext::default())
+            .await;
 
         let tc_path = tracking_config_path_for(&peer_id, "project/");
         let tc_hash = li.get(&tc_path).expect("tracking-config still created");
-        let tc_entity = store.get(&tc_hash).unwrap();
+        let tc_entity = store.load(&tc_hash).await.unwrap().unwrap();
         let (_, enabled) = decode_tracking_config_entity(&tc_entity).unwrap();
         assert!(!enabled);
     }
 
-    #[test]
-    fn coordination_disables_on_config_removal() {
+    #[tokio::test]
+    async fn coordination_disables_on_config_removal() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
         let hook = ConfigCoordinationHook::new(
@@ -1697,17 +1802,19 @@ mod tests {
             change_type: ChangeType::Deleted,
             context: None,
         };
-        let _ = hook.on_tree_change(&event, &mut ExecutionContext::default());
+        let _ = hook
+            .on_tree_change_async(&event, &mut ExecutionContext::default())
+            .await;
 
         let tc_path = tracking_config_path_for(&peer_id, "project/");
         let tc_hash = li.get(&tc_path).expect("tc written on removal");
-        let tc_entity = store.get(&tc_hash).unwrap();
+        let tc_entity = store.load(&tc_hash).await.unwrap().unwrap();
         let (_, enabled) = decode_tracking_config_entity(&tc_entity).unwrap();
         assert!(!enabled);
     }
 
-    #[test]
-    fn coordination_skips_invalid_configs() {
+    #[tokio::test]
+    async fn coordination_skips_invalid_configs() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
         let hook = ConfigCoordinationHook::new(
@@ -1728,7 +1835,9 @@ mod tests {
             change_type: ChangeType::Created,
             context: None,
         };
-        let _ = hook.on_tree_change(&event, &mut ExecutionContext::default());
+        let _ = hook
+            .on_tree_change_async(&event, &mut ExecutionContext::default())
+            .await;
 
         // No tracking-config was written.
         let tc_path = format!("/{}/system/tree/tracking-config/root", peer_id);
@@ -1739,8 +1848,8 @@ mod tests {
     /// covering exclude is `{local}/system/*` — the `system/*` this row used
     /// to configure covers nothing there and is now refused (see
     /// `h6_universal_requires_the_local_namespace_in_the_pattern`).
-    #[test]
-    fn coordination_universal_prefix_uses_root_segment() {
+    #[tokio::test]
+    async fn coordination_universal_prefix_uses_root_segment() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
         let hook = ConfigCoordinationHook::new(
@@ -1761,18 +1870,20 @@ mod tests {
             change_type: ChangeType::Created,
             context: None,
         };
-        let _ = hook.on_tree_change(&event, &mut ExecutionContext::default());
+        let _ = hook
+            .on_tree_change_async(&event, &mut ExecutionContext::default())
+            .await;
 
         let tc_path = format!("/{}/system/tree/tracking-config/root", peer_id);
         let tc_hash = li.get(&tc_path).expect("universal tracking-config");
-        let tc_entity = store.get(&tc_hash).unwrap();
+        let tc_entity = store.load(&tc_hash).await.unwrap().unwrap();
         let (pfx, enabled) = decode_tracking_config_entity(&tc_entity).unwrap();
         assert_eq!(pfx, "/");
         assert!(enabled);
     }
 
-    #[test]
-    fn coordination_ignores_unrelated_paths() {
+    #[tokio::test]
+    async fn coordination_ignores_unrelated_paths() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
         let hook = ConfigCoordinationHook::new(
@@ -1789,15 +1900,17 @@ mod tests {
             change_type: ChangeType::Created,
             context: None,
         };
-        let _ = hook.on_tree_change(&event, &mut ExecutionContext::default());
+        let _ = hook
+            .on_tree_change_async(&event, &mut ExecutionContext::default())
+            .await;
 
         assert!(li.list("/").is_empty());
     }
 
     // RevisionEngine tests -----------------------------------------------
 
-    #[test]
-    fn test_skips_system_revision_paths() {
+    #[tokio::test]
+    async fn test_skips_system_revision_paths() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
         let engine = RevisionEngine::new(
@@ -1815,7 +1928,9 @@ mod tests {
             change_type: ChangeType::Created,
             context: None,
         };
-        let _ = engine.on_tree_change(&event, &mut ExecutionContext::default());
+        let _ = engine
+            .on_tree_change_async(&event, &mut ExecutionContext::default())
+            .await;
 
         // No version created
         assert!(li.get(&crate::rev_head_path(&peer_id, &ph)).is_none());
@@ -1962,8 +2077,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_no_auto_version_without_config() {
+    #[tokio::test]
+    async fn test_no_auto_version_without_config() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
         let engine = RevisionEngine::new(
@@ -1981,7 +2096,9 @@ mod tests {
             change_type: ChangeType::Created,
             context: None,
         };
-        let _ = engine.on_tree_change(&event, &mut ExecutionContext::default());
+        let _ = engine
+            .on_tree_change_async(&event, &mut ExecutionContext::default())
+            .await;
 
         // No config, no version created
         assert!(li.get(&crate::rev_head_path(&peer_id, &ph)).is_none());
@@ -2029,8 +2146,8 @@ mod tests {
         Hash::new(0, digest)
     }
 
-    #[test]
-    fn auto_version_creates_entry_from_tracked_root() {
+    #[tokio::test]
+    async fn auto_version_creates_entry_from_tracked_root() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
         let engine = RevisionEngine::new(
@@ -2046,13 +2163,15 @@ mod tests {
         seed_tracked_root(&li, &peer_id, "project/", root);
 
         let evt = event_for(&peer_id, "project/file.txt", sample_hash(0x01));
-        let _ = engine.on_tree_change(&evt, &mut ExecutionContext::default());
+        let _ = engine
+            .on_tree_change_async(&evt, &mut ExecutionContext::default())
+            .await;
 
         let ph = test_ph(&peer_id, "project/");
         let head_hash = li
             .get(&crate::rev_head_path(&peer_id, &ph))
             .expect("head set");
-        let head_entity = store.get(&head_hash).unwrap();
+        let head_entity = store.load(&head_hash).await.unwrap().unwrap();
         let entry = decode_revision_entry(&head_entity).unwrap();
         assert_eq!(entry.root, root);
         assert!(entry.parents.is_empty());
@@ -2063,8 +2182,8 @@ mod tests {
     /// it a delete is *absence*, which v3.1's merge reads as *no opinion* — so no
     /// delete under an auto-versioned prefix ever reached another peer
     /// (found by `entity-browser-rust`'s kept-folder road, `FILES-DELETE-TRAVELS`).
-    #[test]
-    fn auto_version_records_an_unbind_as_a_deletion_marker() {
+    #[tokio::test]
+    async fn auto_version_records_an_unbind_as_a_deletion_marker() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
         let engine = RevisionEngine::new(
@@ -2083,25 +2202,27 @@ mod tests {
         let marker = entity_entity::canonical_deletion_marker_hash();
         let (a, b) = (sample_hash(0x01), sample_hash(0x02));
 
-        let emit = |bindings: &[(&str, Hash)]| {
+        let emit = async |bindings: &[(&str, Hash)]| {
             let map: std::collections::BTreeMap<String, Hash> =
                 bindings.iter().map(|(p, h)| (p.to_string(), *h)).collect();
             let root = trie::build_trie(store.as_ref(), &map).unwrap();
             seed_tracked_root(&li, &peer_id, "project/", root);
-            let _ = engine.on_tree_change(
-                &event_for(&peer_id, "project/x", sample_hash(0x09)),
-                &mut ExecutionContext::default(),
-            );
+            let _ = engine
+                .on_tree_change_async(
+                    &event_for(&peer_id, "project/x", sample_hash(0x09)),
+                    &mut ExecutionContext::default(),
+                )
+                .await;
             let head = li.get(&crate::rev_head_path(&peer_id, &ph)).expect("head");
-            let entry = decode_revision_entry(&store.get(&head).unwrap()).unwrap();
+            let entry = decode_revision_entry(&store.load(&head).await.unwrap().unwrap()).unwrap();
             let bound = trie::collect_all_bindings(store.as_ref(), entry.root, "");
             (head, bound)
         };
 
-        let (v1, bound) = emit(&[("a", a), ("b", b)]);
+        let (v1, bound) = emit(&[("a", a), ("b", b)]).await;
         assert_eq!(bound.get("b"), Some(&b));
 
-        let (v2, bound) = emit(&[("a", a)]);
+        let (v2, bound) = emit(&[("a", a)]).await;
         assert_ne!(v1, v2, "the unbind made no version");
         assert_eq!(
             bound.get("b"),
@@ -2110,20 +2231,20 @@ mod tests {
         );
         assert_eq!(bound.get("a"), Some(&a));
 
-        let (v3, _) = emit(&[("a", a)]);
+        let (v3, _) = emit(&[("a", a)]).await;
         assert_eq!(
             v2, v3,
             "an unchanged tree after a delete must dedup against the marker version"
         );
 
-        let (_, bound) = emit(&[("a", a), ("c", sample_hash(0x03))]);
+        let (_, bound) = emit(&[("a", a), ("c", sample_hash(0x03))]).await;
         assert_eq!(
             bound.get("b"),
             Some(&marker),
             "the marker did not carry forward"
         );
 
-        let (_, bound) = emit(&[("a", a), ("b", b), ("c", sample_hash(0x03))]);
+        let (_, bound) = emit(&[("a", a), ("b", b), ("c", sample_hash(0x03))]).await;
         assert_eq!(bound.get("b"), Some(&b), "a re-bind is live again");
     }
 
@@ -2131,8 +2252,8 @@ mod tests {
     /// spelling a stored config carries — and it used to match no write at all,
     /// since `canonicalize_prefix` left the peer id on it and the event path is
     /// peer-relative. It fires exactly as `project/` does, and only under it.
-    #[test]
-    fn an_absolute_prefix_fires_exactly_as_its_relative_spelling() {
+    #[tokio::test]
+    async fn an_absolute_prefix_fires_exactly_as_its_relative_spelling() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
         let engine = RevisionEngine::new(
@@ -2152,25 +2273,29 @@ mod tests {
         );
 
         let outside = event_for(&peer_id, "other/file.txt", sample_hash(0x02));
-        let _ = engine.on_tree_change(&outside, &mut ExecutionContext::default());
+        let _ = engine
+            .on_tree_change_async(&outside, &mut ExecutionContext::default())
+            .await;
         assert!(
             li.get(&crate::rev_head_path(&peer_id, &ph)).is_none(),
             "a write outside the prefix moves nothing"
         );
 
         let inside = event_for(&peer_id, "project/file.txt", sample_hash(0x01));
-        let _ = engine.on_tree_change(&inside, &mut ExecutionContext::default());
+        let _ = engine
+            .on_tree_change_async(&inside, &mut ExecutionContext::default())
+            .await;
         let head = li
             .get(&crate::rev_head_path(&peer_id, &ph))
             .expect("an absolute prefix in this peer's namespace fires");
-        let entry = decode_revision_entry(&store.get(&head).unwrap()).unwrap();
+        let entry = decode_revision_entry(&store.load(&head).await.unwrap().unwrap()).unwrap();
         assert_eq!(entry.root, sample_hash(0x42));
     }
 
     /// A prefix in another peer's namespace matches no local write, even one
     /// whose first segment happens to spell that peer's id.
-    #[test]
-    fn a_foreign_namespace_prefix_matches_no_local_write() {
+    #[tokio::test]
+    async fn a_foreign_namespace_prefix_matches_no_local_write() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
         let engine = RevisionEngine::new(
@@ -2183,7 +2308,9 @@ mod tests {
         seed_tracked_root(&li, &peer_id, "peer-elsewhere/project/", sample_hash(0x42));
 
         let evt = event_for(&peer_id, "peer-elsewhere/project/f", sample_hash(0x01));
-        let _ = engine.on_tree_change(&evt, &mut ExecutionContext::default());
+        let _ = engine
+            .on_tree_change_async(&evt, &mut ExecutionContext::default())
+            .await;
         let ph = test_ph(&peer_id, foreign);
         assert!(li.get(&crate::rev_head_path(&peer_id, &ph)).is_none());
     }
@@ -2193,8 +2320,8 @@ mod tests {
     /// `tree:merge`, which binds through this same hook. Its head is in THIS
     /// peer's namespace (§8.7.2), never the owner's. Until cut B the config was
     /// stored and never fired.
-    #[test]
-    fn a_configured_foreign_prefix_fires_and_heads_locally() {
+    #[tokio::test]
+    async fn a_configured_foreign_prefix_fires_and_heads_locally() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
         let engine = RevisionEngine::new(
@@ -2211,14 +2338,15 @@ mod tests {
             ..event_for(&peer_id, "x", sample_hash(0x01))
         };
         engine
-            .on_tree_change(&evt, &mut ExecutionContext::default())
+            .on_tree_change_async(&evt, &mut ExecutionContext::default())
+            .await
             .unwrap();
         let ph = test_ph(&peer_id, foreign);
         let head = li
             .get(&crate::rev_head_path(&peer_id, &ph))
             .expect("a foreign prefix fires where it points");
         assert!(crate::rev_head_path(&peer_id, &ph).starts_with(&format!("/{peer_id}/")));
-        let entry = decode_revision_entry(&store.get(&head).unwrap()).unwrap();
+        let entry = decode_revision_entry(&store.load(&head).await.unwrap().unwrap()).unwrap();
         assert_eq!(entry.root, sample_hash(0x42));
     }
 
@@ -2402,8 +2530,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn auto_version_dedups_when_root_unchanged() {
+    #[tokio::test]
+    async fn auto_version_dedups_when_root_unchanged() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
         let engine = RevisionEngine::new(
@@ -2420,17 +2548,21 @@ mod tests {
 
         let ph = test_ph(&peer_id, "project/");
         let evt = event_for(&peer_id, "project/file.txt", sample_hash(0x01));
-        let _ = engine.on_tree_change(&evt, &mut ExecutionContext::default());
+        let _ = engine
+            .on_tree_change_async(&evt, &mut ExecutionContext::default())
+            .await;
         let first_head = li.get(&crate::rev_head_path(&peer_id, &ph)).unwrap();
 
         // Same tracked root, another event — must dedup.
-        let _ = engine.on_tree_change(&evt, &mut ExecutionContext::default());
+        let _ = engine
+            .on_tree_change_async(&evt, &mut ExecutionContext::default())
+            .await;
         let second_head = li.get(&crate::rev_head_path(&peer_id, &ph)).unwrap();
         assert_eq!(first_head, second_head);
     }
 
-    #[test]
-    fn auto_version_chains_on_root_change() {
+    #[tokio::test]
+    async fn auto_version_chains_on_root_change() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
         let engine = RevisionEngine::new(
@@ -2445,22 +2577,27 @@ mod tests {
         let ph = test_ph(&peer_id, "project/");
         seed_tracked_root(&li, &peer_id, "project/", held_root(&store, 0x01));
         let evt = event_for(&peer_id, "project/file.txt", sample_hash(0xaa));
-        let _ = engine.on_tree_change(&evt, &mut ExecutionContext::default());
+        let _ = engine
+            .on_tree_change_async(&evt, &mut ExecutionContext::default())
+            .await;
         let first_head = li.get(&crate::rev_head_path(&peer_id, &ph)).unwrap();
 
         let second_root = held_root(&store, 0x02);
         seed_tracked_root(&li, &peer_id, "project/", second_root);
-        let _ = engine.on_tree_change(&evt, &mut ExecutionContext::default());
+        let _ = engine
+            .on_tree_change_async(&evt, &mut ExecutionContext::default())
+            .await;
         let second_head = li.get(&crate::rev_head_path(&peer_id, &ph)).unwrap();
 
         assert_ne!(first_head, second_head);
-        let entry = decode_revision_entry(&store.get(&second_head).unwrap()).unwrap();
+        let entry =
+            decode_revision_entry(&store.load(&second_head).await.unwrap().unwrap()).unwrap();
         assert_eq!(entry.root, second_root);
         assert_eq!(entry.parents, vec![first_head]);
     }
 
-    #[test]
-    fn auto_version_errors_when_tracked_root_missing() {
+    #[tokio::test]
+    async fn auto_version_errors_when_tracked_root_missing() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
         let engine = RevisionEngine::new(
@@ -2475,13 +2612,15 @@ mod tests {
         // No seed — tracking-config invariant violated.
         let ph = test_ph(&peer_id, "project/");
         let evt = event_for(&peer_id, "project/file.txt", sample_hash(0x01));
-        let _ = engine.on_tree_change(&evt, &mut ExecutionContext::default());
+        let _ = engine
+            .on_tree_change_async(&evt, &mut ExecutionContext::default())
+            .await;
 
         assert!(li.get(&crate::rev_head_path(&peer_id, &ph)).is_none());
     }
 
-    #[test]
-    fn auto_version_skips_own_path() {
+    #[tokio::test]
+    async fn auto_version_skips_own_path() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
         let engine = RevisionEngine::new(
@@ -2501,14 +2640,16 @@ mod tests {
             "system/revision/head/something",
             sample_hash(0xff),
         );
-        let _ = engine.on_tree_change(&evt, &mut ExecutionContext::default());
+        let _ = engine
+            .on_tree_change_async(&evt, &mut ExecutionContext::default())
+            .await;
 
         // No head was advanced anywhere — own-path write is ignored.
         assert!(li.list("/").iter().all(|e| !e.path.ends_with("/head")));
     }
 
-    #[test]
-    fn auto_version_respects_exclude_patterns() {
+    #[tokio::test]
+    async fn auto_version_respects_exclude_patterns() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
         let engine = RevisionEngine::new(
@@ -2524,7 +2665,9 @@ mod tests {
 
         let ph = test_ph(&peer_id, "project/");
         let evt = event_for(&peer_id, "project/build/out.bin", sample_hash(0xbb));
-        let _ = engine.on_tree_change(&evt, &mut ExecutionContext::default());
+        let _ = engine
+            .on_tree_change_async(&evt, &mut ExecutionContext::default())
+            .await;
 
         assert!(li.get(&crate::rev_head_path(&peer_id, &ph)).is_none());
     }
@@ -2534,8 +2677,8 @@ mod tests {
     /// coordination + auto-version cascade produces a version entry. The
     /// tracked-root step is hand-seeded here since the position-6 root
     /// tracker lives in `core/tree` (outside this crate).
-    #[test]
-    fn end_to_end_cascade_through_notifying_index() {
+    #[tokio::test]
+    async fn end_to_end_cascade_through_notifying_index() {
         use entity_store::NotifyingLocationIndex;
 
         let peer_id = test_peer_id();
@@ -2595,13 +2738,13 @@ mod tests {
         let head_hash = inner
             .get(&crate::rev_head_path(&peer_id, &ph))
             .expect("auto-version must have created an entry");
-        let entry = decode_revision_entry(&store.get(&head_hash).unwrap()).unwrap();
+        let entry = decode_revision_entry(&store.load(&head_hash).await.unwrap().unwrap()).unwrap();
         assert_eq!(entry.root, tracked_root);
         assert!(entry.parents.is_empty(), "first version has no parents");
     }
 
-    #[test]
-    fn auto_version_overlapping_prefixes_each_get_version() {
+    #[tokio::test]
+    async fn auto_version_overlapping_prefixes_each_get_version() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
         let engine = RevisionEngine::new(
@@ -2622,7 +2765,9 @@ mod tests {
         let ph_inner = test_ph(&peer_id, "project/src/");
 
         let evt = event_for(&peer_id, "project/src/file.rs", sample_hash(0x11));
-        let _ = engine.on_tree_change(&evt, &mut ExecutionContext::default());
+        let _ = engine
+            .on_tree_change_async(&evt, &mut ExecutionContext::default())
+            .await;
 
         let outer = li
             .get(&crate::rev_head_path(&peer_id, &ph_outer))
@@ -2632,13 +2777,13 @@ mod tests {
             .expect("inner head");
         assert_ne!(outer, inner);
         assert_eq!(
-            decode_revision_entry(&store.get(&outer).unwrap())
+            decode_revision_entry(&store.load(&outer).await.unwrap().unwrap())
                 .unwrap()
                 .root,
             sample_hash(0xaa)
         );
         assert_eq!(
-            decode_revision_entry(&store.get(&inner).unwrap())
+            decode_revision_entry(&store.load(&inner).await.unwrap().unwrap())
                 .unwrap()
                 .root,
             sample_hash(0xbb)
@@ -2666,8 +2811,8 @@ mod tests {
         hash
     }
 
-    #[test]
-    fn rev_autoversion_exclude_parity_1() {
+    #[tokio::test]
+    async fn rev_autoversion_exclude_parity_1() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
         let engine = RevisionEngine::new(
@@ -2712,12 +2857,13 @@ mod tests {
 
         let evt = event_for(&peer_id, "project/keep.txt", keep);
         engine
-            .on_tree_change(&evt, &mut ExecutionContext::default())
+            .on_tree_change_async(&evt, &mut ExecutionContext::default())
+            .await
             .unwrap();
 
         let ph = test_ph(&peer_id, "project/");
         let head = li.get(&crate::rev_head_path(&peer_id, &ph)).expect("head");
-        let emitted = decode_revision_entry(&store.get(&head).unwrap())
+        let emitted = decode_revision_entry(&store.load(&head).await.unwrap().unwrap())
             .unwrap()
             .root;
 
@@ -2735,24 +2881,22 @@ mod tests {
         // The parity claim itself: the same live state and config through the
         // explicit `commit` path must produce the same root, because a version
         // entry's identity is its root.
-        let (_, commit_root, _) = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(crate::commit_logic::perform_commit(
-                store.as_ref(),
-                entity_store::Unhooked::over(li.clone()).as_ref(),
-                "project/",
-                &peer_id,
-            ))
-            .unwrap();
+        let (_, commit_root, _) = crate::commit_logic::perform_commit(
+            store.as_ref(),
+            entity_store::Unhooked::over(li.clone()).as_ref(),
+            "project/",
+            &peer_id,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             emitted, commit_root,
             "auto-version and commit must agree on the root over identical state"
         );
     }
 
-    #[test]
-    fn autoversion_exclude_types_reaches_the_trie_too() {
+    #[tokio::test]
+    async fn autoversion_exclude_types_reaches_the_trie_too() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
         let engine = RevisionEngine::new(
@@ -2780,15 +2924,16 @@ mod tests {
         seed_tracked_root(&li, &peer_id, "project/", tracked);
 
         engine
-            .on_tree_change(
+            .on_tree_change_async(
                 &event_for(&peer_id, "project/a", keep),
                 &mut ExecutionContext::default(),
             )
+            .await
             .unwrap();
 
         let ph = test_ph(&peer_id, "project/");
         let head = li.get(&crate::rev_head_path(&peer_id, &ph)).expect("head");
-        let emitted = decode_revision_entry(&store.get(&head).unwrap())
+        let emitted = decode_revision_entry(&store.load(&head).await.unwrap().unwrap())
             .unwrap()
             .root;
         let bindings = trie::collect_all_bindings(store.as_ref(), emitted, "");
@@ -2800,8 +2945,8 @@ mod tests {
     /// body on disk answers `get` with `None`, which read as *not excluded*
     /// and committed the entity (`DESIGN-2026-11-15-b`, P2b). Both paths —
     /// auto-version and the explicit commit — over a cold store.
-    #[test]
-    fn exclude_types_holds_for_a_body_that_is_not_in_memory() {
+    #[tokio::test]
+    async fn exclude_types_holds_for_a_body_that_is_not_in_memory() {
         let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
         let store: Arc<dyn ContentStore> = cold.clone();
         let li = Arc::new(MemoryLocationIndex::new());
@@ -2826,10 +2971,9 @@ mod tests {
             .put(Entity::new("app/note-draft", large).unwrap())
             .unwrap();
         li.set(&format!("/{peer_id}/project/b"), dropped);
-        assert!(
-            store.get(&dropped).is_none(),
-            "fixture: the draft's body is cold"
-        );
+        let loads = cold.loads();
+        assert!(store.load(&dropped).await.unwrap().is_some());
+        assert!(cold.loads() > loads, "fixture: the draft's body is cold");
 
         let tracked = trie::build_trie(
             store.as_ref(),
@@ -2841,13 +2985,14 @@ mod tests {
         .unwrap();
         seed_tracked_root(&li, &peer_id, "project/", tracked);
         engine
-            .on_tree_change(
+            .on_tree_change_async(
                 &event_for(&peer_id, "project/a", keep),
                 &mut ExecutionContext::default(),
             )
+            .await
             .unwrap();
         let head = li.get(&crate::rev_head_path(&peer_id, &ph)).expect("head");
-        let emitted = decode_revision_entry(&store.get(&head).unwrap())
+        let emitted = decode_revision_entry(&store.load(&head).await.unwrap().unwrap())
             .unwrap()
             .root;
         let bindings = trie::collect_all_bindings(store.as_ref(), emitted, "");
@@ -2857,16 +3002,14 @@ mod tests {
             "auto-version: excluded by type, cold or not"
         );
 
-        let (_, commit_root, _) = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(crate::commit_logic::perform_commit(
-                store.as_ref(),
-                entity_store::Unhooked::over(li.clone()).as_ref(),
-                "project/",
-                &peer_id,
-            ))
-            .unwrap();
+        let (_, commit_root, _) = crate::commit_logic::perform_commit(
+            store.as_ref(),
+            entity_store::Unhooked::over(li.clone()).as_ref(),
+            "project/",
+            &peer_id,
+        )
+        .await
+        .unwrap();
         let committed = trie::collect_all_bindings(store.as_ref(), commit_root, "");
         assert!(committed.contains_key("a"));
         assert!(
@@ -2875,8 +3018,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn autoversion_without_filters_still_adopts_the_tracked_root() {
+    #[tokio::test]
+    async fn autoversion_without_filters_still_adopts_the_tracked_root() {
         // The §6.1 fast path is normative, and it is what keeps auto-version
         // O(1) per put for every config that does not filter.
         let (store, li) = make_stores();
@@ -2893,10 +3036,11 @@ mod tests {
         seed_tracked_root(&li, &peer_id, "project/", tracked);
 
         engine
-            .on_tree_change(
+            .on_tree_change_async(
                 &event_for(&peer_id, "project/file.txt", sample_hash(0x01)),
                 &mut ExecutionContext::default(),
             )
+            .await
             .unwrap();
 
         let ph = test_ph(&peer_id, "project/");
@@ -2904,7 +3048,7 @@ mod tests {
         // `tracked` is not a real trie node — adopting it verbatim is the point:
         // no walk, no rebuild, and no content-store read of the root at all.
         assert_eq!(
-            decode_revision_entry(&store.get(&head).unwrap())
+            decode_revision_entry(&store.load(&head).await.unwrap().unwrap())
                 .unwrap()
                 .root,
             tracked
@@ -3139,11 +3283,13 @@ mod tests {
     /// loser's version is orphaned and the head commits to a root missing that
     /// writer's path — terminally, since a burst's last write has no next event.
     ///
-    /// **Mutation:** restore the plain
-    /// `self.location_index.set_with_context(head_path, entry_hash, ctx.clone())`
-    /// and this goes RED — the racer's version is unreachable from the head.
-    #[test]
-    fn concurrent_emit_does_not_orphan_the_racing_version() {
+    /// **Mutation:** in `auto_version_once_async`, advance the head with a
+    /// plain `index.set_async(&head_path, entry_hash, ..)` instead of the CAS
+    /// and this goes RED — the racer's version is unreachable from the head
+    /// (measured, step 5 (c)). `InterleaveOnRead` sees the awaited road's
+    /// `lookup` through the trait's default, which reads through `get`.
+    #[tokio::test]
+    async fn concurrent_emit_does_not_orphan_the_racing_version() {
         let peer_id = test_peer_id();
         let store = Arc::new(MemoryContentStore::new());
         let raw = Arc::new(MemoryLocationIndex::new());
@@ -3180,13 +3326,14 @@ mod tests {
 
         let evt = event_for(&peer_id, "project/file.rs", sample_hash(0x11));
         engine
-            .on_tree_change(&evt, &mut ExecutionContext::default())
+            .on_tree_change_async(&evt, &mut ExecutionContext::default())
+            .await
             .expect("emit must not halt the cascade");
 
         // The head must reach the racer's version through the parent chain —
         // i.e. our emit chained onto it instead of overwriting it.
         let head = raw.get(&head_path).expect("head");
-        let entry = decode_revision_entry(&store.get(&head).unwrap()).unwrap();
+        let entry = decode_revision_entry(&store.load(&head).await.unwrap().unwrap()).unwrap();
         assert_eq!(
             entry.root, tracked_root,
             "our emit must carry the live root"
@@ -3209,11 +3356,12 @@ mod tests {
     /// and CAS a version that silently drops the other writer's path — the CAS
     /// succeeds, because the head is exactly what the thread read.
     ///
-    /// **Mutation:** move the `let current_head = ...get(&head_path)` line below
-    /// the `tracked_root` read in `auto_version_once` and this goes RED with the
-    /// head committing to the stale root. CAS alone does not save it.
-    #[test]
-    fn head_is_read_before_the_tracked_root() {
+    /// **Mutation:** move the `let current_head = ...lookup(&head_path)` read
+    /// below the `tracked_root` read in `auto_version_once_async` and this goes
+    /// RED with the head committing to the stale root (measured, step 5 (c)).
+    /// CAS alone does not save it.
+    #[tokio::test]
+    async fn head_is_read_before_the_tracked_root() {
         let peer_id = test_peer_id();
         let store = Arc::new(MemoryContentStore::new());
         let raw = Arc::new(MemoryLocationIndex::new());
@@ -3252,11 +3400,12 @@ mod tests {
         );
         let evt = event_for(&peer_id, "project/file.rs", sample_hash(0x11));
         engine
-            .on_tree_change(&evt, &mut ExecutionContext::default())
+            .on_tree_change_async(&evt, &mut ExecutionContext::default())
+            .await
             .expect("emit must not halt the cascade");
 
         let head = raw.get(&head_path).expect("head");
-        let entry = decode_revision_entry(&store.get(&head).unwrap()).unwrap();
+        let entry = decode_revision_entry(&store.load(&head).await.unwrap().unwrap()).unwrap();
         assert_eq!(
             entry.root, full_root,
             "the head committed to a root that predates a write already in the live tree — \
@@ -3328,6 +3477,84 @@ mod tests {
             "an unreadable head must halt"
         );
         assert_eq!(inner.get(&head_path), Some(head), "the head was moved");
+    }
+
+    /// ⛔ **An awaited write whose parent version's snapshot trie cannot be
+    /// READ halts auto-version `(500, storage_error)` — an ERRORED halt — and
+    /// leaves the head where it was** (step 5 (c): the awaited road walks the
+    /// snapshot with `collect_all_bindings_async`). Before: the walk was the
+    /// synchronous one, which read the unreadable node as *not held* and
+    /// halted `(500, internal_error)` as an invariant violation — the code
+    /// that says a peer is broken, not that a read failed. Control: readable,
+    /// the second write versions.
+    #[tokio::test]
+    async fn an_unreadable_parent_snapshot_halts_auto_version_storage_error() {
+        use entity_store::WritePipeline;
+        for unreadable in [false, true] {
+            let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+            let store: Arc<dyn ContentStore> = cold.clone();
+            let inner = Arc::new(MemoryLocationIndex::new());
+            let index = Arc::new(entity_store::NotifyingLocationIndex::new(
+                inner.clone(),
+                Arc::new(|_| {}),
+            ));
+            let peer_id = test_peer_id();
+            index.register_hook(Arc::new(RevisionEngine::new(
+                store.clone(),
+                index.clone(),
+                peer_id.clone(),
+            )));
+            let cfg = base_config("project/", true);
+            let cfg_hash = store.put(make_config_entity(&cfg)).unwrap();
+            let ph = test_ph(&peer_id, "project/");
+            inner.set(&crate::rev_config_path(&peer_id, &ph), cfg_hash);
+            let trie_of = |bindings: &[(&str, Hash)]| {
+                let map: std::collections::BTreeMap<String, Hash> =
+                    bindings.iter().map(|(p, h)| (p.to_string(), *h)).collect();
+                trie::build_trie(store.as_ref(), &map).unwrap()
+            };
+            let first_root = trie_of(&[("a", sample_hash(0x01))]);
+            seed_tracked_root(&inner, &peer_id, "project/", first_root);
+            let path = format!("/{peer_id}/project/a");
+            let first = index
+                .set_async(&path, sample_hash(0xaa), ExecutionContext::default())
+                .await;
+            assert!(first.is_complete(), "control: {first:?}");
+            let head_path = crate::rev_head_path(&peer_id, &ph);
+            let head = inner.get(&head_path).expect("control: a version");
+
+            if unreadable {
+                cold.make_unreadable(first_root);
+            }
+            let second_root = trie_of(&[("a", sample_hash(0x01)), ("b", sample_hash(0x02))]);
+            seed_tracked_root(&inner, &peer_id, "project/", second_root);
+            let second = index
+                .set_async(&path, sample_hash(0xbb), ExecutionContext::default())
+                .await;
+            assert!(
+                second.binding_committed,
+                "a halt never reverses the binding"
+            );
+            if !unreadable {
+                assert!(second.is_complete(), "control: {second:?}");
+                assert_ne!(
+                    inner.get(&head_path),
+                    Some(head),
+                    "control: a second version"
+                );
+                continue;
+            }
+            assert_eq!(
+                errored(&second),
+                vec![(
+                    "revision/auto-version".to_string(),
+                    500,
+                    "storage_error".to_string()
+                )],
+                "an unreadable snapshot node must halt as a failed read: {second:?}"
+            );
+            assert_eq!(inner.get(&head_path), Some(head), "the head was moved");
+        }
     }
 
     /// ⛔ **A config whose body cannot be READ halts config coordination

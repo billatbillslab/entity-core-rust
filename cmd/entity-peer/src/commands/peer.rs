@@ -1180,13 +1180,17 @@ mod step4_tests {
             entity_core::crypto::Keypair::from_seed([0xD4u8; 32]),
         );
         let pid = kp.peer_id().as_str().to_string();
+        // Readable for the boot (a boot read that fails stops the start), then not.
+        let index = Arc::new(entity_store::testing::UnreadableUnder::new(format!(
+            "/{pid}/system/history/"
+        )));
+        index.set_armed(false);
         let peer = entity_core::peer::PeerBuilder::new()
             .identity_keypair(kp)
-            .location_index(Arc::new(entity_store::testing::UnreadableUnder::new(
-                format!("/{pid}/system/history/"),
-            )))
+            .location_index(index.clone())
             .build()
             .expect("peer builds");
+        index.set_armed(true);
         let path = format!("/{pid}/system/history/config/cli");
         let err = super::bind(&peer, &path, entity_core::hash::Hash::compute("t", b"cfg"))
             .await

@@ -1,27 +1,23 @@
 use std::collections::{HashMap, HashSet};
 
+use crate::types::{is_compute_type, ComputeError, ComputeValue};
 use entity_entity::Entity;
 use entity_hash::Hash;
-use entity_store::ContentStore;
-
-use crate::types::{is_compute_type, ComputeError, ComputeValue};
 
 /// Three-tier entity resolution per §4.2, with expression-graph scoping (v3.6 D2)
 /// and sealed set authorization (v3.7 D5).
 ///
 /// 1. Check envelope included map (pre-authorized).
 /// 2. Check encountered-during-read cache (minimum resolution guarantee).
-/// 3. Check content store.
+/// 3. Check the local store, through `stored` (the evaluator passes its one
+///    body read, `EvalContext::read_body`).
 ///
 /// Post-resolution: validate_compute_resolvable — Tier 0/1/2 checks.
-// step 5: the evaluator stays synchronous (a trampoline under `stacker`; step 4 kept it) and is
-// reached from the engine's `SyncTreeHook`; every evaluator read is here or beside it.
-#[allow(clippy::disallowed_methods)]
 pub fn resolve(
     hash: &Hash,
     included: &HashMap<Hash, Entity>,
     encountered: &HashMap<Hash, Entity>,
-    content_store: &dyn ContentStore,
+    stored: &dyn Fn(&Hash) -> Option<Entity>,
     authorized_data_hashes: &HashSet<Hash>,
 ) -> Option<Entity> {
     if let Some(entity) = included.get(hash) {
@@ -32,7 +28,7 @@ pub fn resolve(
         return validate_compute_resolvable(entity.clone(), hash, authorized_data_hashes);
     }
 
-    let entity = content_store.get(hash)?;
+    let entity = stored(hash)?;
     validate_compute_resolvable(entity, hash, authorized_data_hashes)
 }
 
@@ -62,17 +58,11 @@ pub fn resolve_or_error(
     hash: &Hash,
     included: &HashMap<Hash, Entity>,
     encountered: &HashMap<Hash, Entity>,
-    content_store: &dyn ContentStore,
+    stored: &dyn Fn(&Hash) -> Option<Entity>,
     authorized_data_hashes: &HashSet<Hash>,
     label: &str,
 ) -> Result<Entity, ComputeValue> {
-    match resolve(
-        hash,
-        included,
-        encountered,
-        content_store,
-        authorized_data_hashes,
-    ) {
+    match resolve(hash, included, encountered, stored, authorized_data_hashes) {
         Some(entity) => Ok(entity),
         None => Err(
             ComputeError::NotFound(format!("Cannot resolve hash for {}: {}", label, hash))

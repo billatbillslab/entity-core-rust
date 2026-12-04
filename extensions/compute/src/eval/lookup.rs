@@ -36,8 +36,9 @@ pub(super) fn eval_lookup_scope(data: &Value, scope: &Scope) -> ComputeValue {
     }
 }
 
-// step 5: the evaluator stays synchronous (a trampoline under `stacker`; step 4 kept it,
-// it cannot wait without a redesign). ⚠ An unreadable body here reads as absent.
+// The evaluator stays synchronous (a trampoline under `stacker`): the tree read
+// is the index's synchronous `get` (a storage primitive the lock names; it
+// stays), the body read is `ctx.read_body` (the caller's resolver).
 #[allow(clippy::disallowed_methods)]
 pub(super) fn eval_lookup_tree(
     data: &Value,
@@ -132,7 +133,7 @@ pub(super) fn eval_lookup_tree(
         }
     };
 
-    let tree_entity = match ctx.content_store.get(&hash) {
+    let tree_entity = match ctx.read_body(&hash) {
         Some(e) => e,
         None => {
             return EvalResult::Value(

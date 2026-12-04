@@ -146,6 +146,8 @@ impl IdentityHandler {
     /// that cannot be read gives `None` — a PERMANENT marker**, the direction
     /// `write_revocation_marker` documents as safe (a marker that expires too
     /// early resurrects the cap); refusing to mark would leave it live.
+    // step 5: calls a synchronous form (K-63).
+    #[allow(clippy::disallowed_methods)]
     async fn marker_expiry_on(&self, road: Road, cap: &Hash) -> Option<u64> {
         match road {
             Road::Awaited => {

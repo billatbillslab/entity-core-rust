@@ -4,7 +4,8 @@
 //! entity → identity-hash, then the path segment is `hex(hash)` per
 //! SI-1. Tokens have `grantee = identity_hash` (raw bytes) per SI-8.
 
-// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+// Rows plant and read fixtures through the index's synchronous primitives
+// (`LocationIndex::{get, set, list, ...}`), which step 5 keeps.
 #![allow(clippy::disallowed_methods)]
 
 use std::collections::HashMap;
@@ -178,9 +179,8 @@ fn count_caps(li: &Arc<dyn LocationIndex>, cs: &Arc<dyn ContentStore>, prefix: &
     li.list(prefix)
         .iter()
         .filter(|e| {
-            cs.get(&e.hash)
-                .map(|ent| ent.entity_type == "system/capability/token")
-                .unwrap_or(false)
+            cs.header(&e.hash)
+                .is_some_and(|ent| ent.entity_type == "system/capability/token")
         })
         .count()
 }
@@ -236,7 +236,11 @@ async fn assign_writes_assignment_and_derives_token_with_real_grantee() {
 
     // Assignment entity is bound at the expected path.
     let assignment_hash = li.get(&assignment_path).expect("assignment bound");
-    let assignment_entity = cs.get(&assignment_hash).expect("assignment in store");
+    let assignment_entity = cs
+        .load(&assignment_hash)
+        .await
+        .unwrap()
+        .expect("assignment in store");
     let decoded = RoleAssignmentData::from_entity(&assignment_entity).unwrap();
     assert_eq!(decoded.role, "member");
 
@@ -255,9 +259,8 @@ async fn assign_writes_assignment_and_derives_token_with_real_grantee() {
     let cap_entry = entries
         .iter()
         .find(|e| {
-            cs.get(&e.hash)
-                .map(|ent| ent.entity_type == "system/capability/token")
-                .unwrap_or(false)
+            cs.header(&e.hash)
+                .is_some_and(|ent| ent.entity_type == "system/capability/token")
         })
         .expect("cap entry");
     assert!(
@@ -272,7 +275,7 @@ async fn assign_writes_assignment_and_derives_token_with_real_grantee() {
 
     // Decode the token and confirm template substitution + SI-8 grantee.
     let token_hash = cap_entry.hash;
-    let token_entity = cs.get(&token_hash).expect("token in store");
+    let token_entity = cs.load(&token_hash).await.unwrap().expect("token in store");
     let token = CapabilityToken::from_entity(&token_entity).unwrap();
     assert_eq!(token.grants.len(), 1);
     assert_eq!(
@@ -291,7 +294,8 @@ async fn assign_writes_assignment_and_derives_token_with_real_grantee() {
         path_role_derived_link("group/team-alpha", &alice_seg, "member")
     );
     let link_hash = li.get(&link_path).expect("linkage entity bound");
-    let link = RoleDerivedTokenLinkData::from_entity(&cs.get(&link_hash).unwrap()).unwrap();
+    let link = RoleDerivedTokenLinkData::from_entity(&cs.load(&link_hash).await.unwrap().unwrap())
+        .unwrap();
     assert_eq!(link.token_hash, token_hash);
 }
 
@@ -594,9 +598,8 @@ async fn every_role_revocation_path_writes_a_marker_not_only_an_unbind() {
             .list(&prefix)
             .into_iter()
             .filter(|e| {
-                cs.get(&e.hash)
-                    .map(|x| x.entity_type == "system/capability/token")
-                    .unwrap_or(false)
+                cs.header(&e.hash)
+                    .is_some_and(|x| x.entity_type == "system/capability/token")
             })
             .map(|e| e.hash)
             .collect();
@@ -718,7 +721,7 @@ async fn exclude_writes_exclusion_no_peer_id_field_and_sweeps_tokens() {
 
     // SI-3: exclusion entity has no peer_id body field.
     let exclusion_hash = li.get(&exclusion_path).unwrap();
-    let exclusion_entity = cs.get(&exclusion_hash).unwrap();
+    let exclusion_entity = cs.load(&exclusion_hash).await.unwrap().unwrap();
     let decoded = RoleExclusionData::from_entity(&exclusion_entity).unwrap();
     assert_eq!(decoded.excluded_by, identity_hash);
 }
@@ -925,7 +928,7 @@ async fn define_writes_role_definition_at_resource_path() {
     let result = handler.handle(&ctx).await.unwrap();
     assert_eq!(result.status, STATUS_OK);
     let role_hash = li.get(&role_path).expect("role bound");
-    let entity = cs.get(&role_hash).unwrap();
+    let entity = cs.load(&role_hash).await.unwrap().unwrap();
     let decoded = RoleData::from_entity(&entity).unwrap();
     assert_eq!(decoded.name, "operator");
 }
@@ -1038,12 +1041,11 @@ async fn define_cascades_re_derive_for_existing_assignees() {
         let cap_entry = entries
             .iter()
             .find(|e| {
-                cs.get(&e.hash)
-                    .map(|ent| ent.entity_type == "system/capability/token")
-                    .unwrap_or(false)
+                cs.header(&e.hash)
+                    .is_some_and(|ent| ent.entity_type == "system/capability/token")
             })
             .unwrap();
-        let token_entity = cs.get(&cap_entry.hash).unwrap();
+        let token_entity = cs.load(&cap_entry.hash).await.unwrap().unwrap();
         let token = CapabilityToken::from_entity(&token_entity).unwrap();
         assert!(
             token.grants[0]
@@ -1249,12 +1251,12 @@ async fn delegate_issues_subset_cap_rooted_at_local_peer() {
     let cap_entry = entries
         .iter()
         .find(|e| {
-            cs.get(&e.hash)
-                .map(|ent| ent.entity_type == "system/capability/token")
-                .unwrap_or(false)
+            cs.header(&e.hash)
+                .is_some_and(|ent| ent.entity_type == "system/capability/token")
         })
         .unwrap();
-    let token = CapabilityToken::from_entity(&cs.get(&cap_entry.hash).unwrap()).unwrap();
+    let token =
+        CapabilityToken::from_entity(&cs.load(&cap_entry.hash).await.unwrap().unwrap()).unwrap();
     match token.granter {
         Granter::Single(h) => assert_eq!(h, identity_hash, "granter is delegator (= local peer)"),
         _ => panic!("expected single-sig granter"),
@@ -1645,15 +1647,18 @@ async fn role_derived_cap_has_invariant_signature_binding() {
     let cap_entry = entries
         .iter()
         .find(|e| {
-            cs.get(&e.hash)
-                .map(|ent| ent.entity_type == "system/capability/token")
-                .unwrap_or(false)
+            cs.header(&e.hash)
+                .is_some_and(|ent| ent.entity_type == "system/capability/token")
         })
         .expect("cap binding present");
     let sig_hash = li
         .get(&invariant_signature_path(&pid, &cap_entry.hash))
         .expect("v7.44: signature MUST be bound at the invariant pointer path");
-    let sig_entity = cs.get(&sig_hash).expect("sig entity in store");
+    let sig_entity = cs
+        .load(&sig_hash)
+        .await
+        .unwrap()
+        .expect("sig entity in store");
     assert_eq!(sig_entity.entity_type, "system/signature");
     // Negative control: the legacy sibling copy MUST be gone.
     assert!(
@@ -1707,12 +1712,12 @@ async fn issued_cap_inherits_caller_expires_at() {
     let cap_entry = entries
         .iter()
         .find(|e| {
-            cs.get(&e.hash)
-                .map(|ent| ent.entity_type == "system/capability/token")
-                .unwrap_or(false)
+            cs.header(&e.hash)
+                .is_some_and(|ent| ent.entity_type == "system/capability/token")
         })
         .unwrap();
-    let token = CapabilityToken::from_entity(&cs.get(&cap_entry.hash).unwrap()).unwrap();
+    let token =
+        CapabilityToken::from_entity(&cs.load(&cap_entry.hash).await.unwrap().unwrap()).unwrap();
     let exp = token
         .expires_at
         .expect("v1.7 §5.3: cap MUST have finite expires_at when caller cap is finite (not nil)");
@@ -1783,12 +1788,12 @@ async fn issued_cap_respects_role_ttl_when_shorter_than_caller() {
     let cap_entry = entries
         .iter()
         .find(|e| {
-            cs.get(&e.hash)
-                .map(|ent| ent.entity_type == "system/capability/token")
-                .unwrap_or(false)
+            cs.header(&e.hash)
+                .is_some_and(|ent| ent.entity_type == "system/capability/token")
         })
         .unwrap();
-    let token = CapabilityToken::from_entity(&cs.get(&cap_entry.hash).unwrap()).unwrap();
+    let token =
+        CapabilityToken::from_entity(&cs.load(&cap_entry.hash).await.unwrap().unwrap()).unwrap();
     let exp = token.expires_at.expect("role TTL forces finite expires_at");
     assert!(
         exp >= now_before + one_hour_ms && exp <= now_after + one_hour_ms,
@@ -2011,12 +2016,12 @@ async fn pr1_assign_role_derived_cap_is_root_cap() {
     let cap_entry = entries
         .iter()
         .find(|e| {
-            cs.get(&e.hash)
-                .map(|ent| ent.entity_type == "system/capability/token")
-                .unwrap_or(false)
+            cs.header(&e.hash)
+                .is_some_and(|ent| ent.entity_type == "system/capability/token")
         })
         .expect("role-derived cap entry");
-    let token = CapabilityToken::from_entity(&cs.get(&cap_entry.hash).unwrap()).unwrap();
+    let token =
+        CapabilityToken::from_entity(&cs.load(&cap_entry.hash).await.unwrap().unwrap()).unwrap();
     assert_eq!(
         token.parent, None,
         "PR-1: role-derived cap MUST be a root cap (parent: null) — see \
@@ -2109,9 +2114,8 @@ async fn pr1_delegate_chain_depth_is_two() {
         .list(&carol_prefix)
         .into_iter()
         .find(|e| {
-            cs.get(&e.hash)
-                .map(|ent| ent.entity_type == "system/capability/token")
-                .unwrap_or(false)
+            cs.header(&e.hash)
+                .is_some_and(|ent| ent.entity_type == "system/capability/token")
         })
         .expect("delegation cap")
         .hash;
@@ -2120,7 +2124,7 @@ async fn pr1_delegate_chain_depth_is_two() {
     let mut cursor = Some(delegation_cap_hash);
     while let Some(h) = cursor {
         depth += 1;
-        let entity = cs.get(&h).expect("cap in store");
+        let entity = cs.load(&h).await.unwrap().expect("cap in store");
         let token = CapabilityToken::from_entity(&entity).unwrap();
         cursor = token.parent;
         assert!(depth <= 8, "chain depth runaway — guard against cycles");
@@ -2908,7 +2912,7 @@ async fn x12_re_derive_reads_the_callers_capability_in_its_granters_frame() {
     assert!(!skipped(&r), "control: a foreign `/*/*` re-mints");
 }
 
-fn linked_token(
+async fn linked_token(
     cs: &Arc<dyn ContentStore>,
     li: &Arc<dyn LocationIndex>,
     pid: &str,
@@ -2921,7 +2925,7 @@ fn linked_token(
         pid,
         path_role_derived_link(context, seg, role)
     ))?;
-    RoleDerivedTokenLinkData::from_entity(&cs.get(&h)?)
+    RoleDerivedTokenLinkData::from_entity(&cs.load(&h).await.unwrap()?)
         .ok()
         .map(|l| l.token_hash)
 }
@@ -2960,8 +2964,12 @@ async fn rd_multi_re_deriving_one_role_leaves_the_peers_other_tokens_live() {
             .unwrap();
         assert_eq!(r.status, STATUS_OK);
     }
-    let b_r1_old = linked_token(&cs, &li, &pid, ctxn, &b_seg, "r1").unwrap();
-    let b_r2 = linked_token(&cs, &li, &pid, ctxn, &b_seg, "r2").unwrap();
+    let b_r1_old = linked_token(&cs, &li, &pid, ctxn, &b_seg, "r1")
+        .await
+        .unwrap();
+    let b_r2 = linked_token(&cs, &li, &pid, ctxn, &b_seg, "r2")
+        .await
+        .unwrap();
     assert_ne!(b_r2, b_r1_old, "fixture: distinct tokens");
     // A token under B's prefix that no linkage of B's names (a delegation B
     // received has this shape).
@@ -3000,7 +3008,9 @@ async fn rd_multi_re_deriving_one_role_leaves_the_peers_other_tokens_live() {
     assert_eq!(r.status, STATUS_OK);
 
     assert!(marked(&li, &pid, &b_r1_old), "R1's T_old is revoked");
-    let b_r1_new = linked_token(&cs, &li, &pid, ctxn, &b_seg, "r1").unwrap();
+    let b_r1_new = linked_token(&cs, &li, &pid, ctxn, &b_seg, "r1")
+        .await
+        .unwrap();
     assert_ne!(b_r1_new, b_r1_old);
     assert!(!marked(&li, &pid, &b_r1_new), "R1's T_new is live");
     assert!(
@@ -3041,8 +3051,12 @@ async fn two_roles_with_equal_grants_assigned_in_one_millisecond_are_two_tokens(
                 .unwrap();
             assert_eq!(r.status, STATUS_OK);
         }
-        let t1 = linked_token(&cs, &li, &pid, ctxn, &seg, "r1").unwrap();
-        let t2 = linked_token(&cs, &li, &pid, ctxn, &seg, "r2").unwrap();
+        let t1 = linked_token(&cs, &li, &pid, ctxn, &seg, "r1")
+            .await
+            .unwrap();
+        let t2 = linked_token(&cs, &li, &pid, ctxn, &seg, "r2")
+            .await
+            .unwrap();
         assert_ne!(t1, t2, "seed {seed:#x}: R1 and R2 minted ONE token");
         let r = handler
             .handle(&build_ctx(
@@ -3129,7 +3143,9 @@ async fn re_derive_over_an_unreadable_t_old_link_is_a_storage_error_not_a_t_new_
     assert_eq!(r.status, STATUS_OK);
     let link_path = format!("/{}/{}", pid, path_role_derived_link(ctxn, &b_seg, "r1"));
     let link_hash = li.get(&link_path).expect("the link is bound");
-    let t_old = linked_token(&cs, &li, &pid, ctxn, &b_seg, "r1").unwrap();
+    let t_old = linked_token(&cs, &li, &pid, ctxn, &b_seg, "r1")
+        .await
+        .unwrap();
     cold.make_unreadable(link_hash);
 
     tokio::time::sleep(std::time::Duration::from_millis(3)).await;
@@ -3192,7 +3208,9 @@ async fn delegate_over_an_unreadable_parent_cap_is_a_storage_error_not_no_parent
         .await
         .unwrap();
     assert_eq!(r.status, STATUS_OK);
-    let parent = linked_token(&cs, &li, &pid, ctxn, &local_seg, "member").unwrap();
+    let parent = linked_token(&cs, &li, &pid, ctxn, &local_seg, "member")
+        .await
+        .unwrap();
     cold.make_unreadable(parent);
     let (carol_hash, _) = make_assignee(&cs, 0xC7);
     let scope = vec![GrantEntry {

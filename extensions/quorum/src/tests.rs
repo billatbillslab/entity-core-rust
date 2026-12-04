@@ -4,7 +4,8 @@
 //! - TV-Q6 through TV-Q9 — `is_quorum_id` (§4.3)
 //! - TV-QF12 through TV-QF15 — `current_signer_set` cache invalidation (§4.2.1)
 
-// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+// Rows plant and read fixtures through the index's synchronous primitives
+// (`LocationIndex::{get, set, list, ...}`), which step 5 keeps.
 #![allow(clippy::disallowed_methods)]
 
 use std::collections::HashMap;
@@ -1570,7 +1571,7 @@ async fn a_self_event_binds_at_its_own_path_never_over_the_quorum() {
 
     // A caller holding `resources` = `covers`, with a granter that resolves
     // (from the envelope), so a refusal is the path's and nothing else's.
-    let a_id = h.content_store.get(&h.peer("a")).unwrap();
+    let a_id = h.content_store.load(&h.peer("a")).await.unwrap().unwrap();
     let as_caller = |covers: &str, n: i64| {
         let cap = entity_capability::CapabilityToken {
             minted_under: None,

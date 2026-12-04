@@ -1,4 +1,5 @@
-// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+// Rows build fixtures with the index's synchronous reads and writes
+// (storage primitives the lock names; they stay).
 #![allow(clippy::disallowed_methods)]
 use super::*;
 use entity_ecf::ValueExt;
@@ -1825,8 +1826,8 @@ fn build_tail_recursive_counter(cs: &dyn ContentStore) -> (Hash, Hash) {
     (lambda_h, lookup_selfh)
 }
 
-#[test]
-fn test_tco_tail_recursive_iteration() {
+#[tokio::test]
+async fn test_tco_tail_recursive_iteration() {
     // count_down(self, n, acc) = if n<=0 then acc else count_down(self, n-1, acc+1)
     // With TCO, n=2000 succeeds despite depth limit of 1024.
     let cs = MemoryContentStore::new();
@@ -1838,7 +1839,7 @@ fn test_tco_tail_recursive_iteration() {
     let (included, pid) = test_ctx();
     let mut budget = Budget::default_budget();
     let mut ctx = EvalContext::new(&cs, &li, &included, &pid);
-    let lambda_entity = cs.get(&lambda_h).unwrap();
+    let lambda_entity = cs.load(&lambda_h).await.unwrap().unwrap();
     let closure_val = evaluate(&lambda_entity, &Scope::new(), &mut budget, &mut ctx);
     let closure = match &closure_val {
         ComputeValue::Closure(c) => c.clone(),
@@ -2011,8 +2012,8 @@ fn test_tco_non_tail_recursion_still_bounded() {
     }
 }
 
-#[test]
-fn test_tco_budget_still_decrements() {
+#[tokio::test]
+async fn test_tco_budget_still_decrements() {
     // Same tail-recursive counter, but with tiny budget — should exhaust operations.
     let cs = MemoryContentStore::new();
     let li = MemoryLocationIndex::new();
@@ -2022,7 +2023,7 @@ fn test_tco_budget_still_decrements() {
     let (included, pid) = test_ctx();
     let mut budget = Budget::default_budget();
     let mut ctx = EvalContext::new(&cs, &li, &included, &pid);
-    let lambda_entity = cs.get(&lambda_h).unwrap();
+    let lambda_entity = cs.load(&lambda_h).await.unwrap().unwrap();
     let closure_val = evaluate(&lambda_entity, &Scope::new(), &mut budget, &mut ctx);
     let closure = match &closure_val {
         ComputeValue::Closure(c) => c.clone(),
@@ -3577,8 +3578,8 @@ fn test_field_on_constructed_entity_through_map() {
     }
 }
 
-#[test]
-fn test_apply_to_store_builtin_alias_roundtrip() {
+#[tokio::test]
+async fn test_apply_to_store_builtin_alias_roundtrip() {
     // Mirror of Go's `v314_builtin_store_roundtrip`:
     // compute/apply(system/compute/builtins/store,
     //               args={path: literal("/peer/.../target"),
@@ -3607,7 +3608,11 @@ fn test_apply_to_store_builtin_alias_roundtrip() {
 
     // Verify the value landed at the target path.
     let stored_hash = li.get(&target_path).expect("path bound after store");
-    let stored_entity = cs.get(&stored_hash).expect("entity present");
+    let stored_entity = cs
+        .load(&stored_hash)
+        .await
+        .unwrap()
+        .expect("entity present");
     // SA-9 wrapping: bare primitive → primitive/any.
     assert_eq!(stored_entity.entity_type, "primitive/any");
     // Decode the stored data: should be Value::Integer(123).

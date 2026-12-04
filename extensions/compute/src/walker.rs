@@ -415,6 +415,8 @@ impl ExpressionVisitor for SubgraphAuditor {
 // Convenience functions
 // ---------------------------------------------------------------------------
 
+// step 5: calls a synchronous form (K-63).
+#[allow(clippy::disallowed_methods)]
 pub fn walk_tree_lookups(
     entity: &Entity,
     content_store: &dyn ContentStore,
@@ -437,6 +439,8 @@ pub fn walk_tree_lookups_with(
     collector.paths
 }
 
+// step 5: calls a synchronous form (K-63).
+#[allow(clippy::disallowed_methods)]
 pub fn audit_subgraph(
     entity: &Entity,
     content_store: &dyn ContentStore,
@@ -498,8 +502,8 @@ mod tests {
         Entity::new(TYPE_ARITHMETIC, entity_ecf::to_ecf(&data)).unwrap()
     }
 
-    #[test]
-    fn test_walk_tree_lookups() {
+    #[tokio::test]
+    async fn test_walk_tree_lookups() {
         let cs = MemoryContentStore::new();
         let included = HashMap::new();
 
@@ -510,14 +514,18 @@ mod tests {
 
         let add = make_arithmetic("add", ah, bh);
 
-        let paths = walk_tree_lookups(&add, &cs, &included, None);
+        let paths = entity_store::load_for_sync_walk(&cs, &included, |resolve| {
+            walk_tree_lookups_with(&add, resolve, None)
+        })
+        .await
+        .unwrap();
         assert_eq!(paths.len(), 2);
         assert!(paths.contains(&"app/data/a".to_string()));
         assert!(paths.contains(&"app/data/b".to_string()));
     }
 
-    #[test]
-    fn test_audit_subgraph() {
+    #[tokio::test]
+    async fn test_audit_subgraph() {
         let cs = MemoryContentStore::new();
         let included = HashMap::new();
 
@@ -533,7 +541,11 @@ mod tests {
 
         let root = make_arithmetic("add", lh, apply_h);
 
-        let auditor = audit_subgraph(&root, &cs, &included, None);
+        let auditor = entity_store::load_for_sync_walk(&cs, &included, |resolve| {
+            audit_subgraph_with(&root, resolve, None)
+        })
+        .await
+        .unwrap();
         assert_eq!(auditor.read_paths, vec!["app/cell/A1"]);
         assert_eq!(auditor.handler_targets.len(), 1);
         assert_eq!(auditor.handler_targets[0].path, "system/clock");
@@ -542,8 +554,8 @@ mod tests {
         assert!(auditor.structural_errors.is_empty());
     }
 
-    #[test]
-    fn test_audit_collects_static_literal_capability() {
+    #[tokio::test]
+    async fn test_audit_collects_static_literal_capability() {
         // CP1: a compute/apply with both `capability` and `resource` referencing
         // compute/literal entities that hold hashes — the walker should emit the
         // resolved capability hash via visit_static_literal_capability.
@@ -579,7 +591,11 @@ mod tests {
         };
         let apply = Entity::new(TYPE_APPLY, entity_ecf::to_ecf(&apply_data)).unwrap();
 
-        let auditor = audit_subgraph(&apply, &cs, &included, None);
+        let auditor = entity_store::load_for_sync_walk(&cs, &included, |resolve| {
+            audit_subgraph_with(&apply, resolve, None)
+        })
+        .await
+        .unwrap();
         assert!(
             auditor.structural_errors.is_empty(),
             "no structural error expected"
@@ -591,8 +607,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_audit_dynamic_capability_not_collected() {
+    #[tokio::test]
+    async fn test_audit_dynamic_capability_not_collected() {
         // When `capability` references something other than compute/literal
         // (e.g., a tree lookup), the walker treats it as dynamic and does NOT
         // emit a static-literal capability — runtime check applies instead.
@@ -619,7 +635,11 @@ mod tests {
         };
         let apply = Entity::new(TYPE_APPLY, entity_ecf::to_ecf(&apply_data)).unwrap();
 
-        let auditor = audit_subgraph(&apply, &cs, &included, None);
+        let auditor = entity_store::load_for_sync_walk(&cs, &included, |resolve| {
+            audit_subgraph_with(&apply, resolve, None)
+        })
+        .await
+        .unwrap();
         assert!(
             auditor.static_literal_capabilities.is_empty(),
             "dynamic capability must not be collected as static-literal"
@@ -667,8 +687,8 @@ mod tests {
     /// `system/compute/builtins/` and which carries `capability` or `resource`.
     /// The runtime half already rejects; this closes the install half, so the
     /// malformed subgraph never gets committed.
-    #[test]
-    fn test_audit_rejects_builtin_apply_carrying_capability_or_resource() {
+    #[tokio::test]
+    async fn test_audit_rejects_builtin_apply_carrying_capability_or_resource() {
         let cs = MemoryContentStore::new();
         let included = HashMap::new();
         let cap = Hash::compute("test", b"unresolvable-capability");
@@ -682,7 +702,11 @@ mod tests {
             Some(cap),
             Some(res),
         );
-        let auditor = audit_subgraph(&both, &cs, &included, None);
+        let auditor = entity_store::load_for_sync_walk(&cs, &included, |resolve| {
+            audit_subgraph_with(&both, resolve, None)
+        })
+        .await
+        .unwrap();
         assert_eq!(
             auditor.structural_errors,
             vec![BUILTIN_MSG.to_string()],
@@ -694,7 +718,11 @@ mod tests {
         // installed clean before Q23.
         let resource_only =
             make_apply_with_optional_cap_resource("system/compute/builtins/store", None, Some(res));
-        let auditor = audit_subgraph(&resource_only, &cs, &included, None);
+        let auditor = entity_store::load_for_sync_walk(&cs, &included, |resolve| {
+            audit_subgraph_with(&resource_only, resolve, None)
+        })
+        .await
+        .unwrap();
         assert_eq!(
             auditor.structural_errors,
             vec![BUILTIN_MSG.to_string()],
@@ -705,7 +733,11 @@ mod tests {
         // F5's message: the builtin check subsumes F5 for builtin paths.
         let capability_only =
             make_apply_with_optional_cap_resource("system/compute/builtins/store", Some(cap), None);
-        let auditor = audit_subgraph(&capability_only, &cs, &included, None);
+        let auditor = entity_store::load_for_sync_walk(&cs, &included, |resolve| {
+            audit_subgraph_with(&capability_only, resolve, None)
+        })
+        .await
+        .unwrap();
         assert_eq!(
             auditor.structural_errors,
             vec![BUILTIN_MSG.to_string()],
@@ -715,7 +747,11 @@ mod tests {
         // Builtin path carrying neither field → accepted (the ordinary alias).
         let clean =
             make_apply_with_optional_cap_resource("system/compute/builtins/arithmetic", None, None);
-        let auditor = audit_subgraph(&clean, &cs, &included, None);
+        let auditor = entity_store::load_for_sync_walk(&cs, &included, |resolve| {
+            audit_subgraph_with(&clean, resolve, None)
+        })
+        .await
+        .unwrap();
         assert!(
             auditor.structural_errors.is_empty(),
             "a builtin apply carrying neither field is well-formed"
@@ -726,7 +762,11 @@ mod tests {
         // not be over-broad.
         let handler_mode =
             make_apply_with_optional_cap_resource("system/tree", Some(cap), Some(res));
-        let auditor = audit_subgraph(&handler_mode, &cs, &included, None);
+        let auditor = entity_store::load_for_sync_walk(&cs, &included, |resolve| {
+            audit_subgraph_with(&handler_mode, resolve, None)
+        })
+        .await
+        .unwrap();
         assert!(
             auditor.structural_errors.is_empty(),
             "handler-mode apply with capability + resource must still install"
@@ -747,8 +787,8 @@ mod tests {
         assert_ne!(id1, id3);
     }
 
-    #[test]
-    fn test_cycle_detection() {
+    #[tokio::test]
+    async fn test_cycle_detection() {
         let cs = MemoryContentStore::new();
         let included = HashMap::new();
 
@@ -757,12 +797,16 @@ mod tests {
         let ph = cs.put(placeholder).unwrap();
         let arith = make_arithmetic("add", ph, ph);
 
-        let paths = walk_tree_lookups(&arith, &cs, &included, None);
+        let paths = entity_store::load_for_sync_walk(&cs, &included, |resolve| {
+            walk_tree_lookups_with(&arith, resolve, None)
+        })
+        .await
+        .unwrap();
         assert!(paths.is_empty());
     }
 
-    #[test]
-    fn test_walk_relative_tree_lookup() {
+    #[tokio::test]
+    async fn test_walk_relative_tree_lookup() {
         let cs = MemoryContentStore::new();
         let included = HashMap::new();
 
@@ -781,14 +825,18 @@ mod tests {
         let root = make_arithmetic("add", rlh, alh);
 
         // Walk with root_path="app/job1"
-        let paths = walk_tree_lookups(&root, &cs, &included, Some("app/job1"));
+        let paths = entity_store::load_for_sync_walk(&cs, &included, |resolve| {
+            walk_tree_lookups_with(&root, resolve, Some("app/job1"))
+        })
+        .await
+        .unwrap();
         assert_eq!(paths.len(), 2);
         assert!(paths.contains(&"app/job1/data/x".to_string()));
         assert!(paths.contains(&"other/y".to_string()));
     }
 
-    #[test]
-    fn test_audit_relative_hash_lookup() {
+    #[tokio::test]
+    async fn test_audit_relative_hash_lookup() {
         let cs = MemoryContentStore::new();
         let included = HashMap::new();
 
@@ -802,7 +850,11 @@ mod tests {
         };
         let lookup = Entity::new(TYPE_LOOKUP_HASH, entity_ecf::to_ecf(&data)).unwrap();
 
-        let auditor = audit_subgraph(&lookup, &cs, &included, Some("app/root"));
+        let auditor = entity_store::load_for_sync_walk(&cs, &included, |resolve| {
+            audit_subgraph_with(&lookup, resolve, Some("app/root"))
+        })
+        .await
+        .unwrap();
         assert_eq!(auditor.data_hashes.len(), 1);
         assert_eq!(
             auditor.data_hashes[0].1.as_deref(),

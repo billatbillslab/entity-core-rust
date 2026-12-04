@@ -296,8 +296,12 @@ impl ComputeEngine {
     /// not be kept halts too. The binding that fired it stays.
     ///
     /// ⚠ **The evaluator itself is synchronous** (a trampoline under
-    /// `stacker`): what the expression looks up while it evaluates is still
-    /// read through the synchronous reads (step 5).
+    /// `stacker`): it runs under [`entity_store::load_for_sync_walk`], so
+    /// every body it reads is loaded first and ⛔ **one it could not read
+    /// halts too**, never an absent one evaluated as `not_found` and written
+    /// at the result path. The evaluation is re-run until it asks for nothing
+    /// new; a reactive evaluation dispatches nothing (no `dispatch_execute`),
+    /// so a re-run repeats no effect. The tree reads are the index's.
     async fn re_evaluate_async(
         &self,
         entry: &DependencyEntry,
@@ -337,7 +341,16 @@ impl ComputeEngine {
             return Ok(());
         };
         let qualified_result = qualify_path(&installed.result_path, &self.local_peer_id);
-        let to_write = match self.evaluate(&expression, &installed, grant_token.as_ref()) {
+        let evaluated = entity_store::load_for_sync_walk(
+            self.content_store.as_ref(),
+            &HashMap::new(),
+            |bodies| {
+                self.evaluate_with(&expression, &installed, grant_token.as_ref(), Some(bodies))
+            },
+        )
+        .await
+        .map_err(|e| storage_halt(&e, "a body the expression reads could not be read"))?;
+        let to_write = match evaluated {
             Evaluated::Error(error_entity) => error_entity,
             Evaluated::Result(result_entity) => {
                 if self.read_index(&qualified_result).await? == Some(result_entity.content_hash) {
@@ -353,14 +366,26 @@ impl ComputeEngine {
     /// at the result path — an evaluation error as-is (`budget_exhausted` is
     /// transient, §7.3: written, never frozen), else the result, which is
     /// written only if it differs from what is bound (the convergence check).
-    // step 5 deletes: the evaluator is synchronous (a trampoline under
-    // `stacker`) and reads through the synchronous reads.
-    #[allow(clippy::disallowed_methods)]
+    // step 5 deletes: the synchronous re-evaluation's entry, whose evaluator
+    // reads the store synchronously (an unreadable body reads as absent).
     fn evaluate(
         &self,
         expression: &Entity,
         installed: &Installed,
         grant_token: Option<&entity_capability::CapabilityToken>,
+    ) -> Evaluated {
+        self.evaluate_with(expression, installed, grant_token, None)
+    }
+
+    /// [`Self::evaluate`] reading every body through `bodies` (the
+    /// evaluator stays synchronous, a trampoline under `stacker`; the awaited
+    /// road loads what it reads with `load_for_sync_walk`).
+    fn evaluate_with(
+        &self,
+        expression: &Entity,
+        installed: &Installed,
+        grant_token: Option<&entity_capability::CapabilityToken>,
+        bodies: Option<eval::BodyResolver<'_>>,
     ) -> Evaluated {
         // §7.4: Reactive budget bounded by installation grant constraints
         let mut budget = reactive_budget(grant_token);
@@ -377,7 +402,8 @@ impl ComputeEngine {
         )
         .with_capability(grant_token)
         .with_authorized_hashes(authorized_hashes)
-        .with_subgraph_root(Some(installed.root_path.clone()));
+        .with_subgraph_root(Some(installed.root_path.clone()))
+        .with_bodies(bodies);
 
         let scope = crate::types::Scope::new();
         let result = eval::evaluate(expression, &scope, &mut budget, &mut eval_ctx);
@@ -775,7 +801,8 @@ impl Reaction {
 
 #[cfg(test)]
 mod tests {
-    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    // Rows build fixtures with the index's synchronous reads and writes
+    // (storage primitives the lock names; they stay).
     #![allow(clippy::disallowed_methods)]
     use super::*;
     use ciborium::Value;
@@ -859,8 +886,8 @@ mod tests {
         assert_eq!(entries[0].subgraph_path, "system/compute/processes/def");
     }
 
-    #[test]
-    fn test_register_subgraph_dependencies() {
+    #[tokio::test]
+    async fn test_register_subgraph_dependencies() {
         let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
             Arc::new(MemoryLocationIndex::new()),
@@ -873,11 +900,11 @@ mod tests {
         let lookup = make_tree_lookup("app/data/x");
         cs.put(lookup.clone()).unwrap();
 
-        engine.register_subgraph_dependencies(
-            "system/compute/processes/test1",
-            "app/expr/1",
-            &lookup,
-        );
+        let dep_paths = engine
+            .dependency_paths("app/expr/1", &lookup)
+            .await
+            .unwrap();
+        engine.register_dependency_paths("system/compute/processes/test1", "app/expr/1", dep_paths);
 
         // Index stores qualified paths — matching event.path format
         let qualified = format!("/{}/app/data/x", TEST_PID);
@@ -885,8 +912,8 @@ mod tests {
         assert_eq!(entries.len(), 1);
     }
 
-    #[test]
-    fn test_self_guard() {
+    #[tokio::test]
+    async fn test_self_guard() {
         let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
             Arc::new(MemoryLocationIndex::new()),
@@ -906,12 +933,12 @@ mod tests {
         };
 
         let mut ctx = ExecutionContext::default();
-        let result = engine.on_tree_change(&event, &mut ctx);
+        let result = engine.on_tree_change_async(&event, &mut ctx).await;
         assert!(result.is_ok());
     }
 
-    #[test]
-    fn test_reactive_re_evaluation() {
+    #[tokio::test]
+    async fn test_reactive_re_evaluation() {
         let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
             Arc::new(MemoryLocationIndex::new()),
@@ -959,7 +986,7 @@ mod tests {
         };
 
         let mut ctx = ExecutionContext::default();
-        engine.on_tree_change(&event, &mut ctx).unwrap();
+        engine.on_tree_change_async(&event, &mut ctx).await.unwrap();
 
         // Check that result was written
         let result_path = format!("/{}/app/results/1", TEST_PID);
@@ -980,8 +1007,8 @@ mod tests {
     /// routes both forms through `ToMaterializedEntity` at this site
     /// (`reEvaluate`, `ext/compute/engine.go` @ `5190a75`); this test pins the
     /// same behaviour here.
-    #[test]
-    fn test_value_form_error_at_result_path_materializes_code_only() {
+    #[tokio::test]
+    async fn test_value_form_error_at_result_path_materializes_code_only() {
         let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
             Arc::new(MemoryLocationIndex::new()),
@@ -1057,11 +1084,15 @@ mod tests {
             context: None,
         };
         let mut ctx = ExecutionContext::default();
-        engine.on_tree_change(&event, &mut ctx).unwrap();
+        engine.on_tree_change_async(&event, &mut ctx).await.unwrap();
 
         let result_path = format!("/{}/app/results/1", TEST_PID);
         let written_h = li.get(&result_path).expect("result written");
-        let written = cs.get(&written_h).expect("result entity present");
+        let written = cs
+            .load(&written_h)
+            .await
+            .unwrap()
+            .expect("result entity present");
 
         assert_eq!(written.entity_type, TYPE_ERROR);
         let data = decode_data(&written).expect("decodable");
@@ -1094,8 +1125,8 @@ mod tests {
     /// dep-index entry, so a subsequent write at the canonical tree-write
     /// path matches and triggers recompute. Go found the verbatim-no-track
     /// shape pre-fix; this test prevents Rust from drifting back into it.
-    #[test]
-    fn test_bare_path_lookup_canonicalized_at_registration_fires_recompute() {
+    #[tokio::test]
+    async fn test_bare_path_lookup_canonicalized_at_registration_fires_recompute() {
         let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
             Arc::new(MemoryLocationIndex::new()),
@@ -1125,13 +1156,13 @@ mod tests {
             ComputeEngine::new(cs.clone(), li.clone(), TEST_PID.to_string(), identity_hash);
 
         // Register through the real path — walker emits the bare path,
-        // engine.register_subgraph_dependencies canonicalizes at the index
+        // engine.register_dependency_paths canonicalizes at the index
         // entry. No manual `dependency_index.add` (which would mask the bug).
-        engine.register_subgraph_dependencies(
-            "system/compute/processes/test1",
-            "app/expr/1",
-            &lookup,
-        );
+        let dep_paths = engine
+            .dependency_paths("app/expr/1", &lookup)
+            .await
+            .unwrap();
+        engine.register_dependency_paths("system/compute/processes/test1", "app/expr/1", dep_paths);
 
         // The dep-index entry MUST be keyed by the qualified path —
         // otherwise the change event below would not match.
@@ -1153,7 +1184,7 @@ mod tests {
             context: None,
         };
         let mut ctx = ExecutionContext::default();
-        engine.on_tree_change(&event, &mut ctx).unwrap();
+        engine.on_tree_change_async(&event, &mut ctx).await.unwrap();
 
         let result_path = format!("/{}/app/results/1", TEST_PID);
         assert!(
@@ -1162,8 +1193,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_convergence_check() {
+    #[tokio::test]
+    async fn test_convergence_check() {
         let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
             Arc::new(MemoryLocationIndex::new()),
@@ -1209,20 +1240,23 @@ mod tests {
 
         // First evaluation — writes result
         let mut ctx = ExecutionContext::default();
-        engine.on_tree_change(&event, &mut ctx).unwrap();
+        engine.on_tree_change_async(&event, &mut ctx).await.unwrap();
         let result_hash_1 = li.get(&format!("/{}/app/results/1", TEST_PID));
         assert!(result_hash_1.is_some());
 
         // Second evaluation with same data — convergence check should prevent new write
         // (The hash should be the same)
         let mut ctx2 = ExecutionContext::default();
-        engine.on_tree_change(&event, &mut ctx2).unwrap();
+        engine
+            .on_tree_change_async(&event, &mut ctx2)
+            .await
+            .unwrap();
         let result_hash_2 = li.get(&format!("/{}/app/results/1", TEST_PID));
         assert_eq!(result_hash_1, result_hash_2);
     }
 
-    #[test]
-    fn test_rebuild_index() {
+    #[tokio::test]
+    async fn test_rebuild_index() {
         let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
             Arc::new(MemoryLocationIndex::new()),
@@ -1246,7 +1280,7 @@ mod tests {
             ComputeEngine::new(cs.clone(), li.clone(), TEST_PID.to_string(), identity_hash);
 
         // Rebuild should find the subgraph and register its dependency
-        engine.rebuild_index();
+        engine.rebuild_index_async().await.unwrap();
 
         let qualified = format!("/{}/app/data/x", TEST_PID);
         let entries = engine.dependency_index.lookup(&qualified);
@@ -1275,8 +1309,8 @@ mod tests {
         path
     }
 
-    fn status_of(cs: &Arc<dyn ContentStore>, li: &dyn LocationIndex, path: &str) -> String {
-        let e = cs.get(&li.get(path).unwrap()).unwrap();
+    async fn status_of(cs: &Arc<dyn ContentStore>, li: &dyn LocationIndex, path: &str) -> String {
+        let e = cs.load(&li.get(path).unwrap()).await.unwrap().unwrap();
         data_str(&decode_data(&e).unwrap(), "status").unwrap()
     }
 
@@ -1350,15 +1384,98 @@ mod tests {
                     "an unreadable grant must halt"
                 );
                 assert_eq!(
-                    status_of(&cs, index.as_ref(), &sg),
+                    status_of(&cs, index.as_ref(), &sg).await,
                     "active",
                     "a held grant that could not be read froze the subgraph"
                 );
             } else {
                 assert!(cascade.is_complete(), "control: {cascade:?}");
-                assert_eq!(status_of(&cs, index.as_ref(), &sg), "frozen", "control");
+                assert_eq!(
+                    status_of(&cs, index.as_ref(), &sg).await,
+                    "frozen",
+                    "control"
+                );
             }
         }
+    }
+
+    /// ⛔ **A body the expression reads while it re-evaluates, held and not
+    /// READABLE, halts the cascade `(500, storage_error)` and the result is
+    /// left as it was** (step 5 (c): the evaluator runs under
+    /// `load_for_sync_walk`). Before: the synchronous evaluator read it as
+    /// absent, evaluated the lookup `not_found` and WROTE that error over the
+    /// result. Control: a readable body re-evaluates.
+    #[tokio::test]
+    async fn an_unreadable_body_the_expression_reads_halts_and_keeps_the_result() {
+        let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let cs: Arc<dyn ContentStore> = cold.clone();
+        let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
+            Arc::new(MemoryLocationIndex::new()),
+        ));
+        let token = entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: entity_capability::wildcard_handler_grant(),
+            granter: entity_capability::Granter::Single(Hash::compute("t", b"granter")),
+            grantee: Hash::compute("t", b"grantee"),
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+        };
+        let grant = cs.put(token.to_entity().unwrap()).unwrap();
+        install_over(&cs, li.as_ref(), grant);
+        let engine = ComputeEngine::new(
+            cs.clone(),
+            li.clone(),
+            TEST_PID.to_string(),
+            Hash::compute("test", b"identity"),
+        );
+        let data_path = format!("/{}/app/data/x", TEST_PID);
+        engine.dependency_index.add(
+            &data_path,
+            DependencyEntry {
+                expression_uri: "app/expr/1".into(),
+                subgraph_path: "system/compute/processes/test1".into(),
+            },
+        );
+        let result_path = format!("/{}/app/results/1", TEST_PID);
+        let changed = |h: Hash| TreeChangeEvent {
+            path: data_path.clone(),
+            hash: h,
+            previous_hash: None,
+            new_hash: Some(h),
+            change_type: entity_store::ChangeType::Modified,
+            context: None,
+        };
+
+        // Control: a readable body re-evaluates to its value.
+        let forty_two = cs.put(make_literal_int(42)).unwrap();
+        li.set(&data_path, forty_two);
+        engine
+            .on_tree_change_async(&changed(forty_two), &mut ExecutionContext::default())
+            .await
+            .expect("control: a readable body re-evaluates");
+        let first = li.get(&result_path).expect("control: a result was written");
+        let written = cs.load(&first).await.unwrap().unwrap();
+        assert_ne!(written.entity_type, TYPE_ERROR, "control: {written:?}");
+
+        let forty_three = cs.put(make_literal_int(43)).unwrap();
+        li.set(&data_path, forty_three);
+        cold.make_unreadable(forty_three);
+        let halted = engine
+            .on_tree_change_async(&changed(forty_three), &mut ExecutionContext::default())
+            .await
+            .expect_err("an unreadable body was evaluated as absent");
+        assert_eq!(
+            (halted.error_code, halted.wire_code.as_str()),
+            (500, "storage_error")
+        );
+        assert_eq!(
+            li.get(&result_path),
+            Some(first),
+            "an unreadable body was read as absent and its `not_found` written over the result"
+        );
     }
 
     /// ⛔ **The boot rebuild refuses over a subgraph it could not READ, and

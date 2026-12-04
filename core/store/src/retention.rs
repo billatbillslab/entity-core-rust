@@ -546,6 +546,8 @@ pub fn is_bound_anywhere(location_index: &dyn LocationIndex, hash: &Hash) -> boo
 }
 
 /// C §2 item 3c's *held*: bound at a path, or retained by a declared effect.
+// step 5 deletes: the synchronous form of *held*, over `is_bound_anywhere` (K-63).
+#[allow(clippy::disallowed_methods)]
 pub fn is_held(location_index: &dyn LocationIndex, retentions: &Retentions, hash: &Hash) -> bool {
     retentions.retains(hash) || is_bound_anywhere(location_index, hash)
 }
@@ -875,15 +877,15 @@ mod tests {
     fn held_is_a_binding_or_a_retention_never_neither() {
         let li = MemoryLocationIndex::new();
         let r = Retentions::new();
-        assert!(!is_held(&li, &r, &h("t")));
+        assert!(!now(is_held_async(&li, &r, &h("t"))).unwrap());
         li.set("/12D3KooWExampleExampleExampleExampleExampleExa/p", h("t"));
-        assert!(is_held(&li, &r, &h("t")));
+        assert!(now(is_held_async(&li, &r, &h("t"))).unwrap());
         li.remove("/12D3KooWExampleExampleExampleExampleExampleExa/p");
         assert!(
-            !is_held(&li, &r, &h("t")),
+            !now(is_held_async(&li, &r, &h("t"))).unwrap(),
             "unbound and retained by nothing"
         );
         r.retain("e", h("t"));
-        assert!(is_held(&li, &r, &h("t")));
+        assert!(now(is_held_async(&li, &r, &h("t"))).unwrap());
     }
 }

@@ -220,6 +220,8 @@ impl AttestationIndex {
     /// supersede or revocation leaves its target looking live. Step 5
     /// deletes it; a caller moves to [`Self::load_async`] (or, from a
     /// synchronous builder, [`Self::try_load`]) and fails the boot.
+    // step 5: calls a synchronous form (K-63).
+    #[allow(clippy::disallowed_methods)]
     pub fn load(
         &self,
         content_store: &Arc<dyn ContentStore>,

@@ -1033,16 +1033,7 @@ impl Peer {
         root_hash: entity_hash::Hash,
         prefix: impl Into<String>,
     ) -> Result<entity_hash::Hash, published_root::PublishedRootError> {
-        let shared = self.shared();
-        let engine = published_root::PublishRootEngine::new(
-            shared.content_store.clone(),
-            shared.pipeline.clone(),
-            shared.keypair.clone_identity(),
-            shared.peer_id.as_str().to_string(),
-            shared.identity_hash,
-            prefix,
-        );
-        engine.publish(root_hash)
+        self.publish_engine(prefix).publish(root_hash)
     }
 
     /// [`publish_root_with_prefix`] at a caller-supplied `published_at` (ms),
@@ -1052,22 +1043,66 @@ impl Peer {
     ///
     /// [`publish_root_with_prefix`]: Self::publish_root_with_prefix
     /// [`PublishRootEngine::publish_at`]: published_root::PublishRootEngine::publish_at
+    // step 5: calls a synchronous form (K-63), kept for its callers in other
+    // crates (`entity-browser-rust`); [`Self::publish_root_with_prefix_at_async`]
+    // is the waiting form.
+    #[allow(clippy::disallowed_methods)]
     pub fn publish_root_with_prefix_at(
         &self,
         root_hash: entity_hash::Hash,
         prefix: impl Into<String>,
         published_at: u64,
     ) -> Result<entity_hash::Hash, published_root::PublishedRootError> {
+        self.publish_engine(prefix)
+            .publish_at(root_hash, published_at)
+    }
+
+    /// [`Self::publish_root`] through reads that wait and fail and writes that
+    /// wait ([`PublishRootEngine::publish_async`]): a head that could not be
+    /// read refuses the publish rather than forking the chain at `seq 0`.
+    ///
+    /// [`PublishRootEngine::publish_async`]: published_root::PublishRootEngine::publish_async
+    pub async fn publish_root_async(
+        &self,
+        root_hash: entity_hash::Hash,
+    ) -> Result<entity_hash::Hash, published_root::PublishedRootError> {
+        let prefix = format!("/{}/", self.shared().peer_id.as_str());
+        self.publish_root_with_prefix_async(root_hash, prefix).await
+    }
+
+    /// [`Self::publish_root_with_prefix`] through the awaited publisher.
+    pub async fn publish_root_with_prefix_async(
+        &self,
+        root_hash: entity_hash::Hash,
+        prefix: impl Into<String>,
+    ) -> Result<entity_hash::Hash, published_root::PublishedRootError> {
+        self.publish_engine(prefix).publish_async(root_hash).await
+    }
+
+    /// [`Self::publish_root_with_prefix_at`] through the awaited publisher.
+    pub async fn publish_root_with_prefix_at_async(
+        &self,
+        root_hash: entity_hash::Hash,
+        prefix: impl Into<String>,
+        published_at: u64,
+    ) -> Result<entity_hash::Hash, published_root::PublishedRootError> {
+        self.publish_engine(prefix)
+            .publish_at_async(root_hash, published_at)
+            .await
+    }
+
+    /// The publisher every `publish_root*` form signs through: this peer's
+    /// identity, its pipeline, and the declared §3.3a `prefix`.
+    fn publish_engine(&self, prefix: impl Into<String>) -> published_root::PublishRootEngine {
         let shared = self.shared();
-        let engine = published_root::PublishRootEngine::new(
+        published_root::PublishRootEngine::new(
             shared.content_store.clone(),
             shared.pipeline.clone(),
             shared.keypair.clone_identity(),
             shared.peer_id.as_str().to_string(),
             shared.identity_hash,
             prefix,
-        );
-        engine.publish_at(root_hash, published_at)
+        )
     }
 
     /// The current published-root head hash served by `MANIFEST_GET`, if any.
@@ -1703,7 +1738,28 @@ impl PeerBuilder {
         Ok(self)
     }
 
+    /// Build the peer, over a store whose reads answer at once (memory, SQLite).
+    ///
+    /// [`Self::build_async`] polled once: a store that would wait (a cold body
+    /// on IndexedDB or OPFS) is refused with a `BuildError` naming the awaited
+    /// form, never built over a read it did not finish.
     pub fn build(self) -> Result<Peer, PeerError> {
+        let mut fut = std::pin::pin!(self.build_async());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::future::Future::poll(fut.as_mut(), &mut cx) {
+            std::task::Poll::Ready(built) => built,
+            std::task::Poll::Pending => Err(PeerError::BuildError(
+                "the store would wait: build this peer with `build_async`".into(),
+            )),
+        }
+    }
+
+    /// Build the peer. ⛔ **Every boot read waits and can fail, and a failed one
+    /// fails the build** (§6.7.6): the subscription, attestation, local-files
+    /// and compute loads, the root tracker's bootstrap, and the handler grants'
+    /// install-once probes. Every boot binding is the pipeline's awaited write
+    /// ([`boot_bind`]).
+    pub async fn build_async(self) -> Result<Peer, PeerError> {
         let keypair = self
             .keypair
             .ok_or_else(|| PeerError::BuildError("keypair is required".into()))?;
@@ -1836,14 +1892,15 @@ impl PeerBuilder {
         // Bootstrap: store handler manifest + interface entities in the tree
         bootstrap_handler(
             &content_store,
-            &notifying_li,
+            &pipeline,
             &pid,
             "tree",
             "system/tree",
             &[
                 "get", "put", "snapshot", "diff", "merge", "extract", "create", "destroy",
             ],
-        )?;
+        )
+        .await?;
         // §A5 (advertise-what-you-dispatch): `ping` (§5.1) is a connect
         // op dispatched on established connections and MUST appear in
         // the manifest — behavioral support without advertisement is the
@@ -1857,12 +1914,13 @@ impl PeerBuilder {
         // than re-spelled here for exactly that reason.
         bootstrap_handler(
             &content_store,
-            &notifying_li,
+            &pipeline,
             &pid,
             "connect",
             "system/protocol/connect",
             entity_protocol::CONNECT_OPERATIONS,
-        )?;
+        )
+        .await?;
 
         // ⛔ **`system/signature:keep`** (post-`0.8.3.30` C §2 item 3c) — `[MUST]`
         // for a peer that hosts any handler that keeps a signature, which this
@@ -1925,12 +1983,13 @@ impl PeerBuilder {
         ));
         bootstrap_handler(
             &content_store,
-            &notifying_li,
+            &pipeline,
             &pid,
             "signature",
             "system/signature",
             &["keep"],
-        )?;
+        )
+        .await?;
 
         // Bootstrap: register and seed all core types into the tree
         let type_registry = entity_types::TypeRegistry::new();
@@ -1944,9 +2003,7 @@ impl PeerBuilder {
             let hash = content_store
                 .put(entity)
                 .map_err(|e| PeerError::BuildError(e.to_string()))?;
-            // step 5: boot binds through the synchronous write; `PeerBuilder::build` is a sync `pub fn`.
-            #[allow(clippy::disallowed_methods)]
-            notifying_li.set(&qualified_path, hash);
+            boot_bind(pipeline.as_ref(), &qualified_path, hash).await?;
         }
 
         // Store the peer's identity entity
@@ -1956,9 +2013,12 @@ impl PeerBuilder {
         let identity_hash = content_store
             .put(identity)
             .map_err(|e| PeerError::BuildError(e.to_string()))?;
-        // step 5: boot binds through the synchronous write; `PeerBuilder::build` is a sync `pub fn`.
-        #[allow(clippy::disallowed_methods)]
-        notifying_li.set(&format!("/{}/system/identity/{}", pid, pid), identity_hash);
+        boot_bind(
+            pipeline.as_ref(),
+            &format!("/{}/system/identity/{}", pid, pid),
+            identity_hash,
+        )
+        .await?;
 
         // RE-2: announce the local peer's runtime status to the tree.
         // `starting` is written early so any observer reading the tree
@@ -1966,14 +2026,8 @@ impl PeerBuilder {
         // transition to `ready` fires at the end of build() once all
         // engines are wired and rebuilds have completed.
         {
-            let li_for_status: Arc<dyn LocationIndex> = notifying_li.clone();
-            write_peer_self_status(
-                PeerPhase::Starting,
-                None,
-                &content_store,
-                &li_for_status,
-                &pid,
-            )?;
+            write_peer_self_status(PeerPhase::Starting, None, &content_store, &pipeline, &pid)
+                .await?;
         }
 
         // --- Custom handlers ---
@@ -1990,12 +2044,13 @@ impl PeerBuilder {
             let op_refs: Vec<&str> = ops.iter().map(|s| s.as_str()).collect();
             bootstrap_handler(
                 &content_store,
-                &notifying_li,
+                &pipeline,
                 &pid,
                 &name,
                 &bare_pattern,
                 &op_refs,
-            )?;
+            )
+            .await?;
         }
 
         // --- Extension handlers ---
@@ -2013,12 +2068,13 @@ impl PeerBuilder {
             handler_registry.register(inbox);
             bootstrap_handler(
                 &content_store,
-                &notifying_li,
+                &pipeline,
                 &pid,
                 "inbox",
                 "system/inbox",
                 &["receive"],
-            )?;
+            )
+            .await?;
         }
 
         #[cfg(feature = "continuation")]
@@ -2034,11 +2090,12 @@ impl PeerBuilder {
             handler_registry.register(continuation.clone());
             bootstrap_registered(
                 &content_store,
-                &notifying_li,
+                &pipeline,
                 &pid,
                 "continuations",
                 continuation.as_ref(),
-            )?;
+            )
+            .await?;
         }
 
         #[cfg(feature = "subscription")]
@@ -2058,7 +2115,7 @@ impl PeerBuilder {
             // triggered the restart-equivalence work.
             // ⛔ A subscription the store holds and cannot read FAILS THE START
             // (step 4): skipped, its notifications dropped in silence.
-            sub_engine.try_load()?;
+            sub_engine.load_async().await?;
             let subscription = Arc::new(entity_subscription::SubscriptionHandler::new(
                 sub_engine.clone(),
                 content_store.clone(),
@@ -2069,12 +2126,13 @@ impl PeerBuilder {
             handler_registry.register(subscription);
             bootstrap_handler(
                 &content_store,
-                &notifying_li,
+                &pipeline,
                 &pid,
                 "subscriptions",
                 "system/subscription",
                 &["subscribe", "unsubscribe"],
-            )?;
+            )
+            .await?;
             sub_engine
         };
 
@@ -2088,12 +2146,13 @@ impl PeerBuilder {
             handler_registry.register(clock_handler);
             bootstrap_handler(
                 &content_store,
-                &notifying_li,
+                &pipeline,
                 &pid,
                 "clock",
                 "system/clock",
                 &["now", "compare", "tick"],
-            )?;
+            )
+            .await?;
 
             // Store default clock config
             let config_data = entity_ecf::to_ecf(&entity_ecf::cbor_map! {
@@ -2105,9 +2164,12 @@ impl PeerBuilder {
             let config_hash = content_store
                 .put(config_entity)
                 .map_err(|e| PeerError::BuildError(e.to_string()))?;
-            // step 5: boot binds through the synchronous write; `PeerBuilder::build` is a sync `pub fn`.
-            #[allow(clippy::disallowed_methods)]
-            notifying_li.set(&format!("/{}/system/clock/config", pid), config_hash);
+            boot_bind(
+                pipeline.as_ref(),
+                &format!("/{}/system/clock/config", pid),
+                config_hash,
+            )
+            .await?;
         }
 
         #[cfg(feature = "revision")]
@@ -2120,11 +2182,12 @@ impl PeerBuilder {
             handler_registry.register(revision_handler.clone());
             bootstrap_registered(
                 &content_store,
-                &notifying_li,
+                &pipeline,
                 &pid,
                 "revision",
                 revision_handler.as_ref(),
-            )?;
+            )
+            .await?;
         }
 
         #[cfg(feature = "history")]
@@ -2140,12 +2203,13 @@ impl PeerBuilder {
             handler_registry.register(history_handler);
             bootstrap_handler(
                 &content_store,
-                &notifying_li,
+                &pipeline,
                 &pid,
                 "history",
                 "system/history",
                 &["query", "rollback"],
-            )?;
+            )
+            .await?;
         }
 
         #[cfg(feature = "compute")]
@@ -2170,12 +2234,13 @@ impl PeerBuilder {
             handler_registry.register(compute_handler);
             bootstrap_handler(
                 &content_store,
-                &notifying_li,
+                &pipeline,
                 &pid,
                 "compute",
                 "system/compute",
                 &["eval", "install", "uninstall"],
-            )?;
+            )
+            .await?;
         }
 
         #[cfg(feature = "query")]
@@ -2228,9 +2293,12 @@ impl PeerBuilder {
             let ih = content_store
                 .put(iface)
                 .map_err(|e| PeerError::BuildError(e.to_string()))?;
-            // step 5: boot binds through the synchronous write; `PeerBuilder::build` is a sync `pub fn`.
-            #[allow(clippy::disallowed_methods)]
-            notifying_li.set(&format!("/{}/system/handler/system/query", pid), ih);
+            boot_bind(
+                pipeline.as_ref(),
+                &format!("/{}/system/handler/system/query", pid),
+                ih,
+            )
+            .await?;
             // 2. Handler entity (dispatch target, references interface)
             let query_handler_data = entity_ecf::to_ecf(&entity_ecf::cbor_map! {
                 "interface" => entity_ecf::text("system/handler/system/query")
@@ -2241,9 +2309,7 @@ impl PeerBuilder {
             let hh = content_store
                 .put(handler_ent)
                 .map_err(|e| PeerError::BuildError(e.to_string()))?;
-            // step 5: boot binds through the synchronous write; `PeerBuilder::build` is a sync `pub fn`.
-            #[allow(clippy::disallowed_methods)]
-            notifying_li.set(&format!("/{}/system/query", pid), hh);
+            boot_bind(pipeline.as_ref(), &format!("/{}/system/query", pid), hh).await?;
         }
 
         // Identity hash — needed for handler grants, clock engine, history engine
@@ -2276,12 +2342,13 @@ impl PeerBuilder {
             handler_registry.register(handlers_handler);
             bootstrap_handler(
                 &content_store,
-                &notifying_li,
+                &pipeline,
                 &pid,
                 "handler",
                 "system/handler",
                 &["register", "unregister"],
-            )?;
+            )
+            .await?;
         }
 
         // GUIDE-CONFORMANCE §7a wire-gate scaffolding — runtime opt-in (NOT
@@ -2297,22 +2364,24 @@ impl PeerBuilder {
             handler_registry.register(echo);
             bootstrap_handler(
                 &content_store,
-                &notifying_li,
+                &pipeline,
                 &pid,
                 "echo",
                 "system/validate/echo",
                 &["echo"],
-            )?;
+            )
+            .await?;
             let dispatch = Arc::new(entity_conformance::DispatchOutboundHandler::new(&pid));
             handler_registry.register(dispatch);
             bootstrap_handler(
                 &content_store,
-                &notifying_li,
+                &pipeline,
                 &pid,
                 "dispatch-outbound",
                 "system/validate/dispatch-outbound",
                 &["dispatch"],
-            )?;
+            )
+            .await?;
             // ⛔ **`system/validate/clock` and `discovery-dial` are DELETED,
             // handler and bootstrap both** — revision 12 removed them with the
             // seam rule, and revision 12's §0.4 removed the machinery they
@@ -2360,11 +2429,12 @@ impl PeerBuilder {
             handler_registry.register(capability_handler.clone());
             bootstrap_registered(
                 &content_store,
-                &notifying_li,
+                &pipeline,
                 &pid,
                 "capability",
                 capability_handler.as_ref(),
-            )?;
+            )
+            .await?;
         }
 
         // EXTENSION-ATTESTATION v1.0 + EXTENSION-QUORUM v1.0 + EXTENSION-IDENTITY
@@ -2394,7 +2464,9 @@ impl PeerBuilder {
             // skipped, its supersede or revocation was missing and its target
             // looked live. "Hold the target as not live" is not available —
             // the target of an unreadable attestation is what is unknown.
-            attestation_index.try_load(content_store.as_ref(), notifying_li.as_ref(), &pid)?;
+            attestation_index
+                .load_async(content_store.as_ref(), notifying_li.as_ref(), &pid)
+                .await?;
         }
 
         #[cfg(feature = "attestation")]
@@ -2411,12 +2483,13 @@ impl PeerBuilder {
             handler_registry.register(attestation_handler);
             bootstrap_handler(
                 &content_store,
-                &notifying_li,
+                &pipeline,
                 &pid,
                 "attestation",
                 "system/attestation",
                 &["create", "supersede", "revoke", "verify"],
-            )?;
+            )
+            .await?;
 
             // Per EXTENSION-ATTESTATION v1.1 §5.7 / §9.1 invariant I1:
             // the index MUST be populated when ANY operation writes a
@@ -2455,12 +2528,13 @@ impl PeerBuilder {
             handler_registry.register(quorum_handler);
             bootstrap_handler(
                 &content_store,
-                &notifying_li,
+                &pipeline,
                 &pid,
                 "quorum",
                 "system/quorum",
                 &["create", "update", "publish", "verify"],
-            )?;
+            )
+            .await?;
         }
 
         #[cfg(feature = "identity")]
@@ -2508,7 +2582,7 @@ impl PeerBuilder {
             // EXTENSION-IDENTITY v3.2 — 7 generic ops (preserved from v3.0).
             bootstrap_handler(
                 &content_store,
-                &notifying_li,
+                &pipeline,
                 &pid,
                 "identity",
                 "system/identity",
@@ -2521,7 +2595,8 @@ impl PeerBuilder {
                     "publish_attestation",
                     "process_attestation",
                 ],
-            )?;
+            )
+            .await?;
         }
 
         // EXTENSION-ROLE v1.5 — `system/role` handler. Registered after
@@ -2545,7 +2620,7 @@ impl PeerBuilder {
             handler_registry.register(role_handler);
             bootstrap_handler(
                 &content_store,
-                &notifying_li,
+                &pipeline,
                 &pid,
                 "role",
                 "system/role",
@@ -2558,7 +2633,8 @@ impl PeerBuilder {
                     "re-derive",
                     "delegate",
                 ],
-            )?;
+            )
+            .await?;
 
             // EXTENSION-ROLE §6.5 / IA8 — fleet-wide reactive sweep on
             // exclusion arrival. Required to make layer-1 enforcement
@@ -2634,7 +2710,7 @@ impl PeerBuilder {
             handler_registry.register(Arc::new(registry_handler));
             bootstrap_handler(
                 &content_store,
-                &notifying_li,
+                &pipeline,
                 &pid,
                 "registry",
                 "system/registry",
@@ -2648,7 +2724,8 @@ impl PeerBuilder {
                     "set-resolver-config",
                     "get-resolver-config",
                 ],
-            )?;
+            )
+            .await?;
 
             let local_name_handler = Arc::new(
                 entity_registry::LocalNameHandler::new(
@@ -2661,12 +2738,13 @@ impl PeerBuilder {
             handler_registry.register(local_name_handler);
             bootstrap_handler(
                 &content_store,
-                &notifying_li,
+                &pipeline,
                 &pid,
                 "registry-local-name",
                 "system/registry/local-name",
                 &["bind", "unbind", "list", "update-transports"],
-            )?;
+            )
+            .await?;
 
             // EXTENSION-REGISTRY §6a.9 — peer-issued live registration. Running
             // this handler is what makes the peer a *live* registry (a curated/
@@ -2691,11 +2769,12 @@ impl PeerBuilder {
             handler_registry.register(register_handler.clone());
             bootstrap_registered(
                 &content_store,
-                &notifying_li,
+                &pipeline,
                 &pid,
                 "registry-peer-issued",
                 register_handler.as_ref(),
-            )?;
+            )
+            .await?;
         }
 
         // EXTENSION-DISCOVERY v1.0 — `system/discovery` (scan + announce +
@@ -2727,12 +2806,13 @@ impl PeerBuilder {
             handler_registry.register(discovery_handler);
             bootstrap_handler(
                 &content_store,
-                &notifying_li,
+                &pipeline,
                 &pid,
                 "discovery",
                 "system/discovery",
                 &["scan", "announce", "announce-stop"],
-            )?;
+            )
+            .await?;
         }
 
         // EXTENSION-RELAY v1.0 — `system/relay` (forward + put + poll +
@@ -2797,20 +2877,22 @@ impl PeerBuilder {
             // declaration, both depend on how long an entry will be held.
             publish_relay_self_advertise(
                 &content_store,
-                &notifying_li,
+                &pipeline,
                 &keypair,
                 &pid,
                 relay_handler.configured_limits(),
-            )?;
+            )
+            .await?;
             handler_registry.register(relay_handler);
             bootstrap_handler(
                 &content_store,
-                &notifying_li,
+                &pipeline,
                 &pid,
                 "relay",
                 "system/relay",
                 &["forward", "put", "poll", "advertise"],
-            )?;
+            )
+            .await?;
         }
 
         // EXTENSION-NETWORK §3–§4 (Amendment 12 rung 3) — `system/network`:
@@ -2832,13 +2914,8 @@ impl PeerBuilder {
             // caller can see the peer offers reflection before spending a round trip on
             // it; §6.7.4 makes network-reflect a broad default grant, since the operation
             // is a mirror and leaks nothing the caller did not reveal by connecting.
-            bootstrap_registered(
-                &content_store,
-                &notifying_li,
-                &pid,
-                "network",
-                handler.as_ref(),
-            )?;
+            bootstrap_registered(&content_store, &pipeline, &pid, "network", handler.as_ref())
+                .await?;
             handler
         };
 
@@ -2890,12 +2967,12 @@ impl PeerBuilder {
             let iface_hash = content_store
                 .put(iface)
                 .map_err(|e| PeerError::BuildError(e.to_string()))?;
-            // step 5: boot binds through the synchronous write; `PeerBuilder::build` is a sync `pub fn`.
-            #[allow(clippy::disallowed_methods)]
-            notifying_li.set(
+            boot_bind(
+                pipeline.as_ref(),
                 &format!("/{}/system/handler/system/type/constraint", pid),
                 iface_hash,
-            );
+            )
+            .await?;
 
             // Handler entity at the dispatch target (no /*).
             let handler_data = entity_ecf::to_ecf(&entity_ecf::cbor_map! {
@@ -2906,9 +2983,12 @@ impl PeerBuilder {
             let hh = content_store
                 .put(handler_ent)
                 .map_err(|e| PeerError::BuildError(e.to_string()))?;
-            // step 5: boot binds through the synchronous write; `PeerBuilder::build` is a sync `pub fn`.
-            #[allow(clippy::disallowed_methods)]
-            notifying_li.set(&format!("/{}/system/type/constraint", pid), hh);
+            boot_bind(
+                pipeline.as_ref(),
+                &format!("/{}/system/type/constraint", pid),
+                hh,
+            )
+            .await?;
 
             let type_handler = Arc::new(entity_type_system::TypeHandler::new(
                 pid.clone(),
@@ -2918,12 +2998,13 @@ impl PeerBuilder {
             handler_registry.register(type_handler);
             bootstrap_handler(
                 &content_store,
-                &notifying_li,
+                &pipeline,
                 &pid,
                 "types",
                 "system/type",
                 &["validate", "compare", "compatible"],
-            )?;
+            )
+            .await?;
         }
 
         // EXTENSION-CONTENT v3.5 — optional `system/content` handler.
@@ -2983,12 +3064,12 @@ impl PeerBuilder {
             let iface_hash = content_store
                 .put(iface)
                 .map_err(|e| PeerError::BuildError(e.to_string()))?;
-            // step 5: boot binds through the synchronous write; `PeerBuilder::build` is a sync `pub fn`.
-            #[allow(clippy::disallowed_methods)]
-            notifying_li.set(
+            boot_bind(
+                pipeline.as_ref(),
                 &format!("/{}/system/handler/system/content", pid),
                 iface_hash,
-            );
+            )
+            .await?;
 
             let handler_data = entity_ecf::to_ecf(&entity_ecf::cbor_map! {
                 "interface" => entity_ecf::text("system/handler/system/content")
@@ -2998,9 +3079,7 @@ impl PeerBuilder {
             let hh = content_store
                 .put(handler_ent)
                 .map_err(|e| PeerError::BuildError(e.to_string()))?;
-            // step 5: boot binds through the synchronous write; `PeerBuilder::build` is a sync `pub fn`.
-            #[allow(clippy::disallowed_methods)]
-            notifying_li.set(&format!("/{}/system/content", pid), hh);
+            boot_bind(pipeline.as_ref(), &format!("/{}/system/content", pid), hh).await?;
         }
 
         // DOMAIN-LOCAL-FILES v1.2 — optional `local/files` handler. Maps
@@ -3023,12 +3102,13 @@ impl PeerBuilder {
             handler_registry.register(h.clone());
             bootstrap_handler(
                 &content_store,
-                &notifying_li,
+                &pipeline,
                 &pid,
                 "local-files",
                 "local/files",
                 &["read", "write", "list", "delete", "watch"],
-            )?;
+            )
+            .await?;
             // Domain types (§11) — written into the tree at handler install.
             for td in entity_local_files::all_domain_types() {
                 let qualified_path = format!("/{}/{}", pid, td.tree_path());
@@ -3038,13 +3118,11 @@ impl PeerBuilder {
                 let hash = content_store
                     .put(entity)
                     .map_err(|e| PeerError::BuildError(e.to_string()))?;
-                // step 5: boot binds through the synchronous write; `PeerBuilder::build` is a sync `pub fn`.
-                #[allow(clippy::disallowed_methods)]
-                notifying_li.set(&qualified_path, hash);
+                boot_bind(pipeline.as_ref(), &qualified_path, hash).await?;
             }
             // Rehydrate root mappings from configs already in the tree
             // (GUIDE-RESTART-AND-PERSISTENCE.md §3 RE-1).
-            h.load();
+            h.load_async().await?;
             h
         };
 
@@ -3091,9 +3169,10 @@ impl PeerBuilder {
                 &keypair,
                 identity_hash,
                 &content_store,
-                &notifying_li,
+                &pipeline,
                 &pid,
-            )?;
+            )
+            .await?;
         }
 
         // F27 §6.9a peer-authority-bootstrap: materialize the principal-level
@@ -3119,7 +3198,7 @@ impl PeerBuilder {
             )];
             seed_entries.extend(self.seed_policy.iter().cloned());
             for (key, grants) in &seed_entries {
-                write_seed_policy_entry(&content_store, &notifying_li, &pid, key, grants)?;
+                write_seed_policy_entry(&content_store, &pipeline, &pid, key, grants).await?;
             }
         }
 
@@ -3163,7 +3242,7 @@ impl PeerBuilder {
         // Position 5 (compute) — reactive re-evaluation (SYSTEM-COMPOSITION §2.2)
         #[cfg(feature = "compute")]
         {
-            compute_engine.rebuild_index();
+            compute_engine.rebuild_index_async().await?;
             emit_dispatcher.register_hook(compute_engine);
         }
 
@@ -3174,7 +3253,7 @@ impl PeerBuilder {
             pipeline.clone(),
             pid.clone(),
         ));
-        root_tracker.bootstrap();
+        root_tracker.bootstrap_async().await?;
         emit_dispatcher.register_hook(root_tracker.clone());
 
         // PROPOSAL-PEER-MANIFEST §4 P1: re-sign the published-root on every
@@ -3234,7 +3313,9 @@ impl PeerBuilder {
             emit_dispatcher.register_hook(Arc::new(BindingObserver { name, f }));
         }
 
-        let arm_published_root = |hook: &published_root::PublishRootHook, prefix: &str| {
+        let arm_published_root = async |hook: &published_root::PublishRootHook,
+                                        prefix: &str|
+               -> Result<(), PeerError> {
             match entity_tree::root_tracker::tracking_config_entity(prefix, true) {
                 Some(cfg) => {
                     match content_store.put(cfg) {
@@ -3243,12 +3324,12 @@ impl PeerBuilder {
                             // it (§3.4.1a: the name is opaque), so an operator
                             // config for the same prefix coexists rather than
                             // being displaced.
-                            // step 5: boot binds through the synchronous write; `PeerBuilder::build` is a sync `pub fn`.
-                            #[allow(clippy::disallowed_methods)]
-                            notifying_li.set(
+                            boot_bind(
+                                pipeline.as_ref(),
                                 &format!("/{}/system/tree/tracking-config/publishedroot", pid),
                                 cfg_hash,
-                            );
+                            )
+                            .await?;
                         }
                         Err(e) => tracing::error!(
                             error = %e,
@@ -3266,17 +3347,23 @@ impl PeerBuilder {
             // exact root — a restart off persistent storage, or an operator
             // config for the same prefix that `bootstrap()` already built. Cover
             // that case explicitly; `publish` is a no-op on an unchanged root.
-            if let Some(root) = root_tracker.tracked_root(prefix) {
-                if let Err(e) = hook.publish_initial(root) {
+            if let Some(root) = root_tracker.tracked_root_async(prefix).await? {
+                if let Err(e) = hook.publish_initial_async(root).await {
                     tracing::error!(error = %e, "published-root: initial publish failed");
                 }
             }
+            // The head as the awaited read answers it: a head that could not
+            // be read is logged as the `Err`, never as no head.
+            let head = pipeline
+                .lookup(&published_root::published_root_head_path(&pid))
+                .await;
             tracing::info!(
                 prefix = %prefix,
                 tracked_root_path = %hook.tracked_root_path(),
-                head = ?hook.current_head_hash(),
+                head = ?head,
                 "published-root publisher armed"
             );
+            Ok(())
         };
 
         tracing::info!(
@@ -3334,14 +3421,14 @@ impl PeerBuilder {
             .unwrap_or_default()
             .as_millis() as u64;
         {
-            let li_for_status: Arc<dyn LocationIndex> = notifying_li.clone();
             write_peer_self_status(
                 PeerPhase::Ready,
                 Some(started_at_ms),
                 &content_store,
-                &li_for_status,
+                &pipeline,
                 &pid,
-            )?;
+            )
+            .await?;
         }
 
         // Arm the published-root publisher LAST. The hook is already
@@ -3355,7 +3442,7 @@ impl PeerBuilder {
             published_root_hook.as_ref(),
             self.published_root_prefix.as_ref(),
         ) {
-            arm_published_root(hook, prefix);
+            arm_published_root(hook, prefix).await?;
         }
 
         Ok(Peer {
@@ -3434,6 +3521,40 @@ impl PeerPhase {
     }
 }
 
+/// A boot binding: the pipeline's awaited write, with the consumers registered
+/// so far (the synchronous `set` it replaces ran the same ones). ⛔ **A binding
+/// refused before the write, or a consumer that errored, fails the build**; an
+/// intentional halt is logged, as the boot always did.
+async fn boot_bind(
+    pipeline: &dyn entity_store::WritePipeline,
+    path: &str,
+    hash: entity_hash::Hash,
+) -> Result<(), PeerError> {
+    let cascade = pipeline
+        .set_async(path, hash, entity_store::EmitContext::default())
+        .await;
+    if let Some(e) = cascade.consumers_errored.first() {
+        return Err(PeerError::BuildError(format!(
+            "boot binding {path}: {} answered {} {}: {}",
+            e.consumer_name, e.error_code, e.wire_code, e.error_message
+        )));
+    }
+    if !cascade.binding_committed {
+        let why = cascade
+            .consumers_halted
+            .first()
+            .map(|h| format!("{} {}: {}", h.error_code, h.wire_code, h.error_message))
+            .unwrap_or_default();
+        return Err(PeerError::BuildError(format!(
+            "boot binding {path} was refused: {why}"
+        )));
+    }
+    for h in &cascade.consumers_halted {
+        tracing::warn!(path, consumer = %h.consumer_name, code = %h.wire_code, "boot binding: a consumer halted");
+    }
+    Ok(())
+}
+
 /// Write (or overwrite) the local peer's runtime-status entity at
 /// `/{peer_id}/system/peer/self/status`. Class L per
 /// GUIDE-RESTART-AND-PERSISTENCE.md §2.3 — written through the normal
@@ -3442,14 +3563,11 @@ impl PeerPhase {
 /// `started_at` is set when the peer first reaches `Ready`; pass
 /// `None` to omit the field (`starting`/`draining` typically don't
 /// carry it). `last_phase_transition` is always set to "now".
-// step 5: boot writes through the synchronous write; called only from the synchronous
-// `PeerBuilder::build` (`pub`).
-#[allow(clippy::disallowed_methods)]
-fn write_peer_self_status(
+async fn write_peer_self_status(
     phase: PeerPhase,
     started_at: Option<u64>,
     content_store: &Arc<dyn ContentStore>,
-    location_index: &Arc<dyn LocationIndex>,
+    pipeline: &Arc<dyn entity_store::WritePipeline>,
     peer_id: &str,
 ) -> Result<entity_hash::Hash, PeerError> {
     let now_ms = web_time::SystemTime::now()
@@ -3477,7 +3595,7 @@ fn write_peer_self_status(
         .put(entity)
         .map_err(|e| PeerError::BuildError(e.to_string()))?;
     let path = format!("/{}/system/peer/self/status", peer_id);
-    location_index.set(&path, hash);
+    boot_bind(pipeline.as_ref(), &path, hash).await?;
     Ok(hash)
 }
 
@@ -3513,13 +3631,10 @@ fn write_peer_self_status(
 /// **An advertised limit is a promise a relay can break** (§4.1), which is why
 /// publishing it discloses nothing new: §5.1's threat model already bounds an
 /// intermediary to drop-or-delay.
-// step 5: boot writes through the synchronous write; called only from the synchronous
-// `PeerBuilder::build` (`pub`).
-#[allow(clippy::disallowed_methods)]
 #[cfg(feature = "relay")]
-fn publish_relay_self_advertise(
+async fn publish_relay_self_advertise(
     store: &Arc<dyn ContentStore>,
-    index: &Arc<dyn LocationIndex>,
+    pipeline: &Arc<dyn entity_store::WritePipeline>,
     keypair: &entity_crypto::IdentityKeypair,
     peer_id: &str,
     limits: entity_relay::data::AdvertiseLimits,
@@ -3572,23 +3687,27 @@ fn publish_relay_self_advertise(
     // held, so the advertise is retained until its own binding below holds it
     // (`keep_ahead`); that binding is the event that ends the retention.
     let window = entity_store::Retentions::new();
-    let (kept, effect) = entity_handler::keep_ahead(
+    let (kept, effect) = entity_handler::keep_ahead_async(
         &signature_entity,
         &identity,
         store.as_ref(),
-        index.as_ref(),
+        pipeline.as_ref(),
         &window,
-    );
+        entity_store::EmitContext::default(),
+    )
+    .await;
     if let Err(refusal) = kept {
         return Err(PeerError::BuildError(format!(
             "relay advertise signature was not kept: {}",
             refusal.message()
         )));
     }
-    index.set(
+    boot_bind(
+        pipeline.as_ref(),
         &entity_relay::advertise_path(peer_id, peer_id),
         advertise_hash,
-    );
+    )
+    .await?;
     window.release(&effect);
     Ok(())
 }
@@ -3612,9 +3731,9 @@ fn publish_relay_self_advertise(
     feature = "registry",
     feature = "network"
 ))]
-fn bootstrap_registered(
+async fn bootstrap_registered(
     store: &Arc<dyn ContentStore>,
-    index: &Arc<dyn LocationIndex>,
+    pipeline: &Arc<dyn entity_store::WritePipeline>,
     peer_id: &str,
     name: &str,
     handler: &dyn Handler,
@@ -3622,20 +3741,18 @@ fn bootstrap_registered(
     let bare_pattern = entity_entity::EntityUri::strip_peer_prefix(handler.pattern());
     bootstrap_handler(
         store,
-        index,
+        pipeline,
         peer_id,
         name,
         bare_pattern,
         handler.operations(),
     )
+    .await
 }
 
-// step 5: boot writes through the synchronous write; called only from the synchronous
-// `PeerBuilder::build` (`pub`).
-#[allow(clippy::disallowed_methods)]
-fn bootstrap_handler(
+async fn bootstrap_handler(
     store: &Arc<dyn ContentStore>,
-    index: &Arc<dyn LocationIndex>,
+    pipeline: &Arc<dyn entity_store::WritePipeline>,
     peer_id: &str,
     name: &str,
     bare_pattern: &str,
@@ -3661,7 +3778,12 @@ fn bootstrap_handler(
     let iface_hash = store
         .put(interface)
         .map_err(|e| PeerError::BuildError(e.to_string()))?;
-    index.set(&format!("/{}/{}", peer_id, interface_path), iface_hash);
+    boot_bind(
+        pipeline.as_ref(),
+        &format!("/{}/{}", peer_id, interface_path),
+        iface_hash,
+    )
+    .await?;
 
     // 2. Handler entity at /{peer_id}/{bare_pattern} (dispatch target, references interface)
     let handler_data = entity_ecf::to_ecf(&entity_ecf::cbor_map! {
@@ -3673,7 +3795,7 @@ fn bootstrap_handler(
         .put(handler)
         .map_err(|e| PeerError::BuildError(e.to_string()))?;
     let qualified_pattern = format!("/{}/{}", peer_id, bare_pattern);
-    index.set(&qualified_pattern, handler_hash);
+    boot_bind(pipeline.as_ref(), &qualified_pattern, handler_hash).await?;
 
     Ok(())
 }
@@ -3692,20 +3814,17 @@ fn bootstrap_handler(
 /// Class I — install-once. The entry carries no install-event data, but
 /// re-writing on every restart would churn a persistent content store; check
 /// the canonical path and skip if already bound (mirrors `create_handler_grant`).
-// step 5: boot reads and writes through the synchronous index; called only from the
-// synchronous `PeerBuilder::build` (`pub`). ⚠ The install-once probe fails OPEN on a
-// medium whose synchronous `get` answers *unbound* on a failed read: the seed entry
-// is written over the bound one (memory cannot fail; SQLite's `get` stops the process).
-#[allow(clippy::disallowed_methods)]
-fn write_seed_policy_entry(
+async fn write_seed_policy_entry(
     content_store: &Arc<dyn ContentStore>,
-    location_index: &Arc<dyn LocationIndex>,
+    pipeline: &Arc<dyn entity_store::WritePipeline>,
     peer_id: &str,
     key: &str,
     grants: &[GrantEntry],
 ) -> Result<(), PeerError> {
     let path = format!("/{}/system/capability/policy/{}", peer_id, key);
-    if location_index.get(&path).is_some() {
+    // ⛔ A probe that fails refuses the boot: read as *unbound*, the seed entry
+    // would be written over the bound one (§6.7.6 item 3).
+    if pipeline.probe(&path).await? {
         return Ok(());
     }
     // Refuses an unreadable grant (§5.2 `grant_readable`, 0.8.3.24). A seed
@@ -3730,22 +3849,18 @@ fn write_seed_policy_entry(
     let hash = content_store
         .put(entity)
         .map_err(|e| PeerError::BuildError(e.to_string()))?;
-    location_index.set(&path, hash);
+    boot_bind(pipeline.as_ref(), &path, hash).await?;
     tracing::debug!(path = %path, "F27 §6.9a: seed policy entry materialized");
     Ok(())
 }
 
-// step 5: called only from the synchronous `PeerBuilder::build` (`pub`). A
-// grant it cannot read is not re-recorded, and root trust then refuses it
-// (-K §5.5): the fail-closed direction.
-#[allow(clippy::disallowed_methods)]
-fn create_handler_grant(
+async fn create_handler_grant(
     bare_pattern: &str,
     scope: Vec<entity_capability::GrantEntry>,
     keypair: &IdentityKeypair,
     identity_hash: entity_hash::Hash,
     content_store: &Arc<dyn ContentStore>,
-    location_index: &Arc<dyn LocationIndex>,
+    pipeline: &Arc<dyn entity_store::WritePipeline>,
     peer_id: &str,
 ) -> Result<entity_hash::Hash, PeerError> {
     // Class I — install-once. Self-issued handler grants carry
@@ -3756,7 +3871,7 @@ fn create_handler_grant(
     // canonical path and skip if already bound. The existing
     // install-time value is canonical.
     let grant_path = format!("/{}/system/capability/grants/{}", peer_id, bare_pattern);
-    if let Some(existing_hash) = location_index.get(&grant_path) {
+    if let Some(existing_hash) = pipeline.lookup(&grant_path).await? {
         tracing::debug!(
             pattern = bare_pattern,
             path = %grant_path,
@@ -3766,13 +3881,16 @@ fn create_handler_grant(
         // at every start is issued again by that act, under new records."* A
         // grant kept across a restart (or from before -K) is re-recorded by
         // this start. A record cannot un-revoke: a marked grant stays refused.
-        if let Some(existing) = content_store.get(&existing_hash) {
-            entity_handler::record_issuance(
+        // ⛔ A held grant that cannot be read refuses the boot: skipped, it was
+        // not re-recorded, and root trust refused it with nothing said.
+        if let Some(existing) = content_store.load(&existing_hash).await? {
+            entity_handler::record_issuance_async(
                 peer_id,
                 &existing,
                 content_store.as_ref(),
-                location_index.as_ref(),
-            )?;
+                pipeline.as_ref(),
+            )
+            .await?;
         }
         return Ok(existing_hash);
     }
@@ -3802,12 +3920,13 @@ fn create_handler_grant(
     // carry the handler grant as their `dispatch_capability`, and an advance
     // spends it as a standing principal (`standing_principal_verifies`), which
     // reads root trust. So by the subject rule the grant is recorded.
-    entity_handler::record_issuance(
+    entity_handler::record_issuance_async(
         peer_id,
         &cap_entity,
         content_store.as_ref(),
-        location_index.as_ref(),
-    )?;
+        pipeline.as_ref(),
+    )
+    .await?;
     let cap_hash = cap_entity.content_hash;
 
     // Sign the grant token (same pattern as connection grant signing)
@@ -3847,23 +3966,28 @@ fn create_handler_grant(
         .peer_entity()
         .map_err(|e| PeerError::BuildError(format!("handler grant identity: {e}")))?;
     let window = entity_store::Retentions::new();
-    if let (Err(refusal), _) = entity_handler::keep_ahead(
+    if let (Err(refusal), _) = entity_handler::keep_ahead_async(
         &sig_entity,
         &identity,
         content_store.as_ref(),
-        location_index.as_ref(),
+        pipeline.as_ref(),
         &window,
-    ) {
+        entity_store::EmitContext::default(),
+    )
+    .await
+    {
         return Err(PeerError::BuildError(format!(
             "handler grant signature was not kept: {}",
             refusal.message()
         )));
     }
     // Store grant in tree
-    location_index.set(
+    boot_bind(
+        pipeline.as_ref(),
         &format!("/{}/system/capability/grants/{}", peer_id, bare_pattern),
         cap_hash,
-    );
+    )
+    .await?;
 
     tracing::debug!(
         pattern = bare_pattern,
@@ -3945,7 +4069,7 @@ pub enum PeerError {
 
 #[cfg(test)]
 mod tests {
-    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    // Test code keeps the index's synchronous reads and writes, which step 5 keeps.
     #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::transport::{Connector, Listener};
@@ -4077,16 +4201,18 @@ mod tests {
     /// `system/identity` handler manifest at the tree path and verifies each
     /// op is exposed. The IdentityHandler's `operations()` and the
     /// `bootstrap_handler()` op list MUST stay in sync.
-    #[test]
+    #[tokio::test]
     #[cfg(feature = "identity")]
-    fn test_peer_identity_manifest_lists_v32_ops() {
+    async fn test_peer_identity_manifest_lists_v32_ops() {
         let peer = PeerBuilder::new().keypair(test_keypair()).build().unwrap();
         // Manifest entity lives at /{pid}/system/handler/system/identity.
         let pid = test_keypair().peer_id().to_string();
         let manifest_path = format!("/{}/system/handler/system/identity", pid);
         let entity = peer
             .tree()
-            .get(&manifest_path)
+            .load(&manifest_path)
+            .await
+            .unwrap()
             .expect("identity handler manifest missing");
         assert_eq!(entity.entity_type, entity_types::TYPE_HANDLER_INTERFACE);
         // Decode the manifest and confirm the v2.2 op list.
@@ -4141,34 +4267,39 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_peer_tree_bootstrap() {
+    #[tokio::test]
+    async fn test_peer_tree_bootstrap() {
         let peer = PeerBuilder::new().keypair(test_keypair()).build().unwrap();
-        let entity = peer.tree().get(&qp("system/tree"));
+        let entity = peer.tree().load(&qp("system/tree")).await.unwrap();
         assert!(entity.is_some());
         assert_eq!(entity.unwrap().entity_type, entity_types::TYPE_HANDLER);
     }
 
-    #[test]
-    fn test_peer_identity_stored() {
+    #[tokio::test]
+    async fn test_peer_identity_stored() {
         let kp = test_keypair();
         let peer_id = kp.peer_id();
         let peer = PeerBuilder::new().keypair(kp).build().unwrap();
         let path = format!("/{}/system/identity/{}", peer_id, peer_id);
-        let entity = peer.tree().get(&path);
+        let entity = peer.tree().load(&path).await.unwrap();
         assert!(entity.is_some());
         assert_eq!(entity.unwrap().entity_type, entity_crypto::TYPE_PEER);
     }
 
-    #[test]
-    fn test_peer_tree_get_put() {
+    #[tokio::test]
+    async fn test_peer_tree_get_put() {
         let peer = PeerBuilder::new().keypair(test_keypair()).build().unwrap();
         let data = entity_ecf::to_ecf(&entity_ecf::text("test data"));
         let entity = entity_entity::Entity::new("test/type", data).unwrap();
         // Absolute, peer-qualified path per §5.4 validate_absolute_path.
         let path = format!("/{}/test/path", peer.peer_id());
-        let hash = peer.tree().put(&path, entity.clone()).unwrap();
-        let got = peer.tree().get(&path).unwrap();
+        let hash = peer
+            .tree()
+            .put_async(&path, entity.clone())
+            .await
+            .map(|(h, _)| h)
+            .unwrap();
+        let got = peer.tree().load(&path).await.unwrap().unwrap();
         assert_eq!(got.content_hash, hash);
     }
 
@@ -4218,7 +4349,11 @@ mod tests {
         let path = format!("/{}/test/data", pid);
         let data = entity_ecf::to_ecf(&entity_ecf::text("hello"));
         let entity = entity_entity::Entity::new("test/data", data).unwrap();
-        peer.tree().put(&path, entity).unwrap();
+        peer.tree()
+            .put_async(&path, entity)
+            .await
+            .map(|(h, _)| h)
+            .unwrap();
 
         // Build a get request against system/tree.
         let get_params_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
@@ -4364,8 +4499,8 @@ mod tests {
         assert_eq!(peer_id, Some("z6MkAlice"));
     }
 
-    #[test]
-    fn test_publish_root_serves_signed_head() {
+    #[tokio::test]
+    async fn test_publish_root_serves_signed_head() {
         use std::collections::BTreeMap;
 
         let peer = PeerBuilder::new().keypair(test_keypair()).build().unwrap();
@@ -4385,17 +4520,20 @@ mod tests {
 
         // Publish — MANIFEST_GET head now points at the signed published-root.
         let head = peer.publish_root(root).unwrap();
-        assert_eq!(peer.published_root_head(), Some(head));
+        assert_eq!(peer.published_root_head_async().await.unwrap(), Some(head));
 
         // Verify the served published-root + its invariant-pointer signature
         // against the peer's real public key (the §7.4 consumer trust check).
-        let pr_bytes = entity_wire::encode_entity(&shared.content_store.get(&head).unwrap());
+        let pr_bytes =
+            entity_wire::encode_entity(&shared.content_store.load(&head).await.unwrap().unwrap());
         let sig_path = entity_hash::invariant_signature_path(shared.peer_id.as_str(), &head);
         let sig_hash = shared
             .location_index
             .get(&sig_path)
             .expect("signature bound");
-        let sig_bytes = entity_wire::encode_entity(&shared.content_store.get(&sig_hash).unwrap());
+        let sig_bytes = entity_wire::encode_entity(
+            &shared.content_store.load(&sig_hash).await.unwrap().unwrap(),
+        );
 
         let (verified_hash, data) = published_root::verify_signed_root(
             &pr_bytes,
@@ -4414,7 +4552,7 @@ mod tests {
     /// Decode the peer's current published-root head into `(head, seq, root_hash,
     /// predecessor)`.
     #[cfg(test)]
-    fn head_state(
+    async fn head_state(
         peer: &Peer,
     ) -> (
         entity_hash::Hash,
@@ -4422,8 +4560,18 @@ mod tests {
         entity_hash::Hash,
         Option<entity_hash::Hash>,
     ) {
-        let head = peer.published_root_head().expect("a head must be bound");
-        let entity = peer.shared().content_store.get(&head).unwrap();
+        let head = peer
+            .published_root_head_async()
+            .await
+            .unwrap()
+            .expect("a head must be bound");
+        let entity = peer
+            .shared()
+            .content_store
+            .load(&head)
+            .await
+            .unwrap()
+            .unwrap();
         let d = entity_types::PublishedRootData::from_entity(&entity).unwrap();
         (head, d.seq, d.root_hash, d.predecessor)
     }
@@ -4447,7 +4595,7 @@ mod tests {
             .build()
             .unwrap();
 
-        let (head0, seq0, root0, pred0) = head_state(&peer);
+        let (head0, seq0, root0, pred0) = head_state(&peer).await;
         assert!(pred0.is_none(), "the first head chains to nothing");
 
         // A tree:put through the ordinary emit path — exactly what the
@@ -4459,10 +4607,12 @@ mod tests {
         .unwrap();
         let seeded_hash = seeded.content_hash;
         peer.tree()
-            .put(&qp("system/content/public/seed-1"), seeded)
+            .put_async(&qp("system/content/public/seed-1"), seeded)
+            .await
+            .map(|(h, _)| h)
             .unwrap();
 
-        let (head1, seq1, root1, pred1) = head_state(&peer);
+        let (head1, seq1, root1, pred1) = head_state(&peer).await;
         assert_ne!(head1, head0, "the head must advance on a tree-root change");
         assert_eq!(seq1, seq0 + 1, "seq is monotonic per republish");
         assert_eq!(pred1, Some(head0), "the new head chains to the prior one");
@@ -4484,9 +4634,11 @@ mod tests {
         )
         .unwrap();
         peer.tree()
-            .put(&qp("system/content/public/seed-2"), second)
+            .put_async(&qp("system/content/public/seed-2"), second)
+            .await
+            .map(|(h, _)| h)
             .unwrap();
-        let (_, seq2, _, pred2) = head_state(&peer);
+        let (_, seq2, _, pred2) = head_state(&peer).await;
         assert_eq!(seq2, seq1 + 1);
         assert_eq!(pred2, Some(head1));
     }
@@ -4518,17 +4670,19 @@ mod tests {
         let tracked_root_path = format!("/{}/system/tree/root", peer.peer_id());
         let tracked = || peer.shared().location_index.get(&tracked_root_path);
 
-        let (_, seq_before, root_before, _) = head_state(&peer);
+        let (_, seq_before, root_before, _) = head_state(&peer).await;
         assert_eq!(Some(root_before), tracked(), "at rest, after build");
 
         let entity =
             entity_entity::Entity::new("test/leaf", entity_ecf::to_ecf(&entity_ecf::text("once")))
                 .unwrap();
         peer.tree()
-            .put(&qp("system/content/public/once"), entity)
+            .put_async(&qp("system/content/public/once"), entity)
+            .await
+            .map(|(h, _)| h)
             .unwrap();
 
-        let (_, seq_after, root_after, _) = head_state(&peer);
+        let (_, seq_after, root_after, _) = head_state(&peer).await;
         assert_eq!(
             seq_after,
             seq_before + 1,
@@ -4545,14 +4699,14 @@ mod tests {
     /// Without the opt-in the peer publishes nothing — a peer that advertises
     /// no signed root serves the path-bound shape, where §6.5.6's closure-timing
     /// rule does not apply. No republisher may be armed by default.
-    #[test]
-    fn published_root_publisher_is_opt_in() {
+    #[tokio::test]
+    async fn published_root_publisher_is_opt_in() {
         let peer = PeerBuilder::new().keypair(test_keypair()).build().unwrap();
-        assert!(peer.published_root_head().is_none());
+        assert!(peer.published_root_head_async().await.unwrap().is_none());
     }
 
-    #[test]
-    fn test_peer_with_binding_hook_observes_tree_writes() {
+    #[tokio::test]
+    async fn test_peer_with_binding_hook_observes_tree_writes() {
         use std::sync::Mutex;
         let observed: Arc<Mutex<Vec<(String, entity_store::ChangeType)>>> =
             Arc::new(Mutex::new(Vec::new()));
@@ -4570,7 +4724,11 @@ mod tests {
         let data = entity_ecf::to_ecf(&entity_ecf::text("hello"));
         let entity = entity_entity::Entity::new("test/type", data).unwrap();
         let path = format!("/{}/test/observer-target", peer.peer_id());
-        peer.tree().put(&path, entity).unwrap();
+        peer.tree()
+            .put_async(&path, entity)
+            .await
+            .map(|(h, _)| h)
+            .unwrap();
         let captures = observed.lock().unwrap();
         assert!(
             captures
@@ -4620,7 +4778,11 @@ mod tests {
             let before = heard.load(std::sync::atomic::Ordering::Relaxed);
             let (_, kept) = entity_store::scope::run(async {
                 entity_store::scope::enlist(&deferred);
-                peer.tree().put(&path, entity).unwrap();
+                peer.tree()
+                    .put_async(&path, entity)
+                    .await
+                    .map(|(h, _)| h)
+                    .unwrap();
                 assert_eq!(
                     heard.load(std::sync::atomic::Ordering::Relaxed),
                     before,
@@ -4638,8 +4800,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_peer_custom_stores() {
+    #[tokio::test]
+    async fn test_peer_custom_stores() {
         let store = Arc::new(MemoryContentStore::new());
         let index = Arc::new(MemoryLocationIndex::new());
         let peer = PeerBuilder::new()
@@ -4648,7 +4810,12 @@ mod tests {
             .location_index(index.clone())
             .build()
             .unwrap();
-        assert!(peer.tree().has(&qp("system/tree")));
+        assert!(peer
+            .shared()
+            .location_index
+            .probe(&qp("system/tree"))
+            .await
+            .unwrap());
         assert!(index.has(&qp("system/tree")));
     }
 
@@ -4768,10 +4935,14 @@ mod tests {
         assert_eq!(result.status, entity_handler::STATUS_OK);
 
         // Tracked root must exist as a direct binding to the trie root node.
-        let root_entity = peer.tree().get(&qp(&format!(
-            "system/tree/root/{}/system/validate/trie-track",
-            peer.peer_id()
-        )));
+        let root_entity = peer
+            .tree()
+            .load(&qp(&format!(
+                "system/tree/root/{}/system/validate/trie-track",
+                peer.peer_id()
+            )))
+            .await
+            .unwrap();
         assert!(
             root_entity.is_some(),
             "tracked root must be materialized via handler dispatch"
@@ -4804,23 +4975,31 @@ mod tests {
         ]));
         let cfg = entity_entity::Entity::new("system/tree/tracking-config", cfg_data).unwrap();
         peer.tree()
-            .put(&qp("system/tree/tracking-config/validate-trie-track"), cfg)
+            .put_async(&qp("system/tree/tracking-config/validate-trie-track"), cfg)
+            .await
+            .map(|(h, _)| h)
             .unwrap();
 
         let doc =
             entity_entity::Entity::new("test/doc", entity_ecf::to_ecf(&entity_ecf::text("hello")))
                 .unwrap();
         peer.tree()
-            .put(&qp("system/validate/trie-track/a.txt"), doc)
+            .put_async(&qp("system/validate/trie-track/a.txt"), doc)
+            .await
+            .map(|(h, _)| h)
             .unwrap();
 
         // Direct binding: the binding value is the trie root node's content
         // hash; tree.get returns the trie root node, NOT a wrapper entity
         // (EXTENSION-TREE §3.4.1 + TREE-ROOT-PATH-AMBIGUITY.md direct-binding).
-        let root_entity = peer.tree().get(&qp(&format!(
-            "system/tree/root/{}/system/validate/trie-track",
-            peer.peer_id()
-        )));
+        let root_entity = peer
+            .tree()
+            .load(&qp(&format!(
+                "system/tree/root/{}/system/validate/trie-track",
+                peer.peer_id()
+            )))
+            .await
+            .unwrap();
         assert!(
             root_entity.is_some(),
             "tracked root must be materialized after config + data write"
@@ -4849,11 +5028,15 @@ mod tests {
         assert_eq!(peer.config().listen_addr, "0.0.0.0:8080");
     }
 
-    #[test]
-    fn test_peer_type_definitions_seeded() {
+    #[tokio::test]
+    async fn test_peer_type_definitions_seeded() {
         let peer = PeerBuilder::new().keypair(test_keypair()).build().unwrap();
 
-        let handler_entity = peer.tree().get(&qp("system/type/system/handler"));
+        let handler_entity = peer
+            .tree()
+            .load(&qp("system/type/system/handler"))
+            .await
+            .unwrap();
         assert!(
             handler_entity.is_some(),
             "system/handler type not found in tree"
@@ -4863,7 +5046,9 @@ mod tests {
 
         let hello_entity = peer
             .tree()
-            .get(&qp("system/type/system/protocol/connect/hello"));
+            .load(&qp("system/type/system/protocol/connect/hello"))
+            .await
+            .unwrap();
         assert!(hello_entity.is_some(), "hello type not found in tree");
         let hello_entity = hello_entity.unwrap();
         assert_eq!(hello_entity.entity_type, entity_types::TYPE_TYPE);
@@ -4873,10 +5058,17 @@ mod tests {
             "different types should have different hashes"
         );
 
-        let string_type = peer.tree().get(&qp("system/type/primitive/string"));
+        let string_type = peer
+            .tree()
+            .load(&qp("system/type/primitive/string"))
+            .await
+            .unwrap();
         assert!(string_type.is_some(), "primitive/string type not found");
 
-        let type_entries = peer.tree().list(&qp("system/type/"));
+        let type_entries =
+            entity_store::scan_all(peer.shared().location_index.as_ref(), &qp("system/type/"))
+                .await
+                .unwrap();
         assert!(
             type_entries.len() >= 60,
             "Expected at least 60 types in tree, got {}",
@@ -4884,18 +5076,24 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_peer_handler_interfaces_stored() {
+    #[tokio::test]
+    async fn test_peer_handler_interfaces_stored() {
         let peer = PeerBuilder::new().keypair(test_keypair()).build().unwrap();
 
-        let tree_iface = peer.tree().get(&qp("system/handler/system/tree"));
+        let tree_iface = peer
+            .tree()
+            .load(&qp("system/handler/system/tree"))
+            .await
+            .unwrap();
         assert!(tree_iface.is_some(), "tree handler interface not found");
         let tree_iface = tree_iface.unwrap();
         assert_eq!(tree_iface.entity_type, entity_types::TYPE_HANDLER_INTERFACE);
 
         let connect_iface = peer
             .tree()
-            .get(&qp("system/handler/system/protocol/connect"));
+            .load(&qp("system/handler/system/protocol/connect"))
+            .await
+            .unwrap();
         assert!(
             connect_iface.is_some(),
             "connect handler interface not found"
@@ -4929,8 +5127,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_type_hash_layout_only_on_system_hash() {
+    #[tokio::test]
+    async fn test_type_hash_layout_only_on_system_hash() {
         let peer = PeerBuilder::new().keypair(test_keypair()).build().unwrap();
 
         fn has_field(data: &[u8], field: &str) -> bool {
@@ -4941,13 +5139,23 @@ mod tests {
                 .any(|(k, _v)| k.as_text() == Some(field))
         }
 
-        let hash_type = peer.tree().get(&qp("system/type/system/hash")).unwrap();
+        let hash_type = peer
+            .tree()
+            .load(&qp("system/type/system/hash"))
+            .await
+            .unwrap()
+            .unwrap();
         assert!(
             has_field(&hash_type.data, "layout"),
             "system/hash type should have layout field"
         );
 
-        let handler_type = peer.tree().get(&qp("system/type/system/handler")).unwrap();
+        let handler_type = peer
+            .tree()
+            .load(&qp("system/type/system/handler"))
+            .await
+            .unwrap()
+            .unwrap();
         assert!(
             !has_field(&handler_type.data, "layout"),
             "system/handler type should NOT have layout field"
@@ -4993,32 +5201,36 @@ mod tests {
             .is_some());
     }
 
-    #[test]
+    #[tokio::test]
     #[cfg(all(feature = "inbox", feature = "continuation", feature = "subscription"))]
-    fn test_peer_extension_handlers_bootstrapped() {
+    async fn test_peer_extension_handlers_bootstrapped() {
         let peer = PeerBuilder::new().keypair(test_keypair()).build().unwrap();
-        let inbox_entity = peer.tree().get(&qp("system/inbox"));
+        let inbox_entity = peer.tree().load(&qp("system/inbox")).await.unwrap();
         assert!(inbox_entity.is_some(), "inbox handler manifest not found");
         assert_eq!(
             inbox_entity.unwrap().entity_type,
             entity_types::TYPE_HANDLER
         );
 
-        let cont_entity = peer.tree().get(&qp("system/continuation"));
+        let cont_entity = peer.tree().load(&qp("system/continuation")).await.unwrap();
         assert!(
             cont_entity.is_some(),
             "continuation handler manifest not found"
         );
         assert_eq!(cont_entity.unwrap().entity_type, entity_types::TYPE_HANDLER);
 
-        let sub_entity = peer.tree().get(&qp("system/subscription"));
+        let sub_entity = peer.tree().load(&qp("system/subscription")).await.unwrap();
         assert!(
             sub_entity.is_some(),
             "subscription handler manifest not found"
         );
         assert_eq!(sub_entity.unwrap().entity_type, entity_types::TYPE_HANDLER);
 
-        let inbox_iface = peer.tree().get(&qp("system/handler/system/inbox"));
+        let inbox_iface = peer
+            .tree()
+            .load(&qp("system/handler/system/inbox"))
+            .await
+            .unwrap();
         assert!(inbox_iface.is_some(), "inbox handler interface not found");
         assert_eq!(
             inbox_iface.unwrap().entity_type,
@@ -5080,7 +5292,11 @@ mod tests {
         let data = entity_ecf::to_ecf(&entity_ecf::text("hello"));
         let entity = entity_entity::Entity::new("test/type", data).unwrap();
         let path = qp("test/exec");
-        peer.tree().put(&path, entity).unwrap();
+        peer.tree()
+            .put_async(&path, entity)
+            .await
+            .map(|(h, _)| h)
+            .unwrap();
 
         // Execute tree get via the dispatch path
         let params_data = entity_ecf::to_ecf(&entity_ecf::cbor_map! {
@@ -5183,7 +5399,11 @@ mod tests {
             entity_entity::Entity::new("compute/construct", entity_ecf::to_ecf(&construct_data))
                 .unwrap();
         let expr_path = format!("/{}/app/echo/expr", pid);
-        peer.tree().put(&expr_path, construct).unwrap();
+        peer.tree()
+            .put_async(&expr_path, construct)
+            .await
+            .map(|(h, _)| h)
+            .unwrap();
 
         // 2. Build a register-request manifest declaring expression_path.
         let manifest_fields = vec![
@@ -5254,7 +5474,11 @@ mod tests {
         assert_eq!(result.status, 200, "register failed: {:?}", result.result);
 
         // 3. Verify all four canonical paths populated.
-        let manifest_at_pattern = peer.tree().get(&format!("/{}/app/echo", pid));
+        let manifest_at_pattern = peer
+            .tree()
+            .load(&format!("/{}/app/echo", pid))
+            .await
+            .unwrap();
         assert!(manifest_at_pattern.is_some(), "manifest at pattern path");
         assert_eq!(
             manifest_at_pattern.unwrap().entity_type,
@@ -5263,14 +5487,18 @@ mod tests {
         );
         let interface = peer
             .tree()
-            .get(&format!("/{}/system/handler/app/echo", pid));
+            .load(&format!("/{}/system/handler/app/echo", pid))
+            .await
+            .unwrap();
         assert!(
             interface.is_some(),
             "interface at /system/handler/{{pattern}}"
         );
         let grant = peer
             .tree()
-            .get(&format!("/{}/system/capability/grants/app/echo", pid));
+            .load(&format!("/{}/system/capability/grants/app/echo", pid))
+            .await
+            .unwrap();
         assert!(
             grant.is_some(),
             "grant at /system/capability/grants/{{pattern}}"
@@ -6013,7 +6241,7 @@ mod tests {
              by the §5.2 resource dimension"
         );
         assert!(
-            peer.tree().get(&mirror_path).is_some(),
+            peer.tree().load(&mirror_path).await.unwrap().is_some(),
             "and the write must actually land in the local tree"
         );
 
@@ -6068,7 +6296,11 @@ mod tests {
         let lit =
             entity_entity::Entity::new("compute/literal", entity_ecf::to_ecf(&lit_data)).unwrap();
         let expr_path = format!("/{}/app/lit/expr", pid);
-        peer.tree().put(&expr_path, lit).unwrap();
+        peer.tree()
+            .put_async(&expr_path, lit)
+            .await
+            .map(|(h, _)| h)
+            .unwrap();
 
         let mut manifest_fields = vec![
             (
@@ -6187,7 +6419,9 @@ mod tests {
         let lit =
             entity_entity::Entity::new("compute/literal", entity_ecf::to_ecf(&lit_data)).unwrap();
         peer.tree()
-            .put(&format!("/{}/app/echo/expr", pid), lit)
+            .put_async(&format!("/{}/app/echo/expr", pid), lit)
+            .await
+            .map(|(h, _)| h)
             .unwrap();
 
         let mut manifest_fields = vec![
@@ -6285,10 +6519,12 @@ mod tests {
         };
         let foreign_entity = foreign_token.to_entity().unwrap();
         peer.tree()
-            .put(
+            .put_async(
                 &format!("/{}/system/capability/grants/app/echo", pid),
                 foreign_entity,
             )
+            .await
+            .map(|(h, _)| h)
             .unwrap();
 
         // Dispatch with the foreign grant in place — MUST fail closed (§7.1
@@ -6320,7 +6556,9 @@ mod tests {
         let lit =
             entity_entity::Entity::new("compute/literal", entity_ecf::to_ecf(&lit_data)).unwrap();
         peer.tree()
-            .put(&format!("/{}/{}/expr", pid, pattern), lit)
+            .put_async(&format!("/{}/{}/expr", pid, pattern), lit)
+            .await
+            .map(|(h, _)| h)
             .unwrap();
 
         let mut manifest_fields = vec![
@@ -6442,10 +6680,12 @@ mod tests {
         };
         let bad_sig_entity = bad_sig.to_entity().unwrap();
         peer.tree()
-            .put(
+            .put_async(
                 &entity_hash::invariant_signature_path(&pid, &cap_hash),
                 bad_sig_entity,
             )
+            .await
+            .map(|(h, _)| h)
             .unwrap();
 
         let denied = peer.execute("app/echo", "compute", empty).await.unwrap();
@@ -6518,10 +6758,12 @@ mod tests {
         let expired_entity = expired_token.to_entity().unwrap();
         let expired_hash = expired_entity.content_hash;
         peer.tree()
-            .put(
+            .put_async(
                 &format!("/{}/system/capability/grants/app/echo", pid),
                 expired_entity,
             )
+            .await
+            .map(|(h, _)| h)
             .unwrap();
 
         // Re-sign for the new cap_hash so the sig check would pass.
@@ -6532,10 +6774,12 @@ mod tests {
             signature: sig_bytes.to_vec(),
         };
         peer.tree()
-            .put(
+            .put_async(
                 &entity_hash::invariant_signature_path(&pid, &expired_hash),
                 sig.to_entity().unwrap(),
             )
+            .await
+            .map(|(h, _)| h)
             .unwrap();
 
         let empty = entity_entity::Entity::new(
@@ -6563,7 +6807,13 @@ mod tests {
             .location_index
             .get(&path)
             .expect("F27 §6.9a: self-owner seed policy entry must exist at peer-init");
-        let entity = peer.shared().content_store.get(&h).expect("entry entity");
+        let entity = peer
+            .shared()
+            .content_store
+            .load(&h)
+            .await
+            .unwrap()
+            .expect("entry entity");
         assert_eq!(entity.entity_type, entity_types::TYPE_CAP_POLICY_ENTRY);
 
         // The entry grants owner authority scoped to the peer's own namespace.
@@ -6652,7 +6902,13 @@ mod tests {
             .location_index
             .get(&entry_path)
             .expect("the file's admin entry is materialized at L0");
-        let entity = peer.shared().content_store.get(&h).expect("entry entity");
+        let entity = peer
+            .shared()
+            .content_store
+            .load(&h)
+            .await
+            .unwrap()
+            .expect("entry entity");
         assert_eq!(entity.entity_type, entity_types::TYPE_CAP_POLICY_ENTRY);
 
         let val: ciborium::Value = ciborium::de::from_reader(entity.data.as_slice()).unwrap();
@@ -6707,10 +6963,12 @@ mod tests {
         let future_entity = future_token.to_entity().unwrap();
         let future_hash = future_entity.content_hash;
         peer.tree()
-            .put(
+            .put_async(
                 &format!("/{}/system/capability/grants/app/echo", pid),
                 future_entity,
             )
+            .await
+            .map(|(h, _)| h)
             .unwrap();
 
         let sig_bytes = peer.shared().keypair.sign(&future_hash.to_bytes());
@@ -6720,10 +6978,12 @@ mod tests {
             signature: sig_bytes.to_vec(),
         };
         peer.tree()
-            .put(
+            .put_async(
                 &entity_hash::invariant_signature_path(&pid, &future_hash),
                 sig.to_entity().unwrap(),
             )
+            .await
+            .map(|(h, _)| h)
             .unwrap();
 
         let empty = entity_entity::Entity::new(
@@ -7126,7 +7386,7 @@ mod tests {
         }
         let elapsed = start.elapsed();
         let per_put_us = elapsed.as_micros() as f64 / f64::from(N);
-        let (_, seq, _, _) = head_state(&peer);
+        let (_, seq, _, _) = head_state(&peer).await;
         eprintln!(
             "perf_treeput_1100_publishing: {} puts in {:?} ({:.1} µs/put), published-root seq={}",
             N, elapsed, per_put_us, seq
@@ -7240,7 +7500,11 @@ mod tests {
         let test_data = entity_ecf::to_ecf(&entity_ecf::text("async-test-value"));
         let test_entity = entity_entity::Entity::new("test/type", test_data).unwrap();
         let path = qp("test/async-target");
-        peer.tree().put(&path, test_entity).unwrap();
+        peer.tree()
+            .put_async(&path, test_entity)
+            .await
+            .map(|(h, _)| h)
+            .unwrap();
 
         // Now manually simulate async delivery:
         // Build an InboxDeliveryData entity and deliver it to system/inbox
@@ -7280,7 +7544,12 @@ mod tests {
         assert_eq!(entries.len(), 1, "expected 1 entry in inbox");
 
         // Verify the stored entity is the InboxDeliveryData
-        let stored = peer.content_store().get(&entries[0].hash).unwrap();
+        let stored = peer
+            .content_store()
+            .load(&entries[0].hash)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(stored.entity_type, entity_types::TYPE_INBOX_DELIVERY);
     }
 
@@ -8436,7 +8705,12 @@ mod tests {
         let data = entity_ecf::to_ecf(&entity_ecf::text("hello from server"));
         let test_entity = entity_entity::Entity::new("test/greeting", data).unwrap();
         let test_path = format!("/{}/app/greeting", server_pid);
-        server.tree().put(&test_path, test_entity).unwrap();
+        server
+            .tree()
+            .put_async(&test_path, test_entity)
+            .await
+            .map(|(h, _)| h)
+            .unwrap();
 
         // Start server with WS listener
         let ws_listener = transport::WebSocketListener::bind("127.0.0.1:0")
@@ -8540,12 +8814,14 @@ mod tests {
         // Publish C's TCP transport profile in B's tree so B's forwarder can
         // dial C (the §3.1.1 terminal hop). Path segment is hex of C's
         // `system/peer` identity hash (v7.64 §1.4).
-        let c_hex = remote::resolve_peer_id_hex(
+        let c_hex = remote::load_peer_id_hex(
             &c_pid,
             b_shared.content_store.as_ref(),
             b_shared.location_index.as_ref(),
             &b_pid,
         )
+        .await
+        .unwrap()
         .expect("derive C peer-id hex");
         let c_profile = transport_profile::TcpProfileData::for_local_listener_no_clock(
             &c_pid,
@@ -8553,7 +8829,11 @@ mod tests {
         )
         .to_entity();
         let c_profile_path = format!("/{}/system/peer/transport/{}/primary", b_pid, c_hex);
-        b.tree().put(&c_profile_path, c_profile).unwrap();
+        b.tree()
+            .put_async(&c_profile_path, c_profile)
+            .await
+            .map(|(h, _)| h)
+            .unwrap();
 
         // --- A: a sending principal. Connect directly to C ONCE to obtain a
         //     real connection grant, then build a fully-signed inner EXECUTE
@@ -8725,7 +9005,7 @@ mod tests {
         // reddens the day the conformant terminal hop lands — which is exactly
         // when somebody should be reading this comment.
         assert!(
-            c.tree().get(&delivery_path).is_none(),
+            c.tree().load(&delivery_path).await.unwrap().is_none(),
             "§4.2a as replaced: A's envelope names B as its `audience`, so C refuses it \
              `400 invalid_request` at §6.5's address gate and the raw-frame terminal hop \
              binds nothing at C. (It was `401 not_session_author`, which `0.8.3.27` \
@@ -8803,19 +9083,21 @@ mod tests {
 
         // Publish `target`'s TCP transport profile into `host`'s tree so host's
         // forwarder can dial it (the next-hop resolution NETWORK §10 performs).
-        fn publish_profile(
+        async fn publish_profile(
             host_shared: &Arc<PeerShared>,
             host_pid: &str,
             host: &Peer,
             target_pid: &str,
             target_port: u16,
         ) {
-            let hex = remote::resolve_peer_id_hex(
+            let hex = remote::load_peer_id_hex(
                 target_pid,
                 host_shared.content_store.as_ref(),
                 host_shared.location_index.as_ref(),
                 host_pid,
             )
+            .await
+            .unwrap()
             .expect("derive target peer-id hex");
             let profile = transport_profile::TcpProfileData::for_local_listener_no_clock(
                 target_pid,
@@ -8823,7 +9105,11 @@ mod tests {
             )
             .to_entity();
             let path = format!("/{}/system/peer/transport/{}/primary", host_pid, hex);
-            host.tree().put(&path, profile).unwrap();
+            host.tree()
+                .put_async(&path, profile)
+                .await
+                .map(|(h, _)| h)
+                .unwrap();
         }
 
         // D = destination, C + B = relays.
@@ -8833,8 +9119,8 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
         // B must reach C; C must reach D.
-        publish_profile(&b_shared, &b_pid, &b, &c_pid, c_port);
-        publish_profile(&c_shared, &c_pid, &c, &d_pid, d_port);
+        publish_profile(&b_shared, &b_pid, &b, &c_pid, c_port).await;
+        publish_profile(&c_shared, &c_pid, &c, &d_pid, d_port).await;
 
         // --- A: borrow a real connection grant from D, then build a fully-signed
         //     inner EXECUTE (tree:put on D) using it. Delivery goes via B→C.
@@ -8966,7 +9252,7 @@ mod tests {
         // `R-RELAY-TERM-1`. RELAY v1.6's relay-authored `system/inbox:receive`
         // plus `EXTENSION-INBOX` §3.2a carried admission is the owed build.
         assert!(
-            d.tree().get(&delivery_path).is_none(),
+            d.tree().load(&delivery_path).await.unwrap().is_none(),
             "§4.2a as replaced: C's terminal hop writes A's envelope onto C's session to \
              D, and the envelope's `audience` is not D — `400 invalid_request` at the \
              address gate. (It was `401 not_session_author`, retired at `0.8.3.27`.) The \
@@ -9614,7 +9900,12 @@ mod tests {
         // with `minted_capability` set. R6 §9.3: one
         // `system/peer/session/{grantee}` per remote.
         dial().await;
-        let session_after_one = server_shared.tree.get(&session_path).expect(
+        let session_after_one = server_shared
+            .tree
+            .load(&session_path)
+            .await
+            .unwrap()
+            .expect(
             "first dial must write the session entity at /{server}/system/peer/session/{client}",
         );
         let decoded_after_one = crate::session_entity::PeerSession::from_entity(&session_after_one)
@@ -9631,7 +9922,9 @@ mod tests {
         dial().await;
         let session_after_two = server_shared
             .tree
-            .get(&session_path)
+            .load(&session_path)
+            .await
+            .unwrap()
             .expect("redial must leave the session entity in place");
         let decoded_after_two = crate::session_entity::PeerSession::from_entity(&session_after_two)
             .expect("session entity still decodes");
@@ -9700,7 +9993,9 @@ mod tests {
 
         let session_entity = server_shared
             .tree
-            .get(&session_path)
+            .load(&session_path)
+            .await
+            .unwrap()
             .expect("R6: session entity MUST persist across client disconnect");
         let decoded = crate::session_entity::PeerSession::from_entity(&session_entity)
             .expect("session entity still decodes after disconnect");
@@ -9767,7 +10062,9 @@ mod tests {
         );
         let server_session = server_shared
             .tree
-            .get(&server_session_path)
+            .load(&server_session_path)
+            .await
+            .unwrap()
             .expect("server MUST have session entity for client after handshake");
         let server_decoded =
             crate::session_entity::PeerSession::from_entity(&server_session).unwrap();
@@ -9789,7 +10086,9 @@ mod tests {
         );
         let client_session = client_shared
             .tree
-            .get(&client_session_path)
+            .load(&client_session_path)
+            .await
+            .unwrap()
             .expect("client MUST have session entity for server after handshake");
         let client_decoded =
             crate::session_entity::PeerSession::from_entity(&client_session).unwrap();
@@ -10351,12 +10650,13 @@ mod tests {
         .unwrap();
         // -K §5.1: a root C signs and S presents back to C carries C's
         // issuance record; production mint sites write it, a hand mint must.
-        entity_handler::record_issuance(
+        entity_handler::record_issuance_async(
             client_shared.peer_id.as_str(),
             &deliver_params.deliver_token,
             client_shared.content_store.as_ref(),
-            client_shared.location_index.as_ref(),
+            client_shared.pipeline.as_ref(),
         )
+        .await
         .unwrap();
 
         let empty_params = entity_entity::Entity::new(
@@ -10926,12 +11226,13 @@ mod tests {
             .expect("the bundle carries the capability")
             .clone();
         // -K §5.1: a hand-minted root this peer signed needs its record.
-        entity_handler::record_issuance(
+        entity_handler::record_issuance_async(
             &local_pid,
             &cap_entity,
             shared.content_store.as_ref(),
-            shared.location_index.as_ref(),
+            shared.pipeline.as_ref(),
         )
+        .await
         .unwrap();
         let prefix = format!("/{local_pid}/k40/");
         let put = |path: &str, text: &str, rid: &str| {
@@ -11102,12 +11403,13 @@ mod tests {
             .expect("the bundle carries the capability")
             .clone();
         // -K §5.1: a hand-minted root this peer signed needs its record.
-        entity_handler::record_issuance(
+        entity_handler::record_issuance_async(
             &local_pid,
             &cap_entity,
             shared.content_store.as_ref(),
-            shared.location_index.as_ref(),
+            shared.pipeline.as_ref(),
         )
+        .await
         .unwrap();
 
         let prefix = format!("/{local_pid}/dur/");
@@ -12008,7 +12310,12 @@ mod tests {
             .location_index
             .get(&path)
             .expect("§4.1: the relay MUST publish its advertise at system/relay/advertise/{self}");
-        let entity = shared.content_store.get(&hash).expect("advertise entity");
+        let entity = shared
+            .content_store
+            .load(&hash)
+            .await
+            .unwrap()
+            .expect("advertise entity");
         let advertise = AdvertiseData::from_entity(&entity).expect("decodes as an advertise");
 
         assert_eq!(
@@ -12031,7 +12338,9 @@ mod tests {
         let sig = entity_types::SignatureData::from_entity(
             &shared
                 .content_store
-                .get(&sig_hash)
+                .load(&sig_hash)
+                .await
+                .unwrap()
                 .expect("signature entity"),
         )
         .expect("decodes as a signature");
@@ -12066,9 +12375,10 @@ mod tests {
             .location_index
             .get(&entity_relay::advertise_path(&pid, &pid))
             .expect("an advertise is published either way");
-        let advertise =
-            entity_relay::AdvertiseData::from_entity(&shared.content_store.get(&hash).unwrap())
-                .unwrap();
+        let advertise = entity_relay::AdvertiseData::from_entity(
+            &shared.content_store.load(&hash).await.unwrap().unwrap(),
+        )
+        .unwrap();
         assert_eq!(advertise.limits.max_retention_ms, None);
         assert_eq!(advertise.limits.max_storage_bytes, None);
     }
@@ -13175,7 +13485,7 @@ mod tests {
 
     /// Read the `system/peer/status` entity `holder` keeps for the peer
     /// whose identity hash is `remote_hash`, if any.
-    fn liveness_status_of(
+    async fn liveness_status_of(
         shared: &Arc<PeerShared>,
         remote_hash: &entity_hash::Hash,
     ) -> Option<crate::peer_status::PeerStatusData> {
@@ -13185,7 +13495,7 @@ mod tests {
             crate::peer_status::PeerStatusData::relative_path(remote_hash)
         );
         let h = shared.location_index.get(&path)?;
-        let e = shared.content_store.get(&h)?;
+        let e = shared.content_store.load(&h).await.unwrap()?;
         crate::peer_status::PeerStatusData::from_entity(&e).ok()
     }
 
@@ -13199,7 +13509,7 @@ mod tests {
         want: &str,
     ) -> crate::peer_status::PeerStatusData {
         for _ in 0..200 {
-            if let Some(d) = liveness_status_of(shared, remote_hash) {
+            if let Some(d) = liveness_status_of(shared, remote_hash).await {
                 if d.status == want {
                     return d;
                 }
@@ -13254,6 +13564,7 @@ mod tests {
 
         // Dialer side: written synchronously during connect_to.
         let d = liveness_status_of(&client_shared, &server_hash)
+            .await
             .expect("dialer has no status entity for server after connect");
         assert_eq!(d.status, crate::peer_status::PEER_STATUS_CONNECTED);
         assert_eq!(d.peer_id, server_pid);
@@ -13313,8 +13624,9 @@ mod tests {
             .connect_to(&format!("memory://{}", server_pid))
             .await
             .unwrap();
-        let baseline =
-            liveness_status_of(&client_shared, &server_hash).expect("connected baseline missing");
+        let baseline = liveness_status_of(&client_shared, &server_hash)
+            .await
+            .expect("connected baseline missing");
         assert_eq!(baseline.status, crate::peer_status::PEER_STATUS_CONNECTED);
         assert!(baseline.reason.is_none());
 
@@ -13347,6 +13659,7 @@ mod tests {
         // The surviving side flipped to suspect with the transport-error
         // reason, and the dead conn is evicted.
         let d = liveness_status_of(&client_shared, &server_hash)
+            .await
             .expect("client lost status entity for server after demotion");
         assert_eq!(d.status, crate::peer_status::PEER_STATUS_SUSPECT);
         assert_eq!(
@@ -13525,8 +13838,9 @@ mod tests {
             _home_format_guard,
         ) = a12_keepalive_pair(0x66, short).await;
 
-        let baseline =
-            liveness_status_of(&client_shared, &server_hash).expect("connected baseline missing");
+        let baseline = liveness_status_of(&client_shared, &server_hash)
+            .await
+            .expect("connected baseline missing");
         assert_eq!(baseline.status, crate::peer_status::PEER_STATUS_CONNECTED);
 
         // One successful exchange so the endpoint has recorded activity
@@ -13883,6 +14197,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(bound * 3)).await;
 
         let now = liveness_status_of(&server_shared, &dialer_hash)
+            .await
             .expect("the acceptor still holds a status entity for us");
         assert_eq!(
             now.status,
@@ -14014,6 +14329,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
 
         let now = liveness_status_of(&server_shared, &dialer_hash)
+            .await
             .expect("the acceptor still holds a view of this peer");
         assert_eq!(
             now.status,
@@ -14057,16 +14373,16 @@ mod tests {
             client_shared.peer_id.as_str(),
             connection_state::ConnectionData::relative_path(&server_hash)
         );
-        let read_conn = || {
-            client_shared
-                .location_index
-                .get(&conn_path)
-                .and_then(|h| client_shared.content_store.get(&h))
-                .and_then(|e| connection_state::ConnectionData::from_entity(&e).ok())
+        let read_conn = async || {
+            let h = client_shared.location_index.get(&conn_path)?;
+            let e = client_shared.content_store.load(&h).await.unwrap()?;
+            connection_state::ConnectionData::from_entity(&e).ok()
         };
 
         // Establish transition: active, with attachment diagnostics.
-        let active = read_conn().expect("establish must write system/connection (dialer side)");
+        let active = read_conn()
+            .await
+            .expect("establish must write system/connection (dialer side)");
         assert_eq!(active.status, connection_state::CONNECTION_STATUS_ACTIVE);
         assert_eq!(active.peer_id, server_pid);
         assert_eq!(active.transport, "memory");
@@ -14074,8 +14390,9 @@ mod tests {
         assert!(active.established_at > 0);
 
         // The status entity references the connection record (§3.13).
-        let status =
-            liveness_status_of(&client_shared, &server_hash).expect("connected baseline missing");
+        let status = liveness_status_of(&client_shared, &server_hash)
+            .await
+            .expect("connected baseline missing");
         assert_eq!(
             status.connection.as_deref(),
             Some(conn_path.as_str()),
@@ -14092,7 +14409,9 @@ mod tests {
             crate::peer_status::PEER_STATUS_DISCONNECTED,
         )
         .await;
-        let closed = read_conn().expect("closed record must remain readable");
+        let closed = read_conn()
+            .await
+            .expect("closed record must remain readable");
         assert_eq!(closed.status, connection_state::CONNECTION_STATUS_CLOSED);
         assert_eq!(closed.transport, "memory");
         assert_eq!(closed.established_at, active.established_at);
@@ -14124,8 +14443,9 @@ mod tests {
             _home_format_guard,
         ) = a12_keepalive_pair(0x68, short).await;
 
-        let baseline =
-            liveness_status_of(&client_shared, &server_hash).expect("connected baseline missing");
+        let baseline = liveness_status_of(&client_shared, &server_hash)
+            .await
+            .expect("connected baseline missing");
         assert_eq!(baseline.status, crate::peer_status::PEER_STATUS_CONNECTED);
         assert!(
             baseline.last_seen.is_none(),
@@ -14241,6 +14561,7 @@ mod tests {
         );
 
         let opened = liveness_status_of(&client_shared, &server_hash)
+            .await
             .expect("no status entity after the §A1 demotion");
         assert_eq!(opened.status, crate::peer_status::PEER_STATUS_SUSPECT);
         assert_eq!(
@@ -14408,8 +14729,9 @@ mod tests {
             .location_index
             .get(&path)
             .expect("§6.2: establish writes `connected`");
-        let baseline =
-            liveness_status_of(&client_shared, &server_hash).expect("connected baseline missing");
+        let baseline = liveness_status_of(&client_shared, &server_hash)
+            .await
+            .expect("connected baseline missing");
         assert_eq!(baseline.status, crate::peer_status::PEER_STATUS_CONNECTED);
 
         // ~12 keepalive intervals of a healthy, idle connection. Every one
@@ -14417,6 +14739,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
         let after = liveness_status_of(&client_shared, &server_hash)
+            .await
             .expect("status entity vanished on a healthy connection");
         assert_eq!(
             after.status,
@@ -14481,8 +14804,9 @@ mod tests {
             _home_format_guard,
         ) = a12_keepalive_pair(0x6e, short).await;
 
-        let baseline =
-            liveness_status_of(&client_shared, &server_hash).expect("connected baseline missing");
+        let baseline = liveness_status_of(&client_shared, &server_hash)
+            .await
+            .expect("connected baseline missing");
         assert_eq!(baseline.status, crate::peer_status::PEER_STATUS_CONNECTED);
 
         // The §A1 scope pin, reproduced: evict the binding and write NO
@@ -14496,6 +14820,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
         let after = liveness_status_of(&client_shared, &server_hash)
+            .await
             .expect("status entity vanished during the teardown");
         assert_eq!(
             after.status,
@@ -14694,7 +15019,7 @@ mod tests {
                 .location_index
                 .get(&path)
                 .unwrap_or_else(|| panic!("no continuation bound at {}", path));
-            let ent = client_shared.content_store.get(&h).unwrap();
+            let ent = client_shared.content_store.load(&h).await.unwrap().unwrap();
             assert_eq!(ent.entity_type, "system/continuation", "at {}", path);
             let cont: ciborium::Value = ciborium::from_reader(ent.data.as_slice()).unwrap();
             let cmap = cont.as_map().unwrap();
@@ -14872,7 +15197,7 @@ mod tests {
         // Wait for demotion off connected.
         let mut demoted = false;
         for _ in 0..400 {
-            if let Some(d) = liveness_status_of(&client_shared, &server_hash) {
+            if let Some(d) = liveness_status_of(&client_shared, &server_hash).await {
                 if d.status != "connected" {
                     demoted = true;
                     break;
@@ -14898,6 +15223,7 @@ mod tests {
         // §2.2 pacing derives from (rulings 7/8). A retry loop with no episode
         // on record is one that re-derives `attempt = 0` forever.
         let episode = liveness_status_of(&client_shared, &server_hash)
+            .await
             .and_then(|d| d.failing_since)
             .expect("the demotion must stamp the failure episode (§3.13 failing_since)");
 
@@ -14924,6 +15250,7 @@ mod tests {
         // peer that flaps once would then reconnect slowly forever. The
         // `connected` write clears it by omission; this is that, observed.
         let recovered = liveness_status_of(&client_shared, &server_hash)
+            .await
             .expect("status entity vanished after re-establish");
         assert_eq!(
             recovered.failing_since, None,
@@ -14934,18 +15261,21 @@ mod tests {
         );
 
         // The lifecycle subscriptions survived the outage (still two).
-        let subs = client_shared
+        let mut subs = 0;
+        for e in client_shared
             .location_index
             .list(&format!("/{}/system/subscription/", client_pid))
-            .into_iter()
-            .filter(|e| {
-                client_shared
-                    .content_store
-                    .get(&e.hash)
-                    .map(|ent| ent.entity_type == "system/subscription")
-                    .unwrap_or(false)
-            })
-            .count();
+        {
+            if client_shared
+                .content_store
+                .load(&e.hash)
+                .await
+                .unwrap()
+                .is_some_and(|ent| ent.entity_type == "system/subscription")
+            {
+                subs += 1;
+            }
+        }
         assert_eq!(
             subs, 2,
             "lifecycle subscriptions did not survive the outage"
@@ -15036,7 +15366,7 @@ mod tests {
         drop(server);
         let mut demoted = false;
         for _ in 0..400 {
-            if let Some(d) = liveness_status_of(&client_shared, &server_hash) {
+            if let Some(d) = liveness_status_of(&client_shared, &server_hash).await {
                 if d.status != "connected" {
                     demoted = true;
                     break;
@@ -15167,7 +15497,7 @@ mod tests {
         // The bound trips, and the terminal write lands.
         let mut exhausted = None;
         for _ in 0..400 {
-            if let Some(d) = liveness_status_of(&client_shared, &server_hash) {
+            if let Some(d) = liveness_status_of(&client_shared, &server_hash).await {
                 if d.reason.as_deref() == Some("retry-exhausted") {
                     exhausted = Some(d);
                     break;
@@ -15267,22 +15597,26 @@ mod tests {
                 path
             );
         }
-        let surviving_subs = client_shared
+        let mut surviving_subs = 0;
+        for e in client_shared
             .location_index
             .list(&format!("/{}/system/subscription/", client_pid))
-            .into_iter()
-            .filter(|e| {
-                client_shared
-                    .content_store
-                    .get(&e.hash)
-                    .map(|ent| ent.entity_type == "system/subscription")
-                    .unwrap_or(false)
-            })
-            .count();
+        {
+            if client_shared
+                .content_store
+                .load(&e.hash)
+                .await
+                .unwrap()
+                .is_some_and(|ent| ent.entity_type == "system/subscription")
+            {
+                surviving_subs += 1;
+            }
+        }
         assert_eq!(surviving_subs, 0, "lifecycle subscription survived release");
 
         // Terminal disconnected write on shutdown.
         let d = liveness_status_of(&client_shared, &server_hash)
+            .await
             .expect("status entity gone after release");
         assert_eq!(d.status, "disconnected");
 
@@ -15596,7 +15930,9 @@ mod tests {
         };
         let role_entity = role.to_entity().unwrap();
         peer.tree()
-            .put(&qp(&path_role_definition("admin", "operator")), role_entity)
+            .put_async(&qp(&path_role_definition("admin", "operator")), role_entity)
+            .await
+            .map(|(h, _)| h)
             .unwrap();
 
         let assignment_bare = path_role_assignment("admin", "alice", "operator");

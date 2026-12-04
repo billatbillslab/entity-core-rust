@@ -284,6 +284,17 @@ impl RootTrackerEngine {
         self.load_tracked_root(bare_prefix)
     }
 
+    /// [`Self::tracked_root`] through the index read that waits and fails:
+    /// `Err` is never *no root tracked*.
+    pub async fn tracked_root_async(
+        &self,
+        bare_prefix: &str,
+    ) -> Result<Option<Hash>, entity_store::StoreError> {
+        self.location_index
+            .lookup(&self.qualified_root_path(bare_prefix))
+            .await
+    }
+
     // step 5 deletes: the synchronous form, for the synchronous write road and
     // the synchronous `pub fn tracked_root` (`PeerBuilder::build`).
     #[allow(clippy::disallowed_methods)]
@@ -928,7 +939,8 @@ fn decode_tracking_config(entity: &Entity) -> Option<TrackingConfig> {
 
 #[cfg(test)]
 mod tests {
-    // Rows build fixtures with the synchronous writes until step 5 deletes them
+    // Rows build fixtures with the index's synchronous storage primitives
+    // (`set`, `get`, `remove`), which step 5 keeps.
     #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_store::LocationIndex;
@@ -997,8 +1009,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn self_guard_skips_root_paths() {
+    #[tokio::test]
+    async fn self_guard_skips_root_paths() {
         let (cs, li, engine) = setup();
         // Install a config for prefix "project/".
         let cfg = make_tracking_config_entity("project/", true);
@@ -1008,7 +1020,7 @@ mod tests {
             &format!("/{}/system/tree/tracking-config/project", peer_id()),
             cfg,
         );
-        engine.bootstrap();
+        engine.bootstrap_async().await.unwrap();
 
         // Simulate an event at a root path — should be ignored entirely.
         let bogus = Hash::compute("t", b"bogus");
@@ -1019,17 +1031,17 @@ mod tests {
             None,
         );
         // Should not panic or overwrite the root.
-        let _ = engine.on_tree_change(&event, &mut ctx);
+        let _ = engine.on_tree_change_async(&event, &mut ctx).await;
 
         // The existing tracked root (from bootstrap) must still decode.
-        let tracked = engine.load_tracked_root("project/");
+        let tracked = engine.tracked_root_async("project/").await.unwrap();
         assert!(tracked.is_some());
         // And it must differ from the bogus hash we tried to inject.
         assert_ne!(tracked.unwrap(), bogus);
     }
 
-    #[test]
-    fn tracks_put_updates_root() {
+    #[tokio::test]
+    async fn tracks_put_updates_root() {
         let (cs, li, engine) = setup();
         let cfg = make_tracking_config_entity("project/", true);
         put_at(
@@ -1038,27 +1050,33 @@ mod tests {
             &format!("/{}/system/tree/tracking-config/project", peer_id()),
             cfg,
         );
-        engine.bootstrap();
+        engine.bootstrap_async().await.unwrap();
 
         let hash_a = cs.put(make_entity("t", "a")).unwrap();
         li.set(&format!("/{}/project/src/a.rs", peer_id()), hash_a);
         let mut ctx = ExecutionContext::default();
-        let _ = engine.on_tree_change(
-            &synthetic_event(
-                &format!("/{}/project/src/a.rs", peer_id()),
-                Some(hash_a),
-                None,
-            ),
-            &mut ctx,
-        );
+        let _ = engine
+            .on_tree_change_async(
+                &synthetic_event(
+                    &format!("/{}/project/src/a.rs", peer_id()),
+                    Some(hash_a),
+                    None,
+                ),
+                &mut ctx,
+            )
+            .await;
 
-        let root = engine.load_tracked_root("project/").unwrap();
+        let root = engine
+            .tracked_root_async("project/")
+            .await
+            .unwrap()
+            .unwrap();
         let bindings = trie::collect_all_bindings(cs.as_ref(), root, "");
         assert_eq!(bindings.get("src/a.rs"), Some(&hash_a));
     }
 
-    #[test]
-    fn tracks_remove_updates_root() {
+    #[tokio::test]
+    async fn tracks_remove_updates_root() {
         let (cs, li, engine) = setup();
         let cfg = make_tracking_config_entity("project/", true);
         put_at(
@@ -1070,33 +1088,43 @@ mod tests {
 
         let hash_a = cs.put(make_entity("t", "a")).unwrap();
         li.set(&format!("/{}/project/src/a.rs", peer_id()), hash_a);
-        engine.bootstrap();
+        engine.bootstrap_async().await.unwrap();
 
         // Now remove the binding and emit a Deleted event.
         li.remove(&format!("/{}/project/src/a.rs", peer_id()));
         let mut ctx = ExecutionContext::default();
-        let _ = engine.on_tree_change(
-            &synthetic_event(
-                &format!("/{}/project/src/a.rs", peer_id()),
-                None,
-                Some(hash_a),
-            ),
-            &mut ctx,
-        );
+        let _ = engine
+            .on_tree_change_async(
+                &synthetic_event(
+                    &format!("/{}/project/src/a.rs", peer_id()),
+                    None,
+                    Some(hash_a),
+                ),
+                &mut ctx,
+            )
+            .await;
 
-        let root = engine.load_tracked_root("project/").unwrap();
+        let root = engine
+            .tracked_root_async("project/")
+            .await
+            .unwrap()
+            .unwrap();
         let bindings = trie::collect_all_bindings(cs.as_ref(), root, "");
         assert!(bindings.is_empty());
     }
 
-    #[test]
-    fn config_disable_removes_tracked_root() {
+    #[tokio::test]
+    async fn config_disable_removes_tracked_root() {
         let (cs, li, engine) = setup();
         let enabled = make_tracking_config_entity("project/", true);
         let cfg_path = format!("/{}/system/tree/tracking-config/project", peer_id());
         put_at(cs.as_ref(), li.as_ref(), &cfg_path, enabled.clone());
-        engine.bootstrap();
-        assert!(engine.load_tracked_root("project/").is_some());
+        engine.bootstrap_async().await.unwrap();
+        assert!(engine
+            .tracked_root_async("project/")
+            .await
+            .unwrap()
+            .is_some());
 
         // Replace with disabled config.
         let disabled = make_tracking_config_entity("project/", false);
@@ -1104,11 +1132,17 @@ mod tests {
         let new_hash = cs.put(disabled).unwrap();
         li.set(&cfg_path, new_hash);
         let mut ctx = ExecutionContext::default();
-        let _ = engine.on_tree_change(
-            &synthetic_event(&cfg_path, Some(new_hash), Some(old_hash)),
-            &mut ctx,
-        );
-        assert!(engine.load_tracked_root("project/").is_none());
+        let _ = engine
+            .on_tree_change_async(
+                &synthetic_event(&cfg_path, Some(new_hash), Some(old_hash)),
+                &mut ctx,
+            )
+            .await;
+        assert!(engine
+            .tracked_root_async("project/")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     /// EXTENSION-TREE §3.4.1 path substitution as H-5 rule 3 restates it
@@ -1154,8 +1188,8 @@ mod tests {
     /// reading — `"/"` as the local subtree, peer-stripped keys — which made the
     /// exclude subject under `"/"` disagree with the spec's (`{local}/system/…`).
     /// The local-subtree shape is spelled `/{local}/` and keeps stripped keys.
-    #[test]
-    fn universal_prefix_tracks_the_whole_peer_subtree() {
+    #[tokio::test]
+    async fn universal_prefix_tracks_the_whole_peer_subtree() {
         let (cs, li, engine) = setup();
         let me = peer_id();
         let cfg = make_tracking_config_entity("/", true);
@@ -1169,7 +1203,7 @@ mod tests {
             &format!("/{me}/{local_rel}"),
             local,
         );
-        engine.bootstrap();
+        engine.bootstrap_async().await.unwrap();
 
         let mut ctx = ExecutionContext::default();
         let mut universal = BTreeMap::new();
@@ -1188,7 +1222,9 @@ mod tests {
         {
             let hash = cs.put(make_entity("t", &format!("e{}", i))).unwrap();
             li.set(abs, hash);
-            let _ = engine.on_tree_change(&synthetic_event(abs, Some(hash), None), &mut ctx);
+            let _ = engine
+                .on_tree_change_async(&synthetic_event(abs, Some(hash), None), &mut ctx)
+                .await;
             universal.insert(abs.trim_start_matches('/').to_string(), hash);
             if let Some(rel) = abs.strip_prefix(&format!("/{me}/")) {
                 subtree.insert(rel.to_string(), hash);
@@ -1196,11 +1232,15 @@ mod tests {
         }
 
         let tracked = engine
-            .tracked_root("/")
+            .tracked_root_async("/")
+            .await
+            .unwrap()
             .expect("universal prefix must maintain a root");
         assert_eq!(tracked, trie::build_trie(cs.as_ref(), &universal).unwrap());
         let local_root = engine
-            .tracked_root(&format!("/{me}/"))
+            .tracked_root_async(&format!("/{me}/"))
+            .await
+            .unwrap()
             .expect("the local subtree maintains its own root");
         assert_eq!(local_root, trie::build_trie(cs.as_ref(), &subtree).unwrap());
     }
@@ -1209,8 +1249,8 @@ mod tests {
     /// `/{peer}/system/tree/root` — no trailing `/`, so the prefix half of the
     /// self-guard does not cover it. Left unguarded, writing the root re-enters
     /// the tracker and folds the root hash into the trie that produced it.
-    #[test]
-    fn self_guard_covers_the_unsuffixed_universal_root_path() {
+    #[tokio::test]
+    async fn self_guard_covers_the_unsuffixed_universal_root_path() {
         let (cs, li, engine) = setup();
         let cfg = make_tracking_config_entity("/", true);
         put_at(
@@ -1219,16 +1259,18 @@ mod tests {
             &format!("/{}/system/tree/tracking-config/universal", peer_id()),
             cfg,
         );
-        engine.bootstrap();
-        let before = engine.tracked_root("/").unwrap();
+        engine.bootstrap_async().await.unwrap();
+        let before = engine.tracked_root_async("/").await.unwrap().unwrap();
 
         let bogus = Hash::compute("t", b"bogus");
         let mut ctx = ExecutionContext::default();
         let root_path = format!("/{}/system/tree/root", peer_id());
-        let _ = engine.on_tree_change(&synthetic_event(&root_path, Some(bogus), None), &mut ctx);
+        let _ = engine
+            .on_tree_change_async(&synthetic_event(&root_path, Some(bogus), None), &mut ctx)
+            .await;
 
         assert_eq!(
-            engine.tracked_root("/").unwrap(),
+            engine.tracked_root_async("/").await.unwrap().unwrap(),
             before,
             "a write at the universal root path must not advance the root"
         );
@@ -1238,8 +1280,8 @@ mod tests {
     /// This is what stops the published-root publisher (whose manifest and
     /// signature both land under `system/`) from re-triggering itself, and the
     /// tracker→history→tracker cycle that runs with no publisher at all.
-    #[test]
-    fn feedback_loop_handler_writes_do_not_move_the_root() {
+    #[tokio::test]
+    async fn feedback_loop_handler_writes_do_not_move_the_root() {
         let (cs, li, engine) = setup();
         let cfg = make_tracking_config_entity("/", true);
         put_at(
@@ -1248,8 +1290,8 @@ mod tests {
             &format!("/{}/system/tree/tracking-config/universal", peer_id()),
             cfg,
         );
-        engine.bootstrap();
-        let before = engine.tracked_root("/").unwrap();
+        engine.bootstrap_async().await.unwrap();
+        let before = engine.tracked_root_async("/").await.unwrap().unwrap();
 
         for pattern in [PUBLISHED_ROOT_HANDLER_PATTERN, "system/history"] {
             let hash = cs.put(make_entity("t", pattern)).unwrap();
@@ -1261,9 +1303,9 @@ mod tests {
                 ..Default::default()
             });
             let mut ctx = ExecutionContext::default();
-            let _ = engine.on_tree_change(&event, &mut ctx);
+            let _ = engine.on_tree_change_async(&event, &mut ctx).await;
             assert_eq!(
-                engine.tracked_root("/").unwrap(),
+                engine.tracked_root_async("/").await.unwrap().unwrap(),
                 before,
                 "{pattern} write must not advance the tracked root"
             );
@@ -1275,12 +1317,17 @@ mod tests {
         let abs = format!("/{}/system/peer/published-root", peer_id());
         li.set(&abs, hash);
         let mut ctx = ExecutionContext::default();
-        let _ = engine.on_tree_change(&synthetic_event(&abs, Some(hash), None), &mut ctx);
-        assert_ne!(engine.tracked_root("/").unwrap(), before);
+        let _ = engine
+            .on_tree_change_async(&synthetic_event(&abs, Some(hash), None), &mut ctx)
+            .await;
+        assert_ne!(
+            engine.tracked_root_async("/").await.unwrap().unwrap(),
+            before
+        );
     }
 
-    #[test]
-    fn incremental_root_matches_full_rebuild() {
+    #[tokio::test]
+    async fn incremental_root_matches_full_rebuild() {
         let (cs, li, engine) = setup();
         let cfg = make_tracking_config_entity("project/", true);
         put_at(
@@ -1289,7 +1336,7 @@ mod tests {
             &format!("/{}/system/tree/tracking-config/project", peer_id()),
             cfg,
         );
-        engine.bootstrap();
+        engine.bootstrap_async().await.unwrap();
 
         let paths = [
             "src/main.rs",
@@ -1306,7 +1353,9 @@ mod tests {
             let hash = cs.put(entity).unwrap();
             let abs = format!("/{}/project/{}", peer_id(), rel);
             li.set(&abs, hash);
-            let _ = engine.on_tree_change(&synthetic_event(&abs, Some(hash), None), &mut ctx);
+            let _ = engine
+                .on_tree_change_async(&synthetic_event(&abs, Some(hash), None), &mut ctx)
+                .await;
             expected.insert(rel.to_string(), hash);
         }
 
@@ -1314,20 +1363,28 @@ mod tests {
         let abs_main = format!("/{}/project/src/main.rs", peer_id());
         let prev_main = li.get(&abs_main).unwrap();
         li.remove(&abs_main);
-        let _ = engine.on_tree_change(&synthetic_event(&abs_main, None, Some(prev_main)), &mut ctx);
+        let _ = engine
+            .on_tree_change_async(&synthetic_event(&abs_main, None, Some(prev_main)), &mut ctx)
+            .await;
         expected.remove("src/main.rs");
 
         let extra_entity = make_entity("t", "new");
         let extra_hash = cs.put(extra_entity).unwrap();
         let abs_extra = format!("/{}/project/src/extra.rs", peer_id());
         li.set(&abs_extra, extra_hash);
-        let _ = engine.on_tree_change(
-            &synthetic_event(&abs_extra, Some(extra_hash), None),
-            &mut ctx,
-        );
+        let _ = engine
+            .on_tree_change_async(
+                &synthetic_event(&abs_extra, Some(extra_hash), None),
+                &mut ctx,
+            )
+            .await;
         expected.insert("src/extra.rs".to_string(), extra_hash);
 
-        let tracked = engine.load_tracked_root("project/").unwrap();
+        let tracked = engine
+            .tracked_root_async("project/")
+            .await
+            .unwrap()
+            .unwrap();
         let from_build = trie::build_trie(cs.as_ref(), &expected).unwrap();
         assert_eq!(tracked, from_build);
     }
@@ -1421,17 +1478,17 @@ mod tests {
     /// EXTENSION-TREE §3.4 — the tracked root MUST reflect every write under the
     /// prefix, including two that land concurrently.
     ///
-    /// `apply_event` is a read-`trie_put`-store cycle and sync hooks run under no
-    /// cross-thread lock (`NotifyingLocationIndex::set_impl` dispatches with
+    /// `apply_event_async` is a read-`trie_put`-store cycle and the consumers
+    /// run under no cross-thread lock (`NotifyingLocationIndex` dispatches with
     /// nothing held), so with a plain `set` the second store clobbers the first
     /// and the live index keeps a path the tracked root has lost — permanently,
     /// since nothing re-derives the root from the index afterwards.
     ///
-    /// **Mutation:** replace the CAS in `apply_event` with
-    /// `self.store_tracked_root(bare_prefix, new_root, ctx)` and this goes RED
-    /// with `racer.md` missing from the tracked root.
-    #[test]
-    fn concurrent_root_update_does_not_clobber_the_racing_write() {
+    /// **Mutation:** replace the CAS in `apply_event_async` with
+    /// `self.store_tracked_root_async(bare_prefix, new_root, ctx)` and this goes
+    /// RED with `racer.md` missing from the tracked root.
+    #[tokio::test]
+    async fn concurrent_root_update_does_not_clobber_the_racing_write() {
         let cs: Arc<MemoryContentStore> = Arc::new(MemoryContentStore::new());
         let raw: Arc<MemoryLocationIndex> = Arc::new(MemoryLocationIndex::new());
         let root_path = root_storage_path("project/", &peer_id());
@@ -1449,7 +1506,7 @@ mod tests {
             &format!("/{}/system/tree/tracking-config/project", peer_id()),
             cfg,
         );
-        engine.bootstrap();
+        engine.bootstrap_async().await.unwrap();
 
         // The racing writer: lands `racer.md` in the live index and advances the
         // tracked root to include it, in the window between our read and write.
@@ -1477,10 +1534,14 @@ mod tests {
         li.inner.set(&ours_path, ours_hash);
         let mut ctx = ExecutionContext::default();
         let event = synthetic_event(&ours_path, Some(ours_hash), None);
-        engine.on_tree_change(&event, &mut ctx).unwrap();
+        engine.on_tree_change_async(&event, &mut ctx).await.unwrap();
 
         // Both paths are in the live index; both MUST be in the tracked root.
-        let tracked = engine.load_tracked_root("project/").expect("tracked root");
+        let tracked = engine
+            .tracked_root_async("project/")
+            .await
+            .unwrap()
+            .expect("tracked root");
         let bindings = trie::collect_all_bindings(cs.as_ref(), tracked, "");
         assert_eq!(
             bindings.get("ours.md"),
@@ -1498,8 +1559,8 @@ mod tests {
     /// The control for the test above: with no racing writer, the ordinary
     /// single-write path still lands. Fails if the CAS loop is wired so that a
     /// first-ever root (the `compare_and_create` arm) never stores.
-    #[test]
-    fn uncontended_root_update_still_lands() {
+    #[tokio::test]
+    async fn uncontended_root_update_still_lands() {
         let (cs, li, engine) = setup();
         let cfg = make_tracking_config_entity("project/", true);
         put_at(
@@ -1508,17 +1569,22 @@ mod tests {
             &format!("/{}/system/tree/tracking-config/project", peer_id()),
             cfg,
         );
-        engine.bootstrap();
+        engine.bootstrap_async().await.unwrap();
 
         let h = cs.put(make_entity("test/doc", "solo")).unwrap();
         let p = format!("/{}/project/solo.md", peer_id());
         li.set(&p, h);
         let mut ctx = ExecutionContext::default();
         engine
-            .on_tree_change(&synthetic_event(&p, Some(h), None), &mut ctx)
+            .on_tree_change_async(&synthetic_event(&p, Some(h), None), &mut ctx)
+            .await
             .unwrap();
 
-        let tracked = engine.load_tracked_root("project/").expect("tracked root");
+        let tracked = engine
+            .tracked_root_async("project/")
+            .await
+            .unwrap()
+            .expect("tracked root");
         assert_eq!(
             trie::collect_all_bindings(cs.as_ref(), tracked, "").get("solo.md"),
             Some(&h)
@@ -1600,7 +1666,11 @@ mod tests {
             .await;
             assert!(cascade.is_complete(), "control: a readable root advances");
         }
-        let root = engine.tracked_root("docs/").expect("control: tracked");
+        let root = engine
+            .tracked_root_async("docs/")
+            .await
+            .unwrap()
+            .expect("control: tracked");
         assert_eq!(
             trie::collect_all_bindings(cs.as_ref(), root, "").len(),
             2,
@@ -1616,7 +1686,7 @@ mod tests {
             "an unreadable root node was read as the empty trie"
         );
         assert_eq!(
-            engine.tracked_root("docs/"),
+            engine.tracked_root_async("docs/").await.unwrap(),
             Some(root),
             "the root moved over a node nobody could read"
         );
@@ -1639,7 +1709,11 @@ mod tests {
         )
         .await;
         write(cs.as_ref(), &li, &p("docs/a"), make_entity("t", "a")).await;
-        let root = engine.tracked_root("docs/").expect("control: tracked");
+        let root = engine
+            .tracked_root_async("docs/")
+            .await
+            .unwrap()
+            .expect("control: tracked");
 
         // The same config, re-bound under another hash, its body unreadable.
         let first = make_tracking_config_entity("docs/", true);
@@ -1658,7 +1732,7 @@ mod tests {
             "an unreadable config was read as no config"
         );
         assert_eq!(
-            engine.tracked_root("docs/"),
+            engine.tracked_root_async("docs/").await.unwrap(),
             Some(root),
             "an unreadable config cleared the tracked root"
         );
@@ -1679,7 +1753,7 @@ mod tests {
             .await
             .expect("control: a readable config boots");
         assert!(
-            fresh.tracked_root("docs/").is_some(),
+            fresh.tracked_root_async("docs/").await.unwrap().is_some(),
             "control: and is tracked"
         );
 

@@ -1,6 +1,7 @@
 //! EXTENSION-REGISTRY v1.0 unit + integration tests.
 
-// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+// Rows plant and read fixtures through the index's synchronous primitives
+// (`LocationIndex::{get, set, list, ...}`), which step 5 keeps.
 #![allow(clippy::disallowed_methods)]
 
 use std::sync::Arc;
@@ -305,8 +306,13 @@ async fn local_name_supersede_on_rebind() {
         Some("z6MkSecond")
     );
     let head_hash = result_field(&res, "binding").unwrap().as_bytes().unwrap();
-    let head =
-        BindingData::from_entity(&cs.get(&Hash::from_bytes(head_hash).unwrap()).unwrap()).unwrap();
+    let head = BindingData::from_entity(
+        &cs.load(&Hash::from_bytes(head_hash).unwrap())
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(head.supersedes.unwrap().to_bytes().to_vec(), first_hash);
 }
 
@@ -804,12 +810,13 @@ async fn resolution_log_skips_fallback_reresolve() {
     assert_eq!(li.list(&crate::resolution_log_prefix(PEER)).len(), 0);
 }
 
-#[test]
-fn resolution_log_ring_eviction() {
+#[tokio::test]
+async fn resolution_log_ring_eviction() {
     let (cs, li) = stores();
     let log = ResolutionLog::new(cs.clone(), li.clone(), PEER.into(), 3);
     for i in 0..5 {
-        log.record(&format!("n{}", i), "not_found", None, None, None, false);
+        log.record_async(&format!("n{}", i), "not_found", None, None, None, false)
+            .await;
     }
     // capacity 3 → only seq 2,3,4 pointers remain.
     let entries = li.list(&crate::resolution_log_prefix(PEER));
@@ -2182,7 +2189,11 @@ async fn register_manual_queues_pending_review() {
     // The resolvability half — the reason §6a.9.3 exists. Before the schema
     // landed, a handle naming nothing fetchable was indistinguishable from a
     // conformant one, so this is the assertion that has teeth.
-    let body = cs.get(&pending_hash).expect("pending_hash resolves");
+    let body = cs
+        .load(&pending_hash)
+        .await
+        .unwrap()
+        .expect("pending_hash resolves");
     let pb = PendingBindingData::from_entity(&body).expect("a pending-binding");
     assert_eq!(pb.status, "pending_review");
     assert_eq!(pb.name, "billslab.com");
@@ -2334,11 +2345,11 @@ async fn approve_issues_the_binding_and_leaves_an_approved_head() {
         ))
         .expect("pointer still resolves");
     assert_ne!(head, ph, "a decision writes a new body, replace-whole");
-    let decided = PendingBindingData::from_entity(&cs.get(&head).unwrap()).unwrap();
+    let decided = PendingBindingData::from_entity(&cs.load(&head).await.unwrap().unwrap()).unwrap();
     assert_eq!(decided.status, "approved");
     assert_eq!(decided.binding_hash, Some(binding_hash));
     // The queued body stays auditable at its own content-addressed path.
-    assert!(cs.get(&ph).is_some());
+    assert!(cs.load(&ph).await.unwrap().is_some());
 }
 
 // deny leaves a `denied` head AND publishes nothing — the negative half, which
@@ -2375,7 +2386,7 @@ async fn deny_leaves_a_denied_head_and_publishes_nothing() {
             "billslab.com",
         ))
         .expect("a denied request keeps a reachable head");
-    let decided = PendingBindingData::from_entity(&cs.get(&head).unwrap()).unwrap();
+    let decided = PendingBindingData::from_entity(&cs.load(&head).await.unwrap().unwrap()).unwrap();
     assert_eq!(decided.status, "denied");
     assert_eq!(decided.reason.as_deref(), Some("not entitled"));
     assert!(decided.binding_hash.is_none());
@@ -2454,7 +2465,7 @@ async fn a_superseded_head_is_not_decidable() {
     // Fixture teeth: the superseded body is still there, so the refusal below
     // is about decidability and not about a missing entity.
     assert!(
-        cs.get(&first).is_some(),
+        cs.load(&first).await.unwrap().is_some(),
         "supersession must move only the pointer"
     );
 
@@ -2560,15 +2571,19 @@ async fn retention_collects_decided_heads_and_never_live_ones() {
     );
     // …but its BODY stays content-addressed and auditable.
     assert!(
-        cs.get(&decided).is_some(),
+        cs.load(&decided).await.unwrap().is_some(),
         "retention removes the pointer, never the body"
     );
     // And the live queue is untouched, however old it gets.
-    assert!(cs.get(&live).is_some());
-    let live_heads: Vec<_> = li
-        .list(&crate::pending_by_request_prefix(&rid))
+    assert!(cs.load(&live).await.unwrap().is_some());
+    let mut live_bodies = Vec::new();
+    for e in li.list(&crate::pending_by_request_prefix(&rid)) {
+        if let Some(ent) = cs.load(&e.hash).await.unwrap() {
+            live_bodies.push(ent);
+        }
+    }
+    let live_heads: Vec<_> = live_bodies
         .into_iter()
-        .filter_map(|e| cs.get(&e.hash))
         .filter_map(|ent| PendingBindingData::from_entity(&ent).ok())
         .filter(|p| p.status == "pending_review")
         .collect();
@@ -2780,7 +2795,7 @@ async fn register_then_renew_supersedes() {
     // The by-name pointer + resolve now follow the successor.
     let resolved = resolve_now(&cs, &li, &pi_entry(&rid, None), "billslab.com").unwrap();
     assert_eq!(resolved.binding, Some(new));
-    let body = cs.get(&new).unwrap();
+    let body = cs.load(&new).await.unwrap().unwrap();
     let binding = BindingData::from_entity(&body).unwrap();
     assert_eq!(binding.supersedes, Some(old));
     assert_eq!(binding.ttl, Some(172_800_000));
@@ -3498,7 +3513,7 @@ async fn set_issuer_policy_arms_a_registry_that_then_issues() {
         .unwrap();
     assert_eq!(out.status, 200, "wire-armed registry must issue");
     let bound = binding_hash_of(&out);
-    let binding = BindingData::from_entity(&cs.get(&bound).unwrap()).unwrap();
+    let binding = BindingData::from_entity(&cs.load(&bound).await.unwrap().unwrap()).unwrap();
     assert_eq!(binding.target_peer_id, owner.peer_id().as_str());
 }
 
@@ -3566,8 +3581,8 @@ async fn set_issuer_policy_rejects_a_foreign_entity_type() {
 // ---------------------------------------------------------------------------
 
 /// Read the `ttl` off an issued binding body.
-fn binding_ttl(cs: &Arc<dyn ContentStore>, h: Hash) -> Option<u64> {
-    BindingData::from_entity(&cs.get(&h).expect("binding stored"))
+async fn binding_ttl(cs: &Arc<dyn ContentStore>, h: Hash) -> Option<u64> {
+    BindingData::from_entity(&cs.load(&h).await.unwrap().expect("binding stored"))
         .unwrap()
         .ttl
 }
@@ -3683,7 +3698,7 @@ async fn reg_ttl_clamp_1() {
     assert_eq!(r.status, 200, "above the ceiling is CLAMPED, not refused");
     let registered = binding_hash_of(&r);
     assert_eq!(
-        binding_ttl(&cs, registered),
+        binding_ttl(&cs, registered).await,
         Some(CEILING),
         "the issued binding carries exactly max_ttl"
     );
@@ -3709,7 +3724,7 @@ async fn reg_ttl_clamp_1() {
     let r = handler.handle(&renew).await.unwrap();
     assert_eq!(r.status, 200);
     assert_eq!(
-        binding_ttl(&cs, binding_hash_of(&r)),
+        binding_ttl(&cs, binding_hash_of(&r)).await,
         Some(CEILING),
         "renew clamps to the same ceiling"
     );
@@ -3722,7 +3737,7 @@ async fn reg_ttl_clamp_1() {
         .handle(&register_ctx(req.to_entity().unwrap(), &owner))
         .await
         .unwrap();
-    assert_eq!(binding_ttl(&cs, binding_hash_of(&r)), Some(1_000));
+    assert_eq!(binding_ttl(&cs, binding_hash_of(&r)).await, Some(1_000));
 }
 
 /// Arm a curated registry that has issued one binding, and return
@@ -3818,7 +3833,7 @@ async fn reg_renew_ttl_cascade_1() {
             .unwrap();
         assert_eq!(r.status, 200);
         assert_eq!(
-            binding_ttl(&cs, binding_hash_of(&r)),
+            binding_ttl(&cs, binding_hash_of(&r)).await,
             Some(1_800_000),
             "step 1"
         );
@@ -3847,7 +3862,7 @@ async fn reg_renew_ttl_cascade_1() {
             .unwrap();
         assert_eq!(r.status, 200, "MUST NOT refuse for a missing ttl");
         assert_eq!(
-            binding_ttl(&cs, binding_hash_of(&r)),
+            binding_ttl(&cs, binding_hash_of(&r)).await,
             Some(PREDECESSOR_TTL),
             "step 3 — recovered from the registry's own prior signed act, not invented"
         );
@@ -3877,7 +3892,7 @@ async fn reg_renew_ttl_cascade_1() {
             .unwrap();
         assert_eq!(r.status, 200);
         assert_eq!(
-            binding_ttl(&cs, binding_hash_of(&r)),
+            binding_ttl(&cs, binding_hash_of(&r)).await,
             Some(600_000),
             "step 2 outranks step 3 — current operator intent over history"
         );
@@ -3922,7 +3937,7 @@ async fn reg_renew_ttl_nullpred_1() {
         .get(&crate::by_name_pointer_path(&rid, "billslab.com"))
         .expect("binding bound by name");
     assert_eq!(
-        binding_ttl(&cs, seed),
+        binding_ttl(&cs, seed).await,
         None,
         "the predecessor really is null-ttl"
     );
@@ -4042,7 +4057,7 @@ async fn reg_ttl_resolver_ceiling_1() {
     assert_eq!(clamped.ttl, Some(3_600_000), "(a) effective lifetime");
     assert_eq!(clamped.binding, unclamped.binding, "(a) hash unchanged");
     assert_eq!(
-        binding_ttl(&cs, clamped.binding.unwrap()),
+        binding_ttl(&cs, clamped.binding.unwrap()).await,
         Some(issued),
         "(a) the stored body still carries the ISSUED value"
     );
@@ -4117,8 +4132,8 @@ async fn reg_ttl_resolver_ceiling_1() {
 /// address would move and every signature over it would stop verifying.
 /// **That is the property that would rot silently** — asserting the clamped
 /// number alone would not catch it.
-#[test]
-fn resolver_ceiling_does_not_move_the_binding_hash() {
+#[tokio::test]
+async fn resolver_ceiling_does_not_move_the_binding_hash() {
     let (cs, li) = stores();
     let registry_kp = Keypair::generate();
     let rid = registry_kp.peer_id().as_str().to_string();
@@ -4155,7 +4170,7 @@ fn resolver_ceiling_does_not_move_the_binding_hash() {
         "the binding is byte-identical clamped and unclamped — a use bound, not a re-issue"
     );
     assert_eq!(
-        binding_ttl(&cs, clamped.binding.unwrap()),
+        binding_ttl(&cs, clamped.binding.unwrap()).await,
         Some(86_400_000),
         "and the stored body still carries the ISSUED value"
     );
@@ -4255,7 +4270,7 @@ async fn approve_request_applies_the_ceiling_live_not_as_queued() {
         .unwrap();
     assert_eq!(approved.status, 200);
     assert_eq!(
-        binding_ttl(&cs, binding_hash_of(&approved)),
+        binding_ttl(&cs, binding_hash_of(&approved)).await,
         Some(1_800_000),
         "approve signs under the ceiling the operator set, not the one at queue time"
     );
@@ -5992,7 +6007,7 @@ impl crate::peer_issued::RegistryTreeReader for TreeOf {
         self.li.get(absolute_path)
     }
     async fn read_content(&self, _endpoint: &str, hash: &Hash) -> Option<Entity> {
-        self.cs.get(hash)
+        self.cs.load(hash).await.unwrap()
     }
 }
 

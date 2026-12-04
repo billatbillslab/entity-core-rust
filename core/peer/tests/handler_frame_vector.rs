@@ -222,12 +222,13 @@ async fn drive(row: Row) -> Result<Vec<String>, u32> {
     let cap_sig = sign(&server_kp, server_identity, cap_entity.content_hash);
     // -K §5.1: a root the server signs carries the server's issuance record,
     // as its production mint sites write it.
-    entity_handler::record_issuance(
+    entity_handler::record_issuance_async(
         &server_pid,
         &cap_entity,
         shared.content_store.as_ref(),
-        shared.location_index.as_ref(),
+        shared.pipeline.as_ref(),
     )
+    .await
     .unwrap();
 
     let mut extra = std::collections::HashMap::new();

@@ -1,7 +1,8 @@
 //! EXTENSION-RELAY v1.0 unit tests — entity codecs (§3, §4) + handler behavior
 //! (Mode S put/poll/cursor/errors, Mode F ttl/no_route/fallback).
 
-// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+// Rows plant and read fixtures through the index's synchronous primitives
+// (`LocationIndex::{get, set, list, ...}`), which step 5 keeps.
 #![allow(clippy::disallowed_methods)]
 
 use std::collections::HashMap;
@@ -260,7 +261,7 @@ async fn put_then_poll_returns_entry() {
     };
     // The opaque inner envelope was stored verbatim and is fetchable by hash.
     assert!(
-        cs.get(&inner.content_hash).is_some(),
+        cs.load(&inner.content_hash).await.unwrap().is_some(),
         "inner envelope must be stored"
     );
     // Relay receive-side fetch-surface ruling: the inner is ALSO
@@ -526,7 +527,7 @@ async fn forward_unreachable_falls_back_to_mode_s() {
         1
     );
     // The opaque inner envelope rode the fallback store and is fetchable.
-    assert!(cs.get(&inner.content_hash).is_some());
+    assert!(cs.load(&inner.content_hash).await.unwrap().is_some());
 }
 
 // ---------------------------------------------------------------------------
@@ -1781,9 +1782,14 @@ async fn the_fallback_honors_the_request_deadline_clamped_by_the_ceiling() {
             Value::Bytes(b) => Hash::from_bytes(b).unwrap(),
             _ => panic!("entry must be a hash"),
         };
-        StoreEntry::from_entity(&cs.get(&h).expect("store-entry is fetchable"))
-            .unwrap()
-            .expires_at
+        StoreEntry::from_entity(
+            &cs.load(&h)
+                .await
+                .unwrap()
+                .expect("store-entry is fetchable"),
+        )
+        .unwrap()
+        .expires_at
     }
 
     let run = |expires_at: Option<i64>, ceiling: u64| async move {
@@ -1970,7 +1976,7 @@ async fn relay_hop_refused_is_403_and_stores_nothing() {
          queued here would be holding a message on a refusal, under its own ceiling"
     );
     assert!(
-        cs.get(&inner.content_hash).is_none(),
+        cs.load(&inner.content_hash).await.unwrap().is_none(),
         "and the inner envelope's bytes did not land either — §4.3's *no partial effect*"
     );
 }

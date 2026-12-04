@@ -513,7 +513,7 @@ async fn poll_closure_scope_serves_signed_root_closure() {
     bindings.insert(key, leaf_hash);
     let root = entity_tree::trie::build_trie(shared.content_store.as_ref(), &bindings)
         .expect("build trie");
-    let head = server.publish_root(root).expect("publish root");
+    let head = server.publish_root_async(root).await.expect("publish root");
 
     let sig_path = entity_hash::invariant_signature_path(&peer_id, &head);
     let sig_hash = shared
@@ -643,7 +643,10 @@ async fn a_republish_does_not_stranded_a_consumer_mid_verify_cycle() {
         }
     };
 
-    let head_n = server.publish_root(publish("first")()).expect("publish N");
+    let head_n = server
+        .publish_root_async(publish("first")())
+        .await
+        .expect("publish N");
     let sig_path_n = entity_hash::invariant_signature_path(&peer_id, &head_n);
     let sig_hash_n = shared
         .location_index
@@ -678,7 +681,8 @@ async fn a_republish_does_not_stranded_a_consumer_mid_verify_cycle() {
     // THE RACE, sequenced: the head advances to N+1 while the consumer is
     // between its two fetches.
     let head_n1 = server
-        .publish_root(publish("second")())
+        .publish_root_async(publish("second")())
+        .await
         .expect("publish N+1");
     assert_ne!(
         head_n, head_n1,
@@ -764,7 +768,7 @@ async fn poll_closure_scope_serves_listings_over_the_closure() {
     bindings.insert(key, leaf_hash);
     let root = entity_tree::trie::build_trie(shared.content_store.as_ref(), &bindings)
         .expect("build trie");
-    server.publish_root(root).expect("publish root");
+    server.publish_root_async(root).await.expect("publish root");
 
     let listener = HttpLiveListener::bind_poll("127.0.0.1:0", "")
         .await
@@ -2461,7 +2465,7 @@ async fn every_scope_predicate_surfaces_a_bare_foreign_peer_id() {
     bindings.insert(key, seeded_hash);
     let root = entity_tree::trie::build_trie(shared.content_store.as_ref(), &bindings)
         .expect("build trie");
-    server.publish_root(root).expect("publish root");
+    server.publish_root_async(root).await.expect("publish root");
 
     let grant = GrantEntry {
         readable: true,
@@ -2679,12 +2683,21 @@ async fn spawn_poll_listener_unreadable_under(
 ) {
     let peer_id = Keypair::from_seed([seed; 32]).peer_id().to_string();
     let mut builder = PeerBuilder::new().keypair(Keypair::from_seed([seed; 32]));
-    if let Some(unreadable) = unreadable {
-        builder = builder.location_index(Arc::new(entity_store::testing::UnreadableUnder::new(
-            format!("/{peer_id}/{unreadable}"),
+    // Readable for the boot (a boot read that fails stops the start), then not.
+    let index = unreadable.map(|unreadable| {
+        let index = Arc::new(entity_store::testing::UnreadableUnder::new(format!(
+            "/{peer_id}/{unreadable}"
         )));
+        index.set_armed(false);
+        index
+    });
+    if let Some(index) = &index {
+        builder = builder.location_index(index.clone());
     }
     let server = builder.build().expect("peer builds");
+    if let Some(index) = &index {
+        index.set_armed(true);
+    }
     let shared = server.shared();
     server.start_engines(&shared);
     let listener = HttpLiveListener::bind_poll("127.0.0.1:0", "")

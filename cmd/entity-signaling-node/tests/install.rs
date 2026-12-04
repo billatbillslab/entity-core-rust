@@ -20,7 +20,7 @@
 //! blocked on `PROPOSAL-SDK-HANDLER-OWNED-SERVICES` precisely because no such
 //! seam exists for it.
 
-// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+// The binding is read with the index's synchronous `get`, a storage primitive step 5 keeps.
 #![allow(clippy::disallowed_methods)]
 
 use std::sync::Arc;
@@ -67,8 +67,8 @@ fn installs_as_a_dispatch_target_through_the_public_seam() {
 /// contract (interface entity) and the dispatch target (handler entity) are both
 /// bound in the tree. This is what "slots in without special-casing" has to mean
 /// concretely — a peer-external handler is *discoverable*, not merely callable.
-#[test]
-fn bootstrap_binds_the_interface_and_handler_entities() {
+#[tokio::test]
+async fn bootstrap_binds_the_interface_and_handler_entities() {
     let peer = node();
     let pid = peer.peer_id().to_string();
 
@@ -79,7 +79,9 @@ fn bootstrap_binds_the_interface_and_handler_entities() {
         .expect("interface entity should be bound in the tree");
     let interface = peer
         .content_store()
-        .get(&interface_hash)
+        .load(&interface_hash)
+        .await
+        .expect("the content store should answer")
         .expect("interface entity should be in the content store");
 
     // The declared operation set is the three core verbs (§1, §1.4) — exactly

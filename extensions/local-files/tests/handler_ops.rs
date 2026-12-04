@@ -10,7 +10,8 @@
 //!
 //! Plus: path-traversal rejection, list, delete, and basic round-trip.
 
-// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+// Rows plant and read fixtures through the index's synchronous primitives
+// (`LocationIndex::{get, set, list, ...}`), which step 5 keeps.
 #![allow(clippy::disallowed_methods)]
 
 use std::sync::Arc;
@@ -28,7 +29,7 @@ use tempfile::TempDir;
 
 const TEST_PEER: &str = "1111111111111111111111111111111111111111111111";
 
-fn build_handler() -> (
+async fn build_handler() -> (
     Arc<LocalFilesHandler>,
     Arc<dyn ContentStore>,
     Arc<dyn LocationIndex>,
@@ -47,7 +48,7 @@ fn build_handler() -> (
         filesystem_root: tmp.path().to_string_lossy().to_string(),
         ..Default::default()
     };
-    h.add_root("shared", cfg).expect("add_root");
+    h.add_root_async("shared", cfg).await.expect("add_root");
     (h, cs, li, tmp)
 }
 
@@ -83,7 +84,7 @@ fn write_params(bytes: Option<Vec<u8>>, content_hash: Option<entity_hash::Hash>)
 
 #[tokio::test]
 async fn read_round_trip_persists_file_entity() {
-    let (h, cs, li, tmp) = build_handler();
+    let (h, cs, li, tmp) = build_handler().await;
     std::fs::write(tmp.path().join("readme.md"), b"# hello\n").unwrap();
 
     let ctx = make_ctx("read", "local/files/shared/readme.md", empty_params());
@@ -94,7 +95,7 @@ async fn read_round_trip_persists_file_entity() {
     // File entity bound at the qualified tree path.
     let qualified = format!("/{}/local/files/shared/readme.md", TEST_PEER);
     let bound = li.get(&qualified).expect("file entity bound");
-    let stored = cs.get(&bound).expect("entity in store");
+    let stored = cs.load(&bound).await.unwrap().expect("entity in store");
     assert_eq!(stored.entity_type, TYPE_FILE);
 
     // Blob always in included, size 8 ≤ 64KiB → chunks too.
@@ -105,7 +106,7 @@ async fn read_round_trip_persists_file_entity() {
 async fn cross_handler_blob_hash_convergence() {
     // Gate 1 (§10.5): same bytes through local/files:read and direct
     // content-substrate chunking produce byte-identical blob hashes.
-    let (h, cs, _li, tmp) = build_handler();
+    let (h, cs, _li, tmp) = build_handler().await;
     let payload = b"hello world from the substrate";
     std::fs::write(tmp.path().join("a.txt"), payload).unwrap();
     let ctx = make_ctx("read", "local/files/shared/a.txt", empty_params());
@@ -127,7 +128,7 @@ async fn cross_handler_blob_hash_convergence() {
 #[tokio::test]
 async fn inline_include_boundary_at_64kib() {
     // Gate 4 (§10.5): total_size ≤ 64KiB → chunks included; > 64KiB → blob only.
-    let (h, _cs, _li, tmp) = build_handler();
+    let (h, _cs, _li, tmp) = build_handler().await;
     let below = vec![0xABu8; CONTENT_MIN_CHUNK_SIZE as usize];
     std::fs::write(tmp.path().join("below.bin"), &below).unwrap();
     let above = vec![0xCDu8; CONTENT_MIN_CHUNK_SIZE as usize + 1];
@@ -158,7 +159,7 @@ async fn inline_include_boundary_at_64kib() {
 
 #[tokio::test]
 async fn write_bytes_mode_persists_and_disk_content_matches() {
-    let (h, _cs, _li, tmp) = build_handler();
+    let (h, _cs, _li, tmp) = build_handler().await;
     let payload = b"written via bytes mode".to_vec();
     let params = write_params(Some(payload.clone()), None);
     let res = h
@@ -174,7 +175,7 @@ async fn write_bytes_mode_persists_and_disk_content_matches() {
 async fn write_content_mode_dedup() {
     // Gate 5 (§10.5): write with content: blob_hash where the blob already
     // exists in the content store → file entity's content == input blob hash.
-    let (h, cs, _li, tmp) = build_handler();
+    let (h, cs, _li, tmp) = build_handler().await;
     let payload = b"dedup mode bytes".to_vec();
     let blob_hash = create_blob_fastcdc(
         &cs,
@@ -201,7 +202,7 @@ async fn write_content_mode_dedup() {
 
 #[tokio::test]
 async fn write_rejects_both_or_neither() {
-    let (h, _cs, _li, _tmp) = build_handler();
+    let (h, _cs, _li, _tmp) = build_handler().await;
     let res_both = h
         .handle(&make_ctx(
             "write",
@@ -224,7 +225,7 @@ async fn write_rejects_both_or_neither() {
 
 #[tokio::test]
 async fn list_returns_directory_entries() {
-    let (h, _cs, _li, tmp) = build_handler();
+    let (h, _cs, _li, tmp) = build_handler().await;
     std::fs::write(tmp.path().join("a.txt"), b"a").unwrap();
     std::fs::write(tmp.path().join("b.txt"), b"b").unwrap();
     std::fs::create_dir(tmp.path().join("sub")).unwrap();
@@ -244,7 +245,7 @@ async fn list_returns_directory_entries() {
 
 #[tokio::test]
 async fn delete_removes_file_and_unbinds_tree_path() {
-    let (h, _cs, li, tmp) = build_handler();
+    let (h, _cs, li, tmp) = build_handler().await;
     let fs_path = tmp.path().join("gone.txt");
     std::fs::write(&fs_path, b"bye").unwrap();
     // Seed binding via read.
@@ -281,7 +282,7 @@ async fn delete_removes_file_and_unbinds_tree_path() {
 #[cfg(unix)]
 #[tokio::test]
 async fn rejects_leaf_symlink_to_outside_root() {
-    let (h, _cs, _li, tmp) = build_handler();
+    let (h, _cs, _li, tmp) = build_handler().await;
     // Place secret outside the root.
     let outside = tempfile::tempdir().unwrap();
     std::fs::write(outside.path().join("secret.txt"), b"OUTSIDE SANDBOX").unwrap();
@@ -320,7 +321,7 @@ async fn rejects_leaf_symlink_to_outside_root() {
 /// presence is what the rule pins, not non-emptiness.
 #[tokio::test]
 async fn write_empty_file_via_bytes_mode() {
-    let (h, _cs, _li, tmp) = build_handler();
+    let (h, _cs, _li, tmp) = build_handler().await;
     let res = h
         .handle(&make_ctx(
             "write",
@@ -336,7 +337,7 @@ async fn write_empty_file_via_bytes_mode() {
 
 #[tokio::test]
 async fn rejects_path_traversal() {
-    let (h, _cs, _li, _tmp) = build_handler();
+    let (h, _cs, _li, _tmp) = build_handler().await;
     let res = h
         .handle(&make_ctx(
             "read",
@@ -360,7 +361,7 @@ async fn read_only_root_rejects_write() {
         read_only: true,
         ..Default::default()
     };
-    h.add_root("ro", cfg).unwrap();
+    h.add_root_async("ro", cfg).await.unwrap();
     let ctx = make_ctx(
         "write",
         "local/files/ro/x.txt",
@@ -385,8 +386,8 @@ async fn read_only_root_rejects_write() {
 /// chunk sizes — proving the same input bytes produce different hashes
 /// at different chunk sizes (the bug premise) and that the fix honors
 /// the chunk_size parameter (the fix premise).
-#[test]
-fn s5_5_circuit_breaker_honors_incoming_chunk_size() {
+#[tokio::test]
+async fn s5_5_circuit_breaker_honors_incoming_chunk_size() {
     use entity_content::{blob_chunk_size, create_blob_fastcdc};
     use entity_store::MemoryContentStore;
     use std::sync::Arc;
@@ -419,7 +420,7 @@ fn s5_5_circuit_breaker_honors_incoming_chunk_size() {
 
     // Read chunk_size off the producer's blob — this is what §5.5 says
     // the receiver MUST use for the recompute.
-    let producer_blob = store.get(&producer_blob_hash).unwrap();
+    let producer_blob = store.load(&producer_blob_hash).await.unwrap().unwrap();
     let incoming_chunk_size = blob_chunk_size(&producer_blob).unwrap() as usize;
     assert_eq!(incoming_chunk_size, target_producer);
 
@@ -458,7 +459,7 @@ fn s5_5_circuit_breaker_honors_incoming_chunk_size() {
 /// path, and the on-disk bytes must match what was ingested.
 #[tokio::test]
 async fn streaming_content_mode_write_round_trip_above_threshold() {
-    let (h, cs, _li, tmp) = build_handler();
+    let (h, cs, _li, tmp) = build_handler().await;
     // 65 MiB payload — over the 64 MiB streaming threshold.
     let size = 65 * 1024 * 1024;
     let mut raw: Vec<u8> = Vec::with_capacity(size);
@@ -517,8 +518,12 @@ async fn edit_stability_chunk_reuse() {
     edit[mid] ^= 0xFF;
     let blob_b = create_blob_fastcdc(&cs, &edit, target_size).unwrap();
 
-    let (_size_a, chunks_a) = entity_content::blob_chunk_hashes(&cs, &blob_a).unwrap();
-    let (_size_b, chunks_b) = entity_content::blob_chunk_hashes(&cs, &blob_b).unwrap();
+    let (_size_a, chunks_a) = entity_content::blob_chunk_hashes_async(&cs, &blob_a)
+        .await
+        .unwrap();
+    let (_size_b, chunks_b) = entity_content::blob_chunk_hashes_async(&cs, &blob_b)
+        .await
+        .unwrap();
     let set_b: std::collections::HashSet<_> = chunks_b.iter().collect();
     let reused = chunks_a.iter().filter(|h| set_b.contains(h)).count();
     let reuse_ratio = reused as f64 / chunks_a.len() as f64;
@@ -534,7 +539,7 @@ async fn edit_stability_chunk_reuse() {
 // V3 (§10) — descriptor publication, gated per-root
 // ---------------------------------------------------------------------------
 
-fn build_handler_with_descriptors(
+async fn build_handler_with_descriptors(
     publish_descriptors: bool,
 ) -> (
     Arc<LocalFilesHandler>,
@@ -556,7 +561,7 @@ fn build_handler_with_descriptors(
         publish_descriptors,
         ..Default::default()
     };
-    h.add_root("shared", cfg).expect("add_root");
+    h.add_root_async("shared", cfg).await.expect("add_root");
     (h, cs, li, tmp)
 }
 
@@ -566,7 +571,7 @@ async fn descriptor_published_when_enabled_and_media_type_known() {
     // file publishes a system/content/descriptor at the canonical dual-level
     // path /{peer}/system/content/descriptor/{B_hex}/{D_hex} with content =
     // blob_hash and the correct media_type (CONTENT v3.5 §2.4 / §5.3).
-    let (h, cs, li, tmp) = build_handler_with_descriptors(true);
+    let (h, cs, li, tmp) = build_handler_with_descriptors(true).await;
     std::fs::write(tmp.path().join("readme.txt"), b"# hello\n").unwrap();
 
     let ctx = make_ctx("read", "local/files/shared/readme.txt", empty_params());
@@ -597,7 +602,11 @@ async fn descriptor_published_when_enabled_and_media_type_known() {
 
     // §5.3 integrity: descriptor body `content` field == the blob hash the
     // path embeds; media_type matches the guessed type.
-    let descriptor = cs.get(&d_hash).expect("descriptor in store");
+    let descriptor = cs
+        .load(&d_hash)
+        .await
+        .unwrap()
+        .expect("descriptor in store");
     assert_eq!(descriptor.entity_type, "system/content/descriptor");
     let dv: Value = ciborium::from_reader(descriptor.data.as_slice()).unwrap();
     assert_eq!(
@@ -613,7 +622,7 @@ async fn descriptor_published_when_enabled_and_media_type_known() {
 #[tokio::test]
 async fn descriptor_not_published_when_disabled() {
     // Per-root gate: publish_descriptors=false → no descriptor written.
-    let (h, _cs, li, tmp) = build_handler_with_descriptors(false);
+    let (h, _cs, li, tmp) = build_handler_with_descriptors(false).await;
     std::fs::write(tmp.path().join("readme.md"), b"# hello\n").unwrap();
 
     let ctx = make_ctx("read", "local/files/shared/readme.md", empty_params());
@@ -627,7 +636,7 @@ async fn descriptor_not_published_when_disabled() {
 async fn descriptor_skipped_when_media_type_unknown() {
     // §4.1: descriptor only published when media_type is non-null. An
     // extensionless file has no guessable type → no descriptor.
-    let (h, _cs, li, tmp) = build_handler_with_descriptors(true);
+    let (h, _cs, li, tmp) = build_handler_with_descriptors(true).await;
     std::fs::write(tmp.path().join("noext"), b"raw bytes").unwrap();
 
     let ctx = make_ctx("read", "local/files/shared/noext", empty_params());
@@ -671,7 +680,7 @@ fn decode_hash(v: &Value) -> entity_hash::Hash {
 /// impl could return an empty listing that reads like containment.
 #[tokio::test]
 async fn rejects_list_through_symlinked_directory() {
-    let (h, _cs, _li, tmp) = build_handler();
+    let (h, _cs, _li, tmp) = build_handler().await;
     let outside = TempDir::new().unwrap();
     std::fs::write(
         outside.path().join("outside-marker.txt"),
@@ -726,7 +735,7 @@ async fn rejects_list_through_symlinked_directory() {
 /// unrelated to containment.)
 #[tokio::test]
 async fn rejects_read_through_intermediate_symlinked_directory() {
-    let (h, _cs, _li, tmp) = build_handler();
+    let (h, _cs, _li, tmp) = build_handler().await;
     let outside = TempDir::new().unwrap();
     std::fs::write(outside.path().join("secret.txt"), b"outside the sandbox\n").unwrap();
     std::os::unix::fs::symlink(outside.path(), tmp.path().join("escape-dir")).unwrap();
@@ -782,7 +791,7 @@ async fn rejects_read_through_intermediate_symlinked_directory() {
 #[tokio::test]
 async fn containment_holds_at_the_handler_for_list_read_and_escaping_parents() {
     const MARKER: &[u8] = b"outside the sandbox\n";
-    let (h, _cs, _li, tmp) = build_handler();
+    let (h, _cs, _li, tmp) = build_handler().await;
     let outside = TempDir::new().unwrap();
     std::fs::create_dir(outside.path().join("nested")).unwrap();
     std::fs::write(outside.path().join("nested/secret.txt"), MARKER).unwrap();
@@ -900,7 +909,7 @@ async fn read_over_an_unreadable_blob_is_a_storage_error_not_a_missing_blob() {
         filesystem_root: tmp.path().to_string_lossy().to_string(),
         ..Default::default()
     };
-    h.add_root("shared", cfg).expect("add_root");
+    h.add_root_async("shared", cfg).await.expect("add_root");
     std::fs::write(tmp.path().join("readme.md"), b"# hello\n").unwrap();
     let ctx = make_ctx("read", "local/files/shared/readme.md", empty_params());
     let res = h.handle(&ctx).await.unwrap();
@@ -931,7 +940,7 @@ async fn a_content_mode_write_over_an_unreadable_chunk_is_a_storage_error() {
         cs.clone(),
         li,
     ));
-    h.add_root(
+    h.add_root_async(
         "shared",
         RootConfigData {
             prefix: "local/files/shared/".into(),
@@ -939,10 +948,13 @@ async fn a_content_mode_write_over_an_unreadable_chunk_is_a_storage_error() {
             ..Default::default()
         },
     )
+    .await
     .expect("add_root");
     let payload = vec![7u8; 3 * CONTENT_MIN_CHUNK_SIZE as usize];
     let blob = create_blob_fastcdc(&cs, &payload, CONTENT_MIN_CHUNK_SIZE as usize).unwrap();
-    let (_, chunks) = entity_content::blob_chunk_hashes(&cs, &blob).unwrap();
+    let (_, chunks) = entity_content::blob_chunk_hashes_async(&cs, &blob)
+        .await
+        .unwrap();
     store.make_unreadable(chunks[0]);
 
     let res = h

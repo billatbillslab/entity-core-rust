@@ -1,4 +1,5 @@
-// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+// Rows plant and read fixtures through the index's synchronous primitives
+// (`LocationIndex::{get, set, list, ...}`), which step 5 keeps.
 #![allow(clippy::disallowed_methods)]
 
 use super::*;
@@ -275,7 +276,7 @@ fn revoke_ctx(
 }
 
 /// The marker bound at `target`'s path, decoded, or `None`.
-fn bound_marker(
+async fn bound_marker(
     handler: &CapabilityHandler,
     store: &std::sync::Arc<dyn entity_store::ContentStore>,
     local_pid: &str,
@@ -287,7 +288,7 @@ fn bound_marker(
         hex_of(target)
     );
     let h = handler.location_index.get(&path)?;
-    store.get(&h)
+    store.load(&h).await.unwrap()
 }
 
 /// `expires_at` on a decoded marker — expected ABSENT at revision 13 onward.
@@ -429,7 +430,7 @@ async fn delegate_attenuates_caller_held_parent() {
         .unwrap()
         .clone();
     let parent_hash = token_entity.content_hash;
-    assert!(store.get(&parent_hash).is_some());
+    assert!(store.load(&parent_hash).await.unwrap().is_some());
 
     let del_ctx = make_ctx(
         "delegate",
@@ -695,7 +696,7 @@ async fn revoke_writes_marker_for_peer_issued_token() {
         .unwrap()
         .clone();
     let token_hash = token_entity.content_hash;
-    let _ = store.get(&token_hash).unwrap();
+    let _ = store.load(&token_hash).await.unwrap().unwrap();
 
     let rev_ctx = revoke_ctx(
         token_hash,
@@ -724,8 +725,9 @@ async fn revoke_writes_marker_for_peer_issued_token() {
          resolves by hash finds it"
     );
 
-    let marker =
-        bound_marker(&handler, &store, &pid, &token_hash).expect("a 200 means the marker is bound");
+    let marker = bound_marker(&handler, &store, &pid, &token_hash)
+        .await
+        .expect("a 200 means the marker is bound");
     assert_eq!(marker.entity_type, "system/capability/revocation");
     // ⛔ **No `expires_at`** — revision 13 deleted the marker's lifetime:
     // *"Discarding a marker when the chain it cancels expires revives that
@@ -784,6 +786,7 @@ async fn a_revoke_of_a_hash_that_resolves_to_no_chain_here_is_recorded() {
         res.result
     );
     let marker = bound_marker(&handler, &store, &pid, &token_hash)
+        .await
         .expect("the marker is bound for an unresolvable target too");
     assert_eq!(
         marker_expires_at(&marker),
@@ -858,7 +861,9 @@ async fn a_revoke_outside_the_callers_resources_is_denied() {
          which is the code for a MINT that exceeds its caller, not for a refused write"
     );
     assert!(
-        bound_marker(&handler, &store, &pid, &token_hash).is_none(),
+        bound_marker(&handler, &store, &pid, &token_hash)
+            .await
+            .is_none(),
         "a refused revoke records nothing"
     );
 }
@@ -937,7 +942,9 @@ async fn a_revoke_inside_the_callers_resources_is_admitted() {
         result_code(&res)
     );
     assert!(
-        bound_marker(&handler, &store, &pid, &token_hash).is_some(),
+        bound_marker(&handler, &store, &pid, &token_hash)
+            .await
+            .is_some(),
         "and the marker is bound"
     );
 }
@@ -1013,7 +1020,9 @@ async fn a_revoke_presenting_the_chain_binds_a_marker_with_no_lifetime() {
         res.result.entity_type, "system/capability/revocation",
         "the marker is the result (revision 12 deleted `revoke-result`)"
     );
-    let marker = bound_marker(&handler, &store, &pid, &token_hash).expect("marker bound");
+    let marker = bound_marker(&handler, &store, &pid, &token_hash)
+        .await
+        .expect("marker bound");
     assert_eq!(
         marker_expires_at(&marker),
         None,
@@ -1239,7 +1248,7 @@ async fn configure_writes_policy_at_peer_path() {
     let path = format!("/{}/system/capability/policy/{}", pid, peer_hex);
     let h = handler.location_index.get(&path).unwrap();
     assert_eq!(
-        store.get(&h).unwrap().entity_type,
+        store.load(&h).await.unwrap().unwrap().entity_type,
         "system/capability/policy-entry"
     );
 }
@@ -2919,7 +2928,7 @@ async fn s15_configure_stamps_the_entry_and_drops_the_callers_values() {
             pid, POLICY_FALLBACK_SEGMENT
         ))
         .expect("entry written");
-    let stored = store.get(&h).unwrap();
+    let stored = store.load(&h).await.unwrap().unwrap();
     let value: ciborium::Value = ciborium::from_reader(stored.data.as_slice()).unwrap();
     let field = |k: &str| {
         value
@@ -3375,7 +3384,9 @@ async fn request_writes_the_issuance_record_before_it_returns_the_token() {
         .find(|e| e.entity_type == "system/capability/token")
         .expect("the token is returned");
     assert!(
-        entity_handler::holds_issuance_record(&pid, &token.content_hash, li.as_ref()),
+        entity_handler::holds_issuance_record_async(&pid, &token.content_hash, li.as_ref())
+            .await
+            .unwrap(),
         "-K: the returned token's issuance record is held"
     );
 }

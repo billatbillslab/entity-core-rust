@@ -7,8 +7,8 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use entity_content::{
-    blob_chunk_hashes_async, create_blob_fastcdc, create_blob_fastcdc_stream, reassemble,
-    reassemble_stream,
+    blob_chunk_hashes_async, create_blob_fastcdc, create_blob_fastcdc_stream, reassemble_async,
+    reassemble_stream_async,
 };
 use entity_entity::Entity;
 use entity_handler::{HandlerContext, HandlerResult};
@@ -230,8 +230,8 @@ pub(crate) async fn handle_write(h: &LocalFilesHandler, ctx: &HandlerContext) ->
     // a held and unreadable chunk was `400 internal_error` ("decode blob"). A
     // chunk the store holds and cannot read is `500 storage_error`. Above the
     // threshold the blob is streamed to disk from the blocking writer (native
-    // only), which reads synchronously; every other outcome is the closure's,
-    // as before.
+    // only), through the same awaited reads; every other outcome is the
+    // closure's, as before.
     let mut preloaded = false;
     if bytes.is_none() {
         if let Some(bh) = content_hash {
@@ -265,6 +265,9 @@ pub(crate) async fn handle_write(h: &LocalFilesHandler, ctx: &HandlerContext) ->
         }
     }
 
+    // The blocking closure reads through the awaited reassembler too, driven on
+    // this runtime: native only, where a blocking thread may `block_on`.
+    let rt = tokio::runtime::Handle::current();
     let result = tokio::task::spawn_blocking(
         move || -> Result<(entity_hash::Hash, u64), (u32, String, String)> {
             if let (true, Some(raw), Some(bh)) = (preloaded, bytes.as_ref(), content_hash) {
@@ -301,7 +304,8 @@ pub(crate) async fn handle_write(h: &LocalFilesHandler, ctx: &HandlerContext) ->
                 // Decode total_size from the blob manifest WITHOUT
                 // materializing chunks — pays one blob-decode upfront to
                 // route between streaming and buffered reassembly.
-                let (total_size, _chunk_hashes) = entity_content::blob_chunk_hashes(&cs, &bh)
+                let (total_size, _chunk_hashes) = rt
+                    .block_on(blob_chunk_hashes_async(&cs, &bh))
                     .map_err(|e| {
                         (
                             400,
@@ -324,13 +328,13 @@ pub(crate) async fn handle_write(h: &LocalFilesHandler, ctx: &HandlerContext) ->
                         }
                     }
                     crate::atomic::atomic_write_stream(&fs_path_for_blocking, |w| {
-                        reassemble_stream(&cs, &bh, w)
+                        rt.block_on(reassemble_stream_async(&cs, &bh, w))
                             .map(|_| ())
                             .map_err(|e| std::io::Error::other(e.to_string()))
                     })
                     .map_err(|e| (400, "io_error".to_string(), format!("write (stream): {e}")))?;
                 } else {
-                    let raw = reassemble(&cs, &bh).map_err(|e| {
+                    let raw = rt.block_on(reassemble_async(&cs, &bh)).map_err(|e| {
                         (
                             400,
                             "internal_error".to_string(),

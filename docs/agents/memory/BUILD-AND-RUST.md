@@ -153,7 +153,9 @@ wins), with a copied registry so no network is needed:
 ⚠ **Separate caches do not help with ONE tree mounted twice**: the source mount (`$(CURDIR):/work:Z`)
 is relabelled too (2026-11-18: a scratch-target `cargo test` beside a running `make test` failed
 both, every time). **One container per tree at a time**: while a gate runs in the background,
-do host-only work.
+do host-only work. ⚠ **A separate `CARGO_TARGET_DIR` alone is not separate caches**: the
+REGISTRY volume is relabelled too (2026-11-18 (i): a baseline build in its own worktree with its own
+target, sharing the registry, failed itself and the gate's `make lint`). Copy the registry, or wait.
 
 ---
 
@@ -265,3 +267,25 @@ reaches them — and hand each agent its absolute path with the instruction to u
 before any test ran — a failure of the worktree, read at first as one of the change. **Copy the main tree's
 `Cargo.lock` into a gate worktree before `make`**; every other lane passed on the floated lock, so only the browser
 lane shows it.
+
+## A function-level clippy allow hides every NEW lock entry; the census is the compiler (2026-11-18, step 5)
+
+K-63 put 42 more items into `disallowed-methods`, and clippy reported **31** new sites. The compiler then found
+**224** production uses of the same items. Steps 3 and 4 had left `#[allow(clippy::disallowed_methods)]` on
+whole functions, and one allow silences **every** entry, past and future. So a lock widened over a tree that
+already carries allows prints a short list that reads as the whole one. It stays the right instrument for a tree
+with no allows (browser-rust's), and for stopping a new use in a function that has none.
+
+**The census for "who still calls X" is a scratch worktree:** put `#[deprecated(note = "step5")]` on every item;
+strip `#[allow(deprecated)]` / `#![deny(deprecated)]` (a `deny` stops the crate, and with it every dependent);
+run `RUSTFLAGS="--cap-lints warn" cargo check --message-format short` for production and `--all-targets` for
+everything, with its **own** `CARGO_TARGET_DIR` so it does not hold the gate's lock; then count the
+`use of deprecated` lines by item and file. ⚠ **Renaming or deleting the item is not a census**: the first
+crate that fails to compile hides every crate downstream of it. ⚠ `--all-targets` counts in-file
+`#[cfg(test)]` modules as part of `src/` files, so only the second run separates production from test.
+
+⚠ **A crate-scoped run cannot see a file gated on a feature the WORKSPACE turns on** (2026-11-18, step 5 (c)):
+`core/peer/tests/restart.rs` is `cfg(feature = "sqlite")`. An agent's `cargo clippy -p entity-peer` left the
+feature off, never built the file, and dropped a file-level allow it still needed. `make lint` (workspace feature
+unification) caught it at the merge. Brief an agent to run `--features` its crate's feature-gated test files need,
+and run the workspace lint on the merge, never only the agents' green runs.

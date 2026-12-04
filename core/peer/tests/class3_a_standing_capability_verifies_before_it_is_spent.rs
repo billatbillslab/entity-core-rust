@@ -68,7 +68,7 @@ impl Fixture {
     }
     /// A capability persisted as install persists it: the entity in the store,
     /// its granter's signature kept at the granter's §3.5 pointer.
-    fn arm(&self, a: Armed) -> Entity {
+    async fn arm(&self, a: Armed) -> Entity {
         let shared = self.peer.shared();
         let cap = CapabilityToken {
             minted_under: None,
@@ -88,12 +88,13 @@ impl Fixture {
         // production mint writes it — so the rows below still measure the
         // signature, the chain and revocation, not a missing record.
         if a.parent.is_none() && a.granter == self.identity() {
-            entity_handler::record_issuance(
+            entity_handler::record_issuance_async(
                 self.peer.peer_id().as_str(),
                 &cap,
                 shared.content_store.as_ref(),
-                shared.location_index.as_ref(),
+                shared.pipeline.as_ref(),
             )
+            .await
             .unwrap();
         }
         if let Some(signer) = a.signer {
@@ -117,13 +118,14 @@ impl Fixture {
         }
         cap
     }
-    fn mine(&self, parent: Option<Hash>, expires_at: Option<u64>) -> Entity {
+    async fn mine(&self, parent: Option<Hash>, expires_at: Option<u64>) -> Entity {
         self.arm(Armed {
             signer: Some(Keypair::from_seed(self.kp.secret_key_bytes())),
             granter: self.identity(),
             parent,
             expires_at,
         })
+        .await
     }
     /// The advance's sub-dispatch: a tree `get` of the seeded path under the
     /// armed capability, by a deputy whose own grant covers everything — so
@@ -189,15 +191,17 @@ fn denied() -> (u32, String) {
 #[tokio::test]
 async fn an_unsigned_self_authored_wide_cap_is_not_spent() {
     let f = Fixture::new(0x81);
-    let unsigned = f.arm(Armed {
-        signer: None,
-        granter: f.identity(),
-        parent: None,
-        expires_at: None,
-    });
+    let unsigned = f
+        .arm(Armed {
+            signer: None,
+            granter: f.identity(),
+            parent: None,
+            expires_at: None,
+        })
+        .await;
     assert_eq!(f.spend(unsigned).await, denied());
     assert_eq!(
-        f.spend(f.mine(None, None)).await.0,
+        f.spend(f.mine(None, None).await).await.0,
         200,
         "control: signed and local"
     );
@@ -206,41 +210,43 @@ async fn an_unsigned_self_authored_wide_cap_is_not_spent() {
 #[tokio::test]
 async fn a_cap_revoked_after_install_is_not_spent() {
     let f = Fixture::new(0x82);
-    let cap = f.mine(None, None);
+    let cap = f.mine(None, None).await;
     assert_eq!(
         f.spend(cap.clone()).await.0,
         200,
         "control: before the revoke"
     );
     let shared = f.peer.shared();
-    assert!(entity_handler::write_revocation_marker(
+    entity_handler::write_revocation_marker_async(
         f.peer.peer_id().as_str(),
         &cap.content_hash,
         f.identity(),
         None,
         1,
         shared.content_store.as_ref(),
-        shared.location_index.as_ref(),
-    ));
+        shared.pipeline.as_ref(),
+    )
+    .await
+    .expect("the marker is written");
     assert_eq!(f.spend(cap).await, (403, "capability_revoked".into()));
 }
 
 #[tokio::test]
 async fn an_expired_ancestor_under_a_leaf_with_no_expiry_is_not_spent() {
     let f = Fixture::new(0x83);
-    let expired_root = f.mine(None, Some(1));
-    let leaf = f.mine(Some(expired_root.content_hash), None);
+    let expired_root = f.mine(None, Some(1)).await;
+    let leaf = f.mine(Some(expired_root.content_hash), None).await;
     // A leaf with no expiry under a finite ancestor fails §5.6's attenuation
     // (structure) before validity is judged — so the authorization refusal.
     assert_eq!(f.spend(leaf).await, denied());
-    let ended = f.mine(None, Some(1));
+    let ended = f.mine(None, Some(1)).await;
     assert_eq!(
         f.spend(ended).await,
         (403, "capability_expired".into()),
         "an ended leaf"
     );
-    let live_root = f.mine(None, None);
-    let leaf = f.mine(Some(live_root.content_hash), None);
+    let live_root = f.mine(None, None).await;
+    let leaf = f.mine(Some(live_root.content_hash), None).await;
     assert_eq!(f.spend(leaf).await.0, 200, "control: a live ancestor");
 }
 
@@ -248,11 +254,13 @@ async fn an_expired_ancestor_under_a_leaf_with_no_expiry_is_not_spent() {
 async fn a_foreign_root_is_not_a_local_dispatch_authority() {
     let f = Fixture::new(0x84);
     let stranger = Keypair::from_seed([0x85; 32]);
-    let foreign = f.arm(Armed {
-        granter: stranger.peer_entity().unwrap().content_hash,
-        signer: Some(stranger),
-        parent: None,
-        expires_at: None,
-    });
+    let foreign = f
+        .arm(Armed {
+            granter: stranger.peer_entity().unwrap().content_hash,
+            signer: Some(stranger),
+            parent: None,
+            expires_at: None,
+        })
+        .await;
     assert_eq!(f.spend(foreign).await, denied());
 }

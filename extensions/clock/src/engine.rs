@@ -116,7 +116,7 @@ impl ClockEngine {
             loop {
                 match events_rx.recv().await {
                     Ok(event) => {
-                        engine.process_event(&event);
+                        engine.process_event(&event).await;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         tracing::warn!("clock engine lagged, missed {} events", n);
@@ -141,7 +141,7 @@ impl ClockEngine {
             loop {
                 match events_rx.recv().await {
                     Ok(event) => {
-                        engine.process_event(&event);
+                        engine.process_event(&event).await;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         tracing::warn!("clock engine lagged, missed {} events", n);
@@ -156,10 +156,22 @@ impl ClockEngine {
     }
 
     /// Process a single tree change event (legacy broadcast path): the
-    /// synchronous advance, with a fresh context.
-    fn process_event(&self, event: &TreeChangeEvent) {
+    /// awaited advance, with a fresh context. ⛔ A state that could not be
+    /// read halts the advance (logged; this road has no caller to answer),
+    /// never a clock restarted from zero.
+    async fn process_event(&self, event: &TreeChangeEvent) {
         tracing::trace!(path = %event.path, "clock engine: event");
-        let _ = self.on_tree_change(event, &mut ExecutionContext::default());
+        if let Err(halt) = self
+            .on_tree_change_async(event, &mut ExecutionContext::default())
+            .await
+        {
+            tracing::error!(
+                path = %event.path,
+                code = %halt.wire_code,
+                "clock engine: the advance halted: {}",
+                halt.error_message
+            );
+        }
     }
 }
 
@@ -648,6 +660,35 @@ mod tests {
         index.set(&path, hash);
     }
 
+    /// The stored clock state, through the reads that wait and fail.
+    impl ClockEngine {
+        async fn logical_now(&self) -> u64 {
+            crate::read_logical_counter(
+                self.content_store.as_ref(),
+                self.location_index.as_ref(),
+                &self.local_peer_id_str,
+            )
+            .await
+            .unwrap()
+        }
+        async fn vector_now(&self) -> HashMap<String, u64> {
+            crate::read_vector_entries(
+                self.content_store.as_ref(),
+                self.location_index.as_ref(),
+                &self.local_peer_id_str,
+            )
+            .await
+            .unwrap()
+        }
+        async fn hlc_now(&self) -> HlcValue {
+            let config = ClockConfig {
+                mode: "hlc".to_string(),
+                wall_clock: true,
+            };
+            self.load_stored(&config).await.unwrap().hlc
+        }
+    }
+
     fn make_event(path: &str) -> TreeChangeEvent {
         TreeChangeEvent {
             path: path.to_string(),
@@ -659,87 +700,91 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_advance_logical() {
+    #[tokio::test]
+    async fn test_advance_logical() {
         let (engine, store, index) = make_engine();
         store_config(&store, &index, "logical");
 
         // First event: counter should go from 0 to 1
-        engine.process_event(&make_event("app/data"));
-        let counter = engine.read_logical_counter();
+        engine.process_event(&make_event("app/data")).await;
+        let counter = engine.logical_now().await;
         assert_eq!(counter, 1);
 
         // Second event: counter should increment to 2
-        engine.process_event(&make_event("app/other"));
-        let counter = engine.read_logical_counter();
+        engine.process_event(&make_event("app/other")).await;
+        let counter = engine.logical_now().await;
         assert_eq!(counter, 2);
     }
 
-    #[test]
-    fn test_advance_vector() {
+    #[tokio::test]
+    async fn test_advance_vector() {
         let (engine, store, index) = make_engine();
         store_config(&store, &index, "vector");
 
-        engine.process_event(&make_event("app/data"));
+        engine.process_event(&make_event("app/data")).await;
 
-        let entries = engine.read_vector_entries();
+        let entries = engine.vector_now().await;
         let peer_key = engine.local_peer_id.to_string();
         assert_eq!(*entries.get(&peer_key).unwrap(), 1);
 
         // Second event: local peer entry should increment
-        engine.process_event(&make_event("app/more"));
-        let entries = engine.read_vector_entries();
+        engine.process_event(&make_event("app/more")).await;
+        let entries = engine.vector_now().await;
         assert_eq!(*entries.get(&peer_key).unwrap(), 2);
     }
 
-    #[test]
-    fn test_advance_hlc() {
+    #[tokio::test]
+    async fn test_advance_hlc() {
         let (engine, store, index) = make_engine();
         store_config(&store, &index, "hlc");
 
-        engine.process_event(&make_event("app/data"));
+        engine.process_event(&make_event("app/data")).await;
 
-        let hlc = engine.read_hlc();
+        let hlc = engine.hlc_now().await;
         assert!(hlc.physical > 0);
         assert_eq!(hlc.peer, engine.local_peer_id);
     }
 
-    #[test]
-    fn test_skip_clock_paths() {
+    #[tokio::test]
+    async fn test_skip_clock_paths() {
         let (engine, store, index) = make_engine();
         store_config(&store, &index, "logical");
         let peer_id = test_peer_id_str();
 
         // Write to a clock path should NOT advance the clock
-        engine.process_event(&make_event(&format!("/{}/system/clock/config", peer_id)));
-        let counter = engine.read_logical_counter();
+        engine
+            .process_event(&make_event(&format!("/{}/system/clock/config", peer_id)))
+            .await;
+        let counter = engine.logical_now().await;
         assert_eq!(counter, 0);
 
-        engine.process_event(&make_event(&format!("/{}/system/clock/logical", peer_id)));
-        let counter = engine.read_logical_counter();
+        engine
+            .process_event(&make_event(&format!("/{}/system/clock/logical", peer_id)))
+            .await;
+        let counter = engine.logical_now().await;
         assert_eq!(counter, 0);
 
         // Non-clock path should advance
-        engine.process_event(&make_event("app/data"));
-        let counter = engine.read_logical_counter();
+        engine.process_event(&make_event("app/data")).await;
+        let counter = engine.logical_now().await;
         assert_eq!(counter, 1);
     }
 
-    #[test]
-    fn test_wall_mode_no_state() {
+    #[tokio::test]
+    async fn test_wall_mode_no_state() {
         let (engine, store, index) = make_engine();
         store_config(&store, &index, "wall");
         let peer_id = test_peer_id_str();
 
         // Wall mode doesn't store any persistent state
-        engine.process_event(&make_event("app/data"));
+        engine.process_event(&make_event("app/data")).await;
         assert!(index
             .get(&format!("/{}/system/clock/logical", peer_id))
             .is_none());
     }
 
-    #[test]
-    fn test_hlc_drift_bound() {
+    #[tokio::test]
+    async fn test_hlc_drift_bound() {
         let (engine, store, index) = make_engine();
         store_config(&store, &index, "hlc");
         let peer_id = test_peer_id_str();
@@ -764,8 +809,8 @@ mod tests {
 
         // Advance: physical should be max(wall, current.physical) = far_future
         // But logical should increment (same physical)
-        engine.process_event(&make_event("app/data"));
-        let hlc = engine.read_hlc();
+        engine.process_event(&make_event("app/data")).await;
+        let hlc = engine.hlc_now().await;
         // Physical stays at far_future (it's already > wall clock)
         assert_eq!(hlc.physical, far_future);
         // Logical increments since physical didn't advance
@@ -866,11 +911,7 @@ mod tests {
             )
             .await;
         assert!(first.is_complete(), "control: {first:?}");
-        assert_eq!(
-            engine.read_logical_counter(),
-            8,
-            "control: the clock advanced"
-        );
+        assert_eq!(engine.logical_now().await, 8, "control: the clock advanced");
 
         let eight = index.get(&logical_path()).unwrap();
         cold.make_unreadable(eight);
@@ -899,6 +940,42 @@ mod tests {
             index.get(&logical_path()),
             Some(eight),
             "the counter was rewritten from zero"
+        );
+    }
+
+    /// ⛔ **The broadcast road (`process_event`) is the awaited advance: over a
+    /// counter this peer cannot read it halts, and the counter is kept**
+    /// (step 5 (c)). Before: it ran the synchronous form, which read the
+    /// unreadable counter as none and bound `counter: 1` over the stored 8.
+    #[tokio::test]
+    async fn the_broadcast_road_over_an_unreadable_counter_keeps_the_counter() {
+        let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let store: Arc<dyn ContentStore> = cold.clone();
+        let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let engine = ClockEngine::new(
+            store.clone(),
+            entity_store::Unhooked::over(index.clone()),
+            Hash::compute("test", b"local-peer"),
+            test_peer_id_str(),
+        );
+        store_config(&store, &index, "logical");
+        let path = format!("/{}/system/clock/logical", test_peer_id_str());
+        let seven = store
+            .put(Entity::new(&path, logical_data(7)).unwrap())
+            .unwrap();
+        index.set(&path, seven);
+
+        // Control: a readable counter advances 7 → 8.
+        engine.process_event(&make_event("app/a")).await;
+        assert_eq!(engine.logical_now().await, 8, "control: the clock advanced");
+
+        let eight = index.get(&path).unwrap();
+        cold.make_unreadable(eight);
+        engine.process_event(&make_event("app/b")).await;
+        assert_eq!(
+            index.get(&path),
+            Some(eight),
+            "an unreadable counter was restarted from zero"
         );
     }
 

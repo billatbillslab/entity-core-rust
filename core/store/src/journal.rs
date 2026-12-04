@@ -922,7 +922,8 @@ pub(crate) fn replay_locations<S: JournalSource + ?Sized>(
 
 #[cfg(test)]
 mod tests {
-    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    // The rows read the replayed index with its synchronous `get`, a storage
+    // primitive step 5 keeps.
     #![allow(clippy::disallowed_methods)]
     use super::*;
 
@@ -1072,7 +1073,9 @@ mod tests {
         assert!(r.holds(&a) && r.holds(&c) && r.holds(&d));
         assert!(!r.holds(&b));
         assert!(
-            r.small.get(&b.content_hash).is_none(),
+            crate::test_suite::ready_now(r.small.load(&b.content_hash))
+                .unwrap()
+                .is_none(),
             "a record with a wrong length was stored under its hash with the wrong body"
         );
         assert_eq!(r.end.truncate_to, None);
@@ -1305,7 +1308,7 @@ mod tests {
 
     /// The body `get` would serve for `e` after a replay of `file`.
     fn served(r: &Replayed, file: &[u8], e: &Entity) -> Option<Vec<u8>> {
-        if let Some(held) = r.small.get(&e.content_hash) {
+        if let Some(held) = crate::test_suite::ready_now(r.small.load(&e.content_hash)).unwrap() {
             return Some(held.data);
         }
         r.large.get(&e.content_hash).map(|entry| {

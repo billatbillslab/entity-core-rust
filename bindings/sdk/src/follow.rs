@@ -352,73 +352,88 @@ impl PeerContext {
         let merge_uri = format!("entity://{local_pid}/{base}/merge");
 
         // Mint the cross-peer chain cap for tree:extract on the remote's
-        // subtree, then build the two continuation entities. The extract's
-        // envelope result threads into the merge's `source_envelope`.
-        let built = self
-            .mint_cross_peer_chain_capability(
-                &remote,
-                vec![entity_capability::GrantEntry {
-                    readable: true,
-                    handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
-                    resources: entity_capability::PathScope::new(vec![format!("/{remote}/*")]),
-                    operations: entity_capability::IdScope::new(vec!["extract".into()]),
-                    peers: None,
-                    constraints: None,
-                    allowances: None,
-                }],
+        // subtree. Owning futures, built now so the async block holds no
+        // `&self` borrow; nothing runs until it is awaited.
+        let mint = self.mint_cross_peer_chain_capability(
+            &remote,
+            vec![entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
+                resources: entity_capability::PathScope::new(vec![format!("/{remote}/*")]),
+                operations: entity_capability::IdScope::new(vec!["extract".into()]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            }],
+            None,
+        );
+        let subscribe = self.subscribe_raw_at(
+            remote.clone(),
+            subtree_wildcard(&prefix),
+            extract_uri.clone(),
+            vec![],
+        );
+        let bootstrap_extract = self.execute(
+            format!("entity://{remote}/system/tree"),
+            "extract",
+            empty_params(),
+            target_opts(&prefix),
+        );
+
+        async move {
+            // The peer dispatching as itself, not as a deputy (§5.2 D1): what
+            // `ContinuationOps::install` and the bootstrap merge both run under.
+            let execute_fn = entity_peer::connection::make_execute_fn(
+                shared.clone(),
+                Some(local_identity),
+                HashMap::new(),
                 None,
-            )
-            .and_then(|cap_ent| {
-                let cross_cap = cap_ent.content_hash;
-                let merge_body = ContinuationSpec::new("system/tree", "merge")
+                Some(owner_cap),
+                entity_peer::connection::DispatchCeiling::PeerRoot,
+            );
+            let install = |path: String, body: Entity| {
+                let typecheck = crate::continuation::check_install_body_type(&body);
+                let fut = execute_fn(
+                    "system/continuation".into(),
+                    "install".into(),
+                    body,
+                    crate::continuation::path_resource_opts(path),
+                );
+                async move {
+                    typecheck?;
+                    let result = fut
+                        .await
+                        .map_err(|e| SdkError::HandlerError(e.to_string()))?;
+                    crate::continuation::check_2xx(&result, "install")
+                }
+            };
+
+            // Then build the two continuation entities. The extract's
+            // envelope result threads into the merge's `source_envelope`.
+            let cross_cap = mint.await?.content_hash;
+            let merge_body = ContinuationSpec::new("system/tree", "merge")
+                .resource(ResourceTarget {
+                    targets: vec![prefix.clone()],
+                    exclude: vec![],
+                })
+                .params(merge_params_cbor(&prefix))
+                .result_field("source_envelope")
+                .dispatch_capability(owner_cap_hash)
+                .to_entity()?;
+            let extract_body =
+                ContinuationSpec::new(format!("entity://{remote}/system/tree"), "extract")
                     .resource(ResourceTarget {
                         targets: vec![prefix.clone()],
                         exclude: vec![],
                     })
-                    .params(merge_params_cbor(&prefix))
-                    .result_field("source_envelope")
-                    .dispatch_capability(owner_cap_hash)
+                    .deliver_to(DeliverySpec::receive(merge_uri.clone()))
+                    .dispatch_capability(cross_cap)
                     .to_entity()?;
-                let extract_body =
-                    ContinuationSpec::new(format!("entity://{remote}/system/tree"), "extract")
-                        .resource(ResourceTarget {
-                            targets: vec![prefix.clone()],
-                            exclude: vec![],
-                        })
-                        .deliver_to(DeliverySpec::receive(merge_uri.clone()))
-                        .dispatch_capability(cross_cap)
-                        .to_entity()?;
-                Ok((merge_body, extract_body))
-            });
 
-        // Build the owning dispatch futures synchronously (only when the specs
-        // built) so the async block holds no &self borrow.
-        let plan = built.map(|(merge_body, extract_body)| {
-            let install_merge = self.continuation().install(merge_path.clone(), merge_body);
-            let install_extract = self
-                .continuation()
-                .install(extract_path.clone(), extract_body);
-            let subscribe = self.subscribe_raw_at(
-                remote.clone(),
-                subtree_wildcard(&prefix),
-                extract_uri.clone(),
-                vec![],
-            );
-            let bootstrap_extract = self.execute(
-                format!("entity://{remote}/system/tree"),
-                "extract",
-                empty_params(),
-                target_opts(&prefix),
-            );
-            (install_merge, install_extract, subscribe, bootstrap_extract)
-        });
-
-        async move {
-            let (install_merge, install_extract, subscribe, bootstrap_extract) = plan?;
             // Install merge first (its inbox must exist before extract delivers
             // to it), then the cross-peer extract, then the trigger subscribe.
-            install_merge.await?;
-            install_extract.await?;
+            install(merge_path.clone(), merge_body).await?;
+            install(extract_path.clone(), extract_body).await?;
             let raw_sub = subscribe.await?;
 
             // Bootstrap: seed initial state with one synchronous extract(remote)
@@ -427,15 +442,6 @@ impl PeerContext {
             match bootstrap_extract.await {
                 Ok(hr) if hr.status == 200 => {
                     let merge_params = bootstrap_merge_params(&hr.result, &prefix);
-                    let execute_fn = entity_peer::connection::make_execute_fn(
-                        shared.clone(),
-                        Some(local_identity),
-                        HashMap::new(),
-                        None,
-                        Some(owner_cap),
-                        // The peer dispatching as itself, not as a deputy (§5.2 D1).
-                        entity_peer::connection::DispatchCeiling::PeerRoot,
-                    );
                     if let Err(e) = execute_fn(
                         "system/tree".into(),
                         "merge".into(),
@@ -839,11 +845,13 @@ mod tests {
         let prefix = format!("/{}/app/test/cfollow/", b_pid);
         ctx_b
             .store()
-            .put(&format!("{prefix}m1"), make_entity("t", "from-b-1"))
+            .put_async(&format!("{prefix}m1"), make_entity("t", "from-b-1"))
+            .await
             .unwrap();
         ctx_b
             .store()
-            .put(&format!("{prefix}m2"), make_entity("t", "from-b-2"))
+            .put_async(&format!("{prefix}m2"), make_entity("t", "from-b-2"))
+            .await
             .unwrap();
 
         let handle = ctx_a
@@ -1169,7 +1177,11 @@ mod tests {
         // would prove nothing about the live push path.)
         let target = format!("{prefix}m-live");
         let body = make_entity("t", "reactive-from-b");
-        ctx_b.store().put(&target, body.clone()).unwrap();
+        ctx_b
+            .store()
+            .put_async(&target, body.clone())
+            .await
+            .unwrap();
 
         // Await the mirror in A's store, polling A's LOCAL store only (no
         // cross-peer traffic initiated here). If it lands, it was pushed.
@@ -1228,7 +1240,8 @@ mod tests {
         // this test isolates, via the post-follow write below.
         ctx_b
             .store()
-            .put(&format!("{prefix}m-boot"), make_entity("t", "pre-follow"))
+            .put_async(&format!("{prefix}m-boot"), make_entity("t", "pre-follow"))
+            .await
             .unwrap();
 
         let _handle = ctx_a
@@ -1248,7 +1261,11 @@ mod tests {
         // carry this into A's store — the bootstrap already ran.
         let target = format!("{prefix}m-standing");
         let body = make_entity("t", "standing-from-b");
-        ctx_b.store().put(&target, body.clone()).unwrap();
+        ctx_b
+            .store()
+            .put_async(&target, body.clone())
+            .await
+            .unwrap();
 
         let mut mirrored = None;
         for _ in 0..60 {
@@ -1318,8 +1335,16 @@ mod tests {
         let from_a = format!("{b_watch}m-a");
         let body_b = make_entity("t", "hello-from-b");
         let body_a = make_entity("t", "hello-from-a");
-        ctx_b.store().put(&from_b, body_b.clone()).unwrap();
-        ctx_a.store().put(&from_a, body_a.clone()).unwrap();
+        ctx_b
+            .store()
+            .put_async(&from_b, body_b.clone())
+            .await
+            .unwrap();
+        ctx_a
+            .store()
+            .put_async(&from_a, body_a.clone())
+            .await
+            .unwrap();
 
         // Await BOTH mirrors, each in the other peer's local store.
         let mut got_b_at_a = None; // B's message mirrored into A

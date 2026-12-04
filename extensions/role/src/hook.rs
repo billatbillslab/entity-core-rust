@@ -183,7 +183,8 @@ fn storage_halt(error_message: String) -> CascadeHalt {
 
 #[cfg(test)]
 mod tests {
-    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    // Rows plant and read fixtures through the index's synchronous primitives
+    // (`LocationIndex::{get, set, list, ...}`), which step 5 keeps.
     #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::data::RoleExclusionData;
@@ -233,8 +234,8 @@ mod tests {
         h
     }
 
-    #[test]
-    fn hook_sweeps_on_exclusion_arrival() {
+    #[tokio::test]
+    async fn hook_sweeps_on_exclusion_arrival() {
         let (hook, cs, li, pid) = fixture();
 
         plant_role_derived_token(&cs, &li, &pid, "group/team-alpha", "dave", "tok-a");
@@ -265,7 +266,7 @@ mod tests {
             context: None,
         };
         let mut ctx = ExecutionContext::default();
-        hook.on_tree_change(&event, &mut ctx).unwrap();
+        hook.on_tree_change_async(&event, &mut ctx).await.unwrap();
 
         // Dave's tokens are gone; alice's untouched.
         let dave_prefix = format!(
@@ -296,8 +297,8 @@ mod tests {
     /// unbind-only hook also satisfies; that is how N1 lived beside it. This
     /// row reads `revocation_marker_path` for each token captured BEFORE the
     /// sweep, and the marker's `revoked_by` is this peer.
-    #[test]
-    fn a_sync_arrived_exclusion_writes_a_marker_for_every_swept_cap() {
+    #[tokio::test]
+    async fn a_sync_arrived_exclusion_writes_a_marker_for_every_swept_cap() {
         let (hook, cs, li, pid) = fixture();
         let a = plant_role_derived_token(&cs, &li, &pid, "ctx", "dave", "tok-a");
         // The planted stub is one shared entity, so the second token is distinct.
@@ -330,7 +331,8 @@ mod tests {
             change_type: ChangeType::Created,
             context: None,
         };
-        hook.on_tree_change(&event, &mut ExecutionContext::default())
+        hook.on_tree_change_async(&event, &mut ExecutionContext::default())
+            .await
             .unwrap();
 
         for (name, tok) in [("tok-a", a), ("tok-b", b)] {
@@ -342,7 +344,7 @@ mod tests {
                          — under S-7 that revokes nothing (N1)"
                     )
                 });
-            let m = cs.get(&marker).unwrap();
+            let m = cs.load(&marker).await.unwrap().unwrap();
             assert_eq!(m.entity_type, "system/capability/revocation");
         }
         assert!(
@@ -361,8 +363,8 @@ mod tests {
     /// which is `None` for a cold body, and returned `Ok` having revoked
     /// nothing. `ColdBodiesStore` answers `get` with `None` past 64 KiB, as the
     /// browser stores do.
-    #[test]
-    fn a_large_exclusion_still_sweeps_and_marks() {
+    #[tokio::test]
+    async fn a_large_exclusion_still_sweeps_and_marks() {
         let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
         let cs: Arc<dyn ContentStore> = cold.clone();
         let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
@@ -380,10 +382,8 @@ mod tests {
             reason: Some("x".repeat(entity_store::LARGE_BODY_BYTES + 1)),
         };
         let exclusion_hash = cs.put(exclusion.to_entity().unwrap()).unwrap();
-        assert!(
-            cs.get(&exclusion_hash).is_none(),
-            "fixture: the body is cold"
-        );
+        cs.load(&exclusion_hash).await.unwrap().expect("held");
+        assert_eq!(cold.loads(), 1, "fixture: the body is cold");
         let event = TreeChangeEvent {
             path: format!("/{}/{}", pid, path_role_exclusion("ctx", "dave")),
             hash: exclusion_hash,
@@ -392,7 +392,8 @@ mod tests {
             change_type: ChangeType::Created,
             context: None,
         };
-        hook.on_tree_change(&event, &mut ExecutionContext::default())
+        hook.on_tree_change_async(&event, &mut ExecutionContext::default())
+            .await
             .expect("a large exclusion is an exclusion");
         assert!(
             li.get(&entity_hash::revocation_marker_path(&pid, &tok))
@@ -404,8 +405,8 @@ mod tests {
     /// ⛔ **K-46, the error road: a marker the store refuses is a HALT, and the
     /// token stays bound.** The sweep ignored the refused marker and unbound
     /// anyway — an unbind that revokes nothing (S-7), reported as success.
-    #[test]
-    fn a_refused_marker_halts_with_storage_error_and_leaves_the_token_bound() {
+    #[tokio::test]
+    async fn a_refused_marker_halts_with_storage_error_and_leaves_the_token_bound() {
         let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
         let cs: Arc<dyn ContentStore> = cold.clone();
         let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
@@ -433,7 +434,8 @@ mod tests {
             context: None,
         };
         let halt = hook
-            .on_tree_change(&event, &mut ExecutionContext::default())
+            .on_tree_change_async(&event, &mut ExecutionContext::default())
+            .await
             .expect_err("a refused marker is not a sweep that succeeded");
         assert_eq!(
             (halt.error_code, halt.wire_code.as_str(), halt.is_error),
@@ -454,8 +456,8 @@ mod tests {
             .is_none());
     }
 
-    #[test]
-    fn hook_ignores_non_exclusion_entities() {
+    #[tokio::test]
+    async fn hook_ignores_non_exclusion_entities() {
         let (hook, cs, li, pid) = fixture();
         plant_role_derived_token(&cs, &li, &pid, "ctx", "dave", "tok");
         // Bind some random non-exclusion entity at an exclusion-shaped
@@ -478,7 +480,7 @@ mod tests {
             context: None,
         };
         let mut ctx = ExecutionContext::default();
-        hook.on_tree_change(&event, &mut ctx).unwrap();
+        hook.on_tree_change_async(&event, &mut ctx).await.unwrap();
 
         let prefix = format!("/{}/{}", pid, prefix_role_derived_peer("ctx", "dave"));
         assert_eq!(
@@ -488,8 +490,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn hook_no_op_on_removal() {
+    #[tokio::test]
+    async fn hook_no_op_on_removal() {
         let (hook, cs, li, pid) = fixture();
         plant_role_derived_token(&cs, &li, &pid, "ctx", "dave", "tok");
         let event = TreeChangeEvent {
@@ -501,7 +503,7 @@ mod tests {
             context: None,
         };
         let mut ctx = ExecutionContext::default();
-        hook.on_tree_change(&event, &mut ctx).unwrap();
+        hook.on_tree_change_async(&event, &mut ctx).await.unwrap();
         let prefix = format!("/{}/{}", pid, prefix_role_derived_peer("ctx", "dave"));
         assert_eq!(li.list(&prefix).len(), 1);
     }

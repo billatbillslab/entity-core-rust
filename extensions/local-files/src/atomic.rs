@@ -96,6 +96,15 @@ pub fn atomic_write_stream<F>(target: &Path, fill: F) -> std::io::Result<()>
 where
     F: FnOnce(&mut std::fs::File) -> std::io::Result<()>,
 {
+    let (mut file, tmp_path) = open_stream_tmp(target)?;
+    let filled = fill(&mut file);
+    finish_stream_tmp(target, file, &tmp_path, filled)
+}
+
+/// [`atomic_write_stream`]'s first half, for a caller whose fill awaits (the
+/// awaited reassembler): the temp file beside `target`, and its path. Hand
+/// both, with the fill's result, to [`finish_stream_tmp`].
+pub fn open_stream_tmp(target: &Path) -> std::io::Result<(std::fs::File, std::path::PathBuf)> {
     let dir = target.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "target has no parent")
     })?;
@@ -106,7 +115,7 @@ where
         .write(true)
         .create_new(true)
         .open(&tmp_path);
-    let mut file = match file_result {
+    let file = match file_result {
         Ok(f) => f,
         Err(_) => {
             tmp_path = dir.join(format!(".{basename}.{}.tmp", random_suffix()));
@@ -116,23 +125,32 @@ where
                 .open(&tmp_path)?
         }
     };
+    Ok((file, tmp_path))
+}
 
-    let write_result = (|| -> std::io::Result<()> {
-        fill(&mut file)?;
-        file.sync_all()?;
-        Ok(())
-    })();
+/// [`atomic_write_stream`]'s second half: on a fill that failed, the temp file
+/// is removed and `target` is untouched; otherwise fsync, rename, parent fsync.
+pub fn finish_stream_tmp(
+    target: &Path,
+    file: std::fs::File,
+    tmp_path: &Path,
+    filled: std::io::Result<()>,
+) -> std::io::Result<()> {
+    let write_result = filled.and_then(|()| file.sync_all());
     if let Err(e) = write_result {
         drop(file);
-        let _ = std::fs::remove_file(&tmp_path);
+        let _ = std::fs::remove_file(tmp_path);
         return Err(e);
     }
     drop(file);
 
-    if let Err(e) = std::fs::rename(&tmp_path, target) {
-        let _ = std::fs::remove_file(&tmp_path);
+    if let Err(e) = std::fs::rename(tmp_path, target) {
+        let _ = std::fs::remove_file(tmp_path);
         return Err(e);
     }
+    let dir = target.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "target has no parent")
+    })?;
     fsync_parent(dir)?;
     Ok(())
 }
