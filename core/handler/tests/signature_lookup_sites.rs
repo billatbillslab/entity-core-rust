@@ -106,6 +106,177 @@ const CONSUMERS: &[(&str, &str)] = &[
     ),
 ];
 
+/// ⛔ **THE ENTITY KINDS A FRAME'S `included` MAY CARRY MORE THAN ONE OF, AND
+/// WHOSE CHOICE DECIDES AUTHORITY.** The two detectors below share this list,
+/// and **a gate is only as wide as the shapes in it** (`AGENTS.md`).
+///
+/// ⚠ **It held only the identity needles, and that is exactly how F160's
+/// THIRD spelling got past it** (go `-20-a` §2, R-20-1). `accept_reentry_grant`
+/// read `included.values().find(|e| e.entity_type == TYPE_CAP_TOKEN)` — a
+/// first match in content-hash order over an attacker-writable map, picking
+/// the **capability** this connection's originating authority comes from — and
+/// every detector in this file read it as clean, because a capability token is
+/// not an identity. The sibling spelling on the minting side (*exactly one or
+/// refuse*, written as a loop with a second-hit guard) was invisible twice
+/// over.
+///
+/// The question is not *is this an identity*. It is **does the sender choose
+/// which entity this check runs on**, and a planted entity of any kind the
+/// frame may carry several of answers it the same way.
+const CHOSEN_BY_TYPE: &[&str] = &[
+    "TYPE_PEER",
+    "canonical_peer_id(",
+    "peer_id_of(",
+    "TYPE_CAP_TOKEN",
+    "TYPE_SIGNATURE",
+];
+
+/// ⛔ **THE SHAPE THE SCAN ABOVE CANNOT SEE: A CANDIDATE SELECTED ONE STEP
+/// *ABOVE* THE VERIFY** (post-`0.8.3.29` F160).
+///
+/// > go, `ROUTING-2026-10-19-b` §4: *"go's signature loop was already
+/// > any-candidate. The defect was one step earlier: go took the **first**
+/// > included `system/peer` that derives to the proof's peer_id and judged
+/// > only that one. … **A sweep that looks for 'verify, then return on
+/// > failure' does not see this, and go's own AST gate did not.** Ask of every
+/// > F160 site: is anything selected before the verify runs?"*
+///
+/// ⭐ **Asked of this tree, the answer was yes, at
+/// `connection::presented_credential_relaxes_peers`.** It picked the first
+/// `system/peer` in the chain bundle deriving to the target and verified the
+/// chain under that one hash. Two `system/peer`s with the **same key** and one
+/// extra data member derive to the same `peer_id` under different content
+/// hashes; the bundle is a `BTreeMap` with the wire's `included` merged in, so
+/// a ground decoy sorts first **deterministically** and a correctly-minted
+/// target-issued credential is refused every time. Every signature-shaped
+/// sweep in this file read that site as clean, because the selection was not
+/// of a signature.
+///
+/// **What this detects:** a first-match reduction (`.find(`) over a collection
+/// in a statement that also names one of [`CHOSEN_BY_TYPE`]. It is
+/// **over**-inclusive on purpose — a false positive costs one line in
+/// `IDENTITY_SELECTIONS`; a false negative costs the rule.
+fn identity_first_match_sites(source: &str) -> Vec<String> {
+    let code = strip_comments(&strip_test_modules(source));
+    let mut found = Vec::new();
+    for (idx, _) in code.match_indices(".find(") {
+        // The statement this `.find(` belongs to. ⚠ **Both bounds include
+        // `}`**, and that is not tidiness: a `.find(…)` written as a function's
+        // tail expression has no trailing `;`, so a window bounded only by `;`
+        // runs on into the NEXT function and matches on its identifiers. That
+        // false positive is how this detector first presented — §4.5's
+        // hash-format negotiation, flagged because a `check_response_hello_peer_id`
+        // thirty lines below fell inside its window.
+        let start = code[..idx]
+            .rfind([';', '{', '}'])
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let end = code[idx..]
+            .find([';', '}'])
+            .map(|i| idx + i)
+            .unwrap_or(code.len());
+        let stmt = &code[start..end];
+        if CHOSEN_BY_TYPE.iter().any(|needle| stmt.contains(needle)) {
+            found.push(stmt.split_whitespace().collect::<Vec<_>>().join(" "));
+        }
+    }
+    found
+}
+
+/// Files permitted to select an identity by first match, each with the reason
+/// it is not F160. **An entry here is a claim that the selection cannot be
+/// steered by anyone who can write the set.**
+///
+/// ⚠ **Empty is the correct state, and it is the state after
+/// post-`0.8.3.29`.** The list exists so that a *principled* first match —
+/// should one ever be needed — is a decision somebody writes down, rather than
+/// a line nobody is asked about. The three sites that looked like candidates
+/// are not reductions at all: `verify.rs`'s two and
+/// `extensions/capability`'s resolve an identity **by the hash the signed
+/// token names** (`granter`, `grantee`), so there is one entity and no
+/// selection.
+const IDENTITY_SELECTIONS: &[(&str, &str)] = &[];
+
+/// ⛔ **F160'S THIRD SHAPE — *EXACTLY ONE OR REFUSE*, WHICH IS A SELECTION
+/// FAILURE IN THE OTHER DIRECTION** (post-`0.8.3.29` **DRAFT 2** item 3, go
+/// `R-2`).
+///
+/// ⭐ **This detector exists because the gate above was clean and the defect was
+/// live.** §4.7's identity check did not `.find()` anything — it called a
+/// `sole_*` helper that **refused a frame carrying more than one**
+/// `system/peer`. So:
+///
+/// - `identity_first_match_sites` looks for a **pick** and sees nothing;
+/// - `reductions` looks for a plural locator reduced to one and sees nothing;
+/// - and the behaviour is still *the sender chooses the outcome* — it just
+///   chooses **denial** instead of which candidate gets judged. One planted
+///   entity ends every handshake.
+///
+/// `AGENTS.md`'s rule, earned again: **a gate is only as wide as the shapes in
+/// it, and a new carrier is invisible rather than noisy.** The shape owed this
+/// scanner a line, and the symptom of its absence was the gate *passing*.
+///
+/// **What this detects:** a `sole_`/`exactly_one_` style reduction in a
+/// statement that also names an identity type. Over-inclusive on purpose, same
+/// bargain as the sibling detectors.
+fn identity_sole_of_type_sites(source: &str) -> Vec<String> {
+    const SOLE: &[&str] = &[
+        "sole_included_of_type(",
+        "sole_of_type(",
+        "exactly_one_of_type(",
+    ];
+    let code = strip_comments(&strip_test_modules(source));
+    let mut found = Vec::new();
+    for needle in SOLE {
+        for (idx, _) in code.match_indices(needle) {
+            // The statement, bounded both ways by `;`/`{`/`}` — a tail
+            // expression has no trailing `;`, the same false positive
+            // `identity_first_match_sites` records in its own margin.
+            let start = code[..idx]
+                .rfind([';', '{', '}'])
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            let end = code[idx..]
+                .find([';', '}'])
+                .map(|i| idx + i)
+                .unwrap_or(code.len());
+            let stmt = &code[start..end];
+            if CHOSEN_BY_TYPE.iter().any(|n| stmt.contains(n)) {
+                found.push(stmt.split_whitespace().collect::<Vec<_>>().join(" "));
+            }
+        }
+    }
+    found
+}
+
+/// Files permitted to require *exactly one* of an identity type, each with the
+/// reason the spec says so.
+///
+/// ⚠ **Empty is the correct state.** The one `sole_*` call this tree keeps is
+/// over the **session-proof**, where §4.4 does say *exactly one* — and
+/// `TYPE_SESSION_PROOF` is not an identity, so it never reaches this detector.
+/// The §4.7 `system/peer` call that used to be here is **deleted**: §4.4 says
+/// nothing like that about `system/peer`, and DRAFT 2 item 3 makes the check a
+/// quantifier over every candidate.
+const IDENTITY_SOLE_OF_TYPE: &[(&str, &str)] = &[];
+
+/// Sites that choose an **authority-bearing** entity by type, each with the
+/// reason the sender cannot steer it.
+///
+/// ⛔ **Keyed on `(file, fragment)`, not on the file**, and that is the point:
+/// `connection.rs` is nine thousand lines and held BOTH the defect and this
+/// entry. A file-level allowance would have signed off the next by-type pick
+/// in it, unread — which is how an allow-list becomes the hole.
+const AUTHORITY_SELECTIONS: &[(&str, &str, &str)] = &[(
+    "core/peer/src/connection.rs",
+    "placeholder_cap",
+    "`auth_response` is the authenticate response THIS peer just built, three lines up \
+     — not an inbound frame — so there is nothing for a sender to plant in. The value \
+     is also a placeholder the reentry path never reads: dispatch always supplies the \
+     explicit §7a.2a cap. ⚠ If this ever reads an envelope that arrived, it is F160 \
+     and this entry is wrong.",
+)];
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -127,6 +298,74 @@ fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(p);
         }
     }
+}
+
+/// ⛔ **`#[cfg(test)] mod … { … }` removed before the F160 detectors run, by
+/// brace counting — and this is a SCOPE DECISION, written down because a
+/// scanner that quietly stops looking somewhere prints byte-identically to a
+/// clean one.**
+///
+/// A row that drives F160 has to **build** the attack: a planted decoy, and
+/// usually the very expression the fix deleted, asserted as the row's
+/// precondition (*"the planted token sorts first, so a by-type first match
+/// picks it"*). Those are the defect's shape by necessity. Leaving them in
+/// means ten allow-list entries that grow with every new adversarial row, and
+/// an allow-list nobody can read is the relaxation that kills the rule.
+///
+/// ⚠ **It takes nothing away that was being caught.** With test code included
+/// and only the identity needles, this tree's pick set was **empty** — so the
+/// exclusion hides no site that exists today, and the control test below pins
+/// that both halves still match what they are for. What it does narrow is a
+/// hypothetical: a production path that moves *into* a `#[cfg(test)]` module.
+/// Nothing can, and stay reachable.
+///
+/// Brace counting rather than *"from the first `#[cfg(test)]` to EOF"*: this
+/// tree has five test modules inside `connection.rs` alone, with code between
+/// them, and a cut-to-EOF rule would silently drop a thousand live lines.
+fn strip_test_modules(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(idx) = rest.find("#[cfg(test)]") {
+        let (before, after) = rest.split_at(idx);
+        // Only a `mod` block is a region; `#[cfg(test)]` on a single item is
+        // left alone, and the scan still reads it.
+        let Some(brace) = after.find('{') else {
+            out.push_str(rest);
+            return out;
+        };
+        if !after[..brace].contains("mod ") {
+            out.push_str(&rest[..idx + "#[cfg(test)]".len()]);
+            rest = &rest[idx + "#[cfg(test)]".len()..];
+            continue;
+        }
+        out.push_str(before);
+        let mut depth = 0usize;
+        let mut end = None;
+        for (i, c) in after.char_indices().skip(brace) {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        match end {
+            Some(e) => rest = &after[e..],
+            // Unbalanced: stop stripping rather than swallow the rest of the
+            // file, which would be the scan going blind.
+            None => {
+                out.push_str(after);
+                return out;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Comments removed before scanning.
@@ -158,6 +397,10 @@ fn strip_comments(source: &str) -> String {
 /// explanation; a false negative costs the rule.
 fn reductions(source: &str) -> Vec<String> {
     const REDUCERS: &[&str] = &[".first()", ".next()", ".pop()", ".get(0)", "[0]", ".last()"];
+    // ⚠ **NOT `strip_test_modules`.** That exclusion is the F160 detectors'
+    // scope decision, earned by their widened needles; applying it here would
+    // quietly take F159's reduction scan off the test modules it covers today,
+    // which is the *"a widening can silently narrow"* failure in `AGENTS.md`.
     let code = strip_comments(source);
     let mut found = Vec::new();
     for locator in LOCATORS {
@@ -271,6 +514,109 @@ fn no_signature_lookup_decides_which_signature_is_verified() {
          four sites arch ruled on became nine here.",
         unexpected.join("\n  ")
     );
+    // ⛔ **F160's second half — the selection above the verify.** Collected in
+    // the same pass; see `identity_first_match_sites` for why a signature
+    // sweep is structurally blind to it.
+    let mut identity_picks: BTreeSet<String> = BTreeSet::new();
+    for path in &files {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        // Integration-test files are test code, exactly as a `#[cfg(test)]
+        // mod` is — `strip_test_modules`'s margin carries the whole scope
+        // decision and the evidence that it hides nothing live. Four of this
+        // tree's `tests/*.rs` build a frame and then pick a signature out of
+        // it by type, which is the row doing its job.
+        if rel.contains("/tests/") {
+            continue;
+        }
+        let Ok(source) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        for stmt in identity_first_match_sites(&source) {
+            identity_picks.insert(format!("{rel}: {stmt}"));
+        }
+        for stmt in identity_sole_of_type_sites(&source) {
+            identity_picks.insert(format!("{rel}: {stmt}"));
+        }
+    }
+    // Both allow-lists feed one verdict: the two detectors answer the same
+    // question — *does the sender decide the outcome of this identity check?*
+    // — and a reader should not have to work out which one fired to know that.
+    let identity_allowed: BTreeSet<String> = IDENTITY_SELECTIONS
+        .iter()
+        .chain(IDENTITY_SOLE_OF_TYPE.iter())
+        .map(|(f, _)| (*f).to_string())
+        .collect();
+    let site_allowed = |s: &str| {
+        let (file, stmt) = s.split_once(": ").unwrap_or((s, ""));
+        identity_allowed.contains(file)
+            || AUTHORITY_SELECTIONS
+                .iter()
+                .any(|(f, fragment, _)| *f == file && stmt.contains(fragment))
+    };
+    let unexpected_picks: Vec<String> = identity_picks
+        .iter()
+        .filter(|s| !site_allowed(s))
+        .cloned()
+        .collect();
+    assert!(
+        unexpected_picks.is_empty(),
+        "an IDENTITY is selected by first match, and a verify runs on the one \
+         selected:\n  {}\n\n\
+         This is F160 one step above the signature loop, which is where go found it and \
+         where every signature-shaped sweep in this file is blind. Two `system/peer` \
+         entities with the same `public_key` and `key_type` derive to the SAME `peer_id` \
+         under DIFFERENT content hashes — one extra data member is enough — so \
+         `.find(derives to the peer I want)` is a choice the sender makes, and a \
+         `BTreeMap` makes it deterministically. Try every candidate and accept if ANY \
+         verifies, or address the identity by a hash that something signed.\n\n\
+         If the site is principled, add it to `IDENTITY_SELECTIONS` with the reason.",
+        unexpected_picks.join("\n  ")
+    );
+    // The same both-directions pin the consumers get: an entry that stops
+    // matching is a decision too.
+    let vanished_picks: Vec<String> = identity_allowed
+        .iter()
+        .filter(|f| {
+            !identity_picks
+                .iter()
+                .any(|s| s.starts_with(&format!("{f}:")))
+        })
+        .cloned()
+        .collect();
+    assert!(
+        vanished_picks.is_empty(),
+        "these files are pinned in `IDENTITY_SELECTIONS` and no longer first-match an \
+         identity:\n  {}\n\n\
+         Either the selection was fixed (delete the entry, in this edit) or it moved. \
+         Say which.",
+        vanished_picks.join("\n  ")
+    );
+    // The same pin for the authority list. ⚠ **A false GONE is the shape this
+    // catches:** an entry that stops matching because the *detector* broke
+    // reads exactly like one that stops matching because the site was fixed.
+    let vanished_authority: Vec<&str> = AUTHORITY_SELECTIONS
+        .iter()
+        .filter(|(f, fragment, _)| {
+            !identity_picks.iter().any(|s| {
+                let (file, stmt) = s.split_once(": ").unwrap_or((s.as_str(), ""));
+                file == *f && stmt.contains(fragment)
+            })
+        })
+        .map(|(_, fragment, _)| *fragment)
+        .collect();
+    assert!(
+        vanished_authority.is_empty(),
+        "these sites are pinned in `AUTHORITY_SELECTIONS` and the detector no longer \
+         finds them:\n  {}\n\n\
+         Either the pick was removed (delete the entry, in this edit) or the DETECTOR \
+         stopped matching — and the second prints identically to a clean tree.",
+        vanished_authority.join("\n  ")
+    );
+
     let vanished: Vec<String> = allowed.difference(&consumers).cloned().collect();
     assert!(
         vanished.is_empty(),
@@ -321,5 +667,132 @@ fn the_detector_matches_a_reduction_and_ignores_a_sweep() {
     assert!(
         reductions(unrelated).is_empty(),
         "the detector reached past the end of the statement"
+    );
+}
+
+/// ⛔ **The third shape's own witness — because the gate was GREEN while §4.7
+/// was live, and a detector added without one is the same silence again.**
+///
+/// The input is the exact statement this tree shipped: a `sole_*` helper over
+/// `TYPE_PEER`, refusing a frame that carries two. Nothing in
+/// `identity_first_match_sites` or `reductions` matches it, which is why both
+/// are asserted blind here — that pair of negative assertions is the record of
+/// *why* a third detector exists, and it is what would redden if someone
+/// widened one of the first two and deleted this one as redundant.
+#[test]
+fn the_sole_of_type_detector_sees_what_the_first_match_detector_cannot() {
+    let refuses_two = r#"
+        let peer_entity = sole_included_of_type(envelope, entity_types::TYPE_PEER)?;
+    "#;
+    assert_eq!(
+        identity_sole_of_type_sites(refuses_two).len(),
+        1,
+        "the third detector missed *exactly one or refuse* over an identity type — the \
+         shape that was live at §4.7 while this whole file read clean"
+    );
+    assert!(
+        identity_first_match_sites(refuses_two).is_empty() && reductions(refuses_two).is_empty(),
+        "one of the first two detectors now covers this shape, so the third is \
+         redundant — check that before deleting it, and keep ONE witness either way"
+    );
+
+    // §4.4 does say *exactly one* session-proof, and a proof is not an
+    // identity: the helper is right there and must not fire.
+    let proof = r#"
+        let proof_entity = sole_included_of_type(envelope, TYPE_SESSION_PROOF)?;
+    "#;
+    assert!(
+        identity_sole_of_type_sites(proof).is_empty(),
+        "the detector fired on the session-proof call, which §4.4 licenses — an \
+         over-firing gate gets relaxed, and a relaxed gate is the rule's second death"
+    );
+}
+
+/// ⛔ **The widened needle's positive control — the exact line this tree ran
+/// until `accept_reentry_grant` was fixed** (F160's third spelling, go
+/// `-20-a` §3, R-20-1).
+///
+/// ⭐ **Written because the gate was GREEN while the defect was live.** The
+/// detectors read `.find(` and `sole_*` against *identity* needles, and the
+/// entity being chosen out of an attacker-writable `included` was a
+/// **capability token** — so every sweep in this file reported clean on a
+/// first match that decided which authority this connection would hold. A
+/// gate is only as wide as the shapes in it, and the symptom of the missing
+/// shape was the gate passing.
+#[test]
+fn the_detector_sees_an_authority_chosen_by_type_not_only_an_identity() {
+    let was_live = r#"
+        let cap = match envelope
+            .included
+            .values()
+            .find(|e| e.entity_type == entity_types::TYPE_CAP_TOKEN)
+        {
+            Some(c) => c.clone(),
+            None => return,
+        };
+    "#;
+    assert_eq!(
+        identity_first_match_sites(was_live).len(),
+        1,
+        "the detector missed a capability chosen by type out of `included` — it is the \
+         line go removed from `AcceptReentryGrant` and the one this tree ran, and a \
+         scanner that cannot see it reports the defect as clean"
+    );
+
+    // The minting side's spelling of the same choice: *exactly one or refuse*,
+    // written as a loop with a second-hit guard. Neither detector sees a loop,
+    // which is why `reentry_grant_cap` reads the root instead — recorded here
+    // so the next reader knows the gap is known and closed by construction,
+    // not by this grep.
+    let fixed = r#"
+        let cap = crate::remote::reentry_grant_cap(envelope)?;
+    "#;
+    assert!(
+        identity_first_match_sites(fixed).is_empty()
+            && identity_sole_of_type_sites(fixed).is_empty(),
+        "the detector fired on the fix — an over-firing gate gets relaxed, and a relaxed \
+         gate is the rule's second death"
+    );
+}
+
+/// ⛔ **`strip_test_modules` must remove a test module and KEEP what follows
+/// it.** A stripper that ran to EOF would take a thousand live lines of
+/// `connection.rs` with it and the scan would print clean.
+#[test]
+fn stripping_test_modules_keeps_the_code_between_them() {
+    let source = r#"
+fn production_one() { let a = pick(TYPE_CAP_TOKEN); }
+
+#[cfg(test)]
+mod tests {
+    fn a_row() { let decoy = things.find(|e| e.entity_type == TYPE_CAP_TOKEN); }
+}
+
+fn production_two() { let b = other(TYPE_PEER); }
+
+#[cfg(test)]
+mod more_tests {
+    fn another_row() { let d = things.find(|e| e.entity_type == TYPE_SIGNATURE); }
+}
+
+fn production_three() {}
+"#;
+    let stripped = strip_test_modules(source);
+    for kept in ["production_one", "production_two", "production_three"] {
+        assert!(
+            stripped.contains(kept),
+            "`{kept}` was dropped — the stripper is eating live code, and the scan then \
+             reports a tree it never read as clean"
+        );
+    }
+    for gone in ["a_row", "another_row"] {
+        assert!(
+            !stripped.contains(gone),
+            "`{gone}` survived — the exclusion this file documents is not happening"
+        );
+    }
+    assert!(
+        identity_first_match_sites(source).is_empty(),
+        "the adversarial rows inside the test modules reached the detector"
     );
 }

@@ -197,6 +197,31 @@ pub trait RemoteEndpoint: Send + Sync {
         true
     }
 
+    /// ⛔ **THE BINDING THIS ENDPOINT'S SESSION RAN OVER, BECAUSE THE AUTHOR
+    /// HAS TO KNOW IT `[MUST]`** (§4.2a; §4.0a *"What a binding that is not
+    /// secure costs"*).
+    ///
+    /// > *"Over `plain` … a request can be presented again within its signed
+    /// > lifetime (§4.2a)"* — so **every request authored over a binding that
+    /// > is not secure carries `expires_at`**, and only the author can set it,
+    /// > because the signature covers it and a carrier cannot re-sign.
+    ///
+    /// ⭐ **On the trait and not just on `RemoteConnection`, because the
+    /// authoring site holds a `&dyn RemoteEndpoint`.** `send_execute` is the
+    /// one outbound authoring path in this crate; it needs the answer, and an
+    /// inherent method on one implementor is invisible there.
+    ///
+    /// ⚠ **The default is `ecs` for the endpoints that run no §4.0 session at
+    /// all** — the §6.11(b) inbound-reentry endpoint answers over a session
+    /// the *other* side established and the HTTP endpoint has none. Both are
+    /// secure-or-absent rather than `plain`: no registered non-secure binding
+    /// reaches either, and defaulting to the floor keeps the obligation off
+    /// paths that cannot be `plain`. An endpoint that ever CAN be `plain`
+    /// overrides this, and `RemoteConnection` does.
+    fn channel(&self) -> &str {
+        entity_protocol::channel::CHANNEL_ECS
+    }
+
     fn auth_included(&self) -> &HashMap<Hash, Entity>;
     fn next_request_id(&self) -> String;
     fn transport_type(&self) -> &'static str;
@@ -366,6 +391,18 @@ pub struct RemoteConnection {
     /// than *what ran* — which is the exact distinction CH-PY-3 makes the field
     /// required to preserve.
     channel: String,
+    /// ⛔ **§4.0 STEP 3 — DID THIS SESSION END AT A RECEIVED `CLOSE`?** Shared
+    /// with the session reader, which sets it when a `CLOSE` message opens.
+    /// Read together with [`Self::channel`] through
+    /// [`crate::session_link::CloseDisposition::read`], which is the one place
+    /// the binding's security is applied.
+    ///
+    /// ⚠ **Both halves are needed and neither is enough.** A `CLOSE` over a
+    /// binding that is not secure proves nothing — anyone on the path can write
+    /// one — so a peer that answered *not admitted* from this flag alone would
+    /// invite a resend of work that may have run. That is why the disposition
+    /// is computed from the pair and never from the flag.
+    close_received: Arc<AtomicBool>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -391,6 +428,10 @@ impl RemoteConnection {
     }
 
     /// The channel binding this connection's session ran over (§4.3).
+    ///
+    /// ⚠ **Also the `RemoteEndpoint::channel` override** — kept as an inherent
+    /// method too because `connect_and_pool` reads it off the concrete type
+    /// before the endpoint is boxed.
     pub fn channel(&self) -> &str {
         &self.channel
     }
@@ -399,9 +440,46 @@ impl RemoteConnection {
     pub fn discarded_responses(&self) -> u64 {
         self.discarded_responses.load(Ordering::Relaxed)
     }
+
+    /// ⛔ **§4.0 *Close* (3) and *What a caller learns* — the ONE place this
+    /// connection turns "the session ended under your request" into the fact
+    /// §4.0 says the caller gets `[MUST]`.**
+    ///
+    /// ⭐ **One function, because the two call sites are the same question
+    /// asked a few microseconds apart** — a reader that ended before the
+    /// request was registered, and one that ended after — and the §4.0 answer
+    /// does not depend on which. Splitting it is how one of the two ends up
+    /// reporting the pessimistic fact forever while the other is fixed.
+    ///
+    /// ⚠ **`CloseDisposition::read` takes the channel this session actually
+    /// ran**, never a default; see its own definition for why the pair is
+    /// irreducible.
+    fn session_ended_error(&self, what: &str) -> PeerError {
+        let disposition = crate::session_link::CloseDisposition::read(
+            self.close_received.load(Ordering::Acquire),
+            &self.channel,
+        );
+        let detail = format!(
+            "{what} ({}, channel {}, §4.0 Close step 3)",
+            disposition.as_str(),
+            self.channel
+        );
+        match disposition {
+            crate::session_link::CloseDisposition::NotAdmitted => PeerError::NotAdmitted(detail),
+            crate::session_link::CloseDisposition::OutcomeUnknown => {
+                PeerError::ConnectionBroken(detail)
+            }
+        }
+    }
 }
 
 impl RemoteEndpoint for RemoteConnection {
+    // §4.2a: what the author needs to know about this session's binding. The
+    // field is set from the session that actually ran (CH-PY-3), never
+    // defaulted — see the field's own note.
+    fn channel(&self) -> &str {
+        &self.channel
+    }
     fn remote_peer_id(&self) -> &str {
         &self.remote_peer_id
     }
@@ -461,7 +539,7 @@ impl RemoteEndpoint for RemoteConnection {
             // check and the insert uncovered.
             if self.reader_ended.load(Ordering::Acquire) {
                 self.pending.lock().unwrap().remove(&request_id);
-                return Err(PeerError::ConnectionError(READER_ENDED_ERROR.to_string()));
+                return Err(self.session_ended_error(READER_ENDED_ERROR));
             }
 
             let write_res = {
@@ -480,10 +558,15 @@ impl RemoteEndpoint for RemoteConnection {
                     Ok(r)
                 }
                 Ok(Err(_)) => {
+                    // ⛔ **§4.0 STEP 3 — THE REQUEST WAS OUTSTANDING WHEN THE
+                    // DIRECTION ENDED, AND WHICH FACT THAT IS DEPENDS ON THE
+                    // BINDING `[MUST]`.** The sender was dropped by the reader
+                    // task's `pending.clear()`, which runs on exit: this is
+                    // precisely *"outstanding at the other end's `CLOSE`"* or
+                    // *"after `connection_broken`"*, and before this they were
+                    // one string.
                     self.pending.lock().unwrap().remove(&request_id);
-                    Err(PeerError::ConnectionError(
-                        "reader task terminated before response".to_string(),
-                    ))
+                    Err(self.session_ended_error("the session ended before a response"))
                 }
                 Err(_) => {
                     self.pending.lock().unwrap().remove(&request_id);
@@ -1159,9 +1242,12 @@ pub async fn connect_and_pool(
     shared: &Arc<crate::PeerShared>,
     addr: &str,
 ) -> Result<Arc<dyn RemoteEndpoint>, PeerError> {
+    // §4.0a: the address names its binding, and the transport beneath it is
+    // what the connector dials. `ecs` for an address that names none.
+    let (channel, transport_addr) = crate::session_link::split_dial_address(addr);
     let conn = shared
         .connector
-        .connect(addr)
+        .connect(&transport_addr)
         .await
         .map_err(|e| PeerError::ConnectionError(format!("connect to {}: {}", addr, e)))?;
     // §6.11(b): hand the reader a reentry dispatch context so deliveries
@@ -1177,6 +1263,7 @@ pub async fn connect_and_pool(
         // this is the **asymmetric** establishment §6.6 describes — one party
         // requested service — and it MUST NOT mint the reciprocal grant.
         false,
+        channel,
     )
     .await?;
     let remote_peer_id = remote.remote_peer_id.clone();
@@ -1388,7 +1475,35 @@ pub async fn get_or_connect(
         }
     }
 
-    let transport_conn = connector.connect(&addr).await.map_err(|e| {
+    // ⛔ **THE BINDING SCHEME IS STRIPPED BEFORE THE CONNECTOR SEES IT, AND
+    // THE FULL ADDRESS IS WHAT THE SESSION LAYER READS `[MUST]`** (§4.0a; S-26,
+    // second half).
+    //
+    // `split_dial_address` returns *(the binding this address names, the
+    // transport address beneath it)*. The connector dials the second; the
+    // first reaches the session through `adopt_transport_connection`, which
+    // re-splits `addr` for exactly that. **So this call gets `transport_addr`
+    // and `adopt_transport_connection` gets `addr`** — two different values on
+    // purpose, and conflating them is a defect in whichever direction you
+    // conflate them.
+    //
+    // ⛔ **MEASURED, not foreseen, and it is S-26's own lesson arriving a
+    // second time in one commit.** Teaching the *resolver* to emit
+    // `plain://host:port` (R-6) made every such dial fail at the connector:
+    // `strip_prefix("tcp://").unwrap_or(addr)` left the scheme on, so the TCP
+    // connector tried to resolve `plain://127.0.0.1:34481` as a host and port.
+    // go's row then reported *"the target never dialed the counterpart's plain
+    // profile"* — a different sentence from the *"opened with ECS"* it
+    // reported before, which is how we knew the resolver half had landed and
+    // the dial half had not.
+    //
+    // ⚠ **`connect_and_pool` already did this and this path did not.** One
+    // address string, two dial sites, and only one of them split it — the
+    // unit row for R-6 asserts the resolver's RETURN VALUE and so could not
+    // see the second site at all. The instrument was the cross-impl row, as
+    // `CONFORMANCE-GATES.md` says it is for anything with a seam in it.
+    let (_binding, transport_addr) = crate::session_link::split_dial_address(&addr);
+    let transport_conn = connector.connect(&transport_addr).await.map_err(|e| {
         PeerError::ConnectionError(format!("connect to {} at {}: {}", peer_id, addr, e))
     })?;
 
@@ -1454,6 +1569,10 @@ async fn adopt_transport_connection(
     // The dispatch context is threaded to the reader (reentry) AND to the
     // §5 keepalive spawn below — clone the Arc before the move.
     let keepalive_shared = reentry.clone();
+    // §4.0a: whichever binding this address names. A traversed path carries no
+    // scheme, so it is `ecs` — the floor, and the only binding a browser leg
+    // can complete (channel §5).
+    let (channel, _) = crate::session_link::split_dial_address(addr);
     let conn = perform_connect_with_dispatch(
         transport_conn,
         keypair,
@@ -1464,6 +1583,7 @@ async fn adopt_transport_connection(
         // §3.2 `pair` key and the §6.5 browser leg at its rendezvous key — but
         // it is the key that decides, never the fact of having traversed.
         established_via_rendezvous_key,
+        channel,
     )
     .await
     .map_err(|e| PeerError::ConnectionError(format!("handshake with {}: {}", peer_id, e)))?;
@@ -1843,12 +1963,19 @@ pub(crate) fn write_held_session_entity(
         chain: vec![conn.capability.content_hash],
     };
 
-    // R6-g: remote_public_key is optional. Try to extract from the
-    // identity entity in auth_included; None if absent or undecodable.
+    // R6-g: remote_public_key is optional. Read from the identity the
+    // handshake **verified** — the entity whose content hash is
+    // `conn.remote_identity_hash` — not from whichever `system/peer` the frame
+    // carries first (F160, post-`0.8.3.29`: *is anything selected before the
+    // verify runs?*). `None` when absent or undecodable, as before.
+    //
+    // ⚠ The key written here is what a later session read reports as the
+    // remote's, so a first-match pick meant a planted `system/peer` could put
+    // a stranger's key into our own session record while every honest
+    // handshake looked identical.
     let remote_public_key = conn
         .auth_included
-        .values()
-        .find(|e| e.entity_type == entity_crypto::TYPE_PEER)
+        .get(&conn.remote_identity_hash)
         .and_then(extract_pubkey_from_peer_entity);
 
     // Read existing session entity (if any) and merge, preserving
@@ -2146,10 +2273,10 @@ pub fn resolve_transport_address(
         // so we extract the URL uniformly and hand it to the outbound
         // dispatcher which routes by scheme (tcp://, ws://, wss://,
         // http://, https://) via MultiConnector.
-        let endpoint_url = match entity.entity_type.as_str() {
+        let (endpoint_url, channel) = match entity.entity_type.as_str() {
             crate::transport_profile::TYPE_PEER_TRANSPORT_TCP => {
                 match crate::transport_profile::TcpProfileData::from_entity(&entity) {
-                    Ok(profile) => profile.endpoint_url,
+                    Ok(profile) => (profile.endpoint_url, profile.channel),
                     Err(e) => {
                         diagnostics.push(format!("{}: tcp decode failed: {}", entry.path, e));
                         continue;
@@ -2158,7 +2285,7 @@ pub fn resolve_transport_address(
             }
             crate::transport_profile::TYPE_PEER_TRANSPORT_HTTP => {
                 match crate::transport_profile::HttpProfileData::from_entity(&entity) {
-                    Ok(profile) => profile.endpoint_url,
+                    Ok(profile) => (profile.endpoint_url, profile.channel),
                     Err(e) => {
                         diagnostics.push(format!("{}: http decode failed: {}", entry.path, e));
                         continue;
@@ -2177,6 +2304,61 @@ pub fn resolve_transport_address(
             diagnostics.push(format!("{}: empty endpoint.url", entry.path));
             continue;
         }
+        // ⛔ **S-26 — THE PROFILE'S `channel` IS WHAT THIS DIAL SPEAKS, AND
+        // IT IS APPLIED HERE `[MUST]`** (§4.0a *"A dialer speaks only the
+        // binding an address names"*; §3.13 `system/transport.channel`).
+        //
+        // ⭐ **Applied at RESOLUTION, not at the connect, and that is the
+        // whole fix.** The one address string this function returns is what
+        // every dial path then hands to `split_dial_address` — so naming the
+        // binding in the address is what makes the existing `plain://` /
+        // `tls13://` machinery cover a *published profile* too. `split_dial_
+        // address` was already right (go confirmed it); the defect was that
+        // the profile's name never reached it, and **every profile a
+        // counterpart published naming `plain` was dialed over `ecs`.**
+        //
+        // ⚠ **Invisible to every row we had**, because a same-side dial of
+        // our own profiles never names a non-floor binding: the only
+        // instrument is a counterpart that publishes one and watches its
+        // opening bytes, which is exactly go's
+        // `liveness.liveness_plain_dial_carries_expires_at`.
+        let endpoint_url = match channel.as_deref() {
+            // Absent is the floor (§4.0a), and so is the floor written out:
+            // both mean "no binding scheme on the address".
+            None | Some(entity_protocol::channel::CHANNEL_ECS) => endpoint_url,
+            Some(named) => {
+                // The binding scheme implies TCP beneath it (§4.0a's three
+                // bindings are all ordered byte streams; `split_dial_address`
+                // carries the same note). A profile that names one over an
+                // address we cannot compose it with is REFUSED here rather
+                // than dialed over the floor — a non-secure binding is never
+                // reached by accident, and neither is a secure one skipped.
+                let Some(host) = endpoint_url.strip_prefix("tcp://") else {
+                    diagnostics.push(format!(
+                        "{}: channel {:?} on a {} address — §4.0a's bindings compose with \
+                         tcp:// only, so this profile is not dialable as published (A-R16-1)",
+                        entry.path,
+                        named,
+                        endpoint_url
+                            .split_once("://")
+                            .map_or("scheme-less", |(s, _)| s)
+                    ));
+                    continue;
+                };
+                // An unregistered name is refused, never defaulted to the
+                // floor — `initiate_on` says why at its own definition, and
+                // refusing it HERE means we do not open a socket for it.
+                if !entity_protocol::channel::is_registered(named) {
+                    diagnostics.push(format!(
+                        "{}: channel {:?} names no §4.0a binding; a typo is not a reason to \
+                         speak the floor instead",
+                        entry.path, named
+                    ));
+                    continue;
+                }
+                format!("{named}://{host}")
+            }
+        };
         return Ok(endpoint_url);
     }
 
@@ -2246,7 +2428,15 @@ pub async fn perform_connect(
 ) -> Result<RemoteConnection, PeerError> {
     // No dispatch context and no §3 key: a bare client handshake (carrier,
     // srflx probe, tests) never mints the reciprocal grant.
-    perform_connect_with_dispatch(conn, keypair, home_format, None, false).await
+    perform_connect_with_dispatch(
+        conn,
+        keypair,
+        home_format,
+        None,
+        false,
+        entity_protocol::channel::CHANNEL_ECS,
+    )
+    .await
 }
 
 /// As [`perform_connect`], but with an optional dialer-side §6.11(b) reentry
@@ -2263,6 +2453,7 @@ pub async fn perform_connect_with_dispatch(
     home_format: u8,
     reentry: Option<Arc<crate::PeerShared>>,
     established_via_rendezvous_key: bool,
+    channel: &str,
 ) -> Result<RemoteConnection, PeerError> {
     // ── §4.0: the key exchange, before anything is a frame ─────────────────
     //
@@ -2271,8 +2462,13 @@ pub async fn perform_connect_with_dispatch(
     // breakable is removed from offers, never kept as a fallback"*, and *"no
     // peer redials with an older one"*. So a dial at a pre-`.26` listener fails
     // here and MUST NOT retry in plaintext.
-    let link = crate::session_link::initiate(conn.reader, conn.writer).await?;
+    let link = crate::session_link::initiate_on(channel, conn.reader, conn.writer).await?;
     let binding = link.binding;
+    // §4.0 step 3's observable, taken BEFORE the reader is boxed away. The
+    // reader half goes into a task; this is the handle the connection keeps so
+    // the question *"did it close or was it truncated?"* can still be asked
+    // after that task exits.
+    let close_received = Arc::clone(&link.close_received);
     // Re-boxed to the trait objects the reader loop and the writer mutex below
     // already take. ⚠ **This erases `SessionWriter::send_close`**, which is the
     // one §4.0 affordance that is not reachable through `AsyncWrite` — see
@@ -2285,7 +2481,18 @@ pub async fn perform_connect_with_dispatch(
     // §4.5: advertise our negotiation surface (preference-ordered formats from
     // our home format; full key_type accept-set). Held on the `Connection` so
     // the first-frame check and the `authenticate` we build read one source.
-    let mut session = entity_protocol::Connection::for_session(keypair.peer_id(), binding, false);
+    // ⛔ **K-1: the proof names the binding that actually ran.** `link.channel`
+    // comes out of the handshake driver, not from `channel` as asked for — the
+    // two agree, and reading the one the session produced is what keeps them
+    // agreeing if a driver ever answers a different binding than it was called
+    // for. `session.channel` is then the single source for the proof, for
+    // `system/connection.parameters.channel`, and for `is_secure`.
+    let mut session = entity_protocol::Connection::for_session_on(
+        keypair.peer_id(),
+        binding,
+        false,
+        link.channel,
+    );
     session.set_local_advertisement(home_format, keypair.key_type().label());
 
     // --- §4.1 / §4.7: READ the responder's first frame, and authenticate it ---
@@ -2405,13 +2612,23 @@ pub async fn perform_connect_with_dispatch(
         .map(|(h, e)| (*h, e.clone()))
         .collect();
 
-    // Extract remote peer's identity hash from the capability token's granter field,
-    // or find the system/peer entity in included.
-    let remote_identity_hash = auth_included
-        .values()
-        .find(|e| e.entity_type == entity_crypto::TYPE_PEER)
-        .map(|e| e.content_hash)
-        .unwrap_or(Hash::zero());
+    // ⛔ **THE VERIFIED IDENTITY, NOT THE FIRST `system/peer` IN THE FRAME —
+    // F160, one step above a verify `[MUST]`** (post-`0.8.3.29`).
+    //
+    // This read `auth_included.values().find(|e| e.entity_type == TYPE_PEER)`:
+    // *any* `system/peer` the responder's frame happened to carry, with no
+    // derivation test and no tie to the handshake at all. `session` already
+    // holds the answer and it is the only trustworthy one — §4.7 derived it
+    // from the `system/peer` whose key the proof's signature verified against
+    // (`verify_responder_first_frame`, which also refuses a frame carrying
+    // more than one `system/peer`, B C-5).
+    //
+    // ⚠ **The old read was the `hello.timestamp` shape of this class:** it
+    // agreed with the verified value on every honest frame, so no row could
+    // tell them apart, and diverged only when a second identity was planted —
+    // at which point this peer writes a `PeerSession` keyed on a stranger's
+    // hash and every later M6 compare against it fails.
+    let remote_identity_hash = session.remote_identity_hash.unwrap_or_else(Hash::zero);
 
     tracing::info!(remote_peer = %remote_peer_id, "outbound: handshake complete");
 
@@ -2589,6 +2806,7 @@ pub async fn perform_connect_with_dispatch(
         discarded_responses,
         // CH-PY-3: what ran, taken from the session that ran it.
         channel: session.channel.clone(),
+        close_received,
     })
 }
 
@@ -2693,24 +2911,65 @@ pub(crate) fn build_reentry_grant_envelope(
     Ok(envelope)
 }
 
-/// Pick the capability token out of a grant frame built by
-/// [`build_reentry_grant_envelope`] — the §6.5 ledger's resolution key.
+/// ⛔ **THE CAPABILITY A §6.5 REENTRY-GRANT FRAME CARRIES IS THE ONE ITS ROOT
+/// NAMES, AND THIS IS THE ONE FUNCTION THAT ANSWERS THAT `[MUST]`** — F160's
+/// **third spelling**, swept out of all three trees by `entity-core-go`
+/// (`-20-a` §2–§3).
 ///
-/// That builder includes exactly one; the second-hit guard keeps a future change
-/// to it from silently registering the wrong entity as the wieldable cap.
-/// Mirrors `entity-core-go`'s `reciprocalCapEntity`.
-pub(crate) fn reciprocal_cap_hash(grant: &Envelope) -> Option<Hash> {
-    let mut found = None;
-    for entity in grant.included.values() {
-        if entity.entity_type != entity_types::TYPE_CAP_TOKEN {
-            continue;
-        }
-        if found.is_some() {
-            return None;
-        }
-        found = Some(entity.content_hash);
+/// **What it was.** Both halves of the §6.5 mutual mint took *the one*
+/// `system/capability/token` out of `included` — the acceptance side by first
+/// match in map order, this side by *exactly one or refuse*. Neither asked the
+/// root, which has named the cap all along: [`build_reentry_grant_envelope`]
+/// hands `cap_entity` to `build_connect_execute`, so the EXECUTE's `params`
+/// **is** the cap, in full.
+///
+/// **Why that is the defect and not a tidiness point.** `included` is outside
+/// anything the author signed and is a `BTreeMap<Hash, _>` iterated in
+/// content-hash order, so a planted second token is not a coin flip here the
+/// way it is in a randomised-map language — it sorts first, or it does not,
+/// **deterministically**. Either spelling then hands the outcome to whoever can
+/// write the map: the first match picks the decoy (which fails the granter leg,
+/// and the honest grant is dropped with it), and *exactly one or refuse* ends
+/// the grant outright. ⚠ **That second shape is the one no gate of ours saw** —
+/// `signature_lookup_sites.rs` reads `.find(` and `sole_*` against *identity*
+/// needles, and a capability token is neither.
+///
+/// **The consequence, stated narrowly** (go's framing, which holds here): the
+/// frame has one author, so a third party plants into its `included` only from
+/// on path, which over a secure binding means not at all. What is lost is
+/// originating authority — the pre-mutual-minting state — not authority
+/// forged. It is reported and fixed as the **class**, not for its severity.
+///
+/// ⭐ **One function, both sides.** The minting side keys its
+/// `minted_reentry_grants` ledger on what it believes it sent, and the
+/// accepting side installs what it believes it got; if those two answers come
+/// from two pieces of code they can disagree, and the symptom is a counterpart
+/// wielding a cap we do not recognise. They are one answer now.
+///
+/// `None` means **the root names no capability** — `params` absent, not an
+/// entity, carrying no `content_hash`, or not a `system/capability/token`.
+/// Nothing is picked out of `included` in its place.
+pub(crate) fn reentry_grant_cap(grant: &Envelope) -> Option<Entity> {
+    let params = entity_wire::cbor_map_field_raw(&grant.root.data, "params")?;
+    // `decode_entity`, not `decode_entity_parts`: it **requires** the carried
+    // `content_hash`, and here that hash is load-bearing twice over — it is the
+    // ledger key the counterpart names when it wields by reference, and it is
+    // the target the granter's signature covers. A params entity that omits it
+    // is a root that named nothing.
+    let cap = entity_wire::decode_entity(params).ok()?;
+    if cap.entity_type != entity_types::TYPE_CAP_TOKEN {
+        return None;
     }
-    found
+    Some(cap)
+}
+
+/// The §6.5 ledger's resolution key — [`reentry_grant_cap`]'s hash.
+///
+/// Keyed on the cap's content hash because that is the value the counterpart
+/// puts in its EXECUTE `capability` field when it wields by reference (§6.5
+/// ruling 2026-08-07).
+pub(crate) fn reciprocal_cap_hash(grant: &Envelope) -> Option<Hash> {
+    reentry_grant_cap(grant).map(|cap| cap.content_hash)
 }
 
 /// Reader task body. Loops reading frames off the connection's read half,
@@ -3570,7 +3829,54 @@ pub async fn send_execute(
     // peer-id, so a value derived from the address we are sending to would be
     // self-confirming. `remote_peer_id()` is the authenticated counterpart.
     let audience = conn.remote_peer_id();
-    let envelope = build_authenticated_execute(
+    // ⛔ **A REQUEST AUTHORED OVER A BINDING THAT IS NOT SECURE CARRIES
+    // `expires_at` `[MUST]`** (§4.2a; §4.0a *"What a binding that is not secure
+    // costs"* — *"a request can be presented again within its signed
+    // lifetime"*).
+    //
+    // ⭐ **ONE SITE, because `send_execute` is this crate's one outbound
+    // authoring path** — the same reason the bare-connect fix lives here
+    // (`make_execute_fn`'s remote branch, the SDK and every handler
+    // sub-dispatch reach the wire through it). A fix at `Peer::execute` would
+    // have left the sub-dispatch path authoring without one, and the
+    // subscription delivery that go's row drives is exactly a sub-dispatch.
+    //
+    // ⛔ **`AuthoredTerms` existed with NO caller, and its doc comment is why
+    // it stayed that way**: *"`ecs` is the only binding we serve … the door
+    // exists because the day either changes — `plain` …"*. That day was
+    // `33d6e88`, when this peer began serving all three bindings, and S-26
+    // made it dial one. **A comment explaining why a surface is unexercised is
+    // a standing instruction not to try, and it never expires on its own**
+    // (`TESTING-AND-EVIDENCE.md`) — this one was true when written and had
+    // been false for a day.
+    //
+    // ⚠ **The deadline is the author's, so it is set here and not by the
+    // sender further down**: the signature covers it and a carrier cannot
+    // re-sign. §4.2a gives no value, so this is a policy choice — the
+    // connection's own request timeout, which is the window this caller will
+    // actually wait, rather than a number invented for the field.
+    //
+    // ⚠ **Secure bindings are left ABSENT, not given a far-future value.** A
+    // request on its author's own session over a secure binding needs none
+    // (§4.2a), and ONE VALUE ONE ENCODING says absent is how *no deadline* is
+    // spelled.
+    let terms = if entity_protocol::channel::is_secure(conn.channel()) {
+        AuthoredTerms::default()
+    } else {
+        let deadline =
+            crate::liveness::now_ms().saturating_add(DEFAULT_REQUEST_TIMEOUT.as_millis() as u64);
+        tracing::debug!(
+            remote_peer = %audience,
+            channel = conn.channel(),
+            expires_at = deadline,
+            "§4.2a: authoring `expires_at` — this session's binding is not secure"
+        );
+        AuthoredTerms {
+            expires_at: Some(deadline),
+            once: None,
+        }
+    };
+    let envelope = build_authenticated_execute_with(
         keypair,
         effective_cap,
         conn.auth_included(),
@@ -3583,6 +3889,7 @@ pub async fn send_execute(
         resource,
         deliver_to_params,
         bounds,
+        terms,
     )?;
 
     tracing::debug!(
@@ -3915,6 +4222,156 @@ mod tests {
         let addr =
             resolve_transport_address(&remote, &store, &index, &local).expect("resolve succeeds");
         assert_eq!(addr, "tcp://127.0.0.1:4040");
+    }
+
+    /// ⛔ **S-26 — A PUBLISHED PROFILE'S `channel` IS THE BINDING THE DIAL
+    /// SPEAKS `[MUST]`** (§4.0a *"A dialer speaks only the binding an address
+    /// names"*; §3.13 `system/transport.channel`; go's row
+    /// `liveness.liveness_plain_dial_carries_expires_at`).
+    ///
+    /// ⛔ **WHAT THIS MEASURED WHEN IT WAS WRITTEN: `tcp://127.0.0.1:4040` for
+    /// a profile naming `plain`.** `TcpProfile::from_entity` never read the
+    /// field, so **every profile a counterpart published naming a non-floor
+    /// binding was dialed over `ecs`** — and go measured it at both reference
+    /// seats at once (*"the target dialed a profile naming plain and opened
+    /// with `\"ECS\"`, not `\"ECP\"`"*), the only failing row at either.
+    ///
+    /// ⭐ **The address carries the name, which is why this row is at the
+    /// RESOLVER and not at the connect.** `split_dial_address` was already
+    /// right — go confirmed it — and the one string this function returns is
+    /// what every dial path hands it. The defect was that the profile's name
+    /// never reached it.
+    ///
+    /// ⚠ **Invisible to every same-side row we had.** A peer resolving its own
+    /// published profiles never meets a non-floor `channel`: the only
+    /// instrument is a counterpart that publishes one, which is a cross-impl
+    /// row by construction.
+    /// ⛔ **THE SECOND HALF OF S-26: THE BINDING SCHEME REACHES THE SESSION AND
+    /// THE STRIPPED ADDRESS REACHES THE CONNECTOR `[MUST]`** (§4.0a;
+    /// `split_dial_address`).
+    ///
+    /// ⛔ **THIS IS THE DEFECT THE ROW ABOVE COULD NOT SEE, AND IT WAS LIVE
+    /// FOR THE LENGTH OF ONE MEASUREMENT.** Teaching `resolve_transport_
+    /// address` to emit `plain://host:port` is half a fix: `get_or_connect`
+    /// handed that whole string to the connector, whose
+    /// `strip_prefix("tcp://").unwrap_or(addr)` left the scheme on, so the TCP
+    /// connector tried to resolve `plain://127.0.0.1:34481` as a host and
+    /// port. `connect_and_pool` split it; this path did not.
+    ///
+    /// ⭐ **Why the resolver row is blind to it: it asserts a RETURN VALUE.**
+    /// One address string, two dial sites, and a row at the producer cannot
+    /// see which consumers honour it. go's row said so in the only way
+    /// available — the message changed from *"opened with ECS"* to *"never
+    /// dialed"* — and that change is what located this.
+    ///
+    /// ⚠ **Asserts the PAIR of values the one string carries**: `plain` to the
+    /// session layer, `tcp://host:port` to the connector. Either alone is
+    /// satisfiable by a wrong implementation — stripping for both loses the
+    /// binding (we dial `ecs` and lie about it in the proof), stripping for
+    /// neither is the defect above.
+    #[test]
+    fn s26_the_scheme_reaches_the_session_and_the_stripped_address_reaches_the_connector() {
+        let named = "plain://127.0.0.1:34481";
+
+        let (binding, transport_addr) = crate::session_link::split_dial_address(named);
+        assert_eq!(
+            binding,
+            entity_protocol::channel::CHANNEL_PLAIN,
+            "the session layer gets the BINDING the address names — this is what K-1 \
+             makes the proof sign, and `adopt_transport_connection` reads it off the same \
+             string"
+        );
+        assert_eq!(
+            transport_addr, "tcp://127.0.0.1:34481",
+            "⛔ and the CONNECTOR gets the transport address beneath it. A connector \
+             handed `plain://…` resolves nothing: `TcpConnector` strips `tcp://` and \
+             takes the rest as host:port, so the scheme becomes part of the hostname and \
+             the dial fails with no sign that the binding was the cause"
+        );
+
+        // The floor's address is unchanged by the split, which is what makes
+        // applying it on every path safe rather than a special case.
+        let (binding, transport_addr) =
+            crate::session_link::split_dial_address("tcp://10.0.0.7:4040");
+        assert_eq!(binding, entity_protocol::channel::CHANNEL_ECS);
+        assert_eq!(
+            transport_addr, "tcp://10.0.0.7:4040",
+            "an address naming no binding is returned verbatim — so the split is the \
+             identity on every address this peer dialed before S-26, and the fix adds no \
+             behaviour to the floor path"
+        );
+    }
+
+    #[test]
+    fn s26_a_profile_naming_a_binding_is_dialed_over_that_binding() {
+        let local = test_peer_id();
+        let remote = entity_crypto::Keypair::from_seed([98u8; 32])
+            .peer_id()
+            .to_string();
+        let path = format!(
+            "/{}/system/peer/transport/{}/primary",
+            local,
+            b58_to_hex(&remote)
+        );
+
+        let resolve_with = |channel: Option<&str>, endpoint: &str| -> Result<String, PeerError> {
+            let store = MemoryContentStore::default();
+            let index = MemoryLocationIndex::default();
+            let mut profile = TcpProfileData::for_local_listener(&remote, endpoint, 1_000);
+            profile.channel = channel.map(str::to_string);
+            write_tcp_profile_at(&store, &index, &path, &profile);
+            resolve_transport_address(&remote, &store, &index, &local)
+        };
+
+        // ── The controls: absence and the floor written out are the same
+        // address, and both are the floor. Without them a fix that prefixed
+        // every address would pass. ──
+        assert_eq!(
+            resolve_with(None, "tcp://127.0.0.1:4040").unwrap(),
+            "tcp://127.0.0.1:4040",
+            "§4.0a: absent means `ecs`, so the address carries no binding scheme — an \
+             address published without the field keeps its meaning"
+        );
+        assert_eq!(
+            resolve_with(Some("ecs"), "tcp://127.0.0.1:4040").unwrap(),
+            "tcp://127.0.0.1:4040",
+            "and `channel: \"ecs\"` is the same address: ONE VALUE, ONE ENCODING"
+        );
+
+        // ── The rows: a named binding reaches the address. ──
+        assert_eq!(
+            resolve_with(Some("plain"), "tcp://127.0.0.1:4040").unwrap(),
+            "plain://127.0.0.1:4040",
+            "⛔ S-26: a profile naming `plain` is dialed over `plain`. Giving up \
+             confidentiality is a choice made by writing the name (§4.0a), and honouring \
+             it is not optional — `split_dial_address` turns this into the `plain` \
+             handshake and nothing else"
+        );
+        assert_eq!(
+            resolve_with(Some("tls13"), "tcp://127.0.0.1:4040").unwrap(),
+            "tls13://127.0.0.1:4040",
+            "and the same for `tls13` — the rule is about the NAME, not about which \
+             binding is weaker"
+        );
+
+        // ── Fail-closed on a name we cannot honour, rather than falling back
+        // to the floor. ──
+        let err = resolve_with(Some("quic-someday"), "tcp://127.0.0.1:4040")
+            .expect_err("an unregistered binding name is refused, never defaulted");
+        assert!(
+            format!("{err}").contains("quic-someday"),
+            "the diagnostic names the binding it could not honour: {err}"
+        );
+        let err = resolve_with(Some("plain"), "ws://127.0.0.1:4041/ws").expect_err(
+            "§4.0a's bindings compose with `tcp://` only (`split_dial_address`'s note), \
+             so a non-tcp address naming one is not dialable as published",
+        );
+        assert!(
+            format!("{err}").contains("A-R16-1"),
+            "and the residue is FILED rather than dialed over the floor — which would be \
+             the fail-open direction, speaking `ecs` where an operator wrote `plain`: \
+             {err}"
+        );
     }
 
     /// v7.67 Phase 2 outbound gap: an Ed448 remote's canonical PeerID is
@@ -4885,6 +5342,10 @@ mod tests {
             remote_identity_hash: Hash::zero(),
             discarded_responses: Arc::new(AtomicU64::new(0)),
             channel: entity_protocol::channel::CHANNEL_ECS.to_string(),
+            // The fixture has no §4.0 session beneath it, so no `CLOSE` can
+            // arrive: §4.0 step 3's answer for it is *truncated, outcome
+            // unknown*, which is what `false` resolves to.
+            close_received: Arc::new(AtomicBool::new(false)),
             reader_task,
             reader_ended,
             last_activity_ms: AtomicU64::new(0),
@@ -5301,6 +5762,186 @@ mod tests {
         assert!(
             shared.remote.get(&remote_pid).is_none(),
             "the seam must evict the dead binding so the next dispatch re-establishes"
+        );
+    }
+
+    // =======================================================================
+    // §4.2a — what an author owes a request it sends over a binding that is
+    // not secure
+    // =======================================================================
+
+    /// An endpoint that records the frame it was handed and answers nothing
+    /// useful. The `channel` is the whole point.
+    struct CapturingEndpoint {
+        channel: &'static str,
+        cap: Entity,
+        included: HashMap<Hash, Entity>,
+        last: std::sync::Mutex<Option<Vec<u8>>>,
+    }
+
+    impl CapturingEndpoint {
+        fn new(channel: &'static str) -> Self {
+            Self {
+                channel,
+                cap: fixture_capability(),
+                included: HashMap::new(),
+                last: std::sync::Mutex::new(None),
+            }
+        }
+    }
+
+    impl RemoteEndpoint for CapturingEndpoint {
+        fn channel(&self) -> &str {
+            self.channel
+        }
+        fn remote_peer_id(&self) -> &str {
+            "2KFixtureAudiencePeerIdXXXXXXXXXXXXXXXXXXXXXXX"
+        }
+        fn remote_identity_hash(&self) -> Hash {
+            Hash::zero()
+        }
+        fn capability(&self) -> &Entity {
+            &self.cap
+        }
+        fn auth_included(&self) -> &HashMap<Hash, Entity> {
+            &self.included
+        }
+        fn next_request_id(&self) -> String {
+            "fixture-req".to_string()
+        }
+        fn transport_type(&self) -> &'static str {
+            "memory"
+        }
+        fn dispatch_raw<'a>(&'a self, _request_id: String, frame: Vec<u8>) -> DispatchFuture<'a> {
+            *self.last.lock().unwrap() = Some(frame);
+            Box::pin(async move {
+                Err(PeerError::ConnectionError(
+                    "fixture: the frame is the measurement; no answer is needed".into(),
+                ))
+            })
+        }
+    }
+
+    fn fixture_capability() -> Entity {
+        // A grant covering the one dispatch below. Not verified by anything on
+        // this path — `send_execute` authors, it does not authorize.
+        entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: entity_capability::unrestricted_handler_scope(),
+            granter: entity_capability::Granter::Single(Hash::zero()),
+            grantee: Hash::zero(),
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+        }
+        .to_entity()
+        .expect("fixture cap entity")
+    }
+
+    /// The `expires_at` member of an authored EXECUTE, or `None`.
+    fn authored_expires_at(frame: &[u8]) -> Option<u64> {
+        let env = entity_wire::decode_envelope(frame).expect("the authored frame decodes");
+        let v: ciborium::Value =
+            ciborium::from_reader(env.root.data.as_slice()).expect("execute data decodes");
+        v.as_map()?.iter().find_map(|(k, val)| {
+            if k.as_text() == Some("expires_at") {
+                val.as_integer().and_then(|i| u64::try_from(i).ok())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// ⛔ **EVERY REQUEST THIS PEER AUTHORS OVER A BINDING THAT IS NOT SECURE
+    /// CARRIES `expires_at`, AND ONE OVER A SECURE BINDING CARRIES NONE
+    /// `[MUST]`** (§4.2a; §4.0a *"What a binding that is not secure costs"*;
+    /// go's row `liveness.liveness_plain_dial_carries_expires_at`, second
+    /// half).
+    ///
+    /// > *"Over `plain` … a request can be presented again within its signed
+    /// > lifetime (§4.2a)."*
+    ///
+    /// ⛔ **WHAT THIS MEASURED WHEN IT WAS WRITTEN: `None`, on every binding.**
+    /// `AuthoredTerms` existed with **no caller at all**, under a doc comment
+    /// saying *"`ecs` is the only binding we serve … the door exists because
+    /// the day either changes — `plain` …"*. That day was `33d6e88`, the day
+    /// before: we began serving all three bindings, and S-26 made us dial one.
+    /// **A comment explaining why a surface is unexercised never expires on
+    /// its own** (`TESTING-AND-EVIDENCE.md`), and this one had been false for
+    /// a day while reading as a reason not to look.
+    ///
+    /// ⚠ **Both arms, because the obligation is DIRECTIONAL.** A fix that
+    /// authored a deadline on every binding would pass a `plain`-only row and
+    /// be wrong: §4.2a asks for one where the session cannot protect the
+    /// request, and ONE VALUE ONE ENCODING says *no deadline* is spelled by
+    /// absence, not by a far-future number.
+    ///
+    /// ⚠ **Reads the member off the AUTHORED BYTES**, not off the terms struct
+    /// — the claim is about what crosses the wire, and a row that asserted the
+    /// struct would pass with the member dropped at encode.
+    #[tokio::test]
+    async fn a_request_authored_over_a_binding_that_is_not_secure_carries_expires_at() {
+        use entity_protocol::channel::{CHANNEL_ECS, CHANNEL_PLAIN, CHANNEL_TLS13};
+
+        let kp =
+            entity_crypto::IdentityKeypair::Ed25519(entity_crypto::Keypair::from_seed([0xd1; 32]));
+        let params = Entity::new(
+            "system/params",
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![])),
+        )
+        .unwrap();
+
+        async fn author_over(
+            channel: &'static str,
+            kp: &entity_crypto::IdentityKeypair,
+            params: &Entity,
+        ) -> Vec<u8> {
+            let ep = CapturingEndpoint::new(channel);
+            // The dispatch errors by construction (see the fixture); the frame
+            // it captured on the way out is the measurement.
+            let _ = send_execute(
+                &ep,
+                kp,
+                "/2KFixtureAudiencePeerIdXXXXXXXXXXXXXXXXXXXXXXX/system/tree",
+                "get",
+                params,
+                None,
+                None,
+                None,
+                &HashMap::new(),
+                None,
+            )
+            .await;
+            let got = ep.last.lock().unwrap().clone();
+            got.expect("fixture: a frame was authored and handed to the endpoint")
+        }
+
+        // ── The controls: a secure binding carries NO deadline. ──
+        for secure in [CHANNEL_ECS, CHANNEL_TLS13] {
+            let frame = author_over(secure, &kp, &params).await;
+            assert_eq!(
+                authored_expires_at(&frame),
+                None,
+                "§4.2a: a request on its author's own session over {secure} — a SECURE \
+                 binding — needs no `expires_at`, and absent is how *no deadline* is \
+                 spelled. A fix that authored one unconditionally would pass the `plain` \
+                 row below and be wrong here"
+            );
+        }
+
+        // ── The row: `plain` carries one. ──
+        let frame = author_over(CHANNEL_PLAIN, &kp, &params).await;
+        let deadline = authored_expires_at(&frame).expect(
+            "⛔ §4.2a: a request authored over `plain` carries `expires_at`. Without it the \
+             request can be presented again within its signed lifetime — which over a \
+             binding that is not secure is anyone on the path",
+        );
+        assert!(
+            deadline > crate::liveness::now_ms(),
+            "and the deadline is in the future — a value already past is a request nobody \
+             may admit, which is the same hole wearing a number: {deadline}"
         );
     }
 }

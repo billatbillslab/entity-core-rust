@@ -1402,3 +1402,106 @@ refusal shows the walker a **root** token this peer signed, which it then honour
 
 Gate: `c10_minted_under_is_never_presented.rs`, whose mutation measures the fail-open — revert the
 refusal and the row reports a presented root as valid.
+
+---
+
+## A grant set that is null, absent or empty AUTHORIZES NOTHING — it is not a decode error
+
+**Symptom.** A cross-impl check reports *"the control failed, so the row is not driven"* — and
+several unrelated rows report it at once.
+
+**Mechanism.** `CapabilityToken::from_entity` required a `grants` **array** and answered
+`CapabilityError::Invalid` otherwise, which surfaces as **`400 "verification_failed"`**. Two
+things are wrong with that, and they are separable:
+
+1. ⛔ **`verification_failed` IS NOT A DEFINED CODE** (§3.3; arch R-18-2, post-`0.8.3.29`): §3.3
+   names it *only* as a catch-all that **MUST NOT** be surfaced on an authorization path. A
+   `400` with no more specific code is `invalid_request`.
+2. ⛔ **The status is wrong too.** The token is signed, its chain is sound; what fails is what it
+   **authorizes**. The refusal is owed through the ordinary no-grant-matched fallthrough as
+   **`403 capability_denied`**.
+
+⚠ **This tree had already ratified point 2 one level down and nobody carried it up.**
+`grant_readable.rs`'s G-2 rules a missing or `null` *dimension* unreadable-not-a-decode-error, in
+those words, *"so the refusal has to arrive through the ordinary no-grant-matched fallthrough"*.
+Every word of it is true of the grant **list**. ⭐ **When you fix a code-class defect at one
+level of a nested structure, ask the same question of the level above — the reasoning is almost
+never specific to the depth you found it at.**
+
+**The input is real, and it is measured.** go's `narrowedOps` keeps only grants whose `handlers`
+include `*`; at a bare `entity peer init` peer there are none, so it returns a **nil** Go slice.
+`types.CapabilityTokenData.Grants` carries no `MarshalCBOR`, so nil encodes as CBOR `null`
+(`f6`) where an empty slice encodes `[]` (`80`) — the divergence go's own
+`CapabilityScope.MarshalCBOR` exists to prevent one field down. Bytes read off go's encoder.
+Routed to go; we fail closed either way, which is what [ADR-0002] asks of the receiver.
+
+⚠ **Keep the type confusion separate from the empty set.** `null`, absent and `[]` are one fact
+(*grants nothing*). A `grants` that is a text, an integer or a map is still **malformed** —
+collapsing the two makes a garbled capability read as a well-formed powerless one, which is the
+fail-open direction of the same edit.
+
+⛔ **ONE BLOCKED CONTROL READS AS N DEFECTS.** This single cause failed the *control* leg of
+**four** of go's rows — `session_amend_d14_exclude_admitted`,
+`session_amend_f128_resource_admission_first`, `session_amend_d10_...`,
+`session_post29_d16_control_characters` — so the report showed four reds and the two the round
+was actually about were hidden behind it. **When several unrelated rows fail on their control,
+look for one shared cause before reading any of them as a finding.**
+
+**Enforcement.** `core/capability/tests/grants_list_is_not_a_decode_error.rs` — the three
+empty spellings decode and grant nothing, and the three malformed ones still error.
+
+**Provenance.** arch R-18-2 / post-`0.8.3.29`, 2026-10-19.
+
+## The relay hop, PD-2's ordering, and the one input two rulings answer differently
+
+- ⛔ **The relay's forward is an outbound sub-dispatch, and the gate runs AFTER the connect**
+  (`EXTENSION-RELAY` **1.8** §3.1.1; §1.4 PD-2; §6.9a.2; arch `ROUTING-2026-10-19-b` §1, carried
+  by `-19-c`). *"The intermediate hop forwards under the capability the next relay granted it —
+  whatever that relay's policy delivered when this relay connected, or has issued since."* So the
+  credential that relaxes Dimension 4 **does not exist until the socket is open**, and gating
+  before the dial refuses every hop. ⚠ **This is the opposite order from the generic outbound path
+  in `connection.rs`**, which gates before `get_or_connect` by design (*a sub-dispatch the peer
+  may not make is not a reason to open a connection*) — and that is not an inconsistency to
+  tidy: for an ordinary handler the ceiling is known locally, and for a relay hop it is minted by
+  the counterpart. **Both orders are correct for their own input.**
+- ⛔ **A refused hop is NOT an unreachable one, and a two-state outcome type forces the error.**
+  Our `ForwardOutcome` had `Forwarded | Unreachable`, so *"not forwarded"* had exactly one
+  spelling — meaning even a *noticed* refusal would have taken §6.2.1's fallback and **stored**
+  the envelope, which 1.8 forbids in terms. `Refused { status, code, message }` is the fix, and
+  the type is the enforcement point. ⚠ **py's defect was the same fact reached from the other
+  side**: a reachability predicate written as a negation of success
+  (`result.ok or result.result is not None`), so a `403` that *answered* read as reachable. **The
+  tell py routed to us: a reachability predicate written as a negation of success** — the question
+  is not *do you have a fallback condition* but *can a locally-generated refusal reach it?*
+- ⚠ **Only `401`/`403` travel back from the next hop.** go measured that narrowing and gave the
+  reason: what the hop met *further down* is unruled (go `-19-f` §3 item 5), and relaying every
+  status makes a multi-hop route's failure read as a refusal of the first hop. A `502 no_route`
+  from three hops away is not this hop's answer.
+- ⛔ **A handler whose forward now meets the gate owes an `internal_scope`.** Revision 14 made the
+  fallback the **empty** grant (*"a grant no one asked for is fail-open"*), so a relay that
+  declares nothing is refused on every hop once PD-2 is wired — and that cost nothing while the
+  forwarder bypassed the gate. ⚠ **`peers: None` is the CORRECT value here**, and `AGENTS.md`'s
+  rule that it means *no cross-peer authority* is what makes it correct: Dimension 4 is relaxed
+  per hop by the credential that hop delivered, which is arch's admitted row verbatim (*"a relay
+  whose own grant declares no `peers`"*). A `/*/*` there hands the relay blanket reach and makes
+  the next hop's policy decorative. ⚠ **py's note on why they kept `peers: ["*"]` is worth
+  reading before narrowing anything**: *"every in-tree fallback row stubs `ctx.execute` and never
+  reaches the PD-2 gate"*, so narrowing left every `queued-fallback` assertion green while the
+  real path answered `403`. **Check what your fallback rows actually drive.**
+- ⭐ **`SA-PY-98` — PD-2's ordering and §6.2.1 demand opposite answers on one input, and whether
+  you have it depends on WHERE your gate lives.** py's argument, accepted as stated: an
+  unreachable hop yields no credential → the unrelaxed gate denies → the relay sees a *refusal*,
+  so §6.2.1 does not fire; but the hop **was** unreachable, which is §6.2.1's trigger. *"The
+  ordering makes **authorized** depend on **reachable**."* **This tree is clear of it because the
+  forwarder owns its own dial** and returns `Unreachable` on the connect error before the gate is
+  reached — the two facts never pass through one predicate. A relay that dispatches through the
+  **kernel** (py's and go's shape) is handed one `403` either way and cannot tell them apart.
+  Pinned: `an_unreachable_hop_is_unreachable_and_not_a_gate_refusal`, mutation-verified by making
+  the connect error return `Refused`, which reproduces py's observable exactly. ⚠ **Unruled: do
+  not "fix" this by moving our gate ahead of the dial** — that adopts py's collision and breaks
+  1.8's ordering at the same time.
+- ⚠ **`OutboundGate` exists so that *one gate* means one function.** The forwarder holds transport
+  pieces and no `PeerShared`, and the gate took a `&PeerShared`; the alternative to narrowing the
+  parameter was a second copy of the check, which is exactly what F67's margin records going
+  wrong. The three fields it reads were found by deleting the parameter and letting the compiler
+  enumerate — not by reading.

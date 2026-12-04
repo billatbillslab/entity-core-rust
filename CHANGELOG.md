@@ -13,6 +13,251 @@ release. Published numbers are oracle-pinned and reproducible.
 
 Development lands on `dev`; `master` carries the last release.
 
+### Fixed — DRAFT 3's F167 at **two** sites, and F160's third spelling at the reentry grant
+
+**Breaking: no.** No wire shape, no published artifact, no `code`/`status` pair moved. One
+function is added to `entity-handler`'s surface (`occupant_verifies_at_slot`), which is additive.
+
+**post-`0.8.3.29` DRAFT 3 F167 — *"a verified binding is never displaced"*, which this tree
+stated twice and got wrong in both.** Both sites judged the signature already in a slot by
+comparing its `signer` hash to the **carried** signature's. A slot is keyed on a **peer-id**, and
+a peer-id is derived from a key, so the same key under a second `system/peer` — one extra data
+member — is a different signer hash that derives the same peer-id and lands on the same slot. The
+verified occupant then failed an equality it was never the subject of:
+
+- **`bind_verified_signature`** reported `Reclaimed` and displaced it (every bind site, so
+  `tree:put` reaches it too);
+- **`core/tree`'s D-17 arm 4** did not refuse, so a `tree:put` **naming** that slot answered
+  **`200`** where DRAFT 3 item 2a requires `400 signature_path_conflict`, slot unchanged.
+
+Both now call one predicate, `entity_handler::occupant_verifies_at_slot`: the occupant covers
+this slot's target, its **own** signer resolves to a `system/peer` whose canonical peer-id keys
+this slot, and it verifies under that entity's key. **Measured:** go's wire row
+`security.signature_ingestion_skips_a_held_slot` failed here in passes 1, 1b and 6 before the
+second fix and passes after it. ⚠ `entity-core-go` read this source for item 2a and reported it
+**conforming** — the arm existed; it answered the wrong question on the one input the new row
+builds.
+
+**post-`0.8.3.29` DRAFT 1 F160, third spelling — the §6.5 reentry grant's capability was chosen
+by TYPE out of `included`** (`accept_reentry_grant`), a first match in content-hash order over a
+map that is outside anything the author signed, while the frame's root has named the cap all
+along. A planted token sorting first was chosen, failed the granter leg, and took the honest
+grant down with it; the minting side had the same choice spelled *exactly one or refuse*. Both
+now ask `reentry_grant_cap`, which reads the hash the root names and refuses a root that names
+none. Reported by `entity-core-go`, who found the class in its own tree and swept all three.
+
+**Gates.** `signature_lookup_sites.rs`'s F160 detectors are widened past *identity* needles to
+any authority-bearing entity (a capability token is the shape that walked through them), with
+their scope decision and a positive control written down; `signature_bind_sites.rs` gains
+`a_signer_hash_equality_is_named_and_says_which_question_it_asks`, which names every production
+signer-hash comparison and what question it asks. `core/tree`'s D-17 row 6 drives the relabel,
+and row 5's comment — which argued the input was unconstructible — is corrected rather than
+deleted.
+
+### Fixed — §4.0 `Close`, DRAFT 2's D-17 and §4.7, `EXTENSION-RELAY` 1.8's gated hop, and `system/transport.channel`
+
+**Breaking: yes, two items**, both on `core/peer`'s Rust surface and neither on the wire:
+
+- **`PeerError` gains `NotAdmitted` and `ConnectionBroken`.** The enum is not
+  `#[non_exhaustive]` and is matched exhaustively downstream. The variants exist because §4.0
+  *What a caller learns* is **two facts with two remedies** — *not admitted* licenses a plain
+  resend under a new `request_id`, *outcome unknown* does not — and one string for both forces
+  every caller to pick the pessimistic path always or the optimistic one always.
+- **`TcpProfileData` and `HttpProfileData` gain a public `channel` field**, so a struct literal
+  over either needs the new member. `system/transport.channel` is a field §3.13 declares and we
+  did not carry.
+
+`ForwardOutcome` gains `Refused` (`entity-relay`); `RelayForwarder`'s `ForwardCtx` gains
+`handler_grant`. `RemoteEndpoint` gains a defaulted `channel()`. No published artifact moved and
+no `code`/`status` pair changed except where a ruling moved it (below).
+
+**`ENTITY-CORE-PROTOCOL` §4.0 *Close*, steps 1 and 3.** A peer that intends to close now stops
+admitting: `Peer::begin_close()` arms it, and a later EXECUTE is refused **`503
+session_closing`**, placed where §5.2's order puts it — after *session not established* and
+**above member types**, so a mistyped member is `400 invalid_request` on an open session and
+`503` on a closing one. And a caller now learns which of §4.0's two facts it has: a received
+`CLOSE` over a **secure** binding means its outstanding request was **not admitted**; a
+truncation, or a `CLOSE` over a binding that is not secure — where anyone on the path can write
+one — leaves the outcome **unknown**. Previously both were one observable, because the session
+reader reports a received `CLOSE` and a truncated transport as the same end-of-stream, so every
+clean close reported the weaker fact.
+
+**DRAFT 2 D-17 (F166) — a write at a signature slot that cannot bind there.** Every refusal at
+`/{p}/system/signature/{hex(t)}` is now **`400 signature_path_conflict`** and binds nothing,
+where it was `403 permission_denied`; §3.3 reserves that code for the executing handler's own
+grant, and nothing about the handler's grant fails here. **This supersedes an earlier ruling that
+this implementation cited by name.** A fourth refusal arm is new and closes a real hole: the
+signature's `target` is now compared with the target the slot's path names, so a verifying
+signature over another entity can no longer bind at this one's slot — it verified, so no
+verification-shaped check could see it.
+
+**DRAFT 2 F160 items 3 and 6 — §4.7's identity and signature checks are one condition on one
+candidate.** A responder's first frame carrying more than one `system/peer` is no longer refused:
+§4.4 requires exactly one **session-proof**, which is still enforced, and says nothing of the
+kind about `system/peer`. Any candidate satisfying identity, key type and signature passes, and
+the session records **that** candidate rather than re-deriving one.
+
+**`EXTENSION-RELAY` 1.8 §3.1.1 — the intermediate and terminal hops go through the §1.4 PD-2
+gate.** The relay's forward reached the wire by a path the gate did not cover, so the relay's own
+grant bounded it on no dimension. It now connects, then gates — the credential that relaxes
+Dimension 4 is the one the next hop delivers on connect — then sends. A hop the next relay
+refuses is answered **`403 capability_denied`** with the hop's own code, and **nothing is
+stored**: a refused hop is not an unreachable one, so §6.2.1's fallback does not fire. Previously
+a next hop's `403` reached the caller as `200 forwarded`. `system/relay` now declares the own
+grant the gate reads, with no `peers` — Dimension 4 is relaxed per hop.
+
+**§4.0a / §3.13 — a published profile's `channel` is the binding the dial speaks.** `channel` was
+never read, so a profile naming `plain` was dialed over `ecs`. An unregistered name, or one on an
+address whose scheme cannot carry a binding, is refused rather than dialed over the floor.
+Relatedly, **every request authored over a binding that is not secure now carries `expires_at`**
+(§4.2a), and one over a secure binding still carries none.
+
+**Cross-impl evidence.** `entity-core-go`'s `scripts/validate-complete.sh rust`, at the oracle
+cut carrying `EXTENSION-RELAY` 1.8 and post-`0.8.3.29` DRAFT 2: **10 of eleven passes ran and
+exited 0**; pass 1 `1798 · 1779 P · 19 W · 0 F · 0 S` (pass 5, `serving_cap_scope`, did not run).
+The 19 warnings are unchanged from the prior measurement of this tree and none is new. The five
+rows these changes answer —
+`security.signature_path_conflict_refuses_and_binds_nowhere`,
+`relay.relay_hop_forwards_under_the_grant_the_next_relay_delivered`,
+`relay.relay_hop_refused_by_the_next_relay_is_403_not_fallback`,
+`liveness.session_hello_decoy_identity_initiator_completes` and
+`liveness.liveness_plain_dial_carries_expires_at` — all pass.
+
+### Added — `tls13` and `plain`: this peer now serves all three §4.0a channel bindings
+
+**Breaking: no.** No `pub` item changed signature, no variant was added or renamed, no published
+artifact moved. `entity-peer`'s `tls13` feature is new and **on by default**; the wasm lane
+excludes it, as it excludes `websocket`.
+
+Implements `entity-core-protocol` `specs/channels/ENTITY-CHANNEL-TLS13.md` 1.1 and
+`ENTITY-CHANNEL-PLAIN.md` 1.1, registered at `ENTITY-CORE-PROTOCOL` §4.0a. Until this cut this
+implementation served `ecs` alone — conformant (`ecs` is the floor, `tls13` is optional and
+`plain` is a MAY) and unmeasured: a sibling's `plain` and `tls13` passes reported **NOT RUN**
+against it.
+
+**What an operator sees.** `ecs`, the floor, is always served. `--accept-tls13` (**default
+true**) answers a TLS 1.3 `ClientHello`; `--accept-plain` (**default false**) answers a `plain`
+opening, and setting it is the operator's consent under `ENTITY-CHANNEL-PLAIN.md` §4 rule 3 — a
+peer that has not set it closes a `plain` opening with no byte. One listener serves all three:
+the binding is read off the first three bytes of the opening. A dial names its binding
+(`plain://host:port`, `tls13://host:port`, absent meaning `ecs`) and **never falls back**.
+
+- **`tls13`** — TLS 1.3 with `X25519MLKEM768` and no classical-only group offered, ALPN
+  `entity-core/1` required at both ends, no PSK offered or accepted (so no resumption and no
+  0-RTT), a self-signed certificate that is **never read for identity**, and the binding value
+  taken from the RFC 9266 exporter (label `EXPORTER-Channel-Binding`, empty context, 32 bytes).
+  All four constraints are read off the **completed** handshake, not assumed from configuration.
+- **`plain`** — the session with no channel protection: C-0 and C-5 only. Identity,
+  declarations, authority and every response remain signed, and an authored request served over
+  it requires `expires_at` (§4.2a), which follows from the binding being recorded as not secure.
+
+**Cross-impl evidence**, `entity-core-go`'s `validate-peer` driven once per binding against one
+peer, A/B against this round's parent on a second port, all bare peers:
+
+| binding | `session_layer` | all categories |
+|---|---|---|
+| parent, `ecs` | 79 · 79 P · **0 F** | 1723 · 1636 P · 27 W · **23 F** · 37 S |
+| this cut, `ecs` | 79 · 79 P · **0 F** | 1723 · 1636 P · 27 W · **23 F** · 37 S |
+| this cut, `plain` | 74 · 74 P · **0 F** | 1718 · 1631 P · 27 W · **23 F** · 37 S |
+| this cut, `tls13` | 76 · 76 P · **0 F** | 1720 · 1633 P · 27 W · **23 F** · 37 S |
+
+⭐ **The failing set is byte-identical across all three bindings and identical to the parent's**
+— 23 `revision`/`history`/`context` checks, none channel-related, all **posture** on a peer with
+no operator policy. That identity is the claim worth making: the channel contract holds only when
+the same layer A and S checks pass over more than one binding, since one binding cannot show that
+nothing above it depends on its details. Totals differ only by the binding-specific
+`session_layer` rows each run declares (5 and 3). `plain_refused_unless_enabled` passes against a
+peer started without the switch. The full harness was **not** run: it binds fixed ports host-wide.
+
+**The published vectors are driven**, vendored to `test-vectors/v1/` at the digests the spec
+names: `plain-binding-vectors.json` (sha256 `7dc8943c…e1dea1e`) and `tls13-exporter-vectors.json`
+(sha256 `7a548dc1…6efa5`). `plain`'s binding value matches both cases. For `tls13`, the
+`X25519MLKEM768` key shares and the 64-byte shared secret are reproduced from the vector's fixed
+draws — the group is composed here from `ml-kem` and `x25519-dalek` through `rustls`'s public
+`SupportedKxGroup` seam rather than by adding a second crypto backend, so these are the only
+checks that can see its layout — and the exporter's `Hash("")` Derive-Secret convention is
+recomputed from the vector's exporter secret and distinguished from the published wrong answer.
+
+### Fixed — a frame is written in one call, so it is one transport message
+
+**Breaking: no.** Receive behaviour is unchanged: a frame spanning transport messages is still
+legal and still reassembled.
+
+`entity_wire::write_frame` wrote §1.6's four-byte length prefix and the payload as two separate
+writes. Above a §4.0 session each write becomes one transport message, so **every frame crossed
+as two messages, the first carrying nothing but the length** — including the responder's first
+frame, whose `hello` therefore arrived in the second message. This is permitted by §4.0 (*"a
+`DATA` body is bytes of the §1.6 frame stream"*), which is why no test here and no check over
+`ecs` or `tls13` could observe it; `entity-core-go`'s `plain_hello_is_first_frame_in_the_clear`
+asserts the first message carries the hello and is the instrument that found it. The fix also
+halves the transport-message count for every frame on every binding.
+
+### Changed — post-`0.8.3.29` DRAFT 1: the scheme is not a segment, §1.4's path rules get one site, and two F160 picks sat one step above a verify
+
+**Breaking: no.** No `pub` item changed signature, no variant was added or renamed, no published
+artifact moved. Three behaviours change, each toward the ruling and each a refusal the cohort
+already gives.
+
+Builds `entity-core-protocol`
+`PROPOSAL-POST-0.8.3.29-A-SIGNATURE-CHECK-ACCEPTS-ANY-CANDIDATE-THAT-VERIFIES-AND-A-SCHEME-IS-NOT-A-SEGMENT`
+DRAFT 1 — D-15, D-16, F163, F164 and F165 — relayed by `entity-core-go` as R-19-1 and R-19-2.
+
+**Cross-impl evidence**, `entity-core-go`'s `validate-peer` carrying the four `session_post29_*`
+rows, A/B against this round's parent on a second port, **both bare peers with no operator
+policy**:
+
+| | `session_layer` | all categories |
+|---|---|---|
+| parent | 79 · 73 P · **6 F** | 1178 · **164 F** |
+| **this cut** | 79 · 77 P · **2 F** | 1178 · **160 F** |
+
+**Four failures closed, 0 new** — `session_post29_d15_scheme_is_not_a_segment`,
+`session_post29_d16_control_characters`, `session_amend_d14_exclude_admitted` and
+`session_amend_f128_resource_admission_first`. ⚠ The two `session_layer` rows still red are red
+at the parent too and are **posture**: a bare peer's session grant covers neither the operation
+`session_fold_once_after_operation_existence` needs nor the root `d10` needs, and go measured
+both green at this same parent under `peer-manager --debug`. The full harness
+(`validate-complete.sh`) was **not** run — it binds fixed ports host-wide and go runs it against
+this tip on receipt.
+
+**D-15 — the scheme is not a segment.** §1.4's `normalize` lands as
+`EntityUri::normalize` (total; the identity off `entity://`) and becomes `canonicalize`'s first
+step, replacing an arm that resolved the URI only when its authority was non-empty. §6.5
+admission now tests §1.4's rules on the **normalized** entry, so `entity:///x` is `400
+invalid_path` where it was `403 capability_denied` — the one D-15 input this tree got wrong.
+
+**D-16 — control characters, in one predicate, at every site.** `entity_entity::path_rules_hold`
+is §1.4's rules' only implementation (F163); `validate_absolute_path` calls it first and §6.5
+admission calls it on each normalized entry, **above scope**, so `a\x01b` is one answer at every
+scope instead of `400`/`403`/`404` by grant. ⛔ **And the set is C0 and DEL, not
+`char::is_control`** — three sites here used Rust's Unicode `Cc` category, which takes C1, and so
+refused `a\u{85}b`, a path go and py bind. That is the replication break D-16's one-set argument
+exists to prevent, pointing the other way; every row we had asserted a refusal, so none saw it.
+
+**F160 — two picks one step above a verify, found by asking go's question of this tree.**
+`connection::presented_credential_relaxes_peers` chose the **first** `system/peer` in the chain
+bundle deriving to the target and verified the chain under that hash; a second identity with the
+same key and one extra data member derives the same `peer_id` under a different content hash, and
+the bundle is a `BTreeMap` with the wire's `included` merged in, so a ground decoy denied a
+correctly-minted target-issued credential **deterministically**. Every candidate is now tried.
+`remote.rs` likewise read the remote's identity hash and public key off the first `system/peer`
+in the frame rather than the one §4.7 verified. Our existing F159 sweep could not see either:
+the selection was not of a signature.
+
+**A grant set that is null, absent or empty authorizes nothing** (§3.3; arch R-18-2).
+`CapabilityToken::from_entity` answered `CapabilityError::Invalid` → **`400
+"verification_failed"`**, a code §3.3 names only as a catch-all that MUST NOT reach an
+authorization path. It is now `403 capability_denied` through the ordinary no-grant-matched
+fallthrough; a `grants` that is not a list at all is still malformed. This one input blocked the
+**control** leg of four of go's rows, so it presented as four defects.
+
+**Gates.** `fold_refusal_order.rs` rows 12–15 (wire; every refused input paired with the
+admitted one just outside it, per F165) · `entity-tree`'s
+`a_tree_write_refuses_c0_and_del_and_binds_c1_and_space` ·
+`grants_list_is_not_a_decode_error.rs` · `signature_lookup_sites.rs` gains an identity-selection
+scan with an empty allowlist. Each was mutation-verified: the mutation text asserted present, the
+expected rows red with the expected `(status, code)` pair, then restored.
+
 ### Changed — `ENTITY-CORE-PROTOCOL` `0.8.3.29` is built whole: the switch is thrown, the boundary is cause-major, and member types exists
 
 **Breaking: yes.** A wire break with `0.8.3.26`, as the fold states, plus three refusal-pair

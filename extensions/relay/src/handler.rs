@@ -508,6 +508,11 @@ impl RelayHandler {
                     // multi-hop row).
                     expires_at: req.expires_at,
                     inner: &inner,
+                    // §1.4 PD-2 / RELAY 1.8 §3.1.1 — the ceiling for this
+                    // outbound sub-dispatch is `system/relay`'s own grant,
+                    // and this is the only place it is in scope. See the
+                    // field.
+                    handler_grant: ctx.handler_grant.as_ref(),
                 })
                 .await
             }
@@ -524,6 +529,33 @@ impl RelayHandler {
                 };
                 self.forward_result(result)
             }
+            // ⛔ **A REFUSED HOP IS ANSWERED, AND NOTHING IS STORED `[MUST]`**
+            // (`EXTENSION-RELAY` **1.8** §3.1.1; arch `-19-c` item 2).
+            //
+            // > *"A refused hop is not an unreachable one: §6.2.1's fallback
+            // > store is for a destination with no live session and does not
+            // > fire on a refusal."*
+            //
+            // ⚠ **Placed ABOVE the `Unreachable` arm's store, not beside it,
+            // and that ordering is the rule.** The whole defect class here is
+            // a refusal falling into the reachability branch: py's reached it
+            // through `next_reachable = result.ok or result.result is not
+            // None`, and ours could not reach it at all because the type had
+            // no third state. With one, the refusal must still not drift into
+            // the fallback — so it returns before any `store_entry` call is
+            // in scope.
+            //
+            // ⚠ **The caller gets the hop's own status, not a synthesised
+            // one**, so a `403 capability_denied` from the next relay and one
+            // from this relay's PD-2 gate read alike to the originator —
+            // which is 1.8's point: *"A relay holding no grant from the next
+            // hop already knows it has none, and the answer is `403
+            // capability_denied` either way."*
+            ForwardOutcome::Refused {
+                status,
+                code,
+                message,
+            } => error(status, &code, &message),
             // §6.2.1 + §3.5 fallback resolution order:
             //   1. declared inbox-relay → highest-priority entry targeting us,
             //   2. default convention (namespace = destination peer_id), unless
@@ -663,6 +695,57 @@ impl Handler for RelayHandler {
                 &format!("unknown relay op: {}", other),
             )),
         }
+    }
+
+    /// ⛔ **THE RELAY'S OWN GRANT — PD-2's DIMENSIONS 1–3 FOR THE FORWARD
+    /// `[MUST]`** (§1.4 PD-2; §6.9's handler self-grant; `EXTENSION-RELAY`
+    /// 1.8 §3.1.1).
+    ///
+    /// ⛔ **DECLARED BECAUSE THE FORWARD NOW GOES THROUGH THE GATE, AND A
+    /// HANDLER THAT DECLARES NOTHING GETS AN EMPTY GRANT.** Revision 14 made
+    /// the fallback `[]` — *"a grant no one asked for is fail-open"* — so
+    /// before this the relay's own grant admitted nothing. That cost nothing
+    /// while the forwarder bypassed PD-2 entirely; with the gate wired, an
+    /// empty grant refuses **every** hop.
+    ///
+    /// ⚠ **This is py's defect read forwards, and it is worth the margin.**
+    /// `entity_core.capability.builtin_scopes` declared `system/relay` with an
+    /// empty own grant and a reason that was *true of the terminal hop* —
+    /// *"the terminal hop re-enters the destination's own inbound EXECUTE
+    /// entrypoint; it authors nothing"* — and wrong about the intermediate
+    /// one. PD-2 then refused every intermediate hop **before the dial**, for
+    /// eleven rounds, costing five of six PASS-7 route rows. **Every word of
+    /// their note was correct about one of the handler's two hops**, which is
+    /// exactly why a note is not evidence.
+    ///
+    /// ⚠ **`peers: None` IS THE CORRECT VALUE HERE, and `AGENTS.md`'s rule
+    /// that it means *no cross-peer authority* is what makes it correct.** The
+    /// relay is not meant to hold standing authority at other peers: Dimension
+    /// 4 is relaxed, per hop, by the credential the next hop delivered on
+    /// connect. arch's admitted row says so in terms — *"a relay whose own
+    /// grant declares no `peers`, forwarding to a next hop that grants it
+    /// `relay-forward` on connect → forwarded"*. Writing `/*/*` here would
+    /// hand the relay blanket cross-peer reach and make the next hop's policy
+    /// decorative.
+    ///
+    /// ⚠ **`forward` only.** `put`, `poll` and `advertise` write through the
+    /// store directly — a built-in's *own authorized effect*, bounded by its
+    /// operation's text (§6.9a) — and sub-dispatch nothing, so they need no
+    /// entry. A wider grant here would be the `system/tree` trap keystone
+    /// caught: a serve bound written as authority.
+    fn internal_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
+        Some(vec![entity_capability::GrantEntry {
+            readable: true,
+            handlers: entity_capability::PathScope::new(vec!["system/relay".to_string()]),
+            // The hop names no resource (§9 keeps the inner opaque), so
+            // Dimension 3 must admit the absent case; `*` is the explicit
+            // unconstrained spelling, never `None`.
+            resources: entity_capability::PathScope::new(vec!["*".to_string()]),
+            operations: entity_capability::IdScope::new(vec!["forward".to_string()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        }])
     }
 
     fn pattern(&self) -> &str {

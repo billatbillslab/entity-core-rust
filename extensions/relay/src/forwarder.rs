@@ -34,6 +34,45 @@ pub enum ForwardOutcome {
     /// envelope via the Mode-S fallback at the destination's peer-id namespace
     /// and returns `forward-result {status: queued-fallback}` (§6.2.1).
     Unreachable,
+    /// ⛔ **A REFUSED HOP IS NOT AN UNREACHABLE ONE `[MUST]`**
+    /// (`EXTENSION-RELAY` **1.8** §3.1.1; arch `ROUTING-2026-10-19-c` item 2).
+    ///
+    /// > *"A next relay that grants this relay nothing refuses the hop
+    /// > `capability_denied`/403 (§5.4). **A refused hop is not an unreachable
+    /// > one:** §6.2.1's fallback store is for a destination with no live
+    /// > session and does not fire on a refusal."*
+    ///
+    /// ⛔ **THIS VARIANT DID NOT EXIST, AND ITS ABSENCE WAS A WRONG ANSWER IN
+    /// BOTH DIRECTIONS.** `PeerRelayForwarder` matched `Ok(_resp) =>
+    /// Forwarded` on **both** hops, so a next hop's `403` reached the caller
+    /// as **`200 forwarded`** — the relay reporting success for a message
+    /// nobody accepted. go had the identical defect and found it building
+    /// `G-M-5` (*"a remote `403` decodes as a response, not an error"*); py's
+    /// was the same shape written as `next_reachable = result.ok or
+    /// result.result is not None`.
+    ///
+    /// ⚠ **py's grep, addressed to this seat: the tell is a reachability
+    /// predicate written as a NEGATION OF SUCCESS.** The question is not *do
+    /// you have a fallback condition* but *can a locally-generated refusal
+    /// reach it?* With only two variants, `Unreachable` was the sole way to
+    /// say *"not forwarded"*, so any refusal that did get noticed would have
+    /// been **stored** — reinstating §6.2.1's fallback on a refusal, which
+    /// 1.8 forbids in terms. The type is what keeps the two facts apart.
+    ///
+    /// ⚠ **Both legal shapes produce this** (go's refused row accepts either):
+    /// sending the forward and passing the next hop's refusal back, or
+    /// refusing at this relay's own gate after connecting on the grant it
+    /// received. This tree does the latter where PD-2 denies and the former
+    /// where the next hop does.
+    Refused {
+        /// The status to answer the caller with — `401` or `403` only; see
+        /// `PeerRelayForwarder` for why a hop does not relay every status.
+        status: u32,
+        /// §3.3's code for it, `capability_denied` for the PD-2 refusal.
+        code: String,
+        /// Diagnostic for the caller; names the hop, never the inner request.
+        message: String,
+    },
 }
 
 /// What the forwarder needs to deliver one hop. The inner envelope is opaque.
@@ -77,6 +116,34 @@ pub struct ForwardCtx<'a> {
     /// The opaque inner envelope — `data` is the raw inner bytes; MUST NOT be
     /// decoded/re-encoded (§9).
     pub inner: &'a Entity,
+    /// ⛔ **THE EXECUTING HANDLER'S OWN GRANT — PD-2's CEILING, AND THE
+    /// FORWARDER CANNOT GET IT ANY OTHER WAY `[MUST]`** (§1.4 PD-2: *"The
+    /// executing handler's grant is the gate, on all four dimensions"*;
+    /// `EXTENSION-RELAY` 1.8 §3.1.1).
+    ///
+    /// ⭐ **Carried on the seam because only the handler knows it.** The
+    /// forwarder is injected transport — it holds a connection pool, not a
+    /// dispatch stack — so it has no way to read `ctx.handler_grant`, and a
+    /// forwarder that re-derived *"the relay's grant"* from the tree itself
+    /// would be answering a different question (*what grant exists* rather
+    /// than *what grant is executing*). §1.4 is explicit that scope is decided
+    /// by **authority provenance**: this dispatch spends `system/relay`'s
+    /// grant, and this field is that grant.
+    ///
+    /// ⚠ **`None` is DENY, not ambient.** PD-2: *"A credential is not a grant
+    /// — with no handler grant there is nothing to supply Dimensions 1-3 and
+    /// the sub-dispatch is refused."* It is spelled as an `Option` rather than
+    /// defaulted because a relay whose own grant is missing is exactly py's
+    /// defect in reverse (theirs declared an **empty** own grant and PD-2 then
+    /// refused every intermediate hop before the dial — five of their six
+    /// PASS-7 route rows, for eleven rounds).
+    ///
+    /// ⚠ **The forward is gated AFTER the connect, never before** (arch
+    /// `-19-b` §1, carried into 1.8): the relay connects, the next hop's
+    /// policy delivers a grant in the `authenticate` response (§4.4), and
+    /// *then* PD-2 runs with that grant as the presented credential.
+    /// Connecting spends no handler's grant, so it is outside PD-2's scope.
+    pub handler_grant: Option<&'a entity_capability::CapabilityToken>,
 }
 
 /// Pluggable outbound delivery for Mode F. Implemented in `core/peer` over the

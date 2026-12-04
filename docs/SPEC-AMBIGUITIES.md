@@ -7054,6 +7054,17 @@ against a terminating proxy.
 > DRAFT 4 §4.3; the requirement is py's CH-PY-3, taken into DRAFT 3). **Nothing waits on it** —
 > the interim choice below is conformant with everything that *is* ruled.
 
+⭐ **2026-10-21 — a parked draft answers the `channel` half our way, and opens a `protocol`
+half.** Arch's `PROPOSAL-THE-CHANNEL-SET-LIVE-HTTP-IS-ONE-SIGNED-REQUEST-PER-POST-AND-A-BINDING-
+RUNS-INSIDE-EVERY-TRANSPORT` N-3 reads *"`http` and `http-poll` run no session and carry no
+`channel`"*, which ratifies the `None` we write. ⛔ **It is PARKED, not folded** (`[operator]`:
+review only, nobody builds it this cycle), so this entry stays **OPEN** and the interim choice
+stands. ⚠ **And the same draft's core companion proposes a §3.13 `protocol` list — `"tcp",
+"websocket", "quic", "webrtc", "http"` — with `http-poll` absent**, while N-1 gives `"http"` a new
+and different meaning (one signed request per POST). We write `protocol: "http"` for the
+`http-poll` attachment today, so under that text two unlike attachments record one value. Raised
+with arch in our `ROUTING-2026-10-21-a` §4; nothing changes here until it folds.
+
 **The passage.** §4.3: *"`parameters.channel` names the binding (`"ecs"`, `"tls13"`, `"plain"`),
 and `parameters.channel` is **required on every record, `ecs` included**"* — with the reason
 spelled out, and it is a good one: *"`system/transport` is a dialer's profile, where a default is
@@ -7146,3 +7157,122 @@ arrays). Found at `entity-core-py`; go carries it to arch as Q-4. Recorded here 
 copied the false reason into a decoder comment, a gate row and a packet draft** before py's tree
 caught it: a ruling's *because* clause gets quoted rather than measured, so it travels further
 than a wrong MUST would.
+
+## `ENTITY-CHANNEL-PLAIN.md` §2 — is a frame one transport message, or may it span several?
+
+**Passage.** §2, after the openings: *"Responder-first, `authenticate`, `renew`, the drain and
+every `ENTITY-CORE-PROTOCOL.md` §4.10 bound run unchanged. Each write of a `T` is atomic and in
+stream order (`ENTITY-CORE-PROTOCOL.md` §6.11 (a′))."* And `ENTITY-CORE-PROTOCOL.md` §4.0: a
+`DATA` body is *"bytes of the §1.6 frame stream."*
+
+**Ambiguity.** §2 constrains each transport message `T` — atomic, in order — and never says that
+one §1.6 frame is one `T`. §4.0's *"bytes of the frame stream"* positively licenses a frame
+spanning several, and a receiver must reassemble by `len16` regardless. But
+`entity-core-go`'s conformance check `plain_hello_is_first_frame_in_the_clear` asserts that the
+**first** transport message is a `DATA` carrying the whole `hello` — a strictly stronger property
+than §2 states.
+
+**Why it matters in both directions.**
+
+- If one frame per `T` **is** required, §2 should say so — and the property is then owed over
+  `ecs` and `tls13` as well, where it is currently **unobservable**: a checker over `ecs`
+  decrypts and reassembles before matching, and the `tls13` check asserts an absence. So a peer
+  can regress it on both secure bindings and stay green everywhere.
+- If it is **not** required, the check reads an implementation detail, and a conformant peer that
+  splits a frame across messages fails a conformance row.
+
+**Interim choice: we implement the stronger property** — one `write_frame`, one transport message
+— and we are not asking for the check to be relaxed. It is better on its own merits (it halves
+the transport-message count for every frame on every binding) and it is the natural reading of
+§2's *"the responder's first frame is its hello, carried `len16 ‖ type ‖ body`"*. We are not
+blocked either way.
+
+⚠ **Recorded because our two-write framing was conformant on the text and still wrong in
+practice**, and because a check that asserts more than its specification is the shape that costs
+a sibling an afternoon over a red that was never normative. The defect the check found here was
+real and worth having: see `WIRE-AND-ENCODING.md`.
+
+**Routed:** `docs/outbox/ROUTING-2026-10-19-b-entity-core-go-entity-system-architecture-tls13-and-plain-are-built-at-rust-our-switch-names-and-one-frame-is-one-transport-message.md`
+§4, `To:` `entity-system-architecture` (and go).
+
+## `A-R16-1` — a `system/transport.channel` naming a non-`ecs` binding on an address whose scheme cannot carry one
+
+**Passage.** `ENTITY-CORE-PROTOCOL.md` §3.13: `channel` is *"the channel binding these addresses
+serve (§4.0a): `"ecs"`, `"tls13"`, `"plain"`. Absent means `"ecs"`."* And §4.0a: *"A dialer
+speaks only the binding an address names; a textual form a tool accepts, such as
+`tls13://host:port`, is that tool's convention and not the protocol's."*
+
+**Ambiguity.** `channel` is a field on `system/transport`, which is **one type for every
+`protocol`** — `tcp`, `websocket`, `http`, `http-poll`, `quic`. §4.0a's three bindings are all
+**ordered byte streams**, and the textual composition the cohort has agreed is `plain://host:port`
+/ `tls13://host:port`, which implies TCP beneath. So nothing says what
+`{protocol: "websocket", channel: "plain"}` or `{protocol: "http-poll", channel: "tls13"}`
+*means*, and both are expressible — the field is on the type, not on the `tcp` profile.
+
+Three readings, and the text supports none of them positively:
+
+1. **The composition exists and is unnamed.** `plain` over a WebSocket is coherent — §4.0a's
+   `plain` wants an ordered byte stream and a WebSocket is one — but there is no agreed address
+   form for it, and inventing `plain+ws://` would be protocol design.
+2. **The field is only meaningful on a stream profile**, and on any other it is a MUST-ignore
+   unknown. Then a publisher can write it and no dialer may act on it, which makes
+   *"a dialer speaks only the binding an address names"* conditional on the transport.
+3. **Such a profile is malformed** and the publisher erred.
+
+**Why it matters.** `http-poll` runs **no §4.0 session at all** — our own `system/connection`
+write passes `None` for its binding, which is `A-R15-1` — so a `channel` on it names a binding
+that cannot run. And the failure direction is not symmetric: a dialer that *ignores* the field
+to dial the floor gives up confidentiality an operator asked for, which is the one thing §4.0a
+says is *"a choice, made by writing `"plain"`"*.
+
+**Interim choice: we REFUSE the profile rather than dial it.** `resolve_transport_address` skips
+a profile whose `channel` names a non-`ecs` binding on an address that is not `tcp://`, with a
+diagnostic naming this entry — reading 3 for the dial, with no claim about reading 2's publisher.
+Fail-closed: we do not dial the floor under a name we cannot honour, and we do not invent a
+composition.
+
+⚠ **Recorded rather than papered over because the honest alternative is silent.** Dialing `ecs`
+for a profile naming `plain` is exactly the defect S-26 closed, reached from the other side — and
+it would be invisible, because the proof would truthfully name `ecs` and nothing downstream could
+tell that an operator had asked for something else.
+
+**Not yet routed.** Goes with this round's packet to `entity-system-architecture` (and go).
+
+## `A-R16-2` — D-17's last sentence reads as reinstating the §6.5 ingestion refusal S-10 deleted
+
+**Passage.** `PROPOSAL-POST-0.8.3.29-…-A-SCHEME-IS-NOT-A-SEGMENT` **DRAFT 2**, D-17 (F166) item
+1, after the `tree:put` rule: *"That is also the code for §6.5's ingestion of a carried signature
+whose slot holds a different one that verifies."*
+
+**Ambiguity.** D-17's subject is *"an operation that binds an entity **at a path the caller
+names**"* — a `tree:put` — and its disposition is *"the operation binds nothing … and answers
+`400 signature_path_conflict`"*. §6.5 **ingestion** is not that operation: it walks `included`
+and binds what it can, and it has no per-signature answer to carry a code on. So the sentence can
+only mean that ingestion **refuses the envelope**, which is precisely the rule S-10 deleted, for
+the reason S-10 gives: *"refusing the conflict made the attacker's junk a denial of service on the
+whole envelope: the genuine signature arrived, hit the squatted slot, and the request was refused
+`400`."*
+
+Read either way, one of two spec sentences is false:
+
+- **Reinstated**: S-10's stated reason for deleting the refusal is now wrong, and a squatted slot
+  is again a DoS on every later envelope carrying the genuine signature.
+- **Not reinstated**: D-17's last sentence describes a code nothing emits, which is a `code` with
+  a definition and no producer — the shape `peer_revoked` had.
+
+**Why it matters.** It is a liveness-versus-code question on the ingestion path, and the two
+readings differ on whether an attacker who can write one `included` entry can deny an honest
+request. That is the whole of S-10's reason for existing.
+
+**Interim choice: §6.5 ingestion still SKIPS, S-10 unchanged.** `core/peer/src/ingest.rs` binds
+what verifies and leaves a slot holding a different verifying signature alone, with no refusal
+and no code. The `tree:put` half of D-17 is built as ruled and its code is live. The comment that
+called `signature_path_conflict` *a retired code* is corrected — that half was simply our error.
+
+⚠ **`entity-core-go` raised the adjacent half independently** (`-19-f` §3 item 3: *"§6.5 needs
+D-17's scoping — DRAFT 2 amends §3.5 only"*), and go's item 2 notes a second thing about the same
+ruling: §3.3's **409** row — *"`path_exists` (a binding already exists at the resolved path)"* —
+fits a held slot word for word, so DRAFT 2 owes a sentence saying why the held-slot case is `400`
+and not `409`. We built `400` as ruled.
+
+**Not yet routed.** Goes with this round's packet to `entity-system-architecture` (and go).

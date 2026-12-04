@@ -375,33 +375,47 @@ pub async fn handle_connection(
     // ── §4.0: the channel, before anything is a frame ──────────────────────
     //
     // ⛔ **Every connection begins with a channel, and this listener serves
-    // exactly one: `ecs`, the floor** (§4.0's contract; §4.0a's registry and
-    // `specs/channels/ENTITY-CHANNEL-ECS.md`; citation re-pointed at
-    // `0.8.3.29` §1.12 — it read *"§4.0, 0.8.3.26"*).
+    // whichever registered binding the first three bytes open** (§4.0's
+    // contract; §4.0a's registry and the one document per binding under
+    // `specs/channels/`; citation re-pointed at `0.8.3.29` §1.12 — it read
+    // *"§4.0, 0.8.3.26"*).
     //
-    // ⚠ **The old comment said *"nothing crosses it in the clear… there is no
-    // plaintext mode"* as a protocol-wide fact, and `0.8.3.27` made that a fact
-    // about the BINDING.** §4.0a registers `plain` (C-0 and C-5 only). What
-    // still holds everywhere is the shape of the choice, not its absence: an
+    // ⚠ **This comment used to say the listener served `ecs` and nothing
+    // else, and that a second binding "would be a second listener".** It is
+    // one listener: `0x16` is a TLS record and `"ECS"`/`"ECP"` differ at the
+    // third byte, so the binding is readable off the stream and go's
+    // `session.Accept` does exactly this. What a second *listener* would buy
+    // is nothing, and it would make an address's binding a deployment fact
+    // rather than a protocol one.
+    //
+    // ⚠ **And *"nothing crosses it in the clear"* is a fact about `ecs`, not
+    // about the protocol** (`0.8.3.27`). §4.0a registers `plain` (C-0 and C-5
+    // only). What still holds everywhere is the shape of the choice: an
     // address names its binding and **absent means `ecs`**, *"no bytes are
     // exchanged to choose a binding"* so a downgrade needs a forged address,
     // and *"a binding that is not secure is never a fallback"*.
     //
-    // So this is still not a branch on configuration — serving a second
-    // binding would be a second listener, told to by name — and the two halves
-    // below are the session's, not the transport's, for the rest of the
-    // connection's life.
+    // ⛔ **`plain` is served only because the operator said so** (§4.4 rule
+    // 3) — `Accepting` carries that consent from the config and is the only
+    // thing that can. `tls13` is secure and defaults on, matching go.
     //
-    // ⛔ **A failure here closes with no byte** (§4.0): flight 1 is
+    // ⛔ **A failure here closes with no byte** (§4.0): the opening is
     // pre-everything, and there is no key under which an answer could be
-    // authenticated. That includes *"not an `ECS` 0x01 stream"* — which is what
-    // a pre-`.26` peer dialling us now looks like, and `CH-R6`'s four-byte
-    // check is the mirror of this at an old listener.
-    let link = crate::session_link::respond(conn.reader, conn.writer).await?;
+    // authenticated. That includes *"not an `ECS` 0x01 stream"* — which is
+    // what a pre-`.26` peer dialling us now looks like, and `CH-R6`'s
+    // four-byte check is the mirror of this at an old listener.
+    let link =
+        crate::session_link::respond_any(conn.reader, conn.writer, shared.config.accepting())
+            .await?;
     let (mut reader, mut writer, binding) = (link.reader, link.writer, link.binding);
 
     // §4.1: a responder is never in `AwaitingHello` — it speaks first.
-    let mut conn = Connection::for_session(shared.keypair.peer_id(), binding, true);
+    //
+    // ⛔ **The channel comes from the handshake that ran, never from a
+    // literal** (K-1). `respond_any` returns it, so a listener serving three
+    // bindings cannot author a proof naming the wrong one.
+    let mut conn =
+        Connection::for_session_on(shared.keypair.peer_id(), binding, true, link.channel);
     // §4.5: advertise this peer's negotiation surface (home format
     // preference order + key_type accept-set + own key_type for the
     // mutual-verifiability gate). `process_authenticate` resolves the active
@@ -1805,17 +1819,18 @@ fn accept_reentry_grant(
         Some(ep) => ep,
         None => return, // reentry disabled for this connection — nothing to hold it
     };
-    // The reciprocal cap is the sole capability-token carried in `included`.
-    let cap = match envelope
-        .included
-        .values()
-        .find(|e| e.entity_type == entity_types::TYPE_CAP_TOKEN)
-    {
-        Some(c) => c.clone(),
+    // ⛔ **The reciprocal cap is the one THE ROOT NAMES** (F160's third
+    // spelling, go `-20-a` §3) — not the first `system/capability/token` in
+    // `included`, which is a first match in content-hash order over a map
+    // anyone on the path can write. `reentry_grant_cap` is the one function
+    // that answers *which cap does this grant frame carry*, and the minting
+    // ledger asks it too; its doc carries the finding.
+    let cap = match crate::remote::reentry_grant_cap(envelope) {
+        Some(c) => c,
         None => {
             tracing::warn!(
                 remote_peer = %remote_peer_id,
-                "§6.5 reentry-grant: no capability token in included — dropped"
+                "§6.5 reentry-grant: the root names no capability token — dropped"
             );
             return;
         }
@@ -2956,6 +2971,59 @@ pub(crate) async fn dispatch_request_on_session(
                 );
             }
         }
+    }
+
+    // ⛔ **§4.0 *Close* STEP 1 — AND IT IS ABOVE MEMBER TYPES, NOT BELOW
+    // `[MUST]`** (§5.2's order ladder, `0.8.3.27`).
+    //
+    // > *"+- Session closing?   (§4.0 Close (1))
+    // >  |   → 503 session_closing, named (§3.3); nothing in the request is
+    // >        judged; a request_id read best-effort MAY ride in it (§4.11)"*
+    //
+    // and §5.2's prose: *"On a session that is closing, `503 session_closing`
+    // (§4.0) refuses every request that passed the boundary, **before anything
+    // in it is read**."*
+    //
+    // ⛔ **THE PLACEMENT IS THE RULE, AND ONE STEP EITHER WAY IS A DIFFERENT
+    // ANSWER TO ONE INPUT.** The ladder puts it after *session not
+    // established* and before *member types*, so an EXECUTE whose `uri` is not
+    // text is `400 invalid_request` on an open session and **`503
+    // session_closing`** on a closing one — §5.2's floor row states exactly
+    // that pair. Below member types it would answer `400` for a closing
+    // session; above the established check it would answer `503` to an
+    // `authenticate` that §4.2 admits.
+    //
+    // ⚠ **`dispatch_request_on_session` runs post-Established only** (the
+    // pre-Established `authenticate` never reaches here, as the `renew` note
+    // above says), so *session not established* is satisfied by construction
+    // and this is the first step in the ladder that applies.
+    //
+    // ⚠ **NAMED, which is the opposite disposition from the drain's.** §3.3's
+    // *"the drain's `503 session_closing` may read none"* is about a refusal
+    // that read no `request_id`; here the frame decoded and `build_error_
+    // response` names its envelope. *"Nothing in the request is judged"* bounds
+    // what we may READ, not what we may NAME.
+    //
+    // ⚠ **A response-typed frame never reaches this**: the receive boundary
+    // above discards and counts it (§6.5), so this cannot swallow the response
+    // §4.0 step 2 promises we *"still deliver to our caller"* while closing.
+    if shared
+        .session_closing
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        tracing::debug!(
+            request_id = %request_id,
+            "§4.0 Close step 1: not admitting — 503 session_closing"
+        );
+        return build_error_response(
+            &request_id,
+            entity_handler::STATUS_UNAVAILABLE,
+            "session_closing",
+            "this peer has stopped admitting and is closing this session; the request was \
+             NOT admitted and may be sent again as a new request, or unchanged if it \
+             carries `once` (§4.0 Close step 1, §4.2a)",
+        )
+        .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
     }
 
     // ⛔ **§5.2'S FIRST STEP — MEMBER TYPES — AND IT IS AHEAD OF THE CONNECT
@@ -6116,9 +6184,45 @@ pub enum DispatchCeiling {
 /// `handlers` pattern against the target and Dimension 1 never matches for any
 /// foreign target, refusing even a handler legitimately scoped
 /// `peers: {include: [target]}`. Both directions were measured, not reasoned.
+/// ⛔ **THE GATE'S INPUTS, SO THAT *ONE GATE* CAN MEAN ONE FUNCTION `[MUST]`**
+/// (§1.4 PD-2; arch `ROUTING-2026-10-19-b` §1's *"no outbound sub-dispatch by
+/// any path that does not reach the gate"*).
+///
+/// ⭐ **Extracted because the RELAY forwarder is an outbound sub-dispatch and
+/// could not reach the gate.** It holds the transport pieces — a store, a
+/// location index, a local peer id — and no `PeerShared`, and the gate took a
+/// `&PeerShared`. So the forwarder sent its hop through `send_execute`
+/// directly and PD-2 never ran on it (go's `R-1`, and `G-M-5` at go's own
+/// seat).
+///
+/// ⚠ **The alternative was a second copy of the check, and that is the one
+/// move this must not be.** §1.4's own margin records what happened the last
+/// time this function had two paths through it (F67): the *structure* is the
+/// fix. The three fields below are everything the gate and its credential
+/// predicate ever read off `PeerShared` — checked by deleting the parameter
+/// and letting the compiler enumerate — so this is a narrowing of one
+/// function's inputs, not a fork of its logic.
+pub(crate) struct OutboundGate<'a> {
+    /// This peer's identity hash — what a presented credential's leaf
+    /// `grantee` must resolve to.
+    pub identity_hash: entity_hash::Hash,
+    pub content_store: &'a dyn entity_store::ContentStore,
+    pub location_index: &'a dyn entity_store::LocationIndex,
+}
+
+impl<'a> From<&'a PeerShared> for OutboundGate<'a> {
+    fn from(shared: &'a PeerShared) -> Self {
+        Self {
+            identity_hash: shared.identity_hash,
+            content_store: shared.content_store.as_ref(),
+            location_index: shared.location_index.as_ref(),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn outbound_sub_dispatch_authorized(
-    shared: &PeerShared,
+pub(crate) fn outbound_sub_dispatch_authorized(
+    shared: &OutboundGate<'_>,
     ceiling: &DispatchCeiling,
     presented: Option<&entity_entity::Entity>,
     included: &HashMap<entity_hash::Hash, entity_entity::Entity>,
@@ -6137,8 +6241,8 @@ fn outbound_sub_dispatch_authorized(
     // PIDs and falls back to state we already hold for SHA-256-form ones.
     let target_identity_hex = crate::remote::resolve_peer_id_hex(
         target_peer,
-        shared.content_store.as_ref(),
-        shared.location_index.as_ref(),
+        shared.content_store,
+        shared.location_index,
         local_pid,
     );
 
@@ -6226,7 +6330,7 @@ fn outbound_sub_dispatch_authorized(
 /// the dispatch is refused outright.
 #[allow(clippy::too_many_arguments)]
 fn presented_credential_relaxes_peers(
-    shared: &PeerShared,
+    shared: &OutboundGate<'_>,
     cap_entity: &entity_entity::Entity,
     included: &HashMap<entity_hash::Hash, entity_entity::Entity>,
     handler_pattern: &str,
@@ -6317,16 +6421,44 @@ fn presented_credential_relaxes_peers(
     //
     // ⚠ **The frame needs the target's identity HASH too now (rev 6 #13),
     // because M6 is a hash compare.** It is resolved from the bundle the far
-    // side will verify against — the `system/peer` whose derived `peer_id` is
+    // side will verify against — a `system/peer` whose derived `peer_id` is
     // the target's — and **a bundle that carries none fails closed**: the
-    // sentinel below matches no `audience`, so a multi-granter root minted by a
+    // zero sentinel matches no `audience`, so a multi-granter root minted by a
     // target whose identity we cannot see is refused here. That is the right
     // direction for this arm, which exists to accept *single-sig*
     // target-minted credentials; a multi-sig one gets its own check at (c2).
-    let target_identity = bundle
+    //
+    // ⛔ **EVERY CANDIDATE IS TRIED — F160, AT THE SHAPE A SIGNATURE SWEEP
+    // CANNOT SEE `[MUST]`** (post-`0.8.3.29` F160; found by asking go's
+    // question of this tree).
+    //
+    // This used to `.find()` the **first** matching `system/peer` and verify
+    // the chain under that one hash. The signature loop below it was already
+    // any-candidate, so every F159/F160 sweep this seat ran — both the
+    // locator grep and `signature_lookup_sites.rs` — read it as clean. **The
+    // selection was one step ABOVE the verify.**
+    //
+    // The attack: `bundle` is a `BTreeMap<Hash, _>` and the wire's `included`
+    // is merged into it four statements up, so an on-path party or the far
+    // side plants a second `system/peer` carrying the **same `public_key` and
+    // `key_type`** plus one extra data member. It derives to the same
+    // `peer_id` — `canonical_peer_id()` reads the key, not the whole entity —
+    // under a **different content hash**. Grind that hash below the honest
+    // one and `.find()` returns the decoy; M6 compares the decoy's hash
+    // against an `audience` naming the honest one, the chain fails, and a
+    // correctly-minted target-issued credential is **refused every time**.
+    // Content-hash order is fixed, so this is deterministic here, not a coin
+    // flip (`AGENTS.md`'s note on why go's *"about half the time"* is the
+    // wrong calibration for this tree).
+    //
+    // ⚠ **Only the attack's answer changes, which is why nothing went red.**
+    // A legitimate bundle carries one `system/peer` per peer, so `.find()` and
+    // `.any()` agree on every honest input and every existing row passes under
+    // both.
+    let target_identities: Vec<entity_hash::Hash> = bundle
         .values()
         .filter(|e| e.entity_type == entity_types::TYPE_PEER)
-        .find(|e| {
+        .filter(|e| {
             entity_types::PeerData::from_entity(e)
                 .ok()
                 .and_then(|p| p.canonical_peer_id())
@@ -6334,11 +6466,24 @@ fn presented_credential_relaxes_peers(
                 == Some(target_peer)
         })
         .map(|e| e.content_hash)
-        .unwrap_or_else(entity_hash::Hash::zero);
-    let target_frame = entity_protocol::LocalPeer::new(target_peer, target_identity);
-    if entity_protocol::verify_capability_chain(&cap_entity.content_hash, &bundle, &target_frame)
-        .is_err()
-    {
+        .collect();
+    // No candidate at all is the fails-closed case described above, and it is
+    // driven by the zero sentinel rather than by an early return so that the
+    // refusal still comes out of `verify_capability_chain` — one refusal site,
+    // one diagnostic.
+    let candidates = if target_identities.is_empty() {
+        vec![entity_hash::Hash::zero()]
+    } else {
+        target_identities
+    };
+    if !candidates.iter().any(|identity| {
+        entity_protocol::verify_capability_chain(
+            &cap_entity.content_hash,
+            &bundle,
+            &entity_protocol::LocalPeer::new(target_peer, *identity),
+        )
+        .is_ok()
+    }) {
         return false;
     }
 
@@ -6391,8 +6536,8 @@ fn presented_credential_relaxes_peers(
     // `dispatch_outbound_reentry_with_in_band_authority`.)
     let target_view = crate::revocation::PeerRevocationView::new(
         target_peer,
-        shared.content_store.as_ref(),
-        shared.location_index.as_ref(),
+        shared.content_store,
+        shared.location_index,
     )
     .with_included(included)
     .with_entity(cap_entity.clone());
@@ -6585,7 +6730,7 @@ pub fn make_execute_fn(
                         entity_entity::EntityUri::extract_handler_path(&handler_path),
                     );
                     if !outbound_sub_dispatch_authorized(
-                        shared.as_ref(),
+                        &OutboundGate::from(shared.as_ref()),
                         &ceiling,
                         opts.capability.as_ref(),
                         &included,
@@ -8232,6 +8377,20 @@ fn handshake_error_envelope(inbound: &Envelope, err: &PeerError, default_code: &
         PeerError::ConnectionError(s) | PeerError::BuildError(s) => {
             (STATUS_BAD_REQUEST, default_code.to_string(), s.clone())
         }
+        // ⚠ **§4.0 step 3's two dispositions are CALLER-side facts and cannot
+        // reach here**, and the arm is written out rather than swept into a
+        // `_ =>` so that saying so is a decision somebody made. This function
+        // builds the refusal *this* peer sends for a handshake it would not
+        // complete; `NotAdmitted` / `ConnectionBroken` are what a request of
+        // OURS learns when a session ended under it, with nobody left to
+        // answer. Mapped to the 503 family for honesty if one ever does
+        // arrive — never to a `400`, which would blame the caller's bytes for
+        // a session that ended.
+        PeerError::NotAdmitted(s) | PeerError::ConnectionBroken(s) => (
+            entity_handler::STATUS_UNAVAILABLE,
+            "service_unavailable".to_string(),
+            s.clone(),
+        ),
     };
     build_error_response(&request_id, status, &code, &message)
         .unwrap_or_else(|_| Envelope::new(inbound.root.clone()))
@@ -8466,6 +8625,184 @@ mod reentry_grant_tests {
             "F159: any signature over the capability by its granter that verifies \
              suffices. A first-match lookup refuses a correctly issued grant here, and \
              the refusal is silent — the session establishes with no authority."
+        );
+    }
+
+    /// ⛔ **A ROW THAT CALLS THE CHECKED FUNCTION DIRECTLY CANNOT WITNESS THE
+    /// CALL SITE** (`AGENTS.md`, earned last session on R-1). The four rows
+    /// above drive `verify_grant_signature`; the defect below is in **which
+    /// entity reaches it**, so these two drive `accept_reentry_grant` and
+    /// assert on what lands on the endpoint — the only thing this frame
+    /// produces that nothing else does.
+    #[derive(Default)]
+    struct RecordingEndpoint {
+        installed: std::sync::Mutex<Option<entity_entity::Entity>>,
+    }
+
+    impl crate::remote::RemoteEndpoint for RecordingEndpoint {
+        fn remote_peer_id(&self) -> &str {
+            "recording"
+        }
+        fn remote_identity_hash(&self) -> entity_hash::Hash {
+            entity_hash::Hash::compute("system/peer", b"recording")
+        }
+        fn capability(&self) -> &entity_entity::Entity {
+            unreachable!("acceptance installs an originating cap; it reads none")
+        }
+        fn set_originating_capability(&self, cap: entity_entity::Entity) {
+            *self.installed.lock().unwrap() = Some(cap);
+        }
+        fn auth_included(&self) -> &HashMap<entity_hash::Hash, entity_entity::Entity> {
+            unreachable!("not dispatched through in these rows")
+        }
+        fn next_request_id(&self) -> String {
+            "req-recording".to_string()
+        }
+        fn transport_type(&self) -> &'static str {
+            "recording"
+        }
+        fn dispatch_raw<'a>(
+            &'a self,
+            _request_id: String,
+            _frame: Vec<u8>,
+        ) -> crate::remote::DispatchFuture<'a> {
+            Box::pin(async { Err(crate::PeerError::ConnectionError("recording".into())) })
+        }
+    }
+
+    /// A well-formed capability token by a granter who is **not** the peer we
+    /// authenticated, built to sort BELOW `below` in content-hash order so it
+    /// is what a first match over `included` returns. `created_at` is the
+    /// search space; sixteen tries has always been enough, and the row asserts
+    /// the precondition rather than hoping for it.
+    fn decoy_cap_sorting_below(
+        impostor: &IdentityKeypair,
+        grantee: entity_hash::Hash,
+        below: entity_hash::Hash,
+    ) -> entity_entity::Entity {
+        let impostor_identity = impostor.peer_entity().unwrap();
+        for nonce in 0u64..4096 {
+            let token = entity_capability::CapabilityToken {
+                minted_under: None,
+                grants: entity_capability::default_connection_grants(),
+                granter: entity_capability::Granter::Single(impostor_identity.content_hash),
+                grantee,
+                parent: None,
+                created_at: 1_700_000_000_000 + nonce,
+                expires_at: None,
+                not_before: None,
+                delegation_caveats: None,
+            };
+            let entity = token.to_entity_with_format(FMT).unwrap();
+            if entity.content_hash < below {
+                return entity;
+            }
+        }
+        panic!("no decoy sorted below the honest cap in 4096 tries");
+    }
+
+    /// ⛔ **F160's THIRD SPELLING — THE CAP IS THE ONE THE ROOT NAMES** (go
+    /// `-20-a` §2–§3, R-20-1; the same line go removed from `AcceptReentryGrant`
+    /// and py still has).
+    ///
+    /// `included` is outside anything the author signed, and ours is a
+    /// `BTreeMap` iterated in content-hash order — so a planted token that
+    /// sorts first is chosen **deterministically**, not half the time as in a
+    /// randomised-map language. It then fails the granter leg, and the honest
+    /// grant goes down with it: the acceptor keeps no originating authority
+    /// and the symptom appears later, somewhere else, as a `403`.
+    #[test]
+    fn the_reentry_cap_installed_is_the_one_the_root_names_not_the_first_in_included() {
+        let dialer = kp(83);
+        let acceptor = kp(84);
+        let impostor = kp(85);
+        let mut envelope = grant_from(&dialer, identity_hash(&acceptor));
+        let honest = crate::remote::reentry_grant_cap(&envelope).expect("the root names its cap");
+
+        let decoy =
+            decoy_cap_sorting_below(&impostor, identity_hash(&acceptor), honest.content_hash);
+        envelope.include(decoy.clone());
+
+        // The precondition, asserted and not hoped for: the expression this
+        // fix deleted returns the decoy on this input.
+        assert_eq!(
+            envelope
+                .included
+                .values()
+                .find(|e| e.entity_type == entity_types::TYPE_CAP_TOKEN)
+                .unwrap()
+                .content_hash,
+            decoy.content_hash,
+            "the planted token sorts first, so a by-type first match picks it"
+        );
+
+        let recorder = Arc::new(RecordingEndpoint::default());
+        let endpoint: Arc<dyn crate::remote::RemoteEndpoint> = recorder.clone();
+        accept_reentry_grant(
+            &envelope,
+            dialer.peer_id().as_str(),
+            identity_hash(&dialer),
+            Some(&endpoint),
+        );
+
+        let installed = recorder.installed.lock().unwrap().clone();
+        assert_eq!(
+            installed.map(|c| c.content_hash),
+            Some(honest.content_hash),
+            "the root named the honest cap, so that is what is installed — picking by \
+             type out of `included` installs nothing at all here, because the decoy \
+             fails the granter leg and takes the grant with it"
+        );
+    }
+
+    /// The other half of the same rule: **a root that names no capability is
+    /// refused, and nothing is picked out of `included` in its place.** Before
+    /// the fix this frame installed the honest cap purely because it was in
+    /// the map — an authority accepted from a frame whose author never named
+    /// it.
+    #[test]
+    fn a_reentry_grant_whose_root_names_no_cap_installs_nothing() {
+        let dialer = kp(86);
+        let acceptor = kp(87);
+        let source = grant_from(&dialer, identity_hash(&acceptor));
+
+        // Same supporting set, a root whose `params` is not a capability.
+        let not_a_cap = entity_entity::Entity::new_with_format(
+            "system/peer-id",
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![])),
+            FMT,
+        )
+        .unwrap();
+        let exec = entity_protocol::build_connect_execute(
+            "connect-reentry-grant",
+            "reentry-grant",
+            &not_a_cap,
+        )
+        .unwrap();
+        let mut envelope = Envelope::new(exec);
+        for e in source.included.values() {
+            envelope.include(e.clone());
+        }
+        assert!(
+            envelope
+                .included
+                .values()
+                .any(|e| e.entity_type == entity_types::TYPE_CAP_TOKEN),
+            "the precondition: a perfectly good cap IS in `included`"
+        );
+
+        let recorder = Arc::new(RecordingEndpoint::default());
+        let endpoint: Arc<dyn crate::remote::RemoteEndpoint> = recorder.clone();
+        accept_reentry_grant(
+            &envelope,
+            dialer.peer_id().as_str(),
+            identity_hash(&dialer),
+            Some(&endpoint),
+        );
+
+        assert!(
+            recorder.installed.lock().unwrap().is_none(),
+            "nothing is picked out of `included` in place of what the root did not name"
         );
     }
 }

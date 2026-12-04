@@ -179,6 +179,32 @@ enum PeerAction {
         /// `--hash-type` flag.
         #[arg(long, default_value = "sha256")]
         hash_type: String,
+        /// Answer a `plain` opening on this peer's listeners (§4.0a;
+        /// `specs/channels/ENTITY-CHANNEL-PLAIN.md`): **the session with NO
+        /// confidentiality** — paths, operations and identities cross in the
+        /// clear. Identity, declarations, authority and every response stay
+        /// signed, and every authored request served over it requires
+        /// `expires_at` (§4.2a).
+        ///
+        /// ⛔ **Off by default, and turning it on IS the operator's consent**
+        /// (§4 rule 3: *"publishing a `plain` address is that responder's
+        /// consent"*). Off, a `plain` opening is closed with no byte. `ecs`,
+        /// the floor, is always served. A dial speaks `plain` only to an
+        /// address that names it (`plain://host:port`). Matches Go peer's
+        /// `-accept-plain`.
+        #[arg(long)]
+        accept_plain: bool,
+        /// Answer a TLS 1.3 `ClientHello` on this peer's listeners (§4.0a;
+        /// `specs/channels/ENTITY-CHANNEL-TLS13.md`): TLS 1.3,
+        /// `X25519MLKEM768` only, ALPN `entity-core/1`, binding value = the
+        /// RFC 9266 exporter.
+        ///
+        /// A **secure** binding, served beside `ecs` by default; `false`
+        /// closes a `ClientHello` with no byte. A dial speaks `tls13` only to
+        /// an address that names it (`tls13://host:port`). Matches Go peer's
+        /// `-accept-tls13`.
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        accept_tls13: bool,
         /// Enable GUIDE-CONFORMANCE §7a test handlers (system/validate/echo +
         /// system/validate/dispatch-outbound) for validate-peer probing. OFF
         /// by default — these expose §6.13(a)/§6.13(b) for black-box wire
@@ -425,6 +451,8 @@ async fn main() -> anyhow::Result<()> {
                     keepalive_max_missed,
                     relay_store_retention_ms,
                     relay_max_storage_bytes,
+                    accept_plain,
+                    accept_tls13,
                 } => {
                     commands::peer::start(
                         &name,
@@ -457,6 +485,12 @@ async fn main() -> anyhow::Result<()> {
                         commands::peer::RelayStoreBounds {
                             retention_ms: relay_store_retention_ms,
                             max_storage_bytes: relay_max_storage_bytes,
+                        },
+                        // §4.0a: which bindings this peer's listeners answer
+                        // beside `ecs`, the floor.
+                        commands::peer::AcceptBindings {
+                            plain: accept_plain,
+                            tls13: accept_tls13,
                         },
                     )
                     .await?

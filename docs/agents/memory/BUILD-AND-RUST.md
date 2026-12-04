@@ -27,7 +27,7 @@ depends on it. **A security invariant of the dispatch core must not be reachable
 only through an extension's feature gate** — say so at the `fn` when you un-gate one.
 
 **And the same shape one level IN, at the TEST set: `make features` runs
-`cargo clippy -p entity-peer …`, with no `--tests`, so the 27-configuration matrix
+`cargo clippy -p entity-peer …`, with no `--tests`, so the (now 28-) configuration matrix
 never compiles the test module — a `#[cfg(feature = …)]` mistake in a TEST is
 invisible to the one gate that exists to find cfg mistakes.** *(Candidate: bit us
 once, 2026-09-01, caught before landing.)* The FM-1 rows for the http-live transport
@@ -110,6 +110,14 @@ cargo build --target wasm32-unknown-unknown -p entity-peer --no-default-features
 ```
 
 - `websocket` is **excluded**: tokio-tungstenite does not compile for wasm32.
+- ⛔ **`tls13` is excluded for the same reason** (added 2026-10-19): the binding is
+  `tokio-rustls` over a TCP-shaped stream, which does not build for wasm32. The module is gated
+  `#[cfg(all(feature = "tls13", not(target_arch = "wasm32")))]`, so the exclusion is enforced at
+  the lib root and not only by the feature list. **This costs the wasm target nothing it is
+  entitled to**: a browser peer's secure binding is `ecs`, *"the only secure binding a browser
+  peer can complete"* (channel §5). ⚠ **In a build without it a TLS `ClientHello` falls through to
+  *"opens no binding this responder serves"* and is closed with no byte** — the conformant answer,
+  not a silent downgrade.
 - Add `-p entity-wasm-worker-host -p entity-wasm-worker-proxy -p entity-wasm-worker-protocol`
   when touching the worker crates.
 - `attestation` / `quorum` are **transitive via `identity`** — list them only when testing
@@ -122,3 +130,33 @@ cargo build --target wasm32-unknown-unknown -p entity-peer --no-default-features
 Permission denied (os error 13)` is an **SELinux MCS relabel race** against the shared
 `~/.cache/cargo-target-entity-core-rust` volume (`:Z` on a concurrently-used mount). **Re-run.**
 ⚠ It is not a signal about the diff, and reading it as one costs a bisect.
+
+---
+
+## Adding a feature: the three places, and the one that is easy to miss
+
+*(2026-10-19, adding `tls13`.)*
+
+A new `entity-peer` feature is **not** done when `Cargo.toml` compiles. Three edits, and the
+matrix is the one with no compiler behind it:
+
+1. **`[features]` in `core/peer/Cargo.toml`** — and in `default` if it should be on. ⚠ A
+   target-table optional dep (`[target.'cfg(not(target_arch = "wasm32"))'.dependencies]`) is
+   nameable from a feature as `dep:<name>`, which is how a native-only binding is gated.
+2. **`PEER_FEATURES` in the `Makefile`** — ⛔ **this is the edit with no compiler behind it.**
+   `make features` clippies each feature *alone*; a feature absent from the list is simply never
+   built in isolation, and the lane reports green. The symptom is a module that only ever
+   compiles under feature unification, which is exactly the blindness the matrix exists for.
+3. **`WASM_FEATURES`, if it belongs in the wasm lane** — and if it does not, say so at the
+   exclusion and gate the module at the lib root as well, so the two cannot disagree.
+
+**Measured cost of `tls13`:** no new crates in `Cargo.lock`. `rustls`/`tokio-rustls` were already
+there transitively via `reqwest`'s `rustls-tls`; `ml-kem`, `x25519-dalek` and `ed25519-dalek` were
+already direct edges elsewhere in the workspace. All five became direct edges of `core/peer`.
+
+⛔ **`aws-lc-rs` was deliberately NOT taken.** It is where `rustls` keeps its own
+`X25519MLKEM768`, and it would put `cmake` plus a C toolchain in the build image for one key
+exchange group — and break the pure-Rust property the `ecs` suite's `ml-kem` choice rests on.
+The group is instead composed from the primitives already in the tree through `rustls`'s public
+`SupportedKxGroup` seam (`core/peer/src/tls13/kx.rs`), and the composition is checked against the
+published cross-stack vectors rather than trusted.

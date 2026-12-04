@@ -873,3 +873,202 @@ async fn request_with_once(
     }
     drive(link, request_id, envelope).await
 }
+
+// ─────────────────────────────────────────────────────────────────────────
+// post-`0.8.3.29` DRAFT 1 — D-15 and D-16, at the step that answers them.
+//
+// ⛔ **BOTH ROWS FAIL TWO STEPS, and that is what makes them order rows.**
+// Each target below is also OUT OF THE CALLER'S GRANT, so a seat that refuses
+// it one step late answers `403 capability_denied` — which is exactly what
+// this seat and py measured before the ruling. A row driving an in-grant
+// target would pass under either placement and measure nothing.
+//
+// ⛔ **AND EVERY REFUSED INPUT IS PAIRED WITH AN ADMITTED ONE** (F165 /
+// `GUIDE-CONFORMANCE` §2.4a). The admitted half is not decoration: it is the
+// half that catches the over-refusal direction, which is the direction this
+// tree was wrong in at the tree boundary (`char::is_control` took C1 with it).
+// ─────────────────────────────────────────────────────────────────────────
+
+/// ⛔ **ROW 12 — D-16: A CONTROL CHARACTER IS REFUSED AT ADMISSION, AHEAD OF
+/// SCOPE `[MUST]`** (post-`0.8.3.29` D-16 rule 3).
+///
+/// ⚠ **Measured at this seat before the ruling: `404 not_found`** — the entry
+/// passed admission and scope and reached the handler, and the control
+/// character was first seen at the store boundary (go's R-19-2). The harm is
+/// not that the path was acted on; it never was. It is that **one input had
+/// three answers depending on the caller's grant** — `400`, `403` or `404` —
+/// where §6.5 gives it one.
+#[tokio::test]
+async fn row12_a_control_character_in_a_target_is_refused_at_admission_not_by_scope() {
+    let link = linked(161, 162).await;
+    for (probe, what) in [
+        ("\u{01}", "U+0001, the vector's own probe value"),
+        ("\u{7f}", "U+007F DEL, the other end of the set"),
+    ] {
+        let resource = entity_capability::ResourceTarget {
+            // ⚠ Deliberately OUT of the connection grant — this is the second
+            // step the input fails.
+            targets: vec![format!("/{}/out/of/grant/a{probe}b", link.server_pid)],
+            exclude: vec![],
+        };
+        assert_eq!(
+            request(
+                &link,
+                &format!("ord-row12-{}", probe.escape_debug()),
+                &format!("/{}/system/tree", link.server_pid),
+                "get",
+                Some(&resource),
+            )
+            .await,
+            Answer::Refused {
+                status: 400,
+                code: "invalid_path".to_string()
+            },
+            "D-16 ({what}): §1.4's control characters are refused at §6.5 admission, above \
+             scope. Mutation: move `path_rules_hold` out of `inadmissible_resource_entry` \
+             and this row reads `403 capability_denied` — a status-only assertion would \
+             not have seen that either, which is why the code is asserted with it"
+        );
+    }
+}
+
+/// ⛔ **ROW 13 — D-16's ADMITTED HALF: C1 AND SPACE ARE NOT CONTROL CHARACTERS
+/// `[MUST]`** (F165's pairing; D-16's *"C1 is not in the set"*).
+///
+/// The same out-of-grant target as row 12, differing only in the character, so
+/// the pair isolates the boundary: these must reach **scope** and answer
+/// `403`, not `400`.
+///
+/// ⚠ **This is the row that fails on a `char::is_control`**, which is Rust's
+/// Unicode `Cc` category and includes U+0080–U+009F. Three sites in this tree
+/// refused `a\u{85}b` that way — refusing a path go and py store, which is the
+/// replication break at the seam that D-16's one-set argument exists to
+/// prevent, pointing the other way.
+#[tokio::test]
+async fn row13_c1_and_space_are_admitted_and_answered_by_scope() {
+    let link = linked(163, 164).await;
+    for (probe, what) in [
+        (
+            "\u{85}",
+            "U+0085 NEL — C1, two bytes in UTF-8, both >= 0x80",
+        ),
+        ("\u{9f}", "U+009F — the other end of C1"),
+        (" ", "SPACE — a naming character"),
+    ] {
+        let resource = entity_capability::ResourceTarget {
+            targets: vec![format!("/{}/out/of/grant/a{probe}b", link.server_pid)],
+            exclude: vec![],
+        };
+        assert_eq!(
+            request(
+                &link,
+                &format!("ord-row13-{}", probe.escape_debug()),
+                &format!("/{}/system/tree", link.server_pid),
+                "get",
+                Some(&resource),
+            )
+            .await,
+            Answer::Refused {
+                status: 403,
+                code: "capability_denied".to_string()
+            },
+            "D-16 ({what}): admitted by §1.4 and answered by scope. A `400` here is the \
+             OVER-refusal direction and makes a path the cohort stores unspellable at \
+             this peer"
+        );
+    }
+}
+
+/// ⛔ **ROW 14 — D-15: AN EMPTY AUTHORITY IS AN EMPTY SEGMENT, AND THIS IS
+/// R-19-1** (post-`0.8.3.29` D-15 ruling 2).
+///
+/// ⚠ **Measured at this seat before the ruling: `403 capability_denied`.** A
+/// scheme *strip* turns `entity:///x` into `/x`, which carries no `//` and was
+/// admitted; the entry then canonicalized to `/{local}/entity:///x`, matched
+/// nothing, and died at scope. Normalization keeps the authority — `//x` — so
+/// §1.4 sees it.
+#[tokio::test]
+async fn row14_a_degenerate_entity_uri_is_refused_at_admission() {
+    let link = linked(165, 166).await;
+    for entry in [
+        // The empty authority — R-19-1's exact input.
+        "entity:///system/type/system/peer".to_string(),
+        // Its sibling, which this seat already refused: a real authority and
+        // a genuine empty segment after it.
+        format!("entity://{}//x", link.server_pid),
+    ] {
+        let resource = entity_capability::ResourceTarget {
+            targets: vec![entry.clone()],
+            exclude: vec![],
+        };
+        assert_eq!(
+            request(
+                &link,
+                "ord-row14",
+                &format!("/{}/system/tree", link.server_pid),
+                "get",
+                Some(&resource),
+            )
+            .await,
+            Answer::Refused {
+                status: 400,
+                code: "invalid_path".to_string()
+            },
+            "D-15 ({entry:?}): §6.5 tests §1.4's path rules on the NORMALIZED entry. \
+             Mutation: replace `EntityUri::normalize` with a `strip_prefix` of the scheme \
+             and the first input reads `403 capability_denied`"
+        );
+    }
+}
+
+/// ⛔ **ROW 15 — D-15's ADMITTED HALF, AND THE PAIR IS THE RULING `[MUST]`**
+/// (D-15 input 3: *"`/{p}/x` and `entity://{p}/x` give the same answer under
+/// the same grant"*).
+///
+/// ⚠ **"Admitted" is not the assertion — "the SAME answer" is.** A row that
+/// only checked the `entity://` spelling was not `400` would pass at a seat
+/// where the two spellings resolve to different paths and answer `200` and
+/// `403`. Both spellings of an **in-grant** target are driven, and the two
+/// answers are compared to each other.
+#[tokio::test]
+async fn row15_both_spellings_of_one_in_grant_address_give_one_answer() {
+    let link = linked(167, 168).await;
+
+    let absolute = request(
+        &link,
+        "ord-row15-abs",
+        &format!("/{}/system/tree", link.server_pid),
+        "get",
+        Some(&entity_capability::ResourceTarget {
+            targets: vec![format!("/{}/system/type/", link.server_pid)],
+            exclude: vec![],
+        }),
+    )
+    .await;
+
+    let uri_form = request(
+        &link,
+        "ord-row15-uri",
+        &format!("/{}/system/tree", link.server_pid),
+        "get",
+        Some(&entity_capability::ResourceTarget {
+            targets: vec![format!("entity://{}/system/type/", link.server_pid)],
+            exclude: vec![],
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        absolute, uri_form,
+        "D-15: §5.5a REQUIRES a cross-peer capability to write its resources as \
+         `entity://{{target}}/…`, so a seat that answers the two spellings differently \
+         turns a capability's own vocabulary away at the request"
+    );
+    // ⭐ And not vacuous: row 0 is the served control, and this asserts the
+    // shared answer is that one rather than a shared refusal.
+    assert!(
+        matches!(absolute, Answer::Served),
+        "both spellings must be SERVED, not merely equal — two equal refusals would \
+         satisfy an equality-only row, which is how an over-refusal hides in a pairing"
+    );
+}

@@ -291,6 +291,11 @@ async fn verify_as_client(
         entity_hash::HASH_ALGORITHM_SHA256,
         Some(shared),
         established_via_rendezvous_key,
+        // §4.0a: a punched path carries no address scheme, so it is the floor.
+        // ⛔ **`ecs` is also the only right answer here, not merely the
+        // default** — the two ends met at a §3.2 pair key, not at a published
+        // address, and a binding is *"never chosen except by name"*.
+        entity_protocol::channel::CHANNEL_ECS,
     )
     .await
     .map_err(|e| anyhow::anyhow!("handshake over the punched path: {}", e))?;

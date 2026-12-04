@@ -38,7 +38,18 @@ pub enum IngestError {
     // 400, no handler dispatch)"* made an attacker's squatted slot a denial of
     // service on every later envelope carrying the genuine signature. S-10
     // resolves a collision by **verification** instead, so there is no
-    // conflict left to report and `signature_path_conflict` is a retired code.
+    // conflict left to report **at ingestion**.
+    //
+    // ⛔ **BUT `signature_path_conflict` IS NOT A RETIRED CODE, AND THAT HALF
+    // OF THIS COMMENT WAS WRONG FOR FIVE DAYS** (post-`0.8.3.29` DRAFT 2,
+    // D-17; go `R-4`). §3.3's 400 row lists the spelling and D-17 gives it a
+    // defining home in §3.5: it is the answer to a **`tree:put` at a slot the
+    // caller named** that cannot bind there. That is a different operation
+    // from this one — a caller-named write, not ingestion of a carried
+    // signature — which is exactly why deleting the variant HERE was right and
+    // calling the code retired was not. `entity_handler::
+    // CODE_SIGNATURE_PATH_CONFLICT` is its home in this tree; the tree
+    // handler's `refuse_unverified_signature_write` is its one producer.
     /// V7 §6.5 — transient I/O during content_store.put or entity_tree.put.
     /// MUST surface as status 500 and short-circuit dispatch.
     #[error("ingest_io_error: {0}")]
@@ -190,9 +201,17 @@ pub fn ingest_envelope_signatures_scoped(
     //
     // S-10 resolves the collision by verification instead: *a slot holding a
     // signature that does not verify is reclaimed by one that does; a verified
-    // binding is never displaced.* There is no conflict left to report, so
-    // `SignaturePathConflict` is gone and `signature_path_conflict` is a
-    // retired code.
+    // binding is never displaced.* There is no conflict left to report **on
+    // this path**, so `SignaturePathConflict` is gone.
+    //
+    // ⚠ **The CODE is live, and D-17's last sentence is about this loop** —
+    // *"That is also the code for §6.5's ingestion of a carried signature
+    // whose slot holds a different one that verifies."* Read literally that
+    // reinstates the envelope-level `400` the two bullets above describe as a
+    // denial of service, and this loop has no per-signature answer to carry a
+    // code on at all. **Interim: this path still skips, S-10 unchanged** —
+    // filed `A-R16-2` and routed, rather than built on a sentence whose only
+    // reading contradicts the reason the rule it replaces was deleted.
     let mut count = 0;
     for entity in included.values() {
         if entity.entity_type != TYPE_SIGNATURE {

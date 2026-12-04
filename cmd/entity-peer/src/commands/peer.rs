@@ -107,6 +107,18 @@ pub struct RelayStoreBounds {
     pub max_storage_bytes: u64,
 }
 
+/// Which §4.0a channel bindings this peer's listeners answer **beside `ecs`**.
+///
+/// ⚠ **`ecs` is absent on purpose** — it is the floor and no flag declines it
+/// (channel §5). See `entity_peer::session_link::Accepting`.
+pub struct AcceptBindings {
+    /// `--accept-plain`. Off by default: §4.4 rule 3 makes serving `plain` the
+    /// operator's act, not a default's.
+    pub plain: bool,
+    /// `--accept-tls13`. On by default — a secure binding, as at go.
+    pub tls13: bool,
+}
+
 /// Start a peer.
 #[allow(clippy::too_many_arguments)]
 pub async fn start(
@@ -134,6 +146,7 @@ pub async fn start(
     publish_descriptors: bool,
     keepalive_overrides: KeepaliveOverrides,
     relay_store_bounds: RelayStoreBounds,
+    accept: AcceptBindings,
 ) -> anyhow::Result<()> {
     // A serving scope is either a content namespace or closure-of-signed-root
     // (NETWORK §6.5.6 Amendment 10). Exactly one may be selected (clap enforces
@@ -242,8 +255,24 @@ pub async fn start(
         // fallback) and published in the §4.1 self-advertise.
         relay_store_retention_ms: relay_store_bounds.retention_ms,
         relay_max_storage_bytes: relay_store_bounds.max_storage_bytes,
+        // §4.0a: the bindings served beside `ecs`. `plain` only because the
+        // operator said so (§4.4 rule 3); `tls13` unless they said not to.
+        accept_plain: accept.plain,
+        accept_tls13: accept.tls13,
         ..PeerConfig::default()
     };
+
+    // ⚠ **Say it out loud.** §4.4 makes serving `plain` the operator's
+    // deliberate act; an operator who set the flag by copying a command line
+    // should see what they turned on. go's peer logs the same warning.
+    if accept.plain {
+        tracing::warn!(
+            "--accept-plain: this peer also answers `plain`, the session with NO \
+             confidentiality — paths, operations and identities cross in the clear \
+             (specs/channels/ENTITY-CHANNEL-PLAIN.md §5). Identity, declarations, \
+             authority and responses stay signed."
+        );
+    }
 
     let mut builder = PeerBuilder::new()
         .identity_keypair(keypair)

@@ -66,6 +66,46 @@ pub const URI_SCHEME: &str = "entity://";
 /// construction rather than by prohibition. Star-free, plain ASCII, greppable.
 pub const NEVER_MATCH: &str = "/never-match";
 
+/// ⛔ **§1.4'S PATH RULES, AND THIS IS THEIR ONE SITE `[MUST]`**
+/// (post-`0.8.3.29` D-16 / F163; §5.4 `path_rules_hold`).
+///
+/// > *"Paths MUST NOT contain a control character — U+0000 to U+001F, or
+/// > U+007F — and MUST NOT contain empty segments (consecutive `/`
+/// > separators). Every other UTF-8 character is valid in a path segment."*
+///
+/// **F163 is why this function exists rather than the rules being inlined:**
+/// before D-16, §1.4 stated two MUSTs and the pseudocode called them nowhere —
+/// `validate_absolute_path` tested absoluteness and the first segment and
+/// *nothing else* — so every implementation supplied its own site and the
+/// sites disagreed. There is now one predicate, called from
+/// [`EntityUri::validate_absolute_path`] (dispatch, storage, entity-data path
+/// fields) and from §6.5 admission on each **normalized** resource entry.
+///
+/// ⛔ **C1 IS NOT IN THE SET, AND THIS IS THE HALF A `char::is_control` GETS
+/// WRONG.** Rust's `char::is_control` is the Unicode `Cc` category, which
+/// includes U+0080–U+009F — and D-16 rules those **admitted**: *"In UTF-8 it is
+/// two bytes, both ≥ 0x80, and is never a single byte a byte-oriented consumer
+/// acts on."* SPACE is admitted too; it is a naming character. Three sites in
+/// this tree refused `a\u{85}b` on a `char::is_control` and so refused a path
+/// the cohort stores — a **replication break at the seam**, which is the exact
+/// harm D-16's one-set argument is about, pointing the other way.
+///
+/// Byte-oriented deliberately: a UTF-8 continuation byte is ≥ `0x80`, so
+/// testing bytes gives C0+DEL exactly and can never reach a multi-byte scalar.
+pub fn path_rules_hold(path: &str) -> bool {
+    if path.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return false;
+    }
+    !path.contains("//")
+}
+
+/// The first byte of `path` that breaks §1.4's **control-character** rule, for
+/// a caller that wants to name it in a diagnostic. See [`path_rules_hold`],
+/// which is the predicate; this is only its message half.
+pub fn first_control_byte(path: &str) -> Option<u8> {
+    path.bytes().find(|&b| b < 0x20 || b == 0x7F)
+}
+
 /// An entity: the fundamental unit of content-addressed data.
 ///
 /// Contains a type string, raw CBOR data bytes, and its content hash.
@@ -406,6 +446,53 @@ impl EntityUri {
         Self::normalize_path(uri)
     }
 
+    /// ⛔ **§1.4'S `normalize`: THE SPELLING BECOMES THE ADDRESS, AND IT IS
+    /// TOTAL `[MUST]`** (post-`0.8.3.29` D-15).
+    ///
+    /// `entity://{authority}/{path}` → `/{authority}/{path}`; **the identity on
+    /// every input that does not start with `entity://`**, so a caller may run
+    /// it unconditionally. D-15's ruling 1 makes this
+    /// [`entity_capability::canonicalize`]'s first step, and §6.5 admission
+    /// judges §1.4's path rules on this function's output.
+    ///
+    /// > *"The forms are one address … A rule that refuses one spelling makes
+    /// > that address inexpressible in a `resource`, which is a capability's own
+    /// > vocabulary turned away at the request."*
+    ///
+    /// ⛔ **IT IS NOT [`Self::normalize_path`], AND THE DIFFERENCE IS THE WHOLE
+    /// OF R-19-1.** `normalize_path` strips the scheme **and the authority**,
+    /// answering *what path is this* for handler dispatch. This keeps the
+    /// authority as the first segment, answering *what address is this* — so a
+    /// degenerate authority survives into the result and is **seen** by §1.4's
+    /// rules:
+    ///
+    /// | input | `normalize` | §1.4 |
+    /// |---|---|---|
+    /// | `entity://{p}/x` | `/{p}/x` | admitted — answers as `/{p}/x` |
+    /// | `entity://{p}//x` | `/{p}//x` | empty segment → `400 invalid_path` |
+    /// | `entity:///x` | `//x` | empty segment → `400 invalid_path` |
+    ///
+    /// ⚠ **The third row is the one a scheme *strip* cannot reach, and it is
+    /// what go measured red here:** stripping `entity://` off `entity:///x`
+    /// leaves `/x`, which has no `//` and is admitted, and the entry then fell
+    /// through to the peer-relative arm as `/{local}/entity:///x` — unmatchable,
+    /// so **`403 capability_denied`** where the ruling is `400 invalid_path`. A
+    /// strip answers *is there a scheme*; normalization answers *what does this
+    /// name*, and only the second can see an empty authority.
+    pub fn normalize(path: &str) -> String {
+        match path.strip_prefix(URI_SCHEME) {
+            Some(rest) => match rest.find('/') {
+                // `{authority}/{rest}` — the authority becomes segment one,
+                // verbatim. An EMPTY authority yields a leading `//`, which is
+                // the point: §1.4 refuses it downstream.
+                Some(idx) => format!("/{}/{}", &rest[..idx], &rest[idx + 1..]),
+                // `entity://{authority}` with no path at all.
+                None => format!("/{}", rest),
+            },
+            None => path.to_string(),
+        }
+    }
+
     /// Check if a string segment looks like a Base58 PeerID (46 chars).
     pub fn is_peer_id(segment: &str) -> bool {
         const BASE58: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -560,8 +647,11 @@ impl EntityUri {
     /// (dispatch paths and resource targets). NOT called on patterns.
     ///
     /// Checks:
+    /// - **§1.4's path rules first** ([`path_rules_hold`]) — no control
+    ///   character (C0 or DEL), no empty segment (`//`). This is F163's fix:
+    ///   until post-`0.8.3.29` D-16, §1.4's two MUSTs had no site in the
+    ///   pseudocode and this function tested only the two below.
     /// - Starts with `/`
-    /// - No empty segments (`//`)
     /// - First segment after `/` is a valid peer_id (Base58, >= 46 chars)
     ///
     /// **Strict — rejects `content` / `manifest` reserved words too** per
@@ -574,11 +664,21 @@ impl EntityUri {
     /// http-poll URL parser MAY accept reserved words; the entity tree
     /// path validator MUST NOT.
     pub fn validate_absolute_path(path: &str) -> Result<(), String> {
+        // §1.4's rules, through their one predicate (D-16 / F163). The
+        // empty-segment test used to be inline here and is now inside it, so
+        // the two MUSTs cannot drift apart between this site and admission.
+        if let Some(b) = first_control_byte(path) {
+            return Err(format!(
+                "path contains a control character (0x{:02X}) — §1.4 forbids U+0000–U+001F \
+                 and U+007F: {}",
+                b, path
+            ));
+        }
+        if !path_rules_hold(path) {
+            return Err(format!("path contains empty segment (//): {}", path));
+        }
         if !path.starts_with('/') {
             return Err(format!("path is not absolute (no leading /): {}", path));
-        }
-        if path.contains("//") {
-            return Err(format!("path contains empty segment (//): {}", path));
         }
         let after_slash = &path[1..]; // skip leading /
         let first_segment = match after_slash.find('/') {

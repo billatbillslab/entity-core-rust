@@ -174,6 +174,27 @@ pub struct TcpProfileData {
     /// Explicit `priority` is always authoritative — set it, name
     /// the profile-id freely. Emitted `omitempty`.
     pub priority: Option<u32>,
+    /// ⛔ **`channel` — THE BINDING THESE ADDRESSES SERVE, AND A DIAL SPEAKS
+    /// ONLY WHAT IT NAMES `[MUST]`** (§3.13 `system/transport`; §4.0a's *"How a
+    /// connection names its binding"*; S-26).
+    ///
+    /// > *"`system/transport.channel` (§3.13) names the binding its addresses
+    /// > use; **absent means `ecs`** … A dialer speaks only the binding an
+    /// > address names."*
+    ///
+    /// ⚠ **`None` is `ecs`, and that is a decode rule, not a dial-time
+    /// default.** It is modelled as absence rather than as `Some("ecs")`
+    /// because the wire carries absence (`omitempty`) — ONE VALUE, ONE
+    /// ENCODING (`AGENTS.md`). `effective_channel` is the one reader that
+    /// resolves absence to the floor, so no other site gets to pick.
+    ///
+    /// ⛔ **This field existed on go's struct and not on ours, and the whole
+    /// cost was invisible to us**: `from_entity` never read it, so a profile
+    /// a counterpart published with `channel: "plain"` was dialed over `ecs`
+    /// — go's `liveness.liveness_plain_dial_carries_expires_at` is the row
+    /// that saw it, and the row's second half (the `expires_at` an
+    /// unprotected request owes) was unreachable behind the first.
+    pub channel: Option<String>,
 }
 
 /// Errors decoding a `system/peer/transport/tcp` profile entity.
@@ -235,6 +256,10 @@ impl TcpProfileData {
             // use the explicit `None` constructor below for that.
             advertised_at: Some(advertised_at),
             priority: None,
+            // §4.0a / S-26: a local listener publishes the binding it
+            // actually serves. `None` is `ecs`, the floor — and the floor
+            // is what every one of these constructors listens on.
+            channel: None,
         }
     }
 
@@ -257,6 +282,10 @@ impl TcpProfileData {
             cap_flow: CAP_FLOW_BOTH.into(),
             advertised_at: None,
             priority: None,
+            // §4.0a / S-26: a local listener publishes the binding it
+            // actually serves. `None` is `ecs`, the floor — and the floor
+            // is what every one of these constructors listens on.
+            channel: None,
         }
     }
 
@@ -307,6 +336,14 @@ impl TcpProfileData {
                 entity_ecf::text("priority"),
                 entity_ecf::Value::Integer(p.into()),
             ));
+        }
+        // ⛔ **ONE VALUE, ONE ENCODING — absent, never `"ecs"`** (`AGENTS.md`;
+        // §3.13's `optional: true`, §4.0a's *"absent means `ecs`"*). Writing
+        // the floor explicitly is a second spelling of one state, and go's
+        // struct carries `omitempty` on the same field — so emitting it would
+        // also change the bytes of every profile this peer has ever published.
+        if let Some(ref c) = self.channel {
+            fields.push((entity_ecf::text("channel"), entity_ecf::text(c)));
         }
         let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(fields));
         entity_entity::Entity::new(TYPE_PEER_TRANSPORT_TCP, data)
@@ -410,6 +447,24 @@ impl TcpProfileData {
             Some(ciborium::Value::Integer(i)) => u32::try_from(*i).ok(),
             _ => None,
         };
+        // ⛔ **S-26 — `channel` is READ, and absence is the floor** (§3.13,
+        // §4.0a). A wrong-typed value is NOT tolerated the way `advertised_at`
+        // and `priority` are above, and the asymmetry is the point: those two
+        // are advisory, so a malformed advisory is harmless. This one decides
+        // **which binding a dial speaks**, and silently reading a malformed
+        // `channel` as absent would resolve it to `ecs` — the fail-OPEN
+        // direction, giving up confidentiality by a decode slip rather than by
+        // an operator writing a name.
+        let channel = match field_lookup(&map, "channel") {
+            Some(ciborium::Value::Text(c)) => Some(c.clone()),
+            Some(_) => {
+                return Err(TcpProfileDecodeError::BadFieldShape {
+                    field: "channel",
+                    detail: "expected CBOR text naming a §4.0a binding".into(),
+                })
+            }
+            None => None,
+        };
         Ok(TcpProfileData {
             peer_id,
             transport_type,
@@ -420,6 +475,7 @@ impl TcpProfileData {
             cap_flow,
             advertised_at,
             priority,
+            channel,
         })
     }
 }
@@ -477,6 +533,19 @@ pub struct HttpProfileData {
     /// absent selection mechanism; with `priority` set explicitly,
     /// the profile-id can be anything.
     pub priority: Option<u32>,
+    /// `channel` — the §4.0a binding these addresses serve; see
+    /// [`TcpProfileData::channel`] for the rule and why absence is the floor.
+    ///
+    /// ⚠ **Carried here because §3.13 puts the field on `system/transport`,
+    /// not on one profile type** — a counterpart may publish it on any
+    /// profile and MUST-ignore-unknowns does not license us to drop a field
+    /// the type declares. **What a non-`ecs` value means on an address whose
+    /// scheme is not `tcp://` is not settled**: §4.0a's three bindings are all
+    /// ordered byte streams, and the binding scheme *"sits above the transport
+    /// and implies TCP"* ([`crate::session_link::split_dial_address`]). So the
+    /// resolver refuses such a profile rather than dialing it over the floor —
+    /// filed as `A-R16-1`, not papered over.
+    pub channel: Option<String>,
 }
 
 impl HttpProfileData {
@@ -498,6 +567,10 @@ impl HttpProfileData {
             cap_flow: CAP_FLOW_BOTH.into(),
             advertised_at: Some(advertised_at),
             priority: None,
+            // §4.0a / S-26: a local listener publishes the binding it
+            // actually serves. `None` is `ecs`, the floor — and the floor
+            // is what every one of these constructors listens on.
+            channel: None,
         }
     }
 
@@ -518,6 +591,10 @@ impl HttpProfileData {
             cap_flow: CAP_FLOW_BOTH.into(),
             advertised_at: None,
             priority: None,
+            // §4.0a / S-26: a local listener publishes the binding it
+            // actually serves. `None` is `ecs`, the floor — and the floor
+            // is what every one of these constructors listens on.
+            channel: None,
         }
     }
 
@@ -565,6 +642,10 @@ impl HttpProfileData {
                 entity_ecf::text("priority"),
                 entity_ecf::Value::Integer(p.into()),
             ));
+        }
+        // Absent, never `"ecs"` — same rule as the tcp profile above.
+        if let Some(ref c) = self.channel {
+            fields.push((entity_ecf::text("channel"), entity_ecf::text(c)));
         }
         let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(fields));
         entity_entity::Entity::new(TYPE_PEER_TRANSPORT_HTTP, data)
@@ -654,6 +735,18 @@ impl HttpProfileData {
             Some(ciborium::Value::Integer(i)) => u32::try_from(*i).ok(),
             _ => None,
         };
+        // S-26 — read, and a wrong-typed value is refused, not read as absent.
+        // Same asymmetry against the two advisory fields above, same reason.
+        let channel = match field_lookup(&map, "channel") {
+            Some(ciborium::Value::Text(c)) => Some(c.clone()),
+            Some(_) => {
+                return Err(TcpProfileDecodeError::BadFieldShape {
+                    field: "channel",
+                    detail: "expected CBOR text naming a §4.0a binding".into(),
+                })
+            }
+            None => None,
+        };
         Ok(HttpProfileData {
             peer_id,
             transport_type,
@@ -664,6 +757,7 @@ impl HttpProfileData {
             cap_flow,
             advertised_at,
             priority,
+            channel,
         })
     }
 }

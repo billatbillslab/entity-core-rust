@@ -213,3 +213,64 @@ negative-path fixture is **not** reusable as the positive-path one: a bare neste
 the bound being too tight.
 
 **Provenance.** 0.8.3.24 / P-7, 2026-10-05.
+
+---
+
+## §1.4's path rules have ONE site, and `char::is_control` is not it
+
+**Symptom.** A path the rest of the cohort binds is refused here, or one it refuses is admitted
+here — and every row you have is green, because they all assert *refusals*.
+
+**Mechanism.** Post-`0.8.3.29` D-16 settles the set and F163 gives it a site:
+
+> *"Paths MUST NOT contain a control character — U+0000 to U+001F, or U+007F — and MUST NOT
+> contain empty segments."*
+
+⛔ **C1 (U+0080–U+009F) IS NOT IN THE SET, AND `char::is_control` TAKES IT.** Rust's
+`char::is_control` is the Unicode `Cc` category, which is C0 **and** C1. D-16's reasoning is
+byte-oriented — *"in UTF-8 it is two bytes, both ≥ 0x80, and is never a single byte a
+byte-oriented consumer acts on"* — so the predicate must read **bytes**: `b < 0x20 || b == 0x7F`.
+SPACE is admitted too; it is a naming character.
+
+**This tree had four control-character tests and three of them were the wrong one** —
+`store::path_is_storable`, `tree::validate_extract_subpath`, `tree::validate_tree_boundary_path`
+— while the fourth (`tree::first_illegal_path_byte`) was right and matched go. ⚠ **The correct
+one is what made the other three read as consistent.** All four now go through
+`entity_entity::path_rules_hold`.
+
+⭐ **Over-refusal is the direction a refusal row cannot see, and it is a replication break.**
+D-16's whole argument is *"the path set must be one set, because a peer caches another's subtree
+under the other's id"* — a path one peer stores and another refuses breaks replication **at the
+seam**, and it does not matter which direction the disagreement runs. Our rows all drove
+`a\x01b` and asserted `400`; not one drove `a\u{85}b` and asserted it **binds**.
+
+**`normalize` is not `normalize_path`, and the difference is a whole refusal.**
+
+| function | strips | answers |
+|---|---|---|
+| `EntityUri::normalize_path` | scheme **and authority** | *what path is this* — handler dispatch |
+| `EntityUri::normalize` (§1.4, D-15) | scheme only | *what address is this* — admission, `canonicalize` |
+
+⛔ **A scheme STRIP cannot see a degenerate authority.** `entity:///x`.strip(`entity://`) is
+`/x` — no empty segment, admitted, then unmatchable, then **`403 capability_denied`** where the
+ruling is `400 invalid_path`. Normalizing keeps the authority: `//x`, which §1.4 refuses. That
+one input is the whole of go's R-19-1, and every other D-15 input was already right here.
+
+**Where the rules are called:** `validate_absolute_path` (dispatch, storage, entity-data path
+fields) and §6.5 admission, **on the normalized entry**. Admission does **not** call
+`validate_absolute_path` and does **not** test the first segment (F164) — an entry may be a
+pattern.
+
+⚠ **Where a refusal lands decides the CODE, and the code is the surface.** Refusing a control
+character only at the store boundary is below scope, so one input answered `400`, `403` or `404`
+depending on what the caller's grant happened to cover. *"No such path is ever acted on"* was our
+defence and it was answering a different question — §6.5 gives the input **one** answer.
+
+**Enforcement.** `entity_entity::path_rules_hold` / `first_control_byte` (the only site);
+`core/peer/tests/fold_refusal_order.rs` rows 12–15, each refused input paired with the admitted
+one just outside it (F165); `entity-tree`'s
+`a_tree_write_refuses_c0_and_del_and_binds_c1_and_space`;
+`entity-capability`'s `resource_admission_is_two_causes_over_both_members` and
+`one_address_in_two_spellings_resolves_to_one_path`.
+
+**Provenance.** post-`0.8.3.29` DRAFT 1 D-15/D-16/F163/F164, 2026-10-19; go's R-19-1 and R-19-2.

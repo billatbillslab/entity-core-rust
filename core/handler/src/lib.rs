@@ -10,7 +10,8 @@
 /// S-10's signature bind choke point — see [`signature_bind`].
 pub mod signature_bind;
 pub use signature_bind::{
-    any_signature_verifies, bind_verified_signature, signature_verifies, BindOutcome,
+    any_signature_verifies, bind_verified_signature, occupant_verifies_at_slot, signature_verifies,
+    BindOutcome,
 };
 /// S-7's *"every operation that revokes writes a marker"* — see [`revoke_marker`].
 pub mod revoke_marker;
@@ -67,6 +68,33 @@ pub const STATUS_INTERNAL_ERROR: u32 = 500;
 pub const STATUS_NOT_SUPPORTED: u32 = 501;
 pub const STATUS_BAD_GATEWAY: u32 = 502;
 pub const STATUS_UNAVAILABLE: u32 = 503;
+
+/// ⛔ **D-17's code, and it has a DEFINING HOME now — §3.5** (post-`0.8.3.29`
+/// DRAFT 2, D-17 (F166); §3.3's 400 row gains *"(§3.5)"*).
+///
+/// *"a different signer or target, a signature that does not verify, an entity
+/// that is not a `system/signature`, or a slot already holding a different
+/// signature that verifies — the operation binds nothing, at that path or any
+/// other, and answers `400 signature_path_conflict`."*
+///
+/// ⛔ **THIS TREE CALLED IT A RETIRED CODE IN THREE PLACES**, because S-10
+/// deleted §6.5's *ingestion* conflict refusal (which made a squatted slot a
+/// DoS on every later envelope) and we read that as retiring the code itself.
+/// §3.3's 400 row never stopped listing it; what it lacked was a section that
+/// said when it is returned, and D-17 is that section. **The retirement was
+/// ours, not the spec's** — go named it (`R-4`), and `status_code_vocabulary`
+/// was green the whole time because a retired code is an *absence* the scan
+/// cannot distinguish from a code nobody needed.
+///
+/// ⚠ **It is the `tree:put` disposition, NOT a reinstated ingestion refusal.**
+/// D-17's last sentence — *"That is also the code for §6.5's ingestion of a
+/// carried signature whose slot holds a different one that verifies"* — reads
+/// as reinstating exactly the envelope-level refusal S-10 removed for its DoS,
+/// and §6.5 ingestion has no per-signature answer to carry a code on. Filed
+/// `A-R16-2` with the interim choice recorded there (ingestion still skips,
+/// S-10 unchanged); go raised the adjacent half to arch in its `-19-f` §3
+/// item 3.
+pub const CODE_SIGNATURE_PATH_CONFLICT: &str = "signature_path_conflict";
 
 // ---------------------------------------------------------------------------
 // ExecuteFn — handler-to-handler dispatch (§6.8)

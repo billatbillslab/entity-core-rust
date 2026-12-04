@@ -22,15 +22,41 @@ pub const DEFAULT_MAX_FRAME_SIZE: u32 = 16 * 1024 * 1024;
 // Framing (§1.6)
 // ---------------------------------------------------------------------------
 
-/// Write a length-prefixed frame.
+/// Write a length-prefixed frame — **in ONE write** (§1.6).
+///
+/// ⛔ **The prefix and the payload go out in a single `write_all`, and that is
+/// not a micro-optimisation.** Above a §4.0 session this function's writer is
+/// [`entity_session`]'s stream adapter, where **one `poll_write` becomes one
+/// transport message**. Two writes therefore produced two messages per frame,
+/// the first carrying nothing but the four length bytes — so `authenticate`,
+/// every EXECUTE and every response cost twice the messages they need, and the
+/// responder's first frame arrived as a 4-byte message followed by its hello.
+///
+/// ⭐ **Found by `entity-core-go`'s `plain_hello_is_first_frame_in_the_clear`,
+/// and findable nowhere else in this tree.** It is legal under §4.0's *"a `DATA`
+/// body is bytes of the §1.6 frame stream"* — a frame may span messages — which
+/// is exactly why no row of ours could fail: the reader reassembles by `len16`
+/// and every same-side test passed. On `ecs` go cannot see it either (it
+/// decrypts and reassembles before matching), and on `tls13` its check asserts
+/// an *absence*. Only `plain`'s positive assertion — *the first message is a
+/// `DATA` carrying the hello* — reads the granularity. ⚠ **A frame spanning
+/// messages stays legal on receive and this function no longer produces one**;
+/// `one_write_per_frame_so_one_transport_message_per_frame` is the row.
+///
+/// ⚠ **It costs one copy of the payload**, which is the right trade: the
+/// alternative is a vectored write, and the session adapter above cannot
+/// implement `poll_write_vectored` without framing knowledge it deliberately
+/// does not have.
 #[tracing::instrument(level = "debug", skip_all, fields(bytes = payload.len()))]
 pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     payload: &[u8],
 ) -> Result<(), WireError> {
     let len = payload.len() as u32;
-    writer.write_all(&len.to_be_bytes()).await?;
-    writer.write_all(payload).await?;
+    let mut framed = Vec::with_capacity(4 + payload.len());
+    framed.extend_from_slice(&len.to_be_bytes());
+    framed.extend_from_slice(payload);
+    writer.write_all(&framed).await?;
     writer.flush().await?;
     Ok(())
 }

@@ -27,6 +27,15 @@ which holds the decision open. **Do not add to them.** Check with
 > test, a lint rule, a build assertion or a gate make this impossible instead of
 > merely documented?*
 
+## Owed — a standing discipline charter
+
+**A `DISCIPLINE-*` doc assembling this repo's ratified rules with an anti-pattern catalog, each
+entry grounded by its source.** `AGENTS.md` carries the rules themselves and is **at its 30 KiB
+cap**, so every new one now costs a compression there; the charter is where they go when the
+cap stops being payable. *(The item lived in `AGENTS.md` under *"How we work here"* until
+2026-10-21 and was relocated here — its own named candidate home — to pay for the F167 ratchet.
+Moving it is not doing it.)*
+
 ## The files
 
 | file | answers |
@@ -45,6 +54,10 @@ which holds the decision open. **Do not add to them.** Check with
 | you are seeing | start at |
 |---|---|
 | "the suite is green and the wire is not" | `TESTING-AND-EVIDENCE.md`, then `CONFORMANCE-GATES.md` |
+| **a sibling's row is still FAIL after my fix, but its MESSAGE changed** | `TESTING-AND-EVIDENCE.md` → **the verdict carried no information and the message carried all of it.** S-26 was three nested defects, each reachable only once the one before it landed; both tips read FAIL and only the detail line moved. Read the detail of a row that was already red, never the pass/fail counts alone |
+| **my fix has a mutation-verified row and the defect is still live** | `TESTING-AND-EVIDENCE.md` → **a row asserting a RETURN VALUE cannot see a second consumer**, and a row calling the checked function **directly** cannot witness its call site. Grep the consumers; drive the real entry point |
+| "is the relay's forward authorized before or after the dial?" | `AUTHORIZATION-AND-CAPABILITY.md` → **after**, and it is the opposite order from the generic outbound path, correctly. Also `SA-PY-98`: whether PD-2's ordering collides with §6.2.1 depends on whether your gate lives in the kernel or in a forwarder that owns its dial |
+| "a caller cannot tell *not admitted* from *outcome unknown*" | `WIRE-AND-ENCODING.md` → §4.0 `Close` step 3. `poll_read` returns `Ok(0)` for a received `CLOSE` and for a truncation alike; the fact has to be lifted out of the reader, and the **binding** decides what a `CLOSE` proves |
 | "a sibling's check scores us FAIL" | `CONFORMANCE-GATES.md` → a failing check is a hypothesis, not a verdict |
 | "a sibling's check scores us PASS and I want to cite it" | `CONFORMANCE-GATES.md` → a green category is not evidence about a surface it does not check |
 | **a conformance check that passes some runs and fails others** | `TESTING-AND-EVIDENCE.md` → **a flaky row is a defect report, not noise.** `session_authenticate_two_proofs_401` failed 2 runs in 3 on one binary: a `.values().find(..)` over a `HashMap` let the *sender* choose which of two valid session-proofs was checked. Run a surprising row 3–5 times before believing either verdict |
@@ -58,6 +71,12 @@ which holds the decision open. **Do not add to them.** Check with
 | a caller that waits out its full deadline on a request the peer answered | `WIRE-AND-ENCODING.md` → §3a: a reply path that bypasses the one signer is discarded over a non-secure binding. go found **five**; the gate is behavioural, over a live session |
 | a kept answer (a `503`, a refusal, a result) that verifies against a LATER request | `WIRE-AND-ENCODING.md` → F108: a per-connection `request_id` **counter** makes the ordinary resend byte-identical. "Fresh per call" is false of any sequence that restarts, and no row sees it |
 | a grant the peer minted for a handler verifying as a PRESENTED capability | `AUTHORIZATION-AND-CAPABILITY.md` → C-10: the `minted_under` rename alone fails **open**, so the refusal is the other half, at every link of the chain |
+| **a path the cohort stores that we refuse** (or vice versa), with every row green | `PATHS-AND-VALIDATION.md` → §1.4's rules have ONE site, and `char::is_control` is not it: Rust's `Cc` category takes C1, which D-16 rules **admitted**. Three of our four control tests were the wrong one, and the correct fourth is what made them read as consistent. Over-refusal is the direction a refusal row cannot see |
+| an `entity://` resource target answered `403` where a sibling says `400` | `PATHS-AND-VALIDATION.md` → `normalize` is not `normalize_path`: a scheme **strip** cannot see a degenerate authority, so `entity:///x` became `/x`, was admitted, and died unmatchable at scope |
+| **several unrelated cross-impl rows failing on their CONTROL at once** | `AUTHORIZATION-AND-CAPABILITY.md` → look for one shared cause first. A `grants` that was null decoded as an error and answered `400 verification_failed`; that single input blocked the control leg of **four** of go's rows and read as four defects |
+| a sibling's report of our commit shows far fewer failures than our own run of it | `CONFORMANCE-GATES.md` → **posture.** They measure with operator policy provisioned; a bare `entity peer init` peer has no `*` grant. The number is useless and the **A/B against the parent commit** is not |
+| a mutation applied and nothing went red, so the row looks vacuous | `TESTING-AND-EVIDENCE.md` → the rule may have **two** enforcing expressions and your mutation killed one. Asserting the mutation text exists is necessary, not sufficient: require the behaviour to MOVE |
+| a pinned-count gate says a site `vanished` from a file you only added a test to | `TESTING-AND-EVIDENCE.md` → a mid-file `#[cfg(test)]` blinds every scanner that truncates at the first one. Inline test modules go at the END of the file here |
 | an expired request answering `capability_denied`, or a forged one answering `request_expired` | `AUTHORIZATION-AND-CAPABILITY.md` → F110's order: the deadline is judged after the signature and before the chain, and `request_expired` is its own code |
 | **the code-vocabulary gate prints `NEW: []` while a new code is on the wire** | `CONFORMANCE-GATES.md` → a gate keyed on call-site **shape** is only as wide as the shapes in it; a new refusal carrier owes its shape to the scanner in the same edit (and the matcher must survive `rustfmt`) |
 | a `type_system_*_match` WARN saying `optional locally, missing remotely` | `CONFORMANCE-GATES.md` → **we** are *remote*: a wire member was added here without its type-descriptor line. go's descriptors are reflected from its wire structs; ours are hand-written |
@@ -67,6 +86,12 @@ which holds the decision open. **Do not add to them.** Check with
 | "a sibling just built this surface and I am about to measure" | `CONFORMANCE-GATES.md` → read their defect list FIRST; it tells you which of your gaps are the dangerous shape |
 | "`cargo test` is hanging, not failing" | `TESTING-AND-EVIDENCE.md` → no per-test timeout exists; a hang names nothing and wedges the container |
 | "the packet says nothing I shipped moves" | `SPEC-RULINGS-AND-ROUTING.md` → a delta is against the *sibling's* tree; a withdrawal redirects the input somewhere |
+| **a sibling's harness prints NOT RUN for us, run after run** | `CONFORMANCE-GATES.md` → **a capability nobody serves has no failing row.** `ecs`-only was conformant and also unmeasured: go's `plain`/`tls13` passes skipped for weeks with all four `make` verbs green. A declined option is a standing claim in someone else's tree |
+| a responder's first frame arriving in the SECOND transport message | `WIRE-AND-ENCODING.md` → **one `poll_write` is one transport message.** `write_frame`'s two `write_all`s made every frame two messages, the first carrying only the 4-byte length. Legal, and visible to exactly one of the cohort's checks |
+| **a count-based row that survives the mutation it was written for** | `TESTING-AND-EVIDENCE.md` → if the count derives from two near-equal constants, most inputs give the same answer under both. Pick an input where they DIFFER and size it from the constants |
+| a mutated row that hangs instead of failing | `TESTING-AND-EVIDENCE.md` → deadline any read whose counterpart is a task that can die; a stall reports nothing |
+| "I am implementing a channel binding and my loopback test is green" | `TESTING-AND-EVIDENCE.md` → a loopback agrees with itself under a wrong label or context. The published vectors and a sibling's `validate-peer -channel` are the instruments; say which one your row is NOT |
+| an authored request with no `expires_at` answering `200` over a non-secure binding | `SPEC-RULINGS-AND-ROUTING.md` → the recorded channel name defaulted to `ecs`, so `is_secure` was true over `plain`. Thread the name from the handshake that ran; py shipped this and the packet is how we checked ours |
 | a 403 on a request that should be authorized | `AUTHORIZATION-AND-CAPABILITY.md` → probes that differ from the write; the propagated caller capability is attribution |
 | a 200/disclosure on a request that should be refused | `AUTHORIZATION-AND-CAPABILITY.md` → the authorizer's subject vs the handler's derived set; two authorities that agree on every row |
 | an enumerating handler (`location_index.list`) with no per-entry filter | `AUTHORIZATION-AND-CAPABILITY.md` |

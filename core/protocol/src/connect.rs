@@ -972,47 +972,6 @@ impl Connection {
                     })
                 },
             )?;
-        let peer_entity =
-            sole_included_of_type(envelope, entity_types::TYPE_PEER).map_err(|n| {
-                ProtocolError::ConnectionError(if n == 0 {
-                    "the responder's first frame carries no system/peer (§4.4)".into()
-                } else {
-                    "the responder's first frame carries more than one system/peer; §4.4 \
-                     carries exactly one (B C-5)"
-                        .to_string()
-                })
-            })?;
-
-        // 3 — `peer_id_of` the included `system/peer` (§7.4), and 4 — its
-        // `key_type` is one this initiator can verify. Both come out of the
-        // peer entity rather than out of any declaration: on this leg there is
-        // no `authenticate.public_key` field to read (§4.6's note on why the
-        // two call sites differ).
-        let peer_data = entity_types::PeerData::from_entity(peer_entity).map_err(|e| {
-            ProtocolError::ConnectionError(format!(
-                "the responder's system/peer does not decode (§3.5): {e}"
-            ))
-        })?;
-        let key_type = KeyType::from_label(&peer_data.key_type).map_err(|_| {
-            // §4.7: *"its `key_type` is one the initiator can verify."* An
-            // unknown label and a known-but-unaccepted one are the same fact
-            // from this end — we cannot verify the signature either way.
-            ProtocolError::ConnectionError(format!(
-                "the responder's key_type {:?} is not one this peer can verify (§4.7)",
-                peer_data.key_type
-            ))
-        })?;
-        if !self.local_key_types.iter().any(|k| k == key_type.label()) {
-            return Err(ProtocolError::UnsupportedKeyType(key_type.byte()));
-        }
-        let public_key = peer_data.public_key.clone();
-        let derived =
-            PeerId::from_public_key_with_key_type(&public_key, key_type).map_err(|e| {
-                ProtocolError::ConnectionError(format!(
-                    "the responder's system/peer does not yield a peer-id (§7.4): {e}"
-                ))
-            })?;
-
         // The peer we dialed. ⚠ **Checked against the PROOF's `peer_id`**, per
         // §4.7's own ordering — the proof is the signed value, and the hello's
         // `peer_id` is checked against *it* in step 7 below. Checking the hello
@@ -1027,40 +986,154 @@ impl Connection {
                 )));
             }
         }
-        if derived.as_str() != proof.peer_id {
-            return Err(ProtocolError::ConnectionError(
-                "the responder's system/peer does not derive the peer_id its proof claims \
-                 (§4.7)"
-                    .into(),
-            ));
-        }
 
-        // 5 and 6 — `role`, `binding`, and the signature. One call, because
-        // §4.6's three expectations have one job each and a verifier that drops
-        // one passes every vector for the two it kept.
-        let verified = crate::session_proof::verify(
-            envelope,
-            proof_entity,
-            crate::session_proof::SessionRole::Responder,
-            &proof.peer_id,
-            &self.binding,
-            &public_key,
-            key_type,
-            // K-1 / K-2: this peer's own binding name, and the declaration the
-            // proof arrived with — which on this leg is the frame's ROOT, the
-            // responder's `hello` (channel §3).
-            &self.channel,
-            &envelope.root,
-        )?;
-        // *"the signature's `signer` is that `system/peer`'s content hash"* —
-        // §4.7 names the entity, so the equality is asserted against the one we
-        // read the key out of, not merely against whatever `signer` pointed at.
-        if verified.identity_hash != peer_entity.content_hash {
-            return Err(ProtocolError::AuthenticationFailed(
-                "the proof signature's signer is not the included system/peer's content hash \
-                 (§4.7)",
-            ));
+        // ⛔ **STEPS 3–6 ARE ONE CONDITION ON ONE CANDIDATE, AND THE FRAME
+        // PASSES IF *ANY* CANDIDATE SATISFIES ALL THREE `[MUST]`**
+        // (post-`0.8.3.29` DRAFT 2, F160 item 3, amending §4.7):
+        //
+        // > *"some `system/peer` in `included` has `peer_id_of` (§7.4) equal to
+        // > it and a `key_type` the initiator can verify, and a signature in
+        // > `included` over the proof, whose `signer` is that entity's content
+        // > hash, verifies against that entity's key (`signature_verifies`,
+        // > §5.2). **The three hold of one candidate; the frame passes if any
+        // > candidate satisfies all three.**"*
+        //
+        // ⛔ **THIS TREE REFUSED A SECOND `system/peer` OUTRIGHT, and the
+        // refusal was ours, not §4.4's.** `sole_included_of_type` was correct
+        // for the session-proof — §4.4 does say *exactly one* of that — and we
+        // extended it to `system/peer`, which §4.4 says nothing like about.
+        // DRAFT 2 is explicit that any candidate satisfying the three passes,
+        // so a decoy beside the honest entity is a frame the initiator
+        // **completes**. go's `liveness.session_hello_decoy_identity_initiator_
+        // completes` is the row; it confirmed R-2 against this tree and passes
+        // at py, which built item 3 correctly first time.
+        //
+        // ⛔ **AND MAKING EACH CLAUSE EXISTENTIAL ON ITS OWN IS NOT ENOUGH** —
+        // DRAFT 2 says so in terms: *"an identity that derives and a signature
+        // that verifies by a *different* entity satisfy both separately."* So
+        // the loop below carries **all three** inside one iteration and
+        // commits to nothing until the `verify` for *that* candidate returns.
+        // This is F160's shape at its sharpest: the pick moves one step up
+        // (`AGENTS.md`'s F160 rule), and the step above a signature loop is the
+        // **identity** loop.
+        //
+        // ⚠ **The definite article was the defect and DRAFT 1 removed it from
+        // the signature only** — which is why this is the second pass over the
+        // same sentence. Two `system/peer` entities with one `public_key` and
+        // `key_type` plus a data member the decoder ignores derive one
+        // `peer_id` under two content hashes, so one planted to sort first ends
+        // the handshake every time `included` iterates in a fixed order. ECF
+        // map order is a fixed order.
+        //
+        // ⚠ **§4.6 is unaffected and must stay that way**: the responder builds
+        // the initiator's identity from `authenticate`'s own `{public_key,
+        // key_type}` — one value, nothing selected from `included`.
+        //
+        // The first error met is kept for the diagnostic, so a frame with one
+        // candidate still reports the same cause it always did rather than a
+        // generic *"no candidate"*. `UnsupportedKeyType` is preserved as its
+        // own variant for the same reason — `AGILITY-UNKNOWN-1` reads the
+        // dedicated `wire_error_code`, and folding it into a string would
+        // retire a wire code by accident.
+        let mut first_failure: Option<ProtocolError> = None;
+        let mut satisfied: Option<(
+            &Entity,
+            Vec<u8>,
+            KeyType,
+            crate::session_proof::VerifiedProof,
+        )> = None;
+        for candidate in envelope.included.values() {
+            if candidate.entity_type != entity_types::TYPE_PEER {
+                continue;
+            }
+            let mut fail = |e: ProtocolError| {
+                if first_failure.is_none() {
+                    first_failure = Some(e);
+                }
+            };
+            // (a) the identity derives the `peer_id` the proof names (§7.4).
+            let Ok(peer_data) = entity_types::PeerData::from_entity(candidate) else {
+                fail(ProtocolError::ConnectionError(
+                    "the responder's system/peer does not decode (§3.5)".into(),
+                ));
+                continue;
+            };
+            // (b) its `key_type` is one this initiator can verify. An unknown
+            // label and a known-but-unaccepted one are the same fact from this
+            // end — we cannot verify the signature either way.
+            let Ok(key_type) = KeyType::from_label(&peer_data.key_type) else {
+                fail(ProtocolError::ConnectionError(format!(
+                    "the responder's key_type {:?} is not one this peer can verify (§4.7)",
+                    peer_data.key_type
+                )));
+                continue;
+            };
+            if !self.local_key_types.iter().any(|k| k == key_type.label()) {
+                fail(ProtocolError::UnsupportedKeyType(key_type.byte()));
+                continue;
+            }
+            let public_key = peer_data.public_key.clone();
+            let Ok(derived) = PeerId::from_public_key_with_key_type(&public_key, key_type) else {
+                fail(ProtocolError::ConnectionError(
+                    "the responder's system/peer does not yield a peer-id (§7.4)".into(),
+                ));
+                continue;
+            };
+            if derived.as_str() != proof.peer_id {
+                fail(ProtocolError::ConnectionError(
+                    "the responder's system/peer does not derive the peer_id its proof \
+                     claims (§4.7)"
+                        .into(),
+                ));
+                continue;
+            }
+            // (c) a signature over the proof whose `signer` is THIS candidate's
+            // content hash verifies against THIS candidate's key. Steps 5 and 6
+            // in one call, because §4.6's three expectations have one job each
+            // and a verifier that drops one passes every vector for the two it
+            // kept.
+            let verified = match crate::session_proof::verify(
+                envelope,
+                proof_entity,
+                crate::session_proof::SessionRole::Responder,
+                &proof.peer_id,
+                &self.binding,
+                &public_key,
+                key_type,
+                // K-1 / K-2: this peer's own binding name, and the declaration
+                // the proof arrived with — which on this leg is the frame's
+                // ROOT, the responder's `hello` (channel §3).
+                &self.channel,
+                &envelope.root,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    fail(e);
+                    continue;
+                }
+            };
+            // *"the signature's `signer` is that `system/peer`'s content
+            // hash"* — §4.7 names the entity, so the equality is asserted
+            // against the one we read the key out of, not merely against
+            // whatever `signer` pointed at. This is what keeps the three
+            // clauses on ONE candidate instead of three independently.
+            if verified.identity_hash != candidate.content_hash {
+                fail(ProtocolError::AuthenticationFailed(
+                    "the proof signature's signer is not this included system/peer's content \
+                     hash (§4.7)",
+                ));
+                continue;
+            }
+            satisfied = Some((candidate, public_key, key_type, verified));
+            break;
         }
+        let Some((peer_entity, public_key, _key_type, verified)) = satisfied else {
+            return Err(first_failure.unwrap_or_else(|| {
+                ProtocolError::ConnectionError(
+                    "the responder's first frame carries no system/peer (§4.4)".into(),
+                )
+            }));
+        };
 
         // 7 — the hello's `peer_id` equals the proof's, and is canonical.
         if hello.peer_id != proof.peer_id {
@@ -1081,11 +1154,27 @@ impl Connection {
             return Err(ProtocolError::IncompatibleProtocol);
         }
 
+        // ⛔ **F160 ITEM 6 — WHAT THE CHECK VERIFIED IS WHAT ITS CALLER USES**
+        // `[MUST]` (post-`0.8.3.29` DRAFT 2, §5.2 after item 1's rule):
+        //
+        // > *"A reader downstream of the check — the identity a session records
+        // > for its peer, the key a later step verifies against, the entity a
+        // > handler persists — takes the candidate that satisfied the check,
+        // > and does not select again from `included`."*
+        //
+        // ⭐ **All four values below come out of the loop's `satisfied` tuple,
+        // and that is the whole of item 6 at this site.** Making the check a
+        // quantifier is not a local fix: a reader that re-derived *"the"*
+        // entity by the old first-match was correct only while both used the
+        // same rule, and once the check accepts any candidate the
+        // re-derivation can land on a different one — **the planted entity,
+        // now on the trusted side.** DRAFT 2 names two reference builds that
+        // rewrote the session check and had such a reader.
         self.remote_peer_id = Some(PeerId::from(proof.peer_id.as_str()));
         self.remote_public_key = Some(public_key);
         self.remote_identity_hash = Some(verified.identity_hash);
         // §3a: the entity the signature's `signer` named, which §4.7 already
-        // required to BE the included `system/peer` we read the key from.
+        // required to BE the candidate we read the key from.
         self.remote_identity = Some(peer_entity.clone());
         self.state = ConnectionState::AwaitingAuthenticate;
         Ok(hello)

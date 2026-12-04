@@ -54,6 +54,17 @@ pub struct PeerRelayForwarder {
     connector: Arc<dyn Connector>,
     local_peer_id: String,
     home_format: u8,
+    /// ⛔ **This peer's identity hash — PD-2's `grantee` test, and a ZERO HERE
+    /// REFUSES EVERY PRESENTED CREDENTIAL.** `presented_credential_relaxes_
+    /// peers` tests `token.grantee == identity_hash`, so an unset value makes
+    /// the gate look implemented and deny everything a next hop granted.
+    ///
+    /// ⚠ **go shipped exactly that**: `peer.New` left
+    /// `Dispatcher.LocalIdentityHash` zero in every library-built peer (only
+    /// its `cmd/entity-peer` set it), and gate peers were unaffected — so the
+    /// harness could not see it either. Named here because this field is the
+    /// same hazard at this seat.
+    identity_hash: entity_hash::Hash,
 }
 
 impl PeerRelayForwarder {
@@ -65,6 +76,7 @@ impl PeerRelayForwarder {
         connector: Arc<dyn Connector>,
         local_peer_id: String,
         home_format: u8,
+        identity_hash: entity_hash::Hash,
     ) -> Self {
         Self {
             pool: RemoteState::new(),
@@ -74,8 +86,97 @@ impl PeerRelayForwarder {
             connector,
             local_peer_id,
             home_format,
+            identity_hash,
         }
     }
+}
+
+/// ⛔ **§1.4 PD-2 ON A RELAY HOP — THE ONE GATE, REACHED FROM HERE TOO
+/// `[MUST]`** (`EXTENSION-RELAY` **1.8** §3.1.1; arch `ROUTING-2026-10-19-b`
+/// §1, carried by `-19-c`).
+///
+/// > *"the intermediate hop forwards under the capability the next relay
+/// > granted it — whatever that relay's policy delivered when this relay
+/// > connected (`ENTITY-CORE-PROTOCOL.md` §4.4), or issued since."*
+///
+/// and the `[MUST]` arch ruled: *"no refusal for want of a credential the
+/// dispatcher has not yet connected to receive, and **no outbound
+/// sub-dispatch by any path that does not reach the gate**."*
+///
+/// ⛔ **THIS FORWARDER WAS THAT PATH.** `send_execute` /`dispatch_raw` go
+/// straight at the wire, so neither hop ever met `outbound_sub_dispatch_
+/// authorized` — the relay's own grant bounded nothing, on any dimension. go
+/// had it at `ForwardToNextHop` (`G-M-5`) and py had the mirror defect
+/// (checking *before* connecting, so only `peers: ["*"]` got through).
+///
+/// ⭐ **Called AFTER the connect and BEFORE the send, and both halves are the
+/// ruling.** The grant that relaxes Dimension 4 is the one the next hop
+/// *delivered on connect* — `outbound_sub_dispatch_authorized` finds it by
+/// reading this peer's `system/peer/session/{hex}` entity, which
+/// `get_or_connect` has just written — so gating before the dial would refuse
+/// every hop whose authority arrives with the handshake. **That is why this
+/// is not simply routed through the generic pre-dial gate in
+/// `connection.rs`:** that one runs before `get_or_connect` by design (a
+/// sub-dispatch the peer may not make is not a reason to open a socket), and
+/// for a relay the credential does not exist until the socket is open.
+///
+/// ⚠ **The terminal hop is gated too, and arch's packets name only the
+/// intermediate one.** go found the same thing building `G-M-5`: *"the
+/// carried `system/inbox:receive` the relay authors spends the relay's grant
+/// just the same."* Here the terminal hop is raw-frame rather than a
+/// relay-authored `inbox:receive` (our filed §3.1.1 divergence), and it is
+/// still this peer sending bytes at a foreign peer under a handler's
+/// authority — which is what PD-2's scope test asks. Gating one and not the
+/// other would leave the last hop ungated, which is the hop that touches the
+/// destination.
+fn hop_authorized(
+    ctx: &ForwardCtx<'_>,
+    gate: &crate::connection::OutboundGate<'_>,
+    local_peer_id: &str,
+    handler_pattern: &str,
+    operation: &str,
+) -> bool {
+    crate::connection::outbound_sub_dispatch_authorized(
+        gate,
+        // ⛔ **`Handler`, never `PeerRoot`** (§1.4's provenance test: *"does
+        // this dispatch spend a handler's grant, or the peer's own root
+        // authority?"*). A relay forwarding on someone else's behalf is the
+        // textbook deputy; classifying it `PeerRoot` would exempt the class
+        // the dimension exists for. `None` therefore denies, which is PD-2's
+        // own disposition for a grantless dispatcher.
+        &crate::connection::DispatchCeiling::Handler(ctx.handler_grant.cloned().map(Box::new)),
+        // No explicitly presented credential on this path: the standing
+        // handshake grant is what the gate looks up for itself, from the
+        // session entity `get_or_connect` wrote a moment ago.
+        None,
+        &HashMap::new(),
+        handler_pattern,
+        operation,
+        ctx.next_hop,
+        // ⚠ **No `resource`.** A relay forward names no resource in the
+        // target's namespace — the inner envelope is opaque (§9) and its
+        // resources are the destination's business, verified there on the
+        // originator's own authority (RELAY §5.1). Passing one read out of
+        // the inner would be the relay reading what §9 forbids it to read.
+        None,
+        local_peer_id,
+    )
+}
+
+/// The `code` a refusal's `result` carries (§3.3's error shape), or `None`.
+///
+/// ⚠ **Read, not minted.** §3.3 pairs a status with a code and `AGENTS.md`'s
+/// rule is to assert the pair; a relay that invented the code for a refusal it
+/// is passing back would make the originator's remedy depend on *this* peer's
+/// guess about the next hop's reason. The caller supplies §3.3's default for
+/// the status when a body carries none.
+fn response_code(resp: &entity_protocol::ParsedResponse) -> Option<String> {
+    let v: Value = ciborium::from_reader(resp.result.data.as_slice()).ok()?;
+    v.as_map()?.iter().find_map(|(k, val)| {
+        (k.as_text() == Some("code"))
+            .then(|| val.as_text().map(|s| s.to_string()))
+            .flatten()
+    })
 }
 
 /// Read the `request_id` embedded in the inner envelope's root EXECUTE — the
@@ -132,6 +233,46 @@ impl RelayForwarder for PeerRelayForwarder {
             }
         };
 
+        // ⛔ **§1.4 PD-2 — THE GATE, AND IT RUNS HERE: AFTER THE CONNECT, ON
+        // EVERY HOP, BEFORE A BYTE OF THE FORWARD GOES OUT `[MUST]`.** See
+        // `hop_authorized` for the ruling, why the order is connect-then-gate,
+        // and why the terminal hop is gated too.
+        let gate = crate::connection::OutboundGate {
+            identity_hash: self.identity_hash,
+            content_store: self.content_store.as_ref(),
+            location_index: self.location_index.as_ref(),
+        };
+        // Dimension 1's pattern is the **peer-relative path of the target
+        // uri** (§1.4, `0.8.2.18`) — the bare form a grant's `handlers` scope
+        // is written in. `system/relay` for a hop onward; the terminal hop
+        // writes the inner envelope at the destination's own inbound
+        // entrypoint, which is `system/protocol` ground rather than a named
+        // handler of ours, so it is gated on the same relay pattern that
+        // authorizes the operation being performed.
+        let (pattern, operation) = ("system/relay", "forward");
+        if !hop_authorized(&ctx, &gate, &self.local_peer_id, pattern, operation) {
+            tracing::warn!(
+                next_hop = %ctx.next_hop,
+                destination = %ctx.destination,
+                terminal = ctx.is_terminal,
+                "relay hop refused at this peer's own PD-2 gate: system/relay's grant does \
+                 not authorize it and the grant this hop delivered on connect relaxes \
+                 Dimension 4 only (§1.4 PD-2; EXTENSION-RELAY 1.8 §3.1.1)"
+            );
+            // ⚠ **`Refused`, never `Unreachable`** — 1.8: *"A refused hop is
+            // not an unreachable one"*, so no §6.2.1 store. This is the
+            // *refuse at its own gate after connecting* shape, which go's
+            // `relay_hop_refused_*` row accepts alongside send-and-relay-back.
+            return ForwardOutcome::Refused {
+                status: 403,
+                code: "capability_denied".to_string(),
+                message: format!(
+                    "no authority to forward to {} (§1.4 PD-2; EXTENSION-RELAY 1.8 §3.1.1)",
+                    ctx.next_hop
+                ),
+            };
+        }
+
         if ctx.is_terminal {
             // §3.1.1 terminal hop — raw-frame. Write the inner envelope's
             // bytes verbatim as a normal inbound EXECUTE to the destination.
@@ -149,12 +290,20 @@ impl RelayForwarder for PeerRelayForwarder {
             };
 
             match conn.dispatch_raw(request_id, ctx.inner.data.clone()).await {
-                // Any EXECUTE_RESPONSE — even an error status from the
-                // destination — means the bytes landed and were processed.
-                // The relay does not interpret the inner response (§5.1
-                // transparency): an auth/permission rejection at the
-                // destination is between author and destination, not a relay
-                // concern. Only a transport failure is "unreachable".
+                // ⚠ **The TERMINAL hop keeps the transparency reading, and
+                // that is a deliberate asymmetry with the intermediate hop
+                // below.** Here the response is the **inner** request's own
+                // answer, from the destination to the author (§5.1): an
+                // auth/permission rejection in it is between those two and
+                // the relay must not read it as its own refusal. The hop
+                // itself succeeded — the bytes landed and were processed —
+                // and that is what `Forwarded` asserts.
+                //
+                // ⛔ **The intermediate hop is the opposite case and had the
+                // same code**: there the response is the *next relay's*
+                // answer to *this relay's* `system/relay:forward`, so its
+                // `403` is about this hop and reporting it `200 forwarded` is
+                // a false statement. See that arm.
                 Ok(_resp) => ForwardOutcome::Forwarded {
                     next_hop: ctx.next_hop.to_string(),
                 },
@@ -224,6 +373,53 @@ impl RelayForwarder for PeerRelayForwarder {
             )
             .await
             {
+                // ⛔ **THE NEXT HOP'S REFUSAL IS THIS HOP'S ANSWER, AND IT WAS
+                // REPORTED `200 forwarded` `[MUST]`** (`EXTENSION-RELAY` 1.8
+                // §3.1.1; go `R-1`, confirmed against this tree by
+                // `relay.relay_hop_refused_by_the_next_relay_is_403_not_
+                // fallback`).
+                //
+                // ⭐ **A remote refusal decodes as a RESPONSE, not as an
+                // error** — which is exactly why `Ok(_resp) => Forwarded`
+                // looked right and was wrong. The old arm discarded the
+                // status entirely. The response here is the next relay's
+                // answer to **our** `system/relay:forward`, so its `403` is a
+                // statement about this hop; an originator told `200
+                // forwarded` believes a message was accepted that nobody took.
+                // go found the identical defect in itself while building
+                // `G-M-5` and says so: *"`_, err = ForwardToNextHop(...)`
+                // threw the response away."*
+                //
+                // ⛔ **`401`/`403` ONLY, and the narrowing is go's, measured.**
+                // *"Fixed for `401`/`403` only — what it met further down is
+                // unruled (go `-19-f` §3 item 5), and returning every status
+                // reddens the route rows."* A next hop's `502 no_route` or
+                // `400` is about the path **beyond** this hop, and relaying it
+                // verbatim makes a multi-hop route's failure read as a refusal
+                // of the first hop.
+                Ok(resp) if resp.status == 401 || resp.status == 403 => {
+                    ForwardOutcome::Refused {
+                        status: resp.status,
+                        // ⚠ **The code is read off the answer, not minted.**
+                        // A hop that refuses for want of a `relay-forward`
+                        // grant says `capability_denied` (1.8 §3.1.1) and one
+                        // that refuses the authentication says its own; we
+                        // relay what it said and fall back to §3.3's
+                        // defaults when the body carries none.
+                        code: response_code(&resp).unwrap_or_else(|| {
+                            if resp.status == 401 {
+                                "authentication_failed".to_string()
+                            } else {
+                                "capability_denied".to_string()
+                            }
+                        }),
+                        message: format!(
+                            "the next relay {} refused this hop with {} (EXTENSION-RELAY 1.8 \
+                             §3.1.1 — a refused hop is not an unreachable one)",
+                            ctx.next_hop, resp.status
+                        ),
+                    }
+                }
                 Ok(_resp) => ForwardOutcome::Forwarded {
                     next_hop: ctx.next_hop.to_string(),
                 },
@@ -238,5 +434,405 @@ impl RelayForwarder for PeerRelayForwarder {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use entity_store::{MemoryContentStore, MemoryLocationIndex};
+
+    fn grant_entry(handlers: &[&str], operations: &[&str]) -> entity_capability::GrantEntry {
+        entity_capability::GrantEntry {
+            readable: true,
+            handlers: entity_capability::PathScope::new(
+                handlers.iter().map(|s| s.to_string()).collect(),
+            ),
+            resources: entity_capability::PathScope::new(vec!["*".to_string()]),
+            operations: entity_capability::IdScope::new(
+                operations.iter().map(|s| s.to_string()).collect(),
+            ),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        }
+    }
+
+    fn token(grants: Vec<entity_capability::GrantEntry>) -> entity_capability::CapabilityToken {
+        entity_capability::CapabilityToken {
+            minted_under: None,
+            grants,
+            granter: entity_capability::Granter::Single(entity_hash::Hash::zero()),
+            grantee: entity_hash::Hash::zero(),
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+        }
+    }
+
+    /// ⛔ **THE RELAY HOP REACHES THE GATE, AND A GRANTLESS RELAY IS REFUSED
+    /// `[MUST]`** (§1.4 PD-2; `EXTENSION-RELAY` **1.8** §3.1.1; go `R-1`,
+    /// `G-M-5`).
+    ///
+    /// > *"A credential is not a grant — with no handler grant there is nothing
+    /// > to supply Dimensions 1-3 and the sub-dispatch is refused."*
+    ///
+    /// ⛔ **WHAT THIS MEASURED WHEN IT WAS WRITTEN: nothing, because there was
+    /// no call.** `PeerRelayForwarder::forward` went to `send_execute` /
+    /// `dispatch_raw` directly, so the relay's own grant bounded neither hop on
+    /// any dimension — the *"no outbound sub-dispatch by any path that does not
+    /// reach the gate"* half of arch's `[MUST]`.
+    ///
+    /// ⭐ **This row is the STRUCTURAL claim, deliberately, and it says so
+    /// rather than implying wider coverage.** `hop_authorized` hands straight
+    /// to `connection::outbound_sub_dispatch_authorized`, which is the one gate
+    /// — its four-dimension behaviour, the presented-credential relaxation and
+    /// F67's no-early-return structure are measured where that function lives
+    /// (`pd2_multi_granter_root.rs`,
+    /// `a_target_minted_credential_does_not_lift_a_handler_grant_that_does_not_cover_the_op`).
+    /// What could not be measured anywhere was *that the relay arrives there*,
+    /// and that is what the three arms below pin.
+    ///
+    /// ⚠ **Both hops, because arch's packets name only the intermediate one.**
+    /// go found the same at its own seat: *"the carried `system/inbox:receive`
+    /// the relay authors spends the relay's grant just the same."*
+    #[test]
+    fn a_relay_hop_is_decided_by_the_gate_and_a_grantless_relay_is_refused() {
+        let cs = MemoryContentStore::new();
+        let li = MemoryLocationIndex::new();
+        let gate = crate::connection::OutboundGate {
+            identity_hash: entity_hash::Hash::compute("system/peer", b"this peer"),
+            content_store: &cs,
+            location_index: &li,
+        };
+        let inner = Entity::new(entity_types::TYPE_ENVELOPE, vec![0x80]).unwrap();
+        let local = "z6MkLocalRelay";
+
+        let ctx_with =
+            |grant: Option<&entity_capability::CapabilityToken>, is_terminal: bool| -> bool {
+                let ctx = ForwardCtx {
+                    destination: "z6MkDest",
+                    next_hop: if is_terminal {
+                        "z6MkDest"
+                    } else {
+                        "z6MkNextRelay"
+                    },
+                    is_terminal,
+                    ttl_hops: 3,
+                    onward_route: &[],
+                    expires_at: None,
+                    inner: &inner,
+                    handler_grant: grant,
+                };
+                hop_authorized(&ctx, &gate, local, "system/relay", "forward")
+            };
+
+        for terminal in [false, true] {
+            let which = if terminal { "terminal" } else { "intermediate" };
+
+            // ── A grantless relay is refused, on both hops. ──
+            assert!(
+                !ctx_with(None, terminal),
+                "§1.4 PD-2 ({which} hop): a credential is not a grant, so a dispatcher \
+                 that can prove no authority over any resource is refused — this is the \
+                 arm py shipped by accident (an EMPTY own grant) and paid eleven rounds \
+                 for, and the arm that stays correct"
+            );
+
+            // ── A grant for someone else's handler is refused: Dimension 1
+            // binds. Without this arm the row above is satisfied by a gate that
+            // reads nothing but `is_some()`. ──
+            assert!(
+                !ctx_with(
+                    Some(&token(vec![grant_entry(&["system/tree"], &["get"])])),
+                    terminal
+                ),
+                "§1.4 PD-2 ({which} hop): Dimension 1 is the handler pattern — a grant \
+                 over `system/tree` does not authorize a `system/relay` forward"
+            );
+
+            // ── The relay's own declared grant, with `peers: None`, is refused
+            // at a FOREIGN target until a credential relaxes Dimension 4. ──
+            assert!(
+                !ctx_with(
+                    Some(&token(vec![grant_entry(&["system/relay"], &["forward"])])),
+                    terminal
+                ),
+                "⛔ ({which} hop) `peers: None` means NO CROSS-PEER AUTHORITY (§3.6, \
+                 `AGENTS.md`), so the relay's own grant alone does not reach the next \
+                 hop. Dimension 4 is relaxed per hop by the credential that hop \
+                 delivered on connect — which is arch's admitted row, and why this \
+                 fixture (no session entity in the store) must refuse. A gate that \
+                 passed here would make the next hop's policy decorative"
+            );
+        }
+    }
+
+    /// ⛔ **THE RELAY'S DECLARED GRANT COVERS WHAT THE GATE WILL ASK OF IT.**
+    ///
+    /// ⚠ **This is the half that is easy to get backwards, and py got it
+    /// backwards in the safe-looking direction.** Routing the forward through
+    /// the gate is only half a fix: if `system/relay`'s own `internal_scope`
+    /// does not name `forward`, the gate refuses **every** hop and the relay
+    /// looks implemented while delivering nothing. Revision 14 made a handler
+    /// that declares nothing get an **empty** grant, so the omission is silent.
+    ///
+    /// Asserted on the handler's own declaration rather than on a dispatch, so
+    /// it fails at the declaration — which is where the defect would be.
+    #[test]
+    fn the_relay_declares_the_grant_its_own_forward_needs() {
+        use entity_handler::Handler as _;
+        let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let handler = entity_relay::RelayHandler::new(cs, li, "z6MkLocalRelay".to_string());
+        let scope = handler.internal_scope().expect(
+            "⛔ `system/relay` declares an own grant — revision 14's fallback is \
+                     the EMPTY grant, which refuses every hop at the gate",
+        );
+
+        assert!(
+            scope.iter().any(|g| {
+                g.handlers.include.iter().any(|h| h == "system/relay")
+                    && g.operations.include.iter().any(|o| o == "forward")
+            }),
+            "the declared grant covers `system/relay`:`forward` on Dimensions 1 and 2 — \
+             without it the gate refuses the hop it was wired to authorize"
+        );
+        assert!(
+            scope.iter().all(|g| g.peers.is_none()),
+            "⛔ and it declares NO `peers`: the relay holds no standing cross-peer \
+             authority, and Dimension 4 is relaxed per hop by the next hop's own grant \
+             (arch's admitted row). A `/*/*` here would be blanket reach wearing a \
+             declaration"
+        );
+    }
+
+    /// ⛔ **THE GATE CALL IS IN `forward` ITSELF, AND IT RUNS *AFTER* THE
+    /// CONNECT `[MUST]`** (§1.4 PD-2; `EXTENSION-RELAY` **1.8** §3.1.1; arch
+    /// `ROUTING-2026-10-19-b` §1, carried by `-19-c`).
+    ///
+    /// ⭐ **This row exists because the two unit rows above could not see the
+    /// call site, and that is the same defect one layer up.** They invoke
+    /// `hop_authorized` directly, so deleting the `if !hop_authorized(..)`
+    /// from `forward` leaves both of them **green** — a test path that does not
+    /// reach the gate, measuring a gate nobody is obliged to call. Found by
+    /// running that exact mutation; this row is what it owed.
+    ///
+    /// ⛔ **AND THE DISPOSITION IS WHAT PINS THE ORDER.** The next hop here is
+    /// a live peer with a published profile, so the dial SUCCEEDS; the relay
+    /// then holds no grant, so the gate refuses. Three outcomes are
+    /// distinguishable and only one is conformant:
+    ///
+    /// - `Refused` → connected, then gated. **The ruling.**
+    /// - `Unreachable` → the gate ran *before* the dial, or the dial failed.
+    ///   This is py's defect — *"your gate runs before the connection exists,
+    ///   so only `peers: [\"*\"]` gets through"* — and under 1.8 it is also a
+    ///   §6.2.1 store the refusal must not trigger.
+    /// - `Forwarded` → no gate at all. Ours, before this.
+    #[tokio::test]
+    async fn the_forward_connects_first_and_then_meets_the_gate() {
+        use crate::transport::{MemoryConnector, MemoryListener, MemoryTransportRegistry};
+
+        let registry = MemoryTransportRegistry::new();
+
+        // ── The next hop: a real peer, listening. The dial must SUCCEED, or
+        // this row cannot tell *gated* from *unreachable*. ──
+        let next = crate::PeerBuilder::new()
+            .identity_keypair(IdentityKeypair::Ed25519(entity_crypto::Keypair::from_seed(
+                [0xc4; 32],
+            )))
+            .build()
+            .unwrap();
+        let next_pid = next.peer_id().to_string();
+        let listener = MemoryListener::bind(next_pid.clone(), registry.clone()).unwrap();
+        let next_shared = next.shared();
+        next.start_engines(&next_shared);
+        // `crate::runtime::spawn` returns `()` on wasm32 and a `JoinHandle`
+        // natively; this lane is native-only and the handle is not needed —
+        // the task ends when the registry drops.
+        crate::runtime::spawn(async move {
+            let _ = crate::server::run(listener, next_shared).await;
+        });
+        tokio::task::yield_now().await;
+
+        // ── This relay's own resolution surface, with the next hop's profile
+        // published where `get_or_connect` reads it. ──
+        let relay_kp = IdentityKeypair::Ed25519(entity_crypto::Keypair::from_seed([0xc5; 32]));
+        let local_pid = relay_kp.peer_id().to_string();
+        let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        // v7.64 §1.4: the path segment is the hex of the remote's
+        // `system/peer` content hash — derived, never read off the wire.
+        let next_hex = IdentityKeypair::Ed25519(entity_crypto::Keypair::from_seed([0xc4; 32]))
+            .peer_entity()
+            .unwrap()
+            .content_hash
+            .to_hex();
+        let profile = crate::transport_profile::TcpProfileData::for_local_listener(
+            &next_pid,
+            format!("memory://{next_pid}"),
+            1_000,
+        );
+        let hash = cs.put(profile.to_entity()).unwrap();
+        li.set(
+            &format!("/{local_pid}/system/peer/transport/{next_hex}/primary"),
+            hash,
+        );
+
+        let forwarder = PeerRelayForwarder::new(
+            relay_kp.clone_identity(),
+            cs.clone(),
+            li.clone(),
+            Arc::new(MemoryConnector::new(registry.clone())),
+            local_pid.clone(),
+            entity_hash::HASH_ALGORITHM_SHA256,
+            relay_kp.peer_entity().unwrap().content_hash,
+        );
+
+        let inner = Entity::new(entity_types::TYPE_ENVELOPE, vec![0x80]).unwrap();
+        let outcome = forwarder
+            .forward(ForwardCtx {
+                destination: "z6MkSomeDestination",
+                next_hop: &next_pid,
+                is_terminal: false,
+                ttl_hops: 3,
+                onward_route: &[],
+                expires_at: None,
+                inner: &inner,
+                // No grant: PD-2's *"a credential is not a grant"* arm.
+                handler_grant: None,
+            })
+            .await;
+
+        match outcome {
+            ForwardOutcome::Refused {
+                status,
+                code,
+                message,
+            } => {
+                assert_eq!(
+                    (status, code.as_str()),
+                    (403, "capability_denied"),
+                    "assert the PAIR — §1.4 PD-2's own code, and 1.8 §5.4's"
+                );
+                // ⛔ **WHICH SITE REFUSED, and this assertion is the row's
+                // teeth rather than decoration.** 1.8 accepts either shape
+                // from a *caller's* point of view — *"It may either send the
+                // forward and pass the refusal back, or refuse at its own gate
+                // after connecting"* — so `(403, capability_denied)` alone
+                // CANNOT tell them apart, and the claim here is specifically
+                // that OUR gate ran.
+                //
+                // ⚠ **Measured, not assumed: deleting the `if
+                // !hop_authorized(..)` from `forward` left this row green
+                // without it.** With the gate gone the hop reaches the next
+                // peer, whose own grant to us does not cover
+                // `system/relay:forward`, so its `403` comes back through the
+                // propagation arm wearing the same status and code. One
+                // mutation, two indistinguishable routes — exactly the
+                // *a gate is only as wide as the shapes in it* failure, in a
+                // test.
+                assert!(
+                    message.contains("PD-2"),
+                    "⛔ the refusal must come from THIS peer's gate. A `(403, \
+                     capability_denied)` that travelled back from the next hop is the \
+                     same pair by a different route, and it is what this row reads as a \
+                     pass when the gate call is deleted. Got: {message}"
+                );
+                assert!(
+                    !message.contains("the next relay"),
+                    "and specifically not the propagation arm's diagnostic: {message}"
+                );
+            }
+            ForwardOutcome::Unreachable => panic!(
+                "⛔ `Unreachable` means the gate ran BEFORE the dial, or the dial failed.                  The next hop is a live listening peer with a published profile, so this                  is the gate-before-connect defect — and under 1.8 it would also take                  the §6.2.1 store on a refusal"
+            ),
+            ForwardOutcome::Forwarded { .. } => panic!(
+                "⛔ `Forwarded` means the hop never met the gate at all — the defect go                  named as `R-1` and fixed in itself as `G-M-5`"
+            ),
+        }
+    }
+
+    /// ⛔ **AN UNREACHABLE HOP IS `Unreachable`, NOT A GATE REFUSAL — AND THE
+    /// ORDER IS WHAT MAKES THAT TRUE `[MUST]`** (`EXTENSION-RELAY` 1.8 §3.1.1
+    /// and §6.2.1; py's **`SA-PY-98`**, `ROUTING-2026-10-20-a` §3).
+    ///
+    /// ⭐ **py routed this as a collision between two rulings, and it is a real
+    /// one — but it is a collision for a relay whose gate lives in the KERNEL,
+    /// not for one that owns its own dial.** Their argument, which we accept:
+    ///
+    /// > *"PD-2 may not refuse until it has connected … The hop cannot be
+    /// > reached, so no credential exists, so the unrelaxed gate denies …
+    /// > the relay sees a **refusal**, and §6.2.1 does not fire. But the hop
+    /// > **was** unreachable, which is §6.2.1's trigger."*
+    ///
+    /// ⚠ **Their framing is the sharp part and it generalises past the relay:**
+    /// *"the ordering makes **authorized** depend on **reachable**"*, so one
+    /// transport failure reaches two predicates that demand opposite answers —
+    /// and *"moving the gate behind the connection reintroduces the
+    /// conflation in the kernel, where the relay cannot see it."*
+    ///
+    /// ⭐ **This tree is structurally clear of it, and this row is what makes
+    /// that a measurement instead of an accident of statement order.** Our
+    /// forwarder dials **explicitly** and returns `Unreachable` on the connect
+    /// error *before* the gate is reached, so the two facts never pass through
+    /// one predicate. The row drives the discriminating input: a next hop with
+    /// no profile and no listener, with `handler_grant: None` — a ceiling that
+    /// WOULD deny. `Refused` here would mean the gate had answered a transport
+    /// question.
+    ///
+    /// ⚠ **Reported to arch as evidence rather than as a position on the
+    /// ruling.** Whichever of py's three options arch takes, a forwarder that
+    /// owns its dial can keep the facts apart; what we cannot speak to is a
+    /// peer whose relay dispatches through the kernel, which is the shape py
+    /// and go both have.
+    #[tokio::test]
+    async fn an_unreachable_hop_is_unreachable_and_not_a_gate_refusal() {
+        use crate::transport::{MemoryConnector, MemoryTransportRegistry};
+
+        // A registry with nothing bound in it: no listener, and no published
+        // profile either, so `get_or_connect` cannot resolve OR dial.
+        let registry = MemoryTransportRegistry::new();
+        let relay_kp = IdentityKeypair::Ed25519(entity_crypto::Keypair::from_seed([0xc7; 32]));
+        let local_pid = relay_kp.peer_id().to_string();
+        let forwarder = PeerRelayForwarder::new(
+            relay_kp.clone_identity(),
+            Arc::new(MemoryContentStore::new()),
+            Arc::new(MemoryLocationIndex::new()),
+            Arc::new(MemoryConnector::new(registry)),
+            local_pid,
+            entity_hash::HASH_ALGORITHM_SHA256,
+            relay_kp.peer_entity().unwrap().content_hash,
+        );
+
+        let inner = Entity::new(entity_types::TYPE_ENVELOPE, vec![0x80]).unwrap();
+        let outcome = forwarder
+            .forward(ForwardCtx {
+                destination: "z6MkNobodyHome",
+                next_hop: "z6MkNobodyHome",
+                is_terminal: false,
+                ttl_hops: 3,
+                onward_route: &[],
+                expires_at: None,
+                inner: &inner,
+                // ⛔ **The discriminator: a ceiling that WOULD deny.** With a
+                // grant this row would pass under either ordering, because a
+                // reachable-and-authorized hop and an unreachable one differ
+                // for an unrelated reason.
+                handler_grant: None,
+            })
+            .await;
+
+        assert_eq!(
+            outcome,
+            ForwardOutcome::Unreachable,
+            "⛔ SA-PY-98: a hop that could not be reached is §6.2.1's trigger, and the \
+             gate must not have answered. `Refused` here would be an authorization gate \
+             reporting a transport failure — the caller then gets `403 capability_denied` \
+             *for a hop nobody was able to ask*, and the §6.2.1 store that was owed never \
+             happens"
+        );
     }
 }

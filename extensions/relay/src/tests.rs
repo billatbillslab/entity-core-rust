@@ -1757,3 +1757,131 @@ async fn an_intermediate_hop_carries_the_deadline_onward_unchanged() {
          transit (each hop would ratchet it down by its own ceiling)"
     );
 }
+
+// ===========================================================================
+// EXTENSION-RELAY 1.8 §3.1.1 — a refused hop is not an unreachable one
+// ===========================================================================
+
+/// A forwarder that refuses every hop the way a next relay granting nothing
+/// does, and records whether it was called at all.
+struct RefusingForwarder {
+    called: std::sync::Mutex<bool>,
+}
+
+#[async_trait::async_trait]
+impl crate::forwarder::RelayForwarder for RefusingForwarder {
+    async fn forward(&self, _ctx: crate::forwarder::ForwardCtx<'_>) -> ForwardOutcome {
+        *self.called.lock().unwrap() = true;
+        ForwardOutcome::Refused {
+            status: 403,
+            code: "capability_denied".to_string(),
+            message: "the next relay grants this relay nothing (§5.4)".to_string(),
+        }
+    }
+}
+
+/// ⛔ **A REFUSED HOP IS ANSWERED `403 capability_denied` AND NOTHING IS
+/// STORED `[MUST]`** (`EXTENSION-RELAY` **1.8** §3.1.1; arch
+/// `ROUTING-2026-10-19-c` item 2; go's row
+/// `relay.relay_hop_refused_by_the_next_relay_is_403_not_fallback`).
+///
+/// > *"A next relay that grants nothing refuses the hop
+/// > `capability_denied`/403 (§5.4). **A refused hop is not an unreachable
+/// > one:** §6.2.1's fallback store is for a destination with no live session
+/// > and does not fire on a refusal."*
+///
+/// ⛔ **WHAT THIS MEASURED WHEN IT WAS WRITTEN: `200 forwarded`.** The
+/// forwarder matched `Ok(_resp) => Forwarded` on both hops and threw the next
+/// hop's status away, so a refusal reached the originator as success — go had
+/// the identical defect (`G-M-5`'s second half) and py's was the same shape
+/// written as a reachability predicate. There was no third outcome to return:
+/// `ForwardOutcome` had two variants, so even a *noticed* refusal would have
+/// become `Unreachable` and been **stored**, reinstating the §6.2.1 fallback
+/// that 1.8 forbids on a refusal.
+///
+/// ⚠ **Two assertions, and the second is the one the type change is for.** A
+/// row asserting only the status cannot tell *refused* from *refused and also
+/// queued*, and a relay that answered `403` while storing the envelope would
+/// have kept someone else's message on a refusal nobody asked it to hold.
+#[tokio::test]
+async fn relay_hop_refused_is_403_and_stores_nothing() {
+    let (cs, li) = stores();
+    let fwd = Arc::new(RefusingForwarder {
+        called: std::sync::Mutex::new(false),
+    });
+    let r = relay(&cs, &li).with_forwarder(fwd.clone());
+    let inner = inner_envelope(9);
+    let req = ForwardRequest {
+        destination: "z6MkDest".into(),
+        route: None,
+        next_hop: Some("z6MkNextRelay".into()),
+        ttl_hops: 4,
+        expires_at: None,
+        envelope_inner: inner.content_hash,
+    };
+
+    let res = r.handle(&forward_ctx(&req, &inner)).await.unwrap();
+
+    assert!(
+        *fwd.called.lock().unwrap(),
+        "fixture: the hop was actually attempted — a row whose forwarder was never \
+         called would assert the 403 of some earlier step"
+    );
+    assert_eq!(
+        res.status, 403,
+        "1.8 §3.1.1: the caller is told the hop was REFUSED, never `200 forwarded`"
+    );
+    assert_eq!(
+        result_code(&res).as_deref(),
+        Some("capability_denied"),
+        "assert the PAIR — a row reading only the status cannot see a wrong code"
+    );
+
+    // ⛔ **The half the type change exists for: nothing stored.** §6.2.1's
+    // fallback is for a destination with no live session, and this hop had
+    // one — it said no.
+    assert!(
+        li.list(&format!("/{PEER}/system/relay/store/")).is_empty(),
+        "⛔ a refused hop is not an unreachable one: no §6.2.1 store entry. A relay that \
+         queued here would be holding a message on a refusal, under its own ceiling"
+    );
+    assert!(
+        cs.get(&inner.content_hash).is_none(),
+        "and the inner envelope's bytes did not land either — §4.3's *no partial effect*"
+    );
+}
+
+/// ⛔ **THE PAIRED ADMISSION — `Unreachable` still stores, so the row above
+/// measures the REFUSAL and not a relay that stopped storing.**
+///
+/// ⚠ **Without this, deleting the §6.2.1 fallback entirely would pass the row
+/// above.** F165 / `GUIDE-CONFORMANCE` §2.4a: every refused input gets an
+/// admitted twin, and here the twin is the *other* non-forwarded outcome —
+/// which must behave exactly as it always did.
+#[tokio::test]
+async fn an_unreachable_hop_still_takes_the_6_2_1_fallback() {
+    let (cs, li) = stores();
+    // No forwarder injected at all: the handler's own "every destination is
+    // unreachable" posture, which is `ForwardOutcome::Unreachable`.
+    let r = relay(&cs, &li);
+    let inner = inner_envelope(10);
+    let req = ForwardRequest {
+        destination: "z6MkDest".into(),
+        route: None,
+        next_hop: Some("z6MkDest".into()),
+        ttl_hops: 4,
+        expires_at: None,
+        envelope_inner: inner.content_hash,
+    };
+
+    let res = r.handle(&forward_ctx(&req, &inner)).await.unwrap();
+    assert_eq!(
+        res.status, 200,
+        "the admitted twin: an UNREACHABLE destination is queued, not refused (§6.2.1) — \
+         so the 403 above is about the refusal and not about the store going away"
+    );
+    assert!(
+        !li.list(&format!("/{PEER}/system/relay/store/")).is_empty(),
+        "and the fallback actually stored something"
+    );
+}

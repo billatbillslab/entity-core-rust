@@ -190,7 +190,7 @@ check: lint test godot
 PEER_FEATURES := inbox network continuation subscription clock revision query history \
                  compute handlers conformance capability-handler attestation quorum \
                  identity role registry discovery relay signaling type-system content \
-                 local-files websocket http-live
+                 local-files websocket http-live tls13
 features: toolchain
 	$(call RUN_TOOLCHAIN,set -e; \
 	  echo "--- no-default-features ---"; \

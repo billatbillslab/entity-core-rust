@@ -950,3 +950,105 @@ in order of preference:
 ⚠ **A row whose failure MESSAGE encodes the old diagnosis is worse than no row.** When you
 withdraw or move a rule, grep the failure strings of the rows that touched it, not just the
 assertions.
+
+---
+
+## One `poll_write` is one transport message, so a frame goes out in ONE write
+
+*(2026-10-19, found by `entity-core-go`'s `plain_hello_is_first_frame_in_the_clear`;
+gate `one_write_per_frame_so_one_transport_message_per_frame` in
+`core/peer/tests/channel_bindings_carry_a_session.rs`.)*
+
+**Mechanism.** `entity_wire::write_frame` wrote §1.6's 4-byte length prefix and the payload as
+two `write_all` calls. Above a §4.0 session the writer it is handed is `session_link`'s stream
+adapter, where **each `poll_write` seals one transport message** — so every frame became two
+messages and **the first carried nothing but the four length bytes**. The responder's `hello`,
+which §4.1 makes its first frame, therefore arrived in the *second* message of the session.
+
+**Why nothing here could see it.** §4.0 says a `DATA` body is *"bytes of the §1.6 frame
+stream"* — a byte stream, not a frame-per-message mapping — so a frame spanning messages is
+**legal**, and `read_frame` reassembles by `len16` without noticing. Every same-side row passed.
+It is also invisible to two of the three bindings' cross-impl checks: over `ecs` the checker
+decrypts and reassembles before matching, and over `tls13` the check asserts an *absence* (no ECF
+on the wire). Only `plain`'s **positive** assertion — *the first transport message is a `DATA`
+carrying the hello in the clear* — reads the granularity at all.
+
+⛔ **The generalisable rule: when a lower layer turns writes into units, the number of writes is
+part of the wire behaviour.** It does not appear in any type signature, no round-trip test can
+see it, and "legal" is not the same as "what the cohort's checks assert".
+
+⚠ **The receive side stays permissive.** A frame spanning messages is still legal to *receive*
+and `read_frame` still reassembles; only the writer changed. Narrowing the reader would have been
+the over-enforcement direction of one finding.
+
+⚠ **It cost a message per frame on every binding**, `ecs` included — so this was an efficiency
+defect too, and the fix halves the transport-message count for every `authenticate`, EXECUTE and
+response. The fix costs one copy of the payload; a vectored write is not available, because the
+session adapter cannot implement `poll_write_vectored` without framing knowledge it deliberately
+does not have.
+
+**Instrument.** The row asserts the **message count**, not the bytes: a payload comparison passes
+under either framing. `SessionReader::message_count()` exists for this, and §4.0 defines the
+counter (*"the count of messages in that direction from zero"*).
+
+## §4.0 `Close` — three steps, and two of them have no instrument until you build the trigger
+
+- ⛔ **Step 1 needs an ACT to hang on, which is why step 2 was built here and step 1 was not for
+  six days.** §4.0: *"A peer that **intends** to close stops admitting: a later EXECUTE is refused
+  `503 session_closing`."* Step 2's trigger is the response channel draining — a condition the
+  transport already has — so it landed on its own. Step 1's subject is *a peer that intends*, and
+  intent is an operator decision: `Peer::begin_close()`, peer-wide (the sentence's subject is the
+  peer, not a socket). A peer that simply stops reaches every counterparty as step 4's
+  **truncation**. ⚠ **Idempotent and one-way**: a peer that resumed admitting would have told a
+  caller *not admitted* about a session it then kept using, and by then the caller's resend is a
+  **new request** (§4.2a).
+- ⛔ **The refusal's PLACEMENT is the rule, and §5.2's ladder states the discriminating pair.**
+  After *session not established*, **above member types** — so an EXECUTE with a mistyped member
+  is `400 invalid_request` on an open session and `503 session_closing` on a closing one, which
+  §5.2's floor row says in terms. One frame, two sessions, two answers; a row driving only the
+  closing case passes with the step anywhere in the ladder. ⚠ **Named, which is the opposite
+  disposition from the drain's**: §3.3's *"the drain's `503 session_closing` may read none"* is
+  about a refusal that read no `request_id`. *"Nothing in the request is judged"* bounds what you
+  may READ, not what you may NAME.
+- ⛔ **Step 3's two facts were ONE OBSERVABLE here, and the reason is the `AsyncRead` contract.**
+  `SessionReader::recv_closed` was a private `bool`; `poll_read` returns `Ok(0)` for a received
+  `CLOSE` **and** for a truncation — which is correct at that layer, since inventing a
+  session-layer error would be a byte sent on a session that is over — but it left the fact
+  trapped in a field the reader task owns. Every clean close therefore reported *outcome
+  unknown*, the weaker of the two answers. Now a shared `Arc<AtomicBool>` read through
+  `CloseDisposition::read(close_received, channel)`.
+- ⛔ **The BINDING decides, and this is one of the core's three places that reads whether a
+  binding is secure** (§4.0a names *"what a received `CLOSE` proves"* as the second of three).
+  Over `plain` anyone on the path can write a `CLOSE`, so it ends the direction and proves
+  nothing more. ⚠ **Both halves are needed and neither is enough**: a peer answering *not
+  admitted* from the flag alone invites a resend of work that may have run — the direction that
+  loses data — and one answering *unknown* for every clean close makes every correct caller pay
+  for a round it did not need. **Drive all four cells**; three of the four answer the same way, so
+  a row driving only `close && secure` passes against a peer that ignores the binding entirely,
+  and *"a `CLOSE` means not admitted"* is the honest reading that peer would have.
+- ⚠ **Still open: step 2 on the DIALER side** (`R-CLOSE-1`). `perform_connect_with_dispatch` boxes
+  the `SessionWriter` as `AsyncWrite`, which **erases `send_close`** — the one §4.0 affordance not
+  reachable through that trait — so a dialed session still ends as a truncation. go's R-5 scoped
+  us to steps 1 and 3; this is ours and it is named in the packet rather than implied.
+
+## §4.2a — `expires_at` is owed by the AUTHOR, on the binding that ran
+
+- ⛔ **Every request this peer authors over a binding that is not secure carries `expires_at`, and
+  one over a secure binding carries NONE.** §4.0a: over `plain` *"a request can be presented again
+  within its signed lifetime (§4.2a)"*. Both arms matter: a fix that authored a deadline
+  unconditionally passes a `plain`-only row and is wrong, because ONE VALUE ONE ENCODING makes
+  *no deadline* an absence rather than a far-future number.
+- ⛔ **Authored at `send_execute`, this crate's ONE outbound authoring path** — the same reason
+  the bare-connect fix lives there. A fix at `Peer::execute` leaves the sub-dispatch path
+  authoring without one, and the subscription delivery go's row actually drives **is** a
+  sub-dispatch. `RemoteEndpoint::channel()` exists so the authoring site can see what it is
+  sending over; it defaults to `ecs` for the endpoints that run no §4.0 session (the §6.11(b)
+  reentry endpoint answers over a session the other side established; the HTTP endpoint has
+  none), because no registered non-secure binding reaches either.
+- ⚠ **`AuthoredTerms` existed with no caller for as long as the comment explaining why was true.**
+  *"`ecs` is the only binding we serve … the door exists because the day either changes — `plain`
+  …"*. That day was our own commit of the day before, and the comment then read as a reason not
+  to look. `TESTING-AND-EVIDENCE.md`'s deferral-comment rule, applied to a doc comment on an
+  **unused type** rather than on a test: **the enabling change can be a sibling commit, so the
+  trigger to re-price a deferral is "did anything it names become true?", not "did I touch this
+  file?"**

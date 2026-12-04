@@ -25,12 +25,27 @@
 //!
 //! ## What this seat implements
 //!
-//! **`ecs` only, and that is conformant**: `ecs` is the floor's one mandatory
-//! binding (§5, ruled by the operator 2026-10-13), and `tls13` is *"theirs only
-//! if they choose it"* (§10 step 5) — rust declined it, and that stands (go's
-//! `-15-f` §1). `plain` is a MAY. The names of both are registered here anyway,
-//! because `is_secure` is asked about the name a **counterpart's** proof
-//! carries, not only about our own session.
+//! ⭐ **All three, as of 2026-10-19.** `ecs` is the floor every peer implements
+//! (§5); `tls13` and `plain` are both served here —
+//! `core/peer/src/tls13/` and `entity_session::plain`, reached through
+//! `session_link::respond_any` (one listener, the binding read off the first
+//! three bytes) and `session_link::initiate_on`.
+//!
+//! ⚠ **This said *"`ecs` only, and that is conformant… rust declined `tls13`,
+//! and that stands"*, and the election was REVERSED by the operator.** It was
+//! conformant — `tls13` is *"theirs only if they choose it"* (§10 step 5) and
+//! `plain` is a MAY — and it was also invisible: go's
+//! `scripts/validate-complete.sh` read *"go both; python plain; rust neither
+//! yet"*, so its PASS 6 and PASS 8 printed **NOT RUN** for us on every run
+//! while all four of our `make` verbs stayed green. ⛔ **A capability nobody
+//! serves has no failing row, here or anywhere** — which is why a declined
+//! option is a standing claim to re-read, not a closed question.
+//!
+//! **`plain` is served only when the operator says so** (`--accept-plain`,
+//! §4.4 rule 3); **`tls13` is on by default** (`--accept-tls13`, as at go).
+//! ⛔ **A binding is chosen by NAME on the dial side too** —
+//! `plain://host:port` / `tls13://host:port`, absent meaning `ecs`
+//! (`session_link::split_dial_address`) — and **never as a fallback**.
 
 /// `ecs` — today's Noise-based exchange, moved verbatim into
 /// `ENTITY-SECURE-CHANNEL-ECS.md` (§4.1). The floor, and the only secure

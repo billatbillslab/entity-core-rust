@@ -11,6 +11,12 @@ entity-entity.workspace = true
 entity-types.workspace = true
 entity-store.workspace = true
 entity-handler.workspace = true
+# §1.4 PD-2: the intermediate hop forwards under the grant the next relay
+# delivered, and the gate's ceiling is the executing handler's own grant —
+# `ForwardCtx` carries it, so this seam needs the token type by name
+# (EXTENSION-RELAY 1.8 §3.1.1). Upward edge only; `core/capability` is a core
+# crate and this is an extension.
+entity-capability.workspace = true
 entity-crypto.workspace = true
 entity-route.workspace = true
 async-trait.workspace = true

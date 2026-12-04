@@ -68,14 +68,26 @@ const RETIRED: &[(&str, &str)] = &[
     // than the spelling quietly returning. A retirement is a question asked
     // upstream, not only a line removed here.
     ("replay", "EXTENSION-REGISTRY §6a.9 allocates `replay_detected` (R-1)"),
-    // ⭐ Retired for the *opposite* reason to the others: the spelling was
-    // fine, the RULE it reported is gone. S-10 resolves a collision at a
-    // signer's invariant pointer by verification — *a slot holding a signature
-    // that does not verify is reclaimed by one that does; a verified binding
-    // is never displaced* — so there is no conflict left to report. §6.5's old
-    // `400` made an attacker's squatted slot a denial of service on every
-    // later envelope carrying the genuine signature.
-    ("signature_path_conflict", "S-10 resolves a slot collision by verification; §6.5's conflict refusal is deleted"),
+    // ⛔ **`signature_path_conflict` LEFT THIS LIST ON 2026-10-20 — D-17 gave it
+    // a defining home and it is in `FROZEN` now** (post-`0.8.3.29` DRAFT 2,
+    // D-17 (F166), §3.5).
+    //
+    // ⭐ **It was retired here for the *opposite* reason to the others and the
+    // reason was half right.** S-10 did delete §6.5's *ingestion* conflict
+    // refusal — which had made an attacker's squatted slot a denial of service
+    // on every later envelope carrying the genuine signature — and a collision
+    // at a signer's invariant pointer is still resolved by verification. What
+    // the retirement did NOT follow is that §3.3's 400 row never stopped
+    // listing the spelling: the code had no *section*, not no future. D-17 is
+    // that section, and it is about a different operation — a `tree:put` at a
+    // slot the caller named, which S-10 always refused and which this tree
+    // answered `403 permission_denied`.
+    //
+    // ⚠ **Third shape worth naming beside the two below: a retirement that
+    // outlives its reason reads exactly like a correct one, and the gate is
+    // green either way** — a retired code is an *absence*, and this scan
+    // cannot tell an absence that is right from one nobody re-checked. go read
+    // our source and asked (`R-4`); nothing of ours would have.
     ("cross_peer_cascade_depth_exceeded", "a second spelling for the one depth-32 bound; C-1 allocates `cascade_depth_exceeded` for both"),
     ("decode_entity", "defined nowhere; §3.3's 502 row (Y-1) defines `bad_gateway`"),
     // ⭐ Retired for the same reason as `signature_path_conflict`: the spelling
@@ -309,7 +321,23 @@ const FROZEN: &[&str] = &[
     "scope_exceeds_delegator_authority",
     "scope_must_be_literal",
     "sensitive_path",
+    // ⛔ **§3.3's 503 DEFAULT.** Reached from `handshake_error_envelope`'s
+    // §4.0-step-3 arm — a `NotAdmitted`/`ConnectionBroken` is a caller-side
+    // fact and cannot arrive there, but the arm maps it honestly rather than
+    // to a `400`, which would blame a caller's bytes for a session that
+    // ended. §3.3's Default-code force is exactly what picks this spelling.
+    "service_unavailable",
+    // ⛔ **§4.0 *Close* step 1, named as a more-specific 503 by §3.3's own 503
+    // row** — *"`session_closing` (§4.0)"*. Emitted by
+    // `dispatch_request_on_session`'s closing step, which §5.2's order ladder
+    // places above member types.
+    "session_closing",
     "sig_encode_failed",
+    // ⛔ **D-17 (F166), §3.5 — a write at a signature slot that cannot bind
+    // there.** Moved here from `RETIRED` on 2026-10-20; §3.3's 400 row listed
+    // the spelling all along and D-17 is the section that says when it is
+    // returned. Its entry in `RETIRED` says why the retirement was ours.
+    "signature_path_conflict",
     "signer_set_failed",
     "snapshot_not_found",
     "stale_expected_hash",
@@ -537,6 +565,39 @@ fn first_arg_code(after: &str, consts: &[(String, String)]) -> Option<String> {
             let lit = &tail[..end];
             return is_code_shaped(lit).then(|| lit.to_string());
         }
+        // ⛔ **A **PATH-QUALIFIED** CONSTANT IS A SEVENTH CARRIER SHAPE, and
+        // this matcher saw only the bare one** (found landing D-17's
+        // `CODE_SIGNATURE_PATH_CONFLICT`, 2026-10-20).
+        //
+        // The constant table above resolves `CODE_*` names across crates
+        // precisely so a call site may reference one defined elsewhere — and
+        // referencing one defined elsewhere is spelled
+        // `entity_handler::CODE_X`, which this `starts_with("CODE_")` test
+        // then failed. So the *one* case the table was built for was the one
+        // case the matcher could not read, and a code emitted that way reports
+        // as **GONE** — the gate claiming a refusal path was deleted when it
+        // was only spelled differently.
+        //
+        // ⚠ **Fourth instance of the file's own rule** (`error_message:`, the
+        // refusal tuple, the enum's `code()` map, this): *a new carrier or
+        // emission shape owes its shape to this scan in the same edit.* This
+        // one is the first where the blindness printed a **false negative with
+        // a name in it** rather than a silent `NEW: []`, which is why it was
+        // caught at all.
+        //
+        // ⚠ **Bounded to the TOKEN first, and the first version of this fix
+        // was not** — `trimmed` is the whole remainder of the file, so a bare
+        // `rsplit("::")` over it took the tail after the *last* `::` anywhere
+        // downstream and twelve already-frozen codes went **GONE** in one run.
+        // A widening that silently narrows is this file's own failure mode
+        // from the other side.
+        let token_end = trimmed
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
+            .unwrap_or(trimmed.len());
+        let trimmed = trimmed[..token_end]
+            .rsplit("::")
+            .next()
+            .unwrap_or(&trimmed[..token_end]);
         if trimmed.starts_with("CODE_") {
             let end = trimmed
                 .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))

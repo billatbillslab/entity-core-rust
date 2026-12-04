@@ -807,3 +807,88 @@ A hook blocks it outright, by pattern **and** by PID — and it also blocks any 
 containing those words, which is why this section spells none of them. **A peer you start for a
 measurement outlives your turn.** So: pick unusual ports, use a throwaway `ENTITY_HOME`, and
 **tell the operator what you left running** at the end of the turn. Do not route around the hook.
+
+---
+
+## A bare peer's reds are mostly posture, and only the A/B tells you which
+
+**Symptom.** `validate-peer` against a peer you just started reports far more failures than the
+sibling's report of the *same commit* did.
+
+**Mechanism.** go measures us with `peer-manager start --type rust --debug`, which provisions
+**operator policy** — in particular a session grant with `*` handlers, `*` resources and `*`
+operations. A bare `entity peer init` peer has none of it. Measured 2026-10-19 at one commit:
+
+| posture | `session_layer` | all categories |
+|---|---|---|
+| go's, via `peer-manager --debug` | 79 · 2 F | — |
+| ours, bare `entity peer init` | 79 · 6 F | 1178 · 164 F |
+
+**The four extra are not defects**, and two of them stay red after every fix in this round:
+`session_fold_once_after_operation_existence` wants `501 unsupported_operation` and gets `403`
+because the bare grant does not cover the operation, so scope answers before operation-existence
+ever runs; `session_amend_d10_...` wants `200` on `targets: [""]` under a session grant that does
+not reach the root. **Both are green at go's posture at the same commit.**
+
+⭐ **So the number is useless and the DIFFERENCE is not.** Run the parent commit on a second port
+and diff the failure *names*:
+
+```
+git worktree add /tmp/ecr-parent <parent-sha> && (cd /tmp/ecr-parent && cargo build --release --bin entity)
+ENTITY_HOME=<fresh> ./target/release/entity peer init <name>          # per peer
+ENTITY_HOME=<fresh> ./target/release/entity peer start <name> --listen 127.0.0.1:284NN
+/tmp/validate-peer -addr 127.0.0.1:284NN -failures-only | grep '^  FAIL' | sed 's/ \+ENTITY-CORE.*//' | sort > fails-NN
+comm -23 fails-parent fails-head   # fixed
+comm -13 fails-parent fails-head   # REGRESSIONS — the column that matters
+```
+
+That turns *"160 failures"* into *"four fixed, zero regressions"*, which is the only claim worth
+sending. ⚠ **Both halves are owed:** a round that reports what it fixed and not what it broke has
+measured one column of a two-column table.
+
+⚠ **A worktree + release build of the parent is ~60 s and needs no network** — cheaper than
+reasoning about whether a red is yours, and it is the only thing that settles it.
+
+⚠ **Ports: keep them below 32768** (above it a peer dies a pass later with `EADDRINUSE`, reading
+as a regression) and **pick unusual ones** — this box denies process killing, so every peer you
+start outlives your turn and you owe the operator its port and home directory.
+
+**Provenance.** post-`0.8.3.29` DRAFT 1 build, 2026-10-19.
+
+---
+
+## Measuring a channel binding: `validate-peer -channel`, A/B against the parent
+
+*(2026-10-19, the round that built `plain` and `tls13`.)*
+
+`entity-core-go`'s `cmd/validate-peer` takes **`-channel ecs|plain|tls13`**, and every dial in the
+run then uses that binding. This is the per-arm diagnostic — seconds, no held port, no image
+build — and it is what to reach for before the full harness, which binds fixed host-wide ports and
+blocks other seats.
+
+```
+go build -o /tmp/validate-peer ./cmd/validate-peer          # in entity-core-go
+entity peer start <name> --listen 127.0.0.1:<port> --accept-plain --debug-grants
+/tmp/validate-peer -channel plain -addr 127.0.0.1:<port> -category session_layer
+/tmp/validate-peer -plain-refused -addr <a peer started WITHOUT --accept-plain>
+```
+
+⭐ **The claim worth making is not the total; it is that the FAILING SET is identical across
+bindings.** The channel proposal's §3 is explicit that the contract *"is validated only when the
+same layer A and S checks pass over more than one binding — one binding cannot show that nothing
+above it depends on its details."* So run all surfaces once per binding on **one peer** and diff
+the failing check names, not the counts. A matching count with a different set is two defects
+cancelling.
+
+⚠ **The per-binding totals differ legitimately**, because `session_layer` declares
+binding-specific rows: `ecs` 79, `plain` 74, `tls13` 76 at the time of writing. A total that moved
+by exactly that difference has not moved.
+
+⚠ **`-channel` is not enough on its own: a bare peer's failures are posture.** Diff against the
+same run on the commit's parent (`git worktree add`, a second port) or the numbers are
+uninterpretable — see this file's A/B rule.
+
+⛔ **And a binding a peer does not serve produces NO failing rows anywhere.** While this seat
+served `ecs` only, go's harness printed **NOT RUN** for its `plain` and `tls13` passes on every
+run, and all four of our `make` verbs stayed green. A declined option is a standing claim about us
+in a sibling's tree; it is worth re-reading, not filing as closed.

@@ -71,6 +71,17 @@
 
 #![forbid(unsafe_code)]
 
+/// The `plain` binding (§4.0a) — `specs/channels/ENTITY-CHANNEL-PLAIN.md`.
+///
+/// ⚠ **A second binding in the `ecs` crate, and the reason is the leaf rule.**
+/// `plain`'s whole definition is pure bytes — two openings and a SHA-256 — so it
+/// keeps this crate's contract exactly (no `entity-*` dep, no I/O) and shares
+/// [`Session`]'s transport-message layer rather than copying it. ⛔ **`tls13`'s
+/// handshake does NOT live here**: a TLS stack *is* I/O, so `core/peer` owns it
+/// and reaches back for [`Session::len_framed`] — the framing the two
+/// unprotected-at-this-layer bindings share.
+pub mod plain;
+
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::ChaCha20Poly1305;
 use hmac::{Hmac, Mac};
@@ -519,7 +530,14 @@ impl SymmetricState {
 /// ⚠ **Written out here even though `ml-kem` 0.3.2's `EncapsulationKey::new`
 /// also performs it.** The check is ours to owe, and a crate re-pin that dropped
 /// it would otherwise remove a `[MUST]` with no diff in this file.
-fn ek_modulus_ok(ek: &[u8]) -> bool {
+///
+/// ⭐ **Public because `tls13` owes the same check on the same bytes.** The
+/// X25519MLKEM768 responder encapsulates against a client-supplied
+/// encapsulation key exactly as `ecs`'s responder does, so the two share this
+/// function rather than each carrying a copy — the second copy is where the
+/// `[MUST]` goes missing from one binding and nobody notices, because the other
+/// binding's rows stay green.
+pub fn ek_modulus_ok(ek: &[u8]) -> bool {
     if ek.len() != EK_LEN {
         return false;
     }
@@ -917,6 +935,7 @@ impl Handshake {
             recv,
             binding: self.binding,
             dead: false,
+            protection: Protection::Ecs,
         })
     }
 }
@@ -949,6 +968,19 @@ impl Direction {
         }
     }
 
+    /// A direction with no key — `plain` and `tls13`, whose transport messages
+    /// this layer does not protect.
+    ///
+    /// ⚠ **`n` is still counted.** It is no longer a nonce, but it is the
+    /// message count [`Session::counters`] reports, and §4.0's close accounting
+    /// reads the same field on every binding.
+    fn unkeyed() -> Self {
+        Direction {
+            cs: CipherState::empty(),
+            closed: false,
+        }
+    }
+
     fn key(&self) -> &[u8; 32] {
         self.cs
             .k
@@ -976,9 +1008,66 @@ pub struct Session {
     recv: Direction,
     binding: [u8; BINDING_LEN],
     dead: bool,
+    protection: Protection,
+}
+
+/// How a transport message is protected — **the one axis on which the three
+/// registered bindings differ at this layer**, and it is deliberately not a
+/// `bool`.
+///
+/// ⭐ **Every binding frames a transport message `len16 ‖ message`** (§4.0 C-5),
+/// so the §1.6 stream adapter above is the same code for all three. What differs
+/// is only whether `message` is a ciphertext or is `type ‖ body` in the clear —
+/// which also moves the length bounds, because a ciphertext carries a 16-byte
+/// tag and a type byte and a plaintext carries only the type byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Protection {
+    /// `ecs` — `message` is an AEAD ciphertext over `type ‖ body` (§4.1).
+    Ecs,
+    /// `plain` and `tls13` — `message` is `type ‖ body`, unprotected **at this
+    /// layer**.
+    ///
+    /// ⚠ **"Unprotected at this layer" is not "unprotected":** under `tls13`
+    /// the TLS record layer protects the same bytes and the binding is secure
+    /// (C-1 to C-4), while under `plain` nothing does. This enum must never be
+    /// read as the answer to *is this binding secure* — that question has
+    /// exactly one reader set, `entity_protocol::channel::is_secure`, keyed on
+    /// the binding's **name**.
+    LenFramed,
 }
 
 impl Session {
+    /// An established session over a binding that does **not** protect a
+    /// transport message at this layer — `plain` (§4.4) or `tls13` (§4.2),
+    /// whose protection is TLS's own record layer beneath this.
+    ///
+    /// ⛔ **The binding value is the caller's, and this function cannot check
+    /// it.** `plain` computes it from the two openings and `tls13` reads it from
+    /// the RFC 9266 exporter; getting it wrong does not fail here, it fails as
+    /// every session proof on the connection. Each caller's own gate owns that.
+    pub fn len_framed(binding: [u8; BINDING_LEN]) -> Self {
+        Self {
+            send: Direction::unkeyed(),
+            recv: Direction::unkeyed(),
+            binding,
+            dead: false,
+            protection: Protection::LenFramed,
+        }
+    }
+
+    /// The largest `DATA` body **this** session's binding admits.
+    ///
+    /// ⛔ **Read it from the session; never hard-code [`MAX_BODY`].** The two
+    /// values differ by the 16-byte AEAD tag `ecs` carries and `plain`/`tls13`
+    /// do not, so a writer that splits on the `ecs` constant over a `plain`
+    /// session still works but wastes a message every 64 KiB — and one that
+    /// splits on the larger constant over `ecs` produces a body `seal` refuses.
+    pub fn max_body(&self) -> usize {
+        match self.protection {
+            Protection::Ecs => MAX_BODY,
+            Protection::LenFramed => plain::PLAIN_MAX_BODY,
+        }
+    }
     /// The session's **binding** `h` — the final handshake hash, and the only
     /// channel-binding value (§4.0).
     ///
@@ -1044,7 +1133,7 @@ impl Session {
                 "this direction has already sent its CLOSE",
             ));
         }
-        if body.len() > MAX_BODY {
+        if body.len() > self.max_body() {
             return Err(SessionError::Caller(
                 "the body exceeds one transport message",
             ));
@@ -1056,11 +1145,18 @@ impl Session {
         let mut pt = Zeroizing::new(Vec::with_capacity(1 + body.len()));
         pt.push(ty.as_u8());
         pt.extend_from_slice(body);
-        let ct = aead_encrypt(self.send.key(), self.send.cs.n, &[], &pt);
+        // ⚠ **The `len16` counts `message`, whatever `message` is.** Under
+        // `ecs` that is the ciphertext; under `plain`/`tls13` it is `type ‖
+        // body` itself, so the prefix is computed from the bytes about to go
+        // out rather than from the body the caller passed.
+        let message = match self.protection {
+            Protection::Ecs => aead_encrypt(self.send.key(), self.send.cs.n, &[], &pt),
+            Protection::LenFramed => pt.to_vec(),
+        };
         self.send.commit(ty);
-        let mut out = Vec::with_capacity(2 + ct.len());
-        out.extend_from_slice(&(ct.len() as u16).to_be_bytes());
-        out.extend_from_slice(&ct);
+        let mut out = Vec::with_capacity(2 + message.len());
+        out.extend_from_slice(&(message.len() as u16).to_be_bytes());
+        out.extend_from_slice(&message);
         Ok(out)
     }
 
@@ -1078,18 +1174,37 @@ impl Session {
         if self.recv.closed {
             return Err(self.kill("a message after this direction's CLOSE"));
         }
-        if ciphertext.len() < MIN_CIPHERTEXT || ciphertext.len() > MAX_CIPHERTEXT {
-            return Err(self.kill("a transport ciphertext outside 17-65,535 bytes"));
+        // ⛔ **The lower bound moves with the binding and the upper one does
+        // not.** `ecs` needs a type byte and a 16-byte tag, so 17; `plain` and
+        // `tls13` need only the type byte, so 1 — and §4.4/§4.2 both say
+        // *"1 ≤ len ≤ 65,535"* in as many words. An empty message is malformed
+        // on every binding.
+        let min = match self.protection {
+            Protection::Ecs => MIN_CIPHERTEXT,
+            Protection::LenFramed => 1,
+        };
+        if ciphertext.len() < min || ciphertext.len() > MAX_CIPHERTEXT {
+            return Err(self.kill("a transport message outside this binding's length bound"));
         }
         if self.recv.cs.n == u64::MAX {
             return Err(self.kill("the receiving nonce is exhausted"));
         }
-        let opened = aead_decrypt(self.recv.key(), self.recv.cs.n, &[], ciphertext);
-        let pt = match opened {
-            Some(p) => p,
-            None => return Err(self.kill("a transport message that did not authenticate")),
+        let pt = match self.protection {
+            Protection::Ecs => {
+                match aead_decrypt(self.recv.key(), self.recv.cs.n, &[], ciphertext) {
+                    Some(p) => p,
+                    None => return Err(self.kill("a transport message that did not authenticate")),
+                }
+            }
+            // Zeroized like the `ecs` arm's plaintext. It crossed the wire in
+            // the clear under `plain`, so there is no secret to protect — but
+            // the two arms producing one type is what keeps the code below
+            // free of a per-binding branch, and under `tls13` these bytes were
+            // confidential.
+            Protection::LenFramed => Zeroizing::new(ciphertext.to_vec()),
         };
-        // `ciphertext.len() >= 17` so the plaintext holds at least the type byte.
+        // The length bound above was at least `min`, and `min` is at least 1 on
+        // every binding, so the plaintext holds at least the type byte.
         let ty = match MessageType::from_u8(pt[0]) {
             Some(t) => t,
             None => return Err(self.kill("an unknown transport message type")),

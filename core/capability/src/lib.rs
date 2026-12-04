@@ -795,6 +795,21 @@ pub use entity_entity::NEVER_MATCH;
 /// discards is not a contract (R11). The diagnostic lives at admission (§6.5),
 /// which has a caller to answer; see `connection.rs`'s `invalid_path` refusal.
 ///
+/// ⛔ **ITS FIRST STEP IS `normalize` (§1.4) `[MUST]`** — post-`0.8.3.29`
+/// D-15 ruling 1: *"§5.4, `canonicalize`'s first step is `path =
+/// normalize(path)`. It stays total."* The scheme is resolved to the address it
+/// names **before** any other arm runs, so the `entity://` spelling and the
+/// absolute spelling of one address converge here and nowhere else.
+///
+/// ⚠ **The arm this replaces admitted `entity://{p}/x` and silently did NOT
+/// admit `entity:///x`.** It was guarded on `!uri.peer_id.is_empty()`, so an
+/// empty authority fell past it to the bare-path arm and came out
+/// `/{local}/entity:///x` — a value that matches nothing, which is why the
+/// input answered `403 capability_denied` instead of §6.5's `400 invalid_path`
+/// (R-19-1). [`entity_entity::EntityUri::normalize`] is total and keeps the
+/// authority, empty or not, so the degenerate form reaches §1.4's rules as
+/// `//x` and is **refused by admission** rather than being quietly unmatchable.
+///
 /// Rules:
 /// - `"entity://{peer}/{path}"` → `"/{peer}/{path}"` (address, not scheme)
 /// - `starts_with("/")` → pass through (already absolute)
@@ -809,6 +824,12 @@ pub use entity_entity::NEVER_MATCH;
 /// on it (its first segment is not a `peer_id`); and `core/store` refuses to
 /// store or resolve it.
 pub fn canonicalize(path: &str, local_peer_id: &str) -> String {
+    // ── D-15 ruling 1: normalize FIRST, and it is the identity on every input
+    // that does not start with `entity://` — so every arm below is unchanged
+    // for every input that used to reach it.
+    let normalized = entity_entity::EntityUri::normalize(path);
+    let path = normalized.as_str();
+
     // Reserved directory-relative prefixes (§1.4).
     if path.starts_with("./") || path.starts_with("../") {
         return NEVER_MATCH.to_string();
@@ -819,30 +840,17 @@ pub fn canonicalize(path: &str, local_peer_id: &str) -> String {
     if path.starts_with("*/") {
         return NEVER_MATCH.to_string();
     }
-    // Full entity URI → absolute path (arch ruling 24: `entity://{p}/x` and
-    // `/{p}/x` are the same address, and canonicalization is where they
-    // converge — dispatch routing already treats them as one).
-    //
-    // Without this, a cross-peer `deliver_uri`'s `entity://` form (the shape
-    // the spec uses, so the shape a deliver_token's `resources` scope
-    // carries) fell through to the bare-path arm below and came out as
-    // `/{local}/entity://{peer}/x` — which can never match the normalized
-    // request target, so every cross-peer delivery 403'd. Rust had this
-    // logged as a cross-impl question; the ruling is that it was never one —
-    // *cleaning* preserves the scheme (`EntityUri::clean_path`),
-    // *canonicalizing* resolves it to the address it names. Two different
-    // jobs that Rust had conflated. Mirrors Go's `capability.Canonicalize`.
-    if path.starts_with("entity://") {
-        if let Ok(uri) = entity_entity::EntityUri::parse(path) {
-            if !uri.peer_id.is_empty() {
-                return if uri.path.is_empty() {
-                    format!("/{}", uri.peer_id)
-                } else {
-                    format!("/{}/{}", uri.peer_id, uri.path)
-                };
-            }
-        }
-    }
+    // ⚠ **The `entity://` arm that used to sit here is GONE, folded into the
+    // `normalize` above (D-15 ruling 1), and that is a narrowing of behaviour
+    // by exactly one input.** It read the URI with `EntityUri::parse` and
+    // returned only when `peer_id` was non-empty; `entity:///x` therefore
+    // escaped it. The reason the arm existed at all is unchanged and still
+    // holds: a cross-peer `deliver_uri`'s `entity://` form (the shape the spec
+    // uses, so the shape a `deliver_token`'s `resources` scope carries) must
+    // resolve to the address it names, or every cross-peer delivery `403`s.
+    // *Cleaning* preserves the scheme (`EntityUri::clean_path`);
+    // *canonicalizing* resolves it. Mirrors Go's `capability.Canonicalize`.
+
     // Already absolute — pass through
     if path.starts_with('/') {
         return path.to_string();
@@ -1816,13 +1824,34 @@ pub fn effective_targets(
 /// `[MUST]`** (`0.8.3.29` F157; §6.5, §5.4). Returns the refusal's message, or
 /// `None` when the entry is admitted. Every refusal is **`400 invalid_path`**.
 ///
-/// The entry is judged **AS WRITTEN**, before any qualification, and exactly
-/// three causes refuse it:
+/// The entry is judged **NORMALIZED (§1.4) and otherwise as written**, before
+/// any qualification, and exactly two causes refuse it (post-`0.8.3.29` D-15
+/// ruling 2, D-16 ruling 3):
 ///
-/// 1. a **null byte** (§1.4's path rules);
-/// 2. an **empty segment** (`//`);
-/// 3. a form that **canonicalizes to [`NEVER_MATCH`]** — a leading `./`, `../`
+/// 1. the normalized entry **breaks §1.4's path rules**
+///    ([`entity_entity::path_rules_hold`]) — a **control character** (U+0000–
+///    U+001F or U+007F) or an **empty segment** (`//`);
+/// 2. a form that **canonicalizes to [`NEVER_MATCH`]** — a leading `./`, `../`
 ///    or `*/`, or the sentinel written out.
+///
+/// ⛔ **BOTH OF THIS SEAT'S POST-`0.8.3.29` REDS WERE ONE OMISSION EACH, AND
+/// BOTH WERE INVISIBLE TO A ROW THAT ASSERTS ONLY A REFUSAL.**
+///
+/// - **R-19-1 — `entity:///x` answered `403 capability_denied`.** The old rule
+///   *stripped* the scheme and then looked for `//`, so `entity:///x` became
+///   `/x`, was admitted, and died later as unmatchable. Normalization sees the
+///   empty authority (`//x`) and §1.4 refuses it here: **`400 invalid_path`**.
+/// - **R-19-2 — `targets: ["…/a\x01b"]` answered `404 not_found`.** A control
+///   character was refused only at the store/tree boundary, which is **below
+///   scope**, so the same entry answered `400`, `403` or `404` depending on
+///   what the caller's grant happened to cover. D-16 rule 3 puts it at
+///   admission so there is **one answer at every scope**.
+///
+/// ⚠ **The second is why "no path is ever acted on at either seat" was the
+/// wrong defence**, and this comment used to make it. Where a refusal lands
+/// decides the *code*, and the code is the surface (§3.3) — a caller reading
+/// `404` is told the path does not exist, which is a different fact from the
+/// path being unspellable.
 ///
 /// ⛔ **AND NOTHING ELSE. `validate_absolute_path`'s peer-id test is NOT an
 /// admission rule, because an entry MAY BE A PATTERN.** `exclude: ["/*/secret"]`
@@ -1841,49 +1870,42 @@ pub fn effective_targets(
 /// store/tree boundary (`entity_store`'s and `entity_tree`'s own path guards,
 /// which refuse **every** control character, not only NUL).
 ///
-/// ⚠ **A DELIBERATE, RECORDED DIVERGENCE FROM `entity-core-go` at this step.**
-/// go also refuses the other C0 controls and DEL *at admission*
-/// (`store.ValidatePathChars`) and has raised that with arch as an open question
-/// (go `ROUTING-2026-10-18-d…` §3). Arch's relayed instruction is to **build
-/// §1.4 as written — a null byte, an empty segment — until it is ruled**, so
-/// that is what this does. The difference is only *which step* refuses a
-/// non-NUL control character here: ours is refused at the store/tree boundary
-/// rather than at §6.5, so no such path is ever acted on at either seat. If
-/// arch rules go's way, cause 1 widens to `char::is_control` and nothing else
-/// moves.
+/// ⚠ **THE DIVERGENCE FROM `entity-core-go` RECORDED HERE IS CLOSED, AND IT
+/// CLOSED go's WAY.** This comment used to say the split was *"only which step
+/// refuses a non-NUL control character"* and that arch's interim instruction
+/// was to build §1.4 as written. Arch ruled D-16 for go's reading
+/// (`ROUTING-2026-10-18-d`): the controls are refused **at admission** as well
+/// as at dispatch and storage, through one predicate. ⚠ **And the widening it
+/// predicted — *"cause 1 widens to `char::is_control`"* — would have been
+/// WRONG: `char::is_control` is the Unicode `Cc` category and takes C1 with it,
+/// which D-16 rules **admitted**. A guess at a pending ruling, written down as
+/// the migration, is a guess the next reader applies without re-reading the
+/// ruling.
 pub fn inadmissible_resource_entry(entry: &str, local_peer_id: &str) -> Option<String> {
-    if entry.contains('\0') {
+    // D-15 ruling 2 — §1.4's rules are tested on the NORMALIZED entry. The
+    // scheme is URI syntax and its `//` is not two separators, but an empty
+    // authority IS an empty segment, and only normalization can tell them
+    // apart (`EntityUri::normalize`'s table).
+    let normalized = entity_entity::EntityUri::normalize(entry);
+    if let Some(b) = entity_entity::first_control_byte(&normalized) {
         return Some(format!(
-            "invalid path: {entry:?} contains a null byte (§1.4; §6.5 admission)"
+            "invalid path: {entry:?} contains a control character (0x{b:02X}) — §1.4 forbids \
+             U+0000–U+001F and U+007F (§6.5 admission, D-16)"
         ));
     }
-    // ⛔ **THE SCHEME IS STRIPPED BEFORE THE EMPTY-SEGMENT TEST, AND IT HAS TO
-    // BE.** `entity://{peer}/x` is a legitimate resource target — arch's ruling
-    // 24 makes it and `/{peer}/x` the same address, [`canonicalize`] resolves
-    // it, and a `deliver_token`'s `resources` scope is written in exactly that
-    // form — but the `//` in its scheme is **not an empty segment**.
-    //
-    // ⚠ **Measured, not foreseen.** Written without the strip, admission
-    // refused `entity://{peer}/system/sdk/subs/{id}` `400 invalid_path` and
-    // this seat's own cross-peer reactive push stopped delivering
-    // (`follow_payload_delivers_reactively_cross_peer`, three SDK rows). The
-    // retired `EntityUri::validate_path_input` had the strip; the admission
-    // rule's three causes do not mention it, so it was dropped on the rewrite.
-    //
-    // ⚠ **go refuses this input.** `inadmissibleResourcePath` is a bare
-    // `strings.Contains(p, "//")`, so an `entity://`-form target or exclude is
-    // `400 invalid_path` at go's §6.5 admission. Routed with this build: either
-    // the form is admissible at admission (this reading) or §1.4's
-    // empty-segment rule is meant to see the scheme, and the two seats
-    // currently answer one input two ways.
-    let without_scheme = entry
-        .strip_prefix(entity_entity::URI_SCHEME)
-        .unwrap_or(entry);
-    if without_scheme.contains("//") {
+    if !entity_entity::path_rules_hold(&normalized) {
         return Some(format!(
             "invalid path: {entry:?} contains an empty segment (//) (§1.4; §6.5 admission)"
         ));
     }
+    // ⚠ **Measured, not foreseen, and the reason normalization is not optional
+    // here.** An earlier rewrite tested the raw string and so refused
+    // `entity://{peer}/system/sdk/subs/{id}` `400 invalid_path` — this seat's
+    // own cross-peer reactive push stopped delivering
+    // (`follow_payload_delivers_reactively_cross_peer`, three SDK rows). D-15
+    // is the ruling that makes the admitted half normative rather than a
+    // local reading: *"a rule that refuses one spelling makes that address
+    // inexpressible in a `resource`."*
     if canonicalize(entry, local_peer_id) == NEVER_MATCH {
         return Some(format!(
             "unmatchable path: {entry:?} canonicalizes to NEVER_MATCH — a leading ./, ../ \
@@ -2972,15 +2994,60 @@ impl CapabilityToken {
 
         for (k, v) in map {
             match k.as_text() {
+                // ⛔ **A GRANT SET THAT IS NULL, ABSENT OR EMPTY AUTHORIZES
+                // NOTHING — IT IS NOT A DECODE ERROR `[MUST]`** (§3.3; arch
+                // R-18-2, post-`0.8.3.29`).
+                //
+                // ⚠ **Measured by go's validator, and it blocked FOUR of its
+                // rows at this seat.** Our answer was `400
+                // "verification_failed"` where `403 capability_denied` is
+                // owed; because that answer came from the *control* leg, the
+                // rows reported *"the control failed, so the row is not
+                // driven"* — D-14, F128, D-10 and D-16 all unmeasurable here
+                // for one shared cause, which reads as four defects.
+                //
+                // ⭐ **`verification_failed` is the code arch has just ruled
+                // does not exist:** §3.3 names it only as a catch-all that
+                // *"MUST NOT"* be surfaced on an authorization path. This
+                // tree already learned that lesson one level down —
+                // `grant_readable.rs`'s G-2: *"The grant is signed and the
+                // chain is sound; what fails is what it AUTHORIZES, so the
+                // refusal has to arrive through the ordinary no-grant-matched
+                // fallthrough as `403 capability_denied`."* The same sentence
+                // is true of the grant LIST and nobody carried it up.
+                //
+                // ⚠ **The input is real and it is go's, measured not
+                // inferred:** `CapabilityTokenData.Grants` carries no
+                // `MarshalCBOR`, so a **nil** Go slice encodes as CBOR `null`
+                // (`f6`) where an empty one encodes `[]` (`80`) — go's own
+                // `CapabilityScope.MarshalCBOR` exists to stop exactly that
+                // one field down. Routed back; this seat fails closed either
+                // way, which is what [ADR-0002]'s robustness and §3.3's code
+                // discipline both require.
                 Some("grants") => {
-                    let arr = v.as_array().ok_or_else(|| {
-                        CapabilityError::Invalid("grants must be an array".into())
-                    })?;
-                    let mut entries = Vec::new();
-                    for item in arr {
-                        entries.push(decode_grant_entry(item)?);
-                    }
-                    grants = Some(entries);
+                    grants = Some(match v.as_array() {
+                        Some(arr) => {
+                            let mut entries = Vec::new();
+                            for item in arr {
+                                entries.push(decode_grant_entry(item)?);
+                            }
+                            entries
+                        }
+                        // `null` — the one non-array spelling that means
+                        // *nothing here*. Any OTHER non-array value (a text,
+                        // an integer, a map) is still a malformed token and
+                        // still `Invalid`: a type confusion is not an empty
+                        // set, and collapsing the two would make a garbled
+                        // capability read as a well-formed powerless one.
+                        None if v.is_null() => Vec::new(),
+                        None => {
+                            return Err(CapabilityError::Invalid(
+                                "grants must be an array (or absent/null, which grants \
+                                 nothing)"
+                                    .into(),
+                            ))
+                        }
+                    });
                 }
                 Some("granter") => {
                     granter = Some(decode_granter(v)?);
@@ -3026,7 +3093,10 @@ impl CapabilityToken {
         }
 
         Ok(CapabilityToken {
-            grants: grants.ok_or_else(|| CapabilityError::Invalid("missing grants".into()))?,
+            // Absent is the same fact as `null` and as `[]` — a token that
+            // grants nothing, refused by scope, never by the decoder. See the
+            // `grants` arm above.
+            grants: grants.unwrap_or_default(),
             granter: granter.ok_or_else(|| CapabilityError::Invalid("missing granter".into()))?,
             grantee: grantee.ok_or_else(|| CapabilityError::Invalid("missing grantee".into()))?,
             parent,
@@ -5551,19 +5621,55 @@ mod tests {
         );
     }
 
-    /// ⛔ **F157 — ADMISSION IS THREE CAUSES, OVER `targets` AND `exclude`, AND
-    /// NOTHING ELSE** (`0.8.3.29` §6.5, §5.4).
+    /// ⛔ **F157 — ADMISSION IS TWO CAUSES, OVER `targets` AND `exclude`, AND
+    /// NOTHING ELSE** (§6.5, §5.4; post-`0.8.3.29` D-15 ruling 2, D-16 rule 3).
+    ///
+    /// The causes were three and are now two, because D-16 folded *a null
+    /// byte* and *an empty segment* into §1.4's one predicate and widened the
+    /// first to every C0 control and DEL:
+    ///
+    /// 1. the **normalized** entry breaks §1.4's path rules (`path_rules_hold`);
+    /// 2. the entry canonicalizes to [`NEVER_MATCH`].
+    ///
+    /// ⛔ **EVERY REFUSED INPUT IS PAIRED WITH AN ADMITTED ONE FROM JUST
+    /// OUTSIDE THE REFUSED SET `[MUST]`** — F165 /
+    /// `GUIDE-CONFORMANCE` §2.4a, which binds our own check sets and not only
+    /// the cohort's. The pairing is what makes this a row about *where the
+    /// boundary is* rather than about refusal happening at all: the table
+    /// below is written as pairs for that reason, and a one-sided version of
+    /// it passes with admission replaced by *"refuse everything"*.
     #[test]
-    fn resource_admission_is_three_causes_over_both_members() {
-        // Refused: a null byte, an empty segment, an unmatchable form.
+    fn resource_admission_is_two_causes_over_both_members() {
+        // ⛔ **D-16 and D-15's refused half, each beside the admitted input
+        // just outside it.** Read the pairs across, not down.
+        //
+        // | refused | admitted just outside | the boundary being drawn |
+        // |---|---|---|
+        // | `a\x01b`  | `a\u{85}b` | C0 is refused, C1 is NOT (`char::is_control` gets this wrong) |
+        // | `a\x7fb`  | `a b`      | DEL is refused, SPACE is a naming character |
+        // | `entity://{p}//x` | `entity://{p}/x` | the scheme's `//` is not an empty segment; a second one is |
+        // | `entity:///x` | `/{p}/x` | an empty AUTHORITY is an empty segment — R-19-1 |
         for bad in [
+            // §1.4's control characters, at admission (D-16 rule 3). ⚠ Before
+            // this ruling `a\x01b` reached the HANDLER here and answered
+            // `404 not_found` (go's R-19-2).
+            "app/a\u{01}b",
+            "app/a\u{7f}b",
             "app/\0/x",
+            "app/a\u{1f}b",
+            // Empty segments, in every spelling (D-15 ruling 2).
             "app//x",
+            "/a//b",
+            "entity://2KJxiTX9edZhVe7NwkH4DMrQ19RdpZTeFFMNsyL1ZeKuwk//x",
+            // ⛔ **R-19-1.** An empty authority normalizes to `//x`. This
+            // answered `403 capability_denied` until D-15, because a scheme
+            // *strip* left `/x` and the entry died later as unmatchable.
+            "entity:///x",
+            // Unmatchable forms.
             "./x",
             "../x",
             "*/x",
             NEVER_MATCH,
-            "/a//b",
         ] {
             assert!(
                 inadmissible_resource_entry(bad, LOCAL_PEER).is_some(),
@@ -5605,16 +5711,67 @@ mod tests {
             // A trailing slash is DATA for the tree's prefix operations.
             "app/test/follow/",
             // ⚠ **The `entity://` form**, whose scheme contains `//` and is not
-            // an empty segment. Written without the strip, this seat's own
+            // an empty segment. Written without normalization, this seat's own
             // cross-peer reactive push stopped delivering.
             "entity://2KJxiTX9edZhVe7NwkH4DMrQ19RdpZTeFFMNsyL1ZeKuwk/system/sdk/subs/1",
+            // ⛔ **D-16's admitted half, and it is the half this tree got
+            // WRONG in the other direction.** C1 is two bytes in UTF-8, both
+            // ≥ 0x80, so no byte-oriented consumer acts on it; SPACE is a
+            // naming character. Three sites here refused `a\u{85}b` on a
+            // `char::is_control`, which is the Unicode `Cc` category.
+            "app/a\u{85}b",
+            "app/a b",
+            "app/a\u{9f}b",
         ] {
             assert!(
                 inadmissible_resource_entry(ok, LOCAL_PEER).is_none(),
-                "{ok:?} is admissible — admission is a null byte, an empty segment or a \
-                 NEVER_MATCH form, and nothing else"
+                "{ok:?} is admissible — admission is §1.4's path rules on the NORMALIZED \
+                 entry, or a NEVER_MATCH form, and nothing else"
+            );
+            // The admitted half has to be admitted through the whole resource
+            // too, or `exclude` quietly keeps a stricter rule than `targets`.
+            assert!(
+                admit_resource_target(
+                    &ResourceTarget {
+                        targets: vec![format!("/{}/app/a", LOCAL_PEER)],
+                        exclude: vec![ok.to_string()],
+                    },
+                    LOCAL_PEER
+                )
+                .is_ok(),
+                "{ok:?} as an EXCLUDE is admitted too"
             );
         }
+    }
+
+    /// ⛔ **D-15 — THE TWO SPELLINGS OF ONE ADDRESS GIVE ONE ANSWER, AND THAT
+    /// IS THE RULING'S POINT `[MUST]`** (post-`0.8.3.29` D-15 input 3:
+    /// *"`/{p}/x` and `entity://{p}/x` give the same answer under the same
+    /// grant"*).
+    ///
+    /// ⚠ **An admission row cannot see this.** Both spellings are *admitted*,
+    /// so a row that only asserts admission passes while the two forms resolve
+    /// to different paths and answer `200` and `403`. The subject is what they
+    /// CANONICALIZE to, which is the value scope is evaluated on.
+    #[test]
+    fn one_address_in_two_spellings_resolves_to_one_path() {
+        const P: &str = "2KJxiTX9edZhVe7NwkH4DMrQ19RdpZTeFFMNsyL1ZeKuwk";
+        let absolute = canonicalize(&format!("/{P}/app/x"), LOCAL_PEER);
+        let uri_form = canonicalize(&format!("entity://{P}/app/x"), LOCAL_PEER);
+        assert_eq!(
+            absolute, uri_form,
+            "D-15: §5.5a REQUIRES a cross-peer capability to be writable as \
+             `entity://{{target}}/…`, so a seat where the two spellings canonicalize apart \
+             makes an address its own capability vocabulary can name unreachable"
+        );
+        // And the same for the peer this peer is not — the dimension-4 case,
+        // which is the one a local-only fixture never drives.
+        assert_ne!(
+            absolute,
+            canonicalize("app/x", LOCAL_PEER),
+            "control: a peer-RELATIVE spelling names a different address, and must not \
+             collapse into the foreign one"
+        );
     }
 
     /// A malformed target **stays in the effective list** (§5.2's comment:
@@ -6896,5 +7053,62 @@ mod temporal_field_wire_tests {
             CapabilityToken::from_entity(&entity).unwrap().expires_at,
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod d15_canonicalize_normalizes_first {
+    use super::*;
+
+    const P: &str = "12D3KooWQYV9dGMFoRzNStwpXztXaBUjtPqi6aU76ZgUriHhKust";
+    const LOCAL: &str = "12D3KooWLocalLocalLocalLocalLocalLocalLocalLocalLoca";
+
+    /// ⛔ **D-15: the two spellings are ONE address, and the degenerate ones
+    /// stay unmatchable rather than becoming peer-relative.**
+    ///
+    /// ⚠ **Every refused form is paired with the admitted form just outside
+    /// it** — F165's mirror shape, which is a `[MUST]` on the check set
+    /// (`GUIDE-CONFORMANCE` §2.4a). A row that only drives the refusals passes
+    /// with `canonicalize` replaced by `|_, _| NEVER_MATCH.to_string()`.
+    #[test]
+    fn the_scheme_spelling_and_the_absolute_spelling_canonicalize_alike() {
+        // Admitted — and the pair is the point: both spellings, one value.
+        assert_eq!(
+            canonicalize(&format!("entity://{P}/x"), LOCAL),
+            format!("/{P}/x")
+        );
+        assert_eq!(canonicalize(&format!("/{P}/x"), LOCAL), format!("/{P}/x"));
+        // An authority with no path.
+        assert_eq!(
+            canonicalize(&format!("entity://{P}"), LOCAL),
+            format!("/{P}")
+        );
+
+        // Refused by §1.4 downstream — and the value is what carries them
+        // there: the empty segment SURVIVES canonicalization rather than being
+        // swallowed into a peer-relative path nobody can match.
+        assert_eq!(
+            canonicalize(&format!("entity://{P}//x"), LOCAL),
+            format!("/{P}//x")
+        );
+        assert_eq!(canonicalize("entity:///x", LOCAL), "//x");
+    }
+
+    /// ⚠ **`normalize` is the identity off the scheme, so no other arm moved.**
+    /// This is the row that would catch a `normalize` that trimmed, cleaned or
+    /// collapsed anything — which would silently re-admit `/{p}//x`.
+    #[test]
+    fn normalizing_first_leaves_every_non_scheme_arm_exactly_as_it_was() {
+        assert_eq!(canonicalize("./x", LOCAL), NEVER_MATCH);
+        assert_eq!(canonicalize("../x", LOCAL), NEVER_MATCH);
+        assert_eq!(canonicalize("*/x", LOCAL), NEVER_MATCH);
+        assert_eq!(canonicalize("*", LOCAL), format!("/{LOCAL}/*"));
+        assert_eq!(
+            canonicalize("system/tree", LOCAL),
+            format!("/{LOCAL}/system/tree")
+        );
+        assert_eq!(canonicalize("/*/secret", LOCAL), "/*/secret");
+        // Not collapsed. `canonicalize` is not `clean_path`.
+        assert_eq!(canonicalize(&format!("/{P}//x"), LOCAL), format!("/{P}//x"));
     }
 }

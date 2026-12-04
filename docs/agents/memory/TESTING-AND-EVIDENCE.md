@@ -13,6 +13,24 @@ from here.** Memory is where a finding waits while it is still only prose.
 
 ## A gate keyed on a call-site SHAPE is only as wide as the shapes enumerated in it
 
+**The instance list, relocated from `AGENTS.md` 2026-10-21** (the rule stays there; the evidence
+lives here). Each is a gate that **passed** while the defect it exists for was live, or printed a
+**false GONE**:
+
+| the shape the scanner lacked | what it cost |
+|---|---|
+| `error_message:` as a second carrier of a code | a live code invisible to the freeze |
+| a refusal returned as a **tuple** | two live codes hidden while the scan printed `NEW: []` |
+| an F160 sweep written over **signatures** | blind to a selected **identity**, one step above the loop |
+| a **path-qualified** `CODE_*` constant | the one case the scanner's constant table exists for |
+| F160 needles written over **identities** | blind to a selected **capability token** — the reentry grant, 2026-10-21 |
+
+⚠ **A widening can silently narrow.** Bounding `rsplit("::")` to the whole remainder rather than
+to the token took **twelve** frozen codes out of the scan in one run — the edit read as a
+widening and the file still said the rule held. When you touch a matcher, print the match COUNT
+before and after and put the floor in the gate.
+
+
 - **A scanner that matches call-site shapes goes blind to a carrier nobody listed, and
   prints byte-identically to a clean run.** *(Candidate: bit us once, 2026-10-07, building `C-1`;
   the gate is `status_code_vocabulary.rs` and the carrier was `CascadeHalt`.)* `status_code_vocabulary.rs` enumerated **three** ways this tree spells a
@@ -195,6 +213,27 @@ from here.** Memory is where a finding waits while it is still only prose.
   reporting it closed.
 
 ## Comments that stop anyone driving a branch
+
+- ⛔ **A comment can state a REASON the attack is unbuildable, and the reason can be false — then
+  it is the proof nobody re-checks.** *(2026-10-21, F167; the third bite of this entry and the
+  sharpest, because the comment was not a deferral but an ARGUMENT.)* `core/tree`'s D-17 row 5
+  (*"a verified binding is never displaced"*) tested the refusal with an idempotent re-put and
+  said why it could do no better: *"Ed25519 is deterministic, so a second signature by the same
+  key over the same target is byte-identical — the displacing candidate has to come from a second
+  key, which is also row 3's wrong-signer case."* **Both sentences are true and the conclusion is
+  false.** The displacing candidate needs different bytes in the signature **entity**, not a
+  different signature: the same bytes relabelled under a same-key `system/peer` (one extra data
+  member) are a different entity that derives the same peer-id and lands on the same slot. The arm
+  therefore had no adversarial row, judged the occupant by `occupant.signer == sig.signer`, and a
+  `tree:put` at a held slot answered **`200`** where DRAFT 3 item 2a wants `400
+  signature_path_conflict`. go read the same source for item 2a and called it **conforming**; go's
+  own wire row (`security.signature_ingestion_skips_a_held_slot`) failed it here.
+  **What to take:** a comment of the form *"X cannot be constructed because Y"* is a **claim about
+  the attacker's options**, and it ages exactly as badly as a deferral. Re-derive it rather than
+  read it — and prefer writing the row that would refute it, which here was twenty lines.
+  Keystone's cause B (*an input nobody pictured*) and its rule — **an adversarial input carries
+  every property but the one under test** — are the general form; this is the instance where the
+  tree had written down, in prose, the reason not to look.
 
 - **A comment explaining why a surface is UNTESTED is a standing instruction not to try, and it
   never expires on its own — re-price it before you believe it.** *(**Ratified 2026-09-11**: bit
@@ -790,6 +829,16 @@ fixture needs another candidate"* — the answer is that there isn't one.
 
 ## A spec revision that DELETES a rule leaves the tests asserting it, and then the tests are the rule
 
+⛔ **AND A *RETIREMENT* THAT OUTLIVES ITS REASON READS EXACTLY LIKE A CORRECT ONE.**
+*(Relocated from `AGENTS.md` 2026-10-21, where the rule stays in one line.)* We recorded
+`signature_path_conflict` as a **retired** code because S-10 deleted §6.5's refusal that emitted
+it — and §3.3's `400` row had listed the spelling all along. The code lacked a *section* to cite,
+not a future, and DRAFT 2's D-17 then made it the disposition of **every** refusal at a signature
+slot. **A retired code is an ABSENCE, and an absence is the one thing a scan cannot re-check**:
+nothing goes red when the reason for the retirement stops being true. Treat *"retired"* as a claim
+with a citation — the section that deleted the emission — and re-read that section whenever the
+area moves, because the entry itself will never tell you.
+
 **Symptom.** A `pub fn` is more permissive than the current spec, there is a green test asserting
 the old behaviour, and two other tests in the same file assert the new one. The suite passes.
 
@@ -1090,3 +1139,160 @@ one.** The cross-impl measurement is the authority; the local file is the floor.
 
 **Write the table after the run.** A predicted mutation table that is 75% wrong reads
 exactly like a measured one.
+
+---
+
+## A mutation that only half-applies reports PASS, and reads as a vacuous row
+
+**Symptom.** You mutate the fix, the row stays green, and you are one keystroke from writing
+*"this row measures nothing"* in a packet.
+
+**Mechanism.** Ratified already, in the shape where a `cargo fmt` reflow broke a string-replace.
+**Hit again 2026-10-19 in a new shape: the rule had TWO enforcing expressions and the mutation
+removed one.** Admission tests `first_control_byte(&normalized)` *and* `path_rules_hold(&normalized)`
+— and `path_rules_hold` tests control bytes too. Killing only the first left the rule fully
+enforced; the D-16 row stayed green and looked toothless. It was the **mutation** that was
+toothless.
+
+⛔ **So asserting the mutation TEXT was found is necessary and not sufficient.** The text was
+found both times. What was missing is the other half: **after mutating, confirm the behaviour
+actually moved** — if neither the row nor any other row changes colour, the mutation did not
+land, and that is a fact about your edit, not about the row. A mutation that changes nothing is
+indistinguishable from a rule that does nothing, and the two have opposite remedies.
+
+The honest sequence, and all four steps are load-bearing:
+
+1. assert the mutation text exists (else a silent no-op);
+2. apply it, and **re-read the function** — count the expressions that enforce the rule;
+3. run, and require the expected rows to go **red with the expected value** (`403
+   capability_denied`, not merely *not-400*);
+4. restore, and re-run to green.
+
+**Provenance.** post-`0.8.3.29` D-16 build, 2026-10-19; first shape at `0.8.3.29`.
+
+---
+
+## A mid-file `#[cfg(test)]` blinds every scanner that truncates at the first one
+
+**Symptom.** A pinned-count gate reports that a site in an unrelated file *"vanished"*, after an
+edit that added only a test.
+
+**Mechanism.** `mint_site_authority.rs` scans sources for capability constructions and truncates
+each file at its **first** `#[cfg(test)]`, so production code below that point is invisible.
+Adding a `#[cfg(test)] mod` **beside the function it tests** — at line ~860 of a 5 600-line
+`core/capability/src/lib.rs` — hid every mint site between there and the real test module, and
+the gate reported `core/capability/src/lib.rs` dropping from 1 to 0.
+
+⭐ **The gate was right and the placement was wrong.** An inline test module goes at the **end**
+of the file in this tree, not next to its subject, and that is now a property the scanners
+depend on rather than a style preference. Any new truncating scanner inherits the same
+assumption.
+
+⚠ **Note which way this failed: loudly.** The scanner's pinned-count design is what made a
+silent blinding into a build failure — a scanner that merely *searched* would have reported
+clean and been wrong about three dozen sites.
+
+**Provenance.** post-`0.8.3.29` DRAFT 1 build, 2026-10-19.
+
+---
+
+## A count row whose two constants are nearly equal is vacuous at most inputs
+
+*(2026-10-19; gate `a_frame_past_one_transport_message_is_split_on_this_binding_s_bound`.)*
+
+**Mechanism.** `plain`/`tls13` admit a 65,534-byte `DATA` body and `ecs` admits 65,518 — they
+differ by the AEAD tag. A row was written to prove the stream writer splits a frame on *this*
+binding's bound, asserting the transport-message count over a payload of `PLAIN_MAX_BODY + 4096`.
+**It passed under the mutation it was written for.** At that size both bounds give 2 messages:
+`ceil(69630/65534) = ceil(69630/65518) = 2`. The row measured nothing.
+
+⛔ **When a row asserts a value derived from two near-equal constants, pick an input where the
+derived values DIFFER, and prove it by mutation.** Here `2 × PLAIN_MAX_BODY` gives 2 against 3.
+Size it *from the constants* so it tracks them, rather than writing a literal that can quietly
+stop discriminating.
+
+⚠ **This sharpens the existing rule, it does not replace it.** *"A mutation that does not apply
+reports PASS"* is about the mutation failing to land; this is about a mutation that lands
+perfectly on a row whose chosen input cannot resolve the difference. Both present as a green row.
+
+## A row that HANGS is a gate that reports nothing
+
+*(Same round, same row.)*
+
+The mirror mutation — the larger bound applied to an `ecs` session — makes `seal` refuse the body,
+so the writer dies and the reader waits forever. The row "failed" by never finishing, which under
+a suite timeout is indistinguishable from infrastructure trouble and under none is a stuck
+session. ⛔ **Put a deadline on any read whose counterpart is a task that can die**, so a wrong
+answer is a failing row with a message rather than a stall.
+
+## Where a cross-impl instrument exists, the same-side row says what it is NOT for
+
+*(2026-10-19; `core/peer/tests/channel_binding_vectors.rs`.)*
+
+The `tls13` binding value is the RFC 9266 exporter, and `ENTITY-CHANNEL-TLS13.md` §4 makes
+cross-stack agreement the *definition* of implementing it: *"a stack implements the exporter only
+if its output matches an independent stack's."* Two ends of one codebase agree under a wrong
+label or a wrong Derive-Secret context, so a loopback handshake establishes **everything except
+the one value the binding is named for**.
+
+⭐ **Three instruments, and they cover different things — say which is which in the row.**
+(1) The published vectors (`test-vectors/v1/{plain-binding,tls13-exporter}-vectors.json`, digests
+quoted in the module header so a re-pin is visible) pin the arithmetic against stacks that are not
+ours. (2) A sibling's validator over the live binding is the only check on the *live* path, because
+`rustls` exposes no exporter secret and §6's *"its live exporter output"* is not reachable from a
+test here. (3) Loopback rows cover composition — that the handshake completes, the group is
+verified, ALPN matches. ⚠ **The row that cannot see a wrong value must say so**, or a reader takes
+the green as covering it.
+
+⭐ **A published NEGATIVE value is worth more than the positive one alone.** The `tls13` vector
+carries the exporter computed with the empty string where RFC 8446 §7.5 requires `Hash("")` —
+a convention a shipped stack (Haskell `tls` 2.4.3) got wrong. Driving **both** proves the two are
+distinguishable *and* which one this seat computes; the positive alone proves only that we agree
+with something.
+
+## A test path that does not reach the thing under test
+
+- ⛔ **A row that calls the checked function DIRECTLY cannot witness the call site — and the
+  escape can be invisible, because a different site may answer identically.** *(Candidate: bit us
+  once, 2026-10-20, building R-1; found by running the mutation, not by reading.)* Two unit rows
+  drove `hop_authorized` with three ceilings each and were green, precise and mutation-verified
+  against `DispatchCeiling::PeerRoot`. **Deleting `if !hop_authorized(..)` from
+  `PeerRelayForwarder::forward` left both green** — a test path that does not reach the gate,
+  measuring a gate nobody is obliged to call. That is `AGENTS.md`'s *no outbound sub-dispatch by
+  any path that does not reach the gate*, reappearing one layer up in the test tree.
+  ⭐ **The second half is what makes this expensive to find.** The row that *does* drive
+  `forward` still passed with the gate deleted, because the hop then reached the next peer, whose
+  own grant did not cover `system/relay:forward` either — so its refusal came back through the
+  propagation arm wearing **the same `(403, capability_denied)`**. One mutation, two
+  indistinguishable routes. **Enforcement:** drive the real entry point, and assert something
+  only your own site produces — here the refusal's `message` (`PD-2` present, *"the next relay"*
+  absent), which is the only observable that names *which site answered*. ⚠ **This is the one
+  legitimate use of a failure-message assertion**: `AGENTS.md` warns that a row whose message
+  asserts the old diagnosis cannot catch its citation going stale, and that still binds — the
+  assertion here is on the *subject's* message, not the row's, and it is the discriminator rather
+  than the claim.
+
+## A fix at the producer, and the consumers nobody enumerated
+
+- ⛔ **Teaching a producer to emit a richer value is half a fix; every consumer of that value is
+  the other half, and a row that asserts the RETURN VALUE cannot see any of them.** *(Candidate:
+  bit us once and inside a single commit, 2026-10-20, S-26.)* `resolve_transport_address` learned
+  to emit `plain://host:port` so a published profile's `channel` would reach the dial, with a
+  mutation-verified row asserting exactly that string. `get_or_connect` then handed the **whole**
+  string to the connector, whose `strip_prefix("tcp://").unwrap_or(addr)` left the scheme on, so
+  the TCP connector resolved `plain://127.0.0.1:34481` as a host and a port and **every such dial
+  failed**. `connect_and_pool` had split it since the binding schemes landed; this path never
+  had to. **Enforcement:** when you change what a value *means*, grep its consumers before the
+  row — and where the change makes one string carry two facts, pin the **pair** (`plain` to the
+  session layer, `tcp://host:port` to the connector), because stripping for both loses the
+  binding and stripping for neither is the defect.
+  ⭐ **How it was actually found, and it is a note about reading a sibling's output:** go's row
+  **changed its message and kept its verdict** — *"the target dialed a profile naming plain and
+  opened with `\"ECS\"`"* became *"the target never dialed the counterpart's plain profile within
+  15s"*. Both FAIL. **The verdict carried no information and the message carried all of it.**
+  A re-run that only compares pass/fail counts between two tips cannot see a defect move; read
+  the detail lines of a row that was already red.
+  ⚠ **And the third defect only became reachable once the second was fixed** — the request
+  authored over `plain` carried no `expires_at`, because `AuthoredTerms` had no caller at all.
+  A row gated behind an earlier failure is not evidence about anything past it, which is the
+  *"a pass can exit 0 without running"* shape at the level of one check's two halves.

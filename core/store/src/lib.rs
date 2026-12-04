@@ -1077,7 +1077,14 @@ pub fn path_is_storable(path: &str) -> bool {
     if path.is_empty() || path == entity_entity::NEVER_MATCH {
         return false;
     }
-    if path.contains("//") || path.chars().any(|c| c.is_control()) {
+    // ⛔ **§1.4's rules through their ONE predicate** (post-`0.8.3.29` D-16 /
+    // F163) — control characters are **C0 and DEL**, not `char::is_control`'s
+    // Unicode `Cc`, which drags in C1 (U+0080–U+009F) and so refused
+    // `a\u{85}b` — a path D-16 rules admitted and the rest of the cohort
+    // stores. A key one peer binds has to be bindable on every peer sharing
+    // the tree; over-refusing breaks that at the seam just as under-refusing
+    // does.
+    if !entity_entity::path_rules_hold(path) {
         return false;
     }
     !path

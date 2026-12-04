@@ -581,10 +581,16 @@ fn validate_extract_subpath(entry: &str) -> Result<(), String> {
             entry
         ));
     }
-    if let Some(c) = entry.chars().find(|c| c.is_control()) {
+    // ⛔ **C0 AND DEL, NOT `char::is_control`** (post-`0.8.3.29` D-16). The
+    // Unicode `Cc` category includes C1 (U+0080–U+009F), which D-16 rules
+    // **admitted** — *"in UTF-8 it is two bytes, both ≥ 0x80, and is never a
+    // single byte a byte-oriented consumer acts on."* Refusing it here refused
+    // a path the cohort stores, which is the replication break at the seam
+    // that D-16's one-set argument exists to prevent.
+    if let Some(b) = entity_entity::first_control_byte(entry) {
         return Err(format!(
-            "extract paths[] entry contains a control character (U+{:04X})",
-            c as u32
+            "extract paths[] entry contains a control character (0x{:02X})",
+            b
         ));
     }
     entity_entity::EntityUri::validate_path_input(entry)
@@ -607,12 +613,11 @@ fn validate_extract_subpath(entry: &str) -> Result<(), String> {
 /// seen them. A control character in `target_prefix` was written into the
 /// location index verbatim.
 fn validate_tree_boundary_path(path: &str) -> Result<(), String> {
-    if let Some(c) = path.chars().find(|c| c.is_control()) {
-        return Err(format!(
-            "path contains a control character (U+{:04X})",
-            c as u32
-        ));
-    }
+    // ⚠ **The control-character test is now INSIDE `validate_absolute_path`**
+    // (D-16 / F163 gave §1.4's rules one site, `path_rules_hold`), so this
+    // function is the absolute-path check and nothing more. The separate
+    // `char::is_control` scan that used to lead it took C1 with it and refused
+    // `a\u{85}b`, which D-16 admits.
     entity_entity::EntityUri::validate_absolute_path(path)
 }
 
@@ -631,14 +636,17 @@ fn error_result(status: u32, code: &str, message: &str) -> Result<HandlerResult,
     Ok(HandlerResult::error(status, error_entity(code, message)?))
 }
 
-/// First illegal control byte in a tree path, if any (V7 §1.4 / v7.72 §9.5a
-/// CORE-TREE-PATH-FLEX-1). §1.4 mandates rejecting null bytes; the cohort floor
-/// rejects the full C0 control range (`0x00`–`0x1F`) plus DEL (`0x7F`), matching
-/// Go's `ValidatePathChars`, so a path one peer binds is bindable on every peer
-/// sharing the tree. Operates on the UTF-8 bytes — format-agnostic. (Multi-byte
-/// UTF-8 continuation bytes are ≥ `0x80`, so legitimate Unicode segments pass.)
+/// First illegal control byte in a tree path, if any (§1.4 /
+/// `CORE-TREE-PATH-FLEX-1`).
+///
+/// ⚠ **A thin alias, deliberately kept for the name at the call site.** The
+/// rule itself moved to [`entity_entity::first_control_byte`] when D-16 gave
+/// §1.4's path rules one site (F163). This was already C0+DEL and already
+/// matched go's `ValidatePathChars` — it was the one of this tree's four
+/// control-character tests that was *right*, which is exactly why the three
+/// written as `char::is_control` beside it read as consistent with it.
 fn first_illegal_path_byte(path: &str) -> Option<u8> {
-    path.bytes().find(|&b| b < 0x20 || b == 0x7F)
+    entity_entity::first_control_byte(path)
 }
 
 // (Tree snapshot read removed — PROPOSAL-REVERT-TREE-SNAPSHOT-READ.
@@ -1181,17 +1189,54 @@ impl TreeHandler {
 
     /// S-10 at a §3.5 invariant signature pointer — `Some(refusal)` to refuse.
     ///
-    /// Three ways a write here is refused, and the third is the one the rule
-    /// is named for:
+    /// ⛔ **D-17 — EVERY REFUSAL HERE IS `400 signature_path_conflict`, AND
+    /// THE WRITE LANDS NOWHERE `[MUST]`** (post-`0.8.3.29` DRAFT 2, D-17
+    /// (F166), amending §3.5 after *"A signature is bound only after it
+    /// verifies"*).
+    ///
+    /// > *"An operation that binds an entity at a path the caller names binds
+    /// > a `system/signature` at a signature slot
+    /// > `/{p}/system/signature/{hex(t)}` only when the signature's `target`
+    /// > is `t`, its `signer` derives `p` (§7.4), and it verifies. Otherwise —
+    /// > a different signer or target, a signature that does not verify, an
+    /// > entity that is not a `system/signature`, or a slot already holding a
+    /// > different signature that verifies — the operation binds nothing, at
+    /// > that path or any other, and answers `400 signature_path_conflict`."*
+    ///
+    /// **Four ways a write here is refused, and `target` was the one with no
+    /// check at all:**
     ///
     /// 1. the submitted entity is not a `system/signature` at all — the slot
     ///    is an invariant pointer and holds nothing else;
-    /// 2. it does not verify against the signer the path names;
-    /// 3. the slot already holds a signature that **does** verify — *"a
+    /// 2. **the signature's `target` is not the `t` the path names** — see
+    ///    below; this arm is new;
+    /// 3. its `signer` does not derive the `p` the path names, or it does not
+    ///    verify against that signer's key;
+    /// 4. the slot already holds a signature that **does** verify — *"a
     ///    verified binding is never displaced"*.
     ///
     /// A slot holding something that does not verify is **reclaimed**, which
     /// is why this is not the grow-only reservation.
+    ///
+    /// ⛔ **ARM 2 WAS MISSING AND THE PATH'S `{hex(t)}` WAS READ AND THEN
+    /// NEVER COMPARED.** `target_hex` came out of the path to prove the shape
+    /// matched and was dropped on the floor, so a signature over `t′` bound at
+    /// `t`'s slot and answered `200` — the slot that every later check of `t`
+    /// reads (`is_revoked`, the chain walk, `bind_verified_signature`'s
+    /// never-displace rule) then held a verifying statement **about something
+    /// else**. It verifies, so no verification-shaped check could see it; the
+    /// only instrument is the comparison itself. go named it as *"likely"*
+    /// from reading our source (`R-3`) and it was live.
+    ///
+    /// ⚠ **The code moved from `403 permission_denied`, and that reverses an
+    /// earlier ruling** (arch `-10-07-a`, revision 4: *"S-10's `tree:put`
+    /// refusals are `403 permission_denied`"*). §3.3 reserves `permission_
+    /// denied` for one fact — the executing handler's own grant is missing or
+    /// fails §6.8 — and nothing about the handler's grant failed here: the
+    /// caller's bytes and the slot disagree, which depends only on the request
+    /// and on what the slot holds, so it is a `400`. go asked arch to record
+    /// the supersession in DRAFT 2's text; we carry the same note at
+    /// `CODE_PERMISSION_DENIED`'s definition, which cited the old ruling.
     #[allow(clippy::type_complexity)]
     fn refuse_unverified_signature_write(
         &self,
@@ -1213,21 +1258,41 @@ impl TreeHandler {
             return Ok(None);
         }
 
+        // D-17: one disposition for every arm below, and the write lands
+        // nowhere. `400`, and the code §3.3's 400 row already lists.
         let refuse = |why: &str| -> Result<Option<HandlerResult>, HandlerError> {
             Ok(Some(HandlerResult::error(
-                STATUS_FORBIDDEN,
-                error_entity("permission_denied", why)?,
+                STATUS_BAD_REQUEST,
+                error_entity(entity_handler::CODE_SIGNATURE_PATH_CONFLICT, why)?,
             )))
         };
 
         if entity.entity_type != entity_entity::TYPE_SIGNATURE {
             return refuse(
-                "a §3.5 invariant signature pointer holds a system/signature and nothing                  else (S-10)",
+                "a §3.5 invariant signature pointer holds a system/signature and nothing \
+                 else (S-10, D-17)",
             );
         }
         let Ok(sig) = entity_types::SignatureData::from_entity(entity) else {
-            return refuse("the submitted system/signature does not decode (S-10)");
+            return refuse("the submitted system/signature does not decode (S-10, D-17)");
         };
+
+        // ⛔ **D-17 arm 2 — the signature's `target` IS the `t` the path
+        // names.** The slot is `/{p}/system/signature/{hex(t)}` (§3.5, and
+        // `entity_hash::signature_slot_path` is the one builder), so the
+        // comparison is against the same `to_hex()` that builder writes.
+        //
+        // ⚠ **Compared case-insensitively on the path side only.** `to_hex`
+        // emits lowercase and §1.4 pins stored path segments to the canonical
+        // form, so an uppercase request is a non-canonical path we refuse
+        // rather than normalize — the fail-closed direction, and the same one
+        // the peer-id segment rule takes.
+        if sig.target.to_hex() != target_hex {
+            return refuse(
+                "the signature's `target` is not the target this slot's path names, so it \
+                 binds here at no path (§3.5, D-17)",
+            );
+        }
 
         // The signer the PATH names must be the signer the signature claims,
         // and the signature must verify against that key. Resolving the
@@ -1280,17 +1345,46 @@ impl TreeHandler {
 
         // *"A verified binding is never displaced."* A slot holding one that
         // does NOT verify is reclaimed, so the check is on the occupant.
+        //
+        // ⛔ **AND IT IS THE SAME FUNCTION `bind_verified_signature` ASKS —
+        // `entity_handler::occupant_verifies_at_slot` `[MUST]`.** This arm
+        // had its own copy of the predicate, reading `occupant.signer ==
+        // sig.signer`, and that is F167 twice in one tree: the same key under
+        // a second `system/peer` derives the same peer-id and the same slot,
+        // so the verified occupant failed an equality it was never the subject
+        // of, this refusal did not fire, and the write answered **`200`**.
+        //
+        // ⚠ **go read our source for DRAFT 3 item 2a and called it
+        // conforming; go's own WIRE row then failed it here** (`-21-a` §3,
+        // `security.signature_ingestion_skips_a_held_slot`: *"a tree:put of S2
+        // at the slot holding S1 answered 200, want 400
+        // signature_path_conflict"*). The static read was of the arm that
+        // exists — and the arm exists, it just answers the wrong question on
+        // the one input only the new row builds. ⭐ **A rule stated twice is a
+        // rule that will drift; the lesson go drew from its own F167
+        // (*"every predicate the spec gives a name to is called through ONE
+        // function"*) is the reason this now calls rather than restates.**
         if let Some(existing) = self.location_index.get(path) {
             if existing != entity.content_hash {
+                let resolve = |h: &entity_hash::Hash| {
+                    ctx.included
+                        .get(h)
+                        .cloned()
+                        .or_else(|| self.content_store.get(h))
+                };
                 let occupant_verifies = self
                     .content_store
                     .get(&existing)
                     .and_then(|e| entity_types::SignatureData::from_entity(&e).ok())
-                    .is_some_and(|occupant| {
-                        occupant.signer == sig.signer
-                            && occupant.target == sig.target
-                            && entity_handler::signature_verifies(&peer, &occupant)
-                    });
+                    .and_then(|occupant| {
+                        entity_handler::occupant_verifies_at_slot(
+                            &occupant,
+                            &sig.target,
+                            signer_pid,
+                            &resolve,
+                        )
+                    })
+                    .unwrap_or(false);
                 if occupant_verifies {
                     return refuse(
                         "this slot already holds a signature that verifies, and a                          verified binding is never displaced (S-10, §3.5)",
@@ -2993,6 +3087,439 @@ mod tests {
     // -----------------------------------------------------------------------
     // PUT operation tests
     // -----------------------------------------------------------------------
+
+    /// ⛔ **D-16 AT A TREE WRITE: C0 AND DEL ARE REFUSED, C1 AND SPACE BIND
+    /// `[MUST]`** (post-`0.8.3.29` D-16 ruling 4 — *"`CORE-TREE-PATH-FLEX-1`
+    /// gains: refuse `a\x01b` and `a\x7fb` (`400 invalid_path`) at admission
+    /// and at a tree write; accept `ab` and `a b`"*).
+    ///
+    /// ⚠ **The admitted half is the half this tree failed, and it failed
+    /// SILENTLY in the direction a refusal row cannot see.** `path_is_storable`
+    /// and two tree guards tested `char::is_control` — Rust's Unicode `Cc`
+    /// category — which includes C1 (U+0080–U+009F). So `a\u{85}b` was refused
+    /// here and stored at go and py: **a path one peer binds that another will
+    /// not**, which is precisely the replication break at the seam that D-16's
+    /// *"the path set must be one set"* argument exists to prevent. Every
+    /// control-character row we had asserted a refusal, and a refusal row is
+    /// green when the rule is too wide.
+    ///
+    /// Mutation-verified: restoring `char::is_control` in
+    /// `entity_entity::path_rules_hold` reddens the two admitted rows and
+    /// leaves the two refused rows green.
+    #[tokio::test]
+    async fn a_tree_write_refuses_c0_and_del_and_binds_c1_and_space() {
+        let put_at = |segment: &str| {
+            let inner = make_entity("test/doc", "d");
+            let inner_data_val: ciborium::Value =
+                ciborium::from_reader(inner.data.as_slice()).unwrap();
+            let params = entity_ecf::Value::Map(vec![(
+                entity_ecf::text("entity"),
+                entity_ecf::Value::Map(vec![
+                    (
+                        entity_ecf::text("content_hash"),
+                        entity_ecf::Value::Bytes(inner.content_hash.to_bytes()),
+                    ),
+                    (entity_ecf::text("data"), inner_data_val),
+                    (
+                        entity_ecf::text("type"),
+                        entity_ecf::text(&inner.entity_type),
+                    ),
+                ]),
+            )]);
+            let path = qp(&format!("docs/a{segment}b"));
+            make_handler_context("put", Some(params), Some(vec![path]))
+        };
+
+        // REFUSED — §1.4's control characters, each paired below.
+        for (probe, what) in [
+            ("\u{01}", "U+0001"),
+            ("\u{7f}", "U+007F DEL"),
+            ("\u{1f}", "U+001F, the top of C0"),
+        ] {
+            let tree = make_tree();
+            let result = tree.handle(&put_at(probe)).await.unwrap();
+            assert_eq!(
+                result.status, STATUS_BAD_REQUEST,
+                "D-16 ({what}): a control character is refused at the tree write"
+            );
+            let (code, _) = entity_handler::decode_error_entity(&result.result)
+                .expect("400 carries a system/protocol/error");
+            assert_eq!(
+                code.as_deref(),
+                Some("invalid_path"),
+                "assert the PAIR — a row reading only the status cannot see a wrong code"
+            );
+        }
+
+        // ADMITTED — and the binding must actually land, not merely avoid a
+        // `400`. A handler that answered `200` and bound nothing would pass a
+        // status-only pairing.
+        for (probe, what) in [
+            ("\u{85}", "U+0085 NEL — C1, two UTF-8 bytes both >= 0x80"),
+            ("\u{9f}", "U+009F — the other end of C1"),
+            (" ", "SPACE — a naming character"),
+        ] {
+            let tree = make_tree();
+            let result = tree.handle(&put_at(probe)).await.unwrap();
+            assert_eq!(
+                result.status, STATUS_OK,
+                "D-16 ({what}): NOT a control character — refusing it makes a path go and \
+                 py bind unbindable here, and the subtree stops replicating at the seam"
+            );
+            assert!(
+                tree.get(&qp(&format!("docs/a{probe}b"))).is_some(),
+                "{what}: the binding landed — `200` with nothing bound is the quiet \
+                 version of the same refusal"
+            );
+        }
+    }
+
+    /// ⛔ **D-17 — A WRITE AT A SIGNATURE SLOT THAT CANNOT BIND THERE IS
+    /// `400 signature_path_conflict`, AND IT BINDS NOWHERE `[MUST]`**
+    /// (post-`0.8.3.29` DRAFT 2, D-17 (F166), §3.5; go `R-3`, row
+    /// `security.signature_path_conflict_refuses_and_binds_nowhere`).
+    ///
+    /// **Every refused input is paired with an admitted one** (F165 /
+    /// `GUIDE-CONFORMANCE` §2.4a), and the pair is the measurement: a
+    /// refuse-everything handler passes the refusals, and a bind-anything
+    /// handler passes the admissions. Only both together say the rule ran.
+    ///
+    /// ⛔ **ROW 2 IS THE DEFECT GO INFERRED FROM OUR SOURCE AND IT WAS LIVE:**
+    /// the `{hex(t)}` segment was parsed out of the path and then **never
+    /// compared** to `sig.target`, so a signature over `t′` bound at `t`'s
+    /// slot and answered `200`. It verifies, so no verification-shaped check
+    /// could see it — and the slot that every later reader of `t` consults
+    /// then held a verifying statement about something else.
+    ///
+    /// ⚠ **Asserts the `(status, code)` PAIR at every arm.** The code moved
+    /// from `403 permission_denied`, so a status-only row would have been
+    /// green before and after — and that is a change of fact, not of spelling:
+    /// §3.3 reserves `permission_denied` for the executing handler's own
+    /// grant, and nothing about the handler's grant fails here.
+    #[tokio::test]
+    async fn d17_a_signature_that_cannot_bind_at_the_slot_is_400_and_binds_nowhere() {
+        use entity_types::SignatureData;
+
+        // The local peer is the signer in every row, so no cross-peer
+        // authorization is in play and each row isolates D-17's own arm.
+        let kp = entity_crypto::Keypair::from_seed([42u8; 32]);
+        let identity = kp.peer_entity().unwrap();
+        let signer = identity.content_hash;
+        let stranger_kp = entity_crypto::Keypair::from_seed([77u8; 32]);
+        let stranger_identity = stranger_kp.peer_entity().unwrap();
+
+        let t = Hash::compute("test/doc", b"the entity being signed");
+        let t_prime = Hash::compute("test/doc", b"a DIFFERENT entity");
+
+        let slot = |target: &Hash| qp(&format!("system/signature/{}", target.to_hex()));
+
+        // A put of `sig` at `path`, with the signer's identity reachable in
+        // `included` — which is where an inbound caller's own `system/peer`
+        // now lives (S-7 rev 7 R-1: carriage persists nothing).
+        let put_at = |sig: &Entity, path: String, resolvable: &[&Entity]| {
+            let sig_data_val: ciborium::Value = ciborium::from_reader(sig.data.as_slice()).unwrap();
+            let params = entity_ecf::Value::Map(vec![(
+                entity_ecf::text("entity"),
+                entity_ecf::Value::Map(vec![
+                    (
+                        entity_ecf::text("content_hash"),
+                        entity_ecf::Value::Bytes(sig.content_hash.to_bytes()),
+                    ),
+                    (entity_ecf::text("data"), sig_data_val),
+                    (entity_ecf::text("type"), entity_ecf::text(&sig.entity_type)),
+                ]),
+            )]);
+            let mut ctx = make_handler_context("put", Some(params), Some(vec![path]));
+            for e in resolvable {
+                ctx.included.insert(e.content_hash, (*e).clone());
+            }
+            ctx
+        };
+
+        let signed_by = |kp: &entity_crypto::Keypair, signer: Hash, target: Hash| -> Entity {
+            SignatureData {
+                target,
+                signer,
+                algorithm: kp.key_type().label().to_string(),
+                signature: kp.sign(&target.to_bytes()).to_vec(),
+            }
+            .to_entity()
+            .unwrap()
+        };
+
+        // Each refused arm: the pair, and then a `get` of the path the request
+        // named must find nothing. D-17: *"the operation binds nothing, at
+        // that path or any other"*.
+        let refused = |result: &HandlerResult, what: &str| {
+            assert_eq!(
+                result.status, STATUS_BAD_REQUEST,
+                "D-17 ({what}): the write is refused `400`, not `403` — §3.3 reserves \
+                 `permission_denied` for the executing handler's own grant, and nothing \
+                 about the handler's grant failed"
+            );
+            let (code, _) = entity_handler::decode_error_entity(&result.result)
+                .expect("a 400 carries a system/protocol/error");
+            assert_eq!(
+                code.as_deref(),
+                Some("signature_path_conflict"),
+                "D-17 ({what}): assert the PAIR — a row reading only the status cannot \
+                 see a wrong code, and this code moved"
+            );
+        };
+
+        // ── ROW 1 — a signature that does NOT verify, paired with one that
+        // does at the same slot. ──
+        {
+            let tree = make_tree();
+            let junk = SignatureData {
+                target: t,
+                signer,
+                algorithm: "ed25519".into(),
+                signature: vec![0x5a; 64],
+            }
+            .to_entity()
+            .unwrap();
+            let r = tree
+                .handle(&put_at(&junk, slot(&t), &[&identity]))
+                .await
+                .unwrap();
+            refused(&r, "a signature that does not verify");
+            assert!(
+                tree.get(&slot(&t)).is_none(),
+                "D-17: after the refusal a `get` of the path the request named finds \
+                 nothing — a `400` that bound something is the quiet version of a `200`"
+            );
+
+            let genuine = signed_by(&kp, signer, t);
+            let r = tree
+                .handle(&put_at(&genuine, slot(&t), &[&identity]))
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status, STATUS_OK,
+                "the admitted twin: the same slot takes the signature that verifies"
+            );
+            assert_eq!(
+                tree.get(&slot(&t)).map(|e| e.content_hash),
+                Some(genuine.content_hash),
+                "and it actually landed"
+            );
+        }
+
+        // ── ROW 2 — ⛔ THE NEW ARM. A signature over `t′` put at the slot for
+        // `t`, paired with the SAME signature at `t′`'s own slot. ──
+        {
+            let tree = make_tree();
+            let over_t_prime = signed_by(&kp, signer, t_prime);
+            let r = tree
+                .handle(&put_at(&over_t_prime, slot(&t), &[&identity]))
+                .await
+                .unwrap();
+            refused(
+                &r,
+                "a verifying signature over t′ at the slot the path says is t's",
+            );
+            assert!(
+                tree.get(&slot(&t)).is_none(),
+                "⛔ this is the escalation half: the slot every later reader of `t` \
+                 consults must not hold a verifying statement about t′"
+            );
+
+            // The pair, and it is the same bytes — so the row cannot pass by
+            // refusing this signature everywhere.
+            let r = tree
+                .handle(&put_at(&over_t_prime, slot(&t_prime), &[&identity]))
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status, STATUS_OK,
+                "the admitted twin, with the SAME signature entity: at t′'s own slot it \
+                 binds. A row that only refused could not tell D-17 from *this peer \
+                 refuses signature writes*"
+            );
+            assert_eq!(
+                tree.get(&slot(&t_prime)).map(|e| e.content_hash),
+                Some(over_t_prime.content_hash)
+            );
+        }
+
+        // ── ROW 3 — a STRANGER's verifying signature at this peer's slot,
+        // paired with this peer's own at the same slot. ──
+        {
+            let tree = make_tree();
+            let strangers = signed_by(&stranger_kp, stranger_identity.content_hash, t);
+            let r = tree
+                .handle(&put_at(&strangers, slot(&t), &[&stranger_identity]))
+                .await
+                .unwrap();
+            refused(&r, "a stranger's verifying signature at this peer's slot");
+            assert!(tree.get(&slot(&t)).is_none());
+
+            let mine = signed_by(&kp, signer, t);
+            let r = tree
+                .handle(&put_at(&mine, slot(&t), &[&identity]))
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status, STATUS_OK,
+                "the admitted twin: the slot is this peer's invariant pointer and takes \
+                 this peer's signature"
+            );
+        }
+
+        // ── ROW 4 — not a `system/signature` at all, paired with one that is.
+        // The slot is an invariant pointer and holds nothing else. ──
+        {
+            let tree = make_tree();
+            let not_a_signature = make_entity("test/doc", "I am not a signature");
+            let r = tree
+                .handle(&put_at(&not_a_signature, slot(&t), &[&identity]))
+                .await
+                .unwrap();
+            refused(&r, "an entity that is not a system/signature");
+            assert!(tree.get(&slot(&t)).is_none());
+        }
+
+        // ── ROW 5 — the slot already holds a signature that verifies: *"a
+        // verified binding is never displaced"*, now with D-17's code. Paired
+        // with the reclaim, which is why this is not a grow-only reservation.
+        // ──
+        {
+            let tree = make_tree();
+            // Seed the slot with junk, then reclaim it — the ADMITTED half.
+            let junk = SignatureData {
+                target: t,
+                signer,
+                algorithm: "ed25519".into(),
+                signature: vec![0x5a; 64],
+            }
+            .to_entity()
+            .unwrap();
+            let junk_hash = tree.content_store.put(junk).unwrap();
+            tree.location_index.set(&slot(&t), junk_hash);
+
+            let genuine = signed_by(&kp, signer, t);
+            let r = tree
+                .handle(&put_at(&genuine, slot(&t), &[&identity]))
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status, STATUS_OK,
+                "the admitted half: a slot holding one that does NOT verify is reclaimed \
+                 by one that does — which is why this is not the grow-only reservation"
+            );
+            assert_eq!(
+                tree.get(&slot(&t)).map(|e| e.content_hash),
+                Some(genuine.content_hash)
+            );
+
+            // ⛔ **THIS COMMENT USED TO SAY THE REFUSAL WAS UNREACHABLE, AND
+            // THAT WAS THE DEFECT, WRITTEN DOWN.** It read: *"Ed25519 is
+            // deterministic, so a second signature by the same key over the
+            // same target is byte-identical — the displacing candidate has to
+            // come from a second key, which is also row 3's wrong-signer
+            // case."* Both sentences are true and the conclusion does not
+            // follow: the displacing candidate needs **different bytes in the
+            // signature ENTITY**, not a different signature. The same bytes
+            // relabelled under a same-key `system/peer` are a different entity
+            // at the same slot, and nothing here is a second key. ROW 6 drives
+            // it; keystone's F173 §4 is the same construction, and this is
+            // keystone's cause B — *an input nobody pictured* — in the one
+            // place that could have refuted it. The idempotent re-put below
+            // stays, as the pair for the reclaim above.
+            let r = tree
+                .handle(&put_at(&genuine, slot(&t), &[&identity]))
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status, STATUS_OK,
+                "re-putting the SAME verified signature is idempotent, not a conflict — \
+                 §3.5's rule is *never displaced*, and nothing is displaced by itself"
+            );
+        }
+
+        // ── ROW 6 — ⛔ **DRAFT 3 item 2a's REAL input: the same bytes under a
+        // second `system/peer`** (go `-21-a`'s wire row
+        // `security.signature_ingestion_skips_a_held_slot`, second half). ──
+        //
+        // ⚠ **Measured red here, after go read this source and called item 2a
+        // conforming.** The arm existed; it judged the occupant by
+        // `occupant.signer == sig.signer`, the CARRIED signer hash, so a
+        // relabelled S2 made the verified S1 read as unverified, the refusal
+        // did not fire, and the write answered `200`. The fix is that this
+        // whole question now goes through
+        // `entity_handler::occupant_verifies_at_slot` — the same function
+        // `bind_verified_signature` asks.
+        {
+            let tree = make_tree();
+            let s1 = signed_by(&kp, signer, t);
+            let r = tree
+                .handle(&put_at(&s1, slot(&t), &[&identity]))
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status, STATUS_OK,
+                "the admitted half: S1 binds at its slot"
+            );
+
+            // A second `system/peer` carrying the SAME key and one extra data
+            // member: a different content hash, the same derived peer-id, so
+            // the same slot. `canonical_peer_id` reads `{public_key,
+            // key_type}` and nothing else.
+            let decoy_identity = Entity::new_with_format(
+                entity_types::TYPE_PEER,
+                entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                    (
+                        entity_ecf::text("key_type"),
+                        entity_ecf::text(kp.key_type().label()),
+                    ),
+                    (
+                        entity_ecf::text("note"),
+                        entity_ecf::text("one member more than the identity entity"),
+                    ),
+                    (
+                        entity_ecf::text("public_key"),
+                        entity_ecf::Value::Bytes(kp.public_key_bytes().to_vec()),
+                    ),
+                ])),
+                entity_hash::HASH_ALGORITHM_SHA256,
+            )
+            .unwrap();
+            assert_ne!(
+                decoy_identity.content_hash, signer,
+                "the premise: a different identity entity …"
+            );
+            assert_eq!(
+                entity_types::PeerData::from_entity(&decoy_identity)
+                    .unwrap()
+                    .canonical_peer_id()
+                    .as_deref(),
+                Some(test_peer_id().as_str()),
+                "… deriving the same peer-id, so it names the same slot"
+            );
+
+            // S2: S1's bytes, relabelled. It verifies — they are the signer's
+            // own bytes — so no verification-shaped check can see it.
+            let s2 = signed_by(&kp, decoy_identity.content_hash, t);
+            assert_ne!(s2.content_hash, s1.content_hash);
+
+            let r = tree
+                .handle(&put_at(&s2, slot(&t), &[&identity, &decoy_identity]))
+                .await
+                .unwrap();
+            refused(
+                &r,
+                "a write naming a slot that already holds a different VERIFYING \
+                 signature — the occupant is judged at its slot by its own signer, \
+                 never by equality with the carried one",
+            );
+            assert_eq!(
+                tree.get(&slot(&t)).map(|e| e.content_hash),
+                Some(s1.content_hash),
+                "and the slot is unchanged: refused, never relocated (DRAFT 3 item 2a)"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn test_handler_put_store_entity() {

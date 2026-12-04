@@ -71,6 +71,16 @@ pub mod session_link;
     not(target_arch = "wasm32")
 ))]
 pub mod srflx;
+/// The `tls13` channel binding (§4.0a) — `specs/channels/ENTITY-CHANNEL-TLS13.md`.
+///
+/// ⛔ **Not in the `make wasm` lane, and not reachable from one**, for the same
+/// reason `websocket` is excluded: the stack beneath it (`tokio-rustls` over a
+/// TCP-shaped stream) does not build for `wasm32`. A browser peer's secure
+/// binding is `ecs`, which is *"the only secure binding a browser peer can
+/// complete"* (channel §5) — so this exclusion costs the wasm target nothing it
+/// is entitled to.
+#[cfg(all(feature = "tls13", not(target_arch = "wasm32")))]
+pub mod tls13;
 pub mod transport;
 pub mod transport_profile;
 /// The worker half of the §6.5 negotiation. wasm32-only and `signaling`-gated:
@@ -151,6 +161,34 @@ pub struct PeerConfig {
     /// set, a `:put` over the bound is refused `storage_full`/507 and the relay
     /// MUST NOT evict to make room.
     pub relay_max_storage_bytes: u64,
+    /// **Answer a `plain` opening on this peer's listeners** (§4.0a;
+    /// `specs/channels/ENTITY-CHANNEL-PLAIN.md` §4 rule 3).
+    ///
+    /// ⛔ **Default `false`, and that is the rule, not a preference.** §4 rule
+    /// 3: *"A responder accepts `"ECP"` only if its operator enabled `plain`;
+    /// otherwise it closes with no byte. Publishing a `plain` address is that
+    /// responder's consent."* A default cannot give consent on an operator's
+    /// behalf, which is why this is the one binding switch that defaults off.
+    ///
+    /// ⚠ **`plain` has no confidentiality**: paths, operations and identities
+    /// cross in the clear. Identity, declarations, authority and every response
+    /// stay signed (§5 of the binding spec), and every authored request served
+    /// over it requires `expires_at` (§4.2a) — which the core already enforces
+    /// off `channel::is_secure`, so enabling this adds no obligation here.
+    pub accept_plain: bool,
+    /// **Answer a TLS 1.3 `ClientHello` on this peer's listeners** (§4.0a;
+    /// `specs/channels/ENTITY-CHANNEL-TLS13.md`).
+    ///
+    /// ⚠ **Default `true`, matching go's `-accept-tls13`.** It is a *secure*
+    /// binding (C-0 to C-5), so serving it beside `ecs` costs nothing §4.2
+    /// would object to — and a cohort where a secure binding must be asked for
+    /// is a cohort that measures it rarely.
+    ///
+    /// ⚠ **`true` here is honoured only in a build with the `tls13`
+    /// feature**, which `default` carries and the wasm lane does not. Without
+    /// it a `ClientHello` falls through to *"opens no binding this responder
+    /// serves"* — see [`crate::session_link::respond_any`].
+    pub accept_tls13: bool,
 }
 
 impl Default for PeerConfig {
@@ -166,6 +204,22 @@ impl Default for PeerConfig {
             keepalive: keepalive::KeepaliveConfig::default(),
             relay_store_retention_ms: 0,
             relay_max_storage_bytes: 0,
+            accept_plain: false,
+            accept_tls13: true,
+        }
+    }
+}
+
+impl PeerConfig {
+    /// What this peer's listeners serve (§4.0a) — the config's binding
+    /// switches as the listener's one argument.
+    ///
+    /// ⚠ **`ecs` is not in it**, because it is the floor and no configuration
+    /// declines it. See [`crate::session_link::Accepting`].
+    pub fn accepting(&self) -> crate::session_link::Accepting {
+        crate::session_link::Accepting {
+            plain: self.accept_plain,
+            tls13: self.accept_tls13,
         }
     }
 }
@@ -364,6 +418,32 @@ pub struct PeerShared {
     ///
     /// `Arc` so every `Peer::shared()` snapshot counts into one place.
     pub discarded_response_frames: Arc<std::sync::atomic::AtomicU64>,
+    /// ⛔ **§4.0 *Close* STEP 1 — THIS PEER INTENDS TO CLOSE AND HAS STOPPED
+    /// ADMITTING `[MUST]`** (§4.0 *Close* (1), landed 2026-10-13).
+    ///
+    /// > *"A peer that intends to close stops admitting: a later EXECUTE is
+    /// > refused **`503 session_closing`** (not admitted; the caller MAY send
+    /// > it again, as a new request, or unchanged if it carries `once` —
+    /// > §4.2a)."*
+    ///
+    /// ⭐ **Peer-wide, not per-connection, because that is what the sentence
+    /// says.** The subject is *a peer that intends to close*, and the intent is
+    /// an act of this peer's operator — [`Peer::begin_close`] — not a property
+    /// of one socket. Every established session then stops admitting at once,
+    /// and each writer task sends its own `CLOSE` when its own drain finishes
+    /// (step 2, which this tree already had).
+    ///
+    /// ⚠ **The refusal is the whole point, and a bare close is the defect it
+    /// replaces.** Until this landed, a peer shutting down simply stopped,
+    /// which reaches the counterparty as step 4's **truncation** — *outcome
+    /// unknown* — for requests it could have been told plainly were **not
+    /// admitted**. §4.0's *What a caller learns* is a pair of facts, and this
+    /// flag is what lets this peer state the kinder one.
+    ///
+    /// `Arc` so every `Peer::shared()` snapshot reads one answer: a flag that
+    /// each snapshot copied would stop admitting on some sessions and not
+    /// others, which is the one outcome worse than not having it.
+    pub session_closing: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A running peer instance.
@@ -447,6 +527,8 @@ pub struct Peer {
     /// every `shared()` snapshot so the dispatcher throttles per peer.
     last_marker_collect_ms: Arc<std::sync::atomic::AtomicU64>,
     discarded_response_frames: Arc<std::sync::atomic::AtomicU64>,
+    /// §4.0 *Close* step 1 — see `PeerShared::session_closing`.
+    session_closing: Arc<std::sync::atomic::AtomicBool>,
     /// Shared write-behind checkpoint handle, present only when the peer was
     /// built with `.idb()`. The SDK/app calls `idb_checkpoint().checkpoint()`
     /// to await durability before acknowledging identity/destructive ops.
@@ -536,7 +618,56 @@ impl Peer {
             wire_hooks: self.wire_hooks.clone(),
             last_marker_collect_ms: self.last_marker_collect_ms.clone(),
             discarded_response_frames: self.discarded_response_frames.clone(),
+            session_closing: self.session_closing.clone(),
         })
+    }
+
+    /// ⛔ **§4.0 *Close* STEP 1 — DECLARE THE INTENT TO CLOSE `[MUST]`.**
+    /// After this, every established session refuses a later EXECUTE
+    /// **`503 session_closing`**, and each writer task sends its own `CLOSE`
+    /// once its drain finishes (step 2).
+    ///
+    /// > *"A peer that intends to close stops admitting: a later EXECUTE is
+    /// > refused `503 session_closing` (not admitted; the caller MAY send it
+    /// > again, as a new request, or unchanged if it carries `once`)."*
+    ///
+    /// ⭐ **This is the trigger §4.0 step 1 needs and the reason it was
+    /// unbuilt here for six days: there was no act of intent to hang it on.**
+    /// Step 2's `CLOSE` had one — the response channel draining — and was
+    /// built. Step 1's subject is *a peer that intends to close*, which is an
+    /// operator decision and therefore an API, not a state the transport can
+    /// infer. A peer that simply stops reaches its counterparties as step 4's
+    /// truncation.
+    ///
+    /// ⚠ **Idempotent, and there is no way back.** §4.0 describes a drain, not
+    /// a mode a peer toggles: a peer that resumed admitting after refusing
+    /// `503 session_closing` would have told a caller *not admitted* about a
+    /// session it then kept using, and the caller's resend is a **new
+    /// request** by then (§4.2a). Returns the previous value so a caller can
+    /// tell a first call from a repeat.
+    ///
+    /// ⚠ **It does not wait.** Admitted, unanswered requests are still
+    /// answered — step 2 is explicit that `CLOSE` goes out only *"when it
+    /// holds no admitted, unanswered request"* — so this returns at once and
+    /// the drain finishes on its own.
+    pub fn begin_close(&self) -> bool {
+        let was = self
+            .session_closing
+            .swap(true, std::sync::atomic::Ordering::Release);
+        if !was {
+            tracing::info!(
+                peer = %self.peer_id,
+                "§4.0 Close step 1: this peer has stopped admitting; later EXECUTEs are \
+                 refused 503 session_closing and each session closes after its drain"
+            );
+        }
+        was
+    }
+
+    /// Has [`Self::begin_close`] been called? (§4.0 *Close* step 1.)
+    pub fn is_closing(&self) -> bool {
+        self.session_closing
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Install a connect-handler grant resolver (EXTENSION-ROLE §4.7).
@@ -1216,6 +1347,22 @@ impl PeerBuilder {
     /// `entity_hash::HASH_ALGORITHM_SHA256` (default) or `_SHA384`.
     pub fn home_hash_format(mut self, format_code: u8) -> Self {
         self.config.home_hash_format = format_code;
+        self
+    }
+
+    /// Serve the `plain` binding on this peer's listeners (§4.4 rule 3).
+    ///
+    /// ⛔ **This call IS the operator's consent** — see
+    /// [`PeerConfig::accept_plain`]. There is no default that gives it.
+    pub fn accept_plain(mut self, accept: bool) -> Self {
+        self.config.accept_plain = accept;
+        self
+    }
+
+    /// Serve the `tls13` binding on this peer's listeners (§4.2). On by
+    /// default; this is the door to turning it **off**.
+    pub fn accept_tls13(mut self, accept: bool) -> Self {
+        self.config.accept_tls13 = accept;
         self
     }
 
@@ -2399,6 +2546,10 @@ impl PeerBuilder {
                 connector.clone(),
                 pid.clone(),
                 self.config.home_hash_format,
+                // §1.4 PD-2's `grantee` test. Passed explicitly because a
+                // defaulted zero here is the *looks-implemented-and-denies-
+                // everything* failure the field's own note records.
+                identity_hash,
             ));
             // §3.5 inbox-relay resolver (the MX lookup) for the §6.2.1 fallback.
             // Tree-backed + signature-verifying: reads the destination's signed
@@ -3063,6 +3214,7 @@ impl PeerBuilder {
             wire_hooks: self.wire_hooks,
             last_marker_collect_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             discarded_response_frames: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            session_closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
             idb_checkpoint: self.idb_checkpoint,
         })
@@ -3468,6 +3620,34 @@ pub enum PeerError {
     /// would produce.
     #[error("protocol: {0}")]
     Protocol(#[from] entity_protocol::ProtocolError),
+
+    /// ⛔ **§4.0 *What a caller learns*: NOT ADMITTED `[MUST]`** — this request
+    /// was outstanding when the other end's `CLOSE` arrived **over a secure
+    /// binding**, so C-2 says the other end sent it and *"each of the
+    /// receiver's requests outstanding on that session was not admitted."*
+    ///
+    /// ⭐ **A distinct variant because this is a distinct REMEDY, and that is
+    /// the whole of step 3.** *Not admitted* licenses a plain resend under a
+    /// new `request_id` (§4.2a). `ConnectionBroken` does not: §4.0 says an
+    /// operation whose repetition matters *"is written to be idempotent, or is
+    /// sent with `once`"*, and a `once` resend is what learns the outcome. A
+    /// caller handed one string for both facts has to pick the pessimistic
+    /// path always, which is a round nobody needed, or the optimistic one
+    /// always, which re-runs work that may have happened.
+    #[error("not admitted: {0}")]
+    NotAdmitted(String),
+
+    /// ⛔ **§4.0 / §6.12: OUTCOME UNKNOWN.** The transport ended without a
+    /// received `CLOSE` (*"truncated, whatever the binding reports"*), **or** a
+    /// `CLOSE` arrived over a binding that is not secure — where *"anyone on
+    /// the path can write a `CLOSE`, so it ends the direction and proves
+    /// nothing more"*, and the caller learns *not admitted* only from a signed
+    /// `503 session_closing` naming its request.
+    ///
+    /// Carries §3.3's 503 `connection_broken` meaning. Both inputs land here
+    /// deliberately: §4.0 gives them the same answer in the same sentence.
+    #[error("connection broken, outcome unknown: {0}")]
+    ConnectionBroken(String),
 }
 
 #[cfg(test)]

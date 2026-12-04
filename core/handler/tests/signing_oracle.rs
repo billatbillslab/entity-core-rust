@@ -114,6 +114,15 @@ const SIGNING_SITES: &[(&str, &str)] = &[
     //     `SignatureData` they are verifying, not signing on anyone's behalf.
     ("core/handler/src/signature_bind.rs", "(p) verification only — it re-verifies a signature, and its `.sign` calls are in its own fixtures"),
     ("core/peer/src/ingest.rs", "(p) fixtures in the inline test module"),
+    // ⚠ **Added 2026-10-20 building D-17, and the gate is the reason it is
+    // here rather than unnoticed.** `core/tree` signs nothing in production —
+    // the signature-slot arm `refuse_unverified_signature_write` only
+    // *verifies* — and these `.sign(` calls are the inline D-17 rows building
+    // the four shapes §3.5 names: a signature that verifies, one over another
+    // target, a stranger's, and junk that verifies against nothing. Each is a
+    // fixture signing a bare target hash **on purpose**, because that is the
+    // input the rule refuses.
+    ("core/tree/src/lib.rs", "(p) fixtures in the inline test module — D-17's four signature-slot shapes; the handler itself only verifies"),
     // (a) Entity-derived: each binds `<entity>.content_hash` immediately above.
     ("core/peer/src/published_root.rs", "(a) the published-root head entity this peer just authored"),
     ("core/peer/src/lib.rs", "(a) the relay advertisement and the handler grant, both built here; plus inline-test fixtures"),
@@ -141,7 +150,48 @@ const SIGNING_SITES: &[(&str, &str)] = &[
     ("core/protocol/src/session_proof.rs", "(a) `proof.content_hash` — §4.6's session proof. ⭐ **`author()` takes NO entity and NO hash**: its parameters are `(keypair, role, binding)` and it builds the proof itself, so K-16's *refuses a `session-proof`* is satisfied by there being no way to hand it one. A session proof is in S-11's own list of statements a key may make only as its holder's own act, and this function IS that act — for this peer's own role on this peer's own session"),
     ("cmd/webrtc-vectors/src/main.rs", "(p)/(b) a vector generator: entity-derived hashes plus `envelope::signing_input`, not a peer"),
     ("core/protocol/src/response.rs", "(a) `sign_response` — §3a's responder signature over an EXECUTE_RESPONSE this peer is answering with (carried-request DRAFT 3, ruled 2026-10-15). ⭐ **An EXECUTE_RESPONSE is in S-11's own list of statements a key may make only as its holder's own act**, and §3a makes it one this peer MUST make: it is answering. The shape is (a) in both arms and the second one is why this entry is worth reading — the function takes the ENVELOPE, checks the root's type, and **recomputes** the content hash from the root's type and data before signing, in the `request`-absent arm as well as the re-authoring one. It signed the carried `content_hash` field until this gate said so, which is the oracle shape however local the caller"),
+    ("core/peer/src/tls13/cert.rs", "(n) ⛔ **NOT AN IDENTITY KEY, which is the whole entry** — S-11 governs what *a peer's identity key* signs, and this key is a fresh per-process Ed25519 key with no relation to any identity, signing a TBSCertificate it built in the same function from constants. §4.2 of `ENTITY-CHANNEL-TLS13.md`: *\"The certificate is never read for identity … identity is proven only by the session proofs (§4.6).\"* So nothing it signs is a statement about this peer, and a holder of it can impersonate nothing. ⚠ **The claim that it is not the identity key is the load-bearing one, so it is a ROW, not a comment** — `the_tls13_certificate_key_is_never_the_peer_s_identity_key` below. (a)/(b)/(p) all presume the identity key; this is the first site where that presumption is false, and reading it as (p) would have been wrong in the direction that matters"),
 ];
+
+/// ⛔ **The `tls13` certificate key is a key of its own, and that is what
+/// makes its `SIGNING_SITES` entry true.**
+///
+/// §4.2 of `ENTITY-CHANNEL-TLS13.md` says the certificate proves nothing about
+/// a `peer_id` — so the key behind it must have nothing to do with the peer's
+/// identity. ⚠ **"It currently doesn't" is not the claim worth making; "it
+/// cannot without this row failing" is.** A later edit that reached for the
+/// peer's keypair to save a keygen would turn a key whose only job is TLS
+/// housekeeping into one that signs both a certificate and this peer's session
+/// proofs — and S-11's sweep above would still pass, because the file is
+/// already declared.
+#[test]
+fn the_tls13_certificate_key_is_never_the_peer_s_identity_key() {
+    let path = repo_root().join("core/peer/src/tls13/cert.rs");
+    let source = std::fs::read_to_string(&path).expect("the tls13 certificate module");
+    let code = strip_comments(&source);
+
+    for forbidden in [
+        "IdentityKeypair",
+        "PeerShared",
+        "keypair",
+        "peer_id",
+        "identity",
+    ] {
+        assert!(
+            !code.contains(forbidden),
+            "`core/peer/src/tls13/cert.rs` mentions `{forbidden}`. The certificate \
+             key is a fresh per-process key that proves nothing (§4.2); reaching \
+             the peer's identity from here would make one key sign both a \
+             certificate and this peer's session proofs."
+        );
+    }
+    // And it really does mint its own, rather than taking one as a parameter —
+    // the oracle shape's cousin: a key handed in is a key the caller chose.
+    assert!(
+        code.contains("SigningKey::from_bytes(&seed)") && code.contains("OsRng.fill_bytes"),
+        "the key is generated here from an OS draw, not supplied by a caller"
+    );
+}
 
 #[test]
 fn the_signing_site_inventory_is_complete() {

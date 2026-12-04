@@ -171,6 +171,24 @@ from here.** Memory is where a finding waits while it is still only prose.
   each one does with an inbound frame. Then ask what the new sender needs that the role it
   now runs in does not have.
 
+## A superseded packet is a wrong packet, and only its successor's `Re:` line says so
+
+*(Worked instances, relocated from `AGENTS.md` 2026-10-21, where the rule stays in three lines.)*
+**Ratified 3-for-3**, and every one of them would have been built green:
+
+- go's `-18-c` **replaced** `-17-b`'s seven items with twelve.
+- go's `-19-e` §0 **withdrew** arch's D-18 (*"skip `-19-b` §0–§1"*) and a row of arch `-19-a` §3
+  (*"its P-19-G row is superseded"*). Building D-18 as a **core** ruling would have been building
+  a withdrawn item: the relay sentence is `EXTENSION-RELAY` 1.8 §3.1.1 and nothing in core moved.
+- go's `-21-a` declares **no** supersession of `-20-a` §3, and its §0's *"nothing else rides this
+  round"* is about new **feature** work — so `-20-a`'s security item stayed live while the newer
+  packet's worklist table named only one item. ⚠ **The older packet is the easy miss**, because a
+  reader who finds the newest one feels finished.
+
+**The value is not finding a packet you missed; it is finding that the one you have is void.** So
+the scan is *"is there a successor"*, not *"is there anything new"* — and a successor can be
+addressed to somebody else, which is why `cc:` traffic is read too.
+
 ## A routed item is a delta against the sibling's tree
 
 - **A routing's work item is a delta against the *sibling's* tree — recompute it against yours
@@ -651,3 +669,39 @@ forbids it.
   cohort disagreement was ours.
 - **The owed build gets an id and a measured row, not an `#[ignore]`.** `R-RELAY-TERM-1`; the
   two tests now assert §4.2a's refusal, so the gap reddens the day the conformant hop lands.
+
+---
+
+## When you change a scanning rule, re-take every reading made under the old one
+
+*(Relocated from `AGENTS.md` 2026-10-19 when that file hit its cap; the rule's one-line form
+stays there with the grep.)*
+
+Fixing a scanning rule does not fix the lines already written. A **date-only** watermark left
+standing on three trackers the day after the *letter* rule landed hid a packet addressed `To:` us
+for a day — the rule was right, the readings under it were not, and nothing re-read them.
+
+⛔ **The dangerous residue is a confident negative claim in prose.** A tracker line reading
+*"a real empty scan rather than a checkout that was not refreshed"* is what stops the next session
+looking: it answers the question a reader would otherwise ask. So when the rule changes, the prose
+written under it is stale evidence, not context.
+
+**Enforcement.** `grep -l 'Last read' docs/status/TRACKER-*.md` is the closed list — every file
+that carries a reading, which is every file that needs re-taking.
+
+## A sibling's packet is an instrument for defects you share
+
+*(2026-10-19.)*
+
+`entity-core-py`'s round reported *"the `plain` red was a duplicated field"*: their connection
+record wrote `channel: "ecs"` for **every** TCP connection, `plain` included, so `is_secure`
+returned true over `plain` and §4.2a's *"every authored request carries `expires_at`"* went
+unenforced. Their check `session_own_request_without_expires_at` answered `200` where it owed a
+refusal.
+
+⭐ **That is a defect class, not a py bug, and the watermark is what delivers it.** The same shape
+was available here — a channel name defaulted at the record-writing site rather than threaded from
+the handshake that ran. It was checked explicitly against our peer over both bindings rather than
+reasoned about, and the check passes on both. ⚠ **A packet addressed to someone else (we were
+`cc:` at best) carried the most directly useful finding of the day** — which is the argument for
+reading the ones not addressed to us.

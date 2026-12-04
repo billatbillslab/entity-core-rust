@@ -231,3 +231,119 @@ fn the_detector_matches_a_bypass_and_ignores_a_read() {
          switched off within a week"
     );
 }
+
+/// ⛔ **A SIGNER-HASH EQUALITY IS A CLAIM ABOUT TWO IDENTITY *ENTITIES*, AND IS
+/// NEVER THE QUESTION *IS THIS THE SAME PEER* `[MUST]`** (F167; go `-21-a`
+/// R-1; keystone `-21-a` §4's F173).
+///
+/// ⭐ **Earned twice in one tree, in one session, and the second was found by
+/// go's wire row after go had read our source and called the site
+/// conforming.** *"The occupant verifies"* is one rule §3.5 gives a name to,
+/// and this tree stated it in **two** places:
+///
+/// | | what it read | what it answered |
+/// |---|---|---|
+/// | `signature_bind.rs` | `existing_sig.signer == sig.signer` | a verified occupant was `Reclaimed` |
+/// | `core/tree` D-17 arm 4 | `occupant.signer == sig.signer` | a `tree:put` at a held slot answered **`200`**, want `400 signature_path_conflict` |
+///
+/// Both are the same mistake: **§1.5's two questions**. A slot is keyed on a
+/// **peer-id**, and a peer-id is derived from a key — so the same key under a
+/// second `system/peer` (one extra data member) is a different signer *hash*
+/// that derives the *same* peer-id. Comparing hashes asks *is this the same
+/// identity entity*; the slot asks *is this the same peer*. Fixing one and not
+/// the other is `AGENTS.md`'s **one value, every consumer** with the arrow
+/// turned: one rule, every statement.
+///
+/// **The rule now has one statement**
+/// (`entity_handler::occupant_verifies_at_slot`), and this is what keeps it
+/// that way. Every remaining `.signer ==` is a *filter by a signer the caller
+/// named*, which is a different question and a correct one.
+#[test]
+fn a_signer_hash_equality_is_named_and_says_which_question_it_asks() {
+    /// Each production site that compares a `signer` hash, and the question it
+    /// asks. ⛔ **An entry here is a claim that the site wants two identity
+    /// ENTITIES to match — not two peers.** A site judging a slot, an
+    /// occupant, or "did this peer sign it" does not belong on this list; it
+    /// belongs in `occupant_verifies_at_slot` or `any_signature_verifies`.
+    const ALLOWED: &[(&str, &str)] = &[
+        (
+            "extensions/quorum/src/helpers.rs",
+            "filters `included` to the signer the CALLER named, then verifies every \
+             survivor (§4.1 K-of-N) — the signer hash is the caller's own input",
+        ),
+        (
+            "extensions/attestation/src/helpers.rs",
+            "the same filter for a §4.2 constituent",
+        ),
+        (
+            "extensions/storage-substitute-sources/src/verify.rs",
+            "the same filter for a source entry's signature",
+        ),
+        (
+            "core/protocol/src/response.rs",
+            "§3a: the responder's identity entity is known exactly — we resolved it at \
+             `authenticate` — so *this entity* is the question being asked",
+        ),
+    ];
+
+    let root = repo_root();
+    let mut files = Vec::new();
+    for dir in ["core", "extensions", "cmd", "bindings"] {
+        collect_rs(&root.join(dir), &mut files);
+    }
+    assert!(
+        files.len() > 100,
+        "the scan has stopped looking at the tree"
+    );
+
+    let mut found: BTreeSet<String> = BTreeSet::new();
+    for path in &files {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        // Not this file (its own prose quotes the shape), not the one function
+        // that is allowed to answer the question, and not a `tests/` tree —
+        // an adversarial row builds these comparisons on purpose.
+        if rel.ends_with("tests/signature_bind_sites.rs")
+            || rel.ends_with("core/handler/src/signature_bind.rs")
+            || rel.contains("/tests/")
+        {
+            continue;
+        }
+        let Ok(source) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let code = strip_non_code(&source);
+        if code.contains(".signer ==") || code.contains("signer == sig.signer") {
+            found.insert(rel);
+        }
+    }
+
+    let allowed: BTreeSet<String> = ALLOWED.iter().map(|(f, _)| (*f).to_string()).collect();
+    let unexpected: Vec<String> = found.difference(&allowed).cloned().collect();
+    assert!(
+        unexpected.is_empty(),
+        "these files compare a `signer` hash and are not recorded:\n  {}\n\n\
+         Say which question the site asks. If it is *did this peer sign it* or *does \
+         the occupant of this slot verify*, the comparison is the F167 defect: the same \
+         key under a second `system/peer` derives the same peer-id under a different \
+         content hash, so the equality is false for a signature by the very peer the \
+         slot belongs to. Call `entity_handler::occupant_verifies_at_slot` or \
+         `entity_handler::any_signature_verifies` instead.",
+        unexpected.join("\n  ")
+    );
+
+    // Both directions, as every gate in this tree does: an entry that stops
+    // matching is a decision, and a detector that stops matching is a false
+    // clean.
+    let vanished: Vec<String> = allowed.difference(&found).cloned().collect();
+    assert!(
+        vanished.is_empty(),
+        "these files are recorded here and no longer compare a signer hash:\n  {}\n\n\
+         Either the comparison moved (where to?) or the detector broke — and the second \
+         prints identically to a clean tree.",
+        vanished.join("\n  ")
+    );
+}
