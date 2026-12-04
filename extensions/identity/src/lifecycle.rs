@@ -33,9 +33,7 @@ use crate::kinds::{
 use crate::paths::{
     path_contact_quorum_publish, path_internal_cert, path_public_cert, PATH_PEER_CONFIG,
 };
-use crate::validation::{
-    identity_confers_function, identity_verify_cert, read_function, read_mode, IdentityCtx,
-};
+use crate::validation::{identity_verify_cert, read_function, read_mode, IdentityCtx};
 
 /// Why this reader does not apply a lifecycle event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +55,11 @@ fn prop_hash(att: &AttestationData, key: &str) -> Option<Hash> {
         .find_map(|(k, v)| (k.as_text() == Some(key)).then(|| v.as_bytes()))
         .flatten()
         .and_then(|b| Hash::from_bytes(b).ok())
+}
+
+/// A lifecycle event's `target_cert`, as named (not resolved).
+pub(crate) fn target_cert_of(att: &AttestationData) -> Option<Hash> {
+    prop_hash(att, "target_cert")
 }
 
 /// A recovery's `old_handle`, when it names one.
@@ -185,6 +188,40 @@ pub(crate) fn handle_bearing(
     false
 }
 
+/// ⛔ **Is this statement under `system/identity/public/`?** — §9.2's and
+/// step 4a's question (repair set §7.7). Where it is bound first; a lifecycle
+/// event's tier is its target's (§5.3 `same_tier_path`); a cert bound nowhere
+/// is placed by its `mode` ([`bound_public`]). ⚠ **Step 4a asked only "is it
+/// bound at the public path"**, a second statement of this rule, so a
+/// confined `mode: public` link carried in `included` and bound nowhere
+/// authorized the cert below it here and was refused at go (go
+/// `underPublic`): one statement, two verdicts, decided by storage.
+pub(crate) fn under_public(h: &Hash, a: &AttestationData, ctx: &IdentityCtx) -> bool {
+    let at = |bare: String| ctx.location_index.get(&qualified(ctx, &bare)) == Some(*h);
+    if at(path_public_cert(h)) {
+        return true;
+    }
+    if at(path_internal_cert(h)) {
+        return false;
+    }
+    if a.kind() == Some(KIND_IDENTITY_CERT) {
+        return bound_public(h, a, ctx);
+    }
+    let Some(target) = a
+        .properties
+        .iter()
+        .find(|(k, _)| k.as_text() == Some("target_cert"))
+        .and_then(|(_, v)| v.as_bytes())
+        .and_then(|b| Hash::from_bytes(b).ok())
+    else {
+        return false;
+    };
+    match ctx.attestation_index.get(&target) {
+        Some(t) if t.kind() == Some(KIND_IDENTITY_CERT) => bound_public(&target, &t, ctx),
+        _ => false,
+    }
+}
+
 /// The cert is bound under `public/cert/`. One this reader holds at no tier
 /// path (carried with the event) is placed by its `mode`, which is where §5.3
 /// binds it.
@@ -215,26 +252,26 @@ pub(crate) fn named_handle(
     }
 }
 
-/// Item 58's named lookup: `quorum` holds a live cert, verified as its own
-/// statement, whose `attested` is `handle` and which confers `controller` or
-/// `identifier` — Q's attestations whose `attested` is the handle, never a
-/// walk. ⚠ **Default liveness, never "has this cert been recovered"**:
-/// deciding whether a recovery applies asks this, and must not ask itself.
+/// Item 58's named lookup: `handle` is on one of `quorum`'s rotation roads
+/// for `controller` or `identifier` (repair set §7.12 rule 2) — Q's own cert
+/// or recovery whose `attested` is the handle, or a handoff descending from
+/// one. ⚠ **Links count as well as heads, and liveness is the DEFAULT, never
+/// "has this cert been recovered"**: deciding whether a recovery applies asks
+/// this, and asking `identity_is_ended` here would ask itself (go `-10-d`'s
+/// second reading, built the same here). A handoff's road is the old key's
+/// own signature over its target, so a handle that was handed off is still
+/// one Q certified. This matched `attesting == Q` alone, so a handed-off
+/// handle was anchored nowhere.
 fn own_quorum_certified(quorum: &Hash, handle: &Hash, ctx: &IdentityCtx) -> bool {
     let actx = ctx.attestation_ctx();
-    entity_attestation::find_attestations_by(
-        quorum,
-        |a| {
-            a.attested == *handle
-                && (identity_confers_function(a, "controller", ctx)
-                    || identity_confers_function(a, "identifier", ctx))
-        },
-        &actx,
-    )
-    .iter()
-    .any(|(h, c)| {
-        entity_attestation::verify_attestation_signature(h, c, &actx)
-            && entity_attestation::is_attestation_live(h, c, &actx, None)
+    let counts = |h: &Hash, a: &AttestationData| {
+        entity_attestation::verify_attestation_signature(h, a, &actx)
+            && entity_attestation::is_attestation_live(h, a, &actx, None)
+            && (a.kind() != Some(KIND_IDENTITY_ROTATION_HANDOFF)
+                || lifecycle_bindings(a, ctx).is_ok())
+    };
+    ["controller", "identifier"].iter().any(|f| {
+        crate::holders::rotation_roads(quorum, f, &counts, &|_, _| false, ctx).on_road(handle)
     })
 }
 
@@ -462,17 +499,4 @@ pub(crate) fn ended_under(target: &Hash, quorum_id: &Hash, ctx: &IdentityCtx) ->
             && lifecycle_bindings(a, ctx).is_ok_and(|t| t.is_some_and(|(t, _)| t == *target))
             && identity_verify_cert(h, a, ctx).is_ok()
     })
-}
-
-/// A controller candidate under `quorum_id` that item 55 binds and item 57
-/// has not ended: a recovery counts only where its `old_handle` is its
-/// target's `attested` and its target is found; a recovered or retired cert
-/// is not a live controller.
-pub(crate) fn controller_candidate_stands(
-    h: &Hash,
-    a: &AttestationData,
-    quorum_id: &Hash,
-    ctx: &IdentityCtx,
-) -> bool {
-    lifecycle_bindings(a, ctx).is_ok() && !ended_under(h, quorum_id, ctx)
 }

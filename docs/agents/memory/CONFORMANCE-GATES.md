@@ -827,6 +827,33 @@ dirty tree is built as **`<sha>-dirty`**: on 2026-11-04 pass 1 ran clean and pas
 `-dirty` because the report was being written in `docs/`. Docs-only dirt leaves the code under test
 unchanged, but the number then needs a provenance paragraph. Draft in `/tmp` until the run ends.
 
+### Pass 7's shape by hand: our peer as A, go as B and C, and what `-only` does (2026-11-10)
+
+When go's rows are multi-peer (`-peers a,b,c`), measure them in the shape the harness scores, with
+**our peer as A and two go peers as B and C**, rather than three of ours. That way a row that passes
+only because two rust peers agree with each other cannot pass.
+
+```bash
+cd ../entity-core-go && go build -o /tmp/X/validate-peer ./cmd/validate-peer && go build -o /tmp/X/go-peer ./cmd/entity-peer
+ENTITY_HOME=/tmp/X/home-a ./entity peer init a && ./entity peer start a -l 127.0.0.1:<pA> --debug-grants &
+/tmp/X/go-peer -addr 127.0.0.1:<pB> -debug -open-access &        # and <pC>
+/tmp/X/validate-peer -peers 127.0.0.1:<pA>,…<pB>,…<pC> -identity framework-admin -only "convergence.<row>,…"
+# pass 7b (ROLE gating): ours `--seed-policy ~/.entity/seed-policies/entity-seed-policy-framework-admin.json`,
+# go `-seed-policy-file <same>`, no -open-access, two peers
+```
+
+- ⚠ **A go peer started with `-name X` refuses to start** unless `~/.entity/peers/X/keypair`
+  exists, because `peer-manager` writes it first. Start it with no `-name`, which gives an ephemeral key. The
+  identity rows did not need a persistent one.
+- ⚠ **`-only` scores the selection, but it RUNS EVERY ROW.** The rest print `[excluded from scoring]`, **with no
+  failure message**. So comparing the full FAIL name sets across arms is free, but an unscored FAIL cannot be
+  diagnosed. Re-run that row with it in `-only`, on a **fresh** cohort, in both arms, more than once. On
+  2026-11-10 `quorum_first_publish_after_an_update` failed unscored in 2 of 7 full runs at the new code, and its
+  sibling failed once at the parent. It passed every time it was scored, which makes it intermittent in both arms
+  rather than a regression. Report the tally. Don't round it to zero.
+- **Re-measure the commit you name.** If `rustfmt` or a lint fix lands after the measured binary, rebuild at the
+  committed tip and re-run the scored rows, then name *that* tip.
+
 ## A bare peer's reds are mostly posture, and only the A/B tells you which
 
 **Symptom.** `validate-peer` against a peer you just started reports far more failures than the

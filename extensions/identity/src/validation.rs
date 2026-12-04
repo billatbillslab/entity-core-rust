@@ -334,6 +334,9 @@ pub enum VerifyCertError {
     ChainLinkInvalid(String),
     #[error("topology_dispatch_failed: {0}")]
     TopologyDispatchFailed(String),
+    /// Step 4a: §9.2's refusal (repair set §7.7, *Step 4a*; §7.1's set).
+    #[error("confined: {0}")]
+    Confined(String),
 }
 
 /// Diagnose why `identity_topology_for` returned `None` for a kind we
@@ -377,60 +380,151 @@ fn diagnose_topology_failure(att: &AttestationData, ctx: &IdentityCtx) -> String
 
 /// Orchestration entry point per §3.6. Composes primitive helpers +
 /// identity rules.
+///
+/// ⛔ **One verdict per statement per top-level verification, and a statement
+/// re-entered while its own verification runs does not verify there** (repair
+/// set §7.7 rules 3–4). Steps 1–4 still reach this function through
+/// `identity_is_ended` ([`crate::lifecycle`]'s `target_ended`/`ended_under`),
+/// so the scope is thread-local, held by the outermost call — a nested call
+/// cannot restart it by being made fresh, which is how go's loop restarted at
+/// depth 0 and died of a stack overflow (go `-11-09-c` §3). Every hop is
+/// synchronous, as `entity_quorum::bound`'s is.
 pub fn identity_verify_cert(
     att_hash: &Hash,
     att: &AttestationData,
     ctx: &IdentityCtx,
 ) -> Result<(), VerifyCertError> {
-    verify_cert_kept(att_hash, att, ctx, &mut Verdicts::default())
+    in_verification_scope(|| verify_cert_scoped(att_hash, att, ctx))
+}
+
+/// Runs `f` inside one top-level verification's scope (§7.7 rules 3–4): the
+/// outermost call holds it, and nothing is kept past it.
+pub(crate) fn in_verification_scope<R>(f: impl FnOnce() -> R) -> R {
+    struct Scope;
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            VERDICTS.with(|v| {
+                let mut v = v.borrow_mut();
+                v.depth -= 1;
+                if v.depth == 0 {
+                    // Nothing is kept past the top-level verification.
+                    *v = Verdicts::default();
+                }
+            });
+        }
+    }
+    VERDICTS.with(|v| v.borrow_mut().depth += 1);
+    let _scope = Scope;
+    f()
+}
+
+fn verify_cert_scoped(
+    att_hash: &Hash,
+    att: &AttestationData,
+    ctx: &IdentityCtx,
+) -> Result<(), VerifyCertError> {
+    if let Some(done) = VERDICTS.with(|v| v.borrow().done.get(att_hash).cloned()) {
+        return done.map_err(VerifyCertError::ChainLinkInvalid);
+    }
+    if !VERDICTS.with(|v| v.borrow_mut().running.insert(*att_hash)) {
+        return Err(VerifyCertError::ChainLinkInvalid(format!(
+            "{att_hash}: re-entered while its own verification is in progress (§7.7 rule 4)"
+        )));
+    }
+    let verdict = verify_cert_once(att_hash, att, ctx);
+    VERDICTS.with(|v| {
+        let mut v = v.borrow_mut();
+        v.running.remove(att_hash);
+        v.done.insert(
+            *att_hash,
+            verdict.as_ref().map(|_| ()).map_err(|e| e.to_string()),
+        );
+    });
+    verdict
 }
 
 /// The verdicts one top-level [`identity_verify_cert`] has completed, and the
-/// certs it is still inside.
-///
-/// ⛔ **Step 5 is `identity_verify_cert(link)` for every link, and read
-/// literally that is exponential**: each link walks and verifies its own chain
-/// again (go measured 2^N, 35 s at 18 links; go `ROUTING-2026-11-07-d` §3). One
-/// verification sees one state, so a link's verdict cannot change inside it:
-/// each COMPLETED verdict is kept for the length of the call and every later
-/// visit reads it — one full verification per cert, as go's fix. A cert met
-/// again while its own verification is still running is a cycle in authority
-/// and fails closed. Until cut B our links ran a variant that skipped step 3
-/// instead, which was linear and wrong (`s36_a_link_its_quorum_revoked_…`).
+/// statements it is still inside (repair set §7.7 rules 3–4).
 #[derive(Default)]
 struct Verdicts {
+    depth: usize,
     done: HashMap<Hash, Result<(), String>>,
     running: std::collections::HashSet<Hash>,
 }
 
-fn verify_cert_kept(
-    att_hash: &Hash,
-    att: &AttestationData,
+thread_local! {
+    static VERDICTS: std::cell::RefCell<Verdicts> = std::cell::RefCell::new(Verdicts::default());
+}
+
+/// §3.6 `identity_verify_link` (repair set §7.7): [`identity_verify_cert`]
+/// applied to a chain link **without step 5** — defined by what it omits, so a
+/// step added to the verdict reaches every link with no second edit. Steps
+/// 1–4 and 4a: structure, liveness, authority revocation, the topology's
+/// signature, and §9.2's refusal.
+///
+/// ⛔ **This listed "steps 1–4 and nothing else", and §9.2 sat outside the
+/// verdict** (in `judge_bound`), so a confined public statement refused on its
+/// own still authorized the cert below it — one statement, two verdicts
+/// (cut E E-1, py `A-PY-09a-2`; `r77_step_4a_…`).
+///
+/// ⛔ **Step 5 walks once, and no link is walked again.** Our links ran the
+/// whole of `identity_verify_cert`, so each re-walked its own chain: where two
+/// certs authorize each other's `attesting`, B's own walk went back through A
+/// while A was running and the cycle rule refused a well-founded A
+/// (`s36_two_certs_authorizing_each_others_attesting_both_verify`). Before
+/// cut B they ran a variant that skipped step 3, which was linear and wrong
+/// (`s36_a_link_its_quorum_revoked_…`).
+pub fn identity_verify_link(
+    link_hash: &Hash,
+    link: &AttestationData,
     ctx: &IdentityCtx,
-    verdicts: &mut Verdicts,
 ) -> Result<(), VerifyCertError> {
-    if let Some(done) = verdicts.done.get(att_hash) {
-        return done.clone().map_err(VerifyCertError::ChainLinkInvalid);
-    }
-    if !verdicts.running.insert(*att_hash) {
-        return Err(VerifyCertError::ChainLinkInvalid(format!(
-            "{att_hash}: a cycle in authority — the cert is its own ancestor"
-        )));
-    }
-    let verdict = verify_cert_once(att_hash, att, ctx, verdicts);
-    verdicts.running.remove(att_hash);
-    verdicts.done.insert(
-        *att_hash,
-        verdict.as_ref().map(|_| ()).map_err(|e| e.to_string()),
-    );
-    verdict
+    verify_all_but_the_walk(link_hash, link, ctx)
 }
 
 fn verify_cert_once(
     att_hash: &Hash,
     att: &AttestationData,
     ctx: &IdentityCtx,
-    verdicts: &mut Verdicts,
+) -> Result<(), VerifyCertError> {
+    verify_all_but_the_walk(att_hash, att, ctx)?;
+    verify_step_5(att_hash, att, ctx)
+}
+
+/// Every step of the verdict but step 5's walk. A step added to the verdict is
+/// added HERE, so the top-level statement and every link get it.
+fn verify_all_but_the_walk(
+    att_hash: &Hash,
+    att: &AttestationData,
+    ctx: &IdentityCtx,
+) -> Result<(), VerifyCertError> {
+    verify_steps_1_to_4(att_hash, att, ctx)?;
+    verify_step_4a(att_hash, att, ctx)
+}
+
+/// ⛔ **Step 4a — §9.2 is part of the verdict `[MUST]`** (repair set §7.7,
+/// ruled after cut D): a statement under `system/identity/public/` whose
+/// entitled signers include a key in §7.1's set does not verify. A revocation
+/// is exempt (§8.1 row 2). At a contact the set is empty and this refuses
+/// nothing.
+fn verify_step_4a(
+    att_hash: &Hash,
+    att: &AttestationData,
+    ctx: &IdentityCtx,
+) -> Result<(), VerifyCertError> {
+    if att.kind() == Some(entity_attestation::KIND_REVOCATION) {
+        return Ok(());
+    }
+    crate::confinement::confinement_applies(att_hash, att, ctx).map_err(|r| match r {
+        crate::lifecycle::LifecycleRefusal::NotVerified(m)
+        | crate::lifecycle::LifecycleRefusal::TargetNotFound(m) => VerifyCertError::Confined(m),
+    })
+}
+
+fn verify_steps_1_to_4(
+    att_hash: &Hash,
+    att: &AttestationData,
+    ctx: &IdentityCtx,
 ) -> Result<(), VerifyCertError> {
     // Identity-specific structural validation.
     let kind = att.kind().ok_or(VerifyCertError::NotIdentity)?;
@@ -532,117 +626,120 @@ fn verify_cert_once(
         }
     }
 
-    // Chain walk back to quorum (for non-top-level certs) — ⛔ never through
-    // a link this reader has seen recovered or retired (companion DRAFT 16
-    // item 57). Excluded from the walk, not from `admissible`: admissible also
-    // decides supersession, and a retired successor must not revive what it
-    // superseded.
-    if !identity_is_quorum_link(att, ctx) {
-        let resolver_registry = ctx.resolver_registry;
-        let signer_set_cache = ctx.signer_set_cache;
-        let chain = entity_attestation::walk_attesting_chain_excluding(
-            att_hash,
-            att,
-            |a, c| {
-                is_quorum_id(
-                    &a.attesting,
-                    &QuorumCtx {
-                        attestation_index: c.index,
-                        content_store: c.content_store,
-                        location_index: c.location_index,
-                        included: c.included,
-                        resolver_registry,
-                        signer_set_cache,
-                    },
-                )
-            },
-            entity_attestation::DEFAULT_MAX_DEPTH,
-            &actx,
-            &|h, a| identity_statement_verified(h, a, ctx),
-            &|h, _| crate::lifecycle::target_ended(h, ctx),
-        );
-        let chain = chain.ok_or(VerifyCertError::ChainToQuorumNotFound)?;
-        // §3.6 step 5: `identity_verify_cert(link)` for every link after
-        // `att` — the whole procedure, step 3 included, each verdict once.
-        for (link_hash, link) in chain.iter().skip(1) {
-            if let Err(e) = verify_cert_kept(link_hash, link, ctx, verdicts) {
-                return Err(VerifyCertError::ChainLinkInvalid(format!("{}", e)));
-            }
-        }
-    }
-
     Ok(())
+}
+
+fn verify_step_5(
+    att_hash: &Hash,
+    att: &AttestationData,
+    ctx: &IdentityCtx,
+) -> Result<(), VerifyCertError> {
+    if identity_is_quorum_link(att, ctx) {
+        return Ok(());
+    }
+    let resolver_registry = ctx.resolver_registry;
+    let signer_set_cache = ctx.signer_set_cache;
+    walk_to_quorum_link(
+        att_hash,
+        att,
+        &|a, c| {
+            is_quorum_id(
+                &a.attesting,
+                &QuorumCtx {
+                    attestation_index: c.index,
+                    content_store: c.content_store,
+                    location_index: c.location_index,
+                    included: c.included,
+                    resolver_registry,
+                    signer_set_cache,
+                },
+            )
+        },
+        ctx,
+    )
+    .map(|_| ())
+    .ok_or(VerifyCertError::ChainToQuorumNotFound)
+}
+
+/// §3.6 step 5's walk, ending where `terminate` says (ROLE §4.7 narrows it to
+/// the recognizing quorums, repair set §7.15 rule 3).
+///
+/// ⛔ **Existential over VERIFIED links** (repair set §7.15 rule 1):
+/// `identity_find_authorizing` keeps a candidate only where
+/// [`identity_verify_link`] passes for it and it is not ended, so every link
+/// the walk returns has passed steps 1–4a and nothing is checked after it.
+/// This walked links that were admissible, live and not ended, then checked
+/// the ONE chain it returned: a first chain whose link failed step 3 or 4a
+/// refused a cert another road verified, so hash order decided the verdict
+/// (`r83_order_*`). Excluded from the walk, not from `admissible`: admissible
+/// also decides supersession, and a refused successor must not revive what
+/// it superseded (companion DRAFT 16 item 57).
+fn walk_to_quorum_link(
+    att_hash: &Hash,
+    att: &AttestationData,
+    terminate: &dyn Fn(&AttestationData, &entity_attestation::AttestationCtx) -> bool,
+    ctx: &IdentityCtx,
+) -> Option<Vec<(Hash, AttestationData)>> {
+    entity_attestation::walk_attesting_chain_excluding(
+        att_hash,
+        att,
+        terminate,
+        entity_attestation::DEFAULT_MAX_DEPTH,
+        &ctx.attestation_ctx(),
+        &|h, a| identity_statement_verified(h, a, ctx),
+        &|h, a| crate::lifecycle::target_ended(h, ctx) || identity_verify_link(h, a, ctx).is_err(),
+    )
+}
+
+/// ⛔ **ROLE §4.7 recognition IS `identity_verify_cert`** (repair set §7.14
+/// item 5, §7.15 rule 3): `agent` verifies by **a** chain whose quorum link
+/// `recognizes` accepts — the reader's own `trusts_quorum`, or the quorum of
+/// a contacts entry it holds for the identity. The recognizing quorums are the
+/// walk's terminate predicate: asking which chain the walk returned and then
+/// where it ended lets a key certified under several quorums end at whichever
+/// was tried first (go `-10-g` §4).
+pub fn identity_verify_cert_recognized_by(
+    att_hash: &Hash,
+    att: &AttestationData,
+    recognizes: &dyn Fn(&AttestationData) -> bool,
+    ctx: &IdentityCtx,
+) -> Result<(), VerifyCertError> {
+    in_verification_scope(|| {
+        verify_all_but_the_walk(att_hash, att, ctx)?;
+        let qctx = ctx.quorum_ctx();
+        let terminate = |a: &AttestationData, _: &entity_attestation::AttestationCtx| {
+            is_quorum_id(&a.attesting, &qctx) && recognizes(a)
+        };
+        walk_to_quorum_link(att_hash, att, &terminate, ctx)
+            .map(|_| ())
+            .ok_or(VerifyCertError::ChainToQuorumNotFound)
+    })
 }
 
 // ===========================================================================
 // §3.6 walk_cert_chain_to_current_controller
 // ===========================================================================
 
-/// Per §3.6 (spec v3.3 / SI-5 helper fix + SI-13 lifecycle-kind awareness)
-/// — given an identity reference (typically a quorum_id), returns the
-/// live cert that confers the controller function on its attested peer,
-/// with deterministic tie-break across multi-controller deployments.
+/// Per §3.6 — given an identity reference (a quorum_id), the statement that
+/// makes its current controller one, with the deterministic tie-break across
+/// multi-controller deployments: **the lowest `content_hash` among the
+/// holders** (repair set §7.12 rule 2).
 ///
-/// Predicate uses `identity_confers_function` so handoff/recovery
-/// lifecycle attestations rooted at the quorum count too: a chain
-/// `cert_v1 → handoff → handoff` validly resolves to the most-recent
-/// handoff's `attested` peer.
+/// ⛔ **The holders are the heads of Q's rotation roads** (§7.12, cut G;
+/// [`crate::holders`]). This looked up `attesting == Q`, which never matches a
+/// handoff (its `attesting` is the old key), so after a graceful roll every
+/// `identity-resolved` group kept resolving the member to the old key while
+/// its contacts had moved to the new one. ⛔ **A candidate counts only if it
+/// VERIFIES, and only then is liveness asked** (go A-G-02a-2; companion DRAFT
+/// 3 item 15), inside the reader's resolution bound; ⛔ **a recovered or
+/// retired statement is not current** (companion DRAFT 16 item 57).
 pub fn walk_cert_chain_to_current_controller(
     quorum_id: &Hash,
     ctx: &IdentityCtx,
 ) -> Option<(Hash, AttestationData)> {
-    let actx = ctx.attestation_ctx();
-    let candidates = entity_attestation::find_attestations_by(
-        quorum_id,
-        |a| identity_confers_function_no_ctx(a, "controller"),
-        &actx,
-    );
-    // Refine with full ctx-aware confers-function check (handles lifecycle
-    // kinds whose function is inherited from target_cert).
-    let confers: Vec<_> = candidates
+    crate::holders::controller_holders(quorum_id, ctx)
+        .heads
         .into_iter()
-        .filter(|(_, a)| identity_confers_function(a, "controller", ctx))
-        .collect();
-    // ⛔ **A candidate counts only if it VERIFIES as the identity's
-    // statement, and only then is liveness asked** (go A-G-02a-2; companion
-    // DRAFT 3 item 15). Liveness never verifies a statement's own signature
-    // (ATTESTATION §4.3), so filtering on it alone let ONE unsigned
-    // `{attesting: I, attested: X, function: controller}` make X member I's
-    // controller in every identity-resolved group I belongs to. The verify
-    // runs inside the reader's resolution bound (`entity_quorum::bound`),
-    // which is thread-local, so it cannot restart it.
-    // ⛔ **A recovered or retired controller is not current** (companion
-    // DRAFT 16 item 57): a recovery carries `target_cert`, not `supersedes`,
-    // so both were live here and the lowest hash answered the compromised
-    // key about half the time. A recovery counts only where item 55 binds it.
-    let live: Vec<_> = confers
-        .into_iter()
-        .filter(|(h, a)| identity_controller_counts(h, a, ctx))
-        .filter(|(h, a)| crate::lifecycle::controller_candidate_stands(h, a, quorum_id, ctx))
-        .collect();
-    if live.is_empty() {
-        return None;
-    }
-    if live.len() == 1 {
-        return live.into_iter().next();
-    }
-    live.into_iter().min_by_key(|(h, _)| *h)
-}
-
-/// Cheap pre-filter for `find_attestations_by` predicate: checks
-/// kind/function fields directly without a ctx-bound recursion. Used to
-/// keep the index lookup fast; the expensive ctx-aware check happens on
-/// the smaller filtered set.
-fn identity_confers_function_no_ctx(att: &AttestationData, function_name: &str) -> bool {
-    let kind = match att.kind() {
-        Some(k) => k,
-        None => return false,
-    };
-    match kind {
-        KIND_IDENTITY_CERT => read_function(att) == Some(function_name),
-        // For lifecycle kinds we can't resolve the target without ctx;
-        // accept and let the post-filter validate.
-        KIND_IDENTITY_ROTATION_HANDOFF | KIND_IDENTITY_ROTATION_RECOVERY => true,
-        _ => false,
-    }
+        .map(|h| h.head)
+        .min_by_key(|(h, _)| *h)
 }

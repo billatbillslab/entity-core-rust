@@ -478,6 +478,16 @@ pub fn deliver_token_grant_for(deliver_to_uri: &str, deliver_to_operation: &str)
     }
 }
 
+/// ⛔ **A `deliver_to` whose path or operation carries a `*` names a PATTERN**,
+/// so the token [`deliver_token_grant_for`] would build for it is a standing
+/// grant over an inbox subtree, where CONTINUATION §3.6a `[MUST]` gives one
+/// path and one operation (go `-11-09-a` §4, G-09a-1; py found it at B-9).
+/// **One predicate, two callers:** install refuses it (`403
+/// scope_exceeds_authority`) and the result mint refuses it.
+pub fn deliver_to_names_a_pattern(deliver_to_uri: &str, deliver_to_operation: &str) -> bool {
+    deliver_to_uri.contains('*') || deliver_to_operation.contains('*')
+}
+
 /// `deliver_to.uri` as the one path a deliver token names: an
 /// `entity://{peer}/…` URI is the absolute path `/{peer}/…`; a path is itself.
 fn deliver_to_path(uri: &str) -> String {
@@ -3899,6 +3909,36 @@ pub enum CapabilityError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ⛔ **One address, two readers: dispatch's `qualify_path` and the
+    /// capability's `canonicalize` classify a path by its leading `/` alone**
+    /// (cut D D-5; arch `ROUTING-2026-11-09-a` §2.7, backlog X-13). Dispatch
+    /// read `{X}/a` as `/{X}/a` when X was peer-id-shaped while this read
+    /// `/{local}/{X}/a`, so a caller holding `/{local}/*` was refused a put
+    /// its capability covers (go `tree_operations.path_classify_by_leading_slash`)
+    /// — and at py the same split let the check and the write differ.
+    #[test]
+    fn dispatch_and_the_capability_qualify_a_peer_id_first_segment_alike() {
+        let local = entity_crypto::Keypair::from_seed([42u8; 32]).peer_id();
+        let x = entity_crypto::Keypair::from_seed([43u8; 32]).peer_id();
+        for p in [
+            format!("{x}/data/a"),
+            x.to_string(),
+            "data/a".to_string(),
+            format!("/{x}/data/a"),
+            format!("entity://{x}/data/a"),
+        ] {
+            assert_eq!(
+                entity_entity::EntityUri::qualify_path(&p, local.as_str()),
+                canonicalize(&p, local.as_str()),
+                "{p}: dispatch and the capability must read one address"
+            );
+        }
+        assert_eq!(
+            canonicalize(&format!("{x}/data/a"), local.as_str()),
+            format!("/{local}/{x}/data/a")
+        );
+    }
 
     /// ⭐ **`X-5` — readability is a function of the BYTES and the protocol
     /// version, never of this peer's algorithm set `[MUST]`.** §5.2: *"two

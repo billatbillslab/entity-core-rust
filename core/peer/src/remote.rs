@@ -4004,6 +4004,12 @@ pub fn generate_result_deliver_token(
     let end = window_end.map_or(now_ms + DELIVER_TOKEN_LIFETIME_MS, |w| {
         w.min(now_ms + DELIVER_TOKEN_LIFETIME_MS)
     });
+    if entity_capability::deliver_to_names_a_pattern(deliver_to_uri, deliver_to_operation) {
+        return Err(PeerError::ConnectionError(format!(
+            "deliver_token: deliver_to {deliver_to_uri} {deliver_to_operation} names a pattern, \
+             not one path and one operation (CONTINUATION §3.6a)"
+        )));
+    }
     if end <= now_ms {
         return Err(PeerError::ConnectionError(format!(
             "deliver_token: the dispatch window ended at {end}, not later than the mint at \
@@ -4118,18 +4124,20 @@ pub(crate) fn refusal_detail(status: u32, result: &Entity) -> String {
 
 /// Check if a URI targets a remote peer (different from local_peer_id).
 pub fn is_remote_uri(uri: &str, local_peer_id: &str) -> bool {
-    // Extract peer_id from URI
-    let path = EntityUri::extract_handler_path(uri);
-    // Strip leading slash if present
-    let path = path.strip_prefix('/').unwrap_or(path);
-    if EntityUri::is_peer_id(path) {
-        return false; // bare peer_id, not a path
-    }
-    // Check if the first segment is a peer_id and differs from ours
-    if let Some(slash_pos) = path.find('/') {
-        let first_segment = &path[..slash_pos];
-        if EntityUri::is_peer_id(first_segment) && first_segment != local_peer_id {
-            return true;
+    // ⛔ **Only an absolute path names a peer by its first segment** (cut D
+    // D-5, arch `ROUTING-2026-11-09-a` §2.7): `{X}/a` — and the authority-
+    // stripped remainder of `entity://{local}/{X}/a` — is peer-relative, so
+    // it is this peer's whatever `X` looks like.
+    if let Some(path) = uri.strip_prefix('/') {
+        if EntityUri::is_peer_id(path) {
+            return false; // bare peer_id, not a path
+        }
+        // Check if the first segment is a peer_id and differs from ours
+        if let Some(slash_pos) = path.find('/') {
+            let first_segment = &path[..slash_pos];
+            if EntityUri::is_peer_id(first_segment) && first_segment != local_peer_id {
+                return true;
+            }
         }
     }
     // Check entity:// URI format
@@ -4174,9 +4182,9 @@ pub fn extract_peer_id_from_uri(uri: &str) -> Option<String> {
             }
         }
     }
-    // Try qualified path: /{peer_id}/rest/of/path or {peer_id}/rest/of/path
-    let path = EntityUri::extract_handler_path(uri);
-    let path = path.strip_prefix('/').unwrap_or(path);
+    // Try an absolute path: /{peer_id}/rest/of/path. A path without a leading
+    // `/` is peer-relative and names no peer (cut D D-5).
+    let path = uri.strip_prefix('/')?;
     if let Some(slash_pos) = path.find('/') {
         let first_segment = &path[..slash_pos];
         if EntityUri::is_peer_id(first_segment) {
@@ -4189,6 +4197,27 @@ pub fn extract_peer_id_from_uri(uri: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ⛔ Cut D D-5: only an absolute path names a peer by its first segment.
+    /// `{X}/a` — and `entity://{local}/{X}/a` — is this peer's; both routed to
+    /// X when X was peer-id-shaped.
+    #[test]
+    fn a_relative_path_names_no_peer_whatever_its_first_segment() {
+        let local = Keypair::from_seed([42u8; 32]).peer_id();
+        let x = Keypair::from_seed([43u8; 32]).peer_id();
+        let rel = format!("{x}/data/a");
+        assert!(!is_remote_uri(&rel, local.as_str()));
+        assert_eq!(extract_peer_id_from_uri(&rel), None);
+        let inside = format!("entity://{local}/{x}/data/a");
+        assert!(!is_remote_uri(&inside, local.as_str()));
+        // Controls: the absolute and the authority forms do name X.
+        assert!(is_remote_uri(&format!("/{rel}"), local.as_str()));
+        assert_eq!(
+            extract_peer_id_from_uri(&format!("/{rel}")),
+            Some(x.to_string())
+        );
+        assert!(is_remote_uri(&format!("entity://{rel}"), local.as_str()));
+    }
     use crate::transport_profile::TcpProfileData;
     use entity_crypto::Keypair;
     use entity_store::{MemoryContentStore, MemoryLocationIndex};

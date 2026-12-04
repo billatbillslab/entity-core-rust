@@ -2785,7 +2785,7 @@ async fn x12_assign_reads_the_assigners_capability_in_its_granters_frame() {
         .unwrap();
     assert_eq!(
         (r.status, code_of(&r).as_str()),
-        (STATUS_FORBIDDEN, "assigner_authority_insufficient"),
+        (STATUS_FORBIDDEN, "scope_exceeds_authority"),
         "a foreign `*` is the granter's namespace and covers no role grant here"
     );
     assert!(li.get(&path).is_none());
@@ -2823,7 +2823,7 @@ async fn x12_define_reads_the_definers_capability_in_its_granters_frame() {
         .unwrap();
     assert_eq!(
         (r.status, code_of(&r).as_str()),
-        (STATUS_FORBIDDEN, "assigner_authority_insufficient")
+        (STATUS_FORBIDDEN, "scope_exceeds_authority")
     );
     let r = handler
         .handle(&x12_ctx(

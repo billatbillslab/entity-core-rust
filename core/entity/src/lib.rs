@@ -604,26 +604,26 @@ impl EntityUri {
         if path == "*" {
             return format!("/{}/*", local_peer_id);
         }
-        // Defense-in-depth: legacy qualified path without leading /
-        if let Some(slash) = path.find('/') {
-            if Self::is_peer_id(&path[..slash]) {
-                return format!("/{}", path);
-            }
-        } else if Self::is_peer_id(path) {
-            return format!("/{}", path);
-        }
-        // Bare path → absolute with local peer
+        // ⛔ **Classification is syntactic: a path is absolute iff it begins
+        // with `/`** (arch `ROUTING-2026-11-09-a` §2.7, backlog X-13; cut D
+        // D-5). A "legacy qualified path without leading /" arm read
+        // `{X}/a` as `/{X}/a` whenever `X` was peer-id-shaped — a segment
+        // decoded to decide, which core §1.4's *Peer-relative paths* clause
+        // invited and the ruling deletes. `canonicalize` never guessed, so the
+        // capability saw one address and dispatch another.
         format!("/{}/{}", local_peer_id, path)
     }
 
     /// Strip peer_id prefix from a qualified path.
     /// Returns the bare path portion.
     ///
-    /// Handles both absolute (`/peer_id/rest` → `rest`) and legacy
-    /// (`peer_id/rest` → `rest`) formats.
+    /// Absolute only (`/peer_id/rest` → `rest`): a path without a leading `/`
+    /// is peer-relative whatever its first segment (cut D D-5), and is
+    /// returned as-is.
     pub fn strip_peer_prefix(path: &str) -> &str {
-        // Strip leading / for absolute paths
-        let p = path.strip_prefix('/').unwrap_or(path);
+        let Some(p) = path.strip_prefix('/') else {
+            return path;
+        };
         if let Some(slash) = p.find('/') {
             if Self::is_peer_id(&p[..slash]) {
                 return &p[slash + 1..];
@@ -1277,12 +1277,18 @@ mod tests {
     }
 
     #[test]
-    fn test_qualify_path_legacy_qualified() {
-        // Legacy format without leading / — defense-in-depth upgrades it
-        let pid = entity_crypto::Keypair::from_seed([42u8; 32]).peer_id();
-        let legacy = format!("{}/system/tree", pid);
-        let result = EntityUri::qualify_path(&legacy, pid.as_str());
-        assert_eq!(result, format!("/{}/system/tree", pid));
+    fn test_qualify_path_a_peer_id_first_segment_is_still_relative() {
+        // ⛔ Cut D D-5 (arch `ROUTING-2026-11-09-a` §2.7): a path is absolute
+        // iff it begins with `/`. This row asserted the guess it now refuses —
+        // `{X}/system/tree` upgraded to `/{X}/system/tree` when X looked like
+        // a peer id — and canonicalize (the capability's reader) never agreed.
+        let local = entity_crypto::Keypair::from_seed([42u8; 32]).peer_id();
+        let x = entity_crypto::Keypair::from_seed([43u8; 32]).peer_id();
+        let rel = format!("{}/system/tree", x);
+        assert_eq!(
+            EntityUri::qualify_path(&rel, local.as_str()),
+            format!("/{}/{}/system/tree", local, x)
+        );
     }
 
     #[test]
@@ -1295,9 +1301,14 @@ mod tests {
 
     #[test]
     fn test_qualify_path_bare_peer_id_only() {
-        let pid = entity_crypto::Keypair::from_seed([42u8; 32]).peer_id();
-        let result = EntityUri::qualify_path(pid.as_str(), pid.as_str());
-        assert_eq!(result, format!("/{}", pid), "bare peer_id becomes absolute");
+        let local = entity_crypto::Keypair::from_seed([42u8; 32]).peer_id();
+        let x = entity_crypto::Keypair::from_seed([43u8; 32]).peer_id();
+        let result = EntityUri::qualify_path(x.as_str(), local.as_str());
+        assert_eq!(
+            result,
+            format!("/{}/{}", local, x),
+            "a bare peer-id-shaped segment is peer-relative (cut D D-5)"
+        );
     }
 
     /// §5.2 `extract_peer` — the `target_peer` the `peers` dimension tests.
@@ -1448,10 +1459,13 @@ mod tests {
     }
 
     #[test]
-    fn test_strip_peer_prefix_legacy_qualified() {
+    fn test_strip_peer_prefix_leaves_a_relative_path_whole() {
+        // Cut D D-5: without a leading `/` there is no peer prefix to strip.
         let pid = entity_crypto::Keypair::from_seed([42u8; 32]).peer_id();
-        let legacy = format!("{}/system/tree", pid);
-        assert_eq!(EntityUri::strip_peer_prefix(&legacy), "system/tree");
+        let rel = format!("{}/system/tree", pid);
+        assert_eq!(EntityUri::strip_peer_prefix(&rel), rel);
+        let abs = format!("/{}/system/tree", pid);
+        assert_eq!(EntityUri::strip_peer_prefix(&abs), "system/tree");
     }
 
     #[test]

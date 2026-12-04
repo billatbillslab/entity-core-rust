@@ -16,7 +16,7 @@ use crate::kinds::{
 };
 use crate::lifecycle::{self, LifecycleRefusal};
 use crate::paths::{path_contact_quorum_publish, PATH_PEER_CONFIG};
-use crate::validation::{identity_confers_function, identity_verify_cert, read_function};
+use crate::validation::{identity_confers_function, identity_verify_cert};
 
 impl IdentityHandler {
     pub(crate) async fn handle_process_attestation(
@@ -106,9 +106,9 @@ impl IdentityHandler {
     /// ⛔ **§6.3 phase 1 — ONE statement of it, for every road**: a local
     /// create ([`Self::local_create_refused`]), an invoked
     /// `process_attestation`, and a sync arrival ([`crate::arrival`]).
-    /// `identity_verify_cert`, then whether THIS reader applies it (item 55;
-    /// §9.4), then §9.2's confinement. The refusal is the wire answer; nothing
-    /// is written.
+    /// `identity_verify_cert` (whose step 4a is §9.2's confinement), then
+    /// whether THIS reader applies it (item 55; §9.4). The refusal is the wire
+    /// answer; nothing is written.
     pub(crate) fn judge_bound(
         &self,
         attestation_hash: &Hash,
@@ -126,13 +126,10 @@ impl IdentityHandler {
         // quorum** (item 55; §9.4 for a contact's recovery, items 46, 49, 50,
         // 58). Q′'s retirement of the victim's controller cert verified over
         // Q′'s own set, and the arm below revoked the victim's cap.
-        if let Err(r) = lifecycle::lifecycle_applies(attestation_hash, att, actx) {
-            return Err(lifecycle_refusal(&r));
-        }
-        // ⛔ **§9.2: a public statement no controller that is not the handle
-        // signs** (repair set §7.1; `crate::confinement`).
-        crate::confinement::confinement_applies(attestation_hash, att, actx)
-            .map_err(|r| lifecycle_refusal(&r))
+        // ⛔ **§9.2 is no longer judged here: it is step 4a of the verdict**
+        // (repair set §7.7, cut E E-1), so a link gets it too. Judged here, a
+        // confined statement was refused on its own and accepted as a link.
+        lifecycle::lifecycle_applies(attestation_hash, att, actx).map_err(|r| lifecycle_refusal(&r))
     }
 
     /// Phase 2b's ONE side effect another statement's verdict reads: a
@@ -169,67 +166,194 @@ impl IdentityHandler {
         // failure-observation event for each handler error (v2 scope:
         // failure-only emission — no informational success events).
         match kind {
-            KIND_IDENTITY_CERT => {
-                // ⛔ **Only a controller of THIS agent's quorum gets this
-                // agent's cap** (§5's `resolve_controller_for_grants`:
-                // *"trusted_quorum = peer_config.trusts_quorum; return the cert
-                // that terminates at the quorum"*). Phase 1 verifies a cert over
+            KIND_IDENTITY_CERT
+            | KIND_IDENTITY_ROTATION_RECOVERY
+            | KIND_IDENTITY_ROTATION_HANDOFF => {
+                // ⛔ **Only a holder under THIS agent's quorum gets this
+                // agent's cap** (§5's `resolve_controller_for_grants`;
+                // repair set §7.11 rule 1, §7.12). Phase 1 verifies a cert over
                 // its OWN quorum, so Q′'s controller cert verified here and was
                 // minted this agent's peer→controller cap — item 55's door on
-                // the grant side, and the arrival road would have opened it to
-                // every sync.
-                if read_function(att) == Some("controller")
-                    && lifecycle::agent_anchor(actx) == Some(att.attesting)
-                {
-                    let handler_id = "maybe_issue_local_controller_cap";
-                    // ⛔ **Repair set §7.6 rule 3: this mint reads the record, so
-                    // it checks the record's link.** A `peer_config` a caller
-                    // wrote outlives the caller's authority; minting from it as
-                    // the peer's own act after that authority ended is the road
-                    // py named. A dead record still matches and mints nothing.
-                    if let Some(pc) = self.read_peer_config() {
-                        if !self.peer_config_live(&pc) {
-                            self.emit_controller_event(
-                                "failure_observation",
-                                handler_id,
-                                attestation_hash,
-                                kind,
-                                "peer_config_not_live",
-                                "peer_config's minted_under is revoked or unresolvable, or its \
-                                 expires_at has passed: it mints nothing (IDENTITY repair set \
-                                 §7.6 rule 3)",
-                            );
-                        } else if let Err(e) = self.issue_peer_to_controller_cap(
-                            &att.attested,
-                            &pc.controller_grants,
-                            author,
-                            pc.expires_at,
-                        ) {
-                            self.emit_controller_event(
-                                "failure_observation",
-                                handler_id,
-                                attestation_hash,
-                                kind,
-                                "cap_issuance_failed",
-                                &e,
-                            );
+                // the grant side. A contact's handoff is on no road of ours,
+                // so it mints nothing and marks nothing.
+                let Some(anchor) = lifecycle::agent_anchor(actx) else {
+                    return;
+                };
+                if !identity_confers_function(att, "controller", actx) {
+                    return;
+                }
+                let holders = crate::holders::controller_holders(&anchor, actx);
+                match kind {
+                    // ⛔ **A recovery ends the key it supersedes, and every key
+                    // handed off from it** (§7.11 rule 2 amended): it is the
+                    // claim that the old key is compromised. It only moved the
+                    // handle cache, and K_C kept its cap.
+                    KIND_IDENTITY_ROTATION_RECOVERY if att.attesting == anchor => {
+                        if let Ok(Some(target)) = lifecycle::lifecycle_target(att, actx) {
+                            self.end_holders_of(&target, &anchor, &holders, actx);
                         }
+                    }
+                    // ⛔ **A handoff moves the function** (§7.12 rule 3): its
+                    // `attesting` key stops holding unless it holds
+                    // `controller` by another holder statement here. Counted
+                    // on our road, or it is not ours to judge.
+                    KIND_IDENTITY_ROTATION_HANDOFF => {
+                        if holders.is_counted(attestation_hash) && !holders.holds(&att.attesting) {
+                            self.revoke_peer_to_controller_cap(&att.attesting);
+                        }
+                    }
+                    _ => {}
+                }
+                // ⛔ **The mint set is the holders, on every road** (§7.11 rule
+                // 1 amended, §7.12): this statement is a head of the anchor's
+                // roads. This minted for `attesting == anchor` only, so neither
+                // a recovered key (cut F) nor a handed-off key (cut G) got the
+                // cap the statement exists to move.
+                if holders.head(attestation_hash).is_none() {
+                    return;
+                }
+                let handler_id = "maybe_issue_local_controller_cap";
+                // ⛔ **Repair set §7.6 rule 3: this mint reads the record, so
+                // it checks the record's link.** A `peer_config` a caller
+                // wrote outlives the caller's authority; minting from it as
+                // the peer's own act after that authority ended is the road
+                // py named. A dead record still matches and mints nothing.
+                if let Some(pc) = self.read_peer_config() {
+                    if !self.peer_config_live(&pc) {
+                        self.emit_controller_event(
+                            "failure_observation",
+                            handler_id,
+                            attestation_hash,
+                            kind,
+                            "peer_config_not_live",
+                            "peer_config's minted_under is revoked or unresolvable, or its \
+                             expires_at has passed: it mints nothing (IDENTITY repair set \
+                             §7.6 rule 3)",
+                        );
+                    } else if let Err(e) = self.issue_peer_to_controller_cap(
+                        &att.attested,
+                        &pc.controller_grants,
+                        author,
+                        // §7.10 amended: no later than the road, nor the record.
+                        holders.cap_expiry(&att.attested, pc.expires_at),
+                        pc.minted_under,
+                    ) {
+                        self.emit_controller_event(
+                            "failure_observation",
+                            handler_id,
+                            attestation_hash,
+                            kind,
+                            "cap_issuance_failed",
+                            &e,
+                        );
                     }
                 }
             }
             KIND_IDENTITY_RETIREMENT => {
                 // `revoke_local_caps_for_attested`: phase 1 found the target
                 // (item 55: an absent one is `404`), and judged the
-                // retirement by this reader's anchor for it.
-                if let Ok(Some((_, target))) = lifecycle::lifecycle_target(att, actx) {
-                    if identity_confers_function(&target, "controller", actx) {
-                        self.revoke_peer_to_controller_cap(&target.attested);
-                    }
+                // retirement by this reader's anchor for it. ⛔ **The cap
+                // cascade is the anchor's alone** (§7.11 amended): a contact's
+                // retirement ends no capability here.
+                let Some(anchor) = lifecycle::agent_anchor(actx) else {
+                    return;
+                };
+                if att.attesting != anchor {
+                    return;
+                }
+                if let Ok(Some(target)) = lifecycle::lifecycle_target(att, actx) {
+                    let holders = crate::holders::controller_holders(&anchor, actx);
+                    self.end_holders_of(&target, &anchor, &holders, actx);
                 }
             }
-            // KIND_IDENTITY_ROTATION_{HANDOFF,RECOVERY}: `update_handle_cache_to`
-            // (item 54) is `follow_handle_if_rotation`.
+            // §6.3's `(revocation, *)` row (repair set §7.14 item 3).
+            entity_attestation::KIND_REVOCATION => self.end_caps_on_revoked_roads(actx),
             _ => {}
+        }
+    }
+
+    /// ⛔ **`(revocation, *) → revoke_local_caps_for_attested`, on every road,
+    /// only for a revocation that COUNTS** (repair set §7.14 item 3, §7.11 rule
+    /// 2's reach). Read from the outcome, not from one arriving revocation: the
+    /// cap stops being presentable no later than the fixed point of the write
+    /// at which a revocation of its road first counts — its own arrival, or a
+    /// later quorum update that lets it verify. So every cap this peer granted
+    /// is asked: its key no longer holds `controller` under the anchor, and a
+    /// statement naming it lies on a road rooted at the anchor that carries a
+    /// counting revocation (§3.6 step 3, or the issuer's own). A key that still
+    /// holds is spared; a revocation that does not count marks nothing, since
+    /// a marker is never undone. ⛔ **The cascade ran only inside
+    /// `revoke_attestation`**, so the quorum's revocation of the controller
+    /// cert, made at another of its agents, ended the cert and left the cap
+    /// presentable (`identity_r82_a_revocation_arriving_by_sync_*`).
+    pub(crate) fn end_caps_on_revoked_roads(&self, actx: &crate::validation::IdentityCtx) {
+        let Some(anchor) = lifecycle::agent_anchor(actx) else {
+            return;
+        };
+        let holders = crate::holders::controller_holders(&anchor, actx);
+        let mut keys: Vec<Hash> = Vec::new();
+        for g in self.granted_controller_caps() {
+            if let Some(k) = self.granted_cap_grantee(&g) {
+                if !keys.contains(&k) && !holders.holds(&k) {
+                    keys.push(k);
+                }
+            }
+        }
+        let attx = actx.attestation_ctx();
+        for key in keys {
+            let named = entity_attestation::find_attestations_targeting(
+                &key,
+                |a| {
+                    matches!(
+                        a.kind(),
+                        Some(
+                            KIND_IDENTITY_CERT
+                                | crate::kinds::KIND_IDENTITY_ROTATION_RECOVERY
+                                | crate::kinds::KIND_IDENTITY_ROTATION_HANDOFF
+                        )
+                    ) && identity_confers_function(a, "controller", actx)
+                },
+                &attx,
+            );
+            let revoked = named.iter().any(|s| {
+                crate::holders::road_of(s, actx).is_some_and(|road| {
+                    road.last().map(|(_, r)| r.attesting) == Some(anchor)
+                        && road.iter().any(|x| revocation_counts_on(x, actx))
+                })
+            });
+            if revoked {
+                self.revoke_peer_to_controller_cap(&key);
+            }
+        }
+    }
+
+    /// ⛔ **An ending reaches every holder it ends** (repair set §7.11 rule 2
+    /// amended; §3.6 `identity_is_ended`): a recovery, retirement or
+    /// revocation of `target` marks the caps of `target`'s key and of every
+    /// key a handoff descending from it names — **except a key that still
+    /// holds `controller` by another holder statement under the anchor**
+    /// (`holders`, read after the ending), since the cap is per key. Runs only
+    /// where `target`'s road is rooted at the anchor: a contact's quorum must
+    /// not end a cap this peer granted, wherever two identities share a key.
+    /// Each of the three marked `target.attested` alone, so a key handed off
+    /// from the ended cert kept its cap.
+    pub(crate) fn end_holders_of(
+        &self,
+        target: &(Hash, AttestationData),
+        anchor: &Hash,
+        holders: &crate::holders::Roads,
+        actx: &crate::validation::IdentityCtx,
+    ) {
+        if !identity_confers_function(&target.1, "controller", actx) {
+            return;
+        }
+        if crate::holders::road_root(target, actx).map(|(_, r)| r.attesting) != Some(*anchor) {
+            return;
+        }
+        for key in crate::holders::descendant_keys(target, actx) {
+            if !holders.holds(&key) {
+                self.revoke_peer_to_controller_cap(&key);
+            }
         }
     }
 
@@ -374,3 +498,24 @@ pub(crate) const CODE_ATTESTATION_NOT_VERIFIED: &str = "attestation_not_verified
 
 /// IDENTITY §6's `404` row for an absent attestation (item 47).
 const CODE_ATTESTATION_NOT_FOUND: &str = "attestation_not_found";
+
+/// Some revocation of `x` counts (§3.6 step 3): verified as its party's
+/// statement and live, by `x`'s own issuer or an authorized revoker.
+fn revocation_counts_on(
+    x: &(Hash, AttestationData),
+    actx: &crate::validation::IdentityCtx,
+) -> bool {
+    entity_attestation::find_revocations_for(&x.0, &actx.attestation_ctx())
+        .iter()
+        .any(|(rh, r)| {
+            (r.attesting == x.1.attesting
+                || crate::validation::identity_is_authorized_revoker(
+                    &r.attesting,
+                    &x.0,
+                    &x.1,
+                    actx,
+                ))
+                && crate::validation::identity_statement_verified(rh, r, actx)
+                && crate::validation::identity_is_live(rh, r, actx)
+        })
+}

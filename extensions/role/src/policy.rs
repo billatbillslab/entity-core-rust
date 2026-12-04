@@ -119,6 +119,12 @@ fn read_role_def_grants(
     Some(role.grants)
 }
 
+/// ⚠ **Not ROLE §4.7's recognition where the peer hosts IDENTITY** — that is
+/// `identity_verify_cert`, handed in as an [`AgentRecognizer`]. This walk
+/// matches only a controller `identity-cert` naming the signer, so it misses a
+/// handoff's, a recovery's and a sub-controller's keys; it stands in only for
+/// a peer with ROLE and no IDENTITY, where no handoff can be judged at all.
+///
 /// `recognize_identity_cert` per HANDOFF §5: walk the connecting peer's
 /// agent identity-cert chain to a controller cert anchored at
 /// `trusted_quorum`. Returns `true` iff a live chain exists within
@@ -227,7 +233,26 @@ pub struct PolicyResolverDeps {
 pub fn build_policy_resolver(
     deps: PolicyResolverDeps,
 ) -> Arc<dyn Fn(&entity_crypto::PeerId, &Hash) -> Option<Vec<GrantEntry>> + Send + Sync> {
-    Arc::new(move |_peer_id, identity_hash| resolve_grants(&deps, identity_hash))
+    build_policy_resolver_with(deps, None)
+}
+
+/// ⛔ **ROLE §4.7 recognition IS IDENTITY's `identity_verify_cert`** (IDENTITY
+/// repair set §7.14 item 5, §7.15 rule 3): `(connecting peer, trusts_quorum)
+/// → recognized`. ROLE may not depend on IDENTITY, so a peer that hosts
+/// IDENTITY hands its verifier in here (`IdentityHandler::recognizes_agent`).
+pub type AgentRecognizer = Arc<dyn Fn(&Hash, &Hash) -> bool + Send + Sync>;
+
+/// [`build_policy_resolver`], recognizing through `recognizer` — IDENTITY's
+/// verifier where the peer hosts it. With `None`, [`recognize_identity_cert`]
+/// stands in, for a peer that hosts ROLE without IDENTITY.
+#[allow(clippy::type_complexity)]
+pub fn build_policy_resolver_with(
+    deps: PolicyResolverDeps,
+    recognizer: Option<AgentRecognizer>,
+) -> Arc<dyn Fn(&entity_crypto::PeerId, &Hash) -> Option<Vec<GrantEntry>> + Send + Sync> {
+    Arc::new(move |_peer_id, identity_hash| {
+        resolve_grants_with(&deps, identity_hash, recognizer.as_ref())
+    })
 }
 
 /// Pure dispatch entry point — separated for unit testing without
@@ -235,6 +260,15 @@ pub fn build_policy_resolver(
 pub fn resolve_grants(
     deps: &PolicyResolverDeps,
     connecting_peer_hash: &Hash,
+) -> Option<Vec<GrantEntry>> {
+    resolve_grants_with(deps, connecting_peer_hash, None)
+}
+
+/// [`resolve_grants`], recognizing through `recognizer` when given.
+pub fn resolve_grants_with(
+    deps: &PolicyResolverDeps,
+    connecting_peer_hash: &Hash,
+    recognizer: Option<&AgentRecognizer>,
 ) -> Option<Vec<GrantEntry>> {
     let policy = read_policy(
         &deps.content_store,
@@ -298,15 +332,18 @@ pub fn resolve_grants(
                 &deps.location_index,
                 &deps.local_peer_id,
             ) {
-                Some(trusted_quorum) => recognize_identity_cert(
-                    &deps.attestation_index,
-                    &deps.content_store,
-                    &deps.location_index,
-                    connecting_peer_hash,
-                    &trusted_quorum,
-                    DEFAULT_MAX_CHAIN_DEPTH,
-                    None,
-                ),
+                Some(trusted_quorum) => match recognizer {
+                    Some(r) => r(connecting_peer_hash, &trusted_quorum),
+                    None => recognize_identity_cert(
+                        &deps.attestation_index,
+                        &deps.content_store,
+                        &deps.location_index,
+                        connecting_peer_hash,
+                        &trusted_quorum,
+                        DEFAULT_MAX_CHAIN_DEPTH,
+                        None,
+                    ),
+                },
                 None => false,
             };
             if recognized {

@@ -325,7 +325,7 @@ impl RoleHandler {
         ) {
             return Ok(error(
                 STATUS_FORBIDDEN,
-                "assigner_authority_insufficient",
+                "scope_exceeds_authority",
                 &format!(
                     "RL2: caller capability does not cover role-derived grants for {}",
                     role_name
@@ -924,7 +924,7 @@ impl RoleHandler {
         ) {
             return Ok(error(
                 STATUS_FORBIDDEN,
-                "assigner_authority_insufficient",
+                "scope_exceeds_authority",
                 &format!(
                     "RL2: caller capability does not cover the proposed grant set for {}",
                     role_name

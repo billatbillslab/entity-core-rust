@@ -129,6 +129,40 @@ impl IdentityHandler {
         format!("/{}/{}", self.local_peer_id, bare)
     }
 
+    /// ⛔ **ROLE §4.7's recognition, which IS `identity_verify_cert`** (repair
+    /// set §7.14 item 5, §7.15 rule 3): `peer` is recognized when an agent
+    /// cert naming it verifies by **a** chain whose quorum link is
+    /// `trusts_quorum`, or the quorum of a live contacts entry this reader
+    /// holds for that link's handle. ROLE wrote its own walk, matching a
+    /// controller `identity-cert` whose `attested` is the signer, so a
+    /// handed-off key's, a recovered key's and a sub-controller's agents were
+    /// recognized nowhere (`role_recognition_follows_a_handoff_*`). ROLE may
+    /// not depend on IDENTITY (the crate DAG), so the peer hands it this.
+    pub fn recognizes_agent(&self, peer: &Hash, trusts_quorum: &Hash) -> bool {
+        let kept_only = HashMap::new();
+        let ctx = self.ctx(&kept_only);
+        let recognizes = |link: &AttestationData| {
+            link.attesting == *trusts_quorum
+                || crate::lifecycle::contacts_entry(&link.attested, &ctx).is_some_and(|e| {
+                    !crate::lifecycle::entry_dead(&e, &ctx)
+                        && crate::lifecycle::cached_publish(&e, &ctx)
+                            .is_some_and(|p| p.attesting == link.attesting)
+                })
+        };
+        entity_attestation::find_attestations_targeting(
+            peer,
+            |a| {
+                a.kind() == Some(crate::kinds::KIND_IDENTITY_CERT)
+                    && read_function(a) == Some("agent")
+            },
+            &ctx.attestation_ctx(),
+        )
+        .iter()
+        .any(|(h, a)| {
+            crate::validation::identity_verify_cert_recognized_by(h, a, &recognizes, &ctx).is_ok()
+        })
+    }
+
     /// The single concrete `EXECUTE.resource` target this handler acts on
     /// (§3.3 + §5.2's subject rule, 0.8.2.20).
     ///
@@ -231,6 +265,30 @@ impl IdentityHandler {
         let kept_only = HashMap::new();
         let actx = self.ctx(&kept_only);
         self.judge_bound(hash, att, &actx).err()
+    }
+
+    /// ⛔ **A local create runs §6.3's phase 2 too** (IDENTITY §6: *"local
+    /// create_attestation, local supersede_attestation"* are roads
+    /// `process_attestation` converges; go `-09-k` §4, G-R09k-2). Phase 1
+    /// only, and the arrival pass runs on a merge alone, so a controller cert
+    /// of the anchor created or superseded HERE minted no cap until the next
+    /// `configure` — under §7.10 a lockout: the renewal left the controller
+    /// holding a cap that ends at the first cert's expiry. Refused → the
+    /// refusal; accepted → the handle move and the cap effects.
+    pub(crate) fn local_create_processed(
+        &self,
+        hash: &Hash,
+        att: &AttestationData,
+        author: Option<Hash>,
+    ) -> Option<HandlerResult> {
+        let kept_only = HashMap::new();
+        let actx = self.ctx(&kept_only);
+        if let Err(r) = self.judge_bound(hash, att, &actx) {
+            return Some(r);
+        }
+        self.follow_handle_if_rotation(hash, att, &actx);
+        self.apply_cap_effects(hash, att, &actx, author);
+        None
     }
 
     /// Same derivation, for the three identity ops whose `resource` is
@@ -449,64 +507,48 @@ impl IdentityHandler {
 // PI-13 cap-revocation helper (used by revoke_attestation + retirement processing).
 impl IdentityHandler {
     /// PI-13 (PROPOSAL-IDENTITY-COMPOSITION-CLEANUP §PI-13, Rev 3):
-    /// cascade-by-default cap cleanup on controller revocation. Walks
-    /// `system/capability/grants/identity/peer-to-controller/*` and
-    /// **writes a revocation marker** for any cap whose `grantee` matches the
-    /// revoked controller's `attested` (S-7), unbinding the index entry
-    /// alongside. The granter's self-signature stays bound.
+    /// cascade-by-default cap cleanup on controller revocation — **writes a
+    /// revocation marker** (S-7) for every controller cap whose `grantee` is
+    /// the revoked controller's `attested`.
+    ///
+    /// ⛔ **Every cap this peer GRANTED, through rule 1's index, not only the
+    /// one a slot binds** (repair set §7.9 rule 2, cut E E-2). This walked
+    /// `peer-to-controller/*`, so two configures that each minted for C left
+    /// K1 unbound and unmarked, and revoking C's cert marked K1′ only
+    /// (`r79_revoking_the_controller_marks_every_cap_it_was_granted`). The
+    /// slots are still walked, for a cap bound there and never indexed, and a
+    /// slot whose cap is marked is unbound. The markers written here can end
+    /// a record minted under one of these caps, so §7.6 item 4's cascade runs
+    /// after.
     ///
     /// Convergence framing: this is the local-peer ideal-state cleanup.
-    /// Other peers cascade when the revocation arrives via sync. Cap
-    /// chains issued by stale peers in the convergence window remain
-    /// validatable until propagation; consistent with V7's "caps are
-    /// revoked at the cap layer" model.
+    /// Other peers cascade when the revocation arrives via sync.
     pub(crate) fn revoke_peer_to_controller_cap(&self, controller_attested: &Hash) {
+        for g in self.granted_controller_caps() {
+            if self.granted_cap_grantee(&g) == Some(*controller_attested) {
+                self.retire_granted_cap(&g);
+            }
+        }
         let prefix = self.qualify("system/capability/grants/identity/peer-to-controller/");
-        let entries = self.location_index.list(&prefix);
-        for entry in entries {
-            // Read cap entity; check grantee.
-            let cap_entity = match self.content_store.get(&entry.hash) {
-                Some(e) => e,
-                None => continue,
-            };
-            // Decode the cap token; if grantee matches the revoked
-            // controller's attested identity, unbind cap + signature.
-            let token = match entity_capability::CapabilityToken::from_entity(&cap_entity) {
-                Ok(t) => t,
-                Err(_) => continue,
+        for entry in self.location_index.list(&prefix) {
+            let Some(token) = self
+                .content_store
+                .get(&entry.hash)
+                .and_then(|e| entity_capability::CapabilityToken::from_entity(&e).ok())
+            else {
+                continue;
             };
             if token.grantee != *controller_attested {
                 continue;
             }
-            // ⛔ **S-7: the cascade writes a MARKER `[MUST]`.** It is named in
-            // S-7's list beside `revoke` and ROLE's unassign/exclude. Before
-            // this it revoked **only by unbinding the cap's path**, which the
-            // *old* `is_revoked` honoured through the path-binding rule S-7
-            // deletes — so landing the chain walk without this would have made
-            // the controller cascade a silent no-op (`entity-core-go` `-06-g`
-            // §2.1 found the same four paths at its own seat).
-            let expires_at =
-                entity_handler::earliest_chain_expiry(&entry.hash, self.content_store.as_ref());
-            entity_handler::write_revocation_marker(
-                &self.local_peer_id,
-                &entry.hash,
-                // **This peer is the revoker** (rev 8 R-h): the cascade is this
-                // peer's own decision, so `revoked_by` names it rather than
-                // being omitted.
-                self.identity_hash,
-                expires_at,
-                web_time::SystemTime::now()
-                    .duration_since(web_time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64,
-                self.content_store.as_ref(),
-                self.location_index.as_ref(),
-            );
+            // ⛔ **S-7: the cascade writes a MARKER `[MUST]`.** Unbinding the
+            // path alone revokes nothing (`entity-core-go` `-06-g` §2.1).
+            self.mark_controller_cap(&entry.hash);
             self.location_index.remove(&entry.path);
-            // ⚠ **The signature is NOT unbound.** S-10: *a verified binding is
-            // never displaced*; S-7's `unregister` ruling: *a signature is not
-            // authority (markers are), and an orphaned signature is harmless*.
+            // ⚠ **The signature is NOT unbound** (S-7's `unregister` ruling:
+            // a signature is not authority, and an orphaned one is harmless).
         }
+        self.cascade_peer_config_link();
     }
 }
 
@@ -602,6 +644,7 @@ impl IdentityHandler {
         grants: &[GrantEntry],
         author: Option<Hash>,
         expires_at: Option<u64>,
+        link: Option<Hash>,
     ) -> Result<Hash, String> {
         let now_ms = web_time::SystemTime::now()
             .duration_since(web_time::UNIX_EPOCH)
@@ -618,7 +661,7 @@ impl IdentityHandler {
         // built below rather than here.
         let grants = grants.to_vec();
         let _ = &author;
-        let cap_token = CapabilityToken {
+        let mut cap_token = CapabilityToken {
             minted_under: None,
             grants,
             granter: Granter::Single(self.identity_hash),
@@ -629,7 +672,26 @@ impl IdentityHandler {
             not_before: None,
             delegation_caveats: None,
         };
-        let cap_entity = cap_token.to_entity().map_err(|e| e.to_string())?;
+        // ⛔ **A cap this peer binds carries no marker, and one cap belongs to
+        // one link** (repair set §7.9 rule 4; go `-09-g` §3). `created_at` is
+        // the mint time in ms, so a same-terms mint inside one millisecond
+        // reproduces bytes: a cap this peer MARKED (the re-mint lockout, live
+        // here) or one indexed under ANOTHER link (one cap under two records,
+        // so revoking either ends both — 26 of 40 back-to-back pairs here).
+        // Either takes a later `created_at`. The same link's own cap is
+        // reused: those bytes ARE that grant.
+        let granted = self.granted_controller_caps();
+        let cap_entity = loop {
+            let e = cap_token.to_entity().map_err(|e| e.to_string())?;
+            let taken = self.cap_marked(&e.content_hash)
+                || granted
+                    .iter()
+                    .any(|g| g.cap == e.content_hash && g.link != link);
+            if !taken {
+                break e;
+            }
+            cap_token.created_at += 1;
+        };
         let cap_hash = self
             .content_store
             .put(cap_entity.clone())
@@ -687,6 +749,10 @@ impl IdentityHandler {
                 r.message()
             )
         })?;
+        // Rule 1 names the cap BEFORE the slot binds it: a cap reachable at
+        // its slot and absent from the index is one no cascade can find.
+        self.location_index
+            .set(&self.granted_cap_path(link.as_ref(), &cap_hash), cap_hash);
         self.location_index.set(&cap_path, cap_hash);
         Ok(cap_hash)
     }

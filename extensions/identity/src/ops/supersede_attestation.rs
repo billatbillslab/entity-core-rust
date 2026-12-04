@@ -182,8 +182,9 @@ impl IdentityHandler {
             Ok(h) => h,
             Err(e) => return Ok(error(STATUS_BAD_REQUEST, "invalid_request", &e.to_string())),
         };
-        // §6.3 phase 1 on a local create (companion DRAFT 15 item 52).
-        if let Some(refused) = self.local_create_refused(&hash, &att) {
+        // §6.3 phase 1 on a local create (companion DRAFT 15 item 52), then
+        // phase 2 (go `-09-k` §4).
+        if let Some(refused) = self.local_create_processed(&hash, &att, ctx.author) {
             return Ok(refused);
         }
         Ok(supersede_attestation_result(hash, Some(&path)))

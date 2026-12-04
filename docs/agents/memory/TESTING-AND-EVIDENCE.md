@@ -28,6 +28,7 @@ lives here). Each is a gate that **passed** while the defect it exists for was l
 | a bare `(status, code)` **match-arm tuple**, and a local `refused(status, code, …)` | `keep`'s two new codes, and a pre-existing `500 ingest_io_error` defined nowhere — `status_code_vocabulary.rs`'s seventh carrier, 2026-10-29 |
 | a `CODE_*` constant **defined in more than one crate**, resolved tree-wide **by name, first match** | QUORUM's own `CODE_INVALID_REQUEST` respelled `"invalid_quorum"` and every gate stayed green, reading relay's `"invalid_request"` instead. Found only by mutating the new per-crate slot gate (companion DRAFT 14 item 47, 2026-11-04); a file's own constant now wins in `codes_at_sites` |
 | a **build lane** that names the crates it compiles, and a crate whose cross-target half no lane named | `entity-local-files`' vocabulary became wasm32-portable (K-12, 2026-11-05) and `make wasm` never built it: a native import planted in `types.rs` left the old lane green. The lane now names the crate; mutation-checked both ways |
+| a sibling's wire row that drives only a **literal** `deliver_to` | CONTINUATION §3.6a's pattern (`*` in path or operation) live at our seat while go's `deliver_token_names_one_handler_path_operation` PASSED on our parent; the pattern arms are in-process at go, so no wire row measured it at any seat (2026-11-09, G-09a-1; asked of go) |
 
 ⚠ **A widening can silently narrow.** Bounding `rsplit("::")` to the whole remainder rather than
 to the token took **twelve** frozen codes out of the scan in one run — the edit read as a
@@ -1194,6 +1195,14 @@ The honest sequence, and all four steps are load-bearing:
 
 **Provenance.** post-`0.8.3.29` D-16 build, 2026-10-19; first shape at `0.8.3.29`.
 
+⛔ **Undo a mutation with the INVERSE EDIT, never `git checkout -- <file>`** (2026-11-10, twice in
+one session). Step 4's restore by checkout resets the file to HEAD, and **the fix under test is
+unstaged work in that same file** — the first restore deleted 235 lines of new rows, the second the
+fix in `supersede_attestation.rs`, both silently, and the gate would then have run against a tree
+missing them. **Do:** `git add` the fix and its rows **before** mutating (a checkout then restores
+the index, not HEAD), and after restoring grep that the fix's text is back (`grep -c`) before the
+next run.
+
 **Hit again 2026-11-04 (companion DRAFT 15/16), twice in one session, and the remedy splits.**
 Two of twenty planted defects left their row green, and both times a SECOND enforcement point
 answered:
@@ -1414,6 +1423,25 @@ binding) and `extensions/identity`'s `an_arrival_that_does_not_verify_is_unbound
 `item54_on_arrival_a_publish_seeds_before_a_recovery_in_the_same_merge_is_judged`,
 `item55_on_arrival_a_retirement_by_another_quorum_is_unbound_and_revokes_no_cap`, each
 mutation-verified. go's `identity_d17_two_peer_*` rows are the wire measurement.
+
+**The first shape, relocated from `AGENTS.md` (2026-11-10).** Member types was wired into the
+post-establishment dispatcher, and `authenticate` — the frame every session begins with — was never
+typed (D-1, found by go). No row of ours could have caught it: a harness holding a
+`RemoteConnection` drives an established session by construction. §4.7 step 1a is a **second call
+site**, in `handle_connection`.
+
+**The third shape, 2026-11-10 (cut F, go `-09-k` §4, G-R09k-2) — and this entry's own *Do* named
+it.** After the merge road was built, phase 2 ran on two roads (invoked, merge) and still not on the
+third: `create_attestation` / `supersede_attestation` ran phase 1 (`local_create_refused`) and
+returned. IDENTITY §6 names *"local create_attestation, local supersede_attestation"* among the
+roads. Harmless until §7.10 bounded a cap by its cert: then a renewal created here left the
+controller holding a cap that ends at the first cert's expiry, a lockout. go found it in its own
+tree and read it in ours; **the list above said "a local create" and we built two of three roads
+anyway** — a written rule with no row per road is not enforced. **Enforcement:**
+`r710_a_renewal_created_here_mints_the_new_cap` — with only the local-supersede call reverted it is
+the one row that FAILs. ⚠ `revoke_attestation` still runs its §6.4 cascade inline rather than
+through `local_create_processed`; equivalent today (a revocation has no `apply_cap_effects` arm),
+and a second statement of the effect if that changes.
 
 ## A pass that judges each statement ONCE, in bind order, lets one statement's side effect go stale under another's verdict
 

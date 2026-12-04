@@ -2368,6 +2368,9 @@ impl PeerBuilder {
         #[cfg(not(feature = "identity"))]
         let attestation_store: Arc<dyn AttestationStore> = Arc::new(NoopAttestationStore);
 
+        // Kept for ROLE §4.7's recognition, which is IDENTITY's verifier.
+        #[cfg(feature = "identity")]
+        let identity_for_role: Arc<entity_identity::IdentityHandler>;
         #[cfg(feature = "identity")]
         {
             let identity_handler = Arc::new(
@@ -2389,6 +2392,12 @@ impl PeerBuilder {
             // IDENTITY §6.3 on the sync road: one arrival pass after each
             // committed merge (companion DRAFT 15 item 54, DRAFT 17 item 59).
             emit_dispatcher.register_post_merge_hook(identity_handler.clone());
+            // Repair set §7.6 item 4: revoking `peer_config`'s link revokes
+            // the controller caps minted from it (cut D D-4).
+            emit_dispatcher.register_hook(Arc::new(
+                entity_identity::link_cascade::PeerConfigLinkCascade::new(identity_handler.clone()),
+            ));
+            identity_for_role = identity_handler.clone();
             handler_registry.register(identity_handler);
             // EXTENSION-IDENTITY v3.2 — 7 generic ops (preserved from v3.0).
             bootstrap_handler(
@@ -3145,17 +3154,32 @@ impl PeerBuilder {
         // fallback) when no policy entity is bound, so this is a
         // behavior-preserving wire-up for deployments that never write
         // an initial-grant-policy entity.
+        //
+        // ⛔ **Recognition IS `identity_verify_cert`** where this peer hosts
+        // IDENTITY (IDENTITY repair set §7.14 item 5): ROLE's own walk missed a
+        // handed-off, recovered or sub-controller key's agents.
+        #[cfg(all(feature = "role", feature = "attestation", feature = "identity"))]
+        let recognizer: Option<entity_role::AgentRecognizer> = Some(Arc::new(
+            move |peer: &entity_hash::Hash, trusts_quorum: &entity_hash::Hash| {
+                identity_for_role.recognizes_agent(peer, trusts_quorum)
+            },
+        ));
+        #[cfg(all(feature = "role", feature = "attestation", not(feature = "identity")))]
+        let recognizer: Option<entity_role::AgentRecognizer> = None;
         #[cfg(all(feature = "role", feature = "attestation"))]
-        let grant_resolver: Option<GrantResolver> = Some(entity_role::build_policy_resolver(
+        let grant_resolver: Option<GrantResolver> = Some(entity_role::build_policy_resolver_with(
             entity_role::PolicyResolverDeps {
                 content_store: content_store.clone(),
                 location_index: notifying_li.clone(),
                 attestation_index: attestation_index.clone(),
                 local_peer_id: pid.clone(),
             },
+            recognizer,
         ));
         #[cfg(not(all(feature = "role", feature = "attestation")))]
         let grant_resolver: Option<GrantResolver> = None;
+        #[cfg(all(feature = "identity", not(feature = "role")))]
+        drop(identity_for_role);
 
         // RE-2: all engines wired, rebuilds complete. Transition the
         // local-status entity from `starting` to `ready`. For library

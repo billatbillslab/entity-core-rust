@@ -36,8 +36,10 @@ pub mod attestation_store;
 mod confinement;
 pub mod data;
 pub mod handler;
+mod holders;
 pub mod kinds;
 mod lifecycle;
+pub mod link_cascade;
 mod ops;
 pub mod paths;
 pub mod sync_keeper;
@@ -61,8 +63,9 @@ pub use paths::{
 };
 pub use validation::{
     identity_confers_function, identity_is_authorized_revoker, identity_is_quorum_link,
-    identity_topology_for, identity_verify_cert, lookup_target_cert,
-    walk_cert_chain_to_current_controller, IdentityCtx, Topology, VerifyCertError,
+    identity_topology_for, identity_verify_cert, identity_verify_cert_recognized_by,
+    identity_verify_link, lookup_target_cert, walk_cert_chain_to_current_controller, IdentityCtx,
+    Topology, VerifyCertError,
 };
 
 use thiserror::Error;

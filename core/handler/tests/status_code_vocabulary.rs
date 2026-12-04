@@ -132,6 +132,10 @@ const RETIRED: &[(&str, &str)] = &[
     // Retired for a ruling too, and the same rule applied once more: an
     // unverified controller is ignored, never fatal (companion DRAFT 12 item
     // 36). Phase 3 was its only producer and is removed.
+    // ROLE's RL2 refusal predates core §6.2 rule 1, which names the code of
+    // every mint at a caller's request (`POST-0.8.3.31-A` DRAFT 3 E7, cut D
+    // D-3): both ROLE sites answer `scope_exceeds_authority` now.
+    ("assigner_authority_insufficient", "POST-0.8.3.31-A DRAFT 3 E7: ROLE's RL2 coverage check is core §6.2 rule 1's mint refusal, 403 scope_exceeds_authority"),
     ("controller_invalid", "companion DRAFT 12 item 36: §6.0a phase 3 is removed and the code retired; an unverified controller cert is ignored by phase 2"),
     ("no_live_controller", "companion DRAFT 10 item 28: no live controller is 200 with no caps (IDENTITY §6.0a); defined in no specification"),
     ("peer_revoked", "S-9 allocated it and revision 12 withdrew S-9; defined in no specification since. `ProtocolError::PeerRevoked` is deleted with it"),
@@ -184,7 +188,6 @@ const FROZEN: &[&str] = &[
     "ambiguous_parent",
     "ambiguous_resource",
     "assignee_excluded",
-    "assigner_authority_insufficient",
     "attestation_not_found",
     "attestation_not_verified",
     "authentication_failed",
@@ -862,6 +865,10 @@ fn identity_emits_only_its_code_slot() {
             // hold. HELD here as a routed divergence (A-R35-1, go `-11-03-h`
             // (d)) until arch ruled it into IDENTITY's table.
             "quorum_not_found",
+            // Repair set §7.6, ruled 2026-11-09 (cut D D-4): a caller's
+            // `configure` whose record would be born dead — core §6.2 rule
+            // 2's code, and §6.5 gains the row.
+            "capability_expired",
         ],
         &[],
         40,

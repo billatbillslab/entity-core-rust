@@ -52,6 +52,7 @@ impl entity_store::PostMergeHook for IdentityHandler {
         let own = self.qualify("");
         let mut publishes: Vec<Hash> = Vec::new();
         let mut statements: Vec<(&str, Hash, AttestationData)> = Vec::new();
+        let mut touched = false;
         for (path, hash) in applied {
             let Some(bare) = path.strip_prefix(own.as_str()) else {
                 continue;
@@ -60,6 +61,7 @@ impl entity_store::PostMergeHook for IdentityHandler {
             if !cert_path && !is_quorum_event_path(bare) {
                 continue;
             }
+            touched = true;
             let Some(entity) = self.content_store.get(hash) else {
                 continue;
             };
@@ -141,6 +143,12 @@ impl entity_store::PostMergeHook for IdentityHandler {
             if verdict[i] == Some(true) && self.location_index.get(path) == Some(*hash) {
                 self.apply_cap_effects(hash, att, &actx, None);
             }
+        }
+        // §6.3's `(revocation, *)` arm, at this write's fixed point (repair
+        // set §7.14 item 3): a revocation this merge bound, or one a quorum
+        // event in it lets count, ends the caps on its road.
+        if touched {
+            self.end_caps_on_revoked_roads(&actx);
         }
     }
 }

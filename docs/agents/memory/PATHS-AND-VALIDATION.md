@@ -293,3 +293,25 @@ for its ruling:** re-read every such comment when a ruling lands in its area.
 **Enforcement:** `h6_required_excludes_are_judged_in_the_prefixs_frame`,
 `h6_the_dispatch_matches_the_subject_the_validator_judged`, `root_storage_path_follows_3_4_1_substitution`,
 `a_configured_foreign_prefix_fires_and_heads_locally`; go's `auto_version` and `tree_operations`.
+
+## A relative path whose first segment LOOKS like a peer id is still relative (2026-11-09, cut D D-5)
+
+**Symptom:** a caller holding `/{local}/*` is refused `403 capability_denied` putting at `{X}/data/a`
+(X peer-id-shaped), or a URI like `entity://{local}/{X}/a` is routed to X.
+
+**Mechanism.** Arch ruled classification **syntactic** (backlog X-13): a path is absolute iff it begins
+with `/`, and nothing decodes a segment to decide. Core §1.4's *Peer-relative paths* clause ("no peer_id
+as its first segment") invited the guess, and the clause is deleted. `entity_capability::canonicalize`
+never guessed. **The guess had FOUR statements, and the capability's reader was not one of them:**
+`EntityUri::qualify_path` (dispatch's reader — so scope was judged on an address the capability never
+named), `EntityUri::strip_peer_prefix`, and the two routing classifiers `remote::is_remote_uri` /
+`remote::extract_peer_id_from_uri`. ⚠ **`normalize_path` strips scheme AND authority with no leading
+`/`**, so the authority-stripped remainder of `entity://{local}/{X}/a` reached those classifiers as
+`{X}/a` — the guess reached routing through a helper that looks unrelated. At our seat the split failed
+closed; at py the same guess let the check and the write differ.
+**Rule:** one rule, every statement — a classifier reads the leading `/`, never `is_peer_id` on the first
+segment of a path that does not start with `/`.
+**Enforcement:** `dispatch_and_the_capability_qualify_a_peer_id_first_segment_alike` (both readers over
+five shapes; red with `qualify_path`'s arm restored), `a_relative_path_names_no_peer_whatever_its_first_segment`
+(red with the relative arm restored in `is_remote_uri`); go's `tree_operations.path_classify_by_leading_slash`.
+**Grep:** `is_peer_id(` after a `strip_prefix('/').unwrap_or(` — that is the guess.

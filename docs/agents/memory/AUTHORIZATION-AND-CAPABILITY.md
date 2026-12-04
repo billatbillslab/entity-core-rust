@@ -1632,3 +1632,92 @@ from the BUNDLE only.** `LocalPeer::with_signature_lookup` serves M4's multi-sig
 else, so a verifier assembling a bundle from the store must carry each link's granter signature
 from its §3.5 pointer.
 
+
+## ⛔ A slot is where a cap is BOUND, not the index of what this peer GRANTED — and a millisecond does not make a mint unique
+
+*(IDENTITY repair set §7.9, cut E, 2026-11-09. Ratified upstream; two defects live here.)*
+
+**Symptom.** A controller cap this peer granted stays presentable after the authority it was
+minted under is revoked; or a controller whose cap was revoked is granted the same, still-revoked
+cap again; or revoking one caller's record ends another caller's cap.
+
+**Mechanism.** Every controller-cap mint binds at `peer-to-controller/{controller}`, so a second
+mint binds OVER the first. Binding over a cap does not revoke it (markers are the sole revocation
+authority), so the first cap stays live, and **a cascade that finds caps by walking the slots
+never sees it.** Both of ours did: §7.6 item 4's (which matched the CURRENT record's fields) and
+§6.4's (by grantee). Separately, `created_at` is the mint time in **ms**, so two same-terms mints
+inside one millisecond are **byte-identical**: in-process, 26 of 40 back-to-back pairs of
+configures minted one cap under two links, and a re-mint after a revocation reproduced the
+revoked bytes (go's lockout, which our cut D comment said could not happen here). **Over the wire
+the parent passed both of those rows**, by timing only: a fast in-process row measured it and a
+slow wire row could not.
+
+**The rule** (`extensions/identity/src/link_cascade.rs`): every granted cap is also bound at
+`system/identity/granted-controller-caps/{hex(link)|own}/{hex(cap)}`, named BEFORE the slot binds
+it; both cascades read that index (§6.4 still walks the slots too, for a cap that was never
+indexed); the §7.6 cascade loops to a fixed point, because its own marker can end a record minted
+under a controller cap; a marked entry leaves the index; and a mint whose bytes are a marked cap,
+or a cap indexed under ANOTHER link, takes a later `created_at`.
+
+⚠ **Two things that hold here only by what this tree lacks, not by construction:**
+- **A replaced record's link still resolves** because no content collector exists: ending a
+  retention never removes content. **If a collector lands, the index must retain its links'
+  chains**, or a replaced record's link reads as revoked and its caps are over-revoked (go
+  `-09-g` §2). The row that goes red is `r79_a_later_records_revocation_leaves_an_earlier_records_cap`.
+- **A store written before this rule has unindexed caps.** §7.6's cascade cannot find them by
+  link; §6.4's slot walk still finds the one each slot binds.
+
+**Enforcement.** `extensions/identity/src/tests.rs`, the `r79_*` rows, six of seven red before the
+build: `r79_a_replaced_records_cap_is_revoked_with_its_own_link`,
+`r79_revoking_the_controller_marks_every_cap_it_was_granted`,
+`r79_a_revoked_cap_does_not_lock_the_controller_out`,
+`r79_a_later_records_revocation_leaves_an_earlier_records_cap`,
+`r79_a_record_minted_under_a_controller_cap_ends_with_it`,
+`r79_same_terms_configures_in_one_millisecond_mint_distinct_caps`. **Grep before adding a cap
+mint or a cap cascade:** a `location_index.list(` over a `grants/` prefix used to decide what to
+revoke.
+
+## ⛔ "Under `public/`" has one statement: where it is bound, then its target's tier, then its `mode`
+
+*(Repair set §7.7 step 4a, cut E, 2026-11-09. An instance of the ratified* one rule, every
+statement*.)* Step 4a (§9.2 in the verdict, so every chain link gets it) asked only *"is this
+statement bound at the public cert path"*, while `lifecycle::bound_public`, which `handle_bearing`
+reads, already placed a cert bound nowhere by its `mode`, as go's `underPublic` does. A confined
+`mode: public` link held but bound nowhere, the shape of a link carried in `included`, therefore
+authorized the cert below it here and was refused at go. **One statement now:**
+`lifecycle::under_public`. **Enforcement:**
+`r77_step_4a_a_confined_link_bound_nowhere_is_placed_by_its_mode`, red with the path-only check
+restored. **Grep before adding a tier test:** `path_public_cert(` compared against a
+`location_index.get` outside `lifecycle.rs`.
+
+## ⛔ "Who holds a function under Q now" is the heads of Q's rotation roads — and an ending names every key on the road
+
+*(2026-11-10, IDENTITY repair set §7.12, cut G.)* A handoff's `attesting` is the OLD key (§4.3), so
+every reader that looked up `attesting == Q` never saw one. Here that was four statements of one
+question: `configure`'s phase 2, the arrival / local-create mint, `walk_cert_chain_to_current_controller`
+(the `identity-resolved` resolver) and item 58's `own_quorum_certified`. After a graceful roll the
+new key had no cap, was not the resolved controller and was not anchored, while the old key kept all
+three. Every row was green, because no row handed off and then asked.
+
+**One statement now:** `crate::holders` (`rotation_roads`, `controller_holders`). Roots are Q's
+certs and recoveries, next steps are handoffs found by `find_attestations_by(S.attested)`, and the
+**heads** hold the function. Two readers differ in what they count, and the difference is named at
+each site:
+- `binding_controller_not_live` reads heads **and links**, because certs the old key signed still
+  verify.
+- Item 58 counts links, uses default liveness and asks no `is_ended`, because asking it would loop.
+
+**The cascade half has the same shape.** A recovery, retirement or revocation marked
+`target.attested` alone, so a key handed off from the ended cert kept its cap. `end_holders_of`
+now marks `descendant_keys(target)`, spares a current holder, and runs only where the target's road
+is rooted at the anchor.
+
+**Enforcement:**
+- `holder_lookup_sites` walks `src/` and fails on any `find_attestations_by(` not named with its
+  subject.
+- Thirteen `r712_*` rows, each driven red by a mutation that restores the old lookup or the old
+  cascade.
+
+⚠ **Two guards no row witnesses:** the anchor condition on the retirement cascade, and the handoff
+arm's `is_counted`. In each case the spare-current-holders rule or item 58's phase-1 refusal answers
+first.

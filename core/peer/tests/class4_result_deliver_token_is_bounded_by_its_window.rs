@@ -60,3 +60,26 @@ fn the_token_expires_with_its_window_and_an_ended_window_mints_nothing() {
         "an ended window mints nothing"
     );
 }
+
+/// ⛔ G-09a-1 (CONTINUATION §3.6a: one path, one operation): a `deliver_to`
+/// naming a pattern mints no result token. Install refuses it first; this is
+/// the mint's own refusal, for a continuation that reached dispatch anyway.
+#[test]
+fn a_deliver_to_naming_a_pattern_mints_no_token() {
+    let kp = IdentityKeypair::Ed25519(Keypair::from_seed([0x72; 32]));
+    let mint = |uri: &str, op: &str| {
+        generate_result_deliver_token(&kp, Hash::compute("test", b"servicing"), uri, op, None)
+    };
+    assert!(
+        mint("/x/system/inbox/*", "receive").is_err(),
+        "a path pattern"
+    );
+    assert!(
+        mint("/x/system/inbox/a", "*").is_err(),
+        "an operation pattern"
+    );
+    assert!(
+        mint("/x/system/inbox/a", "receive").is_ok(),
+        "control: one literal"
+    );
+}

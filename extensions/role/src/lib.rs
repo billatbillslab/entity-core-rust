@@ -40,8 +40,8 @@ pub use paths::{
     PATH_INITIAL_GRANT_POLICY, RESERVED_ROLE_NAMES, ROLE_DERIVED_PREFIX, ROLE_PREFIX,
 };
 pub use policy::{
-    build_policy_resolver, recognize_identity_cert, resolve_grants, PolicyResolverDeps,
-    DEFAULT_MAX_CHAIN_DEPTH,
+    build_policy_resolver, build_policy_resolver_with, recognize_identity_cert, resolve_grants,
+    resolve_grants_with, AgentRecognizer, PolicyResolverDeps, DEFAULT_MAX_CHAIN_DEPTH,
 };
 pub use startup::{
     startup_role_assignment, startup_role_definition, StartupAssignmentResult, StartupError,

@@ -360,8 +360,9 @@ transposed: *"the occupant verifies"* was **stated twice** (S-10's choke point a
 predicate the spec NAMES is called through one function**; a rule restated is a rule that will
 drift. Grep every consumer of a value whose meaning you change, and every **statement** of a rule
 you correct. ⚠ **A default that NARROWS breaks every consumer that leaned on it**: C's verifying
-liveness default refused quorum K-of-N statements in IDENTITY's revoke walk and QUORUM's update
-chain, and only go's oracle saw it — pass the consumer's own predicate (`*_with`). Gate:
+liveness default refused quorum K-of-N statements in 2 walks, seen only by go — pass the
+consumer's own predicate (`*_with`). *Who holds F under Q* had four lookups;
+gate `holder_lookup_sites`. Gate:
 `signature_bind_sites.rs`'s `a_signer_hash_equality_is_named_and_says_which_question_it_asks` —
 ⚠ **a signer-HASH equality asks *is this the same identity entity*, never *is this the same
 peer*** (§1.5's two questions).
@@ -379,11 +380,11 @@ codes are `400`/`404` — assert the PAIR.** §5.2 = §6.5's chain: member types
 structure → signature → deadline → chain → admission → resolution → scope → validity →
 revocation → handler grant → operation-existence → `once` → the handler. Gates:
 `fold_refusal_order.rs` (wire, 12 rows), `closed_wire_wrapper.rs`'s three cause-order rows.
-⛔ **A STEP WIRED INTO THE POST-ESTABLISHMENT DISPATCHER DOES NOT RUN ON THE HANDSHAKE.** Member
-types was wired there and `authenticate` — the one frame every session begins with — was never
-typed (D-1, found by go). ⚠ **No row of ours could have caught it:** a harness holding a
-`RemoteConnection` drives an established session by construction. §4.7 step 1a is a **second call
-site**, in `handle_connection`.
+⛔ **A STEP WIRED INTO ONE ROAD DOES NOT RUN ON ANOTHER.** *(Ratified, three shapes, every row
+green each time because every row came in by the wired road.)* Member types ran in the dispatcher,
+never on `authenticate` (D-1); §6.3 ran when invoked, not on a merge; then not on a local create
+(G-R09k-2). **Name every road in — invoked, local, merge, handshake — and give each a row.**
+`TESTING-AND-EVIDENCE.md`.
 ⛔ **A MUTATION THAT DOES NOT APPLY REPORTS "PASS", WHICH READS AS "THE ROW IS VACUOUS".**
 *(Ratified.)* **Assert the mutation text was found — then require the behaviour to MOVE**, else
 you have measured your edit, not the row. `TESTING-AND-EVIDENCE.md`.

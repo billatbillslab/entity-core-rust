@@ -29,7 +29,6 @@ use entity_attestation::AttestationData;
 use entity_hash::Hash;
 
 use crate::lifecycle::{agent_anchor, handle_bearing, LifecycleRefusal};
-use crate::paths::path_public_cert;
 use crate::validation::{identity_confers_function, IdentityCtx};
 
 /// The confined keys at this reader: empty where it holds no anchor.
@@ -71,8 +70,7 @@ pub(crate) fn confinement_applies(
     att: &AttestationData,
     ctx: &IdentityCtx,
 ) -> Result<(), LifecycleRefusal> {
-    let public = format!("/{}/{}", ctx.local_peer_id, path_public_cert(h));
-    if ctx.location_index.get(&public) != Some(*h) {
+    if !crate::lifecycle::under_public(h, att, ctx) {
         return Ok(());
     }
     let confined = confined_keys(ctx);

@@ -6,7 +6,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use entity_attestation::AttestationData;
 use entity_entity::Entity;
 use entity_handler::{
     HandlerContext, HandlerError, HandlerResult, STATUS_BAD_REQUEST, STATUS_FORBIDDEN,
@@ -22,10 +21,7 @@ use crate::handler::{configure_result, error, require_resource, IdentityHandler}
 use crate::kinds::KIND_IDENTITY_CERT;
 use crate::paths::PATH_PEER_CONFIG;
 use crate::validation;
-use crate::validation::{
-    identity_confers_function, identity_controller_counts, identity_verify_cert, read_function,
-    IdentityCtx,
-};
+use crate::validation::{identity_verify_cert, read_function, IdentityCtx};
 
 impl IdentityHandler {
     pub(crate) async fn handle_configure(
@@ -89,37 +85,13 @@ impl IdentityHandler {
         }
 
         // ---------- Phase 2: enumerate_live_controller_certs ----------
-        // R-7 (cross-impl spec): enumerate live top-level
-        // controller-certs anchored under the trusted quorum. Per spec §3.2
-        // (resolve_controller_for_grants) + Go reference, the search is by
-        // `attesting == trusts_quorum` filtered by
-        // `identity_confers_function(controller)` (SI-13 — handles
-        // handoff/recovery inheritance; retirement terminates dead).
-        let actx_a = actx.attestation_ctx();
-        let candidate_certs = entity_attestation::find_attestations_by(
-            &trusts_quorum,
-            |a| identity_confers_function(a, "controller", &actx),
-            &actx_a,
-        );
-        // ⛔ **Verified AND live, or not a controller** (companion DRAFT 12
-        // item 36): an unverified cert is ignored, never fatal, and a binding
-        // that chains to it gets `400 binding_controller_not_live` below. This
-        // filtered on liveness alone and left the verify to phase 3, so one
-        // unsigned cert under the trusted quorum refused the whole call.
-        //
-        // ⛔ **A retired or recovered cert is not a live controller** (§5.1:
-        // retiring a cert MUST update the indexes so `enumerate_live_*` no
-        // longer returns it; companion DRAFT 16 item 57 treats an applied
-        // recovery's target the same — the recovery itself is enumerated and
-        // mints to its new key). This revoked a retired controller's cap in
-        // `process_attestation` and the next `configure` minted it again.
-        let live_controller_certs: Vec<(Hash, AttestationData)> = candidate_certs
-            .into_iter()
-            .filter(|(h, a)| identity_controller_counts(h, a, &actx))
-            .filter(|(h, a)| {
-                crate::lifecycle::controller_candidate_stands(h, a, &trusts_quorum, &actx)
-            })
-            .collect();
+        // ⛔ **The holders of `controller` under `trusts_quorum`, defined once**
+        // (repair set §7.12 rules 1–2, cut G): the heads of the quorum's
+        // rotation roads, found from its roots with `find_attestations_by` and
+        // forward through counted handoffs. This was `attesting ==
+        // trusts_quorum`, which never sees a handoff, so `configure` after a
+        // graceful roll minted for the old key and not the new one.
+        let holders = crate::holders::controller_holders(&trusts_quorum, &actx);
         // ⛔ **No live controller is not an error** (companion DRAFT 10 item
         // 28; IDENTITY §6.0a). Phase 2's output may be empty; phases 3 and 4
         // then do nothing, and `configure` answers `200` with no caps and
@@ -134,9 +106,7 @@ impl IdentityHandler {
         // set, surface `binding_controller_not_live` rather than the
         // generic `cert_invalid` topology error.
         for binding in &bindings {
-            if let Err(result) =
-                self.check_binding_controller_liveness(binding, &live_controller_certs)
-            {
+            if let Err(result) = self.check_binding_controller_liveness(binding, &holders) {
                 return Ok(result);
             }
             if let Err(result) = self.verify_binding_topology(binding, &actx) {
@@ -235,6 +205,26 @@ impl IdentityHandler {
             }
         };
 
+        // ⛔ **A record that would be born dead is `403 capability_expired`,
+        // and nothing is written** (repair set §7.6, ruled 2026-11-09; core
+        // §6.2 rule 2). Dispatch judges the presented capability with clock
+        // skew, so one inside the skew window reaches here; this issued its
+        // caps and answered 200 over a record no mint could read.
+        if let Some(exp) = record_expires_at {
+            let now_ms = web_time::SystemTime::now()
+                .duration_since(web_time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            if exp <= now_ms {
+                return Ok(error(
+                    STATUS_FORBIDDEN,
+                    "capability_expired",
+                    "IDENTITY repair set §7.6: `peer_config.expires_at` would be no later than \
+                     its creation — the presented capability has expired",
+                ));
+            }
+        }
+
         // ---------- Phase 4: issue_local_caps ----------
         // EXTENSION-IDENTITY v3.7 (A.4): MUST issue one local-peer→
         // controller capability per **distinct verified controller**, not
@@ -247,15 +237,22 @@ impl IdentityHandler {
         let mut issued: Vec<Hash> = Vec::new();
         let mut seen_controllers: std::collections::HashSet<Hash> =
             std::collections::HashSet::new();
-        for (_cert_hash, cert) in &live_controller_certs {
+        for holder in &holders.heads {
+            let cert = &holder.head.1;
             if !seen_controllers.insert(cert.attested) {
                 continue;
             }
+            // ⛔ **§7.10 amended: no later than the holder's road** — the
+            // earliest `expires_at` on each of this key's roads, the latest of
+            // those, and a road with none imposes none — as well as no later
+            // than the record. A handoff's road includes the cert it rotated.
+            let expires_at = holders.cap_expiry(&cert.attested, record_expires_at);
             match self.issue_peer_to_controller_cap(
                 &cert.attested,
                 &controller_grants,
                 ctx.author,
-                record_expires_at,
+                expires_at,
+                record_minted_under,
             ) {
                 Ok(h) => issued.push(h),
                 Err(e) => {
@@ -448,16 +445,19 @@ impl IdentityHandler {
     }
 
     /// PI-2 phase 2 (Rev 3): binding-controller-liveness check. The agent
-    /// cert's `attesting` field is the issuing controller's peer-identity
-    /// hash; that identity MUST be the `attested` of a live controller cert
-    /// in `live_controller_certs`. Prevents bindings to retired or
-    /// non-existent controllers. Per Go feedback §3.4.
+    /// cert's `attesting` is its issuing controller's key, and that key MUST
+    /// be on one of `trusts_quorum`'s rotation roads (`binding_controller_not_live`
+    /// otherwise). Prevents bindings to retired or non-existent controllers.
+    ///
+    /// ⚠ **A head OR a link** (repair set §7.12; §4.3): a handoff leaves the
+    /// certs its old key signed verifying through the cert it rotated, so an
+    /// agent cert that key issued is still bound to a live controller's road.
     ///
     /// Error: 400 binding_controller_not_live
     fn check_binding_controller_liveness(
         &self,
         binding: &crate::data::IdentityBindingData,
-        live_controller_certs: &[(Hash, AttestationData)],
+        holders: &crate::holders::Roads,
     ) -> Result<(), HandlerResult> {
         let agent_cert = match self.attestation_index.get(&binding.agent_cert) {
             Some(c) => c,
@@ -472,10 +472,7 @@ impl IdentityHandler {
             }
         };
         let issuer_identity = agent_cert.attesting;
-        let live = live_controller_certs
-            .iter()
-            .any(|(_h, c)| c.attested == issuer_identity);
-        if !live {
+        if !holders.on_road(&issuer_identity) {
             return Err(error(
                 STATUS_BAD_REQUEST,
                 "binding_controller_not_live",

@@ -2219,6 +2219,21 @@ impl ContinuationHandler {
             "forward" => decode_continuation(&ctx.params)?.deliver_to,
             _ => decode_join(&ctx.params)?.deliver_to,
         };
+        // ⛔ §3.6a: the token names one path and one operation, so a
+        // `deliver_to` carrying a `*` asks for a pattern no installer can be
+        // bounded to — refused here as well as at the mint (G-09a-1). This
+        // installed it, and an installer holding the pattern was minted a
+        // standing grant over that inbox subtree.
+        if let Some(dt) = deliver_to.as_ref() {
+            if entity_capability::deliver_to_names_a_pattern(&dt.uri, &dt.operation) {
+                return Ok(error_result(
+                    STATUS_FORBIDDEN,
+                    "scope_exceeds_authority",
+                    "deliver_to names a pattern: its deliver_token must name one path and one \
+                     operation (EXTENSION-CONTINUATION §3.6a)",
+                ));
+            }
+        }
         if let (Some(dt), Some(presented)) =
             (deliver_to.as_ref(), ctx.principal_capability.as_ref())
         {
@@ -5773,66 +5788,80 @@ mod tests {
     /// inbox → `403 scope_exceeds_authority`, nothing installed. Control: its
     /// own inbox → 200. And the frame arm: X's relative `system/inbox/*` is
     /// X's inbox, not this peer's — local-both admitted it.
+    /// One install with a `deliver_to`, presented a capability X granted over
+    /// `presented_resources`: `(status, code, installed)`.
+    async fn class4_install(
+        x_entity: Entity,
+        pid: String,
+        presented_resources: String,
+        deliver_uri: String,
+        deliver_op: &str,
+    ) -> (u32, String, bool) {
+        let h = make_handler();
+        let author = Hash::compute("test", b"author-self");
+        let cap = make_cap_entity_for_install(author, author, None);
+        let cap_hash = cap.content_hash;
+        let mut included: HashMap<Hash, Entity> = [(cap_hash, cap)].into();
+        included.insert(x_entity.content_hash, x_entity.clone());
+        let base = make_install_params("app/handler", "process", cap_hash, None, None);
+        let ciborium::Value::Map(mut fields) =
+            ciborium::from_reader::<ciborium::Value, _>(base.data.as_slice()).unwrap()
+        else {
+            panic!("params decode")
+        };
+        fields.push((
+            entity_ecf::text("deliver_to"),
+            entity_ecf::Value::Map(vec![
+                (entity_ecf::text("operation"), entity_ecf::text(deliver_op)),
+                (entity_ecf::text("uri"), entity_ecf::text(&deliver_uri)),
+            ]),
+        ));
+        let params = Entity::new(
+            entity_types::TYPE_CONTINUATION,
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(fields)),
+        )
+        .unwrap();
+        let path = format!("/{pid}/system/continuation/suspended/c1");
+        let mut ctx = make_install_ctx(author, &path, params, included);
+        ctx.principal_capability = Some(entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: vec![entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(vec!["*".into()]),
+                resources: entity_capability::PathScope::new(vec![presented_resources]),
+                operations: entity_capability::IdScope::new(vec!["*".into()]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            }],
+            granter: entity_capability::Granter::Single(x_entity.content_hash),
+            grantee: author,
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+        });
+        let r = h.handle(&ctx).await.unwrap();
+        let code = entity_handler::decode_error_entity(&r.result)
+            .and_then(|(c, _)| c)
+            .unwrap_or_default();
+        (r.status, code, h.location_index.get(&path).is_some())
+    }
+
     #[tokio::test]
     async fn class4_deliver_to_beyond_the_installers_capability_is_refused() {
         let x = entity_crypto::Keypair::from_seed([0x71; 32]);
         let x_entity = x.peer_entity().unwrap();
         let pid = test_peer_id();
         let run = |presented_resources: String, deliver_uri: String| {
-            let x_entity = x_entity.clone();
-            let pid = pid.clone();
-            async move {
-                let h = make_handler();
-                let author = Hash::compute("test", b"author-self");
-                let cap = make_cap_entity_for_install(author, author, None);
-                let cap_hash = cap.content_hash;
-                let mut included: HashMap<Hash, Entity> = [(cap_hash, cap)].into();
-                included.insert(x_entity.content_hash, x_entity.clone());
-                let base = make_install_params("app/handler", "process", cap_hash, None, None);
-                let ciborium::Value::Map(mut fields) =
-                    ciborium::from_reader::<ciborium::Value, _>(base.data.as_slice()).unwrap()
-                else {
-                    panic!("params decode")
-                };
-                fields.push((
-                    entity_ecf::text("deliver_to"),
-                    entity_ecf::Value::Map(vec![
-                        (entity_ecf::text("operation"), entity_ecf::text("receive")),
-                        (entity_ecf::text("uri"), entity_ecf::text(&deliver_uri)),
-                    ]),
-                ));
-                let params = Entity::new(
-                    entity_types::TYPE_CONTINUATION,
-                    entity_ecf::to_ecf(&entity_ecf::Value::Map(fields)),
-                )
-                .unwrap();
-                let path = format!("/{pid}/system/continuation/suspended/c1");
-                let mut ctx = make_install_ctx(author, &path, params, included);
-                ctx.principal_capability = Some(entity_capability::CapabilityToken {
-                    minted_under: None,
-                    grants: vec![entity_capability::GrantEntry {
-                        readable: true,
-                        handlers: entity_capability::PathScope::new(vec!["*".into()]),
-                        resources: entity_capability::PathScope::new(vec![presented_resources]),
-                        operations: entity_capability::IdScope::new(vec!["*".into()]),
-                        peers: None,
-                        constraints: None,
-                        allowances: None,
-                    }],
-                    granter: entity_capability::Granter::Single(x_entity.content_hash),
-                    grantee: author,
-                    parent: None,
-                    created_at: 0,
-                    expires_at: None,
-                    not_before: None,
-                    delegation_caveats: None,
-                });
-                let r = h.handle(&ctx).await.unwrap();
-                let code = entity_handler::decode_error_entity(&r.result)
-                    .and_then(|(c, _)| c)
-                    .unwrap_or_default();
-                (r.status, code, h.location_index.get(&path).is_some())
-            }
+            class4_install(
+                x_entity.clone(),
+                pid.clone(),
+                presented_resources,
+                deliver_uri,
+                "receive",
+            )
         };
         let mine = format!("/{pid}/system/inbox/mine");
         assert_eq!(
@@ -5846,6 +5875,47 @@ mod tests {
             run("system/inbox/*".into(), format!("{mine}/a")).await.0,
             403,
             "frame: X's relative pattern is X's inbox"
+        );
+    }
+
+    /// ⛔ **A `deliver_to` naming a pattern is refused at install, and its
+    /// token is never minted** (CONTINUATION §3.6a, one path and one
+    /// operation; go `-11-09-a` §4, G-09a-1). The installer HOLDS the pattern,
+    /// so the bound above admits it: this installed `{mine}/*` and operation
+    /// `*`, and the result mint then granted the servicing peer a standing
+    /// grant across the inbox subtree.
+    #[tokio::test]
+    async fn class4_a_deliver_to_naming_a_pattern_is_refused_at_install_and_never_minted() {
+        let x = entity_crypto::Keypair::from_seed([0x71; 32]);
+        let x_entity = x.peer_entity().unwrap();
+        let pid = test_peer_id();
+        let mine = format!("/{pid}/system/inbox/mine");
+        let held = format!("{mine}/*");
+        for (uri, op) in [
+            (format!("{mine}/*"), "receive"),
+            (format!("{mine}/a"), "*"),
+            (format!("/{pid}/system/inbox/*/a"), "receive"),
+        ] {
+            assert_eq!(
+                class4_install(
+                    x_entity.clone(),
+                    pid.clone(),
+                    "/*/*".into(),
+                    uri.clone(),
+                    op
+                )
+                .await,
+                (403, "scope_exceeds_authority".to_string(), false),
+                "{uri} {op}: a pattern, refused and nothing installed"
+            );
+            assert!(entity_capability::deliver_to_names_a_pattern(&uri, op));
+        }
+        let (status, _, installed) =
+            class4_install(x_entity, pid, held, format!("{mine}/a"), "receive").await;
+        assert_eq!(
+            (status, installed),
+            (200, true),
+            "control: one literal path"
         );
     }
 

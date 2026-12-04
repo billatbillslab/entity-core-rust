@@ -3431,6 +3431,52 @@ fn s36_a_long_chain_verifies_each_link_once() {
     );
 }
 
+/// ⛔ **§3.6 step 5 walks ONCE and no link is walked again** (repair set §7.7
+/// rules 1–2; cut D D-1). Two certs authorize each other's `attesting`, each
+/// with its own road to the quorum: E Q→K1, C Q→K2, A K1→K2, B K2→K1. The
+/// seeds are drawn until, in ascending content hash (the walk's order), A's
+/// walk is A→B→C and B's is B→A→E. Both are well-founded. **When each link
+/// was verified in full, B's own walk went back through A while A was still
+/// running, and the cycle rule failed A — and B by symmetry.**
+#[test]
+fn s36_two_certs_authorizing_each_others_attesting_both_verify() {
+    for s in 0u8..60 {
+        let mut h = Harness::new();
+        for (n, seed) in [("k1", 10u8), ("k2", 11), ("k3", 12)] {
+            h.add_peer(n, seed);
+        }
+        h.add_peer("p1", 40 + 2 * s);
+        h.add_peer("p2", 41 + 2 * s);
+        let q_hash = h.add_quorum(&["k1", "k2", "k3"], 2);
+        h.identity_hashes.insert("quorum".into(), q_hash);
+        h.keypairs
+            .insert("quorum".into(), Keypair::from_seed([99u8; 32]));
+        let q = |h: &mut Harness, to: &str| {
+            h.add_identity_cert("quorum", to, "controller", "public", &["k1", "k2"], None)
+        };
+        let e = q(&mut h, "p1");
+        let c = q(&mut h, "p2");
+        let a = h.add_identity_cert("p1", "p2", "controller", "internal", &["p1"], None);
+        let b = h.add_identity_cert("p2", "p1", "controller", "internal", &["p2"], None);
+        if !(b < e && a < c) {
+            continue;
+        }
+        h.trust_quorum(q_hash);
+        for (name, x) in [("A", a), ("B", b)] {
+            let data = h.attestation_index.get(&x).unwrap();
+            let t0 = std::time::Instant::now();
+            let verdict = identity_verify_cert(&x, &data, &h.ictx());
+            assert!(
+                verdict.is_ok(),
+                "§7.7: {name} is well-founded and must verify; got {verdict:?}"
+            );
+            assert!(t0.elapsed() < std::time::Duration::from_secs(20));
+        }
+        return;
+    }
+    panic!("fixture: no seed put both walks through the loop — the row reached nothing");
+}
+
 // ===========================================================================
 // Companion DRAFT 11 — an identity-resolved member's controller is a cert
 // that VERIFIES (go `-11-02-b` §3), and the bound spans the hop (item 29)
@@ -5577,6 +5623,212 @@ async fn s76_a_callers_record_carries_the_link_and_a_revoked_one_mints_nothing()
     );
 }
 
+/// A caller-requested `configure` under `presented`, through the real op.
+async fn s76_configure_as_caller(
+    h: &Harness,
+    handler: &IdentityHandler,
+    q: Hash,
+    presented: &entity_capability::CapabilityToken,
+) -> entity_handler::HandlerResult {
+    let params = to_ecf(&Value::Map(vec![
+        (text("controller_grants"), Value::Array(vec![])),
+        (text("trusts_quorum"), Value::Bytes(q.to_bytes().to_vec())),
+    ]));
+    let pc_path = h.qualify(crate::paths::PATH_PEER_CONFIG);
+    let mut ctx = build_ctx_as_caller(h, handler, "configure", Some(&pc_path), params);
+    arm_principal(&mut ctx, presented);
+    handler.handle(&ctx).await.expect("handle ok")
+}
+
+fn s76_presented(h: &Harness, expires_at: Option<u64>) -> entity_capability::CapabilityToken {
+    entity_capability::CapabilityToken {
+        minted_under: None,
+        grants: wildcard_handler_grant(),
+        granter: entity_capability::Granter::Single(h.local_identity_hash),
+        grantee: h.local_identity_hash,
+        parent: None,
+        created_at: 0,
+        expires_at,
+        not_before: None,
+        delegation_caveats: None,
+    }
+}
+
+/// Bind a revocation marker for `target` and run the cascade hook over it,
+/// as the tree's dispatcher does after the bind.
+fn s76_revoke_and_fire(
+    h: &Harness,
+    hook: &crate::link_cascade::PeerConfigLinkCascade,
+    target: Hash,
+) {
+    use entity_store::SyncTreeHook;
+    assert!(entity_handler::write_revocation_marker(
+        &h.local_peer_id,
+        &target,
+        h.local_identity_hash,
+        None,
+        1,
+        h.content_store.as_ref(),
+        h.location_index.as_ref(),
+    ));
+    let path = entity_hash::revocation_marker_path(&h.local_peer_id, &target);
+    let marker = h.location_index.get(&path).unwrap();
+    hook.on_tree_change(
+        &entity_store::TreeChangeEvent {
+            path,
+            hash: marker,
+            previous_hash: None,
+            new_hash: Some(marker),
+            change_type: entity_store::ChangeType::Created,
+            context: None,
+        },
+        &mut entity_store::ExecutionContext::default(),
+    )
+    .unwrap();
+}
+
+/// ⛔ **Repair set §7.6 item 4 (ruled 2026-11-09; cut D D-4): revoking
+/// `peer_config`'s `minted_under` revokes the controller caps minted from
+/// it.** A caller with no `expires_at` gives the record and its caps none, so
+/// before this the caps outlived the caller's revocation forever — only the
+/// next arrival's mint saw it. Controls (go's): a marker for another token, a
+/// cap the record did not mint, a record the peer wrote as its own act.
+#[tokio::test]
+async fn s76_revoking_the_records_link_revokes_the_controller_caps_minted_from_it() {
+    let (h, q, _, _) = d15_fixture();
+    let handler = Arc::new(h.handler());
+    let hook = crate::link_cascade::PeerConfigLinkCascade::new(handler.clone());
+    let presented = s76_presented(&h, None);
+    let r = s76_configure_as_caller(&h, &handler, q, &presented).await;
+    assert_eq!(status_code(&r), (STATUS_OK, String::new()), "configure");
+    let ctrl = h.peer("ctrl");
+    assert!(
+        h.cap_live_for(ctrl),
+        "fixture: the record minted ctrl's cap"
+    );
+    assert_eq!(
+        cap_token_for(&h, ctrl).expires_at,
+        None,
+        "item 4: no expiry to bound it"
+    );
+
+    // A cap the record did not mint, at the same prefix (other grants).
+    let other = h.peer("agent");
+    handler
+        .issue_peer_to_controller_cap(&other, &wildcard_handler_grant(), None, None, None)
+        .unwrap();
+    assert!(h.cap_live_for(other));
+
+    // Control: a marker for another token leaves the record's caps alone.
+    s76_revoke_and_fire(
+        &h,
+        &hook,
+        entity_hash::Hash::sha256_over_bytes(b"another token"),
+    );
+    assert!(
+        h.cap_live_for(ctrl),
+        "control: another token's marker revokes nothing"
+    );
+
+    s76_revoke_and_fire(&h, &hook, presented.to_entity().unwrap().content_hash);
+    assert!(
+        !h.cap_live_for(ctrl),
+        "§7.6 item 4: the record's link is revoked, so the cap minted from it is"
+    );
+    assert!(
+        h.cap_live_for(other),
+        "control: a cap the record did not mint stands"
+    );
+}
+
+/// The control the cascade must NOT reach: a record the peer wrote as its
+/// own act carries no link, so no marker ends it.
+#[tokio::test]
+async fn s76_a_peer_own_record_is_never_cascaded() {
+    let (h, q, _, _) = d15_fixture();
+    let handler = Arc::new(h.handler());
+    let hook = crate::link_cascade::PeerConfigLinkCascade::new(handler.clone());
+    let params = to_ecf(&Value::Map(vec![
+        (text("controller_grants"), Value::Array(vec![])),
+        (text("trusts_quorum"), Value::Bytes(q.to_bytes().to_vec())),
+    ]));
+    let r = handler
+        .handle(&own_ctx(
+            &handler,
+            "configure",
+            Some(&h.qualify(crate::paths::PATH_PEER_CONFIG)),
+            params,
+        ))
+        .await
+        .expect("handle ok");
+    assert_eq!(status_code(&r), (STATUS_OK, String::new()));
+    assert_eq!(
+        read_pc(&h).minted_under,
+        None,
+        "fixture: the peer's own act"
+    );
+    let ctrl = h.peer("ctrl");
+    assert!(h.cap_live_for(ctrl));
+    s76_revoke_and_fire(
+        &h,
+        &hook,
+        entity_hash::Hash::sha256_over_bytes(b"any token"),
+    );
+    assert!(h.cap_live_for(ctrl), "a peer-own record has no link to end");
+}
+
+/// ⛔ **A record that would be born dead is `403 capability_expired`, and
+/// nothing is written** (repair set §7.6, ruled 2026-11-09). This answered
+/// 200 and issued the caps over a record no mint could read. Both arms: a
+/// fresh peer, and over a bound record (which must be left unchanged).
+#[tokio::test]
+async fn s76_a_record_born_dead_is_capability_expired_and_writes_nothing() {
+    let (h, q, _, _) = d15_fixture();
+    let handler = h.handler();
+    let pc_path = h.qualify(crate::paths::PATH_PEER_CONFIG);
+    let ctrl = h.peer("ctrl");
+    let dead = s76_presented(&h, Some(1));
+    let r = s76_configure_as_caller(&h, &handler, q, &dead).await;
+    assert_eq!(
+        status_code(&r),
+        (
+            entity_handler::STATUS_FORBIDDEN,
+            "capability_expired".into()
+        ),
+        "fresh peer"
+    );
+    assert!(
+        h.location_index.get(&pc_path).is_none(),
+        "no record written"
+    );
+    assert!(!h.cap_live_for(ctrl), "no cap issued");
+
+    let live = s76_presented(&h, Some(4_102_444_800_000));
+    let r = s76_configure_as_caller(&h, &handler, q, &live).await;
+    assert_eq!(
+        status_code(&r),
+        (STATUS_OK, String::new()),
+        "control: a live record"
+    );
+    let bound = h.location_index.get(&pc_path).unwrap();
+    let cap_before = cap_token_for(&h, ctrl);
+    let r = s76_configure_as_caller(&h, &handler, q, &dead).await;
+    assert_eq!(
+        status_code(&r),
+        (
+            entity_handler::STATUS_FORBIDDEN,
+            "capability_expired".into()
+        ),
+        "over a bound record"
+    );
+    assert_eq!(
+        h.location_index.get(&pc_path),
+        Some(bound),
+        "record unchanged"
+    );
+    assert_eq!(cap_token_for(&h, ctrl), cap_before, "cap unchanged");
+}
+
 /// §7.6 rule 1 / §6.0f: the peer's own `configure` records no link; a
 /// dispatch with no principal that is NOT the peer's own act is refused —
 /// it was silently treated as the peer's, and wrote an unbounded record.
@@ -5713,6 +5965,271 @@ async fn a_recovery_of_a_handoff_binds_at_the_certs_tier() {
         h.location_index.get(&h.qualify(&path_public_cert(&hash))),
         Some(hash),
         "bound at the cert's tier"
+    );
+}
+
+// ===========================================================================
+// IDENTITY repair set §7.9 — the controller-cap index (cut E, E-2)
+// ===========================================================================
+
+/// A caller's presented token, distinct per `n` (its `created_at`), with no
+/// `expires_at` — the case time cannot bound.
+fn r79_caller(h: &Harness, n: u64) -> entity_capability::CapabilityToken {
+    let mut t = s76_presented(h, None);
+    t.created_at = n;
+    t
+}
+
+fn r79_hash(t: &entity_capability::CapabilityToken) -> Hash {
+    t.to_entity().unwrap().content_hash
+}
+
+/// The cap bound at `grantee`'s slot now.
+fn r79_slot(h: &Harness, grantee: Hash) -> Hash {
+    r79_hash(&cap_token_for(h, grantee))
+}
+
+fn r79_marked(h: &Harness, cap: Hash) -> bool {
+    h.location_index
+        .get(&entity_hash::revocation_marker_path(&h.local_peer_id, &cap))
+        .is_some()
+}
+
+/// Two callers configure for `ctrl`, back to back: `(P1, K1, P2, K1′)`.
+async fn r79_two_records(
+    h: &Harness,
+    handler: &IdentityHandler,
+    q: Hash,
+) -> (
+    entity_capability::CapabilityToken,
+    Hash,
+    entity_capability::CapabilityToken,
+    Hash,
+) {
+    let ctrl = h.peer("ctrl");
+    let (p1, p2) = (r79_caller(h, 1), r79_caller(h, 2));
+    let r = s76_configure_as_caller(h, handler, q, &p1).await;
+    assert_eq!(status_code(&r), (STATUS_OK, String::new()), "P1 configures");
+    let k1 = r79_slot(h, ctrl);
+    let r = s76_configure_as_caller(h, handler, q, &p2).await;
+    assert_eq!(status_code(&r), (STATUS_OK, String::new()), "P2 configures");
+    let k1b = r79_slot(h, ctrl);
+    (p1, k1, p2, k1b)
+}
+
+/// ⛔ **§7.9 — the measured escape (py `A-PY-09a-1`).** P1 configures (K1), P2
+/// configures (K1′, bound over K1), P1 is revoked: K1 is marked and K1′ is
+/// not. A cascade that reads the slots or the current record never finds K1.
+#[tokio::test]
+async fn r79_a_replaced_records_cap_is_revoked_with_its_own_link() {
+    let (h, q, _, _) = d15_fixture();
+    let handler = Arc::new(h.handler());
+    let hook = crate::link_cascade::PeerConfigLinkCascade::new(handler.clone());
+    let (p1, k1, _, k1b) = r79_two_records(&h, &handler, q).await;
+    assert_ne!(k1, k1b, "fixture: two caps");
+    s76_revoke_and_fire(&h, &hook, r79_hash(&p1));
+    assert!(
+        r79_marked(&h, k1),
+        "K1's link is revoked, so K1 is (§7.9 rule 2)"
+    );
+    assert!(!r79_marked(&h, k1b), "K1′'s link holds");
+}
+
+/// ⛔ **§7.9 — the over-revocation control, and §3 of go `-09-g`: two
+/// same-terms records mint two caps.** P1 (K1), P2 (K1′), P2 revoked: K1′ is
+/// marked and K1 is not. Our records' caps carry the same grants and no
+/// `expires_at`, so two configures inside one millisecond minted ONE cap for
+/// both links before this — the row's first check.
+#[tokio::test]
+async fn r79_a_later_records_revocation_leaves_an_earlier_records_cap() {
+    let (h, q, _, _) = d15_fixture();
+    let handler = Arc::new(h.handler());
+    let hook = crate::link_cascade::PeerConfigLinkCascade::new(handler.clone());
+    let (_, k1, p2, k1b) = r79_two_records(&h, &handler, q).await;
+    assert_ne!(
+        k1, k1b,
+        "§7.9 rule 4: a mint that would reproduce a cap another link holds takes a later created_at"
+    );
+    s76_revoke_and_fire(&h, &hook, r79_hash(&p2));
+    assert!(r79_marked(&h, k1b), "K1′'s link is revoked");
+    assert!(!r79_marked(&h, k1), "K1's link holds: not over-revoked");
+}
+
+/// ⛔ **G-09g-3, measured in-process: same-terms mints in one millisecond are
+/// distinct caps.** Forty back-to-back pairs of configures by two callers;
+/// every pair must mint two caps.
+#[tokio::test]
+async fn r79_same_terms_configures_in_one_millisecond_mint_distinct_caps() {
+    let (h, q, _, _) = d15_fixture();
+    let handler = h.handler();
+    let ctrl = h.peer("ctrl");
+    let mut same = 0;
+    for n in 0..40u64 {
+        let r = s76_configure_as_caller(&h, &handler, q, &r79_caller(&h, 100 + 2 * n)).await;
+        assert_eq!(status_code(&r), (STATUS_OK, String::new()));
+        let a = r79_slot(&h, ctrl);
+        let r = s76_configure_as_caller(&h, &handler, q, &r79_caller(&h, 101 + 2 * n)).await;
+        assert_eq!(status_code(&r), (STATUS_OK, String::new()));
+        if r79_slot(&h, ctrl) == a {
+            same += 1;
+        }
+    }
+    assert_eq!(same, 0, "pairs that minted one cap under two links");
+}
+
+/// ⛔ **§7.9 — §6.4's two-mint arm.** Two records each mint for ctrl, then
+/// ctrl's controller cert is revoked: K1 AND K1′ are marked. Landed §6.4
+/// walked the slots and marked K1′ only.
+#[tokio::test]
+async fn r79_revoking_the_controller_marks_every_cap_it_was_granted() {
+    let (h, q, _, _) = d15_fixture();
+    let handler = h.handler();
+    let (_, k1, _, k1b) = r79_two_records(&h, &handler, q).await;
+    handler.revoke_peer_to_controller_cap(&h.peer("ctrl"));
+    assert!(r79_marked(&h, k1b), "the bound cap");
+    assert!(
+        r79_marked(&h, k1),
+        "§7.9 rule 2: the cap the slot no longer binds"
+    );
+}
+
+/// ⛔ **§7.9 — the lockout control (rule 4).** P1 configures (K1), P1 is
+/// revoked (K1 marked), P2 configures with the same grants: the slot binds a
+/// NEW cap, unmarked.
+#[tokio::test]
+async fn r79_a_revoked_cap_does_not_lock_the_controller_out() {
+    let (h, q, _, _) = d15_fixture();
+    let handler = Arc::new(h.handler());
+    let hook = crate::link_cascade::PeerConfigLinkCascade::new(handler.clone());
+    let ctrl = h.peer("ctrl");
+    let p1 = r79_caller(&h, 1);
+    let r = s76_configure_as_caller(&h, &handler, q, &p1).await;
+    assert_eq!(status_code(&r), (STATUS_OK, String::new()));
+    let k1 = r79_slot(&h, ctrl);
+    s76_revoke_and_fire(&h, &hook, r79_hash(&p1));
+    assert!(r79_marked(&h, k1), "fixture: K1 revoked");
+    let r = s76_configure_as_caller(&h, &handler, q, &r79_caller(&h, 2)).await;
+    assert_eq!(status_code(&r), (STATUS_OK, String::new()));
+    let k2 = r79_slot(&h, ctrl);
+    assert_ne!(k2, k1, "a new cap");
+    assert!(!r79_marked(&h, k2), "and it is live");
+}
+
+/// ⛔ **§7.9 — the self-rooted control, and the cascade's fixed point.** ctrl
+/// configures presenting its own cap K1: the record's link is K1, and the slot
+/// binds K2. Both live. Then P is revoked: K1 is marked, and K2 with it,
+/// because K1's marker ends the record minted under it (rule 2's re-entry).
+#[tokio::test]
+async fn r79_a_record_minted_under_a_controller_cap_ends_with_it() {
+    let (h, q, _, _) = d15_fixture();
+    let handler = Arc::new(h.handler());
+    let hook = crate::link_cascade::PeerConfigLinkCascade::new(handler.clone());
+    let ctrl = h.peer("ctrl");
+    let p = r79_caller(&h, 1);
+    let r = s76_configure_as_caller(&h, &handler, q, &p).await;
+    assert_eq!(status_code(&r), (STATUS_OK, String::new()));
+    let k1_token = cap_token_for(&h, ctrl);
+    let k1 = r79_hash(&k1_token);
+    let r = s76_configure_as_caller(&h, &handler, q, &k1_token).await;
+    assert_eq!(
+        status_code(&r),
+        (STATUS_OK, String::new()),
+        "ctrl configures under K1"
+    );
+    assert_eq!(
+        read_pc(&h).minted_under,
+        Some(k1),
+        "fixture: the link is K1"
+    );
+    let k2 = r79_slot(&h, ctrl);
+    assert_ne!(k1, k2);
+    assert!(!r79_marked(&h, k1) && !r79_marked(&h, k2), "both live");
+    s76_revoke_and_fire(&h, &hook, r79_hash(&p));
+    assert!(r79_marked(&h, k1), "K1's link is revoked");
+    assert!(
+        r79_marked(&h, k2),
+        "K2's link is K1, which is now revoked: the cascade runs to a fixed point"
+    );
+}
+
+/// ⛔ **Repair set §7.7, step 4a at a LINK (cut E, E-1; go's
+/// `identity_r77_step_4a_…`).** Four-key at the identity's agent: Q4 → c4
+/// (internal controller) → i (identifier). M, a PUBLIC agent cert for m signed
+/// by c4, is §9.2-confined, and a local create keeps it bound. B, an INTERNAL
+/// cert m signs for n, is not under `public/`, so refusing B is the link's
+/// verdict: `400 attestation_not_verified`. Control: M signed by i, and B
+/// verifies.
+#[tokio::test]
+async fn r77_step_4a_a_confined_public_link_does_not_authorize_the_cert_below_it() {
+    for (signer, confined) in [("c4", true), ("i", false)] {
+        let mut h = Harness::new();
+        for (n, seed) in [("a4", 100), ("c4", 101), ("i", 102), ("m", 103), ("n", 104)] {
+            h.add_peer(n, seed);
+        }
+        let q4 = h.add_quorum(&["a4"], 1);
+        h.identity_hashes.insert("q4".into(), q4);
+        h.add_identity_cert("q4", "c4", "controller", "internal", &["a4"], None);
+        h.add_identity_cert("c4", "i", "identifier", "internal", &["c4"], None);
+        h.trust_quorum(q4);
+        let m = h.add_identity_cert(signer, "m", "agent", "public", &[signer], None);
+        let handler = h.handler();
+        let r = h.process(&handler, &h.qualify(&path_public_cert(&m))).await;
+        let expect_m = if confined {
+            (400, "attestation_not_verified".to_string())
+        } else {
+            (STATUS_OK, String::new())
+        };
+        assert_eq!(status_code(&r), expect_m, "M signed by {signer}");
+        let b = h.add_identity_cert("m", "n", "agent", "internal", &["m"], None);
+        let r = h
+            .process(&handler, &h.qualify(&path_internal_cert(&b)))
+            .await;
+        let expect_b = if confined {
+            (400, "attestation_not_verified".to_string())
+        } else {
+            (STATUS_OK, String::new())
+        };
+        assert_eq!(
+            status_code(&r),
+            expect_b,
+            "B below M signed by {signer}: step 4a reaches every link"
+        );
+    }
+}
+
+/// ⛔ **Step 4a at a link BOUND NOWHERE is placed by its `mode`** (one rule:
+/// `lifecycle::under_public`, go `underPublic`). The same four-key rig, but M
+/// is held — indexed and stored, as a link carried in `included` is — and not
+/// bound at any tier path. Step 4a asked only "bound at the public path", so
+/// M was no public statement and B verified below it; go refuses B.
+#[tokio::test]
+async fn r77_step_4a_a_confined_link_bound_nowhere_is_placed_by_its_mode() {
+    let mut h = Harness::new();
+    for (n, seed) in [("a4", 100), ("c4", 101), ("i", 102), ("m", 103), ("n", 104)] {
+        h.add_peer(n, seed);
+    }
+    let q4 = h.add_quorum(&["a4"], 1);
+    h.identity_hashes.insert("q4".into(), q4);
+    h.add_identity_cert("q4", "c4", "controller", "internal", &["a4"], None);
+    h.add_identity_cert("c4", "i", "identifier", "internal", &["c4"], None);
+    h.trust_quorum(q4);
+    let m = h.add_identity_cert("c4", "m", "agent", "public", &["c4"], None);
+    let m_path = h.qualify(&path_public_cert(&m));
+    assert_eq!(
+        h.location_index.remove(&m_path),
+        Some(m),
+        "fixture: M was bound"
+    );
+    assert!(h.attestation_index.get(&m).is_some(), "fixture: M is held");
+    let b = h.add_identity_cert("m", "n", "agent", "internal", &["m"], None);
+    let handler = h.handler();
+    let r = h
+        .process(&handler, &h.qualify(&path_internal_cert(&b)))
+        .await;
+    assert_eq!(
+        status_code(&r),
+        (400, "attestation_not_verified".to_string()),
+        "a confined mode-public link bound nowhere does not authorize the cert below it"
     );
 }
 
@@ -6243,4 +6760,859 @@ async fn a_put_of_a_k_of_n_cert_keeps_its_carried_entitled_signatures() {
         !run(false).await,
         "control: nothing carried, nothing signs it: unbound"
     );
+}
+
+// ===========================================================================
+// IDENTITY repair set §7.10, §7.11 — cut F (F-1, F-2's recovery half, F-3),
+// and a local create runs phase 2 (go `-09-k` §4, G-R09k-2)
+// ===========================================================================
+
+/// Q's public controller cert for `name`, with `expires_at`, signed K-of-N.
+fn f_controller_cert(h: &mut Harness, q: Hash, name: &str, expires_at: Option<u64>) -> Hash {
+    let mut properties = vec![
+        (text("function"), text("controller")),
+        (text("kind"), text(KIND_IDENTITY_CERT)),
+        (text("mode"), text("public")),
+    ];
+    properties.sort_by(|a, b| a.0.as_text().unwrap_or("").cmp(b.0.as_text().unwrap_or("")));
+    let att = AttestationData {
+        attesting: q,
+        attested: h.peer(name),
+        properties,
+        supersedes: None,
+        not_before: None,
+        expires_at,
+    };
+    h.bind_signed(att, &["k1", "k2"])
+}
+
+fn f_now() -> u64 {
+    entity_capability::validity::wall_clock_ms()
+}
+
+/// §5.5 at `at`, with the recommended skew declared — the pinned clock.
+fn f_valid_at(t: &entity_capability::CapabilityToken, at: u64) -> bool {
+    let s = entity_capability::validity::RECOMMENDED_SKEW_MS;
+    entity_capability::validity::capability_validity(
+        t.created_at,
+        t.not_before,
+        t.expires_at,
+        &entity_capability::validity::Clocks::at(at, 0, s),
+    )
+    .is_valid()
+}
+
+/// ⛔ **§7.10 — what a check set must drive, at `configure`.** A controller
+/// cert with `expires_at` T, configured as the peer's own act → the cap is
+/// admitted before T and refused after T (+ skew, pinned clock). It carried
+/// the record's `expires_at` alone — none — so it stood past the cert
+/// (go's `identity_r80_a_controller_cap_ends_no_later_than_its_cert` FAILed
+/// here at `1f9b722`). A cert with no `expires_at` imposes none (`ctrl`).
+#[tokio::test]
+async fn r710_a_controller_cap_ends_no_later_than_its_cert() {
+    let (mut h, q, _, _) = d15_fixture();
+    let t = f_now() + 60_000;
+    let _ = f_controller_cert(&mut h, q, "ctrl_new", Some(t));
+    let handler = h.handler();
+    let mut grantees = configure_grantees(&h, &handler, q).await;
+    grantees.sort();
+    let mut want = vec![h.peer("ctrl"), h.peer("ctrl_new")];
+    want.sort();
+    assert_eq!(grantees, want, "fixture: both controllers are minted");
+    let k = cap_token_for(&h, h.peer("ctrl_new"));
+    assert_eq!(
+        k.expires_at,
+        Some(t),
+        "the cap ends at its cert's expires_at"
+    );
+    assert!(f_valid_at(&k, t - 1), "admitted before T");
+    let s = entity_capability::validity::RECOMMENDED_SKEW_MS;
+    assert!(
+        !f_valid_at(&k, t + s),
+        "refused after T, past the declared skew"
+    );
+    assert_eq!(
+        cap_token_for(&h, h.peer("ctrl")).expires_at,
+        None,
+        "a cert with no expires_at imposes none"
+    );
+}
+
+/// ⛔ **§7.10 on the ARRIVAL road** — the same bound when the cert arrives
+/// after `configure` (§6.3's `maybe_issue_local_controller_cap`).
+#[tokio::test]
+async fn r710_an_arriving_controller_cert_bounds_its_cap_too() {
+    let (mut h, q, _, _) = d15_fixture();
+    let handler = h.handler();
+    let _ = configure_grantees(&h, &handler, q).await;
+    let t = f_now() + 60_000;
+    let cert = f_controller_cert(&mut h, q, "ctrl_new", Some(t));
+    assert_eq!(process(&h, &handler, cert).await, (STATUS_OK, None));
+    assert_eq!(cap_token_for(&h, h.peer("ctrl_new")).expires_at, Some(t));
+}
+
+/// ⛔ **§7.10 amended — the bound is the holder's ROAD** (repair set §7.12,
+/// cut G G-3): each road of a key bounds it by its EARLIEST `expires_at` (a
+/// handoff's road includes the cert it rotated); several roads of one key take
+/// the latest of those; a road with none imposes none; and the record still
+/// bounds it. Under the per-statement bound a handoff with no `expires_at` of
+/// a cert ending at 10 minted a cap with no end.
+#[test]
+fn r710_the_bound_is_the_road_the_latest_road_wins_and_none_imposes_none() {
+    use crate::holders::{Holder, Roads};
+    let c = Hash::compute("test", b"c");
+    let other = Hash::compute("test", b"other");
+    let st = |seed: &[u8], attested: Hash, exp: Option<u64>| {
+        (
+            Hash::compute("test", seed),
+            AttestationData {
+                attesting: other,
+                attested,
+                properties: vec![],
+                supersedes: None,
+                not_before: None,
+                expires_at: exp,
+            },
+        )
+    };
+    let holder = |road: Vec<(Hash, AttestationData)>| Holder {
+        head: road[0].clone(),
+        road,
+    };
+    let roads = |heads: Vec<Holder>| Roads {
+        heads,
+        counted: vec![],
+    };
+    // A handoff with no end, of a cert ending at 10: the road ends at 10.
+    let handed = roads(vec![holder(vec![
+        st(b"h", c, None),
+        st(b"c", other, Some(10)),
+    ])]);
+    assert_eq!(
+        handed.cap_expiry(&c, None),
+        Some(10),
+        "the rotated cert bounds it"
+    );
+    assert_eq!(
+        handed.cap_expiry(&c, Some(7)),
+        Some(7),
+        "the record bounds it"
+    );
+    let two = roads(vec![
+        holder(vec![st(b"a", c, Some(10))]),
+        holder(vec![st(b"b", c, Some(30)), st(b"r", other, Some(20))]),
+        holder(vec![st(b"o", other, Some(5))]),
+    ]);
+    assert_eq!(
+        two.cap_expiry(&c, None),
+        Some(20),
+        "the latest road, of c's only"
+    );
+    let open = roads(vec![
+        holder(vec![st(b"a", c, Some(10))]),
+        holder(vec![st(b"n", c, None)]),
+    ]);
+    assert_eq!(
+        open.cap_expiry(&c, None),
+        None,
+        "a road with none imposes none"
+    );
+    assert_eq!(open.cap_expiry(&c, Some(7)), Some(7));
+}
+
+/// ⛔ **§7.10's control, on the LOCAL road — and G-R09k-2 measured.** The
+/// cert is renewed before T by a local `supersede_attestation` (T2 > T) → a
+/// NEW cap whose `expires_at` is T2, admitted after T. A local create ran
+/// phase 1 only and the arrival pass runs on a merge alone, so the renewal
+/// minted nothing and the controller was locked out at T (go `-09-k` §4: go's
+/// own `d23ea2d`; read at our source, and live here).
+#[tokio::test]
+async fn r710_a_renewal_created_here_mints_the_new_cap() {
+    let (mut h, q, _, _) = d15_fixture();
+    let t = f_now() + 60_000;
+    let t2 = t + 60_000;
+    let cert = f_controller_cert(&mut h, q, "ctrl_new", Some(t));
+    let handler = h.handler();
+    let _ = configure_grantees(&h, &handler, q).await;
+    let k = cap_token_for(&h, h.peer("ctrl_new"));
+    assert_eq!(k.expires_at, Some(t), "fixture: K ends at T");
+
+    let predecessor = h.attestation_index.get(&cert).unwrap();
+    let params = to_ecf(&Value::Map(vec![
+        (
+            text("attested"),
+            Value::Bytes(predecessor.attested.to_bytes().to_vec()),
+        ),
+        (
+            text("attesting"),
+            Value::Bytes(predecessor.attesting.to_bytes().to_vec()),
+        ),
+        (text("expires_at"), entity_ecf::integer(t2 as i64)),
+        (text("supersedes"), Value::Bytes(cert.to_bytes().to_vec())),
+    ]));
+    let successor = AttestationData {
+        supersedes: Some(cert),
+        expires_at: Some(t2),
+        ..predecessor.clone()
+    };
+    let mut ctx = build_ctx_as_caller(&h, &handler, "supersede_attestation", None, params);
+    ctx.included
+        .extend(h.carried(&successor.to_entity().unwrap().content_hash, &["k1", "k2"]));
+    let r = handler.handle(&ctx).await.expect("handle ok");
+    assert_eq!(status_code(&r), (STATUS_OK, String::new()), "the renewal");
+
+    let k2 = cap_token_for(&h, h.peer("ctrl_new"));
+    assert_ne!(
+        r79_hash(&k2),
+        r79_hash(&k),
+        "a new cap is minted on the local road"
+    );
+    assert_eq!(k2.expires_at, Some(t2), "bounded by the renewal");
+    let s = entity_capability::validity::RECOMMENDED_SKEW_MS;
+    assert!(f_valid_at(&k2, t + s), "admitted after T");
+    assert!(h.cap_live_for(h.peer("ctrl_new")));
+}
+
+/// ⛔ **§7.11 — a recovery of the anchor's controller ends the old key's caps
+/// and mints for the new key.** Q's recovery of C's cert onto C′ → K_C is
+/// MARKED (rule 2, through the index) and C′ is minted a cap (rule 1). It
+/// moved the handle cache only, so K_C stayed presentable (go's
+/// `identity_r80_a_recovery_ends_the_superseded_keys_cap`: K_C still 200 at
+/// `1f9b722`) and C′ got nothing until a `configure`. **Control:** a recovery
+/// by Q′, another identity's quorum, ends nothing here and mints nothing.
+#[tokio::test]
+async fn r711_a_recovery_ends_the_superseded_keys_cap_and_mints_the_new_keys() {
+    let (mut h, q, q2, cert) = d15_fixture();
+    let (ctrl, ctrl_new) = (h.peer("ctrl"), h.peer("ctrl_new"));
+    let handler = h.handler();
+    assert_eq!(configure_grantees(&h, &handler, q).await, vec![ctrl]);
+    let k_c = r79_slot(&h, ctrl);
+
+    let foreign = h.bind_signed(
+        lifecycle_event(
+            KIND_IDENTITY_ROTATION_RECOVERY,
+            q2,
+            ctrl_new,
+            cert,
+            Some(ctrl),
+            0,
+        ),
+        &["z"],
+    );
+    let _ = process(&h, &handler, foreign).await;
+    assert!(
+        !r79_marked(&h, k_c),
+        "control: Q′'s recovery ends no cap here"
+    );
+    assert!(!h.cap_live_for(ctrl_new), "control: and mints none");
+
+    let rec = h.bind_signed(
+        lifecycle_event(
+            KIND_IDENTITY_ROTATION_RECOVERY,
+            q,
+            ctrl_new,
+            cert,
+            Some(ctrl),
+            0,
+        ),
+        &["k1", "k2"],
+    );
+    assert_eq!(
+        process(&h, &handler, rec).await,
+        (STATUS_OK, None),
+        "Q's recovery"
+    );
+    assert!(
+        r79_marked(&h, k_c),
+        "§7.11 rule 2: the superseded key's cap is marked"
+    );
+    assert!(!h.cap_live_for(ctrl));
+    assert!(
+        h.cap_live_for(ctrl_new),
+        "§7.11 rule 1: the recovered key is minted the cap the recovery restores"
+    );
+}
+
+// ===========================================================================
+// IDENTITY repair set §7.12 — cut G: a handoff moves the function (G-1…G-3),
+// and §7.11 rule 2 amended (an ending reaches every holder it ends)
+// ===========================================================================
+
+/// The handoff H of `target` from `from` to `to`, dual-signed, bound public.
+fn g_handoff(h: &mut Harness, from: &str, to: &str, target: Hash) -> Hash {
+    let (f, t) = (h.peer(from), h.peer(to));
+    h.bind_signed(
+        lifecycle_event(KIND_IDENTITY_ROTATION_HANDOFF, f, t, target, None, 0),
+        &[from, to],
+    )
+}
+
+/// The holders of `controller` under `q`, by key.
+fn g_holder_keys(_h: &Harness, handler: &IdentityHandler, q: Hash) -> Vec<Hash> {
+    let none = HashMap::new();
+    let actx = handler.ctx(&none);
+    let mut keys: Vec<Hash> = crate::holders::controller_holders(&q, &actx)
+        .heads
+        .iter()
+        .map(|x| x.head.1.attested)
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// ⛔ **§7.12 line 1 — a handoff ARRIVING BY SYNC moves the controller cap.**
+/// The anchor's controller cert C for `ctrl`, then H (ctrl → ctrl_new, target
+/// C) merged → ctrl_new's cap is admitted and K_C is marked. Every reader
+/// looked up `attesting == Q` and a handoff's `attesting` is the old key, so
+/// the merge minted nothing and K_C stood (go's
+/// `identity_r81_a_handoff_arriving_by_sync_moves_the_controller_cap`: K_C
+/// 200 at `a911d1b`).
+#[tokio::test]
+async fn r712_a_handoff_arriving_by_sync_moves_the_controller_cap() {
+    let (mut h, q, _, cert) = d15_fixture();
+    let (ctrl, ctrl_new) = (h.peer("ctrl"), h.peer("ctrl_new"));
+    let handler = Arc::new(h.handler());
+    assert_eq!(configure_grantees(&h, &handler, q).await, vec![ctrl]);
+    let k_c = r79_slot(&h, ctrl);
+    let li = arrival_dispatcher(&h, &handler);
+
+    let ho = g_handoff(&mut h, "ctrl", "ctrl_new", cert);
+    let p = h.qualify(&path_public_cert(&ho));
+    li.merge_committed(&[(p.clone(), ho)]);
+    assert_eq!(h.location_index.get(&p), Some(ho), "fixture: H is kept");
+    assert!(h.cap_live_for(ctrl_new), "the new key is minted the cap");
+    assert!(r79_marked(&h, k_c), "the old key's cap is marked");
+    assert!(!h.cap_live_for(ctrl));
+}
+
+/// ⛔ **§7.12 line 2 — the same H CREATED LOCALLY** (§7.13 item 1): the same
+/// result, through `create_attestation` with H's two signatures carried.
+#[tokio::test]
+async fn r712_a_handoff_created_locally_moves_the_controller_cap() {
+    let (h, q, _, cert) = d15_fixture();
+    let (ctrl, ctrl_new) = (h.peer("ctrl"), h.peer("ctrl_new"));
+    let handler = h.handler();
+    assert_eq!(configure_grantees(&h, &handler, q).await, vec![ctrl]);
+    let k_c = r79_slot(&h, ctrl);
+
+    let ho = lifecycle_event(
+        KIND_IDENTITY_ROTATION_HANDOFF,
+        ctrl,
+        ctrl_new,
+        cert,
+        None,
+        0,
+    );
+    let params = to_ecf(&Value::Map(vec![
+        (text("attested"), Value::Bytes(ctrl_new.to_bytes().to_vec())),
+        (text("attesting"), Value::Bytes(ctrl.to_bytes().to_vec())),
+        (
+            text("properties"),
+            Value::Map(vec![
+                (text("kind"), text(KIND_IDENTITY_ROTATION_HANDOFF)),
+                (text("target_cert"), Value::Bytes(cert.to_bytes().to_vec())),
+            ]),
+        ),
+    ]));
+    let mut ctx = build_ctx_as_caller(&h, &handler, "create_attestation", None, params);
+    ctx.included
+        .extend(h.carried(&ho.to_entity().unwrap().content_hash, &["ctrl", "ctrl_new"]));
+    let r = handler.handle(&ctx).await.expect("handle ok");
+    assert_eq!(
+        status_code(&r),
+        (STATUS_OK, String::new()),
+        "H, created here"
+    );
+    assert!(h.cap_live_for(ctrl_new), "the new key is minted the cap");
+    assert!(r79_marked(&h, k_c), "the old key's cap is marked");
+}
+
+/// ⛔ **§7.12 line 3 — `configure` after H mints for the new key ONLY.**
+/// Phase 2 looked up `attesting == trusts_quorum`, so it minted for ctrl and
+/// never for ctrl_new.
+#[tokio::test]
+async fn r712_configure_after_a_handoff_mints_for_the_new_key_only() {
+    let (mut h, q, _, cert) = d15_fixture();
+    let _ = g_handoff(&mut h, "ctrl", "ctrl_new", cert);
+    let handler = h.handler();
+    assert_eq!(
+        configure_grantees(&h, &handler, q).await,
+        vec![h.peer("ctrl_new")]
+    );
+}
+
+/// ⛔ **§7.12 line 4 — the `identity-resolved` resolver after H answers the
+/// new key** (`walk_cert_chain_to_current_controller`, through the
+/// registered resolver itself). It kept answering ctrl, while a contact had
+/// moved its entry to ctrl_new (§9.4).
+#[tokio::test]
+async fn r712_the_resolved_controller_after_a_handoff_is_the_new_key() {
+    let (mut h, q, _, cert) = d15_fixture();
+    let handler = h.handler();
+    handler.register_identity_resolved_resolver();
+    let resolve = |h: &Harness| {
+        let f = h
+            .resolver_registry
+            .lookup("identity-resolved")
+            .expect("resolver");
+        let mut visited = std::collections::HashSet::new();
+        let mut rctx = entity_quorum::ResolverContext {
+            content_store: &h.content_store,
+            location_index: &h.location_index,
+            as_of: None,
+            depth: 0,
+            visited: &mut visited,
+        };
+        f(&q, &mut rctx).ok()
+    };
+    assert_eq!(resolve(&h), Some(h.peer("ctrl")), "fixture: before H");
+    let _ = g_handoff(&mut h, "ctrl", "ctrl_new", cert);
+    assert_eq!(resolve(&h), Some(h.peer("ctrl_new")), "after H");
+}
+
+/// ⛔ **§7.12 control — a handoff of a CONTACT'S controller cert, under
+/// another quorum, mints nothing and marks nothing.** Q′ certified the SAME
+/// key ctrl (the shared-key case §7.11's anchor condition exists for); its
+/// handoff of that cert verifies and is kept, and it is on no road of ours.
+#[tokio::test]
+async fn r712_a_handoff_under_another_quorum_mints_and_marks_nothing() {
+    let (mut h, q, q2, _) = d15_fixture();
+    let (ctrl, ctrl_new) = (h.peer("ctrl"), h.peer("ctrl_new"));
+    let handler = Arc::new(h.handler());
+    assert_eq!(configure_grantees(&h, &handler, q).await, vec![ctrl]);
+    let k_c = r79_slot(&h, ctrl);
+    h.identity_hashes.insert("q2".into(), q2);
+    let theirs = h.add_identity_cert("q2", "ctrl", "controller", "public", &["z"], None);
+    let li = arrival_dispatcher(&h, &handler);
+    let ho = g_handoff(&mut h, "ctrl", "ctrl_new", theirs);
+    let p = h.qualify(&path_public_cert(&ho));
+    li.merge_committed(&[(p.clone(), ho)]);
+    assert_eq!(h.location_index.get(&p), Some(ho), "fixture: H is kept");
+    assert!(!h.cap_live_for(ctrl_new), "no cap is minted");
+    assert!(!r79_marked(&h, k_c), "none is marked");
+    assert_eq!(g_holder_keys(&h, &handler, q), vec![ctrl]);
+}
+
+/// ⛔ **§7.12 control — a recovery of C after H ends the new key's cap**, and
+/// the recovery's key is minted one (§7.11 rule 2 amended: an ending reaches
+/// every key handed off from what it ends). The recovery arm marked C's own
+/// key alone, so ctrl_new kept its cap past the recovery.
+#[tokio::test]
+async fn r712_a_recovery_after_a_handoff_ends_the_new_keys_cap() {
+    let (mut h, q, _, cert) = d15_fixture();
+    h.add_peer("rec", 22);
+    let (ctrl, ctrl_new, rec) = (h.peer("ctrl"), h.peer("ctrl_new"), h.peer("rec"));
+    let handler = h.handler();
+    let _ = configure_grantees(&h, &handler, q).await;
+    let ho = g_handoff(&mut h, "ctrl", "ctrl_new", cert);
+    assert_eq!(process(&h, &handler, ho).await, (STATUS_OK, None), "H");
+    assert!(
+        h.cap_live_for(ctrl_new),
+        "fixture: the handoff moved the cap"
+    );
+    let k_new = r79_slot(&h, ctrl_new);
+
+    let r = h.bind_signed(
+        lifecycle_event(KIND_IDENTITY_ROTATION_RECOVERY, q, rec, cert, Some(ctrl), 0),
+        &["k1", "k2"],
+    );
+    assert_eq!(
+        process(&h, &handler, r).await,
+        (STATUS_OK, None),
+        "Q's recovery of C"
+    );
+    assert!(r79_marked(&h, k_new), "the handed-off key's cap is marked");
+    assert!(h.cap_live_for(rec), "the recovery's key is minted the cap");
+    assert_eq!(g_holder_keys(&h, &handler, q), vec![rec]);
+}
+
+/// ⛔ **§7.12 control — a key holding `controller` by a SECOND live cert
+/// under the anchor keeps its cap across a handoff of the first** (§7.11 rule
+/// 2's exception: the cap is per key). ⚠ The second cert is public, made
+/// distinct by `not_before`, as item 55's row does: an internal one would
+/// confine ctrl under §9.2 and refuse H for that reason instead.
+#[tokio::test]
+async fn r712_a_key_holding_by_a_second_cert_keeps_its_cap_across_a_handoff() {
+    let (mut h, q, _, cert) = d15_fixture();
+    let (ctrl, ctrl_new) = (h.peer("ctrl"), h.peer("ctrl_new"));
+    let mut second = h.attestation_index.get(&cert).unwrap();
+    second.not_before = Some(1);
+    let second = h.bind_attestation(second);
+    h.sign_with(&second, &["k1", "k2"]);
+    let handler = h.handler();
+    assert_eq!(configure_grantees(&h, &handler, q).await, vec![ctrl]);
+    let k_c = r79_slot(&h, ctrl);
+    let ho = g_handoff(&mut h, "ctrl", "ctrl_new", cert);
+    assert_eq!(process(&h, &handler, ho).await, (STATUS_OK, None), "H");
+    assert!(h.cap_live_for(ctrl_new), "fixture: the new key is minted");
+    assert!(!r79_marked(&h, k_c), "ctrl still holds by its second cert");
+    let mut want = vec![ctrl, ctrl_new];
+    want.sort();
+    assert_eq!(g_holder_keys(&h, &handler, q), want);
+}
+
+/// ⛔ **§7.10 amended on a handoff's road** (G-3): C ends at T, H names no
+/// end → the new key's cap ends no later than T. Bounded by the head alone,
+/// it had no end at all.
+#[tokio::test]
+async fn r712_a_handoffs_cap_ends_no_later_than_the_cert_it_rotated() {
+    let (mut h, q, _, _) = d15_fixture();
+    h.add_peer("k_old", 23);
+    let t = f_now() + 60_000;
+    let c = f_controller_cert(&mut h, q, "k_old", Some(t));
+    let handler = h.handler();
+    let _ = configure_grantees(&h, &handler, q).await;
+    let ho = g_handoff(&mut h, "k_old", "ctrl_new", c);
+    assert_eq!(process(&h, &handler, ho).await, (STATUS_OK, None), "H");
+    assert_eq!(cap_token_for(&h, h.peer("ctrl_new")).expires_at, Some(t));
+}
+
+/// ⛔ **A REVOCATION of C reaches the key handed off from it** (§7.11 rule 2
+/// amended, `revoke_attestation`'s cascade): it marked `target.attested` for
+/// a controller cert alone. And a RETIREMENT of C, the same — both under the
+/// anchor.
+#[tokio::test]
+async fn r712_a_revocation_or_retirement_of_c_ends_the_handed_off_keys_cap() {
+    for retire in [false, true] {
+        let (mut h, q, _, cert) = d15_fixture();
+        let ctrl_new = h.peer("ctrl_new");
+        let handler = h.handler();
+        let _ = configure_grantees(&h, &handler, q).await;
+        let ho = g_handoff(&mut h, "ctrl", "ctrl_new", cert);
+        assert_eq!(process(&h, &handler, ho).await, (STATUS_OK, None), "H");
+        let k_new = r79_slot(&h, ctrl_new);
+        if retire {
+            let r = h.bind_signed(
+                lifecycle_event(KIND_IDENTITY_RETIREMENT, q, h.peer("ctrl"), cert, None, 0),
+                &["k1", "k2"],
+            );
+            assert_eq!(
+                process(&h, &handler, r).await,
+                (STATUS_OK, None),
+                "retirement"
+            );
+        } else {
+            let rev = AttestationData {
+                attesting: q,
+                attested: cert,
+                properties: vec![(text("kind"), text(entity_attestation::KIND_REVOCATION))],
+                supersedes: None,
+                not_before: None,
+                expires_at: None,
+            };
+            let params = to_ecf(&Value::Map(vec![(
+                text("target_hash"),
+                Value::Bytes(cert.to_bytes().to_vec()),
+            )]));
+            let mut ctx = build_ctx_as_caller(&h, &handler, "revoke_attestation", None, params);
+            ctx.included
+                .extend(h.carried(&rev.to_entity().unwrap().content_hash, &["k1", "k2"]));
+            let r = handler.handle(&ctx).await.expect("handle ok");
+            assert_eq!(status_code(&r), (STATUS_OK, String::new()), "revocation");
+        }
+        assert!(
+            r79_marked(&h, k_new),
+            "retire={retire}: the handed-off key's cap is marked"
+        );
+    }
+}
+
+/// ⛔ **Nothing revives** (repair set §7.14 item 1, §7.12 rule 1 as amended;
+/// inverted from cut G's pin of go `-10-d`'s first reading). A recovery of the
+/// HANDOFF ends H, but an ended next step still makes C a link, so ctrl does
+/// NOT hold again: the recovery's key alone does. Reviving ctrl returned the
+/// function to the key that handed it off — to the thief, if that key was the
+/// leak.
+#[tokio::test]
+async fn r714_a_recovery_of_the_handoff_revives_nothing() {
+    let (mut h, q, _, cert) = d15_fixture();
+    h.add_peer("rec", 22);
+    let (ctrl_new, rec) = (h.peer("ctrl_new"), h.peer("rec"));
+    let handler = h.handler();
+    let ho = g_handoff(&mut h, "ctrl", "ctrl_new", cert);
+    assert_eq!(g_holder_keys(&h, &handler, q), vec![ctrl_new], "fixture");
+    let _ = h.bind_signed(
+        lifecycle_event(
+            KIND_IDENTITY_ROTATION_RECOVERY,
+            q,
+            rec,
+            ho,
+            Some(ctrl_new),
+            0,
+        ),
+        &["k1", "k2"],
+    );
+    assert_eq!(g_holder_keys(&h, &handler, q), vec![rec]);
+}
+
+/// ⛔ **A binding whose agent cert the HANDED-OFF key signed is still bound
+/// to a live controller's road** (§4.3; go `-10-c` §3's easiest one to miss):
+/// `binding_controller_not_live` must not fire on a link.
+#[tokio::test]
+async fn r712_a_binding_under_the_handed_off_key_is_not_refused_as_not_live() {
+    let (mut h, q, _, cert) = d15_fixture();
+    let agent_cert = h.add_identity_cert("ctrl", "agent", "agent", "internal", &["ctrl"], None);
+    let _ = g_handoff(&mut h, "ctrl", "ctrl_new", cert);
+    let handler = h.handler();
+    let pc_path = h.qualify(crate::paths::PATH_PEER_CONFIG);
+    let binding = Value::Map(vec![
+        (
+            text("agent_cert"),
+            Value::Bytes(agent_cert.to_bytes().to_vec()),
+        ),
+        (text("handle_cert"), Value::Bytes(cert.to_bytes().to_vec())),
+    ]);
+    let params = to_ecf(&Value::Map(vec![
+        (text("bindings"), Value::Array(vec![binding])),
+        (text("controller_grants"), Value::Array(vec![])),
+        (text("trusts_quorum"), Value::Bytes(q.to_bytes().to_vec())),
+    ]));
+    let r = handler
+        .handle(&own_ctx(&handler, "configure", Some(&pc_path), params))
+        .await
+        .expect("handle ok");
+    assert_eq!(status_code(&r), (STATUS_OK, String::new()));
+}
+
+/// ⛔ **Item 58 after a handoff** (§7.12 rule 2, `identity_anchor_for`'s
+/// certified check): Q certified ctrl, and ctrl handed off to ctrl_new, so Q
+/// certified ctrl_new by that road. A thief holding ctrl_new's key seeds Q′'s
+/// publish naming it. Q′'s recovery of H → refused; Q's → `200`. The check
+/// matched `attesting == Q`, so a handed-off handle was anchored nowhere and
+/// the thief's entry decided both — inverted.
+#[tokio::test]
+async fn r712_item58_a_handed_off_handle_is_still_one_the_readers_quorum_certified() {
+    let (mut h, q, q2, cert) = d15_fixture();
+    h.add_peer("rec", 22);
+    let (ctrl_new, rec) = (h.peer("ctrl_new"), h.peer("rec"));
+    h.trust_quorum(q);
+    let handler = h.handler();
+    let ho = g_handoff(&mut h, "ctrl", "ctrl_new", cert);
+    let thief = h.add_publish(q2, &["z"], 1, ctrl_new, None, &["z", "ctrl_new"]);
+    process(&h, &handler, thief).await;
+    assert_eq!(
+        h.cached(&ctrl_new),
+        Some(thief),
+        "fixture: the stolen key seeded Q′"
+    );
+
+    let by_q2 = h.bind_signed(
+        lifecycle_event(
+            KIND_IDENTITY_ROTATION_RECOVERY,
+            q2,
+            rec,
+            ho,
+            Some(ctrl_new),
+            0,
+        ),
+        &["z"],
+    );
+    assert_eq!(
+        process(&h, &handler, by_q2).await,
+        (400, Some("attestation_not_verified".to_string())),
+        "the entry does not outrank the reader's own quorum"
+    );
+    let by_q = h.bind_signed(
+        lifecycle_event(
+            KIND_IDENTITY_ROTATION_RECOVERY,
+            q,
+            rec,
+            ho,
+            Some(ctrl_new),
+            0,
+        ),
+        &["k1", "k2"],
+    );
+    assert_eq!(
+        process(&h, &handler, by_q).await.0,
+        STATUS_OK,
+        "Q's recovery applies"
+    );
+}
+
+/// ⛔ **Gate: "who holds a function under Q now" is looked up in ONE place**
+/// (repair set §7.12 rule 2). Every `find_attestations_by` in this crate's
+/// sources is named here with the subject it asks; a new one fails this row
+/// until it is. The five §7.12 readers had five `attesting == Q` lookups, and
+/// none of them saw a handoff.
+#[test]
+fn holder_lookup_sites() {
+    // Every source file under `src/`, walked — a closed list would not see a
+    // new file, and a gate's blindness to a new carrier reads as a pass.
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).expect("src dir") {
+            let p = e.expect("entry").path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk(&src, &mut files);
+    assert!(files.len() > 10, "fixture: the walk found the sources");
+    // (file, count, the subject it asks)
+    let allowed = [
+        (
+            "holders.rs",
+            2,
+            "§7.12's roots and next steps — the holders",
+        ),
+        ("confinement.rs", 1, "§7.1's confined set, not the holders"),
+    ];
+    for path in files {
+        let file = path.file_name().unwrap().to_str().unwrap();
+        if file == "tests.rs" {
+            continue;
+        }
+        let n = std::fs::read_to_string(&path)
+            .unwrap()
+            .matches("find_attestations_by(")
+            .count();
+        let want = allowed
+            .iter()
+            .find(|(f, _, _)| *f == file)
+            .map_or(0, |(_, c, _)| *c);
+        assert_eq!(
+            n, want,
+            "{file}: {n} `find_attestations_by(` call(s), {want} named. A holder lookup \
+             goes through `crate::holders`; any other subject is named in this row"
+        );
+    }
+}
+
+// ===========================================================================
+// IDENTITY repair set §7.14 / §7.15 — cut H (H-1, H-3, H-6)
+// ===========================================================================
+
+/// A revocation of `target` by `by`.
+fn h_revocation(by: Hash, target: Hash) -> AttestationData {
+    AttestationData {
+        attesting: by,
+        attested: target,
+        properties: vec![(text("kind"), text(entity_attestation::KIND_REVOCATION))],
+        supersedes: None,
+        not_before: None,
+        expires_at: None,
+    }
+}
+
+/// ⛔ **The anchor's revocation of a handoff makes the cert it rotated the head
+/// again** (§7.15 rule 2). The walk counted what was admissible and live, so
+/// Q's revocation of H — refused by the verifier at step 3 — left ctrl_new
+/// holding while every cert it signed failed: the anchor's own revocation
+/// weaker than the key it revoked. **Control:** ctrl_new is neither H's issuer
+/// nor the anchor, so its revocation of H counts toward nothing.
+#[tokio::test]
+async fn r715_the_anchors_revocation_of_the_handoff_makes_the_rotated_cert_the_head_again() {
+    let (mut h, q, _, cert) = d15_fixture();
+    h.trust_quorum(q);
+    let (ctrl, ctrl_new) = (h.peer("ctrl"), h.peer("ctrl_new"));
+    let handler = h.handler();
+    let ho = g_handoff(&mut h, "ctrl", "ctrl_new", cert);
+    let _ = h.bind_signed(h_revocation(ctrl_new, ho), &["ctrl_new"]);
+    assert_eq!(
+        g_holder_keys(&h, &handler, q),
+        vec![ctrl_new],
+        "control: the new key's revocation of H counts toward nothing"
+    );
+    let _ = h.bind_signed(h_revocation(q, ho), &["k1", "k2"]);
+    assert_eq!(g_holder_keys(&h, &handler, q), vec![ctrl]);
+}
+
+/// ⛔ **A retirement of the handoff leaves no holder on its road** (§7.14 item
+/// 1's control): H is ended, so C is still a link, and neither key holds.
+#[tokio::test]
+async fn r714_a_retirement_of_the_handoff_leaves_no_holder_on_its_road() {
+    let (mut h, q, _, cert) = d15_fixture();
+    let ctrl_new = h.peer("ctrl_new");
+    let handler = h.handler();
+    let ho = g_handoff(&mut h, "ctrl", "ctrl_new", cert);
+    let _ = h.bind_signed(
+        lifecycle_event(KIND_IDENTITY_RETIREMENT, q, ctrl_new, ho, None, 0),
+        &["k1", "k2"],
+    );
+    assert_eq!(g_holder_keys(&h, &handler, q), Vec::<Hash>::new());
+}
+
+/// ⛔ **A revocation ARRIVING BY SYNC ends the controller cap** (§7.14 item 3,
+/// §6.3's `(revocation, *)` row). The cascade ran only inside
+/// `revoke_attestation`, so Q's revocation of C made at another of its agents
+/// ended C and left K_C presentable (go
+/// `identity_r82_a_revocation_arriving_by_sync_ends_the_controller_cap`, 200
+/// at `a07efc0`). **Control first:** a revocation that does not verify (one
+/// of Q's two signatures) marks nothing — a marker is never undone.
+#[tokio::test]
+async fn r714_a_revocation_arriving_by_sync_ends_the_controller_cap() {
+    let (mut h, q, _, cert) = d15_fixture();
+    let ctrl = h.peer("ctrl");
+    let handler = Arc::new(h.handler());
+    assert_eq!(configure_grantees(&h, &handler, q).await, vec![ctrl]);
+    let k_c = r79_slot(&h, ctrl);
+    let li = arrival_dispatcher(&h, &handler);
+
+    let weak = h.bind_signed(
+        {
+            let mut r = h_revocation(q, cert);
+            r.properties.push((text("n"), entity_ecf::integer(1)));
+            r
+        },
+        &["k1"],
+    );
+    li.merge_committed(&[(h.qualify(&path_public_cert(&weak)), weak)]);
+    assert!(
+        h.cap_live_for(ctrl),
+        "control: an unverified revocation ends nothing"
+    );
+
+    let rev = h.bind_signed(h_revocation(q, cert), &["k1", "k2"]);
+    li.merge_committed(&[(h.qualify(&path_public_cert(&rev)), rev)]);
+    assert!(r79_marked(&h, k_c), "K_C is marked");
+    assert!(!h.cap_live_for(ctrl));
+}
+
+/// ⛔ **No verdict depends on which road is tried first** (§7.15 rule 1). The
+/// agent cert A's signer s holds two sub-controller certs from ctrl, X and Y,
+/// and the anchor revoked X. Step 5 took the first chain in `content_hash`
+/// order and then checked its links, so with X sorting first A was refused
+/// although Y's road is good. Driven in both orders.
+#[test]
+fn r715_a_cert_verifies_whichever_road_is_tried_first() {
+    for x_first in [true, false] {
+        let (mut h, q, _, _) = d15_fixture();
+        h.trust_quorum(q);
+        h.add_peer("s", 50);
+        let (ctrl, s) = (h.peer("ctrl"), h.peer("s"));
+        let sub = |n: u32| AttestationData {
+            attesting: ctrl,
+            attested: s,
+            properties: vec![
+                (text("function"), text("controller")),
+                (text("kind"), text(KIND_IDENTITY_CERT)),
+                (text("mode"), text("internal")),
+                (text("n"), entity_ecf::integer(n as i64)),
+            ],
+            supersedes: None,
+            not_before: None,
+            expires_at: None,
+        };
+        let y = h.bind_signed(sub(0), &["ctrl"]);
+        let x = grind(sub, |hash| (hash < y) == x_first && hash != y);
+        let x = h.bind_signed(x, &["ctrl"]);
+        let _ = h.bind_signed(h_revocation(q, x), &["k1", "k2"]);
+        let a = h.add_identity_cert("s", "agent", "agent", "internal", &["s"], None);
+        let a_data = h.attestation_index.get(&a).unwrap();
+        assert!(
+            identity_verify_cert(&a, &a_data, &h.ictx()).is_ok(),
+            "X tried {}: Y's road verifies A",
+            if x_first { "first" } else { "second" }
+        );
+        let _ = h.bind_signed(h_revocation(q, y), &["k1", "k2"]);
+        assert!(
+            identity_verify_cert(&a, &a_data, &h.ictx()).is_err(),
+            "control: both roads revoked"
+        );
+    }
 }

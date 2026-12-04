@@ -766,3 +766,26 @@ one top-level call (one call sees one state); never substitute a variant that dr
 **Enforcement:** `s36_a_link_its_quorum_revoked_fails_the_chain_below_it` (red before the fix),
 `s36_a_long_chain_verifies_each_link_once` (24 links in 0.05 s; with kept verdicts unread it did
 not finish in 120 s).
+
+## A ruling that makes one extension's rule ANOTHER extension's function, across an edge our DAG lacks (2026-11-10)
+
+**Symptom.** A ruling says *"ROLE §4.7 recognition IS `identity_verify_cert`"*, but `entity-role` may depend on
+`entity-attestation` only. The only extension-to-extension edges are the four in `AGENTS.md`. So the obvious edit
+(`use entity_identity::…` in `role/`) breaks the DAG, and the tempting second edit is to re-transcribe the verifier
+inside ROLE, which writes the rule twice. That is the F167 shape, and it is the exact defect the ruling removed: ROLE's
+own walk missed a handoff's, a recovery's and a sub-controller's keys.
+
+**What we did** (IDENTITY repair set §7.14 item 5, cut H):
+- The owning extension exposes the predicate as a method: `IdentityHandler::recognizes_agent`.
+- The consumer gains **additive** `_with` entry points that take it as an `Arc<dyn Fn>`
+  (`entity_role::{build_policy_resolver_with, resolve_grants_with, AgentRecognizer}`). The old signatures stay put,
+  since their structs are `pub` with `pub` fields.
+- **`core/peer`, the composition root**, wires one into the other under `cfg(feature = "identity")`. That edit
+  adds `cfg` guards, so `make features` is owed.
+- ⚠ **The consumer's old code becomes a named fallback** for a build without the owner. It is a second statement of
+  the rule, kept only because that build cannot run the first. Say so in its doc comment and in the packet's
+  *not claimed* section. No row covers it.
+
+**This is not a "pluggable validator registry"** of the kind `AGENTS.md` forbids. The spec names the function, and
+there is exactly one implementation of it. The injection only routes around a crate boundary.
+

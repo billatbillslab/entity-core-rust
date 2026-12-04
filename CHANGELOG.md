@@ -13,6 +13,104 @@ release. Published numbers are oracle-pinned and reproducible.
 
 Development lands on `dev`; `master` carries the last release.
 
+### Changed — identity chains count only statements that verify, and a recovery of a handoff no longer restores the old key
+
+**Breaking: no.** No public signature changed. Additions: `entity_identity::identity_verify_cert_recognized_by`,
+`entity_identity::IdentityHandler::recognizes_agent`, and `entity_role::{build_policy_resolver_with,
+resolve_grants_with, AgentRecognizer}`. On the wire:
+
+- **A certificate verifies when any chain of verifying links reaches its quorum.** Previously the first chain in
+  hash order was taken and its links checked afterwards, so a certificate with one revoked road and one good road
+  could be refused, depending on how the hashes sorted.
+- **Who holds the controller function now counts only statements that verify.** A quorum's revocation of a key
+  handoff makes the handed-off certificate's key the controller again, and revokes the new key's capability. A
+  handoff to a key the identity confines moves nothing.
+- **A recovery or retirement of a handoff no longer makes the key that handed off a controller again.** After a
+  recovery, the recovery's key alone is the controller. After a retirement, no key on that chain is.
+- **A revocation that arrives by sync now revokes the controller capabilities it ends**, as a local revocation
+  does. That includes the keys handed off from the revoked statement. A revocation that does not verify revokes
+  nothing.
+- **`recognize-on-attestation` recognizes an agent through IDENTITY's own certificate verification** when the peer
+  hosts IDENTITY. An agent certified by a handed-off, recovered or sub-controller key is now recognized, and so is
+  one whose chain ends at the quorum of a contact entry this peer holds. A chain ending at any other quorum is not.
+
+### Changed — a key handoff moves the controller function to the new key
+
+**Breaking: no.** No public signature changed. `entity_identity::walk_cert_chain_to_current_controller` keeps its
+signature and now answers the handed-off key after a handoff. On the wire:
+
+- **After a key handoff of a controller of this peer's own quorum, the new key is the controller.** It is issued
+  the controller capability, whether the handoff arrives by sync or is created here, and the old key's
+  capability is revoked. A `configure` after the handoff issues a capability to the new key and none to the old.
+  The `identity-resolved` quorum mode resolves the identity to the new key.
+- **A key that is still a controller through another certificate keeps its capability** across a handoff of the
+  first.
+- **The new key's capability expires no later than any certificate on its rotation chain**, including the one it
+  was handed off from.
+- **A recovery, retirement or revocation now also revokes the capabilities of every key handed off from the
+  statement it ends**, except a key that is still a controller another way. It acts only for this peer's own
+  quorum. A handoff under another identity's quorum changes no capability here.
+- **Certificates the old key issued keep verifying after a handoff**, so a binding whose agent certificate the old
+  key issued is still accepted by `configure`.
+
+### Changed — a controller capability ends no later than its certificate, and a recovery moves it to the new key
+
+**Breaking: no.** No public item changed. On the wire:
+
+- **A controller capability this peer issues expires no later than the certificate it was issued for**, as well as
+  no later than the configuration's bound. Where one capability stands for several live certificates of a
+  controller, the latest expiry bounds it, and a certificate with no expiry imposes none.
+- **A recovery of a controller of this peer's own quorum revokes the recovered key's controller capabilities**
+  (this peer writes a revocation marker for each) **and issues one to the new key.** A recovery by any other
+  quorum changes no capability here.
+- **A certificate created or superseded locally now has the same effects as one that arrives by sync.** Before,
+  renewing a controller's certificate here issued no new capability until the next `configure`.
+
+### Changed — every controller capability this peer grants can be revoked, and every link of an identity chain is confined like its head
+
+**Breaking: yes.** `entity_identity::VerifyCertError` gains a variant, `Confined`, so an exhaustive `match` on it no
+longer compiles. On the wire:
+
+- **Revoking the capability a caller configured identity under now revokes every controller capability minted from
+  that record, including after a later `configure` replaced it.** Before, only the capability currently bound for
+  each controller was found, so one issued under a replaced record stayed valid indefinitely when it carried no
+  expiry.
+- **Revoking a controller's certificate revokes every controller capability this peer granted to it**, not only the
+  one currently bound.
+- **A record minted under a controller's own capability ends when that capability is revoked**, and so do the
+  capabilities minted from it.
+- **Two configurations with the same terms never share a capability**, and a revoked capability is never issued
+  again: a mint that would reproduce either takes a later `created_at`.
+- The peer binds an index of the controller capabilities it granted at
+  `system/identity/granted-controller-caps/{link}/{capability}` (`own` for a configuration the peer made itself).
+- **§9.2's confinement is part of `identity_verify_cert`**, so it applies to every link of a certificate chain: a
+  public statement signed by a confined controller no longer authorizes the certificate below it. A statement bound
+  nowhere is placed by its `mode`.
+
+### Changed — a certificate chain is walked once, revoking a configurer's token revokes its controller capabilities, and a path is absolute only if it begins with `/`
+
+**Breaking: yes.** On the wire and in the crate surface:
+
+- **An identity certificate chain is walked once.** Each link is checked for structure, liveness, authority
+  revocation and signature, and is not walked again (`identity_verify_link`, new). Two certificates that each
+  authorize the other's key, each with its own road to the quorum, now both verify; one of them was refused as a
+  cycle. A statement reached again while its own verification is in progress still fails.
+- **Revoking the capability a caller configured identity under revokes the controller capabilities minted from
+  that `peer_config`.** This peer writes a revocation marker for each. A configuration the peer made as its own act
+  is never affected.
+- **A caller's `identity:configure` whose record would already be expired is refused with `403
+  capability_expired`**, and nothing is written.
+- **ROLE's coverage refusal is `403 scope_exceeds_authority`**, at `assign` and at `define`. It was `403
+  assigner_authority_insufficient`.
+- **A path is absolute if and only if it begins with `/`.** A relative path is this peer's, whatever its first
+  segment looks like. `EntityUri::qualify_path` and `EntityUri::strip_peer_prefix` no longer treat a relative path
+  whose first segment is shaped like a peer id as that peer's. Nor do `remote::is_remote_uri` and
+  `remote::extract_peer_id_from_uri`. A request writing at `{peer_id}/data/a` lands at
+  `/{this peer}/{peer_id}/data/a`.
+- **A continuation `deliver_to` whose path or operation contains `*` is refused at install** with `403
+  scope_exceeds_authority`, and no result deliver token is minted for one
+  (`entity_capability::deliver_to_names_a_pattern`, new).
+
 ### Changed — revision prefixes are absolute everywhere, a config delete names its prefix, and five authority fixes
 
 **Breaking: yes.** On the wire and in the crate surface:

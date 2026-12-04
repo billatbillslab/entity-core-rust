@@ -13,7 +13,7 @@ use entity_hash::Hash;
 use crate::data::{decode_map, field_hash, field_string_opt};
 use crate::handler::{error, revoke_attestation_result, IdentityHandler};
 use crate::kinds::Mode;
-use crate::validation::{read_function, read_mode};
+use crate::validation::read_mode;
 
 impl IdentityHandler {
     pub(crate) async fn handle_revoke_attestation(
@@ -154,12 +154,19 @@ impl IdentityHandler {
             return Ok(refused);
         }
 
-        // Side effect: if the target was a controller-cert, revoke the
-        // local-peer→controller cap so subsequent EXECUTEs under the
-        // controller chain fail-closed (per spec §6.4 deployment policy).
-        if read_function(&target) == Some("controller") {
-            self.revoke_peer_to_controller_cap(&target.attested);
+        // Side effect (§6.4): revoking a statement that confers `controller`
+        // marks the caps of every key it ends, under the anchor (repair set
+        // §7.11 rule 2 amended, [`IdentityHandler::end_holders_of`]). This
+        // marked `target.attested` for a controller cert alone: a key handed
+        // off from it kept its cap, a key holding by a second cert lost one,
+        // and revoking a handoff ended nothing.
+        let kept_only = std::collections::HashMap::new();
+        let actx = self.ctx(&kept_only);
+        if let Some(anchor) = crate::lifecycle::agent_anchor(&actx) {
+            let holders = crate::holders::controller_holders(&anchor, &actx);
+            self.end_holders_of(&(target_hash, target.clone()), &anchor, &holders, &actx);
         }
+        self.end_caps_on_revoked_roads(&actx);
 
         Ok(revoke_attestation_result(rev_hash))
     }

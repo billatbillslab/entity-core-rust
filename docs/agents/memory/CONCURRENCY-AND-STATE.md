@@ -135,6 +135,19 @@ another task read as *in progress* (false voids) or a resumed task finds its fra
 written inside them. Keep them that way. An async verifier is a redesign that passes the bound
 in the context, not a signature change.
 
+⛔ **Second instance, 2026-11-09 (repair set §7.7, cut D D-1): IDENTITY's verdict scope.** §3.6's
+"one verdict per statement" and "re-entered while in progress does not verify" were a `&mut Verdicts`
+threaded through a PRIVATE recursion — and every re-entry through `identity_is_ended`
+(`lifecycle::target_ended`/`ended_under`) called the PUBLIC `identity_verify_cert`, which built a fresh
+scope. That is exactly the shape that killed go's peer (each re-entry restarted at depth 0; stack
+overflow after ~6 min on one request). **Ours was bounded only by coincidence** — a removal is
+quorum-attested, so its step 5 never walks — which reads exactly like by construction. The scope is now
+thread-local, held by the outermost call (`validation.rs` `VERDICTS`, reset in the `Scope` drop guard).
+**Rule (candidate, second shape):** a recursion guard handed down by `&mut` is restarted by every
+re-entry through the public entry; scope it at the public entry. **Enforcement:**
+`s36_two_certs_authorizing_each_others_attesting_both_verify`; grep `Verdicts::default()` — it belongs
+only in the drop guard.
+
 ## A retention's lifetime is its authority's BINDING, not its operation
 
 - **A retention named by the handler's own end operation outlives every OTHER way the authority
