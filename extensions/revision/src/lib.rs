@@ -2949,8 +2949,24 @@ impl RevisionHandler {
             ));
         }
 
-        // Collect all valid hashes from the trie
-        let valid_hashes = trie::collect_all_hashes(self.content_store.as_ref(), snapshot_root);
+        // Collect all valid hashes from the trie. ⛔ K-41: a node held and
+        // unreadable is `storage_error`, never its subtree's hashes answered
+        // `missing` (*"not in content store"*, §4.4.7).
+        let valid_hashes = match trie::collect_all_hashes_async(
+            self.content_store.as_ref(),
+            snapshot_root,
+        )
+        .await
+        {
+            Ok(hashes) => hashes,
+            Err(e) => {
+                return Ok(error_result(
+                    STATUS_INTERNAL_ERROR,
+                    "storage_error",
+                    &format!("a node of the snapshot trie could not be read: {e}"),
+                ))
+            }
+        };
 
         let mut found = Vec::new();
         let mut missing = Vec::new();
@@ -3087,18 +3103,29 @@ impl RevisionHandler {
                     ));
                 }
             };
-            trie::collect_reachable_hashes(self.content_store.as_ref(), base_root, &mut skip);
+            // ⛔ K-41: a base node held and unreadable is `storage_error`,
+            // never a smaller *receiver already has* set (a larger diff
+            // would be harmless; the read failing is not).
+            skip = match trie::collect_all_hashes_async(self.content_store.as_ref(), base_root)
+                .await
+            {
+                Ok(hashes) => hashes,
+                Err(e) => return Ok(fetch_diff_unreadable("base", &e)),
+            };
         }
 
-        // Walk target collecting the diff closure.
-        let mut included_btree: std::collections::BTreeMap<Hash, Entity> =
-            std::collections::BTreeMap::new();
-        trie::collect_trie_entities_except(
+        // Walk target collecting the diff closure. ⛔ K-41: a node or value
+        // held and unreadable is `storage_error`, never a diff that lacks it.
+        let included_btree = match trie::collect_trie_entities_except_async(
             self.content_store.as_ref(),
             target_root,
             &skip,
-            &mut included_btree,
-        );
+        )
+        .await
+        {
+            Ok(collected) => collected,
+            Err(e) => return Ok(fetch_diff_unreadable("target", &e)),
+        };
 
         // The envelope root is a thin snapshot wrapper pointing at the
         // target trie root (matches tree:extract's wire shape).
@@ -3108,6 +3135,15 @@ impl RevisionHandler {
         let envelope = build_envelope_result(snapshot_ent, included);
         Ok(HandlerResult::ok(envelope))
     }
+}
+
+/// `fetch-diff`'s refusal for a trie it could not read to the end.
+fn fetch_diff_unreadable(which: &str, e: &entity_store::StoreError) -> HandlerResult {
+    error_result(
+        STATUS_INTERNAL_ERROR,
+        "storage_error",
+        &format!("a node of the {which} version's trie could not be read: {e}"),
+    )
 }
 
 fn build_snapshot_pointer(root: Hash) -> Result<Entity, HandlerError> {
@@ -3918,7 +3954,7 @@ impl RevisionHandler {
     /// Accepts a bare prefix (e.g., `"data/"`) and qualifies it with `local_peer_id`
     /// for tree operations. Idempotent — already-qualified prefixes are not double-qualified.
     ///
-    /// Uses `set_with_context`/`remove_with_context` so cascade consumers fire.
+    /// Uses the pipeline's `set_async`/`remove_async` so cascade consumers fire.
     /// Returns collected cascade warnings (207 halts where the binding still
     /// committed).  If a write is rejected (binding NOT committed), returns
     /// `Err(rejected_path)`.
@@ -5227,6 +5263,147 @@ mod tests {
             ),
             (STATUS_INTERNAL_ERROR, Some("storage_error".to_string())),
             "a held, unreadable value was reported missing"
+        );
+    }
+
+    /// A revision handler over a store whose bodies a row can make
+    /// unreadable, with `data/` committed over `n` leaves: the handler, the
+    /// store, the index, and the commit's root.
+    async fn committed_over_cold(
+        n: usize,
+    ) -> (
+        RevisionHandler,
+        Arc<entity_store::testing::ColdBodiesStore>,
+        Arc<MemoryLocationIndex>,
+        Hash,
+    ) {
+        let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let li = Arc::new(MemoryLocationIndex::new());
+        let handler = RevisionHandler::new(
+            cold.clone() as Arc<dyn ContentStore>,
+            entity_store::Unhooked::over(li.clone()),
+            test_peer_id(),
+        );
+        for i in 0..n {
+            put_entity(
+                cold.as_ref(),
+                li.as_ref(),
+                &format!("data/leaf-{i:02}"),
+                &format!("v0-{i}"),
+            );
+        }
+        let root = commit_root(&handler).await;
+        (handler, cold, li, root)
+    }
+
+    async fn commit_root(handler: &RevisionHandler) -> Hash {
+        let committed = handler
+            .handle(&make_ctx("commit", make_params("data/", vec![])))
+            .await
+            .unwrap();
+        assert_eq!(committed.status, STATUS_OK, "control: the commit lands");
+        match decode_result_field(&committed.result, "root") {
+            Some(ciborium::Value::Bytes(b)) => Hash::from_bytes(&b).unwrap(),
+            other => panic!("commit root: {other:?}"),
+        }
+    }
+
+    fn status_and_code(result: &HandlerResult) -> (u32, Option<String>) {
+        (
+            result.status,
+            entity_handler::decode_error_entity(&result.result).and_then(|(c, _)| c),
+        )
+    }
+
+    /// ⛔ Step 5 (d1), K-41: **a node of the snapshot trie `fetch-entities`
+    /// validates against, held and unreadable, is `500 storage_error`.** The
+    /// walk read the trie through the synchronous `get`, so the node read as
+    /// absent and every hash beneath it was answered `missing` (*"not in
+    /// content store"*, §4.4.7) — a pull told its values were gone.
+    #[tokio::test]
+    async fn fetch_entities_answers_storage_error_for_a_trie_node_it_cannot_read() {
+        let (handler, cold, li, root) = committed_over_cold(3).await;
+        let value = li
+            .get(&format!("/{}/data/leaf-00", test_peer_id()))
+            .expect("control: bound");
+        let params = build_fetch_entities_params_entity("data/", root, &[value]).unwrap();
+        let control = handler
+            .handle(&make_ctx("fetch-entities", params.clone()))
+            .await
+            .unwrap();
+        assert_eq!(
+            control.status, STATUS_OK,
+            "control: a readable trie answers"
+        );
+        cold.make_unreadable(root);
+        let result = handler
+            .handle(&make_ctx("fetch-entities", params))
+            .await
+            .unwrap();
+        assert_eq!(
+            status_and_code(&result),
+            (STATUS_INTERNAL_ERROR, Some("storage_error".to_string())),
+            "an unreadable trie node was read as absent"
+        );
+    }
+
+    /// ⛔ Step 5 (d1), K-41: **a node of the TARGET trie `fetch-diff` walks,
+    /// held and unreadable, is `500 storage_error`**, never a `200` envelope
+    /// that lacks it and everything beneath it.
+    #[tokio::test]
+    async fn fetch_diff_answers_storage_error_for_a_target_trie_node_it_cannot_read() {
+        let (handler, cold, _li, root) = committed_over_cold(3).await;
+        let params = fetch_diff_params("data/", None);
+        let control = handler
+            .handle(&make_ctx("fetch-diff", params.clone()))
+            .await
+            .unwrap();
+        assert_eq!(
+            control.status, STATUS_OK,
+            "control: a readable trie answers"
+        );
+        cold.make_unreadable(root);
+        let result = handler
+            .handle(&make_ctx("fetch-diff", params))
+            .await
+            .unwrap();
+        assert_eq!(
+            status_and_code(&result),
+            (STATUS_INTERNAL_ERROR, Some("storage_error".to_string())),
+            "an unreadable target node was left out of a 200 diff"
+        );
+    }
+
+    /// ⛔ Step 5 (d1), K-41: **a node of the BASE version's trie, held and
+    /// unreadable, is `500 storage_error`**, never a smaller *receiver
+    /// already has* set answered as if the base were whole.
+    #[tokio::test]
+    async fn fetch_diff_answers_storage_error_for_a_base_trie_node_it_cannot_read() {
+        let (handler, cold, li, base_root) = committed_over_cold(10).await;
+        let base = li
+            .get(&rev_head_path(&test_peer_id(), &test_ph("data/")))
+            .expect("control: a head");
+        put_entity(cold.as_ref(), li.as_ref(), "data/leaf-05", "v1");
+        let target_root = commit_root(&handler).await;
+        assert_ne!(base_root, target_root, "control: the target differs");
+        let params = fetch_diff_params("data/", Some(base));
+        let control = handler
+            .handle(&make_ctx("fetch-diff", params.clone()))
+            .await
+            .unwrap();
+        assert_eq!(
+            control.status, STATUS_OK,
+            "control: a readable base answers"
+        );
+        cold.make_unreadable(base_root);
+        let result = handler
+            .handle(&make_ctx("fetch-diff", params))
+            .await
+            .unwrap();
+        assert_eq!(
+            status_and_code(&result),
+            (STATUS_INTERNAL_ERROR, Some("storage_error".to_string())),
+            "an unreadable base node was read as absent"
         );
     }
 

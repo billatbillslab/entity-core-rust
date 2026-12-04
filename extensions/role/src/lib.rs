@@ -29,9 +29,7 @@ pub use data::{
     TYPE_ROLE_EXCLUSION, TYPE_ROLE_INITIAL_GRANT_POLICY,
 };
 pub use handler::RoleHandler;
-pub use helpers::{
-    is_excluded, is_excluded_async, resolve_grant_templates, role_assignment_names_party,
-};
+pub use helpers::{is_excluded, is_excluded_async, resolve_grant_templates};
 pub use hook::RoleExclusionSweepHook;
 pub use paths::{
     hash_from_peer_segment, parse_assignment_path, parse_exclusion_path,
@@ -42,12 +40,10 @@ pub use paths::{
     PATH_INITIAL_GRANT_POLICY, RESERVED_ROLE_NAMES, ROLE_DERIVED_PREFIX, ROLE_PREFIX,
 };
 pub use policy::{
-    build_policy_resolver, build_policy_resolver_with, recognize_identity_cert, resolve_grants,
-    resolve_grants_with, AgentRecognizer, PolicyResolverDeps, DEFAULT_MAX_CHAIN_DEPTH,
+    recognize_identity_cert, resolve_grants_awaited, PolicyResolverDeps, ReadingRecognizer,
+    DEFAULT_MAX_CHAIN_DEPTH,
 };
-pub use startup::{
-    startup_role_assignment, startup_role_definition, StartupAssignmentResult, StartupError,
-};
+pub use startup::{startup_role_definition, StartupError};
 
 use thiserror::Error;
 

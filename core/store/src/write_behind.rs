@@ -95,18 +95,12 @@ pub(crate) trait Exec {
     fn sleep(&self, ms: u32) -> LocalFuture<()>;
 }
 
-/// What [`set_sync_large_get_hook`] installs.
-type SyncLargeGetHook = Box<dyn Fn(&Header)>;
-
-thread_local! {
-    static SYNC_LARGE_GET: RefCell<Option<SyncLargeGetHook>> = const { RefCell::new(None) };
-}
-
-/// Called at once, with the entity's header, on every synchronous `get` of a
-/// large body that is counted in `FlushHealth::sync_large_gets` — so a gate can
-/// see the read itself, not a poll of a counter that a page load resets.
+/// ⚠ **Never called since step 5 (d2)**: it fired on a synchronous `get` of a
+/// large body, and `ContentStore::get` is deleted — the compiler is the gate
+/// now. Kept so a caller that installs one still compiles; the size line
+/// (step 5 (e)) deletes it with `FlushHealth::sync_large_gets`.
 pub fn set_sync_large_get_hook(hook: impl Fn(&Header) + 'static) {
-    SYNC_LARGE_GET.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    drop(hook);
 }
 
 /// `load`'s future. On wasm `LoadFuture` is not `Send` and this is a box.
@@ -196,11 +190,11 @@ pub struct FlushHealth {
     pub cache_evictions: u64,
     /// `load`s of a large body that went to IndexedDB.
     pub disk_reads: u64,
-    /// ⛔ Synchronous `get`s of a large body that was not queued for write — a
-    /// reader that should `load`. **A gate asserts 0**: counted whether or not
-    /// the cache happened to answer, so the count does not depend on the cache.
+    /// ⚠ **Always 0 since step 5 (d2)**: it counted synchronous `get`s of a
+    /// large body, and `ContentStore::get` is deleted. Kept for its readers;
+    /// the size line (step 5 (e)) deletes it.
     pub sync_large_gets: u64,
-    /// Of those, the ones answered `None` (not in the cache either).
+    /// ⚠ Always 0, as [`Self::sync_large_gets`].
     pub cold_misses: u64,
     /// The headers could not be read at this boot, so every entity was read a
     /// batch at a time instead. Large bodies are still kept on disk (`B-153`
@@ -1747,20 +1741,6 @@ pub struct IdbContentStore {
 unsafe impl Send for IdbContentStore {}
 unsafe impl Sync for IdbContentStore {}
 
-/// Say a cold miss out loud, but not once per frame: the first ten, then every
-/// hundredth. The entity type names who asked.
-pub(crate) fn log_sync_large_get(n: u64, header: &Header, answered: bool) {
-    if n <= 10 || n.is_multiple_of(100) {
-        tracing::warn!(
-            count = n,
-            entity_type = %header.entity_type,
-            size = header.size,
-            answered_from_cache = answered,
-            "idb: a synchronous get of a large body — this reader should `load` it"
-        );
-    }
-}
-
 impl IdbContentStore {
     /// Held in COMMITTED state: what every scope but a writing one sees.
     fn held_committed(&self, hash: &Hash) -> bool {
@@ -1883,38 +1863,6 @@ impl ContentStore for IdbContentStore {
         Ok(hash)
     }
 
-    // step 5 deletes: this store's own synchronous `get`; its in-memory tier
-    // is a `MemoryContentStore`, whose `get` is a map read.
-    #[allow(clippy::disallowed_methods)]
-    fn get(&self, hash: &Hash) -> Option<Entity> {
-        if let Some(mine) = self.scoped(hash) {
-            return mine;
-        }
-        if let Some(e) = self.small.get(hash) {
-            return Some(e);
-        }
-        let mut inner = self.flusher.0.borrow_mut();
-        let large = &mut inner.large;
-        let header = large.headers.get(hash)?.clone();
-        if let Some(e) = large.queued.get(hash) {
-            return Some(e.clone());
-        }
-        large.sync_large_gets += 1;
-        let n = large.sync_large_gets;
-        let cached = large.cache.get(hash);
-        if cached.is_none() {
-            large.cold_misses += 1;
-        }
-        log_sync_large_get(n, &header, cached.is_some());
-        drop(inner);
-        SYNC_LARGE_GET.with(|h| {
-            if let Some(hook) = h.borrow().as_ref() {
-                hook(&header);
-            }
-        });
-        cached
-    }
-
     fn has(&self, hash: &Hash) -> bool {
         if let Some(mine) = self.scoped(hash) {
             return mine.is_some();
@@ -1943,14 +1891,13 @@ impl ContentStore for IdbContentStore {
             .or_else(|| self.flusher.0.borrow().large.headers.get(hash).cloned())
     }
 
-    // step 5: the in-memory tier is a `MemoryContentStore`, whose `get` is a
-    // map read that neither waits nor fails; a body off memory is read below.
-    #[allow(clippy::disallowed_methods)]
+    // The in-memory tier is a `MemoryContentStore`, whose `get_now` is a map
+    // read that neither waits nor fails; a body off memory is read below.
     fn load<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a> {
         if let Some(mine) = self.scoped(hash) {
             return Box::pin(std::future::ready(Ok(mine)));
         }
-        if let Some(e) = self.small.get(hash) {
+        if let Some(e) = self.small.get_now(hash) {
             return Box::pin(std::future::ready(Ok(Some(e))));
         }
         let read = {

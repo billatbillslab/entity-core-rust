@@ -175,22 +175,8 @@ impl RootTrackerEngine {
 
     /// Scan existing tracking configs and rebuild tries for all enabled
     /// prefixes. Called once at peer startup.
-    pub fn bootstrap(&self) {
-        let configs = self.load_all_configs();
-        tracing::info!(
-            peer_id = %self.local_peer_id,
-            configs = configs.len(),
-            "[root-tracker] bootstrap"
-        );
-        for cfg in &configs {
-            if cfg.enabled {
-                self.rebuild_prefix(&cfg.prefix);
-            }
-        }
-        *self.cached_configs.write().unwrap() = configs;
-    }
-
-    /// [`Self::bootstrap`] through reads that wait and fail and writes that
+    ///
+    /// Through reads that wait and fail and writes that
     /// wait. ⛔ **`Err` when a config or the index could not be read**: a config
     /// skipped as unreadable leaves its prefix untracked with nothing said.
     pub async fn bootstrap_async(&self) -> Result<(), entity_store::StoreError> {
@@ -211,23 +197,7 @@ impl RootTrackerEngine {
         Ok(())
     }
 
-    // step 5 deletes: the synchronous form, for the synchronous write road
-    // (`bootstrap` and `on_tree_change`). ⚠ Fails OPEN there: a config whose
-    // body cannot be read is skipped and its prefix goes untracked; the
-    // awaited form (`load_all_configs_async`) answers `Err`.
-    #[allow(clippy::disallowed_methods)]
-    fn load_all_configs(&self) -> Vec<TrackingConfig> {
-        let entries = self.location_index.list(&self.config_path_prefix);
-        entries
-            .into_iter()
-            .filter_map(|e| {
-                let entity = self.content_store.get(&e.hash)?;
-                decode_tracking_config(&entity)
-            })
-            .collect()
-    }
-
-    /// [`Self::load_all_configs`] through `scan_all` and `load`: a config the
+    /// Through `scan_all` and `load`: a config the
     /// index lists and the store cannot read is `Err`, never skipped. A body
     /// not held is skipped, as the synchronous form skips it.
     async fn load_all_configs_async(
@@ -242,11 +212,6 @@ impl RootTrackerEngine {
             }
         }
         Ok(configs)
-    }
-
-    fn refresh_cache(&self) {
-        let configs = self.load_all_configs();
-        *self.cached_configs.write().unwrap() = configs;
     }
 
     /// The storage path for `prefix`'s tracked root ([`root_storage_path`]).
@@ -280,11 +245,8 @@ impl RootTrackerEngine {
     /// The binding at `system/tree/root/{prefix}` points directly at the
     /// root trie node's content hash — no wrapper entity
     /// (EXTENSION-TREE §3.4.1 + TREE-ROOT-PATH-AMBIGUITY.md direct-binding).
-    pub fn tracked_root(&self, bare_prefix: &str) -> Option<Hash> {
-        self.load_tracked_root(bare_prefix)
-    }
-
-    /// [`Self::tracked_root`] through the index read that waits and fails:
+    ///
+    /// Through the index read that waits and fails:
     /// `Err` is never *no root tracked*.
     pub async fn tracked_root_async(
         &self,
@@ -293,14 +255,6 @@ impl RootTrackerEngine {
         self.location_index
             .lookup(&self.qualified_root_path(bare_prefix))
             .await
-    }
-
-    // step 5 deletes: the synchronous form, for the synchronous write road and
-    // the synchronous `pub fn tracked_root` (`PeerBuilder::build`).
-    #[allow(clippy::disallowed_methods)]
-    fn load_tracked_root(&self, bare_prefix: &str) -> Option<Hash> {
-        self.location_index
-            .get(&self.qualified_root_path(bare_prefix))
     }
 
     /// Is `path` one of this tracker's own output bindings? Both the
@@ -340,26 +294,8 @@ impl RootTrackerEngine {
 
     /// Bind the trie root hash directly at `system/tree/root/{prefix}`.
     /// No wrapper: the binding is the trie root node's content hash.
-    // step 5 deletes: the synchronous form, for the synchronous write road.
-    #[allow(clippy::disallowed_methods)]
-    fn store_tracked_root(
-        &self,
-        bare_prefix: &str,
-        root_hash: Hash,
-        ctx: Option<&ExecutionContext>,
-    ) {
-        let path = self.qualified_root_path(bare_prefix);
-        match ctx {
-            Some(c) => {
-                let _cascade = self
-                    .location_index
-                    .set_with_context(&path, root_hash, c.clone());
-            }
-            None => self.location_index.set(&path, root_hash),
-        }
-    }
-
-    /// [`Self::store_tracked_root`] through the awaited write. ⛔ **A root
+    ///
+    /// Through the awaited write. ⛔ **A root
     /// write the pipeline refused is `Err`**: the tracked root would otherwise
     /// silently stay behind the index. A halt of the root write's own chain is
     /// that write's, and is not this tracker's answer.
@@ -377,21 +313,7 @@ impl RootTrackerEngine {
         TrackError::unless_committed(cascade)
     }
 
-    // step 5 deletes: the synchronous form, for the synchronous write road.
-    #[allow(clippy::disallowed_methods)]
-    fn remove_tracked_root(&self, bare_prefix: &str, ctx: Option<&ExecutionContext>) {
-        let path = self.qualified_root_path(bare_prefix);
-        match ctx {
-            Some(c) => {
-                let _cascade = self.location_index.remove_with_context(&path, c.clone());
-            }
-            None => {
-                self.location_index.remove(&path);
-            }
-        }
-    }
-
-    /// [`Self::remove_tracked_root`] through the awaited write; a refused
+    /// Through the awaited write; a refused
     /// unbind is `Err`, as [`Self::store_tracked_root_async`] says why.
     async fn remove_tracked_root_async(
         &self,
@@ -422,28 +344,8 @@ impl RootTrackerEngine {
 
     /// Full rebuild of the trie for `bare_prefix` from the current bindings
     /// in the location index. Used on config creation and startup discovery.
-    // step 5 deletes: the synchronous form, for the synchronous write road.
-    #[allow(clippy::disallowed_methods)]
-    fn rebuild_prefix(&self, bare_prefix: &str) {
-        let qualified = self.qualified_bare_prefix(bare_prefix);
-        let bindings = self.bindings_under(&qualified, self.location_index.list(&qualified));
-        match trie::build_trie(self.content_store.as_ref(), &bindings) {
-            Ok(root) => {
-                tracing::info!(
-                    prefix = %bare_prefix,
-                    root = %root,
-                    bindings = bindings.len(),
-                    "[root-tracker] rebuild"
-                );
-                self.store_tracked_root(bare_prefix, root, None);
-            }
-            Err(e) => {
-                tracing::warn!(prefix = %bare_prefix, error = %e, "[root-tracker] build_trie failed");
-            }
-        }
-    }
-
-    /// [`Self::rebuild_prefix`] through `scan_all` and the awaited write: an
+    ///
+    /// Through `scan_all` and the awaited write: an
     /// index that could not be listed to the end is `Err`, never a rebuild
     /// over the part that was read.
     ///
@@ -480,27 +382,36 @@ impl RootTrackerEngine {
         event.path.strip_prefix(qualified.as_str())
     }
 
-    /// The root after `event`, from the root node it starts from (one rule,
-    /// both forms).
-    fn next_root(
+    /// The root after `event`, from the root node it starts from.
+    ///
+    /// With every sub-node the edit descends into read
+    /// through `load` (it waits for a node not in memory). ⛔ **A sub-node
+    /// that could not be read is `Storage`**, never a branch dropped or the
+    /// update refused as a lost race.
+    async fn next_root_async(
         &self,
-        root: trie::SnapshotNodeData,
+        root: &trie::SnapshotNodeData,
         rel: &str,
         event: &TreeChangeEvent,
-    ) -> Result<Hash, String> {
-        match event.new_hash {
-            Some(new) => trie::trie_put_onto(self.content_store.as_ref(), root, rel, new),
-            None => trie::trie_remove_onto(self.content_store.as_ref(), root, rel),
-        }
+    ) -> Result<Hash, TrackError> {
+        let store = self.content_store.as_ref();
+        let edited = match event.new_hash {
+            Some(new) => trie::trie_put_onto_async(store, root, rel, new).await,
+            None => trie::trie_remove_onto_async(store, root, rel).await,
+        };
+        edited.map_err(|e| match e {
+            trie::TrieEditError::Storage(e) => TrackError::Storage(e),
+            trie::TrieEditError::Failed(m) => TrackError::Lost(m),
+        })
     }
 
     /// Incrementally apply a single tree-change event to the trie for
     /// `bare_prefix`. Returns silently when the event's path is not under
     /// the prefix.
     ///
-    /// **The read-modify-write is CAS-guarded, and it has to be.** Sync hooks do
-    /// NOT run under any cross-thread lock: `NotifyingLocationIndex::set_impl`
-    /// mutates the inner index and then calls `dispatch_event` with nothing held,
+    /// **The read-modify-write is CAS-guarded, and it has to be.** Phase-1
+    /// consumers do NOT run under any cross-thread lock: the pipeline mutates
+    /// the inner index and then runs its consumers with nothing held,
     /// so two threads writing two different paths under one tracked prefix run
     /// two cascades — and therefore two copies of this function — in parallel.
     /// Read-`trie_put`-store with a plain `set` is then a textbook lost update:
@@ -511,78 +422,14 @@ impl RootTrackerEngine {
     /// data loss in every downstream consumer of the root (the version a write
     /// gets captured in, the published root a follower syncs from).
     ///
-    /// `trie_put`/`trie_remove` are pure functions of `(root, rel, hash)`, so a
+    /// `trie_put_with`/`trie_remove_with` are pure functions of `(root, rel, hash)`, so a
     /// CAS miss is repaired by re-reading and recomputing; the retry converges
     /// because each attempt observes a strictly newer root. EXTENSION-REVISION
     /// §6.1 "Contention handling" names CAS+retry as a conformant mechanism.
     /// Exhaustion is reported to the caller rather than swallowed — see
-    /// [`Self::on_tree_change`].
-    // step 5 deletes: the synchronous form, for the synchronous write road.
-    // ⚠ Fails OPEN there: a root node `get` cannot read is taken as the empty
-    // trie, so the next root holds this one binding. The awaited form
-    // (`apply_event_async`) halts.
-    #[allow(clippy::disallowed_methods)]
-    fn apply_event(
-        &self,
-        bare_prefix: &str,
-        event: &TreeChangeEvent,
-        ctx: Option<&ExecutionContext>,
-    ) -> Result<(), String> {
-        let Some(rel) = self.relative_key(bare_prefix, event) else {
-            return Ok(());
-        };
-        let path = self.qualified_root_path(bare_prefix);
-
-        for _ in 0..MAX_ROOT_CAS_RETRIES {
-            let current_root = self.load_tracked_root(bare_prefix);
-            let root_node = trie::load_root_node(self.content_store.as_ref(), current_root);
-            let new_root = self.next_root(root_node, rel, event)?;
-
-            // Nothing to do — this event is already reflected in the root.
-            if current_root == Some(new_root) {
-                return Ok(());
-            }
-
-            let outcome = match current_root {
-                Some(expected) => match ctx {
-                    Some(c) => self
-                        .location_index
-                        .compare_and_swap_with_context(&path, expected, new_root, c.clone())
-                        .map(|_| ()),
-                    None => self
-                        .location_index
-                        .compare_and_swap(&path, expected, new_root),
-                },
-                None => match ctx {
-                    Some(c) => self
-                        .location_index
-                        .compare_and_create_with_context(&path, new_root, c.clone())
-                        .map(|_| ()),
-                    None => self.location_index.compare_and_create(&path, new_root),
-                },
-            };
-
-            match outcome {
-                Ok(()) => {
-                    tracing::info!(
-                        prefix = %bare_prefix,
-                        path = %event.path,
-                        root = %new_root,
-                        "[root-tracker] update"
-                    );
-                    return Ok(());
-                }
-                // Another thread's cascade advanced the root between our read and
-                // our write. Re-read and re-apply this event onto the newer root.
-                Err(entity_store::CasError::Mismatch(_))
-                | Err(entity_store::CasError::NotFound) => continue,
-            }
-        }
-
-        Err(lost_races(&path))
-    }
-
-    /// [`Self::apply_event`] through reads that wait and fail and the awaited
+    /// [`Self::on_tree_change_async`].
+    ///
+    /// Through reads that wait and fail and the awaited
     /// CAS writes. ⛔ **The tracked root and its root node are read through
     /// `lookup` and `load`**: either failing is `Err`, never *no root* — read as
     /// absent, the next root would hold this one binding and drop every other.
@@ -606,9 +453,7 @@ impl RootTrackerEngine {
             let root_node = trie::load_root_node_async(self.content_store.as_ref(), current_root)
                 .await
                 .map_err(TrackError::Storage)?;
-            let new_root = self
-                .next_root(root_node, rel, event)
-                .map_err(TrackError::Lost)?;
+            let new_root = self.next_root_async(&root_node, rel, event).await?;
             if current_root == Some(new_root) {
                 return Ok(());
             }
@@ -641,27 +486,7 @@ impl RootTrackerEngine {
         Err(TrackError::Lost(lost_races(&path)))
     }
 
-    // step 5 deletes: the synchronous form, for the synchronous write road.
-    // ⚠ Fails OPEN there: a config body `get` cannot read is taken as no
-    // config, so a disable reads as a removal and an enable as nothing.
-    #[allow(clippy::disallowed_methods)]
-    fn handle_config_change(&self, event: &TreeChangeEvent, ctx: Option<&ExecutionContext>) {
-        let decode = |h: Option<Hash>| {
-            h.and_then(|h| self.content_store.get(&h))
-                .as_ref()
-                .and_then(decode_tracking_config)
-        };
-        let previous_cfg = decode(event.previous_hash);
-        let new_cfg = decode(event.new_hash);
-        for action in config_transition(previous_cfg.as_ref(), new_cfg.as_ref()) {
-            match action {
-                ConfigAction::Rebuild(prefix) => self.rebuild_prefix(&prefix),
-                ConfigAction::Clear(prefix) => self.remove_tracked_root(&prefix, ctx),
-            }
-        }
-    }
-
-    /// [`Self::handle_config_change`] through `load` and the awaited writes:
+    /// Through `load` and the awaited writes:
     /// a config body that could not be read is `Err`, and no root moves.
     async fn handle_config_change_async(
         &self,
@@ -828,29 +653,6 @@ impl std::fmt::Display for TrackError {
 }
 
 impl SyncTreeHook for RootTrackerEngine {
-    fn on_tree_change(
-        &self,
-        event: &TreeChangeEvent,
-        ctx: &mut ExecutionContext,
-    ) -> Result<(), entity_store::CascadeHalt> {
-        if self.skips(event) {
-            return Ok(());
-        }
-        if event.path.starts_with(&self.config_path_prefix) {
-            self.handle_config_change(event, Some(ctx));
-            self.refresh_cache();
-            return Ok(());
-        }
-        // Hot path: read cached configs instead of scanning + decoding the
-        // index on every tree mutation.
-        for cfg in self.enabled_configs() {
-            if let Err(e) = self.apply_event(&cfg.prefix, event, Some(ctx)) {
-                return Err(self.halt(&cfg.prefix, event, TrackError::Lost(e)));
-            }
-        }
-        Ok(())
-    }
-
     fn on_tree_change_async<'a>(
         &'a self,
         event: &'a TreeChangeEvent,
@@ -1071,7 +873,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let bindings = trie::collect_all_bindings(cs.as_ref(), root, "");
+        let bindings = trie::collect_all_bindings_async(cs.as_ref(), root)
+            .await
+            .unwrap();
         assert_eq!(bindings.get("src/a.rs"), Some(&hash_a));
     }
 
@@ -1109,7 +913,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let bindings = trie::collect_all_bindings(cs.as_ref(), root, "");
+        let bindings = trie::collect_all_bindings_async(cs.as_ref(), root)
+            .await
+            .unwrap();
         assert!(bindings.is_empty());
     }
 
@@ -1521,7 +1327,14 @@ mod tests {
             li.arm(Box::new(move || {
                 li2.inner.set(&racer_path2, racer_hash);
                 let base = li2.inner.get(&root_path2);
-                let advanced = trie::trie_put(cs2.as_ref(), base, "racer.md", racer_hash).unwrap();
+                let read = |h: &Hash| cs2.get_now(h);
+                let root = base
+                    .and_then(|h| trie::load_trie_node_with(&read, h))
+                    .unwrap_or_else(trie::SnapshotNodeData::empty);
+                let advanced = trie::trie_put_with(&read, &root, "racer.md", racer_hash)
+                    .unwrap()
+                    .store(cs2.as_ref())
+                    .unwrap();
                 li2.inner.set(&root_path2, advanced);
                 drop(engine2);
             }));
@@ -1542,7 +1355,9 @@ mod tests {
             .await
             .unwrap()
             .expect("tracked root");
-        let bindings = trie::collect_all_bindings(cs.as_ref(), tracked, "");
+        let bindings = trie::collect_all_bindings_async(cs.as_ref(), tracked)
+            .await
+            .unwrap();
         assert_eq!(
             bindings.get("ours.md"),
             Some(&ours_hash),
@@ -1586,7 +1401,10 @@ mod tests {
             .unwrap()
             .expect("tracked root");
         assert_eq!(
-            trie::collect_all_bindings(cs.as_ref(), tracked, "").get("solo.md"),
+            trie::collect_all_bindings_async(cs.as_ref(), tracked)
+                .await
+                .unwrap()
+                .get("solo.md"),
             Some(&h)
         );
     }
@@ -1672,7 +1490,10 @@ mod tests {
             .unwrap()
             .expect("control: tracked");
         assert_eq!(
-            trie::collect_all_bindings(cs.as_ref(), root, "").len(),
+            trie::collect_all_bindings_async(cs.as_ref(), root)
+                .await
+                .unwrap()
+                .len(),
             2,
             "control: the root binds both"
         );
@@ -1689,6 +1510,112 @@ mod tests {
             engine.tracked_root_async("docs/").await.unwrap(),
             Some(root),
             "the root moved over a node nobody could read"
+        );
+    }
+
+    /// A tracked `docs/` over enough bindings that the root links sub-nodes:
+    /// the store, the dispatcher, the tracker, what is bound (relative), the
+    /// root, and one bound key with the sub-node its update descends into.
+    async fn tracked_with_sub_nodes() -> (
+        Arc<entity_store::testing::ColdBodiesStore>,
+        Arc<entity_store::NotifyingLocationIndex>,
+        Arc<RootTrackerEngine>,
+        std::collections::BTreeMap<String, Hash>,
+        Hash,
+        String,
+        Hash,
+    ) {
+        let p = |rel: &str| format!("/{AWAITED_PEER}/{rel}");
+        let (cs, li, engine) = awaited_setup(AWAITED_PEER);
+        let cascade = write(
+            cs.as_ref(),
+            &li,
+            &p("system/tree/tracking-config/docs"),
+            make_tracking_config_entity("docs/", true),
+        )
+        .await;
+        assert!(cascade.is_complete(), "control: the config binds");
+        let mut bound = std::collections::BTreeMap::new();
+        for i in 0..150 {
+            let e = make_entity("t", &format!("v{i}"));
+            bound.insert(format!("f{i}"), e.content_hash);
+            let cascade = write(cs.as_ref(), &li, &p(&format!("docs/f{i}")), e).await;
+            assert!(cascade.is_complete(), "control: the root advances");
+        }
+        let root = engine
+            .tracked_root_async("docs/")
+            .await
+            .unwrap()
+            .expect("control: tracked");
+        let root_node = trie::load_trie_node_async(cs.as_ref(), root)
+            .await
+            .unwrap()
+            .expect("control: the root node is held");
+        let (key, sub) = bound
+            .keys()
+            .find_map(|k| match trie::trie_step(&root_node, k, 0) {
+                trie::TrieStep::Descend(sub) => Some((k.clone(), sub)),
+                _ => None,
+            })
+            .expect("control: a bound key sits under a sub-node");
+        (cs, li, engine, bound, root, key, sub)
+    }
+
+    /// ⛔ Step 5 (d1): **the awaited tracker reads every SUB-node its update
+    /// descends into through `load`, and waits for one not in memory.** It
+    /// read them through the synchronous `get`, so a sub-node off memory (a
+    /// body IndexedDB holds and has not read) was `missing sub-node`: the
+    /// update failed closed, `500 internal_error`, over a trie that is whole.
+    #[tokio::test]
+    async fn an_awaited_update_waits_for_a_sub_node_not_in_memory_and_advances_the_root() {
+        let (cs, li, engine, mut bound, _root, key, sub) = tracked_with_sub_nodes().await;
+        cs.make_cold(sub);
+        cs.set_loads_wait_once(true);
+        let e = make_entity("t", "rebound");
+        bound.insert(key.clone(), e.content_hash);
+        let cascade = write(cs.as_ref(), &li, &format!("/{AWAITED_PEER}/docs/{key}"), e).await;
+        assert_eq!(
+            tracker_error(&cascade),
+            None,
+            "a sub-node not in memory refused the update"
+        );
+        assert!(cs.waited() > 0, "the update did not wait for the sub-node");
+        let tracked = engine
+            .tracked_root_async("docs/")
+            .await
+            .unwrap()
+            .expect("tracked");
+        assert_eq!(
+            tracked,
+            trie::build_trie(&entity_store::MemoryContentStore::new(), &bound).unwrap(),
+            "the advanced root is not the trie of what is bound"
+        );
+    }
+
+    /// ⛔ Step 5 (d1): **a sub-node the awaited update cannot read halts it
+    /// `500 storage_error`, with the root unmoved** — the store's refusal, not
+    /// the `internal_error` of a lost race the synchronous read reported it as.
+    #[tokio::test]
+    async fn an_unreadable_sub_node_halts_the_awaited_update_storage_error() {
+        let (cs, li, engine, _bound, root, key, sub) = tracked_with_sub_nodes().await;
+        cs.make_unreadable(sub);
+        let cascade = write(
+            cs.as_ref(),
+            &li,
+            &format!("/{AWAITED_PEER}/docs/{key}"),
+            make_entity("t", "rebound"),
+        )
+        .await;
+        assert!(cascade.binding_committed, "a halt never reverses the write");
+        assert_eq!(
+            tracker_error(&cascade),
+            Some((500, "storage_error")),
+            "an unreadable sub-node was not the store's refusal"
+        );
+        assert_eq!(
+            engine.tracked_root_async("docs/").await.unwrap(),
+            Some(root),
+            "the root moved over a sub-node nobody could read"
         );
     }
 

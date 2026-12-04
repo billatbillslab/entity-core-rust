@@ -28,10 +28,11 @@ use entity_store::{ContentStore, EmitContext, LocationIndex, WritePipeline};
 pub struct InboxHandler {
     content_store: Arc<dyn ContentStore>,
     location_index: Arc<dyn LocationIndex>,
-    /// The write pipeline this handler binds through ([`Self::with_pipeline`]).
-    /// `None` only for a handler built with [`Self::new`] alone, which binds
-    /// through the synchronous write until step 5 deletes it.
-    pipeline: Option<Arc<dyn WritePipeline>>,
+    /// The write pipeline this handler binds through ([`Self::with_pipeline`]);
+    /// until the peer supplies it, an [`entity_store::Unhooked`] over
+    /// `location_index` — on a peer the dispatcher, whose synchronous write
+    /// runs the consumers (the awaited write polled once).
+    pipeline: Arc<dyn WritePipeline>,
     qualified_pattern: String,
     /// Needed by the §3.3/§5.2 subject derivation.
     local_peer_id: String,
@@ -46,8 +47,8 @@ impl InboxHandler {
         let qualified_pattern = format!("/{}/system/inbox", local_peer_id);
         Self {
             content_store,
+            pipeline: Arc::new(entity_store::Unhooked::new(location_index.clone())),
             location_index,
-            pipeline: None,
             qualified_pattern,
             local_peer_id,
         }
@@ -58,37 +59,19 @@ impl InboxHandler {
     /// never a receipt. The pipeline is also the index this handler reads.
     pub fn with_pipeline(mut self, pipeline: Arc<dyn WritePipeline>) -> Self {
         self.location_index = pipeline.clone();
-        self.pipeline = Some(pipeline);
+        self.pipeline = pipeline;
         self
     }
 
     /// Bind `path` → `hash`: `Some(refusal)` when the write did not land. A
     /// halt (committed, a consumer stopped the chain) answers as before.
     async fn bind(&self, path: &str, hash: Hash) -> Option<HandlerResult> {
-        match &self.pipeline {
-            Some(pipeline) => {
-                let cascade = pipeline.set_async(path, hash, EmitContext::default()).await;
-                entity_handler::write_refusal_result(&cascade, "inbox receive: the message")
-            }
-            None => {
-                bind_unwired(self.location_index.as_ref(), path, hash);
-                None
-            }
-        }
+        let cascade = self
+            .pipeline
+            .set_async(path, hash, EmitContext::default())
+            .await;
+        entity_handler::write_refusal_result(&cascade, "inbox receive: the message")
     }
-}
-
-// step 5 deletes: a handler built without `with_pipeline` binds through the
-// synchronous write, which reports nothing.
-#[allow(clippy::disallowed_methods)]
-fn bind_unwired(location_index: &dyn LocationIndex, path: &str, hash: Hash) {
-    location_index.set(path, hash);
-}
-
-// step 5 deletes: as `bind_unwired`, for the advance's cleanup.
-#[allow(clippy::disallowed_methods)]
-fn unbind_unwired(location_index: &dyn LocationIndex, path: &str) {
-    location_index.remove(path);
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
@@ -265,7 +248,6 @@ impl InboxHandler {
                         let path = path.clone();
                         let params_entity = params_entity.clone();
                         let storage_path = storage_path.clone();
-                        let location_index = self.location_index.clone();
                         let pipeline = self.pipeline.clone();
 
                         tracing::debug!(path = %path, "inbox: continuation found, spawning async advance");
@@ -282,8 +264,7 @@ impl InboxHandler {
                                     &path,
                                     &params_entity,
                                     &storage_path,
-                                    &location_index,
-                                    pipeline.as_deref(),
+                                    &pipeline,
                                 ))
                                 .await;
                             match kept {
@@ -340,8 +321,7 @@ async fn try_advance_continuation_async(
     path: &str,
     params_entity: &Entity,
     storage_path: &str,
-    location_index: &Arc<dyn LocationIndex>,
-    pipeline: Option<&dyn WritePipeline>,
+    pipeline: &Arc<dyn WritePipeline>,
 ) -> bool {
     // Per INBOX spec §3.2: unwrap InboxDeliveryData before advancing.
     // The type string is `entity_types::TYPE_INBOX_DELIVERY`, spelled literally
@@ -404,19 +384,14 @@ async fn try_advance_continuation_async(
         Ok(result) => {
             if check_advanced(&result.result) {
                 tracing::debug!(path = %path, "inbox: continuation advanced, cleaning up stored message");
-                match pipeline {
-                    Some(pipeline) => {
-                        let (_, cascade) = pipeline
-                            .remove_async(storage_path, EmitContext::default())
-                            .await;
-                        if !cascade.binding_committed {
-                            // The advance happened; the message stays bound
-                            // (a stored message nobody removes is a retry's
-                            // binding, never a lost advance).
-                            tracing::warn!(path = %path, storage_path = %storage_path, "inbox: advanced, but the message's removal was refused; the message stays");
-                        }
-                    }
-                    None => unbind_unwired(location_index.as_ref(), storage_path),
+                let (_, cascade) = pipeline
+                    .remove_async(storage_path, EmitContext::default())
+                    .await;
+                if !cascade.binding_committed {
+                    // The advance happened; the message stays bound (a stored
+                    // message nobody removes is a retry's binding, never a lost
+                    // advance).
+                    tracing::warn!(path = %path, storage_path = %storage_path, "inbox: advanced, but the message's removal was refused; the message stays");
                 }
                 true
             } else {

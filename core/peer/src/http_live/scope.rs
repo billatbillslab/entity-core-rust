@@ -670,10 +670,17 @@ impl ClosureScope {
         members.insert(head); // the published-root entity itself
         if let Some(entity) = head_entity {
             if let Ok(data) = entity_types::PublishedRootData::from_entity(&entity) {
-                members.extend(entity_tree::trie::collect_node_closure(
-                    shared.content_store.as_ref(),
-                    data.root_hash,
-                ));
+                // ⛔ A node that could not be READ refuses the refresh
+                // (step 5 (d2)): the synchronous walk ended its branch, and the
+                // scope served a closure missing every node beneath it.
+                members.extend(
+                    entity_tree::trie::collect_node_closure_async(
+                        shared.content_store.as_ref(),
+                        data.root_hash,
+                    )
+                    .await
+                    .map_err(storage)?,
+                );
             }
         }
         let all = entity_store::scan_all(shared.location_index.as_ref(), "/")

@@ -66,9 +66,20 @@ impl IdentityHandler {
         // 16 item 56). A root is not an authority (item 55), and a revocation
         // authored by one would not count here — item 56 judges it by the
         // same anchor. This walked the chain and took its root.
-        let actx = self.ctx(&ctx.included);
-        let named = crate::lifecycle::named_handle(&target_hash, &target, &actx);
-        let Some(quorum_id) = crate::lifecycle::reader_anchor_for(&named, &actx) else {
+        //
+        // ⛔ An anchor that could not be READ is `500 storage_error`, never
+        // *no anchor* (step 5 (d1)).
+        let anchor = self
+            .judged(&ctx.included, |c| {
+                let named = crate::lifecycle::named_handle(&target_hash, &target, c);
+                crate::lifecycle::reader_anchor_for(&named, c)
+            })
+            .await;
+        let anchor = match anchor {
+            Ok(anchor) => anchor,
+            Err(e) => return Ok(crate::ops::process_attestation::store_failure(&e)),
+        };
+        let Some(quorum_id) = anchor else {
             return Ok(error(
                 STATUS_BAD_REQUEST,
                 "invalid_request",
@@ -148,7 +159,7 @@ impl IdentityHandler {
         // The anchor is `peer-config`'s, and phase 1 and the cascade read it
         // synchronously: one that cannot be read is reported before anything binds, never *no
         // anchor* (a refusal for the wrong reason, or a skipped cascade).
-        if let Err(e) = self.read_peer_config_on(crate::road::Road::Awaited).await {
+        if let Err(e) = self.read_peer_config_on().await {
             return Ok(crate::ops::process_attestation::store_failure(&e));
         }
         if let Err(refused) = self.persist_kept(ctx, &path, rev_att.clone()).await {
@@ -156,7 +167,7 @@ impl IdentityHandler {
         }
         // §6.3 phase 1 on a local create (companion DRAFT 15 item 52). A
         // revocation that does not verify revokes nothing, so no cascade.
-        if let Some(refused) = self.local_create_refused(&rev_hash, &rev_att) {
+        if let Some(refused) = self.local_create_refused(&rev_hash, &rev_att).await {
             return Ok(refused);
         }
 
@@ -172,23 +183,27 @@ impl IdentityHandler {
         // cap it can read, both sweeps run, and the answer names the rest —
         // never `200` over a cap left live because it failed to read.
         let kept_only = std::collections::HashMap::new();
-        let actx = self.ctx(&kept_only);
-        let road = crate::road::Road::Awaited;
         let mut unfinished = crate::road::Unfinished::default();
-        if let Some(anchor) = crate::lifecycle::agent_anchor(&actx) {
-            let holders = crate::holders::controller_holders(&anchor, &actx);
-            unfinished.absorb(
+        let judged = self
+            .judged(&kept_only, |c| {
+                let anchor = crate::lifecycle::agent_anchor(c)?;
+                Some((anchor, crate::holders::controller_holders(&anchor, c)))
+            })
+            .await;
+        match judged {
+            Ok(Some((anchor, holders))) => unfinished.absorb(
                 self.end_holders_of_on(
-                    road,
                     &(target_hash, target.clone()),
                     &anchor,
                     &holders,
-                    &actx,
+                    &kept_only,
                 )
                 .await,
-            );
+            ),
+            Ok(None) => {}
+            Err(e) => unfinished.note("the anchor and its holders", e),
         }
-        unfinished.absorb(self.end_caps_on_revoked_roads_on(road, &actx).await);
+        unfinished.absorb(self.end_caps_on_revoked_roads_on(&kept_only).await);
         if let Err(e) = unfinished.finish("identity:revoke_attestation's §6.4 cascade") {
             return Ok(crate::ops::process_attestation::store_failure(&e));
         }

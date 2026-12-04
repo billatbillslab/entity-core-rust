@@ -103,24 +103,27 @@ pub(crate) fn write_peer_status(
 /// read-modify-write: [`write_peer_status`] stays a straight write. A
 /// miss (never written, evicted, undecodable) is an ordinary "no status
 /// known" — every caller has a defined behaviour for it.
-// step 5: read by the network link's synchronous writers, the liveness
-// demotion and the keepalive's synchronous escalation, which stay synchronous
-// until step 5.
-#[allow(clippy::disallowed_methods)]
-pub(crate) fn read_peer_status(
+///
+/// ⛔ **`Err` when the binding or the body could not be READ** — never *no
+/// status known*; each caller says what it does without one.
+pub(crate) async fn read_peer_status(
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
     local_peer_id: &str,
     remote_identity_hash: &Hash,
-) -> Option<PeerStatusData> {
+) -> Result<Option<PeerStatusData>, entity_store::StoreError> {
     let path = format!(
         "/{}/{}",
         local_peer_id,
         PeerStatusData::relative_path(remote_identity_hash)
     );
-    let hash = location_index.get(&path)?;
-    let entity = content_store.get(&hash)?;
-    PeerStatusData::from_entity(&entity).ok()
+    let Some(hash) = location_index.lookup(&path).await? else {
+        return Ok(None);
+    };
+    let Some(entity) = content_store.load(&hash).await? else {
+        return Ok(None);
+    };
+    Ok(PeerStatusData::from_entity(&entity).ok())
 }
 
 /// The §A6.5 `failing_since` stamp for a demotion write (rulings 7/8):
@@ -138,19 +141,35 @@ pub(crate) fn read_peer_status(
 /// at the caller — the same seam that already owns the §A1 no-clobber
 /// guard, for the same reason: only the caller knows the episode's
 /// history.
-pub(crate) fn episode_failing_since(
+///
+/// ⚠ **A prior record that could not be READ opens a new episode** (logged):
+/// the demotion is observability and must be written — a `connected` left
+/// standing over a failing peer is the worse record — and the episode it
+/// would have carried is unknown, not absent.
+pub(crate) async fn episode_failing_since(
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
     local_peer_id: &str,
     remote_identity_hash: &Hash,
 ) -> Option<u64> {
-    let carried = read_peer_status(
+    let carried = match read_peer_status(
         content_store,
         location_index,
         local_peer_id,
         remote_identity_hash,
     )
-    .and_then(|d| d.failing_since);
+    .await
+    {
+        Ok(found) => found.and_then(|d| d.failing_since),
+        Err(e) => {
+            tracing::warn!(
+                remote = %remote_identity_hash,
+                error = %e,
+                "peer-status could not be read; the demotion opens a new failure episode"
+            );
+            None
+        }
+    };
     Some(carried.unwrap_or_else(now_ms))
 }
 
@@ -182,7 +201,7 @@ pub(crate) fn now_ms() -> u64 {
 /// A single transport error writes `suspect`, not `disconnected` — one
 /// failure is not proof of a dead peer (it may be this pooled socket
 /// only); the §5.4 keepalive path escalates suspect → disconnected.
-pub(crate) fn demote_peer_on_transport_error(
+pub(crate) async fn demote_peer_on_transport_error(
     shared: &PeerShared,
     peer_id: &str,
     failed: &Arc<dyn RemoteEndpoint>,
@@ -207,7 +226,8 @@ pub(crate) fn demote_peer_on_transport_error(
         shared.location_index.as_ref(),
         shared.peer_id.as_str(),
         &failed.remote_identity_hash(),
-    );
+    )
+    .await;
     write_peer_status(
         shared.content_store.as_ref(),
         shared.location_index.as_ref(),
@@ -224,7 +244,8 @@ pub(crate) fn demote_peer_on_transport_error(
         shared.location_index.as_ref(),
         shared.peer_id.as_str(),
         &failed.remote_identity_hash(),
-    );
+    )
+    .await;
 }
 
 /// The §5.4 keepalive escalation terminal: the peer failed
@@ -238,7 +259,7 @@ pub(crate) fn demote_peer_on_transport_error(
 /// Takes components rather than `&PeerShared`: the keepalive loop holds
 /// the pool weakly (a loop must not keep a dropped peer alive) and the
 /// stores directly.
-pub(crate) fn demote_peer_on_keepalive_miss(
+pub(crate) async fn demote_peer_on_keepalive_miss(
     remote: &crate::remote::RemoteState,
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
@@ -260,7 +281,8 @@ pub(crate) fn demote_peer_on_keepalive_miss(
         location_index,
         local_peer_id,
         &failed.remote_identity_hash(),
-    );
+    )
+    .await;
     write_peer_status(
         content_store,
         location_index,
@@ -275,7 +297,8 @@ pub(crate) fn demote_peer_on_keepalive_miss(
         location_index,
         local_peer_id,
         &failed.remote_identity_hash(),
-    );
+    )
+    .await;
 }
 
 /// Write `connected` for a freshly-established connection (§6.2 — the
@@ -424,7 +447,7 @@ mod tests {
         seed_connected(&shared, &remote_pid, &remote_hash);
 
         // The stale conn fails and tries to demote. Guard must skip.
-        demote_peer_on_transport_error(&shared, &remote_pid, &stale, "stale write failed");
+        demote_peer_on_transport_error(&shared, &remote_pid, &stale, "stale write failed").await;
 
         let d = status_of(&shared, &remote_hash)
             .await
@@ -465,12 +488,15 @@ mod tests {
             let failed = failed.clone();
             let remote_pid = remote_pid.clone();
             handles.push(std::thread::spawn(move || {
-                demote_peer_on_transport_error(
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                rt.block_on(demote_peer_on_transport_error(
                     &shared,
                     &remote_pid,
                     &failed,
                     "concurrent transport error",
-                );
+                ));
             }));
         }
         for h in handles {
@@ -507,7 +533,7 @@ mod tests {
         shared.remote.register_inbound(&remote_pid, reentry.clone());
         seed_connected(&shared, &remote_pid, &remote_hash);
 
-        demote_peer_on_transport_error(&shared, &remote_pid, &reentry, "reentry send failed");
+        demote_peer_on_transport_error(&shared, &remote_pid, &reentry, "reentry send failed").await;
 
         let d = status_of(&shared, &remote_hash)
             .await
@@ -539,7 +565,7 @@ mod tests {
             .insert_endpoint(&remote_pid, first_conn.clone());
         seed_connected(&shared, &remote_pid, &remote_hash);
 
-        demote_peer_on_transport_error(&shared, &remote_pid, &first_conn, "first failure");
+        demote_peer_on_transport_error(&shared, &remote_pid, &first_conn, "first failure").await;
         let opened = status_of(&shared, &remote_hash)
             .await
             .expect("status entity vanished");
@@ -559,7 +585,7 @@ mod tests {
         let redial: Arc<dyn RemoteEndpoint> =
             Arc::new(FakeEndpoint::for_remote(&remote_kp, remote_hash));
         shared.remote.insert_endpoint(&remote_pid, redial.clone());
-        demote_peer_on_transport_error(&shared, &remote_pid, &redial, "still failing");
+        demote_peer_on_transport_error(&shared, &remote_pid, &redial, "still failing").await;
 
         let escalated = status_of(&shared, &remote_hash)
             .await
@@ -587,7 +613,7 @@ mod tests {
             Arc::new(FakeEndpoint::for_remote(&remote_kp, remote_hash));
         shared.remote.insert_endpoint(&remote_pid, conn.clone());
         seed_connected(&shared, &remote_pid, &remote_hash);
-        demote_peer_on_transport_error(&shared, &remote_pid, &conn, "failed");
+        demote_peer_on_transport_error(&shared, &remote_pid, &conn, "failed").await;
         assert!(
             status_of(&shared, &remote_hash)
                 .await

@@ -7,7 +7,7 @@
 //! "Reopen" is a restart: a second `OpfsStore::open` of the same root replays the
 //! journal from disk, as the next boot does.
 
-// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+// Test code reads the index with its synchronous reads, which step 5 keeps.
 #![allow(clippy::disallowed_methods)]
 #![cfg(all(target_arch = "wasm32", feature = "wasm-persist", feature = "testing"))]
 
@@ -155,7 +155,10 @@ async fn round_trip_survives_reopen() {
     }
     let (cs, li) = open(&root).await;
     let h = li.get(&path("a")).expect("location survives");
-    assert_eq!(cs.get(&h).expect("body survives").data, e.data);
+    assert_eq!(
+        cs.load(&h).await.unwrap().expect("body survives").data,
+        e.data
+    );
 }
 
 /// A large body is held on disk, not in memory, before and after a restart, and
@@ -179,7 +182,7 @@ async fn a_large_body_is_on_disk_not_in_memory() {
             "only the small body is in memory"
         );
         assert_eq!(
-            cs.get(&bh).unwrap().data,
+            cs.load(&bh).await.unwrap().unwrap().data,
             big.data,
             "read back before a restart"
         );
@@ -199,11 +202,11 @@ async fn a_large_body_is_on_disk_not_in_memory() {
     assert_eq!(header.entity_type, "test/type");
     assert_eq!(header.size, big.data.len() as u64);
     assert_eq!(h.disk_reads, 0, "header and has never read a body");
-    let got = cs.get(&bh).unwrap();
+    let got = cs.load(&bh).await.unwrap().unwrap();
     assert_eq!(got.data, big.data);
     assert_eq!(got.content_hash, bh);
     assert_eq!(cs.load(&bh).await.unwrap().unwrap().data, big.data);
-    assert_eq!(cs.get(&sh).unwrap().data, small.data);
+    assert_eq!(cs.load(&sh).await.unwrap().unwrap().data, small.data);
     let h = cs.health();
     assert_eq!(h.disk_reads, 2);
     assert_eq!(h.disk_read_errors, 0);
@@ -349,7 +352,7 @@ async fn a_remove_survives_a_restart_and_a_later_put_wins() {
             "a removed small body came back"
         );
         assert!(!cs.has(&big.content_hash), "a removed large body came back");
-        assert!(cs.get(&big.content_hash).is_none());
+        assert!(!matches!(cs.load(&big.content_hash).await, Ok(Some(_))));
         assert!(cs.has(&keep.content_hash));
         assert_eq!(cs.len(), 1);
         assert_eq!(cs.health().resident_bytes, keep.data.len() as u64);
@@ -357,7 +360,7 @@ async fn a_remove_survives_a_restart_and_a_later_put_wins() {
     }
     let (cs, _li) = open(&root).await;
     assert_eq!(
-        cs.get(&big.content_hash).unwrap().data,
+        cs.load(&big.content_hash).await.unwrap().unwrap().data,
         big.data,
         "the put after the remove wins"
     );
@@ -389,7 +392,7 @@ async fn an_unknown_record_is_skipped_and_a_torn_tail_is_cut() {
     let clean = {
         let (cs, _li) = open(&root).await;
         assert_eq!(
-            cs.get(&b.content_hash).map(|e| e.data),
+            cs.load(&b.content_hash).await.unwrap().map(|e| e.data),
             Some(b.data.clone())
         );
         cs.health().journal_bytes
@@ -445,7 +448,7 @@ async fn a_last_record_whose_body_did_not_land_is_never_served_after_a_later_wri
     let (cs, _li) = open(&root).await;
     assert!(cs.has(&a.content_hash) && cs.has(&later.content_hash));
     assert_eq!(
-        cs.get(&victim.content_hash).map(|e| e.data),
+        cs.load(&victim.content_hash).await.unwrap().map(|e| e.data),
         Some(victim.data.clone()),
         "the zeroed body was served under the real hash"
     );
@@ -474,7 +477,7 @@ async fn a_large_body_that_does_not_rehash_is_quarantined_and_a_put_repairs_it()
     {
         let (cs, _li) = open(&root).await;
         assert!(
-            cs.get(&big.content_hash).is_none(),
+            !matches!(cs.load(&big.content_hash).await, Ok(Some(_))),
             "damaged bytes were served"
         );
         let err = cs
@@ -489,7 +492,7 @@ async fn a_large_body_that_does_not_rehash_is_quarantined_and_a_put_repairs_it()
         assert_eq!(cs.health().quarantined, 1);
         cs.put(big.clone()).unwrap();
         assert_eq!(
-            cs.get(&big.content_hash).map(|e| e.data),
+            cs.load(&big.content_hash).await.unwrap().map(|e| e.data),
             Some(big.data.clone())
         );
         assert_eq!(cs.health().quarantined, 0);
@@ -532,7 +535,7 @@ async fn a_small_body_that_does_not_hash_is_not_held_after_a_boot() {
     }
     let (cs, _li) = open(&root).await;
     assert_eq!(
-        cs.get(&victim.content_hash).map(|e| e.data),
+        cs.load(&victim.content_hash).await.unwrap().map(|e| e.data),
         Some(victim.data.clone())
     );
 }
@@ -636,7 +639,10 @@ async fn a_damaged_record_mid_journal_loses_nothing_after_it() {
         cs.has(&big.content_hash),
         "a large record after the damage was lost"
     );
-    assert_eq!(cs.get(&big.content_hash).unwrap().data, big.data);
+    assert_eq!(
+        cs.load(&big.content_hash).await.unwrap().unwrap().data,
+        big.data
+    );
     assert!(
         !cs.has(&b.content_hash),
         "the damaged record cannot be read"
@@ -739,7 +745,10 @@ async fn a_remove_that_did_not_reach_the_journal_removes_nothing() {
         "a remove that is not durable reported success"
     );
     assert!(cs.has(&s.content_hash) && cs.has(&l.content_hash));
-    assert_eq!(cs.get(&l.content_hash).unwrap().data, l.data);
+    assert_eq!(
+        cs.load(&l.content_hash).await.unwrap().unwrap().data,
+        l.data
+    );
     assert_eq!(cs.health().remove_write_failures, 2);
     assert!(
         cs.remove(&s.content_hash),

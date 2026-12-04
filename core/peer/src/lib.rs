@@ -89,7 +89,7 @@ pub mod transport_profile;
 #[cfg(all(target_arch = "wasm32", feature = "signaling"))]
 pub mod worker_webrtc;
 
-pub use ingest::{ingest_envelope_signatures, ingest_envelope_signatures_async, IngestError};
+pub use ingest::{ingest_envelope_signatures_async, IngestError};
 
 use std::sync::Arc;
 
@@ -230,6 +230,40 @@ impl PeerConfig {
 /// `default_connection_grants`).
 pub type GrantResolver = Arc<dyn Fn(&PeerId, &Hash) -> Option<Vec<GrantEntry>> + Send + Sync>;
 
+/// A synchronous `publish_root*`: `publish`, the `_async` form, polled once.
+/// One that would wait is refused, naming `form` (step 5 (d2)).
+fn published_once<T>(
+    form: &str,
+    publish: impl std::future::Future<Output = Result<T, published_root::PublishedRootError>>,
+) -> Result<T, published_root::PublishedRootError> {
+    let mut publish = std::pin::pin!(publish);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match publish.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(published) => published,
+        std::task::Poll::Pending => Err(published_root::PublishedRootError::Store(format!(
+            "a read or write of this publish would wait, and the synchronous form cannot: \
+             call `Peer::{form}`"
+        ))),
+    }
+}
+
+/// The peer's own ROLE §4.7 resolver (`entity_role::resolve_grants_awaited`),
+/// consulted when no [`GrantResolver`] is set: the policy, the trusted quorum,
+/// the role definition and recognition read through the reads that wait and
+/// fail. `Ok(None)` falls through to the static fallback; ⛔ **`Err` is a read
+/// that failed, and the handshake refuses it** (`500 storage_error`) — never
+/// the static fallback, which is another key's grants (step 5 (d2): the
+/// synchronous resolver read a failed read as absent).
+pub(crate) type PolicyGrantResolver = Arc<
+    dyn Fn(
+            Hash,
+        ) -> entity_store::PipelineFuture<
+            'static,
+            Result<Option<Vec<GrantEntry>>, entity_store::StoreError>,
+        > + Send
+        + Sync,
+>;
+
 /// The §6.5 (b) minted-and-delivered reciprocal-grant ledger: the caps this
 /// peer minted **and put on the wire**, with the entities a chain walk over
 /// each one needs (the cap, its signature, and our identity — the §7a.2a
@@ -365,6 +399,9 @@ pub struct PeerShared {
     /// Optional grant resolver consulted at AUTHENTICATE before falling
     /// back to `default_connection_grants` (EXTENSION-ROLE §4.7).
     pub grant_resolver: Option<GrantResolver>,
+    /// The peer's own §4.7 resolver, consulted when `grant_resolver` is not
+    /// set ([`PolicyGrantResolver`]).
+    pub(crate) policy_grant_resolver: Option<PolicyGrantResolver>,
     /// `EXTENSION-NETWORK` §10.3 (A14) — the live-establishment seam,
     /// consulted at §10 step 3b when durable-profile resolution finds no
     /// dialable address. `None` (nothing registered) makes the ladder
@@ -483,6 +520,9 @@ pub struct Peer {
     /// Optional grant resolver wired post-construction via
     /// `Peer::set_grant_resolver`. Cloned into every `PeerShared`.
     grant_resolver: Option<GrantResolver>,
+    /// The peer's own §4.7 resolver, built with the role extension. Cloned
+    /// into every `PeerShared`; a `grant_resolver` set over it wins.
+    policy_grant_resolver: Option<PolicyGrantResolver>,
     /// Optional §10.3 live-establishment seam wired post-construction via
     /// `Peer::set_live_establish`. Cloned into every `PeerShared`.
     ///
@@ -592,11 +632,12 @@ impl Peer {
     /// (EXTENSION-IDENTITY §10.1 / §12.3). Returns `Attested` with the
     /// public-identity binding when an RPA exists in this peer's tree;
     /// `NotAttested` otherwise. Callers apply the cache-miss policy.
-    pub fn lookup_attestation(
+    /// ⛔ **`Err` when a read failed** (step 5 (d2)), never `NotAttested`.
+    pub async fn lookup_attestation(
         &self,
         peer_identity_hash: &entity_hash::Hash,
-    ) -> entity_handler::AttestationStatus {
-        self.attestation_store.lookup(peer_identity_hash)
+    ) -> Result<entity_handler::AttestationStatus, entity_store::StoreError> {
+        self.attestation_store.lookup(peer_identity_hash).await
     }
 
     /// Bind a TCP listener on the configured address.
@@ -624,6 +665,7 @@ impl Peer {
             attestation_store: self.attestation_store.clone(),
             retentions: self.retentions.clone(),
             grant_resolver: self.grant_resolver.clone(),
+            policy_grant_resolver: self.policy_grant_resolver.clone(),
             live_establish: self.live_establish.clone(),
             minted_reentry_grants: self.minted_reentry_grants.clone(),
             dispatch_hooks: self.dispatch_hooks.clone(),
@@ -1007,13 +1049,17 @@ impl Peer {
     /// `root_hash` (Phase P — PROPOSAL-PEER-MANIFEST §4). `MANIFEST_GET` then
     /// serves the new head; `seq` increments monotonically and `predecessor`
     /// chains to the prior head. Idempotent when `root_hash` is unchanged.
+    ///
+    /// ⚠ **Synchronous: [`Self::publish_root_async`] polled once** (step 5
+    /// (d2); the rule `PeerBuilder::build` follows). Over a store whose reads
+    /// are ready it publishes; one whose read would wait is refused
+    /// ([`published_root::PublishedRootError::Store`], naming the `_async`
+    /// form), never blocked on. A caller that can await uses the `_async` form.
     pub fn publish_root(
         &self,
         root_hash: entity_hash::Hash,
     ) -> Result<entity_hash::Hash, published_root::PublishedRootError> {
-        let shared = self.shared();
-        let prefix = format!("/{}/", shared.peer_id.as_str());
-        self.publish_root_with_prefix(root_hash, prefix)
+        published_once("publish_root_async", self.publish_root_async(root_hash))
     }
 
     /// [`publish_root`] declaring an explicit §3.3a `prefix` — the absolute
@@ -1027,34 +1073,40 @@ impl Peer {
     /// to reconstruct an absolute path, so a wrong declaration is worse than a
     /// missing one — it reconstructs confidently to a path that does not exist.
     ///
+    /// ⚠ Synchronous: [`Self::publish_root_with_prefix_async`] polled once, as
+    /// [`Self::publish_root`] says.
+    ///
     /// [`publish_root`]: Self::publish_root
     pub fn publish_root_with_prefix(
         &self,
         root_hash: entity_hash::Hash,
         prefix: impl Into<String>,
     ) -> Result<entity_hash::Hash, published_root::PublishedRootError> {
-        self.publish_engine(prefix).publish(root_hash)
+        published_once(
+            "publish_root_with_prefix_async",
+            self.publish_root_with_prefix_async(root_hash, prefix),
+        )
     }
 
     /// [`publish_root_with_prefix`] at a caller-supplied `published_at` (ms),
     /// for an artifact that must regenerate byte-identically (a committed
-    /// fixture corpus). See [`PublishRootEngine::publish_at`] for what the
-    /// instant claims.
+    /// fixture corpus). See [`PublishRootEngine::publish_at_async`] for what
+    /// the instant claims. ⚠ Synchronous:
+    /// [`Self::publish_root_with_prefix_at_async`] polled once, as
+    /// [`Self::publish_root`] says.
     ///
     /// [`publish_root_with_prefix`]: Self::publish_root_with_prefix
-    /// [`PublishRootEngine::publish_at`]: published_root::PublishRootEngine::publish_at
-    // step 5: calls a synchronous form (K-63), kept for its callers in other
-    // crates (`entity-browser-rust`); [`Self::publish_root_with_prefix_at_async`]
-    // is the waiting form.
-    #[allow(clippy::disallowed_methods)]
+    /// [`PublishRootEngine::publish_at_async`]: published_root::PublishRootEngine::publish_at_async
     pub fn publish_root_with_prefix_at(
         &self,
         root_hash: entity_hash::Hash,
         prefix: impl Into<String>,
         published_at: u64,
     ) -> Result<entity_hash::Hash, published_root::PublishedRootError> {
-        self.publish_engine(prefix)
-            .publish_at(root_hash, published_at)
+        published_once(
+            "publish_root_with_prefix_at_async",
+            self.publish_root_with_prefix_at_async(root_hash, prefix, published_at),
+        )
     }
 
     /// [`Self::publish_root`] through reads that wait and fail and writes that
@@ -1105,20 +1157,8 @@ impl Peer {
         )
     }
 
-    /// The current published-root head hash served by `MANIFEST_GET`, if any.
-    // step 5 deletes: a synchronous `pub` read, kept for its callers in other
-    // crates; [`Self::published_root_head_async`] is the waiting form.
-    #[allow(clippy::disallowed_methods)]
-    pub fn published_root_head(&self) -> Option<entity_hash::Hash> {
-        let shared = self.shared();
-        shared
-            .location_index
-            .get(&published_root::published_root_head_path(
-                shared.peer_id.as_str(),
-            ))
-    }
-
-    /// [`Self::published_root_head`] through a read that waits and fails:
+    /// The current published-root head hash served by `MANIFEST_GET`, if any,
+    /// through a read that waits and fails:
     /// `Err` is *could not say*, never *no head*.
     pub async fn published_root_head_async(
         &self,
@@ -1302,17 +1342,18 @@ struct BindingObserver {
 }
 
 impl SyncTreeHook for BindingObserver {
-    fn on_tree_change(
-        &self,
-        event: &TreeChangeEvent,
-        _ctx: &mut ExecutionContext,
-    ) -> Result<(), CascadeHalt> {
+    fn on_tree_change_async<'a>(
+        &'a self,
+        event: &'a TreeChangeEvent,
+        _ctx: &'a mut ExecutionContext,
+    ) -> entity_store::PipelineFuture<'a, Result<(), CascadeHalt>> {
         // ⛔ The binding stream reaches the app (the worker bridge, an SDK
         // sink): output, so it waits for the write to be kept (K-47's sibling).
+        // It reads nothing stored, so it answers at once.
         let f = self.f.clone();
         let event = event.clone();
         entity_store::scope::after_commit(Box::new(move || f(&event)));
-        Ok(())
+        Box::pin(std::future::ready(Ok(())))
     }
 
     fn name(&self) -> &str {
@@ -2830,7 +2871,7 @@ impl PeerBuilder {
             let forwarder = Arc::new(relay_forwarder::PeerRelayForwarder::new(
                 keypair.clone_identity(),
                 content_store.clone(),
-                notifying_li.clone(),
+                emit_dispatcher.clone(),
                 connector.clone(),
                 pid.clone(),
                 self.config.home_hash_format,
@@ -3388,25 +3429,34 @@ impl PeerBuilder {
         // IDENTITY (IDENTITY repair set §7.14 item 5): ROLE's own walk missed a
         // handed-off, recovered or sub-controller key's agents.
         #[cfg(all(feature = "role", feature = "attestation", feature = "identity"))]
-        let recognizer: Option<entity_role::AgentRecognizer> = Some(Arc::new(
-            move |peer: &entity_hash::Hash, trusts_quorum: &entity_hash::Hash| {
-                identity_for_role.recognizes_agent(peer, trusts_quorum)
+        let recognizer: Option<entity_role::ReadingRecognizer> = Some(Arc::new(
+            move |reads: &dyn entity_attestation::StoreReads,
+                  peer: &entity_hash::Hash,
+                  trusts_quorum: &entity_hash::Hash| {
+                identity_for_role.recognizes_agent_over(reads, peer, trusts_quorum)
             },
         ));
         #[cfg(all(feature = "role", feature = "attestation", not(feature = "identity")))]
-        let recognizer: Option<entity_role::AgentRecognizer> = None;
+        let recognizer: Option<entity_role::ReadingRecognizer> = None;
         #[cfg(all(feature = "role", feature = "attestation"))]
-        let grant_resolver: Option<GrantResolver> = Some(entity_role::build_policy_resolver_with(
-            entity_role::PolicyResolverDeps {
+        let policy_grant_resolver: Option<PolicyGrantResolver> = {
+            let deps = entity_role::PolicyResolverDeps {
                 content_store: content_store.clone(),
                 location_index: notifying_li.clone(),
                 attestation_index: attestation_index.clone(),
                 local_peer_id: pid.clone(),
-            },
-            recognizer,
-        ));
+            };
+            Some(Arc::new(move |connecting: entity_hash::Hash| {
+                let deps = deps.clone();
+                let recognizer = recognizer.clone();
+                Box::pin(async move {
+                    entity_role::resolve_grants_awaited(&deps, &connecting, recognizer.as_ref())
+                        .await
+                })
+            }))
+        };
         #[cfg(not(all(feature = "role", feature = "attestation")))]
-        let grant_resolver: Option<GrantResolver> = None;
+        let policy_grant_resolver: Option<PolicyGrantResolver> = None;
         #[cfg(all(feature = "identity", not(feature = "role")))]
         drop(identity_for_role);
 
@@ -3466,7 +3516,8 @@ impl PeerBuilder {
             engines_started: std::sync::atomic::AtomicBool::new(false),
             attestation_store,
             retentions,
-            grant_resolver,
+            grant_resolver: None,
+            policy_grant_resolver,
             #[cfg(feature = "attestation")]
             attestation_index: attestation_index.clone(),
             #[cfg(feature = "subscription")]
@@ -4106,15 +4157,36 @@ mod tests {
         assert!(!peer.peer_id().as_str().is_empty());
     }
 
+    /// A fresh peer's own §4.7 policy resolver denies (`Ok(None)`): no
+    /// initial-grant-policy entity is bound, so the handshake takes the static
+    /// grants. Re-taken from the SDK's row, which read `grant_resolver` and
+    /// went vacuous when the auto-wired resolver moved here (step 5 (d2)).
+    #[cfg(all(feature = "role", feature = "attestation"))]
+    #[tokio::test]
+    async fn a_fresh_peers_policy_resolver_denies_by_default() {
+        let peer = PeerBuilder::new().keypair(test_keypair()).build().unwrap();
+        let shared = peer.shared();
+        assert!(shared.grant_resolver.is_none());
+        let resolver = shared
+            .policy_grant_resolver
+            .as_ref()
+            .expect("role + attestation auto-wire the §4.7 resolver");
+        let answer = resolver(shared.identity_hash).await;
+        assert!(
+            matches!(answer, Ok(None)),
+            "expected Ok(None), got {answer:?}"
+        );
+    }
+
     #[test]
     fn test_peer_builder_no_keypair() {
         let result = PeerBuilder::new().build();
         assert!(result.is_err());
     }
 
-    #[test]
+    #[tokio::test]
     #[cfg(feature = "identity")]
-    fn test_peer_lookup_attestation_default_not_attested() {
+    async fn test_peer_lookup_attestation_default_not_attested() {
         // Fresh peer has no attestations — lookup returns NotAttested.
         let peer = PeerBuilder::new().keypair(test_keypair()).build().unwrap();
         let h = entity_hash::Hash::from_bytes(&{
@@ -4124,14 +4196,14 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            peer.lookup_attestation(&h),
+            peer.lookup_attestation(&h).await.unwrap(),
             entity_handler::AttestationStatus::NotAttested
         );
     }
 
-    #[test]
+    #[tokio::test]
     #[cfg(feature = "identity")]
-    fn test_peer_lookup_attestation_finds_live_agent_cert() {
+    async fn test_peer_lookup_attestation_finds_live_agent_cert() {
         // Provision a live identity-cert(function="agent") on the peer's
         // tree and verify lookup_attestation finds it (EXTENSION-IDENTITY
         // v3.2 §10.1 / §12.3).
@@ -4180,7 +4252,7 @@ mod tests {
         // wired implementation. For a real provisioning flow, call the
         // identity handler's create_attestation op which populates the
         // index atomically.
-        match peer.lookup_attestation(&h_agent) {
+        match peer.lookup_attestation(&h_agent).await.unwrap() {
             entity_handler::AttestationStatus::NotAttested => {
                 // Expected without index population — the lookup is
                 // index-backed per v3.2 §10.1.
@@ -4620,8 +4692,12 @@ mod tests {
 
         // The seeded entity is inside the CURRENT root's closure — the property
         // the 27 dependent serving_mode checks were unexercised for.
-        let closure =
-            entity_tree::trie::collect_node_closure(peer.shared().content_store.as_ref(), root1);
+        let closure = entity_tree::trie::collect_node_closure_async(
+            peer.shared().content_store.as_ref(),
+            root1,
+        )
+        .await
+        .expect("the closure reads");
         assert!(
             closure.contains(&seeded_hash),
             "the seeded entity must be reachable from the republished root"
@@ -5162,11 +5238,32 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_tree_listing_for_types() {
+    #[tokio::test]
+    async fn test_tree_listing_for_types() {
         let peer = PeerBuilder::new().keypair(test_keypair()).build().unwrap();
 
-        let result = peer.tree().handle_listing(&qp("system/type/")).unwrap();
+        // Through the dispatch road's listing (`system/tree:get` of a prefix
+        // target): the toolkit's synchronous `handle_listing` goes in step 5.
+        let params = entity_entity::Entity::new(
+            "system/tree/get-params",
+            entity_ecf::to_ecf(&entity_ecf::Value::Null),
+        )
+        .unwrap();
+        let result = peer
+            .execute_with_options(
+                "system/tree",
+                "get",
+                params,
+                entity_handler::ExecuteOptions {
+                    resource: Some(entity_capability::ResourceTarget {
+                        targets: vec![qp("system/type/")],
+                        exclude: vec![],
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         assert_eq!(result.status, 200);
         assert_eq!(result.result.entity_type, entity_types::TYPE_TREE_LISTING);
 
@@ -9431,7 +9528,7 @@ mod tests {
             "PeerWithNoPublishedProfile",
             &shared.keypair,
             shared.content_store.as_ref(),
-            shared.location_index.as_ref(),
+            shared.pipeline.as_ref(),
             &shared.peer_id.to_string(),
             shared.connector.as_ref(),
             shared.config.home_hash_format,
@@ -9486,7 +9583,7 @@ mod tests {
             &server_pid,
             &shared.keypair,
             shared.content_store.as_ref(),
-            shared.location_index.as_ref(),
+            shared.pipeline.as_ref(),
             &shared.peer_id.to_string(),
             shared.connector.as_ref(),
             shared.config.home_hash_format,
@@ -9501,7 +9598,7 @@ mod tests {
             &server_pid,
             &shared.keypair,
             shared.content_store.as_ref(),
-            shared.location_index.as_ref(),
+            shared.pipeline.as_ref(),
             &shared.peer_id.to_string(),
             shared.connector.as_ref(),
             shared.config.home_hash_format,
@@ -9576,7 +9673,7 @@ mod tests {
                 "NobodyIsListeningAtThisAddress",
                 &shared.keypair,
                 shared.content_store.as_ref(),
-                shared.location_index.as_ref(),
+                shared.pipeline.as_ref(),
                 &shared.peer_id.to_string(),
                 shared.connector.as_ref(),
                 shared.config.home_hash_format,
@@ -9664,7 +9761,7 @@ mod tests {
                     "APeerThatNeverAnswers",
                     &shared.keypair,
                     shared.content_store.as_ref(),
-                    shared.location_index.as_ref(),
+                    shared.pipeline.as_ref(),
                     &shared.peer_id.to_string(),
                     shared.connector.as_ref(),
                     shared.config.home_hash_format,
@@ -9802,7 +9899,7 @@ mod tests {
             &server_pid,
             &shared.keypair,
             shared.content_store.as_ref(),
-            shared.location_index.as_ref(),
+            shared.pipeline.as_ref(),
             &shared.peer_id.to_string(),
             shared.connector.as_ref(),
             shared.config.home_hash_format,
@@ -10172,7 +10269,7 @@ mod tests {
             &server_pid,
             &client_shared.keypair,
             client_shared.content_store.as_ref(),
-            client_shared.location_index.as_ref(),
+            client_shared.pipeline.as_ref(),
             &client_pid,
             client_shared.connector.as_ref(),
             client_shared.config.home_hash_format,
@@ -10338,7 +10435,7 @@ mod tests {
                 &server_pid,
                 &client_shared.keypair,
                 client_shared.content_store.as_ref(),
-                client_shared.location_index.as_ref(),
+                client_shared.pipeline.as_ref(),
                 &client_pid,
                 client_shared.connector.as_ref(),
                 client_shared.config.home_hash_format,
@@ -10372,6 +10469,8 @@ mod tests {
                     server_shared.peer_id.as_str(),
                     &client_hash,
                 )
+                .await
+                .unwrap()
                 .expect("S wrote a status entity for C at the handshake")
                 .status,
                 crate::peer_status::PEER_STATUS_CONNECTED,
@@ -10410,6 +10509,8 @@ mod tests {
                 server_shared.peer_id.as_str(),
                 &client_hash,
             )
+            .await
+            .unwrap()
             .expect("the status entity must not vanish");
             if status.status != crate::peer_status::PEER_STATUS_CONNECTED {
                 demoted = Some(status);
@@ -10538,7 +10639,7 @@ mod tests {
             &server_pid,
             &client_shared.keypair,
             client_shared.content_store.as_ref(),
-            client_shared.location_index.as_ref(),
+            client_shared.pipeline.as_ref(),
             &client_pid,
             client_shared.connector.as_ref(),
             client_shared.config.home_hash_format,

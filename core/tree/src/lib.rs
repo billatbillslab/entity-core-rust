@@ -143,7 +143,7 @@ impl TreeHandler {
     ///    authorizer evaluated a prefix *string* and the handler enumerates a
     ///    *set*, so a grant `{include:[app/*], exclude:[app/secret]}` authorizes
     ///    `get` on `/{p}/app/` — the exclude does not match the prefix string —
-    ///    and the listing then hands back `secret`. See `handle_listing`.
+    ///    and the listing then hands back `secret`. See `handle_listing_filtered`.
     /// 4. **`F68`/`CP-12a`** — the dispatch-level check made vacuous by a caller
     ///    exclude covering the caller's own target.
     ///
@@ -317,15 +317,6 @@ impl TreeHandler {
         !ctx.peer_root
     }
 
-    /// Get an entity by path.
-    // step 5 deletes: the toolkit's synchronous read, kept for its callers;
-    // [`Self::load`] is the waiting form.
-    #[allow(clippy::disallowed_methods)]
-    pub fn get(&self, path: &str) -> Option<Entity> {
-        let hash = self.location_index.get(path)?;
-        self.content_store.get(&hash)
-    }
-
     /// Look up a tracked trie root for `qualified_prefix` (e.g.
     /// `/{peer}/project/`). The binding at `system/tree/root/{bare_prefix}`
     /// points directly at the trie root node's content hash
@@ -347,15 +338,7 @@ impl TreeHandler {
             .await
     }
 
-    /// Get an entity by hash.
-    // step 5 deletes: the toolkit's synchronous read, kept for its callers;
-    // [`Self::load_by_hash`] is the waiting form.
-    #[allow(clippy::disallowed_methods)]
-    pub fn get_by_hash(&self, hash: &Hash) -> Option<Entity> {
-        self.content_store.get(hash)
-    }
-
-    /// [`Self::get`] through reads that may wait and fail: `Ok(None)` when the
+    /// Get an entity by path, through reads that may wait and fail: `Ok(None)` when the
     /// path is unbound or its body is not held, `Err` when either read failed
     /// (never answered as unbound).
     pub async fn load(&self, path: &str) -> entity_store::LoadResult {
@@ -365,7 +348,7 @@ impl TreeHandler {
         self.content_store.load(&hash).await
     }
 
-    /// [`Self::get_by_hash`] through a read that may wait and fail.
+    /// Get an entity by hash, through a read that may wait and fail.
     pub async fn load_by_hash(&self, hash: &Hash) -> entity_store::LoadResult {
         self.content_store.load(hash).await
     }
@@ -427,35 +410,9 @@ impl TreeHandler {
         Ok(written)
     }
 
-    /// Put an entity at a path. Returns the content hash.
-    ///
-    /// ⚠ **Synchronous: it runs the synchronous consumers and discards what
-    /// they did**, so a halt reads as a full commit, and on a deferred store
-    /// it is unscoped (visible before kept). [`Self::put_async`] is the form
-    /// that waits and reports; step 5 deletes this (K-55).
-    // step 5 deletes: the toolkit's synchronous write, kept for its callers in
-    // other crates; [`Self::put_async`] is the waiting form.
-    #[allow(clippy::disallowed_methods)]
-    pub fn put(&self, path: &str, entity: Entity) -> Result<Hash, TreeError> {
-        let hash = self
-            .content_store
-            .put(entity)
-            .map_err(|e| TreeError::StoreError(e.to_string()))?;
-        self.location_index.set(path, hash);
-        Ok(hash)
-    }
-
-    /// List entries under a prefix.
-    // step 5 deletes: the toolkit's synchronous listing, kept for its callers in
-    // other crates; `entity_store::scan_all` is the waiting form.
-    #[allow(clippy::disallowed_methods)]
-    pub fn list(&self, prefix: &str) -> Vec<LocationEntry> {
-        self.location_index.list(prefix)
-    }
-
-    /// Handle a listing request for the given prefix.
-    /// Groups entries by immediate child name, producing a single-level listing.
-    /// [`Self::handle_listing`] with §6.3's **per-entry** filter applied.
+    /// Handle a listing request for the given prefix: entries grouped by
+    /// immediate child name, a single-level listing, with §6.3's **per-entry**
+    /// filter applied.
     ///
     /// > *"When the tree handler returns a listing, each entry MUST be
     /// > individually checked against the request's capability using
@@ -495,21 +452,14 @@ impl TreeHandler {
                 ))
             }
         };
-        self.listing_of(prefix, entries, Some(ctx))
-    }
-
-    // step 5 deletes: the toolkit's synchronous listing, kept for its callers
-    // in other crates; the handler's `get` lists through `scan_all`.
-    #[allow(clippy::disallowed_methods)]
-    pub fn handle_listing(&self, prefix: &str) -> Result<HandlerResult, HandlerError> {
-        self.listing_of(prefix, self.location_index.list(prefix), None)
+        self.listing_of(prefix, entries, ctx)
     }
 
     fn listing_of(
         &self,
         prefix: &str,
         entries: Vec<LocationEntry>,
-        ctx: Option<&HandlerContext>,
+        ctx: &HandlerContext,
     ) -> Result<HandlerResult, HandlerError> {
         // Group by immediate child name (matching Go handler.go:192-227)
         struct ChildInfo {
@@ -567,15 +517,9 @@ impl TreeHandler {
 
         // §6.3's per-entry filter. Applied AFTER the deletion-marker
         // suppression and BEFORE `count`, so the count is the filtered count as
-        // the MUST requires. `ctx` is `None` only for the direct
-        // `handle_listing` entry point — peer-internal callers and unit tests,
-        // which carry no caller capability and for which `authorize_path` would
-        // be a no-op anyway.
-        if let Some(ctx) = ctx {
-            children.retain(|name, _info| {
-                self.path_allowed(ctx, "get", &format!("{}{}", prefix, name))
-            });
-        }
+        // the MUST requires.
+        children
+            .retain(|name, _info| self.path_allowed(ctx, "get", &format!("{}{}", prefix, name)));
 
         let count = children.len();
 
@@ -611,23 +555,6 @@ impl TreeHandler {
         let listing_entity = Entity::new(entity_types::TYPE_TREE_LISTING, listing_data)
             .map_err(|e| HandlerError::Internal(e.to_string()))?;
         Ok(HandlerResult::ok(listing_entity))
-    }
-
-    /// Check if a path exists.
-    // step 5 deletes: the toolkit's synchronous probe, kept for its callers in
-    // other crates; `LocationIndex::probe` is the waiting form.
-    #[allow(clippy::disallowed_methods)]
-    pub fn has(&self, path: &str) -> bool {
-        self.location_index.has(path)
-    }
-
-    /// Remove a path. Returns the removed entity if it existed.
-    // step 5 deletes: the toolkit's synchronous write, kept for its callers in
-    // other crates; [`Self::remove_async`] is the waiting form.
-    #[allow(clippy::disallowed_methods)]
-    pub fn remove(&self, path: &str) -> Option<Entity> {
-        let hash = self.location_index.remove(path)?;
-        self.content_store.get(&hash)
     }
 }
 
@@ -2853,9 +2780,16 @@ impl TreeHandler {
             self.path_allowed(ctx, "get", &format!("{}{}", prefix, rel_path))
         });
 
-        // Build trie and snapshot entity as root
-        let root_hash = trie::build_trie(self.content_store.as_ref(), &bindings)
+        // Build trie and snapshot entity as root. The build reads nothing: its
+        // nodes are the ones it made, stored here and carried below.
+        let built = trie::build_trie_edit(&bindings)
             .map_err(|e| HandlerError::Internal(format!("trie build: {}", e)))?;
+        let root_hash = built.root;
+        for node in &built.nodes {
+            self.content_store
+                .put(node.clone())
+                .map_err(|e| HandlerError::Internal(format!("trie build: {}", e)))?;
+        }
         let snap_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
             entity_ecf::text("root"),
             entity_ecf::Value::Bytes(root_hash.to_bytes().to_vec()),
@@ -2897,20 +2831,15 @@ impl TreeHandler {
         // receiver's `ContentStore::put` round-trip wants it addressable.
         envelope.include(snapshot.clone());
 
-        // All trie node entities (per TREE §6.2 — MUST include all reachable nodes)
-        let trie_hashes = trie::collect_all_hashes(self.content_store.as_ref(), root_hash);
-        for h in &trie_hashes {
+        // All trie node entities (per TREE §6.2 — MUST include all reachable
+        // nodes): every one the build made, which is every one the root reaches.
+        for node in built.nodes {
             // Skip binding hashes (data entities are added below) and the snapshot itself
-            if bindings.values().any(|bh| bh == h) || *h == snapshot.content_hash {
+            let h = node.content_hash;
+            if bindings.values().any(|bh| *bh == h) || h == snapshot.content_hash {
                 continue;
             }
-            match self.content_store.load(h).await {
-                Ok(Some(entity)) => envelope.include(entity),
-                Ok(None) => {}
-                // ⛔ K-41: an export missing what this peer holds is not sent
-                // as a complete one.
-                Err(e) => return storage_error(h, &e),
-            }
+            envelope.include(node);
         }
 
         // Data entities referenced by bindings (`load`: one may be large and cold)
@@ -4643,7 +4572,9 @@ mod tests {
         let root_bytes = cbor_map_get(map, "root").as_bytes().unwrap();
         assert_eq!(root_bytes.len(), 33, "root should be a 33-byte hash");
         let root_hash = Hash::from_bytes(root_bytes).unwrap();
-        let bindings = trie::collect_all_bindings(tree.content_store.as_ref(), root_hash, "");
+        let bindings = trie::collect_all_bindings_async(tree.content_store.as_ref(), root_hash)
+            .await
+            .unwrap();
         assert!(bindings.is_empty());
     }
 
@@ -4667,7 +4598,9 @@ mod tests {
         let root_bytes = cbor_map_get(map, "root").as_bytes().unwrap();
         assert_eq!(root_bytes.len(), 33, "root should be a 33-byte hash");
         let root_hash = Hash::from_bytes(root_bytes).unwrap();
-        let bindings = trie::collect_all_bindings(tree.content_store.as_ref(), root_hash, "");
+        let bindings = trie::collect_all_bindings_async(tree.content_store.as_ref(), root_hash)
+            .await
+            .unwrap();
         assert_eq!(bindings.len(), 2);
 
         // Verify relative paths
@@ -5260,12 +5193,17 @@ mod tests {
     /// composing two operations to surface: the disclosure is one dereference
     /// away from the response, and an assertion that stops at the response
     /// cannot see it.
-    fn snapshot_bindings(tree: &TreeHandler, result: &HandlerResult) -> BTreeMap<String, Hash> {
+    async fn snapshot_bindings(
+        tree: &TreeHandler,
+        result: &HandlerResult,
+    ) -> BTreeMap<String, Hash> {
         let val = decode_cbor(&result.result.data);
         let map = val.as_map().expect("snapshot result is a map");
         let root_bytes = cbor_map_get(map, "root").as_bytes().expect("root is bstr");
         let root = Hash::from_bytes(root_bytes).expect("root hash");
-        trie::collect_all_bindings(tree.content_store.as_ref(), root, "")
+        trie::collect_all_bindings_async(tree.content_store.as_ref(), root)
+            .await
+            .expect("the snapshot is whole")
     }
 
     /// ⛔ **The composed leak: `snapshot` under an excluding cap + the §11
@@ -5316,7 +5254,7 @@ mod tests {
             "the prefix snapshot is authorized"
         );
 
-        let committed = snapshot_bindings(&tree, &result);
+        let committed = snapshot_bindings(&tree, &result).await;
         assert!(
             !committed.contains_key("secret"),
             "§6.3: the snapshot committed to a binding the caller's grant excludes \
@@ -5428,7 +5366,7 @@ mod tests {
         let ctx = external_ctx("snapshot", None, Some(vec![qp("app/")]), cap);
         let result = tree.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_OK);
-        let committed = snapshot_bindings(&tree, &result);
+        let committed = snapshot_bindings(&tree, &result).await;
         assert!(
             !committed.contains_key("tracked-sentinel"),
             "the tracked-root fast path FIRED under a scoped cap — it returns a \
@@ -5462,7 +5400,9 @@ mod tests {
              verbatim — the bypass must not have deleted the fast path"
         );
         assert!(
-            snapshot_bindings(&tree, &result).contains_key("tracked-sentinel"),
+            snapshot_bindings(&tree, &result)
+                .await
+                .contains_key("tracked-sentinel"),
             "CONTROL: and the answer is the TRACKED root specifically — the \
              sentinel has no binding in the index, so no rebuild can mint it"
         );
@@ -6005,7 +5945,9 @@ mod tests {
         let root_bytes = cbor_map_get(map, "root").as_bytes().unwrap();
         assert_eq!(root_bytes.len(), 33, "root should be a 33-byte hash");
         let root_hash = Hash::from_bytes(root_bytes).unwrap();
-        let bindings = trie::collect_all_bindings(tree.content_store.as_ref(), root_hash, "");
+        let bindings = trie::collect_all_bindings_async(tree.content_store.as_ref(), root_hash)
+            .await
+            .unwrap();
         assert_eq!(bindings.len(), 2);
     }
 
@@ -6195,7 +6137,9 @@ mod tests {
                 .and_then(|(_, v)| v.as_bytes())
                 .map(|b| Hash::from_bytes(b).unwrap())
                 .expect("a trie snapshot names its root");
-            let interior = trie::load_trie_node(store.as_ref(), root)
+            let interior = trie::load_trie_node_async(store.as_ref(), root)
+                .await
+                .unwrap()
                 .unwrap()
                 .data
                 .iter()
@@ -6688,8 +6632,8 @@ mod tests {
     /// ⛔ **`tree:merge` binds CARRYING what the sync carried** (companion
     /// DRAFT 12 item 34): the request's `included` and the source envelope's
     /// both reach the dispatcher's keepers, before each binding commits. A
-    /// keeper row that calls `set_with_context_carrying` itself cannot
-    /// witness this call site — `merge` could bind with `set_with_context`
+    /// keeper row that calls `set_carrying_async` itself cannot
+    /// witness this call site — `merge` could bind with `set_async`
     /// and every keeper row would stay green — so this one drives `merge`.
     /// ⛔ And the keeper is told what the merge BINDS (DRAFT 13 item 42): the
     /// envelope's entity, which it binds, and not the request's marker, which
@@ -6706,20 +6650,23 @@ mod tests {
             fn name(&self) -> &str {
                 "probe"
             }
-            fn before_bind(
-                &self,
-                path: &str,
+            fn before_bind_async<'a>(
+                &'a self,
+                path: &'a str,
                 hash: Hash,
-                carried: &HashMap<Hash, Entity>,
-                binds: &HashSet<Hash>,
-            ) -> Option<entity_store::PreBindRelease> {
-                self.seen.lock().unwrap().push((
-                    path.to_string(),
-                    carried.contains_key(&hash) && carried.contains_key(&self.marker),
-                    self.index.get(path).is_none(),
-                    binds.contains(&hash) && !binds.contains(&self.marker),
-                ));
-                None
+                carried: &'a HashMap<Hash, Entity>,
+                binds: &'a HashSet<Hash>,
+            ) -> entity_store::PipelineFuture<'a, Option<entity_store::PreBindRelease>>
+            {
+                Box::pin(std::future::ready({
+                    self.seen.lock().unwrap().push((
+                        path.to_string(),
+                        carried.contains_key(&hash) && carried.contains_key(&self.marker),
+                        self.index.get(path).is_none(),
+                        binds.contains(&hash) && !binds.contains(&self.marker),
+                    ));
+                    None
+                }))
             }
         }
         let ent = make_entity("test/synced", "a");
@@ -6774,18 +6721,21 @@ mod tests {
     async fn a_consumer_that_errored_after_the_commit_is_a_207_naming_it() {
         struct Errors;
         impl entity_store::SyncTreeHook for Errors {
-            fn on_tree_change(
-                &self,
-                _event: &entity_store::TreeChangeEvent,
-                _ctx: &mut entity_store::ExecutionContext,
-            ) -> Result<(), entity_store::CascadeHalt> {
-                Err(entity_store::CascadeHalt {
-                    consumer_name: "probe/errors".into(),
-                    error_code: 500,
-                    wire_code: "storage_error".into(),
-                    error_message: "the body could not be read".into(),
-                    is_error: true,
-                })
+            fn on_tree_change_async<'a>(
+                &'a self,
+                _event: &'a entity_store::TreeChangeEvent,
+                _ctx: &'a mut entity_store::ExecutionContext,
+            ) -> entity_store::PipelineFuture<'a, Result<(), entity_store::CascadeHalt>>
+            {
+                Box::pin(std::future::ready({
+                    Err(entity_store::CascadeHalt {
+                        consumer_name: "probe/errors".into(),
+                        error_code: 500,
+                        wire_code: "storage_error".into(),
+                        error_message: "the body could not be read".into(),
+                        is_error: true,
+                    })
+                }))
             }
             fn name(&self) -> &str {
                 "probe/errors"
@@ -6874,11 +6824,15 @@ mod tests {
             fn name(&self) -> &str {
                 "probe"
             }
-            fn after_merge(&self, applied: &[(String, Hash)]) {
+            fn after_merge_async<'a>(
+                &'a self,
+                applied: &'a [(String, Hash)],
+            ) -> entity_store::PipelineFuture<'a, ()> {
                 self.seen.lock().unwrap().push((
                     applied.iter().map(|(p, _)| p.clone()).collect(),
                     applied.iter().all(|(p, h)| self.index.get(p) == Some(*h)),
                 ));
+                Box::pin(std::future::ready(()))
             }
         }
         let source = make_tree();
@@ -6963,23 +6917,27 @@ mod tests {
             fn name(&self) -> &str {
                 "probe"
             }
-            fn before_bind(
-                &self,
-                path: &str,
+            fn before_bind_async<'a>(
+                &'a self,
+                path: &'a str,
                 hash: Hash,
-                carried: &HashMap<Hash, Entity>,
-                binds: &HashSet<Hash>,
-            ) -> Option<entity_store::PreBindRelease> {
-                self.seen.lock().unwrap().push((
-                    path.to_string(),
-                    carried.contains_key(&self.marker),
-                    self.index.get(path) != Some(hash),
-                    binds.len() == 1 && binds.contains(&hash),
-                ));
-                let released = self.released.clone();
-                Some(Box::new(move || {
-                    released.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }))
+                carried: &'a HashMap<Hash, Entity>,
+                binds: &'a HashSet<Hash>,
+            ) -> entity_store::PipelineFuture<'a, Option<entity_store::PreBindRelease>>
+            {
+                let answer: Option<entity_store::PreBindRelease> = {
+                    self.seen.lock().unwrap().push((
+                        path.to_string(),
+                        carried.contains_key(&self.marker),
+                        self.index.get(path) != Some(hash),
+                        binds.len() == 1 && binds.contains(&hash),
+                    ));
+                    let released = self.released.clone();
+                    Some(Box::new(move || {
+                        released.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }))
+                };
+                Box::pin(std::future::ready(answer))
             }
         }
         let inner: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
@@ -7061,11 +7019,15 @@ mod tests {
             fn name(&self) -> &str {
                 "probe"
             }
-            fn after_merge(&self, applied: &[(String, Hash)]) {
+            fn after_merge_async<'a>(
+                &'a self,
+                applied: &'a [(String, Hash)],
+            ) -> entity_store::PipelineFuture<'a, ()> {
                 self.seen.lock().unwrap().push((
                     applied.iter().map(|(p, _)| p.clone()).collect(),
                     applied.iter().all(|(p, h)| self.index.get(p) == Some(*h)),
                 ));
+                Box::pin(std::future::ready(()))
             }
         }
         let inner: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
@@ -7386,7 +7348,10 @@ mod tests {
         let root_map = root_data.as_map().unwrap();
         let trie_root_bytes = cbor_map_get(root_map, "root").as_bytes().unwrap();
         let trie_root_hash = Hash::from_bytes(trie_root_bytes).unwrap();
-        let bindings = trie::collect_all_bindings(tree.content_store.as_ref(), trie_root_hash, "");
+        let bindings =
+            trie::collect_all_bindings_async(tree.content_store.as_ref(), trie_root_hash)
+                .await
+                .unwrap();
         assert_eq!(bindings.len(), 2);
     }
 
@@ -7850,18 +7815,11 @@ mod tests {
 
     type Ran = Arc<std::sync::Mutex<Vec<&'static str>>>;
 
-    /// A consumer of all three kinds whose SYNCHRONOUS forms panic: a write
-    /// that reaches them through the synchronous road fails the row.
+    /// A consumer of all three kinds whose forms yield once before they act, as
+    /// a consumer awaiting a disk read does.
     struct OnlyAwaited(Ran);
 
     impl entity_store::SyncTreeHook for OnlyAwaited {
-        fn on_tree_change(
-            &self,
-            _event: &entity_store::TreeChangeEvent,
-            _ctx: &mut entity_store::ExecutionContext,
-        ) -> Result<(), entity_store::CascadeHalt> {
-            panic!("a dispatched put runs the awaited consumer")
-        }
         fn on_tree_change_async<'a>(
             &'a self,
             _event: &'a entity_store::TreeChangeEvent,
@@ -7885,15 +7843,6 @@ mod tests {
         fn name(&self) -> &str {
             "probe/awaited"
         }
-        fn before_bind(
-            &self,
-            _path: &str,
-            _hash: Hash,
-            _carried: &HashMap<Hash, Entity>,
-            _binds: &HashSet<Hash>,
-        ) -> Option<entity_store::PreBindRelease> {
-            panic!("a dispatched put runs the awaited keeper")
-        }
         fn before_bind_async<'a>(
             &'a self,
             _path: &'a str,
@@ -7912,9 +7861,6 @@ mod tests {
     impl entity_store::PostMergeHook for OnlyAwaited {
         fn name(&self) -> &str {
             "probe/awaited"
-        }
-        fn after_merge(&self, _applied: &[(String, Hash)]) {
-            panic!("a dispatched put runs the awaited arrival pass")
         }
         fn after_merge_async<'a>(
             &'a self,
@@ -8048,18 +7994,20 @@ mod tests {
     struct Halts;
 
     impl entity_store::SyncTreeHook for Halts {
-        fn on_tree_change(
-            &self,
-            _event: &entity_store::TreeChangeEvent,
-            _ctx: &mut entity_store::ExecutionContext,
-        ) -> Result<(), entity_store::CascadeHalt> {
-            Err(entity_store::CascadeHalt {
-                consumer_name: "probe/halts".into(),
-                error_code: 500,
-                wire_code: "storage_error".into(),
-                error_message: "the body could not be read".into(),
-                is_error: true,
-            })
+        fn on_tree_change_async<'a>(
+            &'a self,
+            _event: &'a entity_store::TreeChangeEvent,
+            _ctx: &'a mut entity_store::ExecutionContext,
+        ) -> entity_store::PipelineFuture<'a, Result<(), entity_store::CascadeHalt>> {
+            Box::pin(std::future::ready({
+                Err(entity_store::CascadeHalt {
+                    consumer_name: "probe/halts".into(),
+                    error_code: 500,
+                    wire_code: "storage_error".into(),
+                    error_message: "the body could not be read".into(),
+                    is_error: true,
+                })
+            }))
         }
         fn name(&self) -> &str {
             "probe/halts"

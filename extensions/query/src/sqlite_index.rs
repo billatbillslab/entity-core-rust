@@ -10,7 +10,7 @@ use rusqlite::{params, Connection};
 
 use entity_entity::Entity;
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex, StoreError};
+use entity_store::StoreError;
 use entity_types::TypeRegistry;
 
 use crate::index::{QueryIndexStore, RefEntry, TypeIndexEntry};
@@ -229,20 +229,6 @@ impl QueryIndexStore for SqliteQueryIndexes {
         .expect("sqlite query path link query failed")
         .filter_map(|r| r.ok())
         .collect()
-    }
-
-    // step 5: `rebuild` is a synchronous trait method with no production
-    // caller (a full re-index at construction). It fails OPEN: `get` cannot
-    // tell a failed read from an absent body, so an unreadable body is left
-    // unindexed. A caller that needs it honest reads through `scan_all` + `load`.
-    #[allow(clippy::disallowed_methods)]
-    fn rebuild(&self, location_index: &dyn LocationIndex, content_store: &dyn ContentStore) {
-        self.clear();
-        for entry in location_index.list("") {
-            if let Some(entity) = content_store.get(&entry.hash) {
-                self.add_entries_for_entity(&entry.path, &entity);
-            }
-        }
     }
 
     fn clear(&self) {

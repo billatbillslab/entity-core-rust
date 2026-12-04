@@ -27,7 +27,6 @@ pub(crate) fn now_ms() -> u64 {
 /// A per-peer monotonic, ring-bounded resolution log.
 pub struct ResolutionLog {
     content_store: Arc<dyn ContentStore>,
-    location_index: Arc<dyn LocationIndex>,
     /// What [`Self::record_async`] writes through ([`Self::with_pipeline`]);
     /// ⚠ until the peer supplies it, an [`entity_store::Unhooked`] over
     /// `location_index` (on a peer the dispatcher's synchronous write).
@@ -65,7 +64,6 @@ impl ResolutionLog {
         Self {
             content_store,
             pipeline: Arc::new(entity_store::Unhooked::new(location_index.clone())),
-            location_index,
             peer_id,
             next_seq: AtomicU64::new(next),
             capacity: capacity.max(1),
@@ -81,42 +79,8 @@ impl ResolutionLog {
 
     /// Write one log entry, returning its content hash. Performs ring eviction
     /// of the oldest pointer once `capacity` is exceeded.
-    // step 5 deletes: the synchronous form, kept for callers outside this
-    // crate; [`Self::record_async`] is the one every caller here uses.
-    #[allow(clippy::disallowed_methods)]
-    pub fn record(
-        &self,
-        name: &str,
-        status: &str,
-        backend_id: Option<String>,
-        reason: Option<String>,
-        binding: Option<Hash>,
-        is_fallback_reresolve: bool,
-    ) -> Option<Hash> {
-        let (seq, entity) = self.entry(
-            name,
-            status,
-            backend_id,
-            reason,
-            binding,
-            is_fallback_reresolve,
-        )?;
-        let hash = entity.content_hash;
-        if self.content_store.put(entity).is_err() {
-            return None;
-        }
-        self.location_index
-            .set(&resolution_log_path(&self.peer_id, seq), hash);
-        // Ring eviction: drop the pointer for seq - capacity (body GC'd later).
-        if seq >= self.capacity {
-            let evict = seq - self.capacity;
-            self.location_index
-                .remove(&resolution_log_path(&self.peer_id, evict));
-        }
-        Some(hash)
-    }
-
-    /// [`Self::record`] through the awaited writes. `None` when the entry did
+    ///
+    /// Through the awaited writes. `None` when the entry did
     /// not bind — the log is §11.2 SHOULD observability, so a failed write is
     /// reported here and never fails the resolve it records.
     pub async fn record_async(

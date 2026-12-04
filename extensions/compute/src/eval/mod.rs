@@ -125,8 +125,13 @@ pub struct EvalContext<'a> {
     /// a resolver over what an awaited caller loaded
     /// (`entity_store::load_for_sync_walk`), so a body this peer could not
     /// read refuses the evaluation there rather than reading as absent here.
-    /// `None` reads the content store synchronously.
+    /// `None` reads no stored body ([`Self::read_body`]).
     pub bodies: Option<BodyResolver<'a>>,
+    /// Whether this evaluation is a read-ahead pass that has already asked for
+    /// a body it does not have (`entity_store::ReadAhead::incomplete`): it
+    /// will run again, so it makes no effect ([`Self::may_effect`]). `None`
+    /// for an evaluation that runs once.
+    pub incomplete: Option<&'a (dyn Fn() -> bool + 'a)>,
 }
 
 impl<'a> EvalContext<'a> {
@@ -150,7 +155,31 @@ impl<'a> EvalContext<'a> {
             subgraph_root: None,
             dispatch_execute: None,
             bodies: None,
+            incomplete: None,
         }
+    }
+
+    /// [`Self::new`] for a row: bodies read from `content_store` through
+    /// `load`, polled once — a fixture store answers at once, and a read
+    /// that would wait or fails is a fixture error. Rows only: a road that
+    /// evaluates supplies its read-ahead resolver ([`Self::with_bodies`]).
+    #[cfg(test)]
+    pub(crate) fn for_rows(
+        content_store: &'a dyn ContentStore,
+        location_index: &'a dyn LocationIndex,
+        included: &'a HashMap<Hash, Entity>,
+        local_peer_id: &'a str,
+    ) -> Self {
+        let read = move |h: &Hash| {
+            let mut f = content_store.load(h);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            match f.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(r) => r.expect("a fixture store's read failed"),
+                std::task::Poll::Pending => panic!("a fixture store would wait"),
+            }
+        };
+        let bodies: BodyResolver<'a> = Box::leak(Box::new(read));
+        Self::new(content_store, location_index, included, local_peer_id).with_bodies(Some(bodies))
     }
 
     pub fn with_capability(mut self, cap: Option<&'a entity_capability::CapabilityToken>) -> Self {
@@ -187,22 +216,28 @@ impl<'a> EvalContext<'a> {
         self
     }
 
-    /// ⛔ **The evaluator's one read of a body by hash**: through
-    /// [`Self::bodies`] when the caller supplied it, else the store.
-    pub fn read_body(&self, hash: &Hash) -> Option<Entity> {
-        match self.bodies {
-            Some(bodies) => bodies(hash),
-            None => self.read_body_unawaited(hash),
-        }
+    /// Mark this evaluation as a read-ahead pass (see [`Self::incomplete`]).
+    pub fn with_incomplete(mut self, incomplete: Option<&'a (dyn Fn() -> bool + 'a)>) -> Self {
+        self.incomplete = incomplete;
+        self
     }
 
-    // step 5: an evaluation entered with no resolver — the handler's `eval`
-    // and the entity-native dispatch, which dispatch (`dispatch_execute`) and
-    // so cannot be re-run under `load_for_sync_walk` — reads the store
-    // synchronously. ⚠ An unreadable body reads as absent here.
-    #[allow(clippy::disallowed_methods)]
-    fn read_body_unawaited(&self, hash: &Hash) -> Option<Entity> {
-        self.content_store.get(hash)
+    /// ⛔ **Whether the evaluation may make an effect now** (a dispatch, a
+    /// `store` bind). Under a read-ahead a pass that has missed a body runs
+    /// again, and what it computed past the miss — a dispatch's params, a
+    /// value to bind — is not what the last pass computes: such a pass makes
+    /// no effect, and its answer is discarded with it.
+    pub fn may_effect(&self) -> bool {
+        !self.incomplete.is_some_and(|incomplete| incomplete())
+    }
+
+    /// ⛔ **The evaluator's one read of a body by hash**: through
+    /// [`Self::bodies`]. An evaluation entered without a resolver reads no
+    /// stored body (step 5 (d2) deleted the synchronous store read it fell
+    /// back to, which read an unreadable body as absent): every road that
+    /// evaluates supplies one, over what it read ahead.
+    pub fn read_body(&self, hash: &Hash) -> Option<Entity> {
+        self.bodies.and_then(|bodies| bodies(hash))
     }
 
     pub fn resolve(&self, hash: &Hash) -> Option<Entity> {

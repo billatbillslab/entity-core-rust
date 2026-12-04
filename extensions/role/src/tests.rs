@@ -2171,8 +2171,23 @@ mod policy_tests {
     use crate::data::{
         RoleInitialGrantPolicyData, MODE_ANONYMOUS_ALLOW, MODE_RECOGNIZE_ON_ATTESTATION,
     };
-    use crate::policy::{resolve_grants, PolicyResolverDeps};
+    use crate::policy::PolicyResolverDeps;
     use entity_attestation::{AttestationData, AttestationIndex};
+
+    /// §4.7's resolution over a fixture's ready stores (step 5 (d2) deleted
+    /// the synchronous form these rows drove): the awaited resolution, polled
+    /// to completion, and a read that failed is a fixture error.
+    fn resolve_grants(deps: &PolicyResolverDeps, connecting: &Hash) -> Option<Vec<GrantEntry>> {
+        use std::future::Future;
+        let mut f = std::pin::pin!(crate::policy::resolve_grants_awaited(
+            deps, connecting, None
+        ));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match f.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(r) => r.expect("the fixture's stores are readable"),
+            std::task::Poll::Pending => panic!("the fixture's stores would wait"),
+        }
+    }
 
     fn make_deps(
         cs: Arc<dyn ContentStore>,
@@ -2293,6 +2308,54 @@ mod policy_tests {
         let connecting = Hash::compute("system/peer", b"unknown");
         let grants = resolve_grants(&deps, &connecting).unwrap();
         assert_eq!(grants, guest_grants());
+    }
+
+    /// ⛔ **§4.7's awaited resolution answers a read it could not make as
+    /// `Err`** (step 5 (d1)) — the connect handler's to refuse, never the
+    /// static fallback, which is another key's grants. Control: readable, it
+    /// answers the role's grants. (Step 5 (d2) deleted the synchronous form
+    /// this row also drove, which answered the failed read as absent.)
+    #[tokio::test]
+    async fn d1_the_awaited_resolution_is_an_error_on_a_failed_read() {
+        let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let cs: Arc<dyn ContentStore> = cold.clone();
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let pid = Keypair::from_seed(TEST_SEED).peer_id().as_str().to_string();
+        put_role_definition(&cs, &li, &pid, "public", "guest", guest_grants());
+        put_policy(
+            &cs,
+            &li,
+            &pid,
+            &RoleInitialGrantPolicyData {
+                unknown_peer: MODE_ANONYMOUS_ALLOW.into(),
+                default_role: Some("guest".into()),
+                default_context: Some("public".into()),
+                identity_required: false,
+            },
+        );
+        let role_def = li
+            .get(&format!(
+                "/{}/{}",
+                pid,
+                path_role_definition("public", "guest")
+            ))
+            .unwrap();
+        let (deps, _idx) = make_deps(cs, li, pid);
+        let connecting = Hash::compute("system/peer", b"unknown");
+        assert_eq!(
+            crate::policy::resolve_grants_awaited(&deps, &connecting, None)
+                .await
+                .unwrap(),
+            Some(guest_grants()),
+            "control: awaited"
+        );
+        cold.make_unreadable(role_def);
+        assert!(
+            crate::policy::resolve_grants_awaited(&deps, &connecting, None)
+                .await
+                .is_err(),
+            "a role definition the store could not read was answered as none"
+        );
     }
 
     #[test]

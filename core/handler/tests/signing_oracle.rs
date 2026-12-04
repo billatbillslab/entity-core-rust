@@ -131,7 +131,6 @@ const SIGNING_SITES: &[(&str, &str)] = &[
     ("extensions/identity/src/handler.rs", "(a) the controller cert / cap entity built in the same function"),
     ("extensions/capability/src/lib.rs", "(a) the capability token this handler minted from its own policy"),
     ("extensions/role/src/handler.rs", "(a) the role-derived cap built from a role definition this peer holds"),
-    ("extensions/role/src/startup.rs", "(a) the L0 startup role-derived cap"),
     ("extensions/handler-ops/src/lib.rs", "(a) the handler grant built from the manifest being registered"),
     ("extensions/signaling/src/webrtc.rs", "(p) test fixtures"),
     ("cmd/entity-peer/src/commands/peer.rs", "(a) a registry binding request entity the CLI built from its own arguments"),

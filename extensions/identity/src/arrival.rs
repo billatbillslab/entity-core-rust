@@ -23,7 +23,7 @@ use entity_attestation::AttestationData;
 use entity_hash::Hash;
 
 use crate::handler::IdentityHandler;
-use crate::road::{on_the_sync_road, Road, Unfinished};
+use crate::road::Unfinished;
 use crate::sync_keeper::is_identity_kind;
 
 /// `system/identity/{public,internal}/cert/{h}` or
@@ -49,13 +49,6 @@ impl entity_store::PostMergeHook for IdentityHandler {
         "identity/arrival"
     }
 
-    // step 5 deletes: the synchronous form, for the synchronous merge.
-    fn after_merge(&self, applied: &[(String, Hash)]) {
-        if let Err(e) = on_the_sync_road(self.arrive_on(Road::Sync, applied)) {
-            arrival_unfinished(&e);
-        }
-    }
-
     /// ⛔ **The awaited form reads through `load` / `lookup` and writes through
     /// the awaited writes**; a statement whose body cannot be read is not
     /// skipped as *not an attestation* (step 4).
@@ -64,7 +57,7 @@ impl entity_store::PostMergeHook for IdentityHandler {
         applied: &'a [(String, Hash)],
     ) -> entity_store::PipelineFuture<'a, ()> {
         Box::pin(async move {
-            if let Err(e) = self.arrive_on(Road::Awaited, applied).await {
+            if let Err(e) = self.arrive_on(applied).await {
                 arrival_unfinished(&e);
             }
         })
@@ -83,17 +76,13 @@ fn arrival_unfinished(e: &entity_store::StoreError) {
 
 impl IdentityHandler {
     /// The arrival pass, once, for both forms of the hook (step 4, rule 2).
-    async fn arrive_on(
-        &self,
-        road: Road,
-        applied: &[(String, Hash)],
-    ) -> Result<(), entity_store::StoreError> {
+    async fn arrive_on(&self, applied: &[(String, Hash)]) -> Result<(), entity_store::StoreError> {
         let own = self.qualify("");
         // ⛔ **No verdict on an anchor that cannot be read** (step 4; §6.7.6
         // item 3): the verdicts read `peer-config` synchronously, where a
         // failed read is *no anchor* — and the pass UNBINDS what it refuses.
         // A destructive pass whose precondition read failed does not run.
-        self.read_peer_config_on(road).await?;
+        self.read_peer_config_on().await?;
         let mut unfinished = Unfinished::default();
         let mut publishes: Vec<Hash> = Vec::new();
         let mut statements: Vec<(&str, Hash, AttestationData)> = Vec::new();
@@ -107,7 +96,7 @@ impl IdentityHandler {
                 continue;
             }
             touched = true;
-            let entity = match self.body_on(road, hash).await {
+            let entity = match self.body_on(hash).await {
                 Ok(Some(e)) => e,
                 Ok(None) => continue,
                 Err(e) => {
@@ -134,16 +123,11 @@ impl IdentityHandler {
             }
         }
         for quorum_id in &publishes {
-            unfinished.absorb(
-                self.seed_contacts_cache_on(road, quorum_id)
-                    .await
-                    .map(|_| ()),
-            );
+            unfinished.absorb(self.seed_contacts_cache_on(quorum_id).await.map(|_| ()));
         }
         // Judged over what was KEPT: the keeper ran before each binding, and
         // carrying persists nothing.
         let kept_only = HashMap::new();
-        let actx = self.ctx(&kept_only);
         // ⛔ **To a FIXED POINT, accepted statements too** (repair set §7.2:
         // *"the order in which the write binds them MUST NOT change any verdict
         // or any side effect"*; go R-G-05h-1). Judged once in bind order, a
@@ -172,7 +156,7 @@ impl IdentityHandler {
                     if unreadable[i] {
                         continue;
                     }
-                    match self.binding_on(road, path).await {
+                    match self.binding_on(path).await {
                         Ok(b) if b == Some(*hash) => {}
                         Ok(_) => continue,
                         Err(e) => {
@@ -181,7 +165,19 @@ impl IdentityHandler {
                             continue;
                         }
                     }
-                    let ok = self.judge_bound(hash, att, &actx).is_ok();
+                    // ⛔ A verdict whose reads failed is not a refusal (which
+                    // would unbind): the statement is left bound, unjudged.
+                    let ok = match self
+                        .judged(&kept_only, |c| self.judge_bound(hash, att, c).is_ok())
+                        .await
+                    {
+                        Ok(ok) => ok,
+                        Err(e) => {
+                            unreadable[i] = true;
+                            unfinished.note(format!("the verdict on {path}"), e);
+                            continue;
+                        }
+                    };
                     if verdict[i] != Some(ok) {
                         changed = true;
                         verdict[i] = Some(ok);
@@ -189,7 +185,7 @@ impl IdentityHandler {
                     if ok && !moved[i] {
                         moved[i] = true;
                         unfinished.absorb(
-                            self.follow_handle_if_rotation_on(road, hash, att, &actx)
+                            self.follow_handle_if_rotation_on(hash, att, &kept_only)
                                 .await,
                         );
                     }
@@ -203,7 +199,7 @@ impl IdentityHandler {
                 if unreadable[i] || verdict[i] != Some(false) {
                     continue;
                 }
-                match self.binding_on(road, path).await {
+                match self.binding_on(path).await {
                     Ok(b) if b == Some(*hash) => {}
                     Ok(_) => continue,
                     Err(e) => {
@@ -213,7 +209,7 @@ impl IdentityHandler {
                     }
                 }
                 tracing::debug!(path, "identity arrival refused: unbound");
-                match self.unbind_on(road, path).await {
+                match self.unbind_on(path).await {
                     Ok(()) => unbound = true,
                     Err(e) => unfinished.note(format!("unbinding the refused {path}"), e),
                 }
@@ -226,11 +222,10 @@ impl IdentityHandler {
             if unreadable[i] || verdict[i] != Some(true) {
                 continue;
             }
-            match self.binding_on(road, path).await {
-                Ok(b) if b == Some(*hash) => unfinished.absorb(
-                    self.apply_cap_effects_on(road, hash, att, &actx, None)
-                        .await,
-                ),
+            match self.binding_on(path).await {
+                Ok(b) if b == Some(*hash) => {
+                    unfinished.absorb(self.apply_cap_effects_on(hash, att, &kept_only, None).await)
+                }
                 Ok(_) => {}
                 Err(e) => unfinished.note(format!("the binding at {path}"), e),
             }
@@ -239,7 +234,7 @@ impl IdentityHandler {
         // set §7.14 item 3): a revocation this merge bound, or one a quorum
         // event in it lets count, ends the caps on its road.
         if touched {
-            unfinished.absorb(self.end_caps_on_revoked_roads_on(road, &actx).await);
+            unfinished.absorb(self.end_caps_on_revoked_roads_on(&kept_only).await);
         }
         unfinished.finish("identity: the arrival pass")
     }

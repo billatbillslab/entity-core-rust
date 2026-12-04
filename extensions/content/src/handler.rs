@@ -31,7 +31,7 @@ use entity_handler::{
     Handler, HandlerContext, HandlerError, HandlerResult, STATUS_BAD_REQUEST, STATUS_NOT_SUPPORTED,
 };
 use entity_hash::Hash;
-use entity_store::{ContentStore, EmitContext, LocationIndex, WritePipeline};
+use entity_store::{ContentStore, EmitContext, WritePipeline};
 
 use crate::miss_hook::{MissOutcome, MissResolver};
 
@@ -57,7 +57,7 @@ pub struct SystemContentHandler {
     /// canonicalizes against the local peer.
     local_peer_id: String,
     content_store: Arc<dyn ContentStore>,
-    /// LocationIndex for writing the §6.4.2 Hash Tree Presence
+    /// The pipeline for writing the §6.4.2 Hash Tree Presence
     /// binding at ingest time. Optional **only** so call sites that
     /// pre-date the binding (tests, embedded uses) don't break — in
     /// production every peer instantiates with `Some(index)` so
@@ -70,11 +70,9 @@ pub struct SystemContentHandler {
     /// downstream `system/tree:get` and the http-poll NamespaceScope
     /// predicate find the content. Three impls (Go/Rust/Python)
     /// shipped without this; serving-mode E.4 surfaced the gap.
-    location_index: Option<Arc<dyn LocationIndex>>,
-    /// The write pipeline the binding is written through
-    /// ([`Self::with_pipeline`]). With it a binding that does not land
-    /// answers its refusal's pair; with only a `location_index` the binding
-    /// is the synchronous write until step 5 deletes it.
+    ///
+    /// Written through the awaited write pipeline ([`Self::with_pipeline`]):
+    /// a binding that does not land answers its refusal's pair.
     pipeline: Option<Arc<dyn WritePipeline>>,
     /// Configured frame budget for `get` responses. Receiver-side MUST
     /// per CONTENT v3.6 §6.2 / §4.2 Amendment 1 — included entities
@@ -96,36 +94,29 @@ impl SystemContentHandler {
     /// `system/content/{namespace}` URI here so namespace scoping
     /// (§6.4) can be enforced at the handler.
     ///
-    /// Without [`Self::with_location_index`], ingest does NOT write
+    /// Without [`Self::with_pipeline`], ingest does NOT write
     /// the §6.4.2 binding — old call sites preserve their behavior.
-    /// Production peers SHOULD pass a `LocationIndex`; the spec MUST
+    /// Production peers SHOULD pass a pipeline; the spec MUST
     /// fires only when one is wired.
     pub fn new(local_peer_id: &str, content_store: Arc<dyn ContentStore>) -> Self {
         Self {
             qualified_pattern: format!("/{}/system/content", local_peer_id),
             local_peer_id: local_peer_id.to_string(),
             content_store,
-            location_index: None,
             pipeline: None,
             get_frame_budget: DEFAULT_GET_FRAME_BUDGET,
             miss_resolver: None,
         }
     }
 
-    /// Wire the `LocationIndex` used to write the CONTENT §6.4.2 Hash
-    /// Tree Presence binding on every successful ingest. Arch ruling
-    /// 1b5c125 §2.3 — the spec MUST nobody implemented.
-    pub fn with_location_index(mut self, index: Arc<dyn LocationIndex>) -> Self {
-        self.location_index = Some(index);
-        self
-    }
-
+    /// Wire the pipeline used to write the CONTENT §6.4.2 Hash Tree Presence
+    /// binding on every successful ingest (arch ruling 1b5c125 §2.3).
+    ///
     /// ⭐ Write the §6.4.2 binding through the awaited write pipeline
     /// (PLAN-2026-11-18-a step 4): an ingest whose binding does not land
     /// answers the refusal's own pair (`500 storage_error`, ...), never an
     /// `ingest-result` for content `system/tree:get` cannot find.
     pub fn with_pipeline(mut self, pipeline: Arc<dyn WritePipeline>) -> Self {
-        self.location_index = Some(pipeline.clone());
         self.pipeline = Some(pipeline);
         self
     }
@@ -391,7 +382,7 @@ impl SystemContentHandler {
 
     /// Write the CONTENT §6.4.2 Hash Tree Presence binding for `h`
     /// under `namespace_uri`. Arch ruling 1b5c125 §2.3 — the spec MUST
-    /// that closes the cohort-wide gap. No-op when no LocationIndex
+    /// that closes the cohort-wide gap. No-op when no pipeline
     /// has been wired (legacy call sites).
     ///
     /// **Hex format: the full `[format varint || digest]` payload per
@@ -420,9 +411,6 @@ impl SystemContentHandler {
                 &cascade,
                 "content ingest: the §6.4.2 binding",
             );
-        }
-        if let Some(ref index) = self.location_index {
-            bind_unwired(index.as_ref(), &path, h);
         }
         None
     }
@@ -534,13 +522,6 @@ impl SystemContentHandler {
         };
         HandlerResult::ok(result)
     }
-}
-
-// step 5 deletes: a handler wired with `with_location_index` alone binds
-// through the synchronous write, which reports nothing.
-#[allow(clippy::disallowed_methods)]
-fn bind_unwired(index: &dyn LocationIndex, path: &str, h: &Hash) {
-    index.set(path, *h);
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]

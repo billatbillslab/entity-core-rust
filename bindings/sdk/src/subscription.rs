@@ -785,7 +785,7 @@ impl PeerContext {
                         "entity-sdk peers are Ed25519-only (Ed448 backends use core PeerBuilder)",
                     ),
                     &deliver_uri,
-                    delivering_engine_identity(&shared, remote_pid.as_deref()),
+                    delivering_engine_identity(&shared, remote_pid.as_deref()).await?,
                     &shared.content_store,
                     shared.pipeline.as_ref(),
                 )
@@ -1031,7 +1031,7 @@ impl PeerContext {
                         .as_ed25519()
                         .expect("entity-sdk peers are Ed25519-only"),
                     &deliver_uri,
-                    delivering_engine_identity(&shared, remote_pid.as_deref()),
+                    delivering_engine_identity(&shared, remote_pid.as_deref()).await?,
                     &shared.content_store,
                     shared.pipeline.as_ref(),
                 )
@@ -1531,17 +1531,31 @@ fn decode_notification(entity: &Entity) -> Option<L1SubscriptionEvent> {
 /// change, which is the one thing the phased ordering exists to prevent. The
 /// `debug` line is the tell if a host later gates and this seat's deliveries
 /// start being refused.
-fn delivering_engine_identity(shared: &Arc<PeerShared>, remote_pid: Option<&str>) -> Hash {
+///
+/// ⛔ **A session or profile that could not be READ refuses the subscribe**
+/// (step 5 (d2): `500 storage_error`), never the fallback: the entry that could
+/// not be read may be the one that names the host.
+async fn delivering_engine_identity(
+    shared: &Arc<PeerShared>,
+    remote_pid: Option<&str>,
+) -> Result<Hash, SdkError> {
     let Some(pid) = remote_pid else {
-        return shared.identity_hash;
+        return Ok(shared.identity_hash);
     };
-    match entity_peer::remote::resolve_peer_identity_hash(
+    match entity_peer::remote::load_peer_identity_hash(
         pid,
         shared.content_store.as_ref(),
         shared.location_index.as_ref(),
         shared.peer_id.as_str(),
-    ) {
-        Some(h) => h,
+    )
+    .await
+    .map_err(|e| {
+        let (status, code) = entity_handler::store_refusal(&e);
+        let why = format!("subscribe: the delivering engine's identity could not be read: {e}");
+        SdkError::from_status(status, Some(code.into()), why.clone())
+            .unwrap_or(SdkError::HandlerError(why))
+    })? {
+        Some(h) => Ok(h),
         None => {
             tracing::debug!(
                 remote_peer = %pid,
@@ -1549,7 +1563,7 @@ fn delivering_engine_identity(shared: &Arc<PeerShared>, remote_pid: Option<&str>
                  — minting the pre-0.8.2.19 self-grant shape, which relaxes nothing \
                  at a host that gates its delivery engine (§1.4)"
             );
-            shared.identity_hash
+            Ok(shared.identity_hash)
         }
     }
 }
@@ -1801,6 +1815,46 @@ mod tests {
     fn make_entity(entity_type: &str, content: &str) -> Entity {
         let data = entity_ecf::to_ecf(&entity_ecf::text(content));
         Entity::new(entity_type, data).unwrap()
+    }
+
+    /// ⛔ Step 5 (d2): **the delivering engine's identity, over a session it
+    /// cannot READ, refuses the subscribe `(500, storage_error)`** — never the
+    /// pre-`0.8.2.19` self-grant fallback: the session that could not be read
+    /// may be the one that names the host. The synchronous lookup read it with
+    /// `get`, skipped it, and fell back. Control: readable (and naming someone
+    /// else), the fallback answers this peer's own identity.
+    #[tokio::test]
+    async fn an_unreadable_session_refuses_the_delivering_engine_not_the_fallback() {
+        let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let ctx = PeerContextBuilder::new()
+            .generate_keypair()
+            .content_store(store.clone())
+            .build()
+            .unwrap();
+        let shared = ctx.peer_shared();
+        let session = make_entity("system/peer/session", "not the host");
+        let session_hash = shared.content_store.put(session).unwrap();
+        shared.location_index.set(
+            &format!("/{}/system/peer/session/00ab", shared.peer_id.as_str()),
+            session_hash,
+        );
+        // A SHA-256-form-shaped peer id: nothing derives it locally.
+        let remote = "1".repeat(46);
+        assert_eq!(
+            delivering_engine_identity(&shared, Some(&remote))
+                .await
+                .unwrap(),
+            shared.identity_hash,
+            "control: unresolved, the fallback"
+        );
+        store.make_unreadable(session_hash);
+        let refused = delivering_engine_identity(&shared, Some(&remote))
+            .await
+            .expect_err("a session that could not be read was skipped");
+        assert!(
+            refused.to_string().contains("storage_error"),
+            "the storage pair: {refused}"
+        );
     }
 
     /// Pump the event bridge long enough for the subscription engine to
@@ -2167,11 +2221,14 @@ mod tests {
                 entity_store::scope::enlist(&d);
                 self.inner.put(entity)
             }
-            fn get(&self, hash: &Hash) -> Option<Entity> {
-                self.inner.get(hash)
+            fn header(&self, hash: &Hash) -> Option<entity_store::Header> {
+                self.inner.header(hash)
             }
             fn has(&self, hash: &Hash) -> bool {
                 self.inner.has(hash)
+            }
+            fn load<'a>(&'a self, hash: &'a Hash) -> entity_store::LoadFuture<'a> {
+                Box::pin(std::future::ready(Ok(self.inner.get_now(hash))))
             }
             fn remove(&self, hash: &Hash) -> bool {
                 self.inner.remove(hash)

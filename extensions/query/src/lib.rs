@@ -34,7 +34,7 @@ const MAX_QUERY_LIMIT: u64 = 10_000;
 
 // Re-exports
 pub use index::{QueryIndexStore, QueryIndexes};
-pub use indexing::{IndexingLocationIndex, QueryIndexHook, QUERY_INDEX_CONSUMER};
+pub use indexing::{QueryIndexHook, QUERY_INDEX_CONSUMER};
 #[cfg(feature = "sqlite")]
 pub use sqlite_index::SqliteQueryIndexes;
 

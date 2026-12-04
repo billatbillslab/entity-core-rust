@@ -24,37 +24,9 @@ use entity_store::{ContentStore, LocationIndex, WritePipeline};
 use crate::data::{
     decode_map, field_hash, field_hash_opt, field_u64_opt, get_field, AttestationData,
 };
-use crate::helpers::{is_attestation_live, verify_attestation_signature, AttestationCtx};
+use crate::helpers::{is_attestation_live, verify_attestation_signature};
 use crate::index::AttestationIndex;
 use crate::{AttestationError, KIND_REVOCATION};
-
-/// Public persistence helper for consumer extensions that wrap
-/// `system/attestation:create`. Encodes the attestation, persists into
-/// the content store, binds at `storage_path`, and inserts into the
-/// attestation index. Returns the attestation's content hash.
-///
-/// Per spec §6 — identity / quorum / future consumers MAY call this
-/// directly (instead of dispatching through the substrate handler) when
-/// they have already constructed the kind-specific properties shape.
-// step 5 deletes: the synchronous form, kept for callers outside this crate
-// (`persist_attestation_async` is the awaited one every caller here uses).
-#[allow(clippy::disallowed_methods)]
-pub fn persist_attestation(
-    content_store: &Arc<dyn ContentStore>,
-    location_index: &Arc<dyn LocationIndex>,
-    index: &AttestationIndex,
-    storage_path: &str,
-    att: AttestationData,
-) -> Result<Hash, AttestationError> {
-    let entity = att.to_entity()?;
-    let hash = entity.content_hash;
-    content_store
-        .put(entity)
-        .map_err(|e| AttestationError::Encode(e.to_string()))?;
-    location_index.set(storage_path, hash);
-    index.insert(hash, att);
-    Ok(hash)
-}
 
 /// Why [`persist_attestation_async`] persisted nothing.
 #[derive(Debug)]
@@ -76,11 +48,19 @@ impl std::fmt::Display for PersistFailure {
     }
 }
 
-/// [`persist_attestation`] through the awaited write (PLAN-2026-11-18-a step
-/// 4): the bind runs each consumer's awaited form, and ⛔ **a bind that did not
-/// commit is an `Err`** — the index learns the attestation only once it is
-/// bound. A content-store refusal is the store's (`507` when full), where
-/// [`persist_attestation`] reported it as an encoding failure.
+/// Public persistence helper for consumer extensions that wrap
+/// `system/attestation:create`. Encodes the attestation, persists into
+/// the content store, binds at `storage_path`, and inserts into the
+/// attestation index. Returns the attestation's content hash.
+///
+/// Per spec §6 — identity / quorum / future consumers MAY call this
+/// directly (instead of dispatching through the substrate handler) when
+/// they have already constructed the kind-specific properties shape.
+///
+/// Through the awaited write (PLAN-2026-11-18-a step 4): the bind runs each
+/// consumer's awaited form, and ⛔ **a bind that did not commit is an `Err`** —
+/// the index learns the attestation only once it is bound. A content-store
+/// refusal is the store's (`507` when full), never an encoding failure.
 pub async fn persist_attestation_async(
     content_store: &dyn ContentStore,
     pipeline: &dyn WritePipeline,
@@ -144,15 +124,6 @@ impl AttestationHandler {
 
     pub fn index(&self) -> Arc<AttestationIndex> {
         self.index.clone()
-    }
-
-    fn ctx<'a>(&'a self, included: &'a HashMap<Hash, Entity>) -> AttestationCtx<'a> {
-        AttestationCtx {
-            index: &self.index,
-            content_store: &self.content_store,
-            location_index: &self.location_index,
-            included,
-        }
     }
 
     /// The single concrete `EXECUTE.resource` target this handler acts on
@@ -441,14 +412,33 @@ impl AttestationHandler {
                 }
             },
         };
-        let actx = self.ctx(&ctx.included);
-        if !verify_attestation_signature(&attestation_hash, &att, &actx) {
-            return Ok(verify_result(false, Some("invalid_signature")));
+        // ⛔ **Read ahead, and a read that failed is `500 storage_error`**
+        // (step 5 (d1)): never `invalid_signature` for a signature or an
+        // identity the store could not read.
+        let verdict = crate::helpers::read_ahead_attestation(
+            &self.index,
+            self.content_store.as_ref(),
+            &self.location_index,
+            &ctx.included,
+            |actx| {
+                if !verify_attestation_signature(&attestation_hash, &att, actx) {
+                    Some("invalid_signature")
+                } else if !is_attestation_live(&attestation_hash, &att, actx, as_of) {
+                    Some("not_live")
+                } else {
+                    None
+                }
+            },
+        )
+        .await;
+        match verdict {
+            Ok(None) => Ok(verify_result(true, None)),
+            Ok(Some(reason)) => Ok(verify_result(false, Some(reason))),
+            Err(e) => Ok(entity_handler::store_refusal_result(
+                &e,
+                "attestation:verify: a signature or an identity",
+            )),
         }
-        if !is_attestation_live(&attestation_hash, &att, &actx, as_of) {
-            return Ok(verify_result(false, Some("not_live")));
-        }
-        Ok(verify_result(true, None))
     }
 
     // -------------------------------------------------------------------

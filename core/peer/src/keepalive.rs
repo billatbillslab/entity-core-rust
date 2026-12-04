@@ -460,7 +460,8 @@ async fn keepalive_loop(ctx: KeepaliveCtx) {
             ctx.location_index.as_ref(),
             &ctx.local_peer_id,
             &endpoint.remote_identity_hash(),
-        );
+        )
+        .await;
         write_peer_status(
             ctx.content_store.as_ref(),
             ctx.location_index.as_ref(),
@@ -482,7 +483,7 @@ async fn keepalive_loop(ctx: KeepaliveCtx) {
         // owed NOW — with no second sleep, and with whatever `reason`
         // opened the episode.
         let Some((pool, endpoint)) = ctx.live_binding() else {
-            escalate_unbound_suspect(&ctx);
+            escalate_unbound_suspect(&ctx).await;
             return;
         };
         if endpoint.last_activity_ms() > grace_start {
@@ -501,7 +502,8 @@ async fn keepalive_loop(ctx: KeepaliveCtx) {
             &ctx.local_peer_id,
             &ctx.peer_id,
             &endpoint,
-        );
+        )
+        .await;
         return;
     }
 }
@@ -517,7 +519,7 @@ async fn keepalive_loop(ctx: KeepaliveCtx) {
 /// `connected` and wrongly conclude nothing is owed.
 async fn escalate_after_grace(ctx: &KeepaliveCtx) {
     sleep_ms(ctx.cfg.timeout_ms).await;
-    escalate_unbound_suspect(ctx);
+    escalate_unbound_suspect(ctx).await;
 }
 
 /// §5.4a `[MUST]` — complete the `suspect → disconnected` escalation for
@@ -548,7 +550,7 @@ async fn escalate_after_grace(ctx: &KeepaliveCtx) {
 /// the transport-first path. An absent `reason` is preserved as absent:
 /// §A2 leaves it OPTIONAL to emit, and inventing one here is the same
 /// overclaim in the other direction.
-fn escalate_unbound_suspect(ctx: &KeepaliveCtx) -> bool {
+async fn escalate_unbound_suspect(ctx: &KeepaliveCtx) -> bool {
     let Some(pool) = ctx.pool.upgrade() else {
         // The peer itself is gone; there is no tree to write a liveness
         // observation into that anyone will read.
@@ -562,13 +564,27 @@ fn escalate_unbound_suspect(ctx: &KeepaliveCtx) -> bool {
         return false;
     }
 
-    let Some(prev) = read_peer_status(
+    // ⛔ A status that could not be READ escalates nothing (logged): the
+    // guard is the record, and an episode this peer cannot see is not one it
+    // may close.
+    let prev = match read_peer_status(
         ctx.content_store.as_ref(),
         ctx.location_index.as_ref(),
         &ctx.local_peer_id,
         &ctx.remote_identity_hash,
-    ) else {
-        return false;
+    )
+    .await
+    {
+        Ok(Some(prev)) => prev,
+        Ok(None) => return false,
+        Err(e) => {
+            tracing::warn!(
+                remote_peer = %ctx.peer_id,
+                error = %e,
+                "keepalive: the peer-status could not be read; the §5.4a escalation is not written"
+            );
+            return false;
+        }
     };
     if prev.status != PEER_STATUS_SUSPECT {
         return false;
@@ -588,7 +604,8 @@ fn escalate_unbound_suspect(ctx: &KeepaliveCtx) -> bool {
         ctx.location_index.as_ref(),
         &ctx.local_peer_id,
         &ctx.remote_identity_hash,
-    );
+    )
+    .await;
     write_peer_status(
         ctx.content_store.as_ref(),
         ctx.location_index.as_ref(),

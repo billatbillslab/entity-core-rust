@@ -9,8 +9,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
+use entity_attestation::StoreReads;
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::LocationIndex;
 
 /// Per spec v1.1 IDENTITY-2 — default resolver recursion bound.
 pub const MAX_RESOLVER_DEPTH: usize = 8;
@@ -43,7 +44,9 @@ pub enum RegisterError {
 /// cycle/depth bound enforcement, plus the optional `as_of` timestamp
 /// for historical resolution (SI-16).
 pub struct ResolverContext<'a> {
-    pub content_store: &'a Arc<dyn ContentStore>,
+    /// ⛔ Bodies and bindings, read ahead by the async caller (see
+    /// `QuorumCtx`): a resolver reads the content store through nothing else.
+    pub reads: &'a dyn StoreReads,
     pub location_index: &'a Arc<dyn LocationIndex>,
     pub as_of: Option<u64>,
     /// Per-invocation depth counter. Increments on each resolver call;

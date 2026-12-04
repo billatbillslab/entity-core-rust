@@ -12,12 +12,10 @@
 /// the three rules C removed.)
 pub mod signature;
 pub use signature::{
-    any_signature_verifies, entity_at_pointer, identity_for_peer_id, keep_ahead, keep_ahead_via,
-    keep_bound_statement, keep_chain, keep_signature, keep_signature_via, keep_with_identity,
-    load_at_pointer, load_identity_for_peer_id, load_pointer_signed_by_peer_id, parse_keep_request,
-    pointer_signature_verifies, pointer_signed_by_peer_id, signature_bytes, signature_verifies,
-    signer_signed, store_kept, verifiable_key_type, verifies_under, verify_keep_request,
-    KeepRefusal, KeepRequest, Kept,
+    any_signature_verifies, load_at_pointer, load_identity_for_peer_id,
+    load_pointer_signed_by_peer_id, parse_keep_request, pointer_signature_verifies,
+    signature_bytes, signature_verifies, signer_signed, verifiable_key_type, verifies_under,
+    verify_keep_request, KeepRefusal, KeepRequest, Kept,
 };
 pub use signature::{
     keep_ahead_async, keep_chain_async, keep_signature_async, keep_with_identity_async,
@@ -25,15 +23,12 @@ pub use signature::{
 };
 /// S-7's *"every operation that revokes writes a marker"* — see [`revoke_marker`].
 pub mod revoke_marker;
-pub use revoke_marker::{
-    earliest_chain_expiry, load_earliest_chain_expiry, write_revocation_marker,
-    write_revocation_marker_async,
-};
+pub use revoke_marker::{load_earliest_chain_expiry, write_revocation_marker_async};
 pub mod issuance_record;
 pub use issuance_record::{
-    drop_issuance_record, drop_issuance_record_async, holds_issuance_record,
-    holds_issuance_record_async, record_issuance, record_issuance_async, refused_as_store_error,
-    store_refusal, store_refusal_result, write_refusal_result, STATUS_INSUFFICIENT_STORAGE,
+    drop_issuance_record_async, holds_issuance_record_async, holds_issuance_record_via,
+    record_issuance_async, refused_as_store_error, store_refusal, store_refusal_result,
+    write_refusal_result, STATUS_INSUFFICIENT_STORAGE,
 };
 // ⛔ **`seam_mint` is DELETED — revision 11 withdrew the seam rule**
 // (`entity-core-protocol` `42ee763`). What bounds a mint now is S-15: the
@@ -1017,8 +1012,13 @@ pub enum AttestationStatus {
 /// defaults; tracked in `docs/BACKLOG.md`.
 pub trait AttestationStore: Send + Sync {
     /// Look up whether `peer_identity_hash` has a live
-    /// `identity-cert(function="agent")` with `attested == peer_identity_hash`.
-    fn lookup(&self, peer_identity_hash: &Hash) -> AttestationStatus;
+    /// `identity-cert(function="agent")` with `attested == peer_identity_hash`,
+    /// through reads that wait and fail (step 5 (d2)): ⛔ **`Err` when a read
+    /// failed**, never `NotAttested`.
+    fn lookup<'a>(
+        &'a self,
+        peer_identity_hash: &'a Hash,
+    ) -> entity_store::PipelineFuture<'a, Result<AttestationStatus, entity_store::StoreError>>;
 }
 
 /// No-op `AttestationStore` — every lookup returns `NotAttested`.
@@ -1026,8 +1026,11 @@ pub trait AttestationStore: Send + Sync {
 pub struct NoopAttestationStore;
 
 impl AttestationStore for NoopAttestationStore {
-    fn lookup(&self, _peer_identity_hash: &Hash) -> AttestationStatus {
-        AttestationStatus::NotAttested
+    fn lookup<'a>(
+        &'a self,
+        _peer_identity_hash: &'a Hash,
+    ) -> entity_store::PipelineFuture<'a, Result<AttestationStatus, entity_store::StoreError>> {
+        Box::pin(std::future::ready(Ok(AttestationStatus::NotAttested)))
     }
 }
 
@@ -1429,33 +1432,8 @@ pub struct ResolvedHandler {
 ///      `ResolvedHandler`.
 ///
 /// First successful prefix wins (longest-prefix match).
-// step 5 deletes: kept for `dispatch_serve_bound` (`entity-peer`), which runs
-// inside the synchronous `TreeServeBound` callback, and this crate's unit
-// rows. [`load_resolved_handler`] is the waiting form, through the same
-// per-prefix decision.
-#[allow(clippy::disallowed_methods)]
-pub fn resolve_handler(
-    handler_path: &str,
-    content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
-    registry: &HandlerRegistry,
-) -> Option<ResolvedHandler> {
-    tracing::trace!(handler_path = %handler_path, "resolving handler");
-    for (prefix, suffix) in resolution_prefixes(handler_path) {
-        // 1. Tree at this prefix — record the manifest if present and typed correctly.
-        let manifest = location_index
-            .get(&prefix)
-            .and_then(|h| content_store.get(&h))
-            .filter(|e| e.entity_type == entity_types::TYPE_HANDLER);
-        if let Some(resolved) = resolution_at(handler_path, prefix, suffix, registry, manifest) {
-            return Some(resolved);
-        }
-    }
-    tracing::trace!(handler_path = %handler_path, "no handler found");
-    None
-}
-
-/// [`resolve_handler`] through reads that may wait and fail: `Ok(None)` when
+///
+/// Through reads that may wait and fail: `Ok(None)` when
 /// no prefix resolves, and ⛔ **`Err` when a manifest at any prefix could not
 /// be READ** — never a prefix with no manifest. Skipping it would resolve a
 /// SHORTER prefix (a different handler), or a compiled handler with no

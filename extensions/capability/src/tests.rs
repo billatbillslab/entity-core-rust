@@ -3116,7 +3116,7 @@ async fn a_policy_entrys_retention_ends_at_removal_and_replacement() {
         store.clone(),
         &pid,
     )));
-    let li: Arc<dyn LocationIndex> = notifying;
+    let li: Arc<dyn LocationIndex> = notifying.clone();
     let handler = CapabilityHandler::new(
         store.clone(),
         li.clone(),
@@ -3155,14 +3155,15 @@ async fn a_policy_entrys_retention_ends_at_removal_and_replacement() {
             .collect();
         ctx
     };
-    let held = || {
-        entity_handler::keep_with_identity(
+    let held = async || {
+        entity_handler::keep_with_identity_async(
             &l_sig,
             &granter,
             store.as_ref(),
-            li.as_ref(),
+            notifying.as_ref(),
             &retentions,
         )
+        .await
         .is_ok()
     };
     let ok = |r: HandlerResult| assert_eq!(r.status, STATUS_OK, "configure answered {}", r.status);
@@ -3171,10 +3172,13 @@ async fn a_policy_entrys_retention_ends_at_removal_and_replacement() {
         .handle(&configure(&l, &[&l_sig, &granter]))
         .await
         .unwrap());
-    assert!(held(), "the entry configured under L is bound: L is held");
+    assert!(
+        held().await,
+        "the entry configured under L is bound: L is held"
+    );
     li.remove(&path);
     assert!(
-        !held(),
+        !held().await,
         "the entry's removal by a plain write ended its retention"
     );
     ok(handler
@@ -3182,7 +3186,7 @@ async fn a_policy_entrys_retention_ends_at_removal_and_replacement() {
         .await
         .unwrap());
     assert!(
-        !held(),
+        !held().await,
         "a configure whose chain does not contain L holds nothing of it"
     );
     ok(handler
@@ -3193,7 +3197,7 @@ async fn a_policy_entrys_retention_ends_at_removal_and_replacement() {
         .await
         .unwrap());
     assert!(
-        held(),
+        held().await,
         "a configure whose chain contains L holds it (per target)"
     );
     ok(handler
@@ -3201,7 +3205,7 @@ async fn a_policy_entrys_retention_ends_at_removal_and_replacement() {
         .await
         .unwrap());
     assert!(
-        !held(),
+        !held().await,
         "a configure at the same key replaced the entry that relied on L"
     );
 }
@@ -3513,6 +3517,83 @@ async fn an_unreadable_restricting_policy_entry_is_a_storage_error_not_the_wider
         (res.status, code.as_deref()),
         (500, Some("storage_error")),
         "an unreadable restricting entry lapsed into the wider default"
+    );
+    assert!(
+        res.included.is_empty(),
+        "nothing is minted on a failed read"
+    );
+}
+
+/// ⛔ **A policy entry whose `minted_under` cannot be READ is a storage error,
+/// not a dead entry** (step 5 (d2)). The entry's liveness walks its
+/// `minted_under` (S-15 rule 3, B C-10) from durable state. The synchronous
+/// walk read a held, unreadable link as *unresolvable* — revoked — so the entry
+/// was dead and granted nothing: a failed read answered as a revocation, `403`.
+/// Now the awaited walk answers `(500, storage_error)`, and nothing is minted.
+#[tokio::test]
+async fn a_policy_entry_whose_minted_under_cannot_be_read_is_a_storage_error_not_dead() {
+    let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    let store: Arc<dyn ContentStore> = cold.clone();
+    let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+    let kp = Keypair::generate();
+    let identity_entity = kp.peer_entity().unwrap();
+    let identity_hash = Hash::compute(entity_crypto::TYPE_PEER, &identity_entity.data);
+    let pid = kp.peer_id().as_str().to_string();
+    let handler = CapabilityHandler::new(
+        store.clone(),
+        li.clone(),
+        pid.clone(),
+        identity_hash,
+        identity_entity,
+        entity_crypto::IdentityKeypair::Ed25519(kp.clone_inner()),
+    );
+    let author = caller_author_hash();
+    let author_hex = hex_of(&author);
+    let get = GrantEntry {
+        readable: true,
+        handlers: PathScope::new(vec!["system/tree".into()]),
+        resources: PathScope::new(vec![canonicalize("data/*", &pid)]),
+        operations: IdScope::new(vec!["get".into()]),
+        peers: None,
+        constraints: None,
+        allowances: None,
+    };
+    // The configurer's token the entry was minted under, held here.
+    let configurer = wide_caller_cap(identity_hash).to_entity().unwrap();
+    let minted_under = store.put(configurer).unwrap();
+    let entry = stamp_policy_entry(
+        &policy_entry_params(&author_hex, std::slice::from_ref(&get)),
+        None,
+        Some(minted_under),
+    )
+    .unwrap();
+    let entry_hash = store.put(entry).unwrap();
+    li.set(
+        &format!("/{pid}/system/capability/policy/{author_hex}"),
+        entry_hash,
+    );
+    let req = || {
+        make_ctx(
+            "request",
+            request_params(std::slice::from_ref(&get)),
+            Some(wide_caller_cap(identity_hash)),
+            author,
+            None,
+        )
+    };
+    // Control: the entry is live, and its ceiling admits `get`.
+    assert_eq!(
+        handler.handle(&req()).await.unwrap().status,
+        STATUS_OK,
+        "control: a live entry mints"
+    );
+    cold.make_unreadable(minted_under);
+    let res = handler.handle(&req()).await.unwrap();
+    let code = entity_handler::decode_error_entity(&res.result).and_then(|(c, _)| c);
+    assert_eq!(
+        (res.status, code.as_deref()),
+        (500, Some("storage_error")),
+        "an unreadable `minted_under` read as a revoked one: the entry died"
     );
     assert!(
         res.included.is_empty(),

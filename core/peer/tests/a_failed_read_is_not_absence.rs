@@ -631,3 +631,130 @@ async fn an_unreadable_link_of_the_held_credential_is_a_storage_error_not_a_deni
         "a held link that could not be read is the storage pair, never 403"
     );
 }
+
+/// ⛔ Step 5 (d2): **the synchronous `Peer::publish_root` is the awaited
+/// publish polled once**: over a store whose read of the head would wait, it
+/// is refused naming the `_async` form — never blocked on, never published
+/// over a head it could not read. The awaited form, over the same store,
+/// publishes.
+#[tokio::test]
+async fn a_synchronous_publish_whose_read_would_wait_is_refused_naming_the_async_form() {
+    let store = Arc::new(ColdBodiesStore::new());
+    let server = start(store.clone()).await;
+    let head = server
+        .peer
+        .publish_root(Hash::compute("test/root", b"a"))
+        .expect("control: a synchronous publish over a ready store");
+    store.make_cold(head);
+    store.set_loads_wait_once(true);
+    let root_b = Hash::compute("test/root", b"b");
+    let refused = server
+        .peer
+        .publish_root(root_b)
+        .expect_err("a publish whose head read would wait was not refused");
+    assert!(
+        refused.to_string().contains("publish_root_async"),
+        "the refusal names the awaited form: {refused}"
+    );
+    assert_eq!(store.waited(), 1, "the head's load did wait");
+    let second = server
+        .peer
+        .publish_root_async(root_b)
+        .await
+        .expect("the awaited form waits and publishes");
+    assert_ne!(second, head);
+    server.task.abort();
+}
+
+/// ⛔ Step 5 (d2): **the closure-of-signed-root scope refuses a refresh over
+/// a trie node it cannot READ** (`ScopeError::Storage`). The synchronous
+/// closure walk ended the branch at the node, and the scope then served a
+/// closure missing it and everything beneath it — content the signed root
+/// commits to answered `404` as out of scope.
+#[tokio::test]
+async fn the_closure_scope_refuses_a_trie_node_it_cannot_read() {
+    use entity_peer::http_live::{ClosureScope, ScopePredicate};
+    let store = Arc::new(ColdBodiesStore::new());
+    let server = start(store.clone()).await;
+    let leaf = Entity::new("test/blob", b"closure payload".to_vec()).unwrap();
+    let leaf_hash = server.shared.content_store.put(leaf).unwrap();
+    let bindings = std::collections::BTreeMap::from([("a/leaf".to_string(), leaf_hash)]);
+    let root =
+        entity_tree::trie::build_trie(server.shared.content_store.as_ref(), &bindings).unwrap();
+    server.peer.publish_root_async(root).await.unwrap();
+
+    let control = ClosureScope::new();
+    assert!(
+        control.in_scope(&leaf_hash, &server.shared).await.unwrap(),
+        "control: the leaf is in the closure"
+    );
+
+    store.make_unreadable(root);
+    let scope = ClosureScope::new();
+    assert!(
+        scope.in_scope(&leaf_hash, &server.shared).await.is_err(),
+        "a trie node that could not be read was answered as a shorter closure"
+    );
+    server.task.abort();
+}
+
+/// ⛔ Step 5 (d2): **the peer's own ROLE §4.7 resolver, over a role
+/// definition it cannot READ, refuses the handshake `(500, storage_error)`**
+/// — never the static fallback, which is another key's grants. The resolver
+/// was a synchronous `GrantResolver` reading through `get`, so the failed
+/// read was *no role definition*, the policy issued nothing, and the
+/// handshake fell through to the floor and succeeded. Control: readable, the
+/// handshake grants.
+#[tokio::test]
+async fn an_unreadable_role_definition_refuses_the_handshake_not_the_static_fallback() {
+    let store = Arc::new(ColdBodiesStore::new());
+    let server = start(store.clone()).await;
+    let shared = &server.shared;
+    let policy = entity_role::RoleInitialGrantPolicyData {
+        unknown_peer: entity_role::MODE_ANONYMOUS_ALLOW.into(),
+        default_role: Some("guest".into()),
+        default_context: Some("public".into()),
+        identity_required: false,
+    };
+    let policy_hash = shared
+        .content_store
+        .put(policy.to_entity().unwrap())
+        .unwrap();
+    shared.location_index.set(
+        &format!("/{}/{}", server.pid, entity_role::PATH_INITIAL_GRANT_POLICY),
+        policy_hash,
+    );
+    let role = entity_role::RoleData {
+        name: "guest".into(),
+        grants: vec![grant("system/tree", "get")],
+        metadata: None,
+    };
+    let role_hash = shared.content_store.put(role.to_entity().unwrap()).unwrap();
+    shared.location_index.set(
+        &format!(
+            "/{}/{}",
+            server.pid,
+            entity_role::path_role_definition("public", "guest")
+        ),
+        role_hash,
+    );
+
+    assert!(
+        connect(&server).await.is_ok(),
+        "control: with the role definition readable the handshake succeeds"
+    );
+
+    store.make_unreadable(role_hash);
+    let err = match connect(&server).await {
+        Ok(_) => panic!(
+            "a handshake whose role definition could not be read was granted — the \
+             static fallback answered for a policy that issues the role's grants"
+        ),
+        Err(e) => e,
+    };
+    assert!(
+        err.contains("500") && err.contains("storage_error"),
+        "the refusal is the storage pair: {err}"
+    );
+    server.task.abort();
+}

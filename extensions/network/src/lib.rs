@@ -314,13 +314,16 @@ pub trait PeerLink: Send + Sync {
     /// disconnects; release-peer is the deliberate teardown). Returns
     /// `(token, signature, local identity)` — the included-set triple a
     /// subscribe EXECUTE carries.
-    fn mint_deliver_token(&self, deliver_uri: &str) -> Result<(Entity, Entity, Entity), String>;
+    async fn mint_deliver_token(
+        &self,
+        deliver_uri: &str,
+    ) -> Result<(Entity, Entity, Entity), String>;
 
     /// §4.2 terminal write on `reason=shutdown`: the relationship is
     /// deliberately over — eviction alone would leave the last transition
     /// value standing. Writes the bare `{peer_id, status: disconnected}`
     /// §3.13 entity (cohort shape) and the `closed` connection transition.
-    fn write_released(&self, peer_id: &str, identity_hash: &Hash);
+    async fn write_released(&self, peer_id: &str, identity_hash: &Hash);
 
     /// §2.2 terminal write on retry exhaustion (ruling 6): an OPTIONAL
     /// give-up bound was reached, so the relationship is abandoned —
@@ -329,11 +332,11 @@ pub trait PeerLink: Send + Sync {
     ///
     /// Not a fourth status: the §3.13 enum stays three-state and `reason`
     /// says why. Only reachable when a caller opted into a bound.
-    fn write_retry_exhausted(&self, peer_id: &str, identity_hash: &Hash, failing_since: u64);
+    async fn write_retry_exhausted(&self, peer_id: &str, identity_hash: &Hash, failing_since: u64);
 
     /// §4.4 local close transition: `system/connection/{hex}` → `closed`
     /// (attachment-preserving RMW, idempotent).
-    fn mark_connection_closed(&self, identity_hash: &Hash);
+    async fn mark_connection_closed(&self, identity_hash: &Hash);
 
     /// Run `task` after `delay_ms` (the §2.2 backoff pacing timer;
     /// impl-internal bookkeeping per §12.4).
@@ -1664,7 +1667,7 @@ impl NetworkHandler {
         remote_hash: &Hash,
         deliver_uri: &str,
     ) -> Result<String, String> {
-        let (token, token_sig, identity) = link.mint_deliver_token(deliver_uri)?;
+        let (token, token_sig, identity) = link.mint_deliver_token(deliver_uri).await?;
         let params_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
             (
                 entity_ecf::text("deliver_to"),
@@ -1794,7 +1797,7 @@ impl NetworkHandler {
     ///
     /// Only reachable when a caller opted into a bound; retry-forever is the
     /// normative default.
-    fn abandon_relationship(
+    async fn abandon_relationship(
         &self,
         session: &Arc<Session>,
         link: &Arc<dyn PeerLink>,
@@ -1816,7 +1819,8 @@ impl NetworkHandler {
             // connected): nothing to write the terminal status against.
             return;
         };
-        link.write_retry_exhausted(&session.peer_id, &remote_hash, failing_since);
+        link.write_retry_exhausted(&session.peer_id, &remote_hash, failing_since)
+            .await;
     }
 
     /// At the DERIVED next-attempt time, self-advance the backoff
@@ -1851,7 +1855,8 @@ impl NetworkHandler {
         // we gave up. Never taken under the default config, which is
         // retry-forever.
         let Some(next_attempt_at) = state.next_attempt_at else {
-            self.abandon_relationship(session, link, &state, failing_since);
+            self.abandon_relationship(session, link, &state, failing_since)
+                .await;
             return;
         };
 
@@ -2057,7 +2062,7 @@ impl NetworkHandler {
                 // Terminal §3.13 write: this relationship is deliberately
                 // over — eviction alone would leave the last transition
                 // value standing.
-                link.write_released(&peer_id, &hash);
+                link.write_released(&peer_id, &hash).await;
             }
         }
         if let Some(refused) = refused {
@@ -2383,7 +2388,7 @@ impl NetworkHandler {
         // on its next tick) and record the §3.13 close.
         link.evict(&peer_id);
         if let Some(hash) = remote_hash {
-            link.mark_connection_closed(&hash);
+            link.mark_connection_closed(&hash).await;
         }
 
         let result_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
@@ -2692,15 +2697,15 @@ mod tests {
         ) -> Result<HandlerResult, HandlerError> {
             unreachable!("dial-back dispatches nothing")
         }
-        fn mint_deliver_token(
+        async fn mint_deliver_token(
             &self,
             _deliver_uri: &str,
         ) -> Result<(Entity, Entity, Entity), String> {
             unreachable!("dial-back mints nothing")
         }
-        fn write_released(&self, _peer_id: &str, _identity_hash: &Hash) {}
-        fn write_retry_exhausted(&self, _p: &str, _i: &Hash, _f: u64) {}
-        fn mark_connection_closed(&self, _identity_hash: &Hash) {}
+        async fn write_released(&self, _peer_id: &str, _identity_hash: &Hash) {}
+        async fn write_retry_exhausted(&self, _p: &str, _i: &Hash, _f: u64) {}
+        async fn mark_connection_closed(&self, _identity_hash: &Hash) {}
         fn schedule(&self, _delay_ms: u64, _task: ScheduledTask) {}
     }
 
@@ -3868,15 +3873,15 @@ mod tests {
             *self.executes.lock().unwrap() += 1;
             Err(HandlerError::Internal("not served by this double".into()))
         }
-        fn mint_deliver_token(
+        async fn mint_deliver_token(
             &self,
             _deliver_uri: &str,
         ) -> Result<(Entity, Entity, Entity), String> {
             Err("not served by this double".into())
         }
-        fn write_released(&self, _peer_id: &str, _identity_hash: &Hash) {}
-        fn write_retry_exhausted(&self, _p: &str, _i: &Hash, _f: u64) {}
-        fn mark_connection_closed(&self, _identity_hash: &Hash) {}
+        async fn write_released(&self, _peer_id: &str, _identity_hash: &Hash) {}
+        async fn write_retry_exhausted(&self, _p: &str, _i: &Hash, _f: u64) {}
+        async fn mark_connection_closed(&self, _identity_hash: &Hash) {}
         fn schedule(&self, _delay_ms: u64, _task: ScheduledTask) {}
     }
 

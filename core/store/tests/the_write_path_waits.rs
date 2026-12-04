@@ -1,9 +1,10 @@
 //! Step 4 (`PLAN-2026-11-18-a`): the write path can wait. The awaited writes
-//! run every Phase-1 consumer through its awaited form, in the same order,
-//! with the same halting and the same pre-write refusals as the synchronous
-//! write, and the cascade depth belongs to the write, not to the dispatcher.
+//! run every Phase-1 consumer through its awaited form, in registration order,
+//! with one halting and one set of pre-write refusals whether or not a
+//! consumer waits, and the cascade depth belongs to the write, not to the
+//! dispatcher.
 #![cfg(not(target_arch = "wasm32"))]
-// Rows build fixtures with the synchronous writes until step 5 deletes them
+// Rows read the index back with its synchronous reads, which step 5 keeps.
 #![allow(clippy::disallowed_methods)]
 
 use std::sync::{Arc, Mutex};
@@ -58,17 +59,6 @@ struct DepthRecorder {
 }
 
 impl SyncTreeHook for DepthRecorder {
-    fn on_tree_change(
-        &self,
-        event: &TreeChangeEvent,
-        ctx: &mut ExecutionContext,
-    ) -> Result<(), CascadeHalt> {
-        self.seen
-            .lock()
-            .unwrap()
-            .push((event.path.clone(), ctx.cascade_depth));
-        Ok(())
-    }
     fn on_tree_change_async<'a>(
         &'a self,
         event: &'a TreeChangeEvent,
@@ -76,7 +66,11 @@ impl SyncTreeHook for DepthRecorder {
     ) -> PipelineFuture<'a, Result<(), CascadeHalt>> {
         Box::pin(async move {
             YieldOnce(false).await;
-            self.on_tree_change(event, ctx)
+            self.seen
+                .lock()
+                .unwrap()
+                .push((event.path.clone(), ctx.cascade_depth));
+            Ok(())
         })
     }
     fn name(&self) -> &str {
@@ -118,13 +112,6 @@ struct Recurse {
 }
 
 impl SyncTreeHook for Recurse {
-    fn on_tree_change(
-        &self,
-        _event: &TreeChangeEvent,
-        _ctx: &mut ExecutionContext,
-    ) -> Result<(), CascadeHalt> {
-        panic!("an awaited write runs the awaited form")
-    }
     fn on_tree_change_async<'a>(
         &'a self,
         event: &'a TreeChangeEvent,
@@ -199,12 +186,8 @@ struct Named {
     awaited: bool,
 }
 
-impl SyncTreeHook for Named {
-    fn on_tree_change(
-        &self,
-        _event: &TreeChangeEvent,
-        _ctx: &mut ExecutionContext,
-    ) -> Result<(), CascadeHalt> {
+impl Named {
+    fn run(&self) -> Result<(), CascadeHalt> {
         self.ran.lock().unwrap().push(self.name);
         if self.halt {
             return Err(CascadeHalt {
@@ -217,17 +200,20 @@ impl SyncTreeHook for Named {
         }
         Ok(())
     }
+}
+
+impl SyncTreeHook for Named {
     fn on_tree_change_async<'a>(
         &'a self,
-        event: &'a TreeChangeEvent,
-        ctx: &'a mut ExecutionContext,
+        _event: &'a TreeChangeEvent,
+        _ctx: &'a mut ExecutionContext,
     ) -> PipelineFuture<'a, Result<(), CascadeHalt>> {
         if !self.awaited {
-            return Box::pin(std::future::ready(self.on_tree_change(event, ctx)));
+            return Box::pin(std::future::ready(self.run()));
         }
         Box::pin(async move {
             YieldOnce(false).await;
-            self.on_tree_change(event, ctx)
+            self.run()
         })
     }
     fn name(&self) -> &str {
@@ -238,13 +224,14 @@ impl SyncTreeHook for Named {
     }
 }
 
-/// ⛔ **An awaited write halts exactly as the synchronous one does**: the
+/// ⛔ **A write halts the same whether or not its consumers wait**: the
 /// consumers before the halt complete, the halting one is named with its
 /// pair, the rest are skipped and named, and the binding stays (`207`, a halt
-/// never reverses a binding). Driven over both roads with one hook set, so the
-/// two cannot drift.
+/// never reverses a binding). Driven with consumers that suspend and with
+/// consumers that answer at once (step 5 deleted the synchronous road this
+/// row compared against; a ready consumer is what that road ran).
 #[test]
-fn an_awaited_write_halts_with_the_synchronous_writes_result() {
+fn a_write_halts_with_one_result_whether_or_not_its_consumers_wait() {
     let run = |awaited: bool| {
         let index = dispatcher(Arc::new(MemoryLocationIndex::new()));
         let ran = Arc::new(Mutex::new(Vec::new()));
@@ -257,11 +244,7 @@ fn an_awaited_write_halts_with_the_synchronous_writes_result() {
             }));
         }
         let p = path("x");
-        let result = if awaited {
-            block_on(index.set_async(&p, hash("x"), ExecutionContext::default()))
-        } else {
-            index.set_with_context(&p, hash("x"), ExecutionContext::default())
-        };
+        let result = block_on(index.set_async(&p, hash("x"), ExecutionContext::default()));
         let halt = &result.consumers_errored[0];
         let observed = (
             result.binding_committed,
@@ -278,7 +261,11 @@ fn an_awaited_write_halts_with_the_synchronous_writes_result() {
         observed
     };
     let awaited = run(true);
-    assert_eq!(awaited, run(false), "one result for both roads");
+    assert_eq!(
+        awaited,
+        run(false),
+        "one result whether or not a consumer waits"
+    );
     assert_eq!(
         awaited,
         (
@@ -344,4 +331,46 @@ fn an_awaited_bind_over_an_unreadable_index_is_refused_and_binds_nothing() {
     );
     assert!(index.get(&p).is_none(), "nothing bound");
     assert!(ran.lock().unwrap().is_empty(), "no consumer ran");
+}
+
+/// An index whose previous-binding read waits (a medium off the thread).
+struct WaitingLookupIndex(MemoryLocationIndex);
+
+impl LocationIndex for WaitingLookupIndex {
+    fn set(&self, path: &str, hash: Hash) {
+        self.0.set(path, hash)
+    }
+    fn get(&self, path: &str) -> Option<Hash> {
+        self.0.get(path)
+    }
+    fn has(&self, path: &str) -> bool {
+        self.0.has(path)
+    }
+    fn remove(&self, path: &str) -> Option<Hash> {
+        self.0.remove(path)
+    }
+    fn list(&self, prefix: &str) -> Vec<LocationEntry> {
+        self.0.list(prefix)
+    }
+    fn len_prefix(&self, prefix: &str) -> usize {
+        self.0.len_prefix(prefix)
+    }
+    fn lookup<'a>(&'a self, path: &'a str) -> IndexFuture<'a, Option<Hash>> {
+        Box::pin(async move {
+            YieldOnce(false).await;
+            Ok(self.0.get(path))
+        })
+    }
+}
+
+/// ⛔ **A synchronous `set` binds even when its previous-binding read would
+/// wait.** Polled as one write, the lookup's wait dropped the write before
+/// the bind while the log said it was applied: the binding was silently lost.
+#[test]
+fn a_synchronous_set_whose_lookup_would_wait_still_binds() {
+    let inner = Arc::new(WaitingLookupIndex(MemoryLocationIndex::new()));
+    let index = dispatcher(inner.clone());
+    let p = path("x");
+    index.set(&p, hash("x"));
+    assert_eq!(inner.get(&p), Some(hash("x")), "the binding was lost");
 }

@@ -19,7 +19,6 @@ use entity_hash::Hash;
 
 use crate::handler::IdentityHandler;
 use crate::kinds::{identity_lifecycle_kinds, KIND_IDENTITY_CERT};
-use crate::road::{on_the_sync_road, Road};
 use crate::validation::{identity_topology_for, IdentityCtx, Topology};
 
 pub(crate) fn is_identity_kind(att: &AttestationData) -> bool {
@@ -65,11 +64,8 @@ pub fn identity_entitled_signers_arriving(
     signers
 }
 
-// step 5 (a sync walk callback, which cannot wait): reads only for a hash in `binds` — a write the sync keeper
-// (`PreBindHook`) is inside, synchronously; a local create passes no `binds`
-// and reads nothing here. A quorum this write binds that fails to read is not
-// seen as one: nothing is kept for it (fail closed).
-#[allow(clippy::disallowed_methods)]
+// Reads only for a hash in `binds`, through the ctx's `reads`; a local create
+// passes no `binds` and reads nothing here.
 fn identity_entitled_by_topology(
     att: &AttestationData,
     ctx: &IdentityCtx,
@@ -84,8 +80,8 @@ fn identity_entitled_by_topology(
         && !crate::validation::identity_is_quorum_link(att, ctx)
         && binds.contains(&att.attesting)
         && ctx
-            .content_store
-            .get(&att.attesting)
+            .reads
+            .entity(&att.attesting)
             .is_some_and(|e| e.entity_type == entity_types::TYPE_QUORUM)
     {
         return entity_quorum::helpers::entitled_signers_arriving(att, &ctx.quorum_ctx(), binds);
@@ -115,12 +111,11 @@ impl IdentityHandler {
     /// statement over what was kept, and it does not verify (fail closed).
     async fn keep_arriving_on(
         &self,
-        road: Road,
         hash: Hash,
         carried: &HashMap<Hash, Entity>,
         binds: &HashSet<Hash>,
     ) -> Option<entity_store::PreBindRelease> {
-        let entity = self.body_on(road, &hash).await.ok()??;
+        let entity = self.body_on(&hash).await.ok()??;
         if entity.entity_type != entity_types::TYPE_ATTESTATION {
             return None;
         }
@@ -130,7 +125,7 @@ impl IdentityHandler {
         let about_identity = match self.attestation_index.get(&att.attested) {
             Some(t) => is_identity_kind(&t),
             None if binds.contains(&att.attested) => self
-                .body_on(road, &att.attested)
+                .body_on(&att.attested)
                 .await
                 .ok()
                 .flatten()
@@ -145,10 +140,15 @@ impl IdentityHandler {
         }
         let window = entity_store::Retentions::new();
         let mut identities: Vec<(Hash, Entity)> = Vec::new();
-        for signer in self.entitled_with_carried_signatures(&hash, &att, carried, binds) {
+        // A read that fails keeps nothing: fail closed, as below.
+        let entitled = self
+            .entitled_with_carried_signatures(&hash, &att, carried, binds)
+            .await
+            .ok()?;
+        for signer in entitled {
             let identity = match carried.get(&signer).cloned() {
                 Some(i) => i,
-                None => match self.body_on(road, &signer).await {
+                None => match self.body_on(&signer).await {
                     Ok(Some(i)) => i,
                     // Not held, or not readable: nothing is kept for it.
                     Ok(None) | Err(_) => continue,
@@ -158,7 +158,7 @@ impl IdentityHandler {
         }
         // A keep the store could not do keeps nothing: fail closed, as above.
         let _ = self
-            .keep_entitled_carried_on(road, &hash, &identities, carried, &window)
+            .keep_entitled_carried_on(&hash, &identities, carried, &window)
             .await;
         Some(Box::new(move || drop(window)))
     }
@@ -167,24 +167,6 @@ impl IdentityHandler {
 impl entity_store::PreBindHook for IdentityHandler {
     fn name(&self) -> &str {
         "identity/sync-keeper"
-    }
-
-    // step 5 deletes: the synchronous form, for the synchronous write road.
-    fn before_bind(
-        &self,
-        _path: &str,
-        hash: Hash,
-        carried: &HashMap<Hash, Entity>,
-        binds: &HashSet<Hash>,
-    ) -> Option<entity_store::PreBindRelease> {
-        on_the_sync_road(async {
-            Ok::<_, entity_store::StoreError>(
-                self.keep_arriving_on(Road::Sync, hash, carried, binds)
-                    .await,
-            )
-        })
-        .ok()
-        .flatten()
     }
 
     /// The awaited form: bodies through `load`, the keep through the awaited
@@ -196,26 +178,31 @@ impl entity_store::PreBindHook for IdentityHandler {
         carried: &'a HashMap<Hash, Entity>,
         binds: &'a HashSet<Hash>,
     ) -> entity_store::PipelineFuture<'a, Option<entity_store::PreBindRelease>> {
-        Box::pin(self.keep_arriving_on(Road::Awaited, hash, carried, binds))
+        Box::pin(self.keep_arriving_on(hash, carried, binds))
     }
 }
 
 impl IdentityHandler {
     /// The entitled signers of `att` (one selection for both roads) with at
     /// least one signature over `hash` in `carried`: the only ones whose
-    /// identity a keep needs.
-    pub(crate) fn entitled_with_carried_signatures(
+    /// identity a keep needs. Selected over reads made ahead on `road`
+    /// ([`Self::judged`]): `Err` is a read that failed.
+    pub(crate) async fn entitled_with_carried_signatures(
         &self,
         hash: &Hash,
         att: &AttestationData,
         carried: &HashMap<Hash, Entity>,
         binds: &HashSet<Hash>,
-    ) -> Vec<Hash> {
-        let ictx = self.ctx(carried);
-        identity_entitled_signers_arriving(att, &ictx, binds)
+    ) -> Result<Vec<Hash>, entity_store::StoreError> {
+        let entitled = self
+            .judged(carried, |ictx| {
+                identity_entitled_signers_arriving(att, ictx, binds)
+            })
+            .await?;
+        Ok(entitled
             .into_iter()
             .filter(|s| !entity_entity::signatures_by_signer(carried.values(), hash, s).is_empty())
-            .collect()
+            .collect())
     }
 
     /// ⛔ **Keep the entitled signers' carried signatures over `att`, BEFORE
@@ -232,13 +219,12 @@ impl IdentityHandler {
     /// failed read; the keeper keeps nothing on one).
     pub(crate) async fn keep_entitled_carried_on(
         &self,
-        road: Road,
         hash: &Hash,
         identities: &[(Hash, Entity)],
         carried: &HashMap<Hash, Entity>,
         window: &entity_store::Retentions,
     ) -> Result<(), entity_store::StoreError> {
-        let pipeline = self.pipeline_on(road);
+        let pipeline = self.pipeline.clone();
         for (signer, identity) in identities {
             for candidate in entity_entity::signatures_by_signer(carried.values(), hash, signer) {
                 let (kept, _effect) = entity_handler::keep_ahead_async(

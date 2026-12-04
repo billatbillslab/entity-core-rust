@@ -1385,10 +1385,11 @@ async fn connect_and_pool_unscoped(
     keep_the_held_connection_grant(
         &remote,
         shared.content_store.as_ref(),
-        shared.location_index.as_ref(),
+        shared.pipeline.as_ref(),
         &shared.remote.retentions,
         &remote_peer_id,
-    );
+    )
+    .await;
     // R6 §9: write dialer-side held_capability before pooling.
     write_held_session_entity(
         shared.content_store.as_ref(),
@@ -1452,7 +1453,7 @@ pub async fn get_or_connect(
     peer_id: &str,
     keypair: &IdentityKeypair,
     content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
+    pipeline: &dyn entity_store::WritePipeline,
     local_peer_id: &str,
     connector: &dyn Connector,
     home_format: u8,
@@ -1463,7 +1464,7 @@ pub async fn get_or_connect(
         peer_id,
         keypair,
         content_store,
-        location_index,
+        pipeline,
         local_peer_id,
         connector,
         home_format,
@@ -1480,12 +1481,13 @@ async fn get_or_connect_unscoped(
     peer_id: &str,
     keypair: &IdentityKeypair,
     content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
+    pipeline: &dyn entity_store::WritePipeline,
     local_peer_id: &str,
     connector: &dyn Connector,
     home_format: u8,
     reentry: Option<Arc<crate::PeerShared>>,
 ) -> Result<Arc<dyn RemoteEndpoint>, PeerError> {
+    let location_index: &dyn LocationIndex = pipeline;
     // Check pool first
     if let Some(conn) = pool.get(peer_id) {
         tracing::debug!(remote_peer = %peer_id, "reusing pooled connection");
@@ -1557,7 +1559,7 @@ async fn get_or_connect_unscoped(
                     peer_id,
                     keypair,
                     content_store,
-                    location_index,
+                    pipeline,
                     local_peer_id,
                     home_format,
                     reentry,
@@ -1675,7 +1677,7 @@ async fn get_or_connect_unscoped(
         peer_id,
         keypair,
         content_store,
-        location_index,
+        pipeline,
         local_peer_id,
         home_format,
         reentry,
@@ -1713,7 +1715,7 @@ async fn adopt_transport_connection(
     peer_id: &str,
     keypair: &IdentityKeypair,
     content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
+    pipeline: &dyn entity_store::WritePipeline,
     local_peer_id: &str,
     home_format: u8,
     reentry: Option<Arc<crate::PeerShared>>,
@@ -1732,6 +1734,7 @@ async fn adopt_transport_connection(
     // The dispatch context is threaded to the reader (reentry) AND to the
     // §5 keepalive spawn below — clone the Arc before the move.
     let keepalive_shared = reentry.clone();
+    let location_index: &dyn LocationIndex = pipeline;
     // §4.0a: whichever binding this address names. A traversed path carries no
     // scheme, so it is `ecs` — the floor, and the only binding a browser leg
     // can complete (channel §5).
@@ -1753,13 +1756,7 @@ async fn adopt_transport_connection(
 
     // §6.5 envelope-signature ingestion, dialer side — see
     // [`keep_the_held_connection_grant`], which both dial roads call.
-    keep_the_held_connection_grant(
-        &conn,
-        content_store,
-        location_index,
-        &pool.retentions,
-        peer_id,
-    );
+    keep_the_held_connection_grant(&conn, content_store, pipeline, &pool.retentions, peer_id).await;
 
     // R6 (PROPOSAL §9 rulings) — write the dialer-side
     // `held_capability` on `/{local_peer_id}/system/peer/session/
@@ -2068,10 +2065,10 @@ async fn try_establish_live(
 /// `entity-browser-rust`. The lazy road worked, which is why nothing went red.
 /// Gate: `revision::tests::a_two_peer_pull_over_an_explicit_dial_merges_the_remotes_records`
 /// in `bindings/sdk`.
-fn keep_the_held_connection_grant(
+async fn keep_the_held_connection_grant(
     conn: &RemoteConnection,
     content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
+    pipeline: &dyn entity_store::WritePipeline,
     retentions: &entity_store::Retentions,
     peer_id: &str,
 ) {
@@ -2101,20 +2098,21 @@ fn keep_the_held_connection_grant(
         &conn.capability,
         &conn.auth_included,
         content_store,
-        location_index,
+        pipeline,
         retentions,
         peer_id,
-    );
+    )
+    .await;
 }
 
 /// The body of [`keep_the_held_connection_grant`], over any grant this peer
 /// holds from `peer_id` and the entities that arrived with it — the
 /// handshake's, and a `connect:renew`'s ([`renew_held_grant`]).
-fn keep_a_held_grant(
+async fn keep_a_held_grant(
     held: &Entity,
     included: &HashMap<Hash, Entity>,
     content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
+    pipeline: &dyn entity_store::WritePipeline,
     retentions: &entity_store::Retentions,
     peer_id: &str,
 ) {
@@ -2138,13 +2136,18 @@ fn keep_a_held_grant(
             .ok()
             .and_then(|t| t.expires_at),
     );
-    if let Err(e) = crate::ingest::ingest_envelope_signatures(
+    // Through the awaited keep (step 5): an identity this peer could not READ
+    // and a keep the store could not do are logged here, as a path conflict
+    // was — the connection stands either way.
+    if let Err(e) = crate::ingest::ingest_envelope_signatures_async(
         None,
         &included,
         content_store,
-        location_index,
+        pipeline,
         retentions,
-    ) {
+    )
+    .await
+    {
         tracing::warn!(
             peer = %peer_id,
             error = %e,
@@ -2238,10 +2241,11 @@ async fn renew_held_grant_unscoped(
         &cap,
         &resp.included,
         shared.content_store.as_ref(),
-        shared.location_index.as_ref(),
+        shared.pipeline.as_ref(),
         &shared.remote.retentions,
         peer_id,
-    );
+    )
+    .await;
     rewrite_held_session_capability(
         shared.content_store.as_ref(),
         shared.pipeline.as_ref(),
@@ -2472,25 +2476,7 @@ pub const PROFILE_ID_PRIMARY: &str = "primary";
 /// endpoints continue with their own profile-ids (`cdn-mirror`, etc.).
 pub const PROFILE_ID_PRIMARY_HTTP: &str = "primary-http";
 
-/// Derive a remote peer's `{peer_id_hex}` — the lowercase hex of its
-/// `system/peer` entity content_hash, used as the path segment for
-/// `system/peer/transport/{peer_id_hex}/...` and `system/peer/session/...`
-/// (V7 §1.4 v7.64).
-///
-/// Identity-multihash-form PeerIDs (`hash_type = 0x00`, e.g. canonical
-/// Ed25519) recover the public key from the PID itself and compute the
-/// hash locally — zero lookup. SHA-256-form PeerIDs (`hash_type = 0x01`,
-/// the canonical form for Ed448 and any key exceeding the v7.65 §4
-/// substrate floor) cannot recover the public key from the digest alone;
-/// the hash is instead read from the cached `system/peer/session/{hex}`
-/// entity written at handshake, which records `remote_peer_id` (Base58)
-/// → `remote_identity_hash`. Returns `None` only when neither path
-/// resolves (identity-form derivation impossible AND no cached session).
-///
-/// This is the outbound-dial analogue of the inbound `canonical_peer_id`
-/// root-check fix (commit 1e1c817): both make the Ed448 SHA-256-form PID
-/// resolvable against state the peer already holds.
-/// [`resolve_peer_id_hex`] as a [`Hash`] — the remote's `system/peer` identity
+/// [`load_peer_id_hex`] as a [`Hash`] — the remote's `system/peer` identity
 /// hash, which is what `grantee` / `granter` / `signer` comparisons take.
 ///
 /// Exists because the hex form is a *path segment* (v7.64 §1.4) while every
@@ -2498,20 +2484,8 @@ pub const PROFILE_ID_PRIMARY_HTTP: &str = "primary-http";
 /// a string at each call site is how the two drift. Public for the SDK, which
 /// needs the delivering engine's identity to mint a conformant `deliver_token`
 /// (`EXTENSION-SUBSCRIPTION` §1.2 / `ENTITY-CORE-PROTOCOL` §1.4).
-// step 5: calls a synchronous form (K-63).
-#[allow(clippy::disallowed_methods)]
-pub fn resolve_peer_identity_hash(
-    peer_id: &str,
-    content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
-    local_peer_id: &str,
-) -> Option<Hash> {
-    let hex = resolve_peer_id_hex(peer_id, content_store, location_index, local_peer_id)?;
-    identity_hash_from_hex(&hex)
-}
-
-/// [`resolve_peer_identity_hash`] through reads that may wait and fail
-/// ([`load_peer_id_hex`]): `Ok(None)` when neither source resolves, and ⛔
+///
+/// Through reads that may wait and fail ([`load_peer_id_hex`]): `Ok(None)` when neither source resolves, and ⛔
 /// **`Err` when a session or a profile could not be READ** — never *cannot
 /// resolve*.
 pub async fn load_peer_identity_hash(
@@ -2540,54 +2514,26 @@ fn identity_hash_from_hex(hex: &str) -> Option<Hash> {
     Hash::from_bytes(&bytes).ok()
 }
 
-// step 5 deletes: kept for `resolve_peer_identity_hash` (`pub`, called by
-// `bindings/sdk`) and its synchronous callers; [`load_peer_id_hex`] is the
-// waiting form, through the same per-entry matches.
-#[allow(clippy::disallowed_methods)]
-pub fn resolve_peer_id_hex(
-    peer_id: &str,
-    content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
-    local_peer_id: &str,
-) -> Option<String> {
-    // Fast path: identity-form PIDs derive locally with no lookup.
-    if let Some(hex) = entity_crypto::PeerId::from(peer_id).identity_hex_local() {
-        return Some(hex);
-    }
-    // SHA-256-form, source 1: the cached session entity learned at
-    // handshake. The session is keyed by the remote's identity-hash hex,
-    // so we scan the local session slot and match the stored Base58
-    // `remote_peer_id`. Available once a connection has been established.
-    let session_prefix = format!("/{}/system/peer/session/", local_peer_id);
-    for entry in location_index.list(&session_prefix) {
-        let Some(entity) = content_store.get(&entry.hash) else {
-            continue;
-        };
-        if let Some(hex) = session_names_peer(&entity, peer_id) {
-            return Some(hex);
-        }
-    }
-
-    // SHA-256-form, source 2: a published transport profile. Profiles are
-    // self-describing — the entity embeds the remote's Base58 `peer_id`
-    // and lives at `.../transport/{peer_id_hex}/{profile-id}`. This is the
-    // path that fires on a *first* outbound dispatch (continuation rexec /
-    // forward), where no session exists yet but the dispatching peer was
-    // handed the remote's transport profile (EXTENSION-NETWORK §6.5). Match
-    // on the embedded `peer_id`, then recover `{peer_id_hex}` from the path.
-    let transport_prefix = format!("/{}/system/peer/transport/", local_peer_id);
-    for entry in location_index.list(&transport_prefix) {
-        let Some(entity) = content_store.get(&entry.hash) else {
-            continue;
-        };
-        if let Some(hex) = profile_names_peer(&entry.path, &entity, peer_id, &transport_prefix) {
-            return Some(hex);
-        }
-    }
-    None
-}
-
-/// [`resolve_peer_id_hex`] through reads that may wait and fail: `Ok(None)`
+/// Derive a remote peer's `{peer_id_hex}` — the lowercase hex of its
+/// `system/peer` entity content_hash, used as the path segment for
+/// `system/peer/transport/{peer_id_hex}/...` and `system/peer/session/...`
+/// (V7 §1.4 v7.64).
+///
+/// Identity-multihash-form PeerIDs (`hash_type = 0x00`, e.g. canonical
+/// Ed25519) recover the public key from the PID itself and compute the
+/// hash locally — zero lookup. SHA-256-form PeerIDs (`hash_type = 0x01`,
+/// the canonical form for Ed448 and any key exceeding the v7.65 §4
+/// substrate floor) cannot recover the public key from the digest alone;
+/// the hash is instead read from the cached `system/peer/session/{hex}`
+/// entity written at handshake, which records `remote_peer_id` (Base58)
+/// → `remote_identity_hash`. Returns `Ok(None)` only when neither path
+/// resolves (identity-form derivation impossible AND no cached session).
+///
+/// This is the outbound-dial analogue of the inbound `canonical_peer_id`
+/// root-check fix (commit 1e1c817): both make the Ed448 SHA-256-form PID
+/// resolvable against state the peer already holds.
+///
+/// Through reads that may wait and fail: `Ok(None)`
 /// when neither source resolves, and ⛔ **`Err` when a session or a profile
 /// could not be READ** — never skipped, because the entry skipped may be the
 /// one that names `peer_id`, and the answer is then *cannot derive* or a later
@@ -6420,7 +6366,8 @@ mod tests {
             &remote_pid,
             &endpoint,
             &err.to_string(),
-        );
+        )
+        .await;
 
         let status = crate::liveness::read_peer_status(
             shared.content_store.as_ref(),
@@ -6428,6 +6375,8 @@ mod tests {
             shared.peer_id.as_str(),
             &remote_hash,
         )
+        .await
+        .unwrap()
         .expect("status entity vanished");
         assert_eq!(
             status.status, PEER_STATUS_SUSPECT,

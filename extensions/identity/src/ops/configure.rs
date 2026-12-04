@@ -84,46 +84,57 @@ impl IdentityHandler {
         // the quorum hook on configure.
         self.register_identity_resolved_resolver();
 
-        let actx = self.ctx(&ctx.included);
+        // ⛔ **Phases 1 and 2 are one verdict, read ahead** (step 5 (d1)): a
+        // read it needed and could not make is `500 storage_error` / `507`,
+        // never a binding that does not verify or a controller that is not
+        // live.
+        let judged = self
+            .judged(&ctx.included, |actx| {
+                // Phase 1: per-binding STRUCTURAL validation only — zero-hash,
+                // entity-resolves, kind/function shape, signature/topology. Rev 3:
+                // does NOT check binding controller liveness here (phase 2).
+                for binding in &bindings {
+                    self.validate_binding_structural(binding, actx)?;
+                }
 
-        // Phase 1: per-binding STRUCTURAL validation only — zero-hash,
-        // entity-resolves, kind/function shape, signature/topology. Rev 3:
-        // does NOT check binding controller liveness here (phase 2).
-        for binding in &bindings {
-            if let Err(result) = self.validate_binding_structural(binding, &actx) {
-                return Ok(result);
-            }
-        }
+                // ---------- Phase 2: enumerate_live_controller_certs ----------
+                // ⛔ **The holders of `controller` under `trusts_quorum`, defined once**
+                // (repair set §7.12 rules 1–2, cut G): the heads of the quorum's
+                // rotation roads, found from its roots with `find_attestations_by` and
+                // forward through counted handoffs. This was `attesting ==
+                // trusts_quorum`, which never sees a handoff, so `configure` after a
+                // graceful roll minted for the old key and not the new one.
+                let holders = crate::holders::controller_holders(&trusts_quorum, actx);
+                // ⛔ **No live controller is not an error** (companion DRAFT 10 item
+                // 28; IDENTITY §6.0a). Phase 2's output may be empty; phases 3 and 4
+                // then do nothing, and `configure` answers `200` with no caps and
+                // persists `peer_config`. With bindings, phase 2's
+                // `400 binding_controller_not_live` (below) still applies. This was
+                // `404 no_live_controller`, a code no specification defines — so a
+                // quorum that revoked its sole controller could not reconfigure.
 
-        // ---------- Phase 2: enumerate_live_controller_certs ----------
-        // ⛔ **The holders of `controller` under `trusts_quorum`, defined once**
-        // (repair set §7.12 rules 1–2, cut G): the heads of the quorum's
-        // rotation roads, found from its roots with `find_attestations_by` and
-        // forward through counted handoffs. This was `attesting ==
-        // trusts_quorum`, which never sees a handoff, so `configure` after a
-        // graceful roll minted for the old key and not the new one.
-        let holders = crate::holders::controller_holders(&trusts_quorum, &actx);
-        // ⛔ **No live controller is not an error** (companion DRAFT 10 item
-        // 28; IDENTITY §6.0a). Phase 2's output may be empty; phases 3 and 4
-        // then do nothing, and `configure` answers `200` with no caps and
-        // persists `peer_config`. With bindings, phase 2's
-        // `400 binding_controller_not_live` (below) still applies. This was
-        // `404 no_live_controller`, a code no specification defines — so a
-        // quorum that revoked its sole controller could not reconfigure.
-
-        // Phase 2 (Rev 3): binding-controller-liveness check FIRST, then
-        // binding-cert topology verification. Liveness is the more specific
-        // check — if the agent_cert's issuing controller isn't in the live
-        // set, surface `binding_controller_not_live` rather than the
-        // generic `cert_invalid` topology error.
-        for binding in &bindings {
-            if let Err(result) = self.check_binding_controller_liveness(binding, &holders) {
-                return Ok(result);
+                // Phase 2 (Rev 3): binding-controller-liveness check FIRST, then
+                // binding-cert topology verification. Liveness is the more specific
+                // check — if the agent_cert's issuing controller isn't in the live
+                // set, surface `binding_controller_not_live` rather than the
+                // generic `cert_invalid` topology error.
+                for binding in &bindings {
+                    self.check_binding_controller_liveness(binding, &holders)?;
+                    self.verify_binding_topology(binding, actx)?;
+                }
+                Ok::<_, HandlerResult>(holders)
+            })
+            .await;
+        let holders = match judged {
+            Ok(Ok(holders)) => holders,
+            Ok(Err(result)) => return Ok(result),
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "identity:configure: a binding's or a controller's statement",
+                ))
             }
-            if let Err(result) = self.verify_binding_topology(binding, &actx) {
-                return Ok(result);
-            }
-        }
+        };
 
         // Phase 3 (`verify_each_controller_cert`, `403 controller_invalid`) is
         // removed: its check is phase 2's filter (companion DRAFT 12 item 36).
@@ -260,7 +271,6 @@ impl IdentityHandler {
             let expires_at = holders.cap_expiry(&cert.attested, record_expires_at);
             match self
                 .issue_peer_to_controller_cap_on(
-                    crate::road::Road::Awaited,
                     &cert.attested,
                     &controller_grants,
                     ctx.author,
@@ -598,7 +608,7 @@ impl IdentityHandler {
             let included: HashMap<Hash, Entity> = HashMap::new();
             let ctx = IdentityCtx {
                 attestation_index: &attestation_index,
-                content_store: rctx.content_store,
+                reads: rctx.reads,
                 location_index: rctx.location_index,
                 included: &included,
                 resolver_registry: &resolver_registry,

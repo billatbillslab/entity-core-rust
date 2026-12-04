@@ -207,13 +207,6 @@ const SITES: &[(&str, usize, At, &str)] = &[
          so this is `PeerOwn` **pending that reading**, not settled. RL2 is the only bound \
          today, and `author` is threaded in ready for rule 1.",
     ),
-    (
-        "extensions/role/src/startup.rs",
-        1,
-        At::PeerOwn,
-        "The L0 startup assignment, derived from the role definitions in this peer's own \
-         local configuration at boot. No caller and no wire input.",
-    ),
 ];
 
 /// ⛔ **A floor, because a scan that finds nothing reports clean.** Mutating the

@@ -352,6 +352,17 @@ fn eval_apply_handler(
         }
     };
 
+    // ⛔ A read-ahead pass that has missed a body sends nothing: its params
+    // (the input type above, an argument) may not be the last pass's.
+    if !ctx.may_effect() {
+        return EvalResult::Value(
+            ComputeError::InvalidExpression(
+                "a body this evaluation reads is not loaded yet (the pass runs again)".into(),
+            )
+            .to_value(),
+        );
+    }
+
     EvalResult::Value(dispatch(
         &path,
         &operation,

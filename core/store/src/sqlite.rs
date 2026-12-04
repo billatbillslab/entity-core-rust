@@ -105,13 +105,6 @@ impl ContentStore for SqliteContentStore {
         Ok(entity.content_hash)
     }
 
-    /// ⚠ No error channel: a failed read panics here, as it always has. A caller
-    /// that can await reads through [`ContentStore::load`], where it is `Err`.
-    fn get(&self, hash: &Hash) -> Option<Entity> {
-        self.read_body(hash)
-            .unwrap_or_else(|e| panic!("sqlite get failed: {e}"))
-    }
-
     fn has(&self, hash: &Hash) -> bool {
         let hash_bytes = hash.to_bytes();
         let conn = self.conn.lock().unwrap();

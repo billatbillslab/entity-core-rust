@@ -9,11 +9,12 @@ use std::sync::Arc;
 
 use entity_entity::Entity;
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::{ContentStore, LocationIndex, StoreError};
 use entity_types::PeerData;
 
 use crate::data::AttestationData;
 use crate::index::AttestationIndex;
+use crate::reads::StoreReads;
 use crate::{DEFAULT_MAX_DEPTH, KIND_REVOCATION};
 
 /// Context for attestation helpers (§4 / §5 `ctx` parameter).
@@ -24,11 +25,47 @@ use crate::{DEFAULT_MAX_DEPTH, KIND_REVOCATION};
 /// addition to tree-resident signatures so single-peer ceremonies and
 /// cross-peer sync arrivals produce identical post-state (per
 /// EXTENSION-IDENTITY §6.2).
+///
+/// ⛔ **Bodies and bindings are read through `reads`**, which the async
+/// caller fills ([`read_ahead_attestation`], or `entity_store::read_ahead`
+/// directly): no predicate here reads the content store itself
+/// (PLAN-2026-11-18-a step 5 (d1)). `location_index` is kept for listings.
 pub struct AttestationCtx<'a> {
     pub index: &'a AttestationIndex,
-    pub content_store: &'a Arc<dyn ContentStore>,
+    pub reads: &'a dyn StoreReads,
     pub location_index: &'a Arc<dyn LocationIndex>,
     pub included: &'a HashMap<Hash, Entity>,
+}
+
+/// ⭐ **Run `compute` over an [`AttestationCtx`] whose reads are read ahead**
+/// through `content_store` and `location_index` (`entity_store::read_ahead`):
+/// the answer a healthy store gives, and ⛔ **`Err` when a read failed** —
+/// the caller's `500 storage_error`, never *does not verify*. `compute` runs
+/// once per pass, so it must be free of side effects.
+pub async fn read_ahead_attestation<R>(
+    index: &AttestationIndex,
+    content_store: &dyn ContentStore,
+    location_index: &Arc<dyn LocationIndex>,
+    included: &HashMap<Hash, Entity>,
+    compute: impl Fn(&AttestationCtx<'_>) -> R,
+) -> Result<R, StoreError> {
+    // `included` is the ctx's own: each predicate states its own order
+    // (store first, then `included`, for an identity), so nothing is carried
+    // into the read-ahead.
+    entity_store::read_ahead(
+        content_store,
+        location_index.as_ref(),
+        &HashMap::new(),
+        |ra| {
+            compute(&AttestationCtx {
+                index,
+                reads: ra,
+                location_index,
+                included,
+            })
+        },
+    )
+    .await
 }
 
 // ===========================================================================
@@ -58,7 +95,7 @@ pub fn verify_attestation_signature_as_of(
     ctx: &AttestationCtx,
     as_of: Option<u64>,
 ) -> bool {
-    if resolve_identity(&att.attesting, ctx.included, ctx.content_store).is_some() {
+    if resolve_identity(&att.attesting, ctx).is_some() {
         return verify_specific_signer(att_hash, att, &att.attesting, ctx);
     }
     ctx.index
@@ -105,19 +142,16 @@ pub fn verify_specific_signer(
 /// it returns:** §4.0 calls it `find_signature_by_signer`, and that NAME is
 /// one `signature_lookup_sites.rs` refuses because an `Option`-returning
 /// locator by it was F159. This answers a bool and verifies every candidate.
-// step 5: calls a synchronous form (K-63).
-#[allow(clippy::disallowed_methods)]
 pub fn signature_by_signer_found(target: &Hash, signer: &Hash, ctx: &AttestationCtx) -> bool {
-    let Some(identity) = resolve_identity(signer, ctx.included, ctx.content_store) else {
+    let Some(identity) = resolve_identity(signer, ctx) else {
         return false;
     };
+    // S's invariant pointer, read through the ctx.
     let at_pointer = identity.canonical_peer_id().and_then(|pid| {
-        entity_handler::entity_at_pointer(
-            ctx.location_index.as_ref(),
-            ctx.content_store.as_ref(),
-            &pid,
-            target,
-        )
+        let bound = ctx
+            .reads
+            .locate(&entity_hash::invariant_signature_path(&pid, target))?;
+        ctx.reads.entity(&bound)
     });
     entity_handler::signer_signed(
         ctx.included.values(),
@@ -132,19 +166,13 @@ pub fn signature_by_signer_found(target: &Hash, signer: &Hash, ctx: &Attestation
 /// peer_entity`. Store first, then `included` — an inbound EXECUTE's
 /// `included` is request-scoped, so a signer's identity routinely exists only
 /// there, and a store-only read fails closed as *"does not verify"*.
-// step 5 (a sync walk callback, which cannot wait): under the synchronous verification stack
-// (`verify_attestation_signature*`), which the sync hooks and the connect
-// grant resolver reach. A failed read falls to `included`, then to *does not
-// verify*: fail closed.
-#[allow(clippy::disallowed_methods)]
-fn resolve_identity(
-    peer_hash: &Hash,
-    included: &HashMap<Hash, Entity>,
-    content_store: &Arc<dyn ContentStore>,
-) -> Option<PeerData> {
-    let entity = content_store
-        .get(peer_hash)
-        .or_else(|| included.get(peer_hash).cloned())?;
+// Read through the ctx's `reads`: under `read_ahead` a failed read is the
+// caller's `Err`, never *does not verify*.
+fn resolve_identity(peer_hash: &Hash, ctx: &AttestationCtx) -> Option<PeerData> {
+    let entity = ctx
+        .reads
+        .entity(peer_hash)
+        .or_else(|| ctx.included.get(peer_hash).cloned())?;
     PeerData::from_entity(&entity).ok()
 }
 

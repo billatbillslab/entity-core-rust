@@ -31,7 +31,7 @@ use entity_store::{
     CascadeHalt, ContentStore, ExecutionContext, StoreError, SyncTreeHook, TreeChangeEvent,
 };
 use entity_tree::root_tracker::PUBLISHED_ROOT_HANDLER_PATTERN;
-use entity_tree::trie::trie_get;
+use entity_tree::trie::trie_get_with;
 use entity_types::{PublishedRootData, SignatureData, TYPE_PUBLISHED_ROOT};
 
 /// Well-known head-pointer path holding the current published-root hash.
@@ -142,43 +142,10 @@ impl PublishRootEngine {
         }
     }
 
-    /// The current head published-root hash (what `MANIFEST_GET` serves).
-    // step 5 deletes: a synchronous `pub` read, for the synchronous publisher
-    // and its callers; `read_head_async` is the waiting form.
-    #[allow(clippy::disallowed_methods)]
-    pub fn current_head_hash(&self) -> Option<Hash> {
-        self.location_index.get(&self.head_path())
-    }
-
-    /// The current head published-root, decoded.
-    pub fn current_head(&self) -> Option<(Hash, PublishedRootData)> {
-        self.read_head().ok().flatten()
-    }
-
-    /// [`Self::current_head`], and ⛔ **`Err` for a head that is bound and held
-    /// and cannot be READ** — not "no head": read as none, the next root was
-    /// `seq 0` with no `predecessor`, a fork of the signed chain.
-    // step 5 deletes: the synchronous form, for the synchronous publisher
-    // (`publish_at`, the synchronous write road); `read_head_async` waits.
-    #[allow(clippy::disallowed_methods)]
-    fn read_head(&self) -> Result<Option<(Hash, PublishedRootData)>, PublishedRootError> {
-        let Some(h) = self.current_head_hash() else {
-            return Ok(None);
-        };
-        let Some(e) = self.content_store.get(&h) else {
-            if self.content_store.has(&h) {
-                return Err(PublishedRootError::Store(format!(
-                    "the published-root head {h} is held and could not be read; \
-                     publishing would fork the chain at seq 0"
-                )));
-            }
-            return Ok(None);
-        };
-        Ok(PublishedRootData::from_entity(&e).ok().map(|d| (h, d)))
-    }
-
-    /// [`Self::read_head`] through reads that wait and fail: a head binding or
-    /// body that could not be read is `Err`, never *no head*.
+    /// The current head published-root, decoded, through reads that wait and
+    /// fail: ⛔ **`Err` for a head binding or body that could not be READ** —
+    /// not "no head": read as none, the next root was `seq 0` with no
+    /// `predecessor`, a fork of the signed chain.
     async fn read_head_async(
         &self,
     ) -> Result<Option<(Hash, PublishedRootData)>, PublishedRootError> {
@@ -195,21 +162,13 @@ impl PublishRootEngine {
     /// increments from the prior head (recovered on startup from the tree);
     /// `predecessor` chains to it. Re-publishing an unchanged `root_hash` is a
     /// no-op (returns the existing head) so idempotent tree writes don't churn
-    /// the chain. Returns the new (or unchanged) head hash.
-    // step 5: calls a synchronous form (K-63).
-    #[allow(clippy::disallowed_methods)]
-    pub fn publish(&self, root_hash: Hash) -> Result<Hash, PublishedRootError> {
-        self.publish_at(root_hash, now_ms())
-    }
-
-    /// [`Self::publish`] through reads that wait and fail and writes that
-    /// wait ([`Self::publish_at_async`]).
+    /// the chain. Returns the new (or unchanged) head hash. Through reads that
+    /// wait and fail and writes that wait ([`Self::publish_at_async`]).
     pub async fn publish_async(&self, root_hash: Hash) -> Result<Hash, PublishedRootError> {
         self.publish_at_async(root_hash, now_ms()).await
     }
 
-    /// What publishing `root_hash` over `prev` writes — **one decision, both
-    /// forms**: the unchanged head, or a new signed root (stored here) with
+    /// What publishing `root_hash` over `prev` writes: the unchanged head, or a new signed root (stored here) with
     /// its signature and the identity that keeps it.
     fn author(
         &self,
@@ -271,72 +230,9 @@ impl PublishRootEngine {
     /// earlier than** that instant (`EXTENSION-TREE` §3.3a), so pass the real
     /// instant or an earlier one, never a later one. Unchecked here, as in
     /// `entity-core-go`'s `publish.Opts.At`: the claim is the publisher's own.
-    // step 5 deletes: the synchronous form, for the synchronous write road and
-    // the synchronous `Peer::publish_root*` API; `publish_at_async` waits.
-    #[allow(clippy::disallowed_methods)]
-    pub fn publish_at(
-        &self,
-        root_hash: Hash,
-        published_at: u64,
-    ) -> Result<Hash, PublishedRootError> {
-        let prev = self.read_head()?;
-        let (hash, sig_entity, identity) = match self.author(prev, root_hash, published_at)? {
-            Publication::Unchanged(head) => return Ok(head),
-            Publication::New {
-                hash,
-                sig_entity,
-                identity,
-            } => (hash, sig_entity, identity),
-        };
-        // ⛔ **Through `keep`** (companion DRAFT 8 item 25: TREE §3.3a's
-        // publisher keeps over the published root). `keep` refuses a target
-        // that is not held and the head is bound only below, so the root is
-        // retained for the keep (`keep_ahead`); the head binding then holds it.
-        //
-        // The pointer write carries the publisher's context, so the root
-        // tracker skips it like the head write below (else the signed root is
-        // one step behind its own tree).
-        let window = entity_store::Retentions::new();
-        let (kept, _effect) = entity_handler::keep_ahead_via(
-            &sig_entity,
-            &identity,
-            self.content_store.as_ref(),
-            self.location_index.as_ref(),
-            &window,
-            &|path, hash| {
-                let _ = self
-                    .location_index
-                    .set_with_context(path, hash, self.write_context());
-            },
-        );
-        kept.map_err(|r| {
-            PublishedRootError::Encode(format!("signature not kept: {}", r.message()))
-        })?;
-
-        // ⛔ **THE ORDER IS LOAD-BEARING — signature first, head last (NETWORK
-        // §1.1: the PUBLISHER-SIDE window of the published-root verify race).**
-        // `MANIFEST_GET` reads this binding, and a consumer that gets head *N*
-        // back immediately fetches *N*'s signature. Bind the head before its
-        // signature and there is a window in which the peer is serving a head
-        // whose signature **does not yet exist**: the consumer's second fetch
-        // 404s, and an unsigned-looking root is the one thing it must refuse.
-        // The two writes are separate `set` calls with no transaction between
-        // them, so ordering is the entire defence.
-        //
-        // The consumer-side window of the same race is closed at
-        // `http_live::scope::ClosureScope::refresh` (the retained-anchor ring);
-        // core-py measured that BOTH windows redden `published_root.v5_outbound_dial`
-        // and neither alone leaves it green, so neither fix is the other's spare.
-        // Pinned by `publish_binds_the_signature_before_the_head`, which fails if
-        // these two blocks are ever swapped.
-        let _ = self
-            .location_index
-            .set_with_context(&self.head_path(), hash, self.write_context());
-        Ok(hash)
-    }
-
-    /// [`Self::publish_at`] through reads that wait and fail and the awaited
-    /// writes, in the same order (signature first, head last), each tagged
+    ///
+    /// Through reads that wait and fail and the awaited writes, signature
+    /// first and head last, each tagged
     /// with the publisher's context so the root tracker skips them.
     /// ⛔ **A head that could not be read, a keep the store could not do, and
     /// a head write the pipeline refused are each `Err`** (`Store` for the
@@ -357,6 +253,14 @@ impl PublishRootEngine {
                 identity,
             } => (hash, sig_entity, identity),
         };
+        // ⛔ **Through `keep`** (companion DRAFT 8 item 25: TREE §3.3a's
+        // publisher keeps over the published root). `keep` refuses a target
+        // that is not held and the head is bound only below, so the root is
+        // retained for the keep (`keep_ahead`); the head binding then holds it.
+        //
+        // The pointer write carries the publisher's context, so the root
+        // tracker skips it like the head write below (else the signed root is
+        // one step behind its own tree).
         let window = entity_store::Retentions::new();
         let (kept, _effect) = entity_handler::keep_ahead_async(
             &sig_entity,
@@ -373,6 +277,22 @@ impl PublishRootEngine {
             }
             r => PublishedRootError::Encode(format!("signature not kept: {}", r.message())),
         })?;
+        // ⛔ **THE ORDER IS LOAD-BEARING — signature first, head last (NETWORK
+        // §1.1: the PUBLISHER-SIDE window of the published-root verify race).**
+        // `MANIFEST_GET` reads this binding, and a consumer that gets head *N*
+        // back immediately fetches *N*'s signature. Bind the head before its
+        // signature and there is a window in which the peer is serving a head
+        // whose signature **does not yet exist**: the consumer's second fetch
+        // 404s, and an unsigned-looking root is the one thing it must refuse.
+        // The two writes are separate writes with no transaction between them,
+        // so ordering is the entire defence.
+        //
+        // The consumer-side window of the same race is closed at
+        // `http_live::scope::ClosureScope::refresh` (the retained-anchor ring);
+        // core-py measured that BOTH windows redden `published_root.v5_outbound_dial`
+        // and neither alone leaves it green, so neither fix is the other's spare.
+        // Pinned by `publish_binds_the_signature_before_the_head`, which fails if
+        // these two blocks are ever swapped.
         let head = self.head_path();
         let cascade = self
             .location_index
@@ -446,20 +366,8 @@ impl PublishRootHook {
     /// Publish `root_hash` under the re-entry guard. Returns `None` when a
     /// publish is already in flight on this hook (the in-flight one subsumes
     /// this call) — never an error the caller must distinguish.
-    fn guarded_publish(&self, root_hash: Hash) -> Option<Result<Hash, PublishedRootError>> {
-        {
-            let mut in_flight = self.publishing.lock().unwrap();
-            if *in_flight {
-                return None;
-            }
-            *in_flight = true;
-        }
-        let result = self.engine.publish(root_hash);
-        *self.publishing.lock().unwrap() = false;
-        Some(result)
-    }
-
-    /// [`Self::guarded_publish`] through the awaited publisher. The re-entry
+    ///
+    /// Through the awaited publisher. The re-entry
     /// flag is cleared on every exit, a dropped future included.
     async fn guarded_publish_async(
         &self,
@@ -539,22 +447,8 @@ impl PublishRootHook {
     /// tracker already holds a root (a restart off persistent storage, or a
     /// bootstrap rebuild that ran before this hook was registered) and so no
     /// change event is coming. A no-op when `root_hash` already matches the
-    /// current head.
-    // step 5: calls a synchronous form (K-63).
-    #[allow(clippy::disallowed_methods)]
-    pub fn publish_initial(&self, root_hash: Hash) -> Result<Hash, PublishedRootError> {
-        match self.guarded_publish(root_hash) {
-            Some(r) => r,
-            // A publish is in flight; it covers this root.
-            None => self
-                .engine
-                .current_head_hash()
-                .ok_or(PublishedRootError::SignatureMissing),
-        }
-    }
-
-    /// [`Self::publish_initial`] through the awaited publisher. With a publish
-    /// in flight, the head is read through the read that waits and fails.
+    /// current head. Through the awaited publisher: with a publish in flight,
+    /// the head is read through the read that waits and fails.
     pub async fn publish_initial_async(&self, root_hash: Hash) -> Result<Hash, PublishedRootError> {
         match self.guarded_publish_async(root_hash).await {
             Some(r) => r,
@@ -566,30 +460,9 @@ impl PublishRootHook {
                 .ok_or(PublishedRootError::SignatureMissing),
         }
     }
-
-    /// The current head hash, if anything has been published.
-    // step 5: calls a synchronous form (K-63).
-    #[allow(clippy::disallowed_methods)]
-    pub fn current_head_hash(&self) -> Option<Hash> {
-        self.engine.current_head_hash()
-    }
 }
 
 impl SyncTreeHook for PublishRootHook {
-    fn on_tree_change(
-        &self,
-        event: &TreeChangeEvent,
-        _ctx: &mut ExecutionContext,
-    ) -> Result<(), CascadeHalt> {
-        let Some(root_hash) = self.root_of(event) else {
-            return Ok(());
-        };
-        // The synchronous road keeps its answer: a failed republish is logged
-        // and halts nothing (step 5 deletes this form).
-        let _ = self.outcome(root_hash, self.guarded_publish(root_hash));
-        Ok(())
-    }
-
     fn on_tree_change_async<'a>(
         &'a self,
         event: &'a TreeChangeEvent,
@@ -727,16 +600,18 @@ pub trait ContentFetcher: Send + Sync {
     fn signature_for(&self, target: &Hash) -> Result<Option<Vec<u8>>, String>;
 }
 
-/// A hash-verifying [`ContentStore`] view over a [`ContentFetcher`], so the
-/// shared sync [`trie_get`] walk fetches + verifies each HAMT node by hash.
+/// A hash-verifying node reader over a [`ContentFetcher`], so the shared
+/// synchronous [`trie_get_with`] walk fetches + verifies each HAMT node by hash
+/// (`ContentFetcher` is synchronous HTTP; step 5 (d2) made this a reader rather
+/// than a `ContentStore`, whose synchronous `get` is deleted).
 ///
-/// **It records a hash mismatch, because `ContentStore::get` cannot report
-/// one.** The trait returns `Option<Entity>`, so a body that does not hash to
-/// its own address leaves by the same door as a body that was never there — and
-/// [`trie_get`] then reads that as *no such branch*, so the walk ends
-/// `Ok(None)`. A consumer therefore learns "that key is not in the signed tree"
-/// about an origin that just served bytes matching no hash the root committed
-/// to: an absence, reported for a forgery.
+/// **It records a hash mismatch, because a node reader cannot report one.** The
+/// reader returns `Option<Entity>`, so a body that does not hash to its own
+/// address leaves by the same door as a body that was never there — and the
+/// walk then reads that as *no such branch*, so it ends `Ok(None)`. A consumer
+/// therefore learns "that key is not in the signed tree" about an origin that
+/// just served bytes matching no hash the root committed to: an absence,
+/// reported for a forgery.
 ///
 /// Found downstream (entity-browser-rust, 2026-08-19) by flipping one byte in
 /// each blob a resolve fetches. The **leaf** was always safe — [`resolve`]
@@ -744,45 +619,29 @@ pub trait ContentFetcher: Send + Sync {
 /// and every **interior** node was not.
 ///
 /// The mismatch is latched here and consulted by [`PublishedRootClient::resolve`]
-/// before it believes a `None`. A flag rather than an error channel because the
-/// store is `&self` behind a trait we do not own — and an **atomic** rather than
-/// a `Cell` because `ContentStore` is `Send + Sync`, so interior mutability here
-/// has to be too, even though the walk is single-threaded per resolve and the
-/// store is built fresh for each one.
+/// before it believes a `None`. A flag rather than an error channel because
+/// the reader's shape is the walk's, not ours; a `Cell` suffices, the walk is
+/// single-threaded and the reader built fresh for each resolve.
 ///
 /// [`resolve`]: PublishedRootClient::resolve
-struct VerifyingFetchStore<'a> {
+struct VerifyingFetch<'a> {
     fetcher: &'a dyn ContentFetcher,
     /// Set once any fetched node's bytes failed to hash to its own address.
-    mismatch: std::sync::atomic::AtomicBool,
+    mismatch: std::cell::Cell<bool>,
 }
 
-impl ContentStore for VerifyingFetchStore<'_> {
-    fn put(&self, _entity: Entity) -> Result<Hash, StoreError> {
-        Err(StoreError::Internal("read-only fetch store".into()))
-    }
-    fn get(&self, hash: &Hash) -> Option<Entity> {
+impl VerifyingFetch<'_> {
+    /// The node at `hash`, fetched and hash-verified; `None` when it was not
+    /// served or did not verify (the latter latched in `mismatch`).
+    fn read(&self, hash: &Hash) -> Option<Entity> {
         let bytes = self.fetcher.content(hash).ok()?;
         match verify_content(&bytes, hash) {
             Ok(entity) => Some(entity),
             Err(_) => {
-                self.mismatch
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                self.mismatch.set(true);
                 None
             }
         }
-    }
-    // step 5 deletes: this adapter's `has` over its own `get`; the trie walks
-    // that read through it are synchronous (step 5).
-    #[allow(clippy::disallowed_methods)]
-    fn has(&self, hash: &Hash) -> bool {
-        self.get(hash).is_some()
-    }
-    fn remove(&self, _hash: &Hash) -> bool {
-        false
-    }
-    fn len(&self) -> usize {
-        0
     }
 }
 
@@ -851,24 +710,22 @@ impl<F: ContentFetcher> PublishedRootClient<F> {
     ///
     /// **`None` means absent, never "the origin served something that did not
     /// verify."** A node whose body fails its hash check cannot say so through
-    /// `ContentStore::get` (see [`VerifyingFetchStore`]), so the walk would end
+    /// a node reader (see [`VerifyingFetch`]), so the walk would end
     /// indistinguishable from a genuine miss; the mismatch is latched and
     /// checked here, and a forgery leaves as
     /// [`PublishedRootError::ContentHashMismatch`].
     pub fn resolve(&self, relative_key: &str) -> Result<Option<Entity>, PublishedRootError> {
         let root = self.fetch_root()?;
-        let store = VerifyingFetchStore {
+        let reader = VerifyingFetch {
             fetcher: &self.fetcher,
-            mismatch: std::sync::atomic::AtomicBool::new(false),
+            mismatch: std::cell::Cell::new(false),
         };
-        let leaf = match trie_get(&store, root.root_hash, relative_key) {
+        let leaf = match trie_get_with(&|h| reader.read(h), root.root_hash, relative_key) {
             Some(h) => h,
             // Checked BEFORE reporting an absence, not after: the walk stops at
             // the unverifiable node, so "not found" is exactly what a tampered
             // interior node produces.
-            None if store.mismatch.load(std::sync::atomic::Ordering::Relaxed) => {
-                return Err(PublishedRootError::ContentHashMismatch)
-            }
+            None if reader.mismatch.get() => return Err(PublishedRootError::ContentHashMismatch),
             None => return Ok(None),
         };
         let bytes = self
@@ -1035,9 +892,14 @@ mod tests {
             if let Some(b) = self.content_override.lock().unwrap().get(h) {
                 return Ok(b.clone());
             }
-            self.store
-                .get(h)
-                .map(|e| entity_wire::encode_entity(&e))
+            // The fixture's store answers at once: its `load`, polled once.
+            let mut read = self.store.load(h);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let body = match read.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(body) => body.map_err(|e| e.to_string())?,
+                std::task::Poll::Pending => return Err("the fixture store would wait".into()),
+            };
+            body.map(|e| entity_wire::encode_entity(&e))
                 .ok_or_else(|| "not found".to_string())
         }
     }
@@ -1190,7 +1052,7 @@ mod tests {
             // Forward the CAS trio: the defaults are a non-atomic get+set, and a
             // decorator that declines to mention a method silently supplies
             // them in front of a correct backend. Not load-bearing for `publish`
-            // — which writes through `set_with_context` — and forwarded anyway,
+            // — which writes through `set_async` — and forwarded anyway,
             // because "this wrapper happens not to need it" is how that defect
             // reached production once already.
             fn compare_and_swap(
@@ -1217,76 +1079,8 @@ mod tests {
             }
         }
         impl entity_store::WritePipeline for WatchHeadWrite {
-            fn set_with_context(
-                &self,
-                path: &str,
-                hash: Hash,
-                ctx: entity_store::EmitContext,
-            ) -> entity_store::CascadeResult {
-                self.inner.set_with_context(path, hash, ctx)
-            }
-            fn set_with_context_carrying(
-                &self,
-                path: &str,
-                hash: Hash,
-                ctx: entity_store::EmitContext,
-                carried: &std::collections::HashMap<Hash, entity_entity::Entity>,
-                binds: &std::collections::HashSet<Hash>,
-            ) -> entity_store::CascadeResult {
-                self.inner
-                    .set_with_context_carrying(path, hash, ctx, carried, binds)
-            }
-            fn keep_before_bind(
-                &self,
-                path: &str,
-                hash: Hash,
-                carried: &std::collections::HashMap<Hash, entity_entity::Entity>,
-                binds: &std::collections::HashSet<Hash>,
-            ) -> Vec<entity_store::PreBindRelease> {
-                self.inner.keep_before_bind(path, hash, carried, binds)
-            }
-            fn merge_committed(&self, applied: &[(String, Hash)]) {
-                self.inner.merge_committed(applied)
-            }
-            fn remove_with_context(
-                &self,
-                path: &str,
-                ctx: entity_store::EmitContext,
-            ) -> (Option<Hash>, entity_store::CascadeResult) {
-                self.inner.remove_with_context(path, ctx)
-            }
-            fn compare_and_swap_with_context(
-                &self,
-                path: &str,
-                expected: Hash,
-                new_hash: Hash,
-                ctx: entity_store::EmitContext,
-            ) -> Result<entity_store::CascadeResult, entity_store::CasError> {
-                self.inner
-                    .compare_and_swap_with_context(path, expected, new_hash, ctx)
-            }
-            fn compare_and_remove_with_context(
-                &self,
-                path: &str,
-                expected: Hash,
-                ctx: entity_store::EmitContext,
-            ) -> Result<(Hash, entity_store::CascadeResult), entity_store::CasError> {
-                self.inner
-                    .compare_and_remove_with_context(path, expected, ctx)
-            }
-            fn compare_and_create_with_context(
-                &self,
-                path: &str,
-                new_hash: Hash,
-                ctx: entity_store::EmitContext,
-            ) -> Result<entity_store::CascadeResult, entity_store::CasError> {
-                self.inner
-                    .compare_and_create_with_context(path, new_hash, ctx)
-            }
-            // The awaited writes, which `publish_async` binds through: the
-            // head is sampled on these, and every one is forwarded so the
-            // trait's defaults (the synchronous writes) never run in front
-            // of the inner pipeline.
+            // The writes `publish_async` binds through: the head is sampled
+            // on these, and every one is forwarded to the inner pipeline.
             fn set_async<'a>(
                 &'a self,
                 path: &'a str,
@@ -1883,7 +1677,9 @@ mod tests {
             format!("/{}/{}", peer_id, published.prefix)
         };
 
-        let served = entity_tree::trie::collect_all_bindings(store.as_ref(), root_hash, "");
+        let served = entity_tree::trie::collect_all_bindings_async(store.as_ref(), root_hash)
+            .await
+            .expect("the published trie is whole");
         assert_eq!(served.len(), 3, "all three bindings should be published");
         for (relative_key, value_hash) in &served {
             let reconstructed = format!("{}{}", absolute_prefix, relative_key);

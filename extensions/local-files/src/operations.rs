@@ -627,7 +627,8 @@ pub(crate) async fn handle_watch(h: &LocalFilesHandler, ctx: &HandlerContext) ->
         h.writes(),
         h.local_peer_id.clone(),
         h.stat_cache.clone(),
-    );
+    )
+    .await;
     let watcher = match watcher_result {
         Ok(w) => w,
         Err(e) => {

@@ -81,23 +81,6 @@ fn unread_halt(e: &entity_store::StoreError, path: &str) -> CascadeHalt {
 const CONSUMER: &str = "attestation/index-maintainer";
 
 impl SyncTreeHook for AttestationIndexHook {
-    // step 5 deletes: the synchronous form, for the synchronous write road
-    // (a body that fails to read there is still skipped).
-    #[allow(clippy::disallowed_methods)]
-    fn on_tree_change(
-        &self,
-        event: &TreeChangeEvent,
-        _ctx: &mut ExecutionContext,
-    ) -> Result<(), CascadeHalt> {
-        let Some(new_hash) = event.new_hash else {
-            return Ok(());
-        };
-        if let Some(entity) = self.content_store.get(&new_hash) {
-            self.admit(new_hash, &entity);
-        }
-        Ok(())
-    }
-
     /// The awaited form reads through `load`: a body this peer holds and
     /// cannot read halts the write, where the synchronous form skips it.
     fn on_tree_change_async<'a>(

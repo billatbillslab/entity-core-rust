@@ -289,9 +289,8 @@ mod tests {
         fn put(&self, e: Entity) -> Result<Hash, entity_store::StoreError> {
             self.0.put(e)
         }
-        #[allow(clippy::disallowed_methods)] // the trait's own synchronous form
-        fn get(&self, h: &Hash) -> Option<Entity> {
-            self.0.get(h)
+        fn header(&self, h: &Hash) -> Option<entity_store::Header> {
+            self.0.header(h)
         }
         fn has(&self, h: &Hash) -> bool {
             self.0.has(h)

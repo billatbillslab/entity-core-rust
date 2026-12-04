@@ -12,7 +12,6 @@ use crate::data::{decode_map, field_hash, field_hash_opt, field_string};
 use crate::handler::{error, publish_attestation_result, IdentityHandler};
 use crate::kinds::{Function, Mode};
 use crate::paths::{canonical_cert_path, path_internal_cert, path_public_cert};
-use crate::road::Road;
 use crate::validation::read_function;
 
 impl IdentityHandler {
@@ -160,7 +159,6 @@ impl IdentityHandler {
                 // Persistent failure: emit recovery_signal so the
                 // controller can investigate / re-issue.
                 self.emit_controller_event_on(
-                    Road::Awaited,
                     "recovery_signal",
                     "publish_attestation",
                     &attestation_hash,

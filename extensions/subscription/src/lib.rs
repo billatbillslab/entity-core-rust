@@ -2290,14 +2290,20 @@ mod tests {
         let granter = kp.peer_entity().unwrap();
         // The subscriber is the deliver token's granter (§3.1a in-chain check).
         let author = granter.content_hash;
+        let keeper = entity_store::Unhooked::over(index.clone());
         let keep = |sig: &Entity| {
-            entity_handler::keep_with_identity(
-                sig,
-                &granter,
-                store.as_ref(),
-                index.as_ref(),
-                &retentions,
-            )
+            let sig = sig.clone();
+            let (granter, store, keeper, retentions) = (&granter, &store, &keeper, &retentions);
+            async move {
+                entity_handler::keep_with_identity_async(
+                    &sig,
+                    granter,
+                    store.as_ref(),
+                    keeper.as_ref(),
+                    retentions,
+                )
+                .await
+            }
         };
         let subscribe = |token: &Entity, sig: &Entity| {
             let included: std::collections::HashMap<Hash, Entity> = [
@@ -2327,22 +2333,25 @@ mod tests {
             "subscribe: {:?}",
             ciborium::from_reader::<ciborium::Value, _>(r.result.data.as_slice())
         );
-        assert!(keep(&s1).is_ok(), "the subscription retains its token");
+        assert!(
+            keep(&s1).await.is_ok(),
+            "the subscription retains its token"
+        );
 
         let (t2, s2) = signed_delivery_token(&kp, &granter, author, 2);
         let r = handler.handle(&subscribe(&t2, &s2)).await.unwrap();
         assert_eq!(r.status, STATUS_OK, "renew under a new token");
         assert_eq!(
-            keep(&s1).unwrap_err(),
+            keep(&s1).await.unwrap_err(),
             entity_handler::KeepRefusal::TargetNotHeld,
             "the replaced token's retention outlived the renewal that replaced it"
         );
-        assert!(keep(&s2).is_ok(), "the renewed token is held");
+        assert!(keep(&s2).await.is_ok(), "the renewed token is held");
 
         let r = handler.handle(&subscribe(&t2, &s2)).await.unwrap();
         assert_eq!(r.status, STATUS_OK, "renew under the same token");
         assert!(
-            keep(&s2).is_ok(),
+            keep(&s2).await.is_ok(),
             "a renewal that keeps its token released it"
         );
 
@@ -2369,7 +2378,7 @@ mod tests {
         let r = handler.handle(&un).await.unwrap();
         assert_eq!(r.status, STATUS_OK, "the unsubscribe answers 200");
         assert_eq!(
-            keep(&s2).unwrap_err(),
+            keep(&s2).await.unwrap_err(),
             entity_handler::KeepRefusal::TargetNotHeld,
             "unsubscribe ends the retention"
         );

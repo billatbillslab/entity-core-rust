@@ -10,7 +10,6 @@ use std::sync::RwLock;
 
 use entity_entity::Entity;
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex};
 use entity_types::TypeRegistry;
 
 use crate::walker;
@@ -52,8 +51,6 @@ pub trait QueryIndexStore: Send + Sync {
     fn query_reverse_index(&self, hash: &Hash) -> Vec<RefEntry>;
     /// Query the path link index.
     fn query_path_link_index(&self, path: &str) -> Vec<RefEntry>;
-    /// Rebuild all indexes from a full scan of the tree + content store.
-    fn rebuild(&self, location_index: &dyn LocationIndex, content_store: &dyn ContentStore);
     /// Clear all indexes.
     fn clear(&self);
 }
@@ -242,20 +239,6 @@ impl QueryIndexStore for QueryIndexes {
             .unwrap_or_default()
     }
 
-    // step 5: `rebuild` is a synchronous trait method with no production
-    // caller (a full re-index at construction). It fails OPEN: `get` cannot
-    // tell a failed read from an absent body, so an unreadable body is left
-    // unindexed. A caller that needs it honest reads through `scan_all` + `load`.
-    #[allow(clippy::disallowed_methods)]
-    fn rebuild(&self, location_index: &dyn LocationIndex, content_store: &dyn ContentStore) {
-        self.clear();
-        for entry in location_index.list("") {
-            if let Some(entity) = content_store.get(&entry.hash) {
-                self.add_entries_for_entity(&entry.path, &entity);
-            }
-        }
-    }
-
     fn clear(&self) {
         self.type_index.write().unwrap().clear();
         self.reverse_hash_index.write().unwrap().clear();
@@ -384,33 +367,6 @@ mod tests {
         indexes.add_entries_for_entity("path/x", &e2);
         assert!(indexes.query_type_index("app/user").is_empty());
         assert_eq!(indexes.query_type_index("app/order").len(), 1);
-    }
-
-    #[test]
-    fn test_rebuild() {
-        let content_store = entity_store::MemoryContentStore::new();
-        let location_index = entity_store::MemoryLocationIndex::new();
-
-        let e1 = make_entity(
-            "app/a",
-            entity_ecf::cbor_map! { "x" => entity_ecf::text("1") },
-        );
-        let h1 = content_store.put(e1).unwrap();
-        location_index.set("path/a", h1);
-
-        let e2 = make_entity(
-            "app/b",
-            entity_ecf::cbor_map! { "x" => entity_ecf::text("2") },
-        );
-        let h2 = content_store.put(e2).unwrap();
-        location_index.set("path/b", h2);
-
-        let indexes = QueryIndexes::new();
-        indexes.rebuild(&location_index, &content_store);
-
-        assert_eq!(indexes.query_type_index("app/a").len(), 1);
-        assert_eq!(indexes.query_type_index("app/b").len(), 1);
-        assert_eq!(indexes.query_type_index("*").len(), 2);
     }
 
     #[test]

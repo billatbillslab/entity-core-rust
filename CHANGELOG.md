@@ -13,6 +13,104 @@ release. Published numbers are oracle-pinned and reproducible.
 
 Development lands on `dev`; `master` carries the last release.
 
+### Removed — the synchronous storage reads, pipeline writes and consumer forms (step 5)
+
+**Breaking: yes.** What an implementor or caller of these crates must change:
+- **`entity_store::ContentStore`**: `get` is removed. `load` and `header` are required — every store, wrapper and
+  test double states its own. An in-memory double reads its own map (`MemoryContentStore::get_now`).
+- **`SyncTreeHook`, `PreBindHook`, `PostMergeHook`**: `on_tree_change`, `before_bind` and `after_merge` are
+  removed; `on_tree_change_async`, `before_bind_async` and `after_merge_async` are required. A consumer that reads
+  nothing stored answers `Box::pin(std::future::ready(..))`.
+- **`WritePipeline`**: `set_with_context`, `set_with_context_carrying`, `keep_before_bind`, `merge_committed`,
+  `remove_with_context` and the three `compare_and_*_with_context` forms are removed; the `*_async` forms are
+  required. `LocationIndex::{set, remove, compare_and_*}` stay; on the pipeline each is now the awaited write run
+  once without waiting: a consumer that would wait is not run for that write, and that is logged at `error`.
+- **`entity_tree::TreeHandler::{get, get_by_hash, put, list, handle_listing, has, remove}`** are removed (`load`,
+  `load_by_hash`, `put_async`, `remove_async`, `scan_all`). `entity_tree::trie`: `trie_put`, `trie_put_onto`,
+  `trie_remove`, `trie_remove_onto`, `trie_get`, `load_root_node`, `load_trie_node`, `collect_all_bindings`,
+  `collect_all_bindings_whole`, `collect_node_closure`, `collect_all_hashes`, `collect_reachable_hashes` and
+  `collect_trie_entities_except` are removed; their `_with` and `_async` forms stay. `RootTrackerEngine::{bootstrap,
+  tracked_root}` are removed.
+- **`entity_handler`**: the synchronous signature, revocation-marker and issuance-record helpers are removed
+  (`entity_at_pointer`, `identity_for_peer_id`, `pointer_signed_by_peer_id`, `keep_signature`,
+  `keep_signature_via`, `store_kept`, `keep_with_identity`, `keep_bound_statement`, `keep_ahead`, `keep_ahead_via`,
+  `keep_chain`, `write_revocation_marker`, `earliest_chain_expiry`, `resolve_handler`, `record_issuance`,
+  `drop_issuance_record`, `holds_issuance_record`); their awaited siblings stay. `AttestationStore::lookup` returns
+  a future of `Result`.
+- **`entity_protocol`**: `stored_authority_live` is removed (`stored_authority_live_async`), and
+  `DurableRevocationView` no longer implements `RevocationView` (`is_revoked_async`).
+- **`entity_content`**: `reassemble`, `reassemble_stream`, `verify_content` and `blob_chunk_hashes` are removed
+  (their `_async` forms stay); `SystemContentHandler::with_location_index` is removed (`with_pipeline`).
+- **`entity_peer`**: `Peer::published_root_head`, `remote::{resolve_peer_id_hex, resolve_peer_identity_hash}`,
+  `ingest_envelope_signatures` and the publisher's synchronous forms are removed. `Peer::lookup_attestation` is
+  `async` and returns `Result`. `Peer::publish_root{,_with_prefix,_with_prefix_at}` stay, as their `_async` form run
+  once: one whose read would wait is refused with an error naming the `_async` form.
+- **Extensions**: `entity_query::IndexingLocationIndex` and `QueryIndexStore::rebuild`; `entity_role::{resolve_grants,
+  build_policy_resolver, build_policy_resolver_with, AgentRecognizer, role_assignment_names_party}`;
+  `entity_attestation::{SyncReads, persist_attestation}`, `AttestationIndex::try_load`;
+  `IdentityHandler::recognizes_agent`; `entity_subscription::Engine::{load, try_load}`;
+  `entity_continuation::{collect_expired_markers, retention_from_config}`; `entity_revision::store_conflict`;
+  `entity_registry::ResolutionLog::record`; `entity_local_files::LocalFilesHandler::{add_root, load}` and
+  `Watcher::start`; compute's synchronous `rebuild_index`, `dispatch_entity_native`, `walk_expression_graph`,
+  `walk_tree_lookups`, `audit_subgraph`. `LocalFilesHandler::start_watcher` and
+  `entity_registry::resolver::verify_binding_signature` are `async`. `entity_attestation::StoreReads` gains `list`.
+- **`entity-store`**: the `persist` feature (`JournaledContentStore`, `JournaledLocationIndex`) is removed; it did
+  not build on its own. `is_bound_anywhere` and `is_held` are removed (`_async`). `ColdBodiesStore::cold_misses`,
+  `idb::set_sync_large_get_hook` and `FlushHealth::{sync_large_gets, cold_misses}` remain, inert, until the size
+  line is removed.
+
+**Behaviour, on a store that fails.** Each of these answered a read it could not make as an absence, and now
+refuses (`500 storage_error`):
+- a capability policy entry whose `minted_under` link cannot be read (it was dead and granted nothing, `403`);
+- QUORUM's quorum lookup when the tree listing cannot be read (it was *not a quorum*);
+- IDENTITY's §7.6 item 4 cascade over a link it cannot read (it marked the cap) and an arrival mint over a
+  `peer_config` whose link cannot be read (it was dead);
+- the handshake under ROLE's initial-grant policy when a role definition cannot be read (it fell through to the
+  static connection grants);
+- the identity attestation lookup (it was `NotAttested`);
+- the closure-of-signed-root HTTP scope over a trie node it cannot read (it served a smaller closure);
+- the SDK's owner self-cap revocation check (it was *not revoked*) and the subscribe's delivering-engine identity
+  over a session it cannot read (it fell back to the self-grant shape).
+
+### Changed — the checks that read storage synchronously read it ahead
+
+**Breaking: yes.** New: `entity_store::{read_ahead, ReadAhead}`, which runs a synchronous check over bodies and
+bindings loaded ahead through the reads that wait. A read that fails is an error, never absence.
+`load_for_sync_walk` is its body-only form.
+- `entity_protocol`: `ReadAheadRevocationView`, `DurableRevocationView::is_revoked_async`,
+  `stored_authority_live_async`. `entity_peer`'s `PeerRevocationView::new` takes a `&ReadAhead`;
+  `OwnedRevocationView` is removed.
+- `entity_peer::remote::get_or_connect` and `PeerRelayForwarder::new` take the write pipeline. Four `PeerLink`
+  methods are async (`mint_deliver_token`, `write_released`, `write_retry_exhausted`, `mark_connection_closed`).
+- The attestation, quorum, identity and role contexts (`AttestationCtx`, `QuorumCtx`, `IdentityCtx`,
+  `ResolverContext`) carry `reads: &dyn entity_attestation::StoreReads` instead of a content store.
+  `recognize_identity_cert` takes `reads`. New: `StoreReads`, `SyncReads`, `read_ahead_attestation`,
+  `resolve_grants_awaited`, `ReadingRecognizer`, `recognizes_agent_over`, `lookup_awaited`.
+- Removed: `entity_attestation::AttestationIndex::load`, `entity_role::startup_role_assignment` and
+  `StartupAssignmentResult` (no caller).
+- `entity_compute::EvalContext` has a new public field, `incomplete`. A `ComputeHandler` built without an engine
+  refuses to keep signatures. Handler-ops always writes through a pipeline.
+- `entity_store::MemoryContentStore::get_now`: the in-memory store's own synchronous accessor.
+- The trie's edits are pure over a node reader (`trie_put_with`, `trie_remove_with`, `build_trie_edit`), with
+  awaited forms (`trie_put_onto_async`, `trie_remove_onto_async`, `collect_node_closure_async`,
+  `collect_all_hashes_async`, `collect_trie_entities_except_async`).
+
+**Behaviour.** Each of these read a failed read as absent and now answers `500 storage_error`, or halts:
+- **dispatch:** an issuance record, a revocation marker, a held link, a handler grant's link marker, or a standing
+  capability's signature that cannot be read. These were answered `200`, `403 capability_revoked` or
+  `403 capability_denied`.
+- **handshake:** a policy entry's `minted_under` that cannot be read. The handshake used to be granted.
+- **attestation, quorum, identity, role:** a signature, quorum, anchor or attestation that cannot be read. These
+  were `invalid_signature`, `404`, `400` or `200`. Identity's arrival pass used to **unbind** a statement whose
+  supporting reads failed; it now stays bound.
+- **revision:** `fetch-entities` and `fetch-diff` over a trie node that cannot be read. These used to answer
+  `missing` or a shorter diff.
+- **compute:** `eval` and entity-native dispatch over a body that cannot be read. These used to answer `200` with
+  `not_found`. A dispatch is sent once, with its declared params, however many passes the read-ahead takes. A
+  `store` binds the real value once.
+- **root tracker:** an update over a trie sub-node that is not in memory now waits and advances. It used to fail
+  `500 internal_error`.
+
 ### Changed — the event roads and the dispatch checks read through reads that wait
 
 **Breaking: yes.**

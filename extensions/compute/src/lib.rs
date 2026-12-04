@@ -171,21 +171,28 @@ impl ComputeHandler {
     }
 
     /// The pipeline install and uninstall write through: the engine's — the
-    /// peer's own. `None` for a handler built without an engine, which
-    /// writes through the synchronous index (step 5 removes the choice).
+    /// peer's own. `None` for a handler built without an engine.
     fn pipeline(&self) -> Option<&Arc<dyn entity_store::WritePipeline>> {
         self.engine.as_ref().map(|e| e.pipeline())
+    }
+
+    /// The pipeline a bind or unbind goes through: the engine's, or — for a
+    /// handler built without an engine — an [`entity_store::Unhooked`] over
+    /// this handler's own index (on a peer the dispatcher, whose synchronous
+    /// write runs the consumers: the awaited write polled once).
+    fn writes(&self) -> Arc<dyn entity_store::WritePipeline> {
+        match self.pipeline() {
+            Some(pipeline) => pipeline.clone(),
+            None => Arc::new(entity_store::Unhooked::new(self.location_index.clone())),
+        }
     }
 
     /// Bind `path → hash`. ⛔ Through the pipeline, a bind refused before it
     /// bound is `Some(refusal)` — never an installation answered that is not
     /// there.
     async fn bind(&self, path: &str, hash: entity_hash::Hash, what: &str) -> Option<HandlerResult> {
-        let Some(pipeline) = self.pipeline() else {
-            self.bind_unawaited(path, hash);
-            return None;
-        };
-        let cascade = pipeline
+        let cascade = self
+            .writes()
             .set_async(path, hash, entity_store::ExecutionContext::default())
             .await;
         entity_handler::write_refusal_result(&cascade, what)
@@ -193,59 +200,39 @@ impl ComputeHandler {
 
     /// Unbind `path`; [`Self::bind`]'s rule.
     async fn unbind(&self, path: &str, what: &str) -> Option<HandlerResult> {
-        let Some(pipeline) = self.pipeline() else {
-            self.unbind_unawaited(path);
-            return None;
-        };
-        let (_, cascade) = pipeline
+        let (_, cascade) = self
+            .writes()
             .remove_async(path, entity_store::ExecutionContext::default())
             .await;
         entity_handler::write_refusal_result(&cascade, what)
     }
 
-    // step 5 deletes: the synchronous writes, for a handler built without an
-    // engine (no pipeline). ⚠ A refused bind is not seen there.
-    #[allow(clippy::disallowed_methods)]
-    fn bind_unawaited(&self, path: &str, hash: entity_hash::Hash) {
-        self.location_index.set(path, hash);
-    }
-
-    #[allow(clippy::disallowed_methods)]
-    fn unbind_unawaited(&self, path: &str) {
-        self.location_index.remove(path);
-    }
-
-    /// Keep `chain` under `effect`: through the pipeline's awaited keep when
-    /// there is one.
-    // step 5: calls a synchronous form (K-63).
-    #[allow(clippy::disallowed_methods)]
+    /// Keep `chain` under `effect`, through the pipeline's awaited keep.
+    /// ⛔ **A handler built without an engine has no pipeline, and keeps
+    /// nothing**: refused, never kept through the synchronous index (step 5;
+    /// the peer always wires the engine).
     async fn keep(
         &self,
         chain: &[Entity],
         included: &std::collections::HashMap<entity_hash::Hash, Entity>,
         effect: &str,
     ) -> Result<(), entity_handler::KeepRefusal> {
-        match self.pipeline() {
-            Some(pipeline) => {
-                entity_handler::keep_chain_async(
-                    chain,
-                    included,
-                    effect,
-                    self.content_store.as_ref(),
-                    pipeline.as_ref(),
-                    &self.retentions,
-                )
-                .await
-            }
-            None => entity_handler::keep_chain(
-                chain,
-                included,
-                effect,
-                self.content_store.as_ref(),
-                self.location_index.as_ref(),
-                &self.retentions,
-            ),
-        }
+        let Some(pipeline) = self.pipeline() else {
+            return Err(entity_handler::KeepRefusal::Internal(
+                "compute: no write pipeline is wired (a handler built without an engine keeps \
+                 nothing)"
+                    .into(),
+            ));
+        };
+        entity_handler::keep_chain_async(
+            chain,
+            included,
+            effect,
+            self.content_store.as_ref(),
+            pipeline.as_ref(),
+            &self.retentions,
+        )
+        .await
     }
 
     /// End `generation` without its binding. A read that fails leaves it held
@@ -321,30 +308,60 @@ impl ComputeHandler {
             return Ok(HandlerResult::error(STATUS_BAD_REQUEST, err));
         }
 
-        let mut budget = init_budget(
-            params_data.as_ref(),
-            ctx.matching_grant.as_ref(),
-            ctx.bounds.as_ref(),
-        );
-
-        let dispatch_execute =
-            build_dispatch_execute(ctx, &self.local_peer_id, Arc::clone(&self.content_store));
-
-        // Explicit eval (proposal §6.1): ctx.capability = caller's cap (the eval
-        // authority), ctx.caller_capability = absent (the caller IS the source —
-        // there is no separate external attribution to record).
-        let mut eval_ctx = EvalContext::new(
+        // ⛔ The evaluator is synchronous: it runs under `read_ahead`, so every
+        // body it reads is loaded first and one it could not read is `500
+        // storage_error`, never an absent one evaluated as `not_found`. It
+        // runs once per pass, so each pass starts from the same budget; a pass
+        // that has missed a body makes no effect (`EvalContext::may_effect`),
+        // and a dispatch an earlier pass sent is replayed, never sent again
+        // (`DispatchMemo`).
+        let memo = DispatchMemo::default();
+        let evaluated = entity_store::read_ahead(
             self.content_store.as_ref(),
-            self.location_index.as_ref(),
-            &ctx.included,
-            &self.local_peer_id,
+            &entity_store::MemoryLocationIndex::new(),
+            &std::collections::HashMap::new(),
+            |ra| {
+                let bodies = ra.resolver();
+                let incomplete = || ra.incomplete();
+                let mut budget = init_budget(
+                    params_data.as_ref(),
+                    ctx.matching_grant.as_ref(),
+                    ctx.bounds.as_ref(),
+                );
+                let dispatch_execute = build_dispatch_execute(
+                    ctx,
+                    &self.local_peer_id,
+                    Arc::clone(&self.content_store),
+                    &memo,
+                );
+                // Explicit eval (proposal §6.1): ctx.capability = caller's cap
+                // (the eval authority), ctx.caller_capability = absent (the
+                // caller IS the source — there is no separate external
+                // attribution to record).
+                let mut eval_ctx = EvalContext::new(
+                    self.content_store.as_ref(),
+                    self.location_index.as_ref(),
+                    &ctx.included,
+                    &self.local_peer_id,
+                )
+                .with_capability(ctx.caller_capability.as_ref())
+                .with_subgraph_root(Some(expression_uri.clone()))
+                .with_dispatch_execute(dispatch_execute)
+                .with_bodies(Some(&bodies))
+                .with_incomplete(Some(&incomplete));
+                eval::evaluate(&expression, &Scope::new(), &mut budget, &mut eval_ctx)
+            },
         )
-        .with_capability(ctx.caller_capability.as_ref())
-        .with_subgraph_root(Some(expression_uri.clone()))
-        .with_dispatch_execute(dispatch_execute);
-
-        let scope = Scope::new();
-        let result = eval::evaluate(&expression, &scope, &mut budget, &mut eval_ctx);
+        .await;
+        let result = match evaluated {
+            Ok(result) => result,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "system/compute:eval: a body the expression reads",
+                ))
+            }
+        };
 
         // PROPOSAL-COMPUTE-NAVIGATION-AND-ERROR-SURFACE §3 (F10): an evaluated
         // compute/error is a *value*, not a dispatch failure. Return it at
@@ -1215,40 +1232,8 @@ impl Handler for ComputeHandler {
 ///
 /// Returns `Ok(HandlerResult)` for any outcome representable as a handler response;
 /// `Err(HandlerError)` only for infrastructure failures (entity not loadable, etc.).
-// step 5 deletes: kept for `core/peer`'s entity-native dispatch
-// (`connection.rs`), which is synchronous; `dispatch_entity_native_async` is the
-// waiting form.
-#[allow(clippy::disallowed_methods)]
-pub fn dispatch_entity_native(
-    expression_path: &str,
-    handler_grant: &entity_capability::CapabilityToken,
-    content_store: Arc<dyn ContentStore>,
-    location_index: Arc<dyn LocationIndex>,
-    local_peer_id: &str,
-    ctx: &HandlerContext,
-    output_type: Option<&str>,
-) -> Result<HandlerResult, HandlerError> {
-    let qualified_expr = eval::qualify_path(expression_path, local_peer_id);
-    let expr_hash = match location_index.get(&qualified_expr) {
-        Some(h) => h,
-        None => return Ok(handler_expression_missing(expression_path)),
-    };
-    let Some(expression) = content_store.get(&expr_hash) else {
-        return Ok(handler_expression_not_held(expression_path));
-    };
-    dispatch_entity_native_over(
-        expression,
-        expression_path,
-        handler_grant,
-        content_store,
-        location_index,
-        local_peer_id,
-        ctx,
-        output_type,
-    )
-}
-
-/// [`dispatch_entity_native`] with the expression read through `load`: an
+///
+/// With the expression read through `load`: an
 /// expression this peer holds and cannot READ is `500 storage_error`, never
 /// `404 handler_expression_missing` (K-41).
 pub async fn dispatch_entity_native_async(
@@ -1281,16 +1266,40 @@ pub async fn dispatch_entity_native_async(
             ))
         }
     };
-    dispatch_entity_native_over(
-        expression,
-        expression_path,
-        handler_grant,
-        content_store,
-        location_index,
-        local_peer_id,
-        ctx,
-        output_type,
+    // ⛔ The evaluation reads every body through what `read_ahead` loaded:
+    // one it could not read is `500 storage_error`, never absent. No effect
+    // is made in a pass that has missed a body, and a dispatch is sent once
+    // across the passes (`DispatchMemo`).
+    let memo = DispatchMemo::default();
+    let dispatched = entity_store::read_ahead(
+        content_store.as_ref(),
+        &entity_store::MemoryLocationIndex::new(),
+        &std::collections::HashMap::new(),
+        |ra| {
+            let bodies = ra.resolver();
+            let incomplete = || ra.incomplete();
+            dispatch_entity_native_over(
+                &expression,
+                expression_path,
+                handler_grant,
+                &content_store,
+                &location_index,
+                local_peer_id,
+                ctx,
+                output_type,
+                (&bodies, &incomplete),
+                &memo,
+            )
+        },
     )
+    .await;
+    match dispatched {
+        Ok(result) => result,
+        Err(e) => Ok(entity_handler::store_refusal_result(
+            &e,
+            "entity-native dispatch: a body the expression reads",
+        )),
+    }
 }
 
 fn handler_expression_missing(expression_path: &str) -> HandlerResult {
@@ -1312,19 +1321,24 @@ fn handler_expression_not_held(expression_path: &str) -> HandlerResult {
     HandlerResult::error(STATUS_NOT_FOUND, err)
 }
 
-/// The body of [`dispatch_entity_native`] once the expression is read.
+/// The body of [`dispatch_entity_native`] once the expression is read: under a
+/// read-ahead, every body the evaluation reads through its resolver and no
+/// effect made in a pass it reports incomplete (`None` reads the store
+/// synchronously, once); every dispatch through `memo`.
 #[allow(clippy::too_many_arguments)]
 fn dispatch_entity_native_over(
-    expression: Entity,
+    expression: &Entity,
     expression_path: &str,
     handler_grant: &entity_capability::CapabilityToken,
-    content_store: Arc<dyn ContentStore>,
-    location_index: Arc<dyn LocationIndex>,
+    content_store: &Arc<dyn ContentStore>,
+    location_index: &Arc<dyn LocationIndex>,
     local_peer_id: &str,
     ctx: &HandlerContext,
     output_type: Option<&str>,
+    read_ahead: (eval::BodyResolver<'_>, &dyn Fn() -> bool),
+    memo: &DispatchMemo,
 ) -> Result<HandlerResult, HandlerError> {
-    if !is_compute_expression(&expression) {
+    if !is_compute_expression(expression) {
         let err = make_error_entity(
             "invalid_expression",
             &format!(
@@ -1368,7 +1382,8 @@ fn dispatch_entity_native_over(
     // (its compute constraints, if any) plus request bounds.
     let mut budget = init_budget(None, ctx.matching_grant.as_ref(), ctx.bounds.as_ref());
 
-    let dispatch_execute = build_dispatch_execute(ctx, local_peer_id, Arc::clone(&content_store));
+    let dispatch_execute =
+        build_dispatch_execute(ctx, local_peer_id, Arc::clone(content_store), memo);
 
     // E2: ctx.capability = handler_grant; ctx.caller_capability = caller's cap.
     let mut eval_ctx = EvalContext::new(
@@ -1380,9 +1395,11 @@ fn dispatch_entity_native_over(
     .with_capability(Some(handler_grant))
     .with_caller_capability(ctx.caller_capability.as_ref())
     .with_subgraph_root(Some(expression_path.to_string()))
-    .with_dispatch_execute(dispatch_execute);
+    .with_dispatch_execute(dispatch_execute)
+    .with_bodies(Some(read_ahead.0))
+    .with_incomplete(Some(read_ahead.1));
 
-    let result = eval::evaluate(&expression, &scope, &mut budget, &mut eval_ctx);
+    let result = eval::evaluate(expression, &scope, &mut budget, &mut eval_ctx);
 
     Ok(unwrap_native_dispatch_result(result, output_type))
 }
@@ -1539,6 +1556,42 @@ fn extract_compute_constraints(grant: Option<&entity_capability::GrantEntry>) ->
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// What a dispatch sends: the path, the operation, the resource, the params
+/// and the capability it presents.
+type DispatchKey = (
+    String,
+    String,
+    Option<(Vec<String>, Vec<String>)>,
+    entity_hash::Hash,
+    Option<entity_hash::Hash>,
+);
+
+/// ⛔ **A dispatch an evaluation sends is sent once.** The evaluator is
+/// synchronous, and an awaited caller runs it under [`load_for_sync_walk`],
+/// which runs it again until it reads nothing new. A dispatch is a side
+/// effect, so a pass must not send one an earlier pass sent: each pass numbers
+/// the calls it makes with the same [`DispatchKey`] (the n-th such call), and a
+/// call an earlier pass made is answered with what that pass got back. The
+/// evaluation is deterministic over what it reads, so a pass that read more
+/// makes the same calls, in the same order, up to where the last one stopped.
+#[derive(Default)]
+pub(crate) struct DispatchMemo {
+    answered: std::sync::Mutex<std::collections::HashMap<(DispatchKey, usize), ComputeValue>>,
+}
+
+impl DispatchMemo {
+    fn replay(&self, call: &(DispatchKey, usize)) -> Option<ComputeValue> {
+        let answered = self.answered.lock().unwrap_or_else(|e| e.into_inner());
+        answered.get(call).cloned()
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn record(&self, call: (DispatchKey, usize), answered: ComputeValue) {
+        let mut all = self.answered.lock().unwrap_or_else(|e| e.into_inner());
+        all.insert(call, answered);
+    }
+}
+
 /// Build a dispatch callback from the handler context's execute_fn.
 ///
 /// On native, uses `block_in_place` + `block_on` to bridge async → sync.
@@ -1553,8 +1606,13 @@ fn build_dispatch_execute<'a>(
     ctx: &'a HandlerContext,
     local_peer_id: &'a str,
     content_store: Arc<dyn ContentStore>,
+    memo: &'a DispatchMemo,
 ) -> Option<eval::DispatchExecuteFn<'a>> {
     let exec_fn = ctx.execute_fn.as_ref()?;
+    // This pass's count of the calls made with each key: the n-th call with
+    // the same arguments is the n-th, in every pass.
+    let made: std::cell::RefCell<std::collections::HashMap<DispatchKey, usize>> =
+        Default::default();
     let exec_fn = Arc::clone(exec_fn);
     let default_cap_entity = ctx
         .caller_capability
@@ -1599,6 +1657,24 @@ fn build_dispatch_execute<'a>(
         // resolved compute/apply.resource. When absent, the EXECUTE has no
         // resource field and the dispatch chain falls back to handler+operation
         // coverage only (V7 §5.2 — null resource skips the resource dimension).
+        let call = {
+            let key: DispatchKey = (
+                qualified_path.clone(),
+                operation.to_string(),
+                resource
+                    .as_ref()
+                    .map(|r| (r.targets.clone(), r.exclude.clone())),
+                params.content_hash,
+                dispatch_cap.as_ref().map(|c| c.content_hash),
+            );
+            let mut made = made.borrow_mut();
+            let nth = made.entry(key.clone()).or_insert(0);
+            *nth += 1;
+            (key, *nth)
+        };
+        if let Some(answered) = memo.replay(&call) {
+            return answered;
+        }
         let options = ExecuteOptions {
             resource,
             capability: dispatch_cap,
@@ -1616,7 +1692,7 @@ fn build_dispatch_execute<'a>(
                     options,
                 ))
             });
-            match result {
+            let answered = match result {
                 Ok(handler_result) => {
                     // PROPOSAL-CROSS-IMPL-STANDARDIZATION-CATCHUP §2: when a
                     // dispatched handler returns a `system/envelope` result
@@ -1636,12 +1712,14 @@ fn build_dispatch_execute<'a>(
                 }
                 Err(e) => ComputeError::InvalidExpression(format!("Handler dispatch error: {}", e))
                     .to_value(),
-            }
+            };
+            memo.record(call, answered.clone());
+            answered
         }
 
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (qualified_path, options, params, operation, &exec_fn);
+            let _ = (qualified_path, options, params, operation, &exec_fn, call);
             let _ = &content_store;
             ComputeError::InvalidExpression("Handler dispatch not available in WASM context".into())
                 .to_value()
@@ -1753,6 +1831,20 @@ mod entity_native_tests {
         };
         let e = Entity::new("system/handler/interface", entity_ecf::to_ecf(&data)).unwrap();
         assert_eq!(extract_expression_path(&e), None);
+    }
+
+    /// The engine a handler that keeps owes (step 5: `keep` refuses without
+    /// a pipeline), writing through `pipeline`.
+    fn engine_over(
+        cs: &Arc<dyn ContentStore>,
+        pipeline: Arc<dyn entity_store::WritePipeline>,
+    ) -> Arc<engine::ComputeEngine> {
+        Arc::new(engine::ComputeEngine::new(
+            cs.clone(),
+            pipeline,
+            TEST_PID.to_string(),
+            Hash::compute("test", b"identity"),
+        ))
     }
 
     fn make_handler_context(operation: &str) -> HandlerContext {
@@ -2255,7 +2347,8 @@ mod entity_native_tests {
         let expr_h = cs.put(expr).unwrap();
         li.set(&format!("/{}/app/work/installed", TEST_PID), expr_h);
 
-        let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string());
+        let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string())
+            .with_engine(engine_over(&cs, entity_store::Unhooked::over(li.clone())));
         let resource = entity_capability::ResourceTarget {
             targets: vec!["app/work/installed".to_string()],
             exclude: vec![],
@@ -2624,7 +2717,9 @@ mod entity_native_tests {
         .unwrap();
         let expr_h = cs.put(expr).unwrap();
         li.set(&format!("/{}/app/work/installed", TEST_PID), expr_h);
+        let pipeline = entity_store::Unhooked::over(li.clone());
         let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string())
+            .with_engine(engine_over(&cs, pipeline.clone()))
             .with_retentions(retentions.clone());
 
         let granter_kp = entity_crypto::Keypair::from_seed([0x21; 32]);
@@ -2691,13 +2786,13 @@ mod entity_native_tests {
         assert_eq!(block_on(handler.handle_install(&ctx)).unwrap().status, 200);
 
         let keep = || {
-            entity_handler::keep_with_identity(
+            block_on(entity_handler::keep_with_identity_async(
                 &sig,
                 &granter,
                 cs.as_ref(),
-                li.as_ref(),
+                pipeline.as_ref(),
                 &retentions,
-            )
+            ))
         };
         assert!(keep().is_ok(), "the installed authority's link is held");
 
@@ -2728,6 +2823,7 @@ mod entity_native_tests {
     struct ReleaseFixture {
         cs: Arc<dyn ContentStore>,
         li: Arc<dyn LocationIndex>,
+        pipeline: Arc<dyn entity_store::WritePipeline>,
         retentions: Arc<entity_store::Retentions>,
         handler: ComputeHandler,
         granter_kp: entity_crypto::Keypair,
@@ -2747,6 +2843,7 @@ mod entity_native_tests {
                 cs.clone(),
                 TEST_PID,
             )));
+            let pipeline: Arc<dyn entity_store::WritePipeline> = notifying.clone();
             let li: Arc<dyn LocationIndex> = notifying;
             let expr = Entity::new(
                 "compute/lookup/tree",
@@ -2758,12 +2855,14 @@ mod entity_native_tests {
             let expr_h = cs.put(expr).unwrap();
             li.set(&format!("/{}/app/work/installed", TEST_PID), expr_h);
             let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string())
+                .with_engine(engine_over(&cs, pipeline.clone()))
                 .with_retentions(retentions.clone());
             let granter_kp = entity_crypto::Keypair::from_seed([0x23; 32]);
             let granter = granter_kp.peer_entity().unwrap();
             Self {
                 cs,
                 li,
+                pipeline,
                 retentions,
                 handler,
                 granter_kp,
@@ -2843,13 +2942,13 @@ mod entity_native_tests {
 
         /// `system/signature:keep` of `sig`, as the peer's handler runs it.
         fn keep(&self, sig: &Entity) -> Result<entity_handler::Kept, entity_handler::KeepRefusal> {
-            entity_handler::keep_with_identity(
+            block_on(entity_handler::keep_with_identity_async(
                 sig,
                 &self.granter,
                 self.cs.as_ref(),
-                self.li.as_ref(),
+                self.pipeline.as_ref(),
                 &self.retentions,
-            )
+            ))
         }
     }
 
@@ -3205,8 +3304,9 @@ mod entity_native_tests {
             reactive_trigger: false,
         };
 
+        let memo = DispatchMemo::default();
         let dispatch =
-            build_dispatch_execute(&ctx, TEST_PID, Arc::clone(&cs)).expect("dispatch built");
+            build_dispatch_execute(&ctx, TEST_PID, Arc::clone(&cs), &memo).expect("dispatch built");
         let dummy_params =
             Entity::new("test/params", entity_ecf::to_ecf(&Value::Map(vec![]))).unwrap();
         let _ = dispatch("test/path", "test", None, dummy_params, None);
@@ -3293,8 +3393,9 @@ mod entity_native_tests {
             reactive_trigger: false,
         };
 
+        let memo = DispatchMemo::default();
         let dispatch =
-            build_dispatch_execute(&ctx, TEST_PID, Arc::clone(&cs)).expect("dispatch built");
+            build_dispatch_execute(&ctx, TEST_PID, Arc::clone(&cs), &memo).expect("dispatch built");
         let params = Entity::new("test/params", entity_ecf::to_ecf(&Value::Map(vec![]))).unwrap();
 
         let refused = dispatch("test/path", "test", None, params.clone(), None);
@@ -3321,5 +3422,284 @@ mod entity_native_tests {
             "the control arm: a dispatch that HAS a capability must reach the \
              dispatcher, else the assertion above passes for the wrong reason"
         );
+    }
+
+    // -- Step 5 (d1): the evaluation runs under `read_ahead` --------------------
+
+    fn put_expr(cs: &dyn ContentStore, ty: &str, data: Value) -> Hash {
+        cs.put(Entity::new(ty, entity_ecf::to_ecf(&data)).unwrap())
+            .unwrap()
+    }
+
+    /// `let r = apply(app/target, go, {}) in r`, bound at `at`, with
+    /// `app/target`'s handler and interface in the tree (input type
+    /// `app/go-params`). Answers every hash the evaluation reads from the
+    /// store, so a row can make them cold or unreadable: the apply, the
+    /// handler, the interface and the let's body, in that order.
+    fn dispatching_expression(
+        cs: &dyn ContentStore,
+        li: &dyn LocationIndex,
+        at: &str,
+    ) -> Vec<Hash> {
+        let iface = put_expr(
+            cs,
+            "system/handler/interface",
+            entity_ecf::cbor_map! {
+                "operations" => entity_ecf::cbor_map! {
+                    "go" => entity_ecf::cbor_map! {
+                        "input_type" => entity_ecf::text("app/go-params")
+                    }
+                }
+            },
+        );
+        li.set(&format!("/{TEST_PID}/app/target/interface"), iface);
+        let handler = put_expr(
+            cs,
+            "system/handler",
+            entity_ecf::cbor_map! { "interface" => entity_ecf::text("app/target/interface") },
+        );
+        li.set(&format!("/{TEST_PID}/app/target"), handler);
+        let apply = put_expr(
+            cs,
+            TYPE_APPLY,
+            entity_ecf::cbor_map! {
+                "args" => Value::Map(vec![]),
+                "operation" => entity_ecf::text("go"),
+                "path" => entity_ecf::text("app/target")
+            },
+        );
+        let body = put_expr(
+            cs,
+            TYPE_LOOKUP_SCOPE,
+            entity_ecf::cbor_map! { "name" => entity_ecf::text("r") },
+        );
+        let root = put_expr(
+            cs,
+            TYPE_LET,
+            entity_ecf::cbor_map! {
+                "bindings" => Value::Array(vec![entity_ecf::cbor_map! {
+                    "name" => entity_ecf::text("r"),
+                    "value" => Value::Bytes(apply.to_bytes().to_vec())
+                }]),
+                "body" => Value::Bytes(body.to_bytes().to_vec())
+            },
+        );
+        li.set(&format!("/{TEST_PID}/{at}"), root);
+        vec![apply, handler, iface, body]
+    }
+
+    /// An `execute_fn` that counts what it is sent and answers a typed entity:
+    /// the count and the type of every params entity it received.
+    fn counting_dispatch() -> (
+        entity_handler::ExecuteFn,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&sent);
+        let exec_fn: entity_handler::ExecuteFn = Arc::new(move |_path, _op, params, _opts| {
+            seen.lock().unwrap().push(params.entity_type.clone());
+            Box::pin(async move {
+                Ok(HandlerResult {
+                    status: entity_handler::STATUS_OK,
+                    result: Entity::new(
+                        "app/answer",
+                        entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+                            "n" => entity_ecf::integer(41)
+                        }),
+                    )
+                    .unwrap(),
+                    included: HashMap::new(),
+                })
+            })
+        });
+        (exec_fn, sent)
+    }
+
+    fn eval_ctx_for(at: &str, exec_fn: Option<entity_handler::ExecuteFn>) -> HandlerContext {
+        let mut ctx = make_handler_context("eval");
+        ctx.resource_target = Some(entity_capability::ResourceTarget {
+            targets: vec![at.to_string()],
+            exclude: vec![],
+        });
+        ctx.execute_fn = exec_fn;
+        ctx
+    }
+
+    fn status_and_code(result: &HandlerResult) -> (u32, Option<String>) {
+        (
+            result.status,
+            entity_handler::decode_error_entity(&result.result).and_then(|(c, _)| c),
+        )
+    }
+
+    /// ⛔ Step 5 (d1): **`eval` reads every body through what it loaded, and a
+    /// dispatch is sent once, with the params the whole evaluation computes.**
+    /// The evaluation runs again until it reads nothing new, so a dispatch is
+    /// replayed from the memo in a later pass and none is sent by a pass that
+    /// has already missed a body (here, before the handler's interface was
+    /// loaded its params would be `primitive/map`).
+    #[test]
+    fn eval_sends_each_dispatch_once_across_the_read_ahead() {
+        let cs = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        for h in dispatching_expression(cs.as_ref(), li.as_ref(), "app/work/expr") {
+            cs.make_cold(h);
+        }
+        cs.set_loads_wait_once(true);
+        let handler = ComputeHandler::new(cs.clone(), li, TEST_PID.to_string());
+        let (exec_fn, sent) = counting_dispatch();
+        let ctx = eval_ctx_for("app/work/expr", Some(exec_fn));
+        let result = block_on(handler.handle_eval(&ctx)).expect("handle_eval ok");
+        assert_eq!(result.status, 200, "{:?}", result.result);
+        assert_ne!(result.result.entity_type, TYPE_ERROR, "{:?}", result.result);
+        assert!(cs.waited() > 0, "control: the bodies were read off memory");
+        assert_eq!(
+            *sent.lock().unwrap(),
+            vec!["app/go-params".to_string()],
+            "the dispatch was not sent exactly once, with the declared params"
+        );
+    }
+
+    /// ⛔ Step 5 (d1): entity-native dispatch, the same rule.
+    #[test]
+    fn entity_native_dispatch_sends_each_dispatch_once_across_the_read_ahead() {
+        let cs = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        for h in dispatching_expression(cs.as_ref(), li.as_ref(), "app/echo/expr") {
+            cs.make_cold(h);
+        }
+        cs.set_loads_wait_once(true);
+        let (exec_fn, sent) = counting_dispatch();
+        let mut ctx = make_handler_context("run");
+        ctx.execute_fn = Some(exec_fn);
+        let result = block_on(dispatch_entity_native_async(
+            "app/echo/expr",
+            &wildcard_grant(),
+            cs.clone(),
+            li,
+            TEST_PID,
+            &ctx,
+            None,
+        ))
+        .expect("dispatch ok");
+        assert_eq!(
+            result.result.entity_type, "app/answer",
+            "{:?}",
+            result.result
+        );
+        assert!(cs.waited() > 0, "control: the bodies were read off memory");
+        assert_eq!(
+            *sent.lock().unwrap(),
+            vec!["app/go-params".to_string()],
+            "the dispatch was not sent exactly once, with the declared params"
+        );
+    }
+
+    /// ⛔ Step 5 (d1), K-41: **a body `eval` reads, held and unreadable, is
+    /// `500 storage_error`** — the synchronous read answered it absent, and
+    /// the evaluation answered `200` with a `not_found` error value.
+    #[test]
+    fn eval_answers_storage_error_for_a_body_it_cannot_read() {
+        let cs = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let read = dispatching_expression(cs.as_ref(), li.as_ref(), "app/work/expr");
+        cs.make_unreadable(read[3]);
+        let handler = ComputeHandler::new(cs.clone(), li, TEST_PID.to_string());
+        let (exec_fn, _) = counting_dispatch();
+        let result = block_on(handler.handle_eval(&eval_ctx_for("app/work/expr", Some(exec_fn))))
+            .expect("handle_eval ok");
+        assert_eq!(
+            status_and_code(&result),
+            (500, Some("storage_error".to_string())),
+            "an unreadable body was evaluated as absent"
+        );
+    }
+
+    /// ⛔ Step 5 (d1), K-41: entity-native dispatch, the same rule.
+    #[test]
+    fn entity_native_dispatch_answers_storage_error_for_a_body_it_cannot_read() {
+        let cs = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let read = dispatching_expression(cs.as_ref(), li.as_ref(), "app/echo/expr");
+        cs.make_unreadable(read[3]);
+        let (exec_fn, _) = counting_dispatch();
+        let mut ctx = make_handler_context("run");
+        ctx.execute_fn = Some(exec_fn);
+        let result = block_on(dispatch_entity_native_async(
+            "app/echo/expr",
+            &wildcard_grant(),
+            cs.clone(),
+            li,
+            TEST_PID,
+            &ctx,
+            None,
+        ))
+        .expect("dispatch ok");
+        assert_eq!(
+            status_and_code(&result),
+            (500, Some("storage_error".to_string())),
+            "an unreadable body was evaluated as absent"
+        );
+    }
+
+    /// ⛔ Step 5 (d1): **`store` binds once, the value the whole evaluation
+    /// computes.** A pass that has missed a body evaluated `store`'s value as
+    /// an error (written code-only, §3.5 SA-9) and bound it, then the next
+    /// pass bound the real one: a binding nobody computed, seen by every
+    /// consumer of the path in between.
+    #[test]
+    fn eval_store_binds_once_across_the_read_ahead() {
+        let cs = Arc::new(MemoryContentStore::new());
+        let probe = Arc::new(entity_store::testing::ScopeProbe::new());
+        let li: Arc<dyn LocationIndex> = probe.clone();
+        let lit = |n: i64| {
+            put_expr(
+                cs.as_ref(),
+                TYPE_LITERAL,
+                entity_ecf::cbor_map! { "value" => entity_ecf::integer(n) },
+            )
+        };
+        let (one, two) = (lit(1), lit(2));
+        let sum = put_expr(
+            cs.as_ref(),
+            TYPE_ARITHMETIC,
+            entity_ecf::cbor_map! {
+                "left" => Value::Bytes(one.to_bytes().to_vec()),
+                "op" => entity_ecf::text("add"),
+                "right" => Value::Bytes(two.to_bytes().to_vec())
+            },
+        );
+        let path = put_expr(
+            cs.as_ref(),
+            TYPE_LITERAL,
+            entity_ecf::cbor_map! { "value" => entity_ecf::text("app/out") },
+        );
+        let store = put_expr(
+            cs.as_ref(),
+            TYPE_APPLY,
+            entity_ecf::cbor_map! {
+                "args" => Value::Map(vec![
+                    (Value::Text("path".into()), Value::Bytes(path.to_bytes().to_vec())),
+                    (Value::Text("value".into()), Value::Bytes(sum.to_bytes().to_vec())),
+                ]),
+                "operation" => entity_ecf::text("eval"),
+                "path" => entity_ecf::text(crate::builtins::BUILTIN_STORE)
+            },
+        );
+        li.set(&format!("/{TEST_PID}/app/work/expr"), store);
+        let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string());
+        let result = block_on(handler.handle_eval(&eval_ctx_for("app/work/expr", None)))
+            .expect("handle_eval ok");
+        assert_eq!(result.status, 200, "{:?}", result.result);
+        let out = format!("/{TEST_PID}/app/out");
+        let writes: Vec<_> = probe
+            .writes()
+            .into_iter()
+            .filter(|(p, _)| *p == out)
+            .collect();
+        assert_eq!(writes.len(), 1, "store bound more than once: {writes:?}");
+        let bound = li.get(&out).expect("bound");
+        let entity = block_on(cs.load(&bound)).unwrap().expect("held");
+        assert_eq!(entity.entity_type, "primitive/any", "{entity:?}");
     }
 }

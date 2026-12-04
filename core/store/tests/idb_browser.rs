@@ -2,7 +2,7 @@
 //! The cases live in `idb_cases/`; `idb_worker_browser.rs` runs the same ones
 //! in a dedicated worker.
 
-// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+// Test code reads the index with its synchronous reads, which step 5 keeps.
 #![allow(clippy::disallowed_methods)]
 #![cfg(all(
     target_arch = "wasm32",

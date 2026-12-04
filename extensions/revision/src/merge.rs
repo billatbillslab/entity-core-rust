@@ -602,28 +602,8 @@ fn decode_deletion_resolution_config(data: &[u8]) -> Option<(String, DeletionRes
 // ---------------------------------------------------------------------------
 
 /// Store a conflict entity at `/{pid}/system/revision/{prefix_hash}/conflicts/{path}`.
-// step 5 deletes: the synchronous form (`pub`). ⚠ An unreadable prior
-// conflict reads as none there (the new one does not record `supersedes`),
-// and a refused bind is not seen. [`store_conflict_async`] is the awaited form.
-#[allow(clippy::disallowed_methods)]
-pub fn store_conflict(
-    store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
-    prefix_hash: &str,
-    info: &ConflictInfo,
-    local_version: Hash,
-    remote_version: Hash,
-    local_peer_id: &str,
-) -> Result<Hash, String> {
-    let conflict_path = conflict_path(local_peer_id, prefix_hash, info);
-    let supersedes = location_index.get(&conflict_path);
-    let entity = conflict_entity(info, supersedes, local_version, remote_version)?;
-    let hash = store.put(entity).map_err(|e| e.to_string())?;
-    location_index.set(&conflict_path, hash);
-    Ok(hash)
-}
-
-/// [`store_conflict`] through the awaited read and write. ⛔ `Err` when the
+///
+/// Through the awaited read and write. ⛔ `Err` when the
 /// prior conflict could not be read (never a conflict that forgets the one
 /// it supersedes) or the bind was refused (never a conflict reported stored
 /// that is not there).

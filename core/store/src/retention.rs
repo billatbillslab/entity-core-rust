@@ -318,31 +318,7 @@ impl BoundRetention<'_> {
     /// the bind releases** (E-14): a write the index refused (an invalid path,
     /// the cascade bound) returns no error to a caller of `set`, so calling
     /// `bound()` after it left the generation holding with nothing bound.
-    pub fn settle(self, location_index: &dyn LocationIndex, content_store: &dyn ContentStore) {
-        if self.binds_this(location_index, content_store) {
-            self.bound();
-        } else {
-            self.retentions.release(&self.effect);
-        }
-    }
-
-    // step 5 deletes: `settle` / `abandon` are synchronous `pub` and their
-    // callers are other crates' handlers (identity, compute, handler-ops,
-    // capability); `settle_loaded` / `abandon_loaded` are the waiting forms.
-    #[allow(clippy::disallowed_methods)]
-    fn binds_this(
-        &self,
-        location_index: &dyn LocationIndex,
-        content_store: &dyn ContentStore,
-    ) -> bool {
-        location_index
-            .get(&self.path)
-            .and_then(|h| content_store.get(&h))
-            .and_then(|e| self.retentions.authority_of(&e))
-            .is_some_and(|a| bound_effect(&self.path, &a) == self.effect)
-    }
-
-    /// [`Self::binds_this`] as reads that may wait and fail: `Err` when the
+    /// Whether the path binds this generation's authority, as reads that may wait and fail: `Err` when the
     /// binding or the bound body could not be read, never *does not bind*.
     async fn binds_this_loaded(
         &self,
@@ -361,7 +337,9 @@ impl BoundRetention<'_> {
             .is_some_and(|a| bound_effect(&self.path, &a) == self.effect))
     }
 
-    /// [`Self::settle`] through reads that may wait and fail. ⛔ **A failed
+    /// The binding has committed: this generation is the path's if the path
+    /// binds its authority, and ends otherwise. Through reads that may wait
+    /// and fail. ⛔ **A failed
     /// read ends nothing**: on `Err` this generation stays held and no other
     /// generation at the path is released — a retention left held is storage
     /// kept until the path's own end event, where a release on a failed read
@@ -383,7 +361,10 @@ impl BoundRetention<'_> {
         Ok(())
     }
 
-    /// [`Self::abandon`] through reads that may wait and fail. On `Err` the
+    /// The binding did not happen. This generation ends — unless the path
+    /// already binds this same authority (a re-install that failed after
+    /// extending its own generation leaves it holding what it held). Through
+    /// reads that may wait and fail. On `Err` the
     /// generation stays held, as [`Self::settle_loaded`] says why.
     pub async fn abandon_loaded(
         self,
@@ -404,22 +385,6 @@ impl BoundRetention<'_> {
             self.retentions.release(&self.effect);
         }
         Ok(())
-    }
-
-    /// The binding did not happen. This generation ends — unless the path
-    /// already binds this same authority (a re-install that failed after
-    /// extending its own generation leaves it holding what it held).
-    pub fn abandon(self, location_index: &dyn LocationIndex, content_store: &dyn ContentStore) {
-        if self.binds_this(location_index, content_store) {
-            self.retentions
-                .inner
-                .write()
-                .unwrap()
-                .pending
-                .remove(&self.effect);
-        } else {
-            self.retentions.release(&self.effect);
-        }
     }
 }
 
@@ -479,24 +444,6 @@ impl RetentionEndHook {
 }
 
 impl SyncTreeHook for RetentionEndHook {
-    // step 5 deletes: the synchronous form, for the synchronous write road.
-    // ⚠ Fails OPEN on that road: an unreadable bound body reads as nothing
-    // bound and every generation at the path ends. The awaited form halts.
-    #[allow(clippy::disallowed_methods)]
-    fn on_tree_change(
-        &self,
-        event: &TreeChangeEvent,
-        _ctx: &mut ExecutionContext,
-    ) -> Result<(), CascadeHalt> {
-        // One hash-map probe per write; nothing else on the hot path.
-        if !self.retentions.has_bound_at(&event.path) {
-            return Ok(());
-        }
-        let now = event.new_hash.and_then(|h| self.content_store.get(&h));
-        self.settle(&event.path, now.as_ref());
-        Ok(())
-    }
-
     fn on_tree_change_async<'a>(
         &'a self,
         event: &'a TreeChangeEvent,
@@ -537,23 +484,8 @@ pub fn effect_at(kind: &str, binding_path: &str) -> String {
 ///
 /// A scan: `keep` is the one reader and it is not a hot path. ⚠ The listing
 /// prefix is `""` — every key starts with it — so nothing a store keeps under
-/// an unusual root is skipped.
-// step 5 deletes: a synchronous `pub` helper other crates' sync callers use;
-// `is_bound_anywhere_async` is the waiting form.
-#[allow(clippy::disallowed_methods)]
-pub fn is_bound_anywhere(location_index: &dyn LocationIndex, hash: &Hash) -> bool {
-    location_index.list("").iter().any(|e| e.hash == *hash)
-}
-
-/// C §2 item 3c's *held*: bound at a path, or retained by a declared effect.
-// step 5 deletes: the synchronous form of *held*, over `is_bound_anywhere` (K-63).
-#[allow(clippy::disallowed_methods)]
-pub fn is_held(location_index: &dyn LocationIndex, retentions: &Retentions, hash: &Hash) -> bool {
-    retentions.retains(hash) || is_bound_anywhere(location_index, hash)
-}
-
-/// [`is_bound_anywhere`] through the waiting scan: `Err` when the index could
-/// not be read to the end — **never *unreferenced*** (§6.7.6 items 2, 3).
+/// an unusual root is skipped. `Err` when the index could not be read to the
+/// end — **never *unreferenced*** (§6.7.6 items 2, 3).
 pub async fn is_bound_anywhere_async(
     location_index: &dyn LocationIndex,
     hash: &Hash,
@@ -573,8 +505,8 @@ pub async fn is_bound_anywhere_async(
     }
 }
 
-/// [`is_held`] through the waiting scan: `Err` is *could not say*, never *not
-/// held*. A retention answers without reading.
+/// C §2 item 3c's *held*: bound at a path, or retained by a declared effect,
+/// through the waiting scan: `Err` is *could not say*, never *not held*. A retention answers without reading.
 pub async fn is_held_async(
     location_index: &dyn LocationIndex,
     retentions: &Retentions,
@@ -693,7 +625,7 @@ mod tests {
 
         li.set(p, cs.put(authority("a", "")).unwrap());
         r.settle_bound(p, Some(&authority("a", "")));
-        g.settle(&li, &cs);
+        futures::executor::block_on(g.settle_loaded(&li, &cs)).unwrap();
         assert!(
             r.retains(&h("L")),
             "bound: the authority's reliance holds it"
@@ -714,7 +646,7 @@ mod tests {
         let p = "/12D3KooWExampleExampleExampleExampleExampleExa/x";
         let g = r.begin_bound(p, "a");
         r.retain(g.effect(), h("M"));
-        g.settle(&li, &cs); // nothing was bound at `p`
+        futures::executor::block_on(g.settle_loaded(&li, &cs)).unwrap(); // nothing was bound at `p`
         assert!(!r.retains(&h("M")), "no leak: nothing bound, nothing held");
         assert!(!r.has_bound_at(p));
     }
@@ -841,7 +773,7 @@ mod tests {
         g1.bound();
         let g2 = r.begin_bound(p, "b");
         r.retain(g2.effect(), h("M"));
-        g2.abandon(&li, &cs);
+        futures::executor::block_on(g2.abandon_loaded(&li, &cs)).unwrap();
         assert!(
             r.retains(&h("L")),
             "a failed replacing write leaves the bound authority holding what it held"
@@ -849,7 +781,7 @@ mod tests {
         assert!(!r.retains(&h("M")), "and its own generation ends");
         // A failed re-install of the SAME authority keeps the generation.
         let g3 = r.begin_bound(p, "a");
-        g3.abandon(&li, &cs);
+        futures::executor::block_on(g3.abandon_loaded(&li, &cs)).unwrap();
         assert!(r.retains(&h("L")));
     }
 

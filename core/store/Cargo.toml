@@ -10,10 +10,8 @@ default = []
 # shipped build.
 testing = []
 sqlite = ["dep:rusqlite"]
-persist = ["dep:ciborium"]
 # OPFS-backed ContentStore + LocationIndex for WASM (worker context).
-# Mirrors `persist` structurally: append-only journal + in-memory mirror,
-# replayed on open. Sync I/O via FileSystemSyncAccessHandle.
+# An append-only journal + in-memory mirror, replayed on open. Sync I/O via FileSystemSyncAccessHandle.
 wasm-persist = [
     "dep:ciborium",
     "dep:wasm-bindgen",

@@ -1639,3 +1639,27 @@ something after boot (a CLI bind, the published-root head, a handshake, an HTTP 
 boot (`BuildError("boot binding … refused")`), not what each row tests. **Arm the double after the build**:
 `UnreadableUnder::set_armed(false)`, build, `set_armed(true)`. ⚠ Never weaken the boot rule to keep such a row
 green: a boot over an index it cannot read is exactly what the rule exists to stop.
+
+## A mutation restored with `mv` keeps the old mtime, and cargo then tests the MUTATED build (2026-11-18, step 5 (d1))
+
+`cp f f.orig; <mutate f>; cargo test; mv f.orig f; cargo test`: the restored file carries `f.orig`'s mtime,
+OLDER than the mutated build's, so cargo judges the build fresh and the second run tests the mutated code: a false
+red (or a false green) on the restore. **Restore with `cp f.orig f`, or `touch f` after the `mv`.**
+
+## A deletion takes its doc block with it, and the rationale lived there (2026-11-18, step 5 (d2))
+
+**Symptom:** after deleting a synchronous form, its awaited sibling's doc opens *"[`Self::foo`] through reads that
+wait…"* — a link to nothing — and the load-bearing *why* (revision's head-before-root ordering, the published
+root's signature-before-head ordering, the CAS rationale) is gone from the tree.
+
+**Mechanism.** The step-4 siblings were written as deltas against the synchronous form: their docs said *"X,
+awaited"* and the rule lived on X, sometimes in its **body** comments. Deleting X deleted the rule. **Rule:** before
+deleting a form, move its doc block and any `⛔`/ordering comment in its body onto the sibling that keeps the
+behaviour, and rewrite *"[X] through …"* to stand alone. Grep after: ``rg '\[`(Self::)?<deleted>`\]'``.
+
+## A double's failure arm that ignores its own switch fails rows it was never armed for (2026-11-18, step 5 (d2))
+
+`UnreadableUnder::scan` refused a listing of any **parent** prefix of its unreadable one *regardless of
+`set_armed`*, so a row that disarmed it to build a control read failed its control the moment the code under test
+listed `"/"` (QUORUM's quorum lookup). Fixed in the double: the parent-prefix arm obeys `set_armed`. **Rule:** every
+failure arm of a double reads the same switch; a control arm that fails is a fixture defect until shown otherwise.

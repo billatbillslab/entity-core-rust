@@ -1,11 +1,11 @@
 //! Content verification + reassembly (EXTENSION-CONTENT §3.3 + §3.4).
 //!
-//! `verify_content` checks blob completeness — every chunk present,
+//! `verify_content_async` checks blob completeness — every chunk present,
 //! non-empty, and total size matches the blob's declaration. Each
 //! chunk's entity hash is already verified at receive time per entity
 //! fidelity (V7 §1.8), so this is the post-receipt invariant check.
 //!
-//! `reassemble` concatenates the chunk payloads in blob-declared
+//! `reassemble_async` concatenates the chunk payloads in blob-declared
 //! order. The fast path is `Vec<u8>`; callers streaming to a sink can
 //! wrap this and stop allocating.
 
@@ -58,31 +58,7 @@ async fn load_or(
 /// Verify a blob's chunks are all present, non-empty, and total size
 /// matches the manifest's `total_size`. Returns Ok(()) on success.
 ///
-/// A synchronous read: a held body that cannot be read is `ChunkMissing` here.
-/// An async caller uses [`verify_content_async`].
-// step 5 deletes: kept for the public sync API (no in-tree production caller;
-// `verify_content_async` is the waiting form).
-#[allow(clippy::disallowed_methods)]
-pub fn verify_content(store: &Arc<dyn ContentStore>, blob_hash: &Hash) -> Result<(), VerifyError> {
-    let (declared, chunk_hashes) = decode_blob(store, blob_hash)?;
-    let mut actual: u64 = 0;
-    for ch in &chunk_hashes {
-        let chunk = store.get(ch).ok_or(VerifyError::ChunkMissing(*ch))?;
-        let payload_len = chunk_payload_len(&chunk)
-            .map_err(|e| VerifyError::BadBlob(format!("chunk decode: {}", e)))?;
-        if payload_len == 0 {
-            return Err(VerifyError::EmptyChunk(*ch));
-        }
-        actual = actual.saturating_add(payload_len as u64);
-    }
-    if actual != declared {
-        return Err(VerifyError::SizeMismatch { declared, actual });
-    }
-    Ok(())
-}
-
-/// [`verify_content`] for a caller that can await: the blob entity and each
-/// chunk are read with `ContentStore::load`, and ⛔ a held body that cannot be
+/// The blob entity and each chunk are read with `ContentStore::load`, and ⛔ a held body that cannot be
 /// read is [`VerifyError::Unreadable`], never `ChunkMissing` — an incomplete
 /// upload is fetched again, an unreadable one is `storage_error` (K-41).
 pub async fn verify_content_async(
@@ -108,30 +84,15 @@ pub async fn verify_content_async(
 
 /// Reassemble a blob's content as a contiguous `Vec<u8>` by walking
 /// `chunks` in order and appending each chunk's payload. Errors mirror
-/// `verify_content`.
+/// [`verify_content_async`].
 ///
 /// Public reassembly entry point pinned by SDK-EXTENSION-OPERATIONS §11
 /// (per-impl Reassemble location pinning) — Rust's pin is
 /// this function at `extensions/content/src/lib.rs`. Pure local helper
 /// over a complete closure (no protocol surface; cap discipline is
 /// guarded by [`crate::ensure_closure`]).
-// step 5 deletes: kept for `entity-local-files` (`operations`, `reverse`);
-// `reassemble_async` is the waiting form.
-#[allow(clippy::disallowed_methods)]
-pub fn reassemble(store: &Arc<dyn ContentStore>, blob_hash: &Hash) -> Result<Vec<u8>, VerifyError> {
-    let (total_size, chunk_hashes) = decode_blob(store, blob_hash)?;
-    let mut out: Vec<u8> = Vec::with_capacity(total_size as usize);
-    for ch in &chunk_hashes {
-        let chunk = store.get(ch).ok_or(VerifyError::ChunkMissing(*ch))?;
-        let payload = chunk_payload_bytes(&chunk)
-            .map_err(|e| VerifyError::BadBlob(format!("chunk decode: {}", e)))?;
-        out.extend_from_slice(&payload);
-    }
-    Ok(out)
-}
-
-/// [`reassemble`] for a caller that can await: the blob entity and each chunk
-/// are read with `ContentStore::load`, so what the store keeps on disk is read
+///
+/// The blob entity and each chunk are read with `ContentStore::load`, so what the store keeps on disk is read
 /// rather than reported missing (`DESIGN-2026-11-15-b`).
 ///
 /// ⛔ **The blob entity too** (`B-153` M1): a manifest is ~35 bytes per chunk,
@@ -153,7 +114,7 @@ pub async fn reassemble_async(
     Ok(out)
 }
 
-/// Streaming variant of [`reassemble`] per DOMAIN-LOCAL-FILES v1.3 §5.3
+/// Streaming variant of [`reassemble_async`] per DOMAIN-LOCAL-FILES v1.3 §5.3
 /// L4 SHOULD. Walks the chunk list in order, fetching one chunk at a
 /// time from the store and writing its payload to the caller's sink.
 /// Steady-state memory: one chunk-payload (worst case `max_size`); the
@@ -161,30 +122,8 @@ pub async fn reassemble_async(
 ///
 /// `writer` MUST handle the write durably (e.g., be a temp-file in an
 /// atomic-write sequence) — this function does not buffer for atomicity.
-// step 5 deletes: kept for `entity-local-files` (`operations`, `reverse`);
-// `reassemble_stream_async` is the waiting form.
-#[allow(clippy::disallowed_methods)]
-pub fn reassemble_stream<W: std::io::Write>(
-    store: &Arc<dyn ContentStore>,
-    blob_hash: &Hash,
-    mut writer: W,
-) -> Result<u64, VerifyError> {
-    let (_total_size, chunk_hashes) = decode_blob(store, blob_hash)?;
-    let mut written: u64 = 0;
-    for ch in &chunk_hashes {
-        let chunk = store.get(ch).ok_or(VerifyError::ChunkMissing(*ch))?;
-        let payload = chunk_payload_bytes(&chunk)
-            .map_err(|e| VerifyError::BadBlob(format!("chunk decode: {}", e)))?;
-        writer
-            .write_all(&payload)
-            .map_err(|e| VerifyError::BadBlob(format!("write: {e}")))?;
-        written += payload.len() as u64;
-    }
-    Ok(written)
-}
-
-/// [`reassemble_stream`] for a caller that can await: the blob entity and each
-/// chunk are read with `ContentStore::load`, one chunk at a time, and a held
+///
+/// The blob entity and each chunk are read with `ContentStore::load`, one chunk at a time, and a held
 /// body that cannot be read is [`VerifyError::Unreadable`], never
 /// `ChunkMissing` (K-41).
 pub async fn reassemble_stream_async<W: std::io::Write>(
@@ -210,17 +149,10 @@ pub async fn reassemble_stream_async<W: std::io::Write>(
 /// the content store. Public so downstream handlers (e.g.,
 /// `local/files`) can enumerate a blob's chunks for inline-include
 /// without re-implementing the wire decode.
-pub fn blob_chunk_hashes(
-    store: &Arc<dyn ContentStore>,
-    blob_hash: &Hash,
-) -> Result<(u64, Vec<Hash>), VerifyError> {
-    decode_blob(store, blob_hash)
-}
-
-/// [`blob_chunk_hashes`] for a caller that can await: the blob entity is read
-/// with `ContentStore::load`, so a manifest the store keeps on disk (a large
-/// file's: ~35 bytes per chunk) is read rather than reported `BlobMissing`.
-/// An async caller should use this one.
+///
+/// The blob entity is read with `ContentStore::load`, so a manifest the store
+/// keeps on disk (a large file's: ~35 bytes per chunk) is read rather than
+/// reported `BlobMissing`.
 pub async fn blob_chunk_hashes_async(
     store: &Arc<dyn ContentStore>,
     blob_hash: &Hash,
@@ -248,23 +180,8 @@ pub fn blob_chunk_size(blob_entity: &Entity) -> Result<u64, VerifyError> {
         .ok_or_else(|| VerifyError::BadBlob("missing chunk_size".into()))
 }
 
-/// Decode a blob entity to `(total_size, chunk_hashes_in_order)`. A synchronous
-/// read: a manifest the store keeps on disk is `BlobMissing` here, so an async
-/// caller uses [`decode_blob_async`].
-// step 5 deletes: the read under the sync `verify_content`, `reassemble`,
-// `reassemble_stream` and `blob_chunk_hashes`, kept for `entity-local-files`.
-#[allow(clippy::disallowed_methods)]
-fn decode_blob(
-    store: &Arc<dyn ContentStore>,
-    blob_hash: &Hash,
-) -> Result<(u64, Vec<Hash>), VerifyError> {
-    let blob = store
-        .get(blob_hash)
-        .ok_or(VerifyError::BlobMissing(*blob_hash))?;
-    decode_blob_entity(&blob)
-}
-
-/// [`decode_blob`], reading the blob entity with `load`.
+/// Decode a blob entity to `(total_size, chunk_hashes_in_order)`, reading the
+/// blob entity with `load`.
 async fn decode_blob_async(
     store: &Arc<dyn ContentStore>,
     blob_hash: &Hash,

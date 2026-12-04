@@ -79,7 +79,7 @@ async fn round_trip_survives_reopen() {
     let store2 = IdbStore::open(&name).await.expect("reopen");
     let (cs2, li2) = store2.into_parts();
     for (i, h) in hashes.iter().enumerate() {
-        let got = cs2.get(h).expect("entity replayed");
+        let got = cs2.load(h).await.unwrap().expect("entity replayed");
         assert_eq!(
             got.data,
             entity(&format!("entity-{i}")).data,
@@ -345,17 +345,10 @@ async fn a_large_body_is_held_on_disk_and_loaded() {
         l.data.len() as u64
     );
     assert_eq!(
-        cs.get(&s.content_hash).unwrap().data,
+        cs.load(&s.content_hash).await.unwrap().unwrap().data,
         s.data,
         "small: always resident"
     );
-
-    assert!(
-        cs.get(&l.content_hash).is_none(),
-        "a cold large body is not served sync"
-    );
-    let h = cp.health();
-    assert_eq!((h.sync_large_gets, h.cold_misses), (1, 1));
 
     assert_eq!(
         cs.load(&l.content_hash).await.unwrap().unwrap().data,
@@ -372,16 +365,10 @@ async fn a_large_body_is_held_on_disk_and_loaded() {
         (1, 1),
         "the second load is cached"
     );
-
-    // Served from the cache now, and STILL counted: the gate must not depend
-    // on what the cache happened to hold.
-    assert!(cs.get(&l.content_hash).is_some());
-    let h = cp.health();
-    assert_eq!((h.sync_large_gets, h.cold_misses), (2, 1));
 }
 
-/// Until its write is on disk, a large body is the only copy: `get` answers it
-/// and nothing is counted. After the checkpoint it leaves memory (cache 0).
+/// Until its write is on disk, a large body is the only copy, served from
+/// memory. After the checkpoint it leaves memory (cache 0) and `load` reads it.
 #[wasm_bindgen_test]
 async fn a_queued_large_body_is_served_until_it_is_on_disk() {
     let name = db_name("large-queued");
@@ -391,10 +378,9 @@ async fn a_queued_large_body_is_served_until_it_is_on_disk() {
     let l = large(2);
     cs.put(l.clone()).unwrap();
     assert!(
-        cs.get(&l.content_hash).is_some(),
+        matches!(cs.load(&l.content_hash).await, Ok(Some(_))),
         "queued: the only copy, served"
     );
-    assert_eq!(cp.health().sync_large_gets, 0);
     assert!(cp.health().resident_large_bytes > 0);
     // Pending once: the queued body is the write (it is encoded into the
     // transaction when the batch is written, never held encoded beside it),
@@ -413,8 +399,6 @@ async fn a_queued_large_body_is_served_until_it_is_on_disk() {
         0,
         "on disk: out of memory"
     );
-    assert!(cs.get(&l.content_hash).is_none());
-    assert_eq!(cp.health().sync_large_gets, 1);
     assert_eq!(
         cs.load(&l.content_hash).await.unwrap().unwrap().data,
         l.data
@@ -444,7 +428,10 @@ async fn an_existing_profile_is_indexed_once() {
         "{report:?}"
     );
     let (cs, _li) = store.into_parts();
-    assert_eq!(cs.get(&s.content_hash).unwrap().data, s.data);
+    assert_eq!(
+        cs.load(&s.content_hash).await.unwrap().unwrap().data,
+        s.data
+    );
     assert_eq!(
         cs.load(&l.content_hash).await.unwrap().unwrap().data,
         l.data
@@ -636,12 +623,17 @@ async fn moving_the_line_rebuilds_what_it_moved_over() {
     );
     let cp = store.checkpoint();
     let (cs, _li) = store.into_parts();
+    let reads = cp.health().disk_reads;
     assert_eq!(
-        cs.get(&l.content_hash).unwrap().data,
+        cs.load(&l.content_hash).await.unwrap().unwrap().data,
         l.data,
         "small now: resident"
     );
-    assert_eq!(cp.health().sync_large_gets, 0);
+    assert_eq!(
+        cp.health().disk_reads,
+        reads,
+        "served from memory, not read from disk"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -699,7 +691,10 @@ async fn a_failing_repair_write_at_boot_does_not_fail_the_open() {
             1,
             "the large body stays on disk"
         );
-        assert_eq!(cs.get(&s.content_hash).unwrap().data, s.data);
+        assert_eq!(
+            cs.load(&s.content_hash).await.unwrap().unwrap().data,
+            s.data
+        );
         assert_eq!(
             cs.load(&l.content_hash).await.unwrap().unwrap().data,
             l.data
@@ -774,7 +769,10 @@ async fn a_boot_that_cannot_read_the_headers_keeps_large_bodies_on_disk() {
             cs.load(&l.content_hash).await.unwrap().unwrap().data,
             l.data
         );
-        assert_eq!(cs.get(&s.content_hash).unwrap().data, s.data);
+        assert_eq!(
+            cs.load(&s.content_hash).await.unwrap().unwrap().data,
+            s.data
+        );
         cs.put(after.clone()).unwrap();
         cp.checkpoint().await.expect("the session still saves");
     }
@@ -1075,7 +1073,10 @@ async fn an_old_tab_holding_the_v1_database_steps_aside_for_the_upgrade() {
     let held = testing::hold_v1_connection(&name).await.expect("old tab");
     let store = open_with(&name, 0, LINE).await;
     let (cs, _li) = store.into_parts();
-    assert_eq!(cs.get(&e.content_hash).unwrap().data, e.data);
+    assert_eq!(
+        cs.load(&e.content_hash).await.unwrap().unwrap().data,
+        e.data
+    );
     drop(held);
 }
 
@@ -1105,7 +1106,7 @@ async fn an_inline_copy_that_does_not_rehash_is_never_served() {
     );
     let (cs, _li) = store.into_parts();
     assert_eq!(
-        cs.get(&s.content_hash).unwrap().data,
+        cs.load(&s.content_hash).await.unwrap().unwrap().data,
         s.data,
         "the true bytes"
     );
@@ -1224,7 +1225,7 @@ async fn bytes_that_do_not_rehash_are_quarantined_not_deleted_and_a_put_repairs_
         !cs.has(&s.content_hash),
         "a small body that does not re-hash is not claimed"
     );
-    assert!(cs.get(&s.content_hash).is_none());
+    assert!(!matches!(cs.load(&s.content_hash).await, Ok(Some(_))));
     assert!(
         cs.has(&l.content_hash),
         "a large one is not judged until it is read"
@@ -1253,7 +1254,7 @@ async fn bytes_that_do_not_rehash_are_quarantined_not_deleted_and_a_put_repairs_
     drop((cs, cp));
     let (cs, _li) = open_with(&name, 0, LINE).await.into_parts();
     assert_eq!(
-        cs.get(&s.content_hash).unwrap().data,
+        cs.load(&s.content_hash).await.unwrap().unwrap().data,
         s.data,
         "repaired on disk"
     );

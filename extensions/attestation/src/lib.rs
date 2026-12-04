@@ -13,26 +13,27 @@ pub mod handler;
 pub mod helpers;
 pub mod hook;
 pub mod index;
+pub mod reads;
 pub mod verifiers;
 
 #[cfg(test)]
 mod tests;
 
 pub use data::{hex_segment, AttestationData};
-pub use handler::{
-    persist_attestation, persist_attestation_async, AttestationHandler, PersistFailure,
-};
+pub use handler::{persist_attestation_async, AttestationHandler, PersistFailure};
 pub use helpers::{
     default_find_authorizing, find_attestations_by, find_attestations_targeting,
     find_attestations_with_kind, find_attestations_with_supersedes, find_authorizing_candidates,
     find_authorizing_candidates_with, find_live_head, find_live_head_with, find_revocations_for,
-    is_attestation_live, is_attestation_live_with, signature_by_signer_found,
-    verify_attestation_signature, verify_attestation_signature_as_of, verify_specific_signer,
-    walk_attesting_chain, walk_attesting_chain_default, walk_attesting_chain_excluding,
-    walk_attesting_chain_with, walk_supersedes_chain, AttestationCtx,
+    is_attestation_live, is_attestation_live_with, read_ahead_attestation,
+    signature_by_signer_found, verify_attestation_signature, verify_attestation_signature_as_of,
+    verify_specific_signer, walk_attesting_chain, walk_attesting_chain_default,
+    walk_attesting_chain_excluding, walk_attesting_chain_with, walk_supersedes_chain,
+    AttestationCtx,
 };
 pub use hook::AttestationIndexHook;
 pub use index::AttestationIndex;
+pub use reads::StoreReads;
 pub use verifiers::{
     AttestingClaimsFn, AttestingVerifierRegistry, AttestingVerifyFn, RegisterVerifierError,
 };

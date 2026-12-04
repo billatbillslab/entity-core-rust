@@ -1119,32 +1119,35 @@ pub fn disclosure_violations(config: &ResolverConfigData) -> Vec<String> {
 /// pointer, and verified it under whatever key that signature's own `signer`
 /// named — so a binding signed by anyone at all verified (C §2 item 2a: *"the
 /// key is the expected signer's … never a key a signature entity names"*).
-pub fn verify_binding_signature(
+///
+/// ⛔ **`Err` when the issuer's pointer, its entity or the hinted identity
+/// could not be READ** (step 5 (d2)) — never *unsigned*.
+pub async fn verify_binding_signature(
     binding: &BindingData,
     binding_hash: &Hash,
     issuer_peer_id: &str,
     content_store: &Arc<dyn ContentStore>,
     location_index: &Arc<dyn LocationIndex>,
     included: &HashMap<Hash, Entity>,
-) -> bool {
+) -> Result<bool, entity_store::StoreError> {
     match binding.kind.as_str() {
-        KIND_LOCAL_NAME => true,
-        KIND_SELF_CERTIFYING => {
-            binding.name == binding.target_peer_id
-                && entity_crypto::PeerId::from(binding.target_peer_id.clone())
-                    .decode()
-                    .is_ok()
-        }
+        KIND_LOCAL_NAME => Ok(true),
+        KIND_SELF_CERTIFYING => Ok(binding.name == binding.target_peer_id
+            && entity_crypto::PeerId::from(binding.target_peer_id.clone())
+                .decode()
+                .is_ok()),
         _ => {
-            if entity_handler::pointer_signed_by_peer_id(
+            if entity_handler::load_pointer_signed_by_peer_id(
                 location_index.as_ref(),
                 content_store.as_ref(),
                 issuer_peer_id,
                 binding_hash,
-            ) {
-                return true;
+            )
+            .await?
+            {
+                return Ok(true);
             }
-            included.values().any(|e| {
+            Ok(included.values().any(|e| {
                 let Ok(identity) = entity_types::PeerData::from_entity(e) else {
                     return false;
                 };
@@ -1155,7 +1158,7 @@ pub fn verify_binding_signature(
                         &e.content_hash,
                         &identity,
                     )
-            })
+            }))
         }
     }
 }

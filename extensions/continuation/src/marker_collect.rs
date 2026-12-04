@@ -24,9 +24,6 @@
 //! rather than removed, a failed removal is dropped, and collection can never
 //! affect a chain — it removes observations, never behavior.
 
-use std::sync::Arc;
-
-use entity_hash::Hash;
 use entity_store::{ContentStore, ExecutionContext, LocationIndex, StoreError, WritePipeline};
 
 /// The config entity an operator sets the retention window on (v1.23 §3.4 A.1),
@@ -77,37 +74,8 @@ pub fn marker_root(local_peer_id: &str) -> String {
 /// content-addressed and may be referenced from anywhere — a reaper that
 /// followed a path removal with a store delete would be a data-loss bug wearing
 /// a GC costume. The tree is the index this obligation is about.
-// step 5 deletes: the synchronous sweep, for `core/peer`'s synchronous
-// dispatcher collector. A marker that cannot be read is kept, never removed:
-// the reaper removes only what it identified. [`collect_expired_markers_async`]
-// is the awaited form.
-#[allow(clippy::disallowed_methods)]
-pub fn collect_expired_markers(
-    content_store: &Arc<dyn ContentStore>,
-    location_index: &Arc<dyn LocationIndex>,
-    local_peer_id: &str,
-    retention_ms: u64,
-    now_ms: u64,
-) -> usize {
-    let Some(cutoff) = cutoff(retention_ms, now_ms) else {
-        return 0;
-    };
-    let mut collected = 0;
-    for entry in location_index.list(&marker_root(local_peer_id)) {
-        let Some(entity) = content_store.get(&entry.hash) else {
-            continue;
-        };
-        if !expired(&entity, cutoff) {
-            continue;
-        }
-        if location_index.remove(&entry.path).is_some() {
-            collected += 1;
-        }
-    }
-    collected
-}
-
-/// [`collect_expired_markers`] through the reads and the unbind that wait.
+///
+/// Through the reads and the unbind that wait.
 ///
 /// ⛔ **A reaper removes only what it identified, and only while it is still
 /// what it identified**: a marker whose body could not be read is KEPT (a
@@ -196,23 +164,8 @@ fn expired(entity: &entity_entity::Entity, cutoff: u64) -> bool {
 /// `Some(0)` is meaningful and distinct from `None`: it is the operator
 /// explicitly choosing [`RETAIN_MARKERS_FOREVER`], which is why this returns an
 /// `Option` rather than folding "absent" and "zero" together.
-// step 5 deletes: the synchronous read, for `core/peer`'s synchronous
-// dispatcher collector. ⚠ FAILS OPEN: a config that cannot be read yields the
-// working default there, so an operator's `0` (keep forever) read as unreadable
-// collects at 24 h. [`retention_from_config_async`] refuses instead.
-#[allow(clippy::disallowed_methods)]
-pub fn retention_from_config(
-    content_store: &Arc<dyn ContentStore>,
-    location_index: &Arc<dyn LocationIndex>,
-    local_peer_id: &str,
-) -> Option<u64> {
-    let path = format!("/{}/{}", local_peer_id, MARKER_RETENTION_CONFIG_PATH);
-    let hash: Hash = location_index.get(&path)?;
-    let entity = content_store.get(&hash)?;
-    decode_retention_ms(&entity.data)
-}
-
-/// [`retention_from_config`] through the reads that wait and fail.
+///
+/// Through the reads that wait and fail.
 ///
 /// ⛔ **`Err` when the config is bound and could not be read** — never the
 /// default window: the operator's knob includes `0`, *keep forever*, and a

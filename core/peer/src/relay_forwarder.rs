@@ -34,7 +34,7 @@ use entity_ecf::Value;
 use entity_entity::Entity;
 use entity_relay::data::ForwardRequest;
 use entity_relay::forwarder::{ForwardCtx, ForwardOutcome, RelayForwarder};
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::ContentStore;
 use entity_wire::decode_envelope;
 
 use crate::remote::{get_or_connect, send_execute, RemoteState};
@@ -50,7 +50,9 @@ pub struct PeerRelayForwarder {
     pool: RemoteState,
     keypair: IdentityKeypair,
     content_store: Arc<dyn ContentStore>,
-    location_index: Arc<dyn LocationIndex>,
+    /// The peer's write pipeline (its location index): the dial's writes —
+    /// the held grant's kept signature — go through it (step 5).
+    location_index: Arc<dyn entity_store::WritePipeline>,
     connector: Arc<dyn Connector>,
     local_peer_id: String,
     home_format: u8,
@@ -72,7 +74,7 @@ impl PeerRelayForwarder {
     pub fn new(
         keypair: IdentityKeypair,
         content_store: Arc<dyn ContentStore>,
-        location_index: Arc<dyn LocationIndex>,
+        location_index: Arc<dyn entity_store::WritePipeline>,
         connector: Arc<dyn Connector>,
         local_peer_id: String,
         home_format: u8,
@@ -457,7 +459,7 @@ mod tests {
     // Rows build fixtures with the synchronous writes until step 5 deletes them
     #![allow(clippy::disallowed_methods)]
     use super::*;
-    use entity_store::{MemoryContentStore, MemoryLocationIndex};
+    use entity_store::{LocationIndex, MemoryContentStore, MemoryLocationIndex};
 
     /// Poll a future once: every store these rows build answers without waiting.
     fn now<F: std::future::Future>(f: F) -> F::Output {
@@ -720,7 +722,7 @@ mod tests {
         let forwarder = PeerRelayForwarder::new(
             relay_kp.clone_identity(),
             cs.clone(),
-            li.clone(),
+            entity_store::Unhooked::over(li.clone()),
             Arc::new(MemoryConnector::new(registry.clone())),
             local_pid.clone(),
             entity_hash::HASH_ALGORITHM_SHA256,
@@ -836,7 +838,7 @@ mod tests {
         let forwarder = PeerRelayForwarder::new(
             relay_kp.clone_identity(),
             Arc::new(MemoryContentStore::new()),
-            Arc::new(MemoryLocationIndex::new()),
+            entity_store::Unhooked::over(Arc::new(MemoryLocationIndex::new())),
             Arc::new(MemoryConnector::new(registry)),
             local_pid,
             entity_hash::HASH_ALGORITHM_SHA256,

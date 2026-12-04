@@ -382,3 +382,15 @@ road by polling it once with a no-op waker (`road.rs::on_the_sync_road`); a futu
 error (fail closed), never blocked on. It is sound only while every read on that road is ready at first poll. Step 5
 deletes it with the synchronous road.
 
+
+## ⛔ An awaited write polled once drops everything BEFORE its first side effect, too (2026-11-18, step 5 (d2))
+
+**Symptom:** a synchronous wrapper that polls an `async` write once (`polled_once`) logs *"the write is applied, the
+consumers after the wait did no work"* — and the binding is not there. `NotifyingLocationIndex::set` polled
+`set_async_impl`, whose **first** await is the previous-binding `lookup`; a lookup that waited dropped the future
+before `inner.set` ran. Latent (every production `lookup` is `index_ready` today), live the day a medium's is not.
+
+**Rule:** a once-polled form polls each await that precedes the side effect **on its own**, then runs a body whose
+side effect lands before its first await (`bind_after_lookup`). Its log text says what the code guarantees, and a
+row drives an index whose pre-effect read waits. Gate: `the_write_path_waits.rs`'s
+`a_synchronous_set_whose_lookup_would_wait_still_binds` (red under the one-future form).

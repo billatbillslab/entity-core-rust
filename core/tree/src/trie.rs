@@ -211,18 +211,132 @@ fn position(map: u32, p: u32) -> (bool, usize) {
     (bit_set, idx)
 }
 
+// ---------------------------------------------------------------------------
+// The node reader, and an edit that touches no store
+// ---------------------------------------------------------------------------
+
+/// What a synchronous trie walk reads a node's entity through: `None` when it
+/// is not there (or, under [`entity_store::load_for_sync_walk`], not loaded
+/// yet). A walk run from an awaited caller reads through what that caller
+/// loaded, so a node it could not read refuses there, never here.
+pub type NodeReader<'r> = &'r dyn Fn(&Hash) -> Option<Entity>;
+
+/// A trie edit computed without touching a store (step 5): the root it makes
+/// and every node it made that the root reaches, which the caller stores.
+/// A node the edit read and left unchanged is not among them.
+#[derive(Debug, Clone)]
+pub struct TrieEdit {
+    /// The new root node's hash.
+    pub root: Hash,
+    /// The nodes to store, each a `system/tree/snapshot/node` entity.
+    pub nodes: Vec<Entity>,
+}
+
+impl TrieEdit {
+    /// Store [`Self::nodes`] and answer [`Self::root`].
+    pub fn store(self, store: &dyn ContentStore) -> Result<Hash, entity_store::StoreError> {
+        for node in self.nodes {
+            store.put(node)?;
+        }
+        Ok(self.root)
+    }
+}
+
+/// Why an awaited trie edit refused.
+#[derive(Debug)]
+pub enum TrieEditError {
+    /// A node the store could not read, or a node it could not keep:
+    /// the store's own refusal.
+    Storage(entity_store::StoreError),
+    /// The edit itself failed: a sub-node not held or not a node (the trie is
+    /// incomplete), or a node that does not encode.
+    Failed(String),
+}
+
+impl std::fmt::Display for TrieEditError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Storage(e) => write!(f, "a trie node could not be read or stored: {e}"),
+            Self::Failed(m) => f.write_str(m),
+        }
+    }
+}
+
+/// The nodes an edit reads (through its reader, after what it made) and makes
+/// (kept here, never stored mid-edit: the edit is a pure function of what it
+/// reads, so [`entity_store::load_for_sync_walk`] may run it again).
+struct Nodes<'r> {
+    read: NodeReader<'r>,
+    made: std::cell::RefCell<std::collections::HashMap<Hash, Entity>>,
+}
+
+impl<'r> Nodes<'r> {
+    fn new(read: NodeReader<'r>) -> Self {
+        Self {
+            read,
+            made: Default::default(),
+        }
+    }
+
+    /// The sub-node at `hash`: one this edit made, else one the reader has.
+    /// ⛔ Neither is `Err`, never an empty node: built over as empty, the edit
+    /// would drop the branch.
+    fn node(&self, hash: &Hash) -> Result<SnapshotNodeData, String> {
+        let made = self.made.borrow().get(hash).cloned();
+        made.or_else(|| (self.read)(hash))
+            .and_then(|e| SnapshotNodeData::from_cbor(&e.data))
+            .ok_or_else(|| format!("missing sub-node {hash}"))
+    }
+
+    fn make(&self, node: &SnapshotNodeData) -> Result<Hash, String> {
+        let entity =
+            Entity::new(TYPE_TREE_SNAPSHOT_NODE, node.to_ecf_bytes()).map_err(|e| e.to_string())?;
+        let hash = entity.content_hash;
+        self.made.borrow_mut().insert(hash, entity);
+        Ok(hash)
+    }
+
+    /// The edit rooted at `root`: the nodes made that it reaches.
+    fn finish(self, root: &SnapshotNodeData) -> Result<TrieEdit, String> {
+        let root_hash = self.make(root)?;
+        let made = self.made.into_inner();
+        let mut nodes = Vec::new();
+        let mut pending = vec![root_hash];
+        let mut seen = HashSet::new();
+        while let Some(h) = pending.pop() {
+            if !seen.insert(h) {
+                continue;
+            }
+            let Some(entity) = made.get(&h) else {
+                continue; // read, not made: already stored
+            };
+            if let Some(node) = SnapshotNodeData::from_cbor(&entity.data) {
+                for entry in &node.data {
+                    if let Entry::Link(sub) = entry {
+                        pending.push(*sub);
+                    }
+                }
+            }
+            nodes.push(entity.clone());
+        }
+        Ok(TrieEdit {
+            root: root_hash,
+            nodes,
+        })
+    }
+}
+
 /// Count the total number of (key, value_hash) bindings reachable from this
 /// node (sum over inline buckets + recursive load of linked sub-nodes).
 /// Used during the remove path to enforce the canonical-form invariant.
-fn count_entries(store: &dyn ContentStore, node: &SnapshotNodeData) -> Result<usize, String> {
+fn count_entries(nodes: &Nodes<'_>, node: &SnapshotNodeData) -> Result<usize, String> {
     let mut total = 0usize;
     for entry in &node.data {
         match entry {
             Entry::Bucket(b) => total += b.len(),
             Entry::Link(h) => {
-                let sub =
-                    load_trie_node(store, *h).ok_or_else(|| "missing sub-node".to_string())?;
-                total += count_entries(store, &sub)?;
+                let sub = nodes.node(h)?;
+                total += count_entries(nodes, &sub)?;
             }
         }
     }
@@ -232,16 +346,16 @@ fn count_entries(store: &dyn ContentStore, node: &SnapshotNodeData) -> Result<us
 /// Flatten all bindings reachable from this node into a list of tuples.
 /// Used for collapse-and-inline on the remove path.
 fn flatten_entries(
-    store: &dyn ContentStore,
+    nodes: &Nodes<'_>,
     node: &SnapshotNodeData,
 ) -> Result<Vec<(String, Hash)>, String> {
     let mut out = Vec::new();
-    flatten_entries_into(store, node, &mut out)?;
+    flatten_entries_into(nodes, node, &mut out)?;
     Ok(out)
 }
 
 fn flatten_entries_into(
-    store: &dyn ContentStore,
+    nodes: &Nodes<'_>,
     node: &SnapshotNodeData,
     out: &mut Vec<(String, Hash)>,
 ) -> Result<(), String> {
@@ -249,84 +363,68 @@ fn flatten_entries_into(
         match entry {
             Entry::Bucket(b) => out.extend(b.iter().cloned()),
             Entry::Link(h) => {
-                let sub =
-                    load_trie_node(store, *h).ok_or_else(|| "missing sub-node".to_string())?;
-                flatten_entries_into(store, &sub, out)?;
+                let sub = nodes.node(h)?;
+                flatten_entries_into(nodes, &sub, out)?;
             }
         }
     }
     Ok(())
 }
 
+/// [`build_trie`] without the store: it reads nothing (every sub-node it
+/// descends into is one it made), and answers the nodes to store.
+pub fn build_trie_edit(bindings: &BTreeMap<String, Hash>) -> Result<TrieEdit, String> {
+    let none = |_: &Hash| None;
+    let nodes = Nodes::new(&none);
+    let mut root = SnapshotNodeData::empty();
+    for (k, v) in bindings {
+        let hb = key_hash(k);
+        root = put_at_node(&nodes, &root, &hb, 0, k, *v)?;
+    }
+    nodes.finish(&root)
+}
+
 /// Build a HAMT from a sorted set of bindings.
 ///
 /// Returns the root node hash. Stores all trie nodes in the content store.
 /// Per EXTENSION-TREE v4.0 §3.3: equivalent to incremental insertion via
-/// `trie_put` from the empty root.
+/// `trie_put` from the empty root. Reads nothing ([`build_trie_edit`]).
 pub fn build_trie(
     store: &dyn ContentStore,
     bindings: &BTreeMap<String, Hash>,
 ) -> Result<Hash, String> {
-    let mut root = SnapshotNodeData::empty();
-    for (k, v) in bindings {
-        let hb = key_hash(k);
-        root = put_at_node(store, &root, &hb, 0, k, *v)?;
-    }
-    store_trie_node(store, &root)
+    build_trie_edit(bindings)?
+        .store(store)
+        .map_err(|e| e.to_string())
 }
 
-/// Incrementally update a HAMT: bind `relative_key` to `value_hash`.
-/// Returns the new root hash.
-pub fn trie_put(
-    store: &dyn ContentStore,
-    root_hash: Option<Hash>,
+/// Bind `relative_key` to `value_hash` in the trie whose root node is `root`,
+/// reading sub-nodes through `read` and storing nothing (see [`TrieEdit`]).
+/// A sub-node `read` does not answer is `Err`, never empty.
+pub fn trie_put_with(
+    read: NodeReader<'_>,
+    root: &SnapshotNodeData,
     relative_key: &str,
     value_hash: Hash,
-) -> Result<Hash, String> {
-    trie_put_onto(
-        store,
-        load_or_empty(store, root_hash),
-        relative_key,
-        value_hash,
-    )
-}
-
-/// [`trie_put`] onto a root node the caller has already read — so the root,
-/// the one node whose absence reads as *the empty trie*, can be read through a
-/// read that waits and fails ([`load_trie_node_async`]). A sub-node this walk
-/// cannot read is `Err`, never empty.
-pub fn trie_put_onto(
-    store: &dyn ContentStore,
-    root: SnapshotNodeData,
-    relative_key: &str,
-    value_hash: Hash,
-) -> Result<Hash, String> {
+) -> Result<TrieEdit, String> {
+    let nodes = Nodes::new(read);
     let hb = key_hash(relative_key);
-    let new_root = put_at_node(store, &root, &hb, 0, relative_key, value_hash)?;
-    store_trie_node(store, &new_root)
+    let new_root = put_at_node(&nodes, root, &hb, 0, relative_key, value_hash)?;
+    nodes.finish(&new_root)
 }
 
-/// Incrementally update a HAMT: remove the binding at `relative_key`.
-/// Returns the new root hash. If the key was absent the root is unchanged.
-pub fn trie_remove(
-    store: &dyn ContentStore,
-    root_hash: Option<Hash>,
+/// Remove the binding at `relative_key` from the trie whose root node is
+/// `root` ([`trie_put_with`]'s rule). A key not bound leaves the root as it is.
+pub fn trie_remove_with(
+    read: NodeReader<'_>,
+    root: &SnapshotNodeData,
     relative_key: &str,
-) -> Result<Hash, String> {
-    trie_remove_onto(store, load_or_empty(store, root_hash), relative_key)
-}
-
-/// [`trie_remove`] from a root node the caller has already read (see
-/// [`trie_put_onto`]).
-pub fn trie_remove_onto(
-    store: &dyn ContentStore,
-    root: SnapshotNodeData,
-    relative_key: &str,
-) -> Result<Hash, String> {
+) -> Result<TrieEdit, String> {
+    let nodes = Nodes::new(read);
     let hb = key_hash(relative_key);
-    match remove_at_node(store, &root, &hb, 0, relative_key, /*is_root=*/ true)? {
-        RemoveOutcome::Unchanged => store_trie_node(store, &root),
-        RemoveOutcome::Modified(new_root) => store_trie_node(store, &new_root),
+    match remove_at_node(&nodes, root, &hb, 0, relative_key, /*is_root=*/ true)? {
+        RemoveOutcome::Unchanged => nodes.finish(root),
+        RemoveOutcome::Modified(new_root) => nodes.finish(&new_root),
         RemoveOutcome::Inline(_) => {
             // Root is exempt from the canonical-form lower bound; inline at
             // root level is impossible since we pass is_root=true.
@@ -335,8 +433,43 @@ pub fn trie_remove_onto(
     }
 }
 
+/// [`trie_put_with`] over `store`, from an awaited caller: every sub-node the
+/// edit descends into is read through [`ContentStore::load`] (it waits for a
+/// node not in memory), then the nodes it made are stored. ⛔ **A node that
+/// could not be read is [`TrieEditError::Storage`]**, never a missing branch.
+pub async fn trie_put_onto_async(
+    store: &dyn ContentStore,
+    root: &SnapshotNodeData,
+    relative_key: &str,
+    value_hash: Hash,
+) -> Result<Hash, TrieEditError> {
+    let edit = entity_store::load_for_sync_walk(store, &Default::default(), |read| {
+        trie_put_with(read, root, relative_key, value_hash)
+    })
+    .await
+    .map_err(TrieEditError::Storage)?
+    .map_err(TrieEditError::Failed)?;
+    edit.store(store).map_err(TrieEditError::Storage)
+}
+
+/// [`trie_remove_with`] over `store`, from an awaited caller
+/// ([`trie_put_onto_async`]'s rule).
+pub async fn trie_remove_onto_async(
+    store: &dyn ContentStore,
+    root: &SnapshotNodeData,
+    relative_key: &str,
+) -> Result<Hash, TrieEditError> {
+    let edit = entity_store::load_for_sync_walk(store, &Default::default(), |read| {
+        trie_remove_with(read, root, relative_key)
+    })
+    .await
+    .map_err(TrieEditError::Storage)?
+    .map_err(TrieEditError::Failed)?;
+    edit.store(store).map_err(TrieEditError::Storage)
+}
+
 /// One step of a HAMT lookup at a given node + level. Pure (no I/O), so both
-/// the sync [`trie_get`] and an async remote walker (the http-poll outbound
+/// the synchronous [`trie_get_with`] and an async remote walker (the http-poll outbound
 /// connector) can drive the descent off the same primitive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrieStep {
@@ -372,47 +505,35 @@ pub fn trie_step(node: &SnapshotNodeData, relative_key: &str, level: usize) -> T
 }
 
 /// Resolve `relative_key` to its bound value hash by walking the HAMT from
-/// `root_hash`. The read complement to [`trie_put`] / [`trie_remove`].
+/// `root_hash`, reading each node through `read`. The read complement to
+/// [`trie_put_with`] / [`trie_remove_with`].
 ///
-/// Every node is fetched from `store` by hash, so when `store` is a
-/// hash-verifying remote fetcher (e.g. the http-poll outbound connector's
-/// CONTENT_GET client), this walk binds the resolved path to the signed root
-/// cryptographically — a host cannot inject a `path → hash` binding the
-/// publisher never committed to (PROPOSAL-PEER-MANIFEST §1.1 threat model).
-/// Returns `None` if the key is absent or any node along the path is missing.
-pub fn trie_get(store: &dyn ContentStore, root_hash: Hash, relative_key: &str) -> Option<Hash> {
-    let mut node = load_trie_node(store, root_hash)?;
+/// Every node is fetched by hash, so when `read` is a hash-verifying remote
+/// fetcher (e.g. the http-poll outbound connector's CONTENT_GET client), this
+/// walk binds the resolved path to the signed root cryptographically — a host
+/// cannot inject a `path → hash` binding the publisher never committed to
+/// (PROPOSAL-PEER-MANIFEST §1.1 threat model). Returns `None` if the key is
+/// absent or any node along the path is missing.
+pub fn trie_get_with(read: NodeReader<'_>, root_hash: Hash, relative_key: &str) -> Option<Hash> {
+    let mut node = load_trie_node_with(read, root_hash)?;
     let mut level = 0usize;
     loop {
         match trie_step(&node, relative_key, level) {
             TrieStep::Found(h) => return Some(h),
             TrieStep::Absent => return None,
             TrieStep::Descend(sub) => {
-                node = load_trie_node(store, sub)?;
+                node = load_trie_node_with(read, sub)?;
                 level += 1;
             }
         }
     }
 }
 
-/// The root node a put or remove starts from: no root, or a root `get` does
-/// not answer, is the empty trie ([`load_root_node_async`] is the form that
-/// tells a failed read from an absent node).
-pub fn load_root_node(store: &dyn ContentStore, root_hash: Option<Hash>) -> SnapshotNodeData {
-    load_or_empty(store, root_hash)
-}
-
-fn load_or_empty(store: &dyn ContentStore, root_hash: Option<Hash>) -> SnapshotNodeData {
-    match root_hash.and_then(|h| load_trie_node(store, h)) {
-        Some(n) => n,
-        None => SnapshotNodeData::empty(),
-    }
-}
-
 /// Recursive HAMT put. Returns the modified node (not the hash); the caller
-/// stores it. Sub-nodes created during overflow are stored eagerly.
+/// makes it. Sub-nodes created during overflow are made eagerly (kept in
+/// `nodes`; the edit's caller stores them once it is done).
 fn put_at_node(
-    store: &dyn ContentStore,
+    nodes: &Nodes<'_>,
     node: &SnapshotNodeData,
     hash_bytes: &[u8; 32],
     level: usize,
@@ -461,10 +582,10 @@ fn put_at_node(
                 let mut sub = SnapshotNodeData::empty();
                 for (k, v) in tuples {
                     let sub_hb = key_hash(k);
-                    sub = put_at_node(store, &sub, &sub_hb, level + 1, k, *v)?;
+                    sub = put_at_node(nodes, &sub, &sub_hb, level + 1, k, *v)?;
                 }
-                sub = put_at_node(store, &sub, hash_bytes, level + 1, key, value_hash)?;
-                let sub_hash = store_trie_node(store, &sub)?;
+                sub = put_at_node(nodes, &sub, hash_bytes, level + 1, key, value_hash)?;
+                let sub_hash = nodes.make(&sub)?;
                 let mut new_data = node.data.clone();
                 new_data[idx] = Entry::Link(sub_hash);
                 Ok(SnapshotNodeData {
@@ -474,10 +595,9 @@ fn put_at_node(
             }
         }
         Entry::Link(sub_hash) => {
-            let sub =
-                load_trie_node(store, *sub_hash).ok_or_else(|| "missing sub-node".to_string())?;
-            let new_sub = put_at_node(store, &sub, hash_bytes, level + 1, key, value_hash)?;
-            let new_sub_hash = store_trie_node(store, &new_sub)?;
+            let sub = nodes.node(sub_hash)?;
+            let new_sub = put_at_node(nodes, &sub, hash_bytes, level + 1, key, value_hash)?;
+            let new_sub_hash = nodes.make(&new_sub)?;
             let mut new_data = node.data.clone();
             new_data[idx] = Entry::Link(new_sub_hash);
             Ok(SnapshotNodeData {
@@ -501,7 +621,7 @@ enum RemoveOutcome {
 }
 
 fn remove_at_node(
-    store: &dyn ContentStore,
+    nodes: &Nodes<'_>,
     node: &SnapshotNodeData,
     hash_bytes: &[u8; 32],
     level: usize,
@@ -534,12 +654,11 @@ fn remove_at_node(
             }
         }
         Entry::Link(sub_hash) => {
-            let sub =
-                load_trie_node(store, *sub_hash).ok_or_else(|| "missing sub-node".to_string())?;
-            match remove_at_node(store, &sub, hash_bytes, level + 1, key, false)? {
+            let sub = nodes.node(sub_hash)?;
+            match remove_at_node(nodes, &sub, hash_bytes, level + 1, key, false)? {
                 RemoveOutcome::Unchanged => return Ok(RemoveOutcome::Unchanged),
                 RemoveOutcome::Modified(new_sub) => {
-                    let new_sub_hash = store_trie_node(store, &new_sub)?;
+                    let new_sub_hash = nodes.make(&new_sub)?;
                     new_data[idx] = Entry::Link(new_sub_hash);
                 }
                 RemoveOutcome::Inline(mut tuples) => {
@@ -570,9 +689,9 @@ fn remove_at_node(
 
     // Non-root: enforce canonical-form invariant. If branchSize < bucketSize+1,
     // signal collapse-and-inline to the parent.
-    let branch = count_entries(store, &result)?;
+    let branch = count_entries(nodes, &result)?;
     if branch < BUCKET_SIZE + 1 {
-        let tuples = flatten_entries(store, &result)?;
+        let tuples = flatten_entries(nodes, &result)?;
         Ok(RemoveOutcome::Inline(tuples))
     } else {
         Ok(RemoveOutcome::Modified(result))
@@ -586,20 +705,15 @@ pub fn store_trie_node(store: &dyn ContentStore, node: &SnapshotNodeData) -> Res
     store.put(entity).map_err(|e| e.to_string())
 }
 
-/// Load a trie node from the content store.
-// step 5: every synchronous trie walk reads through here. The awaited root
-// tracker reads the ROOT node through `load_root_node_async` (the one node
-// whose absence reads as the empty trie); the sub-nodes a put or remove
-// descends into are still read here, and a sub-node `get` cannot answer is
-// `Err("missing sub-node")` there, so the update halts rather than drops a
-// branch (fail-closed).
-#[allow(clippy::disallowed_methods)]
-pub fn load_trie_node(store: &dyn ContentStore, hash: Hash) -> Option<SnapshotNodeData> {
-    let entity = store.get(&hash)?;
+/// Load a trie node through `read`: `None` when it is not there or is not a
+/// node.
+pub fn load_trie_node_with(read: NodeReader<'_>, hash: Hash) -> Option<SnapshotNodeData> {
+    let entity = read(&hash)?;
     SnapshotNodeData::from_cbor(&entity.data)
 }
 
-/// [`load_trie_node`] through a read that waits and fails: `Err` when the node
+/// Load a trie node from the content store, through a read that waits and
+/// fails: `Err` when the node
 /// could not be read, never *absent*; `Ok(None)` for a node not held (or not a
 /// node).
 pub async fn load_trie_node_async(
@@ -614,7 +728,7 @@ pub async fn load_trie_node_async(
 
 /// The root node a put or remove starts from, read through
 /// [`load_trie_node_async`]: no root is the empty trie, and so is a root not
-/// held (as [`trie_put`] reads it). ⛔ **A root that could not be read is
+/// held (as [`trie_put_onto_async`] reads it). ⛔ **A root that could not be read is
 /// `Err`**: read as empty, the next root would hold one binding and drop every
 /// other the tracked prefix binds.
 pub async fn load_root_node_async(
@@ -662,42 +776,7 @@ impl From<TrieWalkError> for entity_store::StoreError {
     }
 }
 
-/// [`collect_all_bindings_async`] for a caller that cannot wait and can report
-/// (the auto-version engine's synchronous helpers): the same rule, a node that
-/// does not load — not held, or not readable — is `Err`, never a lost subtree.
-// step 5 deletes: the synchronous read, for the synchronous write road.
-#[allow(clippy::disallowed_methods)]
-pub fn collect_all_bindings_whole(
-    store: &dyn ContentStore,
-    root_hash: Hash,
-) -> Result<BTreeMap<String, Hash>, entity_store::StoreError> {
-    let mut out = BTreeMap::new();
-    let mut pending = vec![root_hash];
-    let mut seen = HashSet::new();
-    while let Some(h) = pending.pop() {
-        if !seen.insert(h) {
-            continue;
-        }
-        let node = load_trie_node(store, h).ok_or_else(|| {
-            entity_store::StoreError::Internal(format!(
-                "the trie node {h} could not be loaded: the snapshot is incomplete"
-            ))
-        })?;
-        for entry in &node.data {
-            match entry {
-                Entry::Bucket(b) => {
-                    for (k, v) in b {
-                        out.insert(k.clone(), *v);
-                    }
-                }
-                Entry::Link(sub) => pending.push(*sub),
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// ⛔ [`collect_all_bindings`] that **fails where it skipped** (K-58): a node the
+/// ⛔ [`collect_all_bindings_with`] that **fails where it skipped** (K-58): a node the
 /// store holds and cannot read, or does not hold, is `Err`. The skipping walk
 /// handed `checkout`, `merge`, `diff` and the revision log a PARTIAL snapshot —
 /// one lost node is a lost subtree — and `checkout` then unbound the head's
@@ -742,20 +821,20 @@ pub async fn collect_all_bindings_async(
 /// published-root entity + its signature are NOT trie nodes; the caller adds
 /// those to the served set.
 ///
-/// Best-effort over what the store actually holds — a missing sub-node simply
+/// Best-effort over what `read` answers — a missing sub-node simply
 /// terminates that branch (its hash is still recorded so the gap is visible to
 /// a consumer as a hash-verified 404, never a silent substitution).
-pub fn collect_node_closure(store: &dyn ContentStore, root_hash: Hash) -> HashSet<Hash> {
+pub fn collect_node_closure_with(read: NodeReader<'_>, root_hash: Hash) -> HashSet<Hash> {
     let mut out = HashSet::new();
-    collect_closure_into(store, root_hash, &mut out);
+    collect_closure_into(read, root_hash, &mut out);
     out
 }
 
-fn collect_closure_into(store: &dyn ContentStore, node_hash: Hash, out: &mut HashSet<Hash>) {
+fn collect_closure_into(read: NodeReader<'_>, node_hash: Hash, out: &mut HashSet<Hash>) {
     if !out.insert(node_hash) {
         return; // already visited (shared sub-node / cycle guard)
     }
-    let node = match load_trie_node(store, node_hash) {
+    let node = match load_trie_node_with(read, node_hash) {
         Some(n) => n,
         None => return,
     };
@@ -766,9 +845,22 @@ fn collect_closure_into(store: &dyn ContentStore, node_hash: Hash, out: &mut Has
                     out.insert(*value_hash);
                 }
             }
-            Entry::Link(sub) => collect_closure_into(store, *sub, out),
+            Entry::Link(sub) => collect_closure_into(read, *sub, out),
         }
     }
+}
+
+/// [`collect_node_closure_with`] from an awaited caller: every node read
+/// through [`ContentStore::load`]. A node not held ends its branch, as there;
+/// ⛔ **a node that could not be read is `Err`**, never a shorter closure.
+pub async fn collect_node_closure_async(
+    store: &dyn ContentStore,
+    root_hash: Hash,
+) -> Result<HashSet<Hash>, entity_store::StoreError> {
+    entity_store::load_for_sync_walk(store, &Default::default(), |read| {
+        collect_node_closure_with(read, root_hash)
+    })
+    .await
 }
 
 /// Collect all path→hash bindings reachable from `node_hash`.
@@ -778,23 +870,19 @@ fn collect_closure_into(store: &dyn ContentStore, node_hash: Hash, out: &mut Has
 /// leaf buckets, so the `prefix` argument is unused — preserved for API
 /// compatibility. The returned `BTreeMap` is naturally lex-sorted.
 ///
-/// ⚠ **It skips a node it cannot load**, so its answer may be a partial
-/// snapshot. Production reads use [`collect_all_bindings_async`] or
-/// [`collect_all_bindings_whole`], which refuse instead (K-58).
-pub fn collect_all_bindings(
-    store: &dyn ContentStore,
-    node_hash: Hash,
-    _prefix_unused: &str,
-) -> BTreeMap<String, Hash> {
+/// Through `read`. ⚠ **It skips a node `read` does not answer**, so its
+/// answer may be a partial snapshot (rows and diagnostics only). Production
+/// reads use [`collect_all_bindings_async`], which refuses instead (K-58).
+pub fn collect_all_bindings_with(read: NodeReader<'_>, node_hash: Hash) -> BTreeMap<String, Hash> {
     let mut result = BTreeMap::new();
-    if let Some(node) = load_trie_node(store, node_hash) {
-        collect_bindings_into(store, &node, &mut result);
+    if let Some(node) = load_trie_node_with(read, node_hash) {
+        collect_bindings_into(read, &node, &mut result);
     }
     result
 }
 
 fn collect_bindings_into(
-    store: &dyn ContentStore,
+    read: NodeReader<'_>,
     node: &SnapshotNodeData,
     out: &mut BTreeMap<String, Hash>,
 ) {
@@ -806,61 +894,49 @@ fn collect_bindings_into(
                 }
             }
             Entry::Link(h) => {
-                if let Some(sub) = load_trie_node(store, *h) {
-                    collect_bindings_into(store, &sub, out);
+                if let Some(sub) = load_trie_node_with(read, *h) {
+                    collect_bindings_into(read, &sub, out);
                 }
             }
         }
     }
 }
 
-/// Collect all hashes reachable from a trie root (node hashes + value hashes).
-/// Used by `fetch-entities` to validate requested hashes against the trie.
-pub fn collect_all_hashes(
-    store: &dyn ContentStore,
-    node_hash: Hash,
-) -> std::collections::HashSet<Hash> {
-    let mut result = std::collections::HashSet::new();
-    collect_hashes_recursive(store, node_hash, &mut result);
+/// Collect all hashes reachable from a trie root (node hashes + value hashes),
+/// through `read`. Used by `fetch-entities` to validate requested hashes
+/// against the trie. A node `read` does not answer ends its branch.
+pub fn collect_all_hashes_with(read: NodeReader<'_>, node_hash: Hash) -> HashSet<Hash> {
+    let mut result = HashSet::new();
+    collect_reachable_hashes_with(read, node_hash, &mut result);
     result
 }
 
-fn collect_hashes_recursive(
+/// [`collect_all_hashes_with`] from an awaited caller: every node read through
+/// [`ContentStore::load`]. A node not held ends its branch, as there; ⛔ **a
+/// node that could not be read is `Err`**, never a smaller set.
+pub async fn collect_all_hashes_async(
     store: &dyn ContentStore,
     node_hash: Hash,
-    result: &mut std::collections::HashSet<Hash>,
-) {
-    if !result.insert(node_hash) {
-        return;
-    }
-    let Some(node) = load_trie_node(store, node_hash) else {
-        return;
-    };
-    for entry in &node.data {
-        match entry {
-            Entry::Bucket(b) => {
-                for (_, h) in b {
-                    result.insert(*h);
-                }
-            }
-            Entry::Link(h) => collect_hashes_recursive(store, *h, result),
-        }
-    }
+) -> Result<HashSet<Hash>, entity_store::StoreError> {
+    entity_store::load_for_sync_walk(store, &Default::default(), |read| {
+        collect_all_hashes_with(read, node_hash)
+    })
+    .await
 }
 
 /// Record every trie-node hash AND every value hash reachable from
-/// `node_hash` into `collected`. Used by `revision:fetch-diff` to compute
-/// the "receiver already has" set rooted at the caller-supplied base
-/// version's trie root.
-pub fn collect_reachable_hashes(
-    store: &dyn ContentStore,
+/// `node_hash` into `collected`, through `read`. Used by
+/// `revision:fetch-diff` to compute the "receiver already has" set rooted at
+/// the caller-supplied base version's trie root.
+pub fn collect_reachable_hashes_with(
+    read: NodeReader<'_>,
     node_hash: Hash,
-    collected: &mut std::collections::HashSet<Hash>,
+    collected: &mut HashSet<Hash>,
 ) {
     if !collected.insert(node_hash) {
         return;
     }
-    let Some(node) = load_trie_node(store, node_hash) else {
+    let Some(node) = load_trie_node_with(read, node_hash) else {
         return;
     };
     for entry in &node.data {
@@ -870,29 +946,26 @@ pub fn collect_reachable_hashes(
                     collected.insert(*h);
                 }
             }
-            Entry::Link(h) => collect_reachable_hashes(store, *h, collected),
+            Entry::Link(h) => collect_reachable_hashes_with(read, *h, collected),
         }
     }
 }
 
 /// Walk the trie at `node_hash` collecting every node + value entity whose
-/// hash is NOT in `skip` into `collected`. Content-addressed equality means
-/// a subtree whose root hash matches the receiver's is shared verbatim and
-/// need not be transmitted; same for any value entity already in the
-/// receiver's base closure. Used by `revision:fetch-diff`.
-// step 5: a synchronous trie walk, as `load_trie_node` (and its caller in
-// `extensions/revision` is synchronous `pub` here).
-#[allow(clippy::disallowed_methods)]
-pub fn collect_trie_entities_except(
-    store: &dyn ContentStore,
+/// hash is NOT in `skip` into `collected`, through `read`. Content-addressed
+/// equality means a subtree whose root hash matches the receiver's is shared
+/// verbatim and need not be transmitted; same for any value entity already in
+/// the receiver's base closure. Used by `revision:fetch-diff`.
+pub fn collect_trie_entities_except_with(
+    read: NodeReader<'_>,
     node_hash: Hash,
-    skip: &std::collections::HashSet<Hash>,
+    skip: &HashSet<Hash>,
     collected: &mut BTreeMap<Hash, Entity>,
 ) {
     if skip.contains(&node_hash) || collected.contains_key(&node_hash) {
         return;
     }
-    let Some(entity) = store.get(&node_hash) else {
+    let Some(entity) = read(&node_hash) else {
         return;
     };
     let Some(node) = SnapshotNodeData::from_cbor(&entity.data) else {
@@ -905,15 +978,32 @@ pub fn collect_trie_entities_except(
             Entry::Bucket(b) => {
                 for (_, h) in b {
                     if !skip.contains(h) && !collected.contains_key(h) {
-                        if let Some(ent) = store.get(h) {
+                        if let Some(ent) = read(h) {
                             collected.insert(*h, ent);
                         }
                     }
                 }
             }
-            Entry::Link(h) => collect_trie_entities_except(store, *h, skip, collected),
+            Entry::Link(h) => collect_trie_entities_except_with(read, *h, skip, collected),
         }
     }
+}
+
+/// [`collect_trie_entities_except_with`] from an awaited caller: every node
+/// and value read through [`ContentStore::load`] (a value may be a large body
+/// off memory). One not held is left out, as there; ⛔ **one that could not be
+/// read is `Err`**, never a diff that silently lacks it.
+pub async fn collect_trie_entities_except_async(
+    store: &dyn ContentStore,
+    node_hash: Hash,
+    skip: &HashSet<Hash>,
+) -> Result<BTreeMap<Hash, Entity>, entity_store::StoreError> {
+    entity_store::load_for_sync_walk(store, &Default::default(), |read| {
+        let mut collected = BTreeMap::new();
+        collect_trie_entities_except_with(read, node_hash, skip, &mut collected);
+        collected
+    })
+    .await
 }
 
 /// Join two path components with "/".
@@ -940,6 +1030,67 @@ mod tests {
 
     fn test_store() -> MemoryContentStore {
         MemoryContentStore::new()
+    }
+
+    // The rows read the in-memory store's own map (`get_now`) through the
+    // reader forms; step 5 deleted the store-taking synchronous forms over
+    // `get`. Each shadows its former namesake.
+    fn rd(store: &MemoryContentStore) -> impl Fn(&Hash) -> Option<Entity> + '_ {
+        move |h| store.get_now(h)
+    }
+
+    fn load_trie_node(store: &MemoryContentStore, h: Hash) -> Option<SnapshotNodeData> {
+        load_trie_node_with(&rd(store), h)
+    }
+
+    fn root_or_empty(store: &MemoryContentStore, root: Option<Hash>) -> SnapshotNodeData {
+        root.and_then(|h| load_trie_node(store, h))
+            .unwrap_or_else(SnapshotNodeData::empty)
+    }
+
+    fn trie_put(
+        store: &MemoryContentStore,
+        root: Option<Hash>,
+        key: &str,
+        value: Hash,
+    ) -> Result<Hash, String> {
+        trie_put_with(&rd(store), &root_or_empty(store, root), key, value)?
+            .store(store)
+            .map_err(|e| e.to_string())
+    }
+
+    fn trie_remove(
+        store: &MemoryContentStore,
+        root: Option<Hash>,
+        key: &str,
+    ) -> Result<Hash, String> {
+        trie_remove_with(&rd(store), &root_or_empty(store, root), key)?
+            .store(store)
+            .map_err(|e| e.to_string())
+    }
+
+    fn trie_get(store: &MemoryContentStore, root: Hash, key: &str) -> Option<Hash> {
+        trie_get_with(&rd(store), root, key)
+    }
+
+    fn collect_all_bindings(
+        store: &MemoryContentStore,
+        root: Hash,
+        _prefix: &str,
+    ) -> BTreeMap<String, Hash> {
+        collect_all_bindings_with(&rd(store), root)
+    }
+
+    fn collect_all_hashes(store: &MemoryContentStore, root: Hash) -> HashSet<Hash> {
+        collect_all_hashes_with(&rd(store), root)
+    }
+
+    fn collect_reachable_hashes(
+        store: &MemoryContentStore,
+        root: Hash,
+        collected: &mut HashSet<Hash>,
+    ) {
+        collect_reachable_hashes_with(&rd(store), root, collected)
     }
 
     fn make_hash(n: u8) -> Hash {

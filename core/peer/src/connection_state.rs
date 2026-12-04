@@ -234,11 +234,14 @@ pub(crate) fn write_connection_active(
 /// entity is a no-op — nothing was recorded at establish (e.g. a
 /// §6.11(b) reentry binding whose dialer is the remote), so there is no
 /// transition to record. Idempotent when already closed.
-// step 5: the read half of a synchronous read-modify-write, called from the
-// network link's synchronous writers and the liveness demotion, which stay
-// synchronous until step 5. A record it cannot read is not rewritten (the no-op arm).
+///
+/// ⛔ **A record that could not be READ is not rewritten** (logged): the
+/// transition is written over what was recorded, so a guess at it would
+/// write an attachment nobody observed. The no-op arm, as for no record.
+// The write half binds through the index's `set`, as `write_connection_active`
+// does (an observability write; `set` is kept by step 5): the read half waits.
 #[allow(clippy::disallowed_methods)]
-pub(crate) fn mark_connection_closed(
+pub(crate) async fn mark_connection_closed(
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
     local_peer_id: &str,
@@ -249,11 +252,19 @@ pub(crate) fn mark_connection_closed(
         local_peer_id,
         ConnectionData::relative_path(remote_identity_hash)
     );
-    let Some(existing) = location_index
-        .get(&path)
-        .and_then(|h| content_store.get(&h))
-        .and_then(|e| ConnectionData::from_entity(&e).ok())
-    else {
+    let read = match location_index.lookup(&path).await {
+        Ok(Some(h)) => content_store.load(&h).await,
+        Ok(None) => Ok(None),
+        Err(e) => Err(e),
+    };
+    let found = match read {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::warn!(path = %path, error = %e, "connection-state record could not be read; closed transition not written");
+            return;
+        }
+    };
+    let Some(existing) = found.and_then(|e| ConnectionData::from_entity(&e).ok()) else {
         return;
     };
     if existing.status == CONNECTION_STATUS_CLOSED {
@@ -348,7 +359,7 @@ mod tests {
             format!("/localPeer/{}", ConnectionData::relative_path(&remote_hash))
         );
 
-        mark_connection_closed(&cs, &li, "localPeer", &remote_hash);
+        mark_connection_closed(&cs, &li, "localPeer", &remote_hash).await;
         let closed = cs
             .load(&li.get(&path).expect("closed record bound"))
             .await
@@ -365,7 +376,7 @@ mod tests {
         let h1 = li.get(&path).unwrap();
 
         // Idempotent under concurrent demotion: re-closing rebinds nothing.
-        mark_connection_closed(&cs, &li, "localPeer", &remote_hash);
+        mark_connection_closed(&cs, &li, "localPeer", &remote_hash).await;
         assert_eq!(li.get(&path).unwrap(), h1);
     }
 
@@ -416,7 +427,7 @@ mod tests {
              ecs* and *the peer did not write the field* one observable"
         );
 
-        mark_connection_closed(&cs, &li, "localPeer", &remote_hash);
+        mark_connection_closed(&cs, &li, "localPeer", &remote_hash).await;
         assert_eq!(
             channel_of(&path).await.as_deref(),
             Some("ecs"),
@@ -445,12 +456,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn mark_closed_missing_entity_is_noop() {
+    #[tokio::test]
+    async fn mark_closed_missing_entity_is_noop() {
         let cs = entity_store::MemoryContentStore::new();
         let li = entity_store::MemoryLocationIndex::new();
         let remote_hash = entity_hash::Hash::compute("test", b"never-established");
-        mark_connection_closed(&cs, &li, "localPeer", &remote_hash);
+        mark_connection_closed(&cs, &li, "localPeer", &remote_hash).await;
         assert!(li
             .get(&format!(
                 "/localPeer/{}",

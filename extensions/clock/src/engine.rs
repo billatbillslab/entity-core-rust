@@ -13,9 +13,7 @@ use entity_store::{
     SyncTreeHook, TreeChangeEvent,
 };
 
-use crate::{
-    decode_counter, decode_hlc, decode_vector_entries, read_config, system_clock_ms, ClockConfig,
-};
+use crate::{decode_hlc, system_clock_ms, ClockConfig};
 
 // Platform-aware task spawning: tokio::spawn on native, wasm_bindgen_futures::spawn_local on WASM.
 // On native, the start() method uses tokio::spawn directly for JoinHandle return type,
@@ -85,20 +83,6 @@ impl ClockEngine {
             clock_config_path,
             cached_config: RwLock::new(None),
         }
-    }
-
-    /// Read-through cache for the clock config.
-    fn cached_config(&self) -> ClockConfig {
-        if let Some(ref cached) = *self.cached_config.read().unwrap() {
-            return cached.clone();
-        }
-        let loaded = read_config(
-            self.content_store.as_ref(),
-            self.location_index.as_ref(),
-            &self.local_peer_id_str,
-        );
-        *self.cached_config.write().unwrap() = Some(loaded.clone());
-        loaded
     }
 
     fn invalidate_config_cache(&self) {
@@ -180,38 +164,6 @@ impl ClockEngine {
 // ---------------------------------------------------------------------------
 
 impl SyncTreeHook for ClockEngine {
-    // step 5 deletes: the synchronous form, for the synchronous write road.
-    // ⚠ Its reads cannot fail, so a state that fails to read restarts from
-    // zero on this road only; the awaited form halts.
-    #[allow(clippy::disallowed_methods)]
-    fn on_tree_change(
-        &self,
-        event: &TreeChangeEvent,
-        ctx: &mut ExecutionContext,
-    ) -> Result<(), entity_store::CascadeHalt> {
-        if !self.advances_on(event) {
-            return Ok(());
-        }
-        let config = self.cached_config();
-        let stored = self.read_stored(&config);
-        let advanced = self.advance(&config, &stored);
-        for (path, data) in &advanced.writes {
-            let Some(entity) = state_entity(path, data.clone()) else {
-                continue;
-            };
-            match self.content_store.put(entity) {
-                Ok(hash) => {
-                    let _cascade = self
-                        .location_index
-                        .set_with_context(path, hash, ctx.clone());
-                }
-                Err(e) => tracing::error!(path = %path, "failed to store clock state: {}", e),
-            }
-        }
-        ctx.clock = Some(clock_state(&config, &advanced.state));
-        Ok(())
-    }
-
     /// ⛔ **A clock state this peer could not READ halts the cascade `500
     /// storage_error`; it is never read as no state.** Read as none, an
     /// unreadable counter restarted the clock from zero and the next advance
@@ -330,8 +282,9 @@ impl ClockEngine {
         !event.path.starts_with(&self.clock_path_prefix)
     }
 
-    /// [`Self::cached_config`] through the reads that wait and fail: a config
-    /// that could not be read is `Err`, never the default mode.
+    /// The clock config, through a read-through cache and the reads that
+    /// wait and fail: a config that could not be read is `Err`, never the
+    /// default mode.
     async fn loaded_config(&self) -> Result<ClockConfig, entity_store::StoreError> {
         if let Some(ref cached) = *self.cached_config.read().unwrap() {
             return Ok(cached.clone());
@@ -392,30 +345,8 @@ impl ClockEngine {
         }
     }
 
-    /// The stored state `config`'s mode advances from, through the synchronous
-    /// reads. Step 5 deletes it with the synchronous road.
-    fn read_stored(&self, config: &ClockConfig) -> Stored {
-        Stored {
-            logical: if reads_logical(config) {
-                self.read_logical_counter()
-            } else {
-                0
-            },
-            vector: if config.mode == "vector" {
-                self.read_vector_entries()
-            } else {
-                HashMap::new()
-            },
-            hlc: if config.mode == "hlc" {
-                self.read_hlc()
-            } else {
-                self.zero_hlc()
-            },
-        }
-    }
-
-    /// [`Self::read_stored`] through the reads that wait and fail: a state
-    /// that could not be read is `Err`, never its zero.
+    /// The stored state `config`'s mode advances from, through the reads that
+    /// wait and fail: a state that could not be read is `Err`, never its zero.
     async fn load_stored(&self, config: &ClockConfig) -> Result<Stored, entity_store::StoreError> {
         let store = self.content_store.as_ref();
         let index: &dyn entity_store::LocationIndex = self.location_index.as_ref();
@@ -454,45 +385,6 @@ impl ClockEngine {
             },
             None => self.zero_hlc(),
         }
-    }
-
-    // step 5 deletes: the synchronous read, for the synchronous write road.
-    // ⚠ A state that fails to read restarts from zero on that road.
-    #[allow(clippy::disallowed_methods)]
-    fn read_logical_counter(&self) -> u64 {
-        let Some(hash) = self.location_index.get(&self.state_path("logical")) else {
-            return 0;
-        };
-        let Some(entity) = self.content_store.get(&hash) else {
-            return 0;
-        };
-        decode_counter(&entity.data).unwrap_or(0)
-    }
-
-    // step 5 deletes: the synchronous read, for the synchronous write road.
-    // ⚠ A state that fails to read restarts from zero on that road.
-    #[allow(clippy::disallowed_methods)]
-    fn read_vector_entries(&self) -> HashMap<String, u64> {
-        let Some(hash) = self.location_index.get(&self.state_path("vector")) else {
-            return HashMap::new();
-        };
-        let Some(entity) = self.content_store.get(&hash) else {
-            return HashMap::new();
-        };
-        decode_vector_entries(&entity.data).unwrap_or_default()
-    }
-
-    // step 5 deletes: the synchronous read, for the synchronous write road.
-    // ⚠ A state that fails to read restarts from zero on that road.
-    #[allow(clippy::disallowed_methods)]
-    fn read_hlc(&self) -> HlcValue {
-        let Some(hash) = self.location_index.get(&self.state_path("hlc")) else {
-            return self.zero_hlc();
-        };
-        let Some(entity) = self.content_store.get(&hash) else {
-            return self.zero_hlc();
-        };
-        self.hlc_from(&entity.data)
     }
 }
 
@@ -979,8 +871,8 @@ mod tests {
         );
     }
 
-    /// The awaited form advances as the synchronous one does, in every mode,
-    /// and publishes the state it left on the context.
+    /// The awaited write and the synchronous write (the awaited write polled
+    /// once, step 5 (d2)) each advance the clock, in every mode.
     #[tokio::test]
     async fn the_awaited_advance_is_the_synchronous_advance() {
         for mode in ["logical", "vector", "hlc"] {
@@ -996,13 +888,15 @@ mod tests {
                 )
                 .await;
             index.set(&format!("/{PEER}/app/b"), Hash::compute("t", b"b"));
-            assert_eq!(engine.read_logical_counter(), 2, "{mode}: one per road");
+            let config = engine.loaded_config().await.unwrap();
+            let stored = engine.load_stored(&config).await.unwrap();
+            assert_eq!(stored.logical, 2, "{mode}: one per road");
             if mode == "vector" {
                 let peer_key = engine.local_peer_id.to_string();
-                assert_eq!(engine.read_vector_entries().get(&peer_key), Some(&2));
+                assert_eq!(stored.vector.get(&peer_key), Some(&2));
             }
             if mode == "hlc" {
-                assert!(engine.read_hlc().physical > 0, "{mode}");
+                assert!(stored.hlc.physical > 0, "{mode}");
             }
         }
     }

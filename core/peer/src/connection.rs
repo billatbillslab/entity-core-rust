@@ -2000,19 +2000,25 @@ pub(crate) async fn assemble_inbound_grants(
             entity_capability::default_connection_grants()
         }
     };
-    let mut grants = if let Some(resolver) = shared.grant_resolver.as_ref() {
-        match resolver(remote_peer_id, grantee_hash) {
-            Some(g) => {
-                tracing::debug!(
-                    grant_count = g.len(),
-                    "grant resolver returned connection grants"
-                );
-                g
-            }
-            None => static_fallback(),
-        }
+    // ⛔ An installed `GrantResolver` wins; else the peer's own §4.7
+    // resolver, whose failed read REFUSES the handshake (`Err`, `500
+    // storage_error`) — never the static fallback (step 5 (d2)).
+    let resolved = if let Some(resolver) = shared.grant_resolver.as_ref() {
+        resolver(remote_peer_id, grantee_hash)
+    } else if let Some(resolver) = shared.policy_grant_resolver.as_ref() {
+        resolver(*grantee_hash).await?
     } else {
-        static_fallback()
+        None
+    };
+    let mut grants = match resolved {
+        Some(g) => {
+            tracing::debug!(
+                grant_count = g.len(),
+                "grant resolver returned connection grants"
+            );
+            g
+        }
+        None => static_fallback(),
     };
     // ⛔ **The floor's seam strip is DELETED — revision 11 withdrew the seam
     // rule** (`entity-core-protocol` `42ee763`). The floor grants what the
@@ -3005,6 +3011,21 @@ fn verification_error_response(
         .unwrap_or_else(|_| Envelope::new(envelope.root.clone()))
 }
 
+/// A verification step whose reads this peer could not do: the storage pair
+/// (`500 storage_error` / `507 storage_full`, `store_refusal`), never the
+/// refusal an unread link or pointer would have produced.
+fn storage_refusal_response(
+    request_id: &str,
+    envelope: &Envelope,
+    e: &entity_store::StoreError,
+    step: &str,
+) -> Envelope {
+    let (status, code) = entity_handler::store_refusal(e);
+    tracing::error!(request_id = %request_id, step = %step, error = %e, "request verification could not read its state");
+    build_error_response(request_id, status, code, &format!("{step}: {e}"))
+        .unwrap_or_else(|_| Envelope::new(envelope.root.clone()))
+}
+
 /// Dispatch one post-established EXECUTE, with what the session knows about
 /// its authenticated peer.
 ///
@@ -3061,8 +3082,6 @@ pub(crate) async fn dispatch_request_on_session(
 }
 
 /// [`dispatch_request_on_session`]'s dispatch, inside its write scope.
-// step 5: calls a synchronous form (K-63).
-#[allow(clippy::disallowed_methods)]
 async fn dispatch_request_unsaved(
     envelope: &Envelope,
     shared: Arc<PeerShared>,
@@ -3727,48 +3746,50 @@ async fn dispatch_request_unsaved(
     // §3.5 answers it the same way. Both are verified against the signer's key
     // either way (`peer_data_sig_ok`), so locating one is evidence of nothing
     // on its own.
-    let sig_store = store.clone();
-    let sig_index = li.clone();
-    // step 5: a synchronous callback of `entity_protocol`'s verification walk
-    // (`with_signature_lookup`); they stay synchronous until that walk can wait. A pointer
-    // it cannot read counts no signature, so M4 refuses (never admits).
-    #[allow(clippy::disallowed_methods)]
-    let signature_from_pointer = move |target: &entity_hash::Hash,
-                                       signer: &entity_hash::Hash|
-          -> Option<entity_entity::Entity> {
-        let identity = sig_store.get(signer)?;
-        let peer = entity_types::PeerData::from_entity(&identity).ok()?;
-        let signer_pid = peer.canonical_peer_id()?;
-        let h = sig_index.get(&entity_hash::invariant_signature_path(&signer_pid, target))?;
-        sig_store.get(&h)
-    };
-    // -K §5.5: root trust reads this peer's issuance records.
-    let record_index = li.clone();
-    let record_pid = pid_string.clone();
-    let holds_record = move |root: &entity_hash::Hash| {
-        entity_handler::holds_issuance_record(&record_pid, root, record_index.as_ref())
-    };
-    // rev 6 (#13): the frame carries the peer-id AND this peer's own
-    // `system/peer` hash — M6 compares `audience` against the hash.
-    let verify_ctx = entity_protocol::VerifyContext::new(
-        entity_protocol::LocalPeer::new(
-            &pid_string,
-            shared.identity_hash,
-            entity_protocol::Issuance::Records(&holds_record),
-        )
-        .with_signature_lookup(&signature_from_pointer),
-    )
-    // ⛔ **THE AUTHOR'S DEADLINE STEP — this is the wire boundary, so this is
-    // where it is judged** (carried-request DRAFT 3 §3, F110). Inside
-    // verification, after the signature and before the chain; `with_...` rather
-    // than a default so the callers that judge no deadline say so by not
-    // asking, instead of by a condition read far from the step.
     //
-    // ⚠ **Judged for every authored request that carries one, not only for a
-    // carried one.** The deadline is the author's statement about its own
-    // request; nothing makes it conditional on who sent it. What IS conditional
-    // is whether the field may be *absent* — that is the structure step above.
-    .with_author_deadline(entity_capability::Clocks::now());
+    // ⛔ **Both callbacks read through a [`entity_store::ReadAhead`]** (step 5):
+    // `entity_protocol`'s verification walk is synchronous, so it runs under
+    // `entity_store::read_ahead` from here — every identity, pointer and
+    // issuance record it asks for is read with the reads that wait, and the
+    // walk runs again over them. ⛔ **A read that fails is `500
+    // storage_error`** (the read-ahead's `Err`), never a signature
+    // M4 does not count and never a root with no record.
+    let verify_pass = |env: &Envelope, ra: &entity_store::ReadAhead<'_>| {
+        let signature_from_pointer = |target: &entity_hash::Hash,
+                                      signer: &entity_hash::Hash|
+         -> Option<entity_entity::Entity> {
+            let identity = ra.entity(signer)?;
+            let peer = entity_types::PeerData::from_entity(&identity).ok()?;
+            let signer_pid = peer.canonical_peer_id()?;
+            let h = ra.locate(&entity_hash::invariant_signature_path(&signer_pid, target))?;
+            ra.entity(&h)
+        };
+        // -K §5.5: root trust reads this peer's issuance records.
+        let holds_record = |root: &entity_hash::Hash| {
+            entity_handler::holds_issuance_record_via(&pid_string, root, |p| ra.locate(p))
+        };
+        let verify_ctx = entity_protocol::VerifyContext::new(
+            entity_protocol::LocalPeer::new(
+                &pid_string,
+                shared.identity_hash,
+                entity_protocol::Issuance::Records(&holds_record),
+            )
+            .with_signature_lookup(&signature_from_pointer),
+        )
+        // ⛔ **THE AUTHOR'S DEADLINE STEP — this is the wire boundary, so this is
+        // where it is judged** (carried-request DRAFT 3 §3, F110). Inside
+        // verification, after the signature and before the chain; `with_...` rather
+        // than a default so the callers that judge no deadline say so by not
+        // asking, instead of by a condition read far from the step.
+        //
+        // ⚠ **Judged for every authored request that carries one, not only for a
+        // carried one.** The deadline is the author's statement about its own
+        // request; nothing makes it conditional on who sent it. What IS conditional
+        // is whether the field may be *absent* — that is the structure step above.
+        .with_author_deadline(entity_capability::Clocks::now());
+        entity_protocol::verify_request_staged(env, &verify_ctx)
+    };
+    let no_carried = HashMap::new();
     // Q1 phase (2), the half the first pass missed: the REVOCATION resolver
     // needs the supplied triple too, not just the verification envelope.
     //
@@ -3822,9 +3843,8 @@ async fn dispatch_request_unsaved(
     // is not evidence either way"*), and it was unsound in both directions —
     // a renewal that rebound the path revoked every delegation through the old
     // token, and rebinding it undid a revocation.
-    let revocation_view =
-        crate::revocation::PeerRevocationView::new(&pid_string, store.as_ref(), li.as_ref())
-            .with_included(&included_for_resolve);
+    // The view is built over a read-ahead at the discharge below (step 5): the
+    // revocation walk reads ahead what it asks for, as the verify does.
     // Q1 phase (2) — the references-only wielding path.
     //
     // The ruled shape lets an acceptor wield our §6.5 (b) reciprocal grant by
@@ -3855,9 +3875,14 @@ async fn dispatch_request_unsaved(
     // and the pending half is discharged immediately after it. Discharging here
     // would answer `capability_expired` to a request the grant never covered.
     let (verified, pending_checks) =
-        match entity_protocol::verify_request_staged(envelope, &verify_ctx) {
-            Ok(v) => v,
-            Err(first_err) => {
+        match entity_store::read_ahead(store.as_ref(), li.as_ref(), &no_carried, |ra| {
+            verify_pass(envelope, ra)
+        })
+        .await
+        {
+            Err(e) => return storage_refusal_response(&request_id, envelope, &e, "verification"),
+            Ok(Ok(v)) => v,
+            Ok(Err(first_err)) => {
                 let supply = shared
                     .minted_reentry_grants
                     .lock()
@@ -3881,8 +3906,23 @@ async fn dispatch_request_unsaved(
                         }
                         supplied_envelope = augmented;
                         envelope = &supplied_envelope;
-                        match entity_protocol::verify_request_staged(envelope, &verify_ctx) {
-                            Ok(v) => {
+                        match entity_store::read_ahead(
+                            store.as_ref(),
+                            li.as_ref(),
+                            &no_carried,
+                            |ra| verify_pass(envelope, ra),
+                        )
+                        .await
+                        {
+                            Err(e) => {
+                                return storage_refusal_response(
+                                    &request_id,
+                                    envelope,
+                                    &e,
+                                    "verification",
+                                )
+                            }
+                            Ok(Ok(v)) => {
                                 tracing::debug!(
                                     request_id = %request_id,
                                     remote_peer = ?session_peer_id,
@@ -3891,7 +3931,9 @@ async fn dispatch_request_unsaved(
                                 );
                                 v
                             }
-                            Err(e) => return verification_error_response(envelope, &request_id, e),
+                            Ok(Err(e)) => {
+                                return verification_error_response(envelope, &request_id, e)
+                            }
                         }
                     }
                     None => return verification_error_response(envelope, &request_id, first_err),
@@ -4411,8 +4453,29 @@ async fn dispatch_request_unsaved(
     // 12), so there is no request whose `capability` is the revoke *target*
     // rather than an authority. Every dispatch discharges validity and
     // revocation here.
-    if let Err(e) = pending_checks.discharge(&revocation_view) {
-        return verification_error_response(envelope, &request_id, e);
+    //
+    // ⛔ The revocation walk reads ahead (step 5): a link or a marker this peer
+    // could not READ is `500 storage_error`, never `capability_revoked` (an
+    // unresolvable link) and never an unbound marker.
+    let discharged = {
+        let empty = HashMap::new();
+        entity_store::read_ahead(
+            shared.content_store.as_ref(),
+            shared.location_index.as_ref(),
+            &empty,
+            |ra| {
+                pending_checks.discharge(
+                    &crate::revocation::PeerRevocationView::new(&pid_string, ra)
+                        .with_included(&included_for_resolve),
+                )
+            },
+        )
+        .await
+    };
+    match discharged {
+        Err(e) => return storage_refusal_response(&request_id, envelope, &e, "revocation"),
+        Ok(Err(e)) => return verification_error_response(envelope, &request_id, e),
+        Ok(Ok(())) => {}
     }
 
     // ⛔ **THE WIRE-ENTRY SEAM GATE IS DELETED — revision 11 withdrew the rule**
@@ -5340,7 +5403,7 @@ async fn process_async_delivery(
                 &remote_peer_id,
                 &shared.keypair,
                 shared.content_store.as_ref(),
-                shared.location_index.as_ref(),
+                shared.pipeline.as_ref(),
                 local_pid.as_str(),
                 shared.connector.as_ref(),
                 shared.config.home_hash_format,
@@ -5427,6 +5490,7 @@ async fn process_async_delivery(
                         &conn,
                         &e.to_string(),
                     )
+                    .await
                 })
                 .await;
             }
@@ -5870,31 +5934,49 @@ impl GrantRefusal {
 /// code the wire boundary's `verify_request` gives for the same capability
 /// (`capability_expired`, `capability_not_yet_valid`, `capability_revoked`,
 /// else `capability_denied`) — the code selects the arming principal's remedy.
-// step 5: the chain is collected and verified by `entity_protocol`'s
-// synchronous walks (`collect_authority_chain`, `verify_capability_chain`),
-// which read through the callbacks below; they stay synchronous until those walks can wait. A
-// link or pointer they cannot read fails the verification (refuses).
-#[allow(clippy::disallowed_methods)]
-pub(crate) fn standing_principal_verifies(
+///
+/// ⛔ The walks are synchronous (`collect_authority_chain`,
+/// `verify_capability_chain`, `is_revoked`), so they run under
+/// `entity_store::read_ahead` (step 5): **`Err` when a link, an identity, a
+/// pointer, a record or a marker could not be READ** — the caller's `500
+/// storage_error`, never `capability_denied` / `capability_revoked`.
+pub(crate) async fn standing_principal_verifies(
     shared: &PeerShared,
     cap: &entity_entity::Entity,
     included: &HashMap<entity_hash::Hash, entity_entity::Entity>,
+) -> Result<Result<(), &'static str>, entity_store::StoreError> {
+    let pid = shared.keypair.peer_id().as_str().to_string();
+    let empty = HashMap::new();
+    entity_store::read_ahead(
+        shared.content_store.as_ref(),
+        shared.location_index.as_ref(),
+        &empty,
+        |ra| standing_principal_pass(shared, &pid, cap, included, ra),
+    )
+    .await
+}
+
+/// One pass of [`standing_principal_verifies`] over what has been read ahead.
+/// Free of side effects: it runs once per pass.
+fn standing_principal_pass(
+    shared: &PeerShared,
+    pid: &str,
+    cap: &entity_entity::Entity,
+    included: &HashMap<entity_hash::Hash, entity_entity::Entity>,
+    ra: &entity_store::ReadAhead<'_>,
 ) -> Result<(), &'static str> {
+    // `included`, then the store — the order this read had over `get`.
     let resolve = |h: &entity_hash::Hash| -> Option<entity_entity::Entity> {
         if *h == cap.content_hash {
             return Some(cap.clone());
         }
-        included
-            .get(h)
-            .cloned()
-            .or_else(|| shared.content_store.get(h))
+        included.get(h).cloned().or_else(|| ra.entity(h))
     };
     let Ok(chain) = entity_protocol::collect_authority_chain(&cap.content_hash, resolve) else {
         return Err("capability_denied");
     };
     let mut bundle: std::collections::BTreeMap<entity_hash::Hash, entity_entity::Entity> =
         included.iter().map(|(h, e)| (*h, e.clone())).collect();
-    let (store, index) = (shared.content_store.clone(), shared.location_index.clone());
     for (link, fields) in &chain {
         bundle.insert(link.content_hash, link.clone());
         if let Some(g) = fields.granter.as_single() {
@@ -5905,12 +5987,12 @@ pub(crate) fn standing_principal_verifies(
                     .ok()
                     .and_then(|p| p.canonical_peer_id())
                     .and_then(|gpid| {
-                        index.get(&entity_hash::invariant_signature_path(
+                        ra.locate(&entity_hash::invariant_signature_path(
                             &gpid,
                             &link.content_hash,
                         ))
                     })
-                    .and_then(|h| store.get(&h))
+                    .and_then(|h| ra.entity(&h))
                 {
                     bundle.insert(sig.content_hash, sig);
                 }
@@ -5918,26 +6000,24 @@ pub(crate) fn standing_principal_verifies(
             }
         }
     }
-    let signature_from_pointer = move |target: &entity_hash::Hash,
-                                       signer: &entity_hash::Hash|
-          -> Option<entity_entity::Entity> {
-        let identity = store.get(signer)?;
-        let signer_pid = entity_types::PeerData::from_entity(&identity)
-            .ok()?
-            .canonical_peer_id()?;
-        let h = index.get(&entity_hash::invariant_signature_path(&signer_pid, target))?;
-        store.get(&h)
-    };
-    let pid = shared.keypair.peer_id().as_str().to_string();
+    let signature_from_pointer =
+        |target: &entity_hash::Hash, signer: &entity_hash::Hash| -> Option<entity_entity::Entity> {
+            let identity = ra.entity(signer)?;
+            let signer_pid = entity_types::PeerData::from_entity(&identity)
+                .ok()?
+                .canonical_peer_id()?;
+            let h = ra.locate(&entity_hash::invariant_signature_path(&signer_pid, target))?;
+            ra.entity(&h)
+        };
     // -K §5.5: a standing principal rooted here needs this peer's record.
     let holds_record = |root: &entity_hash::Hash| {
-        entity_handler::holds_issuance_record(&pid, root, shared.location_index.as_ref())
+        entity_handler::holds_issuance_record_via(pid, root, |p| ra.locate(p))
     };
     entity_protocol::verify_capability_chain(
         &cap.content_hash,
         &bundle,
         &entity_protocol::LocalPeer::new(
-            &pid,
+            pid,
             shared.identity_hash,
             entity_protocol::Issuance::Records(&holds_record),
         )
@@ -5953,13 +6033,9 @@ pub(crate) fn standing_principal_verifies(
         entity_protocol::ProtocolError::CapabilityRevoked => "capability_revoked",
         _ => "capability_denied",
     })?;
-    let view = crate::revocation::PeerRevocationView::new(
-        &pid,
-        shared.content_store.as_ref(),
-        shared.location_index.as_ref(),
-    )
-    .with_included(included)
-    .with_entity(cap.clone());
+    let view = crate::revocation::PeerRevocationView::new(pid, ra)
+        .with_included(included)
+        .with_entity(cap.clone());
     if entity_protocol::is_revoked(&cap.content_hash, &view) {
         return Err("capability_revoked");
     }
@@ -6031,6 +6107,9 @@ struct GrantReads {
     sig_entity: Option<entity_entity::Entity>,
     /// The grant's `minted_under` link, when it names one and it is held.
     minted_under: Option<entity_entity::Entity>,
+    /// §5.1 `is_revoked` of that link over durable state, read ahead — `Some`
+    /// exactly when `minted_under` is.
+    minted_under_revoked: Option<bool>,
 }
 
 /// The `minted_under` a grant entity names, if it decodes.
@@ -6075,13 +6154,23 @@ async fn load_local_handler_grant(
         }
         if let Some(parent) = grant_minted_under(reads.cap_entity.as_ref()) {
             reads.minted_under = content_store.load(&parent).await?;
+            if reads.minted_under.is_some() {
+                // Durable state, NOT the request's view (see the judge).
+                reads.minted_under_revoked = Some(
+                    entity_protocol::DurableRevocationView {
+                        local_peer_id: local_pid,
+                        content_store,
+                        location_index,
+                    }
+                    .is_revoked_async(&parent)
+                    .await?,
+                );
+            }
         }
     }
     Ok(judge_local_handler_grant(
         &grant_path,
         reads,
-        location_index,
-        content_store,
         local_pid,
         local_identity_hash,
         local_key_type,
@@ -6094,8 +6183,6 @@ async fn load_local_handler_grant(
 fn judge_local_handler_grant(
     grant_path: &str,
     mut reads: GrantReads,
-    location_index: &dyn entity_store::LocationIndex,
-    content_store: &dyn entity_store::ContentStore,
     local_pid: &str,
     local_identity_hash: entity_hash::Hash,
     local_key_type: entity_crypto::KeyType,
@@ -6259,8 +6346,6 @@ fn judge_local_handler_grant(
     // a presented capability carrying `minted_under` is refused at every link
     // (`verify_capability_chain_structure`).
     if let Some(parent_hash) = token.minted_under {
-        let view =
-            crate::revocation::PeerRevocationView::new(local_pid, content_store, location_index);
         match reads.minted_under.take() {
             None => {
                 tracing::warn!(
@@ -6272,7 +6357,7 @@ fn judge_local_handler_grant(
                 return (None, None, GrantRefusal::ParentRevoked);
             }
             Some(parent_entity) => {
-                if entity_protocol::is_revoked(&parent_hash, &view) {
+                if reads.minted_under_revoked != Some(false) {
                     tracing::warn!(
                         grant_path = %grant_path,
                         minted_under = %parent_hash,
@@ -6462,7 +6547,7 @@ pub(crate) async fn outbound_sub_dispatch_authorized(
     // The target's identity hash is derived, never read off the connection:
     // §1.4 rejects keying this on "the connection the request arrived on"
     // because that makes an authority question turn on a transport predicate.
-    // `resolve_peer_id_hex` derives it from the PeerID itself for identity-form
+    // `load_peer_id_hex` derives it from the PeerID itself for identity-form
     // PIDs and falls back to state we already hold for SHA-256-form ones.
     let target_identity_hex = crate::remote::load_peer_id_hex(
         target_peer,
@@ -7050,7 +7135,7 @@ pub fn make_execute_fn(
                             &remote_peer_id,
                             &shared.keypair,
                             shared.content_store.as_ref(),
-                            shared.location_index.as_ref(),
+                            shared.pipeline.as_ref(),
                             local_pid.as_str(),
                             shared.connector.as_ref(),
                             shared.config.home_hash_format,
@@ -7215,7 +7300,8 @@ pub fn make_execute_fn(
                                 &remote_peer_id,
                                 &conn,
                                 &e.to_string(),
-                            );
+                            )
+                            .await;
                             return Err(HandlerError::Internal(format!(
                                 "remote execute to {}: {}",
                                 remote_peer_id, e
@@ -7722,7 +7808,18 @@ pub fn make_execute_fn(
                 // dropping a failed capability WIDENS the access it was armed
                 // to bound (measured: `rz_level2_sub_dispatch_gap` 403 → 200).
                 if let Some(cap_entity) = opts.capability.as_ref() {
-                    if let Err(code) = standing_principal_verifies(&shared, cap_entity, &included) {
+                    let verdict = match standing_principal_verifies(&shared, cap_entity, &included)
+                        .await
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return Ok(entity_handler::store_refusal_result(
+                                &e,
+                                "internal dispatch: the standing capability's chain",
+                            ))
+                        }
+                    };
+                    if let Err(code) = verdict {
                         tracing::warn!(
                             pattern = %resolved.pattern,
                             operation = %operation,
@@ -8695,21 +8792,26 @@ async fn decode_policy_grants_at(
     let Some(entity) = shared.content_store.load(&h).await? else {
         return Ok(None);
     };
-    Ok(decode_policy_entry(shared, path, &entity))
+    decode_policy_entry(shared, path, &entity).await
 }
 
 /// The decode and liveness half of [`decode_policy_grants_at`], over an entry
-/// already read.
-fn decode_policy_entry(
+/// already read. ⛔ **`Err` when the `minted_under` walk could not READ a link
+/// or a marker** — never a dead entry (which grants nothing) nor a live one.
+async fn decode_policy_entry(
     shared: &Arc<PeerShared>,
     path: &str,
     entity: &entity_entity::Entity,
-) -> Option<MatchedPolicy> {
+) -> Result<Option<MatchedPolicy>, entity_store::StoreError> {
     if entity.entity_type != entity_types::TYPE_CAP_POLICY_ENTRY {
-        return None;
+        return Ok(None);
     }
-    let val: ciborium::Value = ciborium::de::from_reader(entity.data.as_slice()).ok()?;
-    let map = val.as_map()?;
+    let Ok(val) = ciborium::de::from_reader::<ciborium::Value, _>(entity.data.as_slice()) else {
+        return Ok(None);
+    };
+    let Some(map) = val.as_map() else {
+        return Ok(None);
+    };
     let mut grants = None;
     let mut ttl_ms = None;
     let mut expires_at: Option<u64> = None;
@@ -8721,10 +8823,14 @@ fn decode_policy_entry(
     for (k, v) in map {
         match k.as_text() {
             Some("grants") => {
-                let arr = v.as_array()?;
+                let Some(arr) = v.as_array() else {
+                    return Ok(None);
+                };
                 let mut out = Vec::with_capacity(arr.len());
                 for entry in arr {
-                    let g = entity_capability::decode_grant_entry(entry).ok()?;
+                    let Ok(g) = entity_capability::decode_grant_entry(entry) else {
+                        return Ok(None);
+                    };
                     out.push(g);
                 }
                 grants = Some(out);
@@ -8780,12 +8886,14 @@ fn decode_policy_entry(
         }
     }
     if let Some(m) = minted_under {
-        let view = crate::revocation::OwnedRevocationView {
-            local_peer_id: shared.peer_id.as_str().to_string(),
-            content_store: shared.content_store.clone(),
-            location_index: shared.location_index.clone(),
+        // Durable state, read ahead: a link or a marker that could not be
+        // READ is `Err` (the handshake's `500 storage_error`), never dead.
+        let view = entity_protocol::DurableRevocationView {
+            local_peer_id: shared.peer_id.as_str(),
+            content_store: shared.content_store.as_ref(),
+            location_index: shared.location_index.as_ref(),
         };
-        if !shared.content_store.has(&m) || entity_protocol::is_revoked(&m, &view) {
+        if !shared.content_store.has(&m) || view.is_revoked_async(&m).await? {
             tracing::debug!(
                 path = %path,
                 minted_under = %m,
@@ -8801,13 +8909,18 @@ fn decode_policy_entry(
     // downstream.** The caller unions `matched.grants` into the floor without
     // re-checking liveness, so emptying here is what makes *"its grants
     // contribute nothing"* true at the only place that can see the flag.
-    Some(MatchedPolicy {
-        grants: if live { grants? } else { Vec::new() },
+    let grants = match (live, grants) {
+        (false, _) => Vec::new(),
+        (true, Some(g)) => g,
+        (true, None) => return Ok(None),
+    };
+    Ok(Some(MatchedPolicy {
+        grants,
         ttl_ms,
         expires_at,
         exact: true,
         live,
-    })
+    }))
 }
 
 /// Build an EXECUTE_RESPONSE error envelope for a handshake-phase

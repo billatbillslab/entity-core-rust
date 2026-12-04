@@ -33,7 +33,7 @@
 use entity_ecf::{text, to_ecf, uinteger, Value};
 use entity_entity::Entity;
 use entity_hash::{revocation_marker_path, Hash};
-use entity_store::{ContentStore, EmitContext, LocationIndex, StoreError, WritePipeline};
+use entity_store::{ContentStore, EmitContext, StoreError, WritePipeline};
 
 /// `system/capability/revocation`.
 pub const TYPE_REVOCATION: &str = "system/capability/revocation";
@@ -61,32 +61,8 @@ pub const TYPE_REVOCATION: &str = "system/capability/revocation";
 /// path that re-wrote the marker would be refused `403 permission_denied` —
 /// about a token that is, in fact, revoked. A sweep that runs twice (an
 /// exclude after an unassign) hits exactly that.
-// step 5 deletes: a synchronous helper kept for other crates' synchronous callers; the awaited sibling is `write_revocation_marker_async`.
-#[allow(clippy::disallowed_methods)]
-pub fn write_revocation_marker(
-    local_peer_id: &str,
-    token: &Hash,
-    revoked_by: Hash,
-    expires_at: Option<u64>,
-    revoked_at_ms: u64,
-    content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
-) -> bool {
-    let path = revocation_marker_path(local_peer_id, token);
-    if location_index.get(&path).is_some() {
-        return true;
-    }
-    let Some(entity) = revocation_marker(token, revoked_by, expires_at, revoked_at_ms) else {
-        return false;
-    };
-    let Ok(hash) = content_store.put(entity) else {
-        return false;
-    };
-    location_index.set(&path, hash);
-    true
-}
-
-/// [`write_revocation_marker`] through the awaited write (PLAN-2026-11-18-a
+///
+/// Through the awaited write (PLAN-2026-11-18-a
 /// step 4). Idempotent as it is. **`Err` is a marker that may not be written**:
 /// the existing one could not be read, the store refused the entity, or the
 /// pipeline refused the bind — and a revocation that wrote no marker revoked
@@ -140,25 +116,8 @@ fn revocation_marker(
 ///
 /// A link that does not resolve contributes nothing and the result is `None` —
 /// a **permanent** marker, which is the safe direction.
-// step 5 deletes: kept for `extensions/identity` (`link_cascade`) and
-// `extensions/role`, whose callers are theirs; [`load_earliest_chain_expiry`]
-// is the waiting form.
-#[allow(clippy::disallowed_methods)]
-pub fn earliest_chain_expiry(token: &Hash, content_store: &dyn ContentStore) -> Option<u64> {
-    let mut earliest: Option<u64> = None;
-    let mut current = *token;
-    for _ in 0..64 {
-        let entity = content_store.get(&current)?;
-        match chain_step(&entity, &mut earliest) {
-            ChainStep::Done(out) => return out,
-            ChainStep::Next(p) => current = p,
-        }
-    }
-    // A cycle. Permanent marker.
-    None
-}
-
-/// [`earliest_chain_expiry`] through reads that may wait and fail: the same
+///
+/// Through reads that may wait and fail: the same
 /// answer, and ⛔ **`Err` when a link is held and cannot be READ**. Read as
 /// *does not resolve*, an unreadable link answers `None` — which for a marker
 /// is permanent (the safe direction) but for a caller BOUNDING a lifetime by
@@ -209,7 +168,7 @@ mod tests {
     // a storage primitive step 5 keeps.
     #![allow(clippy::disallowed_methods)]
     use super::*;
-    use entity_store::{MemoryContentStore, MemoryLocationIndex, Unhooked};
+    use entity_store::{LocationIndex, MemoryContentStore, MemoryLocationIndex, Unhooked};
     use std::sync::Arc;
 
     /// The awaited write's pipeline: the bare index, no consumer.

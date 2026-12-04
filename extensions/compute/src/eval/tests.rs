@@ -231,7 +231,7 @@ fn make_construct(entity_type: &str, fields: &[(&str, Hash)]) -> Entity {
 fn eval_entity(cs: &dyn ContentStore, li: &dyn LocationIndex, entity: &Entity) -> ComputeValue {
     let (included, pid) = test_ctx();
     let mut budget = Budget::default_budget();
-    let mut ctx = EvalContext::new(cs, li, &included, &pid);
+    let mut ctx = EvalContext::for_rows(cs, li, &included, &pid);
     evaluate(entity, &Scope::new(), &mut budget, &mut ctx)
 }
 
@@ -291,7 +291,7 @@ fn test_lookup_scope_found() {
     let entity = make_scope_lookup("x");
     let (included, pid) = test_ctx();
     let mut budget = Budget::default_budget();
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid);
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid);
     let mut scope = Scope::new();
     scope.set("x".into(), ComputeValue::Primitive(entity_ecf::integer(99)));
     let result = evaluate(&entity, &scope, &mut budget, &mut ctx);
@@ -329,7 +329,7 @@ fn test_lookup_tree_entity() {
     let (included, _) = test_ctx();
     let mut budget = Budget::default_budget();
     let cap = wildcard_test_cap();
-    let mut ctx = EvalContext::new(&cs, &li, &included, pid).with_capability(Some(&cap));
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, pid).with_capability(Some(&cap));
     let result = evaluate(&lookup, &Scope::new(), &mut budget, &mut ctx);
 
     match result {
@@ -352,7 +352,7 @@ fn test_lookup_tree_expression() {
     let (included, _) = test_ctx();
     let mut budget = Budget::default_budget();
     let cap = wildcard_test_cap();
-    let mut ctx = EvalContext::new(&cs, &li, &included, pid).with_capability(Some(&cap));
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, pid).with_capability(Some(&cap));
     let result = evaluate(&lookup, &Scope::new(), &mut budget, &mut ctx);
     assert_eq!(result.as_i128(), Some(42));
 }
@@ -688,7 +688,7 @@ fn test_apply_closure() {
     // We need the closure entity, not the lambda. Evaluate lambda first.
     let (included, pid) = test_ctx();
     let mut budget = Budget::default_budget();
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid);
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid);
     let closure_val = evaluate(&lambda, &Scope::new(), &mut budget, &mut ctx);
 
     let closure_entity = match &closure_val {
@@ -703,7 +703,7 @@ fn test_apply_closure() {
     let apply = make_apply_closure(closure_hash, &[("x", argh)]);
 
     let mut budget2 = Budget::default_budget();
-    let mut ctx2 = EvalContext::new(&cs, &li, &included, &pid);
+    let mut ctx2 = EvalContext::for_rows(&cs, &li, &included, &pid);
     let result = evaluate(&apply, &Scope::new(), &mut budget2, &mut ctx2);
     assert_eq!(result.as_i128(), Some(6));
 }
@@ -736,7 +736,7 @@ fn test_field_extract() {
     let (included, pid) = test_ctx();
     let mut budget = Budget::default_budget();
     let cap = wildcard_test_cap();
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid).with_capability(Some(&cap));
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid).with_capability(Some(&cap));
     let result = evaluate(&field_expr, &Scope::new(), &mut budget, &mut ctx);
     match result {
         ComputeValue::Primitive(Value::Text(s)) => assert_eq!(s, "Alice"),
@@ -765,7 +765,7 @@ fn test_field_not_found() {
     let field_expr = make_field("missing", tree_lookup_h);
     let (included, pid) = test_ctx();
     let mut budget = Budget::default_budget();
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid);
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid);
     let result = evaluate(&field_expr, &Scope::new(), &mut budget, &mut ctx);
     assert!(result.is_error());
 }
@@ -803,7 +803,7 @@ fn test_field_chain_through_record_value() {
     let (included, pid) = test_ctx();
     let mut budget = Budget::default_budget();
     let cap = wildcard_test_cap();
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid).with_capability(Some(&cap));
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid).with_capability(Some(&cap));
     let result = evaluate(&outer_field, &Scope::new(), &mut budget, &mut ctx);
     match result {
         ComputeValue::Primitive(Value::Text(s)) => assert_eq!(s, "Alice"),
@@ -856,7 +856,7 @@ fn test_field_chain_through_index_of_records() {
     let (included, pid) = test_ctx();
     let mut budget = Budget::default_budget();
     let cap = wildcard_test_cap();
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid).with_capability(Some(&cap));
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid).with_capability(Some(&cap));
     let result = evaluate(&outer_field, &Scope::new(), &mut budget, &mut ctx);
     match result {
         ComputeValue::Primitive(Value::Text(s)) => assert_eq!(s, "v0"),
@@ -898,7 +898,7 @@ fn test_v319c_navigation_chain_through_construct() {
     let (included, pid) = test_ctx();
     let mut budget = Budget::default_budget();
     let cap = wildcard_test_cap();
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid).with_capability(Some(&cap));
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid).with_capability(Some(&cap));
     let result = evaluate(&name_field, &Scope::new(), &mut budget, &mut ctx);
     match result {
         ComputeValue::Primitive(Value::Text(s)) => assert_eq!(s, "alice"),
@@ -930,7 +930,7 @@ fn test_v319c_field_unwrap_kind_entity_resolves_to_entity() {
     let (included, pid) = test_ctx();
     let mut budget = Budget::default_budget();
     let cap = wildcard_test_cap();
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid).with_capability(Some(&cap));
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid).with_capability(Some(&cap));
     let result = evaluate(&inner_field, &Scope::new(), &mut budget, &mut ctx);
     match result {
         ComputeValue::Entity(e) => assert_eq!(e.entity_type, "app/user"),
@@ -959,7 +959,7 @@ fn test_v319c_materialized_construct_equals_hand_built() {
     let constructed_expr = make_construct("app/user", &[("name", name_lit_h)]);
     let (included, pid) = test_ctx();
     let mut budget = Budget::default_budget();
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid);
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid);
     let constructed = match evaluate(&constructed_expr, &Scope::new(), &mut budget, &mut ctx) {
         ComputeValue::Entity(e) => e,
         other => panic!("expected entity, got {:?}", other),
@@ -1024,7 +1024,7 @@ fn test_v319c_construct_entity_field_is_bare_hash_ref() {
 
     let (included, pid) = test_ctx();
     let mut budget = Budget::default_budget();
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid);
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid);
     let result = evaluate(&outer, &Scope::new(), &mut budget, &mut ctx);
     let outer_entity = match result {
         ComputeValue::Entity(e) => e,
@@ -1100,7 +1100,7 @@ fn test_v319c_readback_navigation_returns_hash() {
     let (included, pid) = test_ctx();
     let mut budget = Budget::default_budget();
     let cap = wildcard_test_cap();
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid).with_capability(Some(&cap));
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid).with_capability(Some(&cap));
     let result = evaluate(&inner_field, &Scope::new(), &mut budget, &mut ctx);
 
     match result {
@@ -1154,7 +1154,7 @@ fn test_v319c_inline_vs_builtin_construct_hash_agreement() {
     let inline_expr = make_construct("app/user", &[("name", name_lit_h), ("age", age_lit_h)]);
     let (included, pid) = test_ctx();
     let mut budget = Budget::default_budget();
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid);
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid);
     let inline_result = evaluate(&inline_expr, &Scope::new(), &mut budget, &mut ctx);
     let inline_hash = match inline_result {
         ComputeValue::Entity(e) => e.content_hash,
@@ -1168,7 +1168,7 @@ fn test_v319c_inline_vs_builtin_construct_hash_agreement() {
         ("age".to_string(), age_lit_h),
     ];
     let mut budget2 = Budget::default_budget();
-    let mut ctx2 = EvalContext::new(&cs, &li, &included, &pid);
+    let mut ctx2 = EvalContext::for_rows(&cs, &li, &included, &pid);
     let builtin_result = dispatch_builtin_alias(
         BUILTIN_CONSTRUCT,
         "eval",
@@ -1219,7 +1219,7 @@ fn test_v319b_n2_scope_hash_three_way_agreement() {
     let (included, pid) = test_ctx();
     let mut budget = Budget::default_budget();
     let cap = wildcard_test_cap();
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid).with_capability(Some(&cap));
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid).with_capability(Some(&cap));
     let result = evaluate(&let_expr, &Scope::new(), &mut budget, &mut ctx);
 
     let closure = match result {
@@ -1279,7 +1279,7 @@ fn test_v319b_n3_closure_captures_entity_field_navigation() {
     let (included, pid) = test_ctx();
     let mut budget = Budget::default_budget();
     let cap = wildcard_test_cap();
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid).with_capability(Some(&cap));
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid).with_capability(Some(&cap));
     let result = evaluate(&let_expr, &Scope::new(), &mut budget, &mut ctx);
 
     match result {
@@ -1308,7 +1308,7 @@ fn test_v319b_n1_closure_captures_primitive_value() {
     let (included, pid) = test_ctx();
     let mut budget = Budget::default_budget();
     let cap = wildcard_test_cap();
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid).with_capability(Some(&cap));
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid).with_capability(Some(&cap));
     let result = evaluate(&let_expr, &Scope::new(), &mut budget, &mut ctx);
 
     match result {
@@ -1391,7 +1391,7 @@ fn test_v319b_n8_missing_binding_scope_unreachable() {
     let (included, pid) = test_ctx();
     let mut budget = Budget::default_budget();
     let cap = wildcard_test_cap();
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid).with_capability(Some(&cap));
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid).with_capability(Some(&cap));
     let result = evaluate(&apply, &Scope::new(), &mut budget, &mut ctx);
 
     match result {
@@ -1440,7 +1440,7 @@ fn test_budget_exhaustion() {
     let entity = make_literal_int(42);
     let (included, pid) = test_ctx();
     let mut budget = Budget::new(0, 100);
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid);
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid);
     let result = evaluate(&entity, &Scope::new(), &mut budget, &mut ctx);
     assert!(result.is_error());
     match result {
@@ -1456,7 +1456,7 @@ fn test_depth_exhaustion() {
     let entity = make_literal_int(42);
     let (included, pid) = test_ctx();
     let mut budget = Budget::new(100, 0);
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid);
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid);
     let result = evaluate(&entity, &Scope::new(), &mut budget, &mut ctx);
     assert!(result.is_error());
     match result {
@@ -1583,7 +1583,8 @@ fn test_lookup_hash_noncompute_authorized_via_sealed_set() {
     let mut budget = Budget::default_budget();
     let mut authorized = HashSet::new();
     authorized.insert(dh);
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid).with_authorized_hashes(authorized);
+    let mut ctx =
+        EvalContext::for_rows(&cs, &li, &included, &pid).with_authorized_hashes(authorized);
     let result = evaluate(&lookup, &Scope::new(), &mut budget, &mut ctx);
     match result {
         ComputeValue::Entity(e) => assert_eq!(e.entity_type, "app/data"),
@@ -1838,7 +1839,7 @@ async fn test_tco_tail_recursive_iteration() {
     // Evaluate lambda to get closure entity
     let (included, pid) = test_ctx();
     let mut budget = Budget::default_budget();
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid);
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid);
     let lambda_entity = cs.load(&lambda_h).await.unwrap().unwrap();
     let closure_val = evaluate(&lambda_entity, &Scope::new(), &mut budget, &mut ctx);
     let closure = match &closure_val {
@@ -1868,7 +1869,7 @@ async fn test_tco_tail_recursive_iteration() {
     );
 
     let mut budget2 = Budget::new(200_000, 1_024);
-    let mut ctx2 = EvalContext::new(&cs, &li, &included, &pid);
+    let mut ctx2 = EvalContext::for_rows(&cs, &li, &included, &pid);
     let result = evaluate(&call, &Scope::new(), &mut budget2, &mut ctx2);
 
     assert_eq!(result.as_i128(), Some(2000));
@@ -1897,7 +1898,7 @@ fn perf_tco_if_chain_eval() {
 
     let (included, pid) = test_ctx();
     let mut budget = Budget::new(200_000, 1_024);
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid);
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid);
 
     let start = web_time::Instant::now();
     let result = evaluate(&outer, &Scope::new(), &mut budget, &mut ctx);
@@ -1931,7 +1932,7 @@ fn perf_tco_let_chain_eval() {
 
     let (included, pid) = test_ctx();
     let mut budget = Budget::new(200_000, 1_024);
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid);
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid);
 
     let start = web_time::Instant::now();
     let result = evaluate(&outer, &Scope::new(), &mut budget, &mut ctx);
@@ -1981,7 +1982,7 @@ fn test_tco_non_tail_recursion_still_bounded() {
 
     let (included, pid) = test_ctx();
     let mut budget = Budget::default_budget();
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid);
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid);
     let closure_val = evaluate(&body_lambda, &Scope::new(), &mut budget, &mut ctx);
     let closure = match &closure_val {
         ComputeValue::Closure(c) => c.clone(),
@@ -2002,7 +2003,7 @@ fn test_tco_non_tail_recursion_still_bounded() {
     );
 
     let mut budget2 = Budget::new(200_000, 1_024);
-    let mut ctx2 = EvalContext::new(&cs, &li, &included, &pid);
+    let mut ctx2 = EvalContext::for_rows(&cs, &li, &included, &pid);
     let result = evaluate(&call, &Scope::new(), &mut budget2, &mut ctx2);
 
     assert!(result.is_error());
@@ -2022,7 +2023,7 @@ async fn test_tco_budget_still_decrements() {
 
     let (included, pid) = test_ctx();
     let mut budget = Budget::default_budget();
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid);
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid);
     let lambda_entity = cs.load(&lambda_h).await.unwrap().unwrap();
     let closure_val = evaluate(&lambda_entity, &Scope::new(), &mut budget, &mut ctx);
     let closure = match &closure_val {
@@ -2046,7 +2047,7 @@ async fn test_tco_budget_still_decrements() {
     );
 
     let mut budget2 = Budget::new(50, 1_024);
-    let mut ctx2 = EvalContext::new(&cs, &li, &included, &pid);
+    let mut ctx2 = EvalContext::for_rows(&cs, &li, &included, &pid);
     let result = evaluate(&call, &Scope::new(), &mut budget2, &mut ctx2);
 
     assert!(result.is_error());
@@ -2082,7 +2083,7 @@ fn test_relative_tree_lookup() {
     let (included, _) = test_ctx();
     let mut budget = Budget::default_budget();
     let cap = wildcard_test_cap();
-    let mut ctx = EvalContext::new(&cs, &li, &included, pid)
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, pid)
         .with_capability(Some(&cap))
         .with_subgraph_root(Some("app/compute/job1".to_string()));
     let result = evaluate(&lookup, &Scope::new(), &mut budget, &mut ctx);
@@ -2103,7 +2104,7 @@ fn test_relative_tree_lookup_dependency_tracking() {
     let (included, _) = test_ctx();
     let mut budget = Budget::default_budget();
     let cap = wildcard_test_cap();
-    let mut ctx = EvalContext::new(&cs, &li, &included, pid)
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, pid)
         .with_capability(Some(&cap))
         .with_subgraph_root(Some("root".to_string()));
     ctx.dependency_paths = Some(Vec::new());
@@ -2129,7 +2130,7 @@ fn test_absolute_tree_lookup_unchanged() {
     let (included, _) = test_ctx();
     let mut budget = Budget::default_budget();
     let cap = wildcard_test_cap();
-    let mut ctx = EvalContext::new(&cs, &li, &included, pid)
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, pid)
         .with_capability(Some(&cap))
         .with_subgraph_root(Some("some/other/root".to_string()));
     let result = evaluate(&lookup, &Scope::new(), &mut budget, &mut ctx);
@@ -2194,7 +2195,7 @@ fn test_lookup_tree_no_capability_denies() {
     let lookup = make_tree_lookup("app/cell/A1");
     let (included, _) = test_ctx();
     let mut budget = Budget::default_budget();
-    let mut ctx = EvalContext::new(&cs, &li, &included, pid);
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, pid);
     let result = evaluate(&lookup, &Scope::new(), &mut budget, &mut ctx);
     match result {
         ComputeValue::Error(ComputeError::PermissionDenied(_)) => {}
@@ -2218,7 +2219,7 @@ fn test_lookup_tree_capability_out_of_scope_denies() {
     let mut budget = Budget::default_budget();
     // Cap covers app/* only, not system/secret/*.
     let cap = cap_with_tree_read(vec!["app/*"]);
-    let mut ctx = EvalContext::new(&cs, &li, &included, pid).with_capability(Some(&cap));
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, pid).with_capability(Some(&cap));
     let result = evaluate(&lookup, &Scope::new(), &mut budget, &mut ctx);
     match result {
         ComputeValue::Error(ComputeError::PermissionDenied(_)) => {}
@@ -2241,7 +2242,7 @@ fn test_lookup_tree_capability_in_scope_allows() {
     let (included, _) = test_ctx();
     let mut budget = Budget::default_budget();
     let cap = cap_with_tree_read(vec!["app/*"]);
-    let mut ctx = EvalContext::new(&cs, &li, &included, pid).with_capability(Some(&cap));
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, pid).with_capability(Some(&cap));
     let result = evaluate(&lookup, &Scope::new(), &mut budget, &mut ctx);
     assert_eq!(result.as_i128(), Some(123));
 }
@@ -2297,7 +2298,8 @@ fn test_handler_dispatch_with_callback() {
         ComputeValue::Primitive(entity_ecf::integer(42))
     });
 
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid).with_dispatch_execute(Some(dispatch));
+    let mut ctx =
+        EvalContext::for_rows(&cs, &li, &included, &pid).with_dispatch_execute(Some(dispatch));
     let result = evaluate(&apply, &Scope::new(), &mut budget, &mut ctx);
     assert_eq!(result.as_i128(), Some(42));
 }
@@ -2447,7 +2449,7 @@ fn test_apply_capability_field_dual_check_denies_outside_handler_grant() {
     let dispatch: TestDispatchFn =
         Box::new(|_, _, _, _, _| ComputeValue::Primitive(entity_ecf::integer(0)));
 
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid)
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid)
         .with_capability(Some(&handler_grant))
         .with_authorized_hashes(authorized)
         .with_dispatch_execute(Some(dispatch));
@@ -2501,7 +2503,7 @@ fn test_apply_capability_field_dual_check_passes_within_handler_grant() {
         ComputeValue::Primitive(entity_ecf::integer(99))
     });
 
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid)
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid)
         .with_capability(Some(&handler_grant))
         .with_authorized_hashes(authorized)
         .with_dispatch_execute(Some(dispatch));
@@ -2542,7 +2544,7 @@ fn test_apply_capability_field_without_resource_is_invalid() {
     let dispatch: TestDispatchFn =
         Box::new(|_, _, _, _, _| ComputeValue::Primitive(entity_ecf::integer(0)));
 
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid)
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid)
         .with_capability(Some(&handler_grant))
         .with_authorized_hashes(authorized)
         .with_dispatch_execute(Some(dispatch));
@@ -2607,7 +2609,7 @@ fn test_apply_params_entity_uses_handler_input_type() {
     });
 
     let cap = wildcard_test_cap();
-    let mut ctx = EvalContext::new(&cs, &li, &included, pid)
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, pid)
         .with_capability(Some(&cap))
         .with_dispatch_execute(Some(dispatch));
     let _ = evaluate(&apply, &Scope::new(), &mut budget, &mut ctx);
@@ -2636,7 +2638,7 @@ fn test_apply_params_entity_falls_back_to_primitive_map() {
     });
 
     let cap = wildcard_test_cap();
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid)
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid)
         .with_capability(Some(&cap))
         .with_dispatch_execute(Some(dispatch));
     let _ = evaluate(&apply, &Scope::new(), &mut budget, &mut ctx);
@@ -2665,7 +2667,7 @@ fn test_apply_no_capability_field_uses_default() {
     });
 
     let cap = wildcard_test_cap();
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid)
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid)
         .with_capability(Some(&cap))
         .with_dispatch_execute(Some(dispatch));
     let result = evaluate(&apply, &Scope::new(), &mut budget, &mut ctx);
@@ -2998,7 +3000,7 @@ fn test_sa1_eval_value_type_entity_returns_as_is() {
     assert_eq!(closure_entity.entity_type, TYPE_CLOSURE);
 
     let mut budget = Budget::default_budget();
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid);
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid);
     let result = evaluate(&closure_entity, &Scope::new(), &mut budget, &mut ctx);
     // SA-1: returned as-is. Either ComputeValue::Closure or ComputeValue::Entity
     // carrying the closure entity is acceptable; both round-trip downstream.

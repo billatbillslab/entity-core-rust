@@ -1,10 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use ciborium::Value;
 use entity_ecf::ValueExt;
 use entity_entity::Entity;
 use entity_hash::Hash;
-use entity_store::ContentStore;
 
 use crate::eval::resolve_relative_path;
 use crate::types::*;
@@ -57,23 +56,7 @@ pub trait ExpressionVisitor {
 // Graph walker
 // ---------------------------------------------------------------------------
 
-// step 5 deletes: the synchronous walk (`register_subgraph_dependencies`,
-// `audit_subgraph`). A caller that can wait walks through
-// `walk_expression_graph_with` over what it loaded (`load_for_sync_walk`).
-#[allow(clippy::disallowed_methods)]
-pub fn walk_expression_graph(
-    entity: &Entity,
-    visitor: &mut dyn ExpressionVisitor,
-    content_store: &dyn ContentStore,
-    included: &HashMap<Hash, Entity>,
-    root_path: Option<&str>,
-) {
-    let resolve =
-        |h: &Hash| -> Option<Entity> { included.get(h).cloned().or_else(|| content_store.get(h)) };
-    walk_expression_graph_with(entity, visitor, &resolve, root_path);
-}
-
-/// [`walk_expression_graph`] over a resolver: the walk reads every referenced
+/// Over a resolver: the walk reads every referenced
 /// entity through `resolve` and through nothing else.
 pub fn walk_expression_graph_with(
     entity: &Entity,
@@ -415,20 +398,7 @@ impl ExpressionVisitor for SubgraphAuditor {
 // Convenience functions
 // ---------------------------------------------------------------------------
 
-// step 5: calls a synchronous form (K-63).
-#[allow(clippy::disallowed_methods)]
-pub fn walk_tree_lookups(
-    entity: &Entity,
-    content_store: &dyn ContentStore,
-    included: &HashMap<Hash, Entity>,
-    root_path: Option<&str>,
-) -> Vec<String> {
-    let mut collector = DependencyCollector::new();
-    walk_expression_graph(entity, &mut collector, content_store, included, root_path);
-    collector.paths
-}
-
-/// [`walk_tree_lookups`] over a resolver ([`walk_expression_graph_with`]).
+/// Over a resolver ([`walk_expression_graph_with`]).
 pub fn walk_tree_lookups_with(
     entity: &Entity,
     resolve: &dyn Fn(&Hash) -> Option<Entity>,
@@ -439,20 +409,7 @@ pub fn walk_tree_lookups_with(
     collector.paths
 }
 
-// step 5: calls a synchronous form (K-63).
-#[allow(clippy::disallowed_methods)]
-pub fn audit_subgraph(
-    entity: &Entity,
-    content_store: &dyn ContentStore,
-    included: &HashMap<Hash, Entity>,
-    root_path: Option<&str>,
-) -> SubgraphAuditor {
-    let mut auditor = SubgraphAuditor::new();
-    walk_expression_graph(entity, &mut auditor, content_store, included, root_path);
-    auditor
-}
-
-/// [`audit_subgraph`] over a resolver ([`walk_expression_graph_with`]).
+/// Over a resolver ([`walk_expression_graph_with`]).
 pub fn audit_subgraph_with(
     entity: &Entity,
     resolve: &dyn Fn(&Hash) -> Option<Entity>,
@@ -478,6 +435,7 @@ pub fn deterministic_id(root_path: &str) -> String {
 mod tests {
     use super::*;
     use entity_store::{ContentStore, MemoryContentStore};
+    use std::collections::HashMap;
 
     fn make_literal_int(n: i64) -> Entity {
         let data = entity_ecf::cbor_map! {

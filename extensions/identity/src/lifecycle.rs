@@ -72,18 +72,16 @@ fn qualified(ctx: &IdentityCtx, bare: &str) -> String {
 }
 
 /// An attestation found as any entity is found: held, or carried with the
-/// request (item 55, *"carried with the event, held, or fetched"*).
-// step 5: kept for the synchronous verification stack (`identity_verify_cert`
-// and the lifecycle walks the sync hooks reach); a failed read is *not
-// found*, which fails closed. The invoked road uses [`load_attestation`].
-#[allow(clippy::disallowed_methods)]
+/// request (item 55, *"carried with the event, held, or fetched"*). Read
+/// through the ctx's `reads`; the invoked road's first read is
+/// `IdentityHandler::load_attestation`.
 pub(crate) fn find_attestation(h: &Hash, ctx: &IdentityCtx) -> Option<AttestationData> {
     ctx.attestation_index.get(h).or_else(|| {
         let e = ctx
             .included
             .get(h)
             .cloned()
-            .or_else(|| ctx.content_store.get(h))?;
+            .or_else(|| ctx.reads.entity(h))?;
         (e.entity_type == entity_types::TYPE_ATTESTATION)
             .then(|| AttestationData::from_entity(&e).ok())
             .flatten()
@@ -95,14 +93,16 @@ pub(crate) fn find_attestation(h: &Hash, ctx: &IdentityCtx) -> Option<Attestatio
 /// could not read it**, never *not an attestation*.
 pub(crate) async fn load_attestation(
     h: &Hash,
-    ctx: &IdentityCtx<'_>,
+    attestation_index: &entity_attestation::AttestationIndex,
+    included: &std::collections::HashMap<Hash, entity_entity::Entity>,
+    content_store: &dyn entity_store::ContentStore,
 ) -> Result<Option<AttestationData>, entity_store::StoreError> {
-    if let Some(a) = ctx.attestation_index.get(h) {
+    if let Some(a) = attestation_index.get(h) {
         return Ok(Some(a));
     }
-    let e = match ctx.included.get(h).cloned() {
+    let e = match included.get(h).cloned() {
         Some(e) => e,
-        None => match ctx.content_store.load(h).await? {
+        None => match content_store.load(h).await? {
             Some(e) => e,
             None => return Ok(None),
         },
@@ -175,15 +175,11 @@ pub(crate) fn lifecycle_bindings(
 
 /// The reader's anchor as one of the identity's agents: `peer-config`'s
 /// `trusts_quorum`, the anchor `resolve_controller_for_grants` already uses.
-// step 5: read by the §6.3 phase-2 cap effects and the lifecycle walks, which
-// stay synchronous (the verdict walks cannot wait). ⚠ A `peer-config` that
-// fails to read is no anchor here; on the awaited road the cap effects read
-// it first through `read_peer_config_on`, so a failure there is reported
-// before this runs. On the synchronous road (step 5 deletes it) it is not.
-#[allow(clippy::disallowed_methods)]
+/// Read through the ctx's `reads`: under `read_ahead` a `peer-config` that
+/// fails to read is the caller's `Err`, never *no anchor*.
 pub(crate) fn agent_anchor(ctx: &IdentityCtx) -> Option<Hash> {
-    let pc_hash = ctx.location_index.get(&qualified(ctx, PATH_PEER_CONFIG))?;
-    let pc = PeerConfigData::from_entity(&ctx.content_store.get(&pc_hash)?).ok()?;
+    let pc_hash = ctx.reads.locate(&qualified(ctx, PATH_PEER_CONFIG))?;
+    let pc = PeerConfigData::from_entity(&ctx.reads.entity(&pc_hash)?).ok()?;
     (pc.trusts_quorum != Hash::zero()).then_some(pc.trusts_quorum)
 }
 
@@ -228,13 +224,11 @@ pub(crate) fn handle_bearing(
 /// confined `mode: public` link carried in `included` and bound nowhere
 /// authorized the cert below it here and was refused at go (go
 /// `underPublic`): one statement, two verdicts, decided by storage.
-// step 5: a sync walk callback (`identity_verify_cert` step 4a, under the
-// resolver and the verifier, which cannot wait). ⚠ On a medium whose
-// synchronous index read answers *unbound* on a failure, a public binding
-// reads as unbound and the statement is placed by its `mode` instead.
-#[allow(clippy::disallowed_methods)]
+// Bindings read through the ctx's `reads` (`identity_verify_cert` step 4a):
+// under `read_ahead` a binding that fails to read is the caller's `Err`,
+// never *unbound* (which placed the statement by its `mode`).
 pub(crate) fn under_public(h: &Hash, a: &AttestationData, ctx: &IdentityCtx) -> bool {
-    let at = |bare: String| ctx.location_index.get(&qualified(ctx, &bare)) == Some(*h);
+    let at = |bare: String| ctx.reads.locate(&qualified(ctx, &bare)) == Some(*h);
     if at(path_public_cert(h)) {
         return true;
     }
@@ -262,10 +256,9 @@ pub(crate) fn under_public(h: &Hash, a: &AttestationData, ctx: &IdentityCtx) -> 
 /// The cert is bound under `public/cert/`. One this reader holds at no tier
 /// path (carried with the event) is placed by its `mode`, which is where §5.3
 /// binds it.
-// step 5: as `under_public`.
-#[allow(clippy::disallowed_methods)]
+// Read as `under_public`.
 fn bound_public(h: &Hash, a: &AttestationData, ctx: &IdentityCtx) -> bool {
-    let at = |bare: String| ctx.location_index.get(&qualified(ctx, &bare)) == Some(*h);
+    let at = |bare: String| ctx.reads.locate(&qualified(ctx, &bare)) == Some(*h);
     if at(path_public_cert(h)) {
         return true;
     }
@@ -324,16 +317,13 @@ fn own_anchor(named: &Hash, ctx: &IdentityCtx) -> Option<Hash> {
     own_quorum_certified(&anchor, named, ctx).then_some(anchor)
 }
 
-/// The contacts entry for `handle`: the publish hash it caches.
-// step 5: a sync walk callback (§9.4's anchor, read inside the verdict). ⚠
-// On a medium whose synchronous index read answers *unbound* on a failure,
-// an entry reads as absent: a reader with no entry refuses a contact's
-// recovery (fail closed), but `seed_contacts_cache` would then seed as for a
-// first contact — gated on the handle's own signature (item 54).
-#[allow(clippy::disallowed_methods)]
+/// The contacts entry for `handle`: the publish hash it caches. Read through
+/// the ctx's `reads`: under `read_ahead` an entry that fails to read is the
+/// caller's `Err`, never *no entry* (which `seed_contacts_cache` would have
+/// seeded as for a first contact).
 pub(crate) fn contacts_entry(handle: &Hash, ctx: &IdentityCtx) -> Option<Hash> {
-    ctx.location_index
-        .get(&qualified(ctx, &path_contact_quorum_publish(handle)))
+    ctx.reads
+        .locate(&qualified(ctx, &path_contact_quorum_publish(handle)))
 }
 
 /// The `quorum-publish` a contacts entry names.

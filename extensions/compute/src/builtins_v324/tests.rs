@@ -129,7 +129,7 @@ fn eval_entity(cs: &dyn ContentStore, li: &dyn LocationIndex, entity: &Entity) -
     let included: HashMap<Hash, Entity> = HashMap::new();
     let pid = TEST_PID.to_string();
     let mut budget = Budget::default_budget();
-    let mut ctx = EvalContext::new(cs, li, &included, &pid);
+    let mut ctx = EvalContext::for_rows(cs, li, &included, &pid);
     evaluate(entity, &Scope::new(), &mut budget, &mut ctx)
 }
 
@@ -584,7 +584,7 @@ fn concat_refuses_the_array_of_hashes_shape_d3_withdrew() {
     let included: HashMap<Hash, Entity> = HashMap::new();
     let pid = TEST_PID.to_string();
     let mut budget = Budget::default_budget();
-    let mut ctx = EvalContext::new(&cs, &li, &included, &pid);
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid);
     let got = crate::builtins::dispatch_builtin(
         BUILTIN_CONCAT,
         "eval",

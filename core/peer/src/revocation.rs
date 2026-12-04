@@ -33,12 +33,11 @@
 //! does not survive the mechanism.*
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
 
 use entity_entity::Entity;
 use entity_hash::Hash;
 use entity_protocol::RevocationView;
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::ReadAhead;
 
 /// An envelope's `included`, whichever map shape the call site holds.
 ///
@@ -85,18 +84,24 @@ impl IncludedLookup for HashMap<Hash, Entity> {
     }
 }
 
-/// The §5.1 reads, bound to this peer's store, tree and this request's
-/// `included`.
+/// The §5.1 reads over what an async caller read ahead
+/// (`entity_store::read_ahead`), and this request's `included`.
 ///
 /// `included` is the envelope's, so a chain that arrives in-band resolves —
 /// §5.1's convention is **store-first, then `included`**, and both halves
 /// matter: store-first so a locally-bound marker or identity wins over anything
 /// the wire supplies, `included` at all so a references-only frame can be
 /// walked.
-pub struct PeerRevocationView<'a> {
-    local_peer_id: &'a str,
-    content_store: &'a dyn ContentStore,
-    location_index: &'a dyn LocationIndex,
+///
+/// ⛔ **The view reads no store itself** (step 5): the durable half is
+/// [`entity_protocol::ReadAheadRevocationView`] over the caller's
+/// [`ReadAhead`], filled with the reads that wait. Run the walk under
+/// `entity_store::read_ahead` with **no carried entities**, so the store is
+/// asked first; a body or a marker that could not be READ is the caller's
+/// `Err` (`500 storage_error`), never a link that does not resolve (which is
+/// *revoked*) and never an unbound marker.
+pub struct PeerRevocationView<'a, 'c> {
+    durable: entity_protocol::ReadAheadRevocationView<'a, 'c>,
     included: Option<&'a (dyn IncludedLookup + 'a)>,
     /// Entities the caller holds that are in neither place yet — a §7a.2a
     /// in-band presented capability, which is in the store under no hash until
@@ -105,16 +110,10 @@ pub struct PeerRevocationView<'a> {
     extra: Vec<Entity>,
 }
 
-impl<'a> PeerRevocationView<'a> {
-    pub fn new(
-        local_peer_id: &'a str,
-        content_store: &'a dyn ContentStore,
-        location_index: &'a dyn LocationIndex,
-    ) -> Self {
+impl<'a, 'c> PeerRevocationView<'a, 'c> {
+    pub fn new(local_peer_id: &'a str, reads: &'a ReadAhead<'c>) -> Self {
         Self {
-            local_peer_id,
-            content_store,
-            location_index,
+            durable: entity_protocol::ReadAheadRevocationView::new(local_peer_id, reads),
             included: None,
             extra: Vec::new(),
         }
@@ -131,33 +130,22 @@ impl<'a> PeerRevocationView<'a> {
     }
 }
 
-impl RevocationView for PeerRevocationView<'_> {
-    // step 5: `RevocationView::resolve` is a synchronous trait method on the
-    // revocation walk, which the write path reaches too. A link it cannot
-    // resolve is reported revoked (`is_revoked`'s fail-closed arm).
-    #[allow(clippy::disallowed_methods)]
+impl RevocationView for PeerRevocationView<'_, '_> {
     fn resolve(&self, h: &Hash) -> Option<Entity> {
         if let Some(e) = self.extra.iter().find(|e| &e.content_hash == h) {
             return Some(e.clone());
         }
-        self.content_store
-            .get(h)
+        self.durable
+            .resolve(h)
             .or_else(|| self.included.and_then(|m| m.get_included(h)))
     }
 
-    // step 5: `RevocationView::locate` is a synchronous trait method of
-    // `entity_protocol`'s revocation walk (`is_revoked`), which cannot wait.
-    // ⚠ It reads the marker binding, so a medium whose synchronous `get`
-    // answered *unbound* on a failed read would fail OPEN here (no marker,
-    // not revoked); the in-memory media cannot fail, and SQLite's `get` stops
-    // the process rather than answer.
-    #[allow(clippy::disallowed_methods)]
     fn locate(&self, path: &str) -> Option<Hash> {
-        self.location_index.get(path)
+        self.durable.locate(path)
     }
 
     fn local_peer_id(&self) -> &str {
-        self.local_peer_id
+        self.durable.local_peer_id()
     }
 
     // ⛔ **THE `signature_for` OVERRIDE IS DELETED, UNCALLED** (F159's sweep,
@@ -176,33 +164,6 @@ impl RevocationView for PeerRevocationView<'_> {
     // being the sole revocation authority.
 }
 
-/// A view over an `Arc`-held store, for the sites that do not have borrows to
-/// hand (the handshake, `connect:renew`, the liveness sweep).
-pub struct OwnedRevocationView {
-    pub local_peer_id: String,
-    pub content_store: Arc<dyn ContentStore>,
-    pub location_index: Arc<dyn LocationIndex>,
-}
-
-impl RevocationView for OwnedRevocationView {
-    // step 5: as `PeerRevocationView::resolve`.
-    #[allow(clippy::disallowed_methods)]
-    fn resolve(&self, h: &Hash) -> Option<Entity> {
-        self.content_store.get(h)
-    }
-
-    // step 5: `RevocationView::locate` is a synchronous trait method of
-    // `entity_protocol`'s revocation walk (`is_revoked`), which cannot wait.
-    // ⚠ It reads the marker binding, so a medium whose synchronous `get`
-    // answered *unbound* on a failed read would fail OPEN here (no marker,
-    // not revoked); the in-memory media cannot fail, and SQLite's `get` stops
-    // the process rather than answer.
-    #[allow(clippy::disallowed_methods)]
-    fn locate(&self, path: &str) -> Option<Hash> {
-        self.location_index.get(path)
-    }
-
-    fn local_peer_id(&self) -> &str {
-        &self.local_peer_id
-    }
-}
+// ⛔ **`OwnedRevocationView` is DELETED** (step 5): it read the store
+// synchronously for the handshake's policy-entry check, its one caller, which
+// now reads ahead through `entity_protocol::DurableRevocationView::is_revoked_async`.

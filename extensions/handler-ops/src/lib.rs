@@ -49,9 +49,10 @@ pub struct HandlersHandler {
     content_store: Arc<dyn ContentStore>,
     location_index: Arc<dyn LocationIndex>,
     /// The write pipeline this handler binds through ([`Self::with_pipeline`]).
-    /// `None` only for a handler built with [`Self::new`] alone, which writes
-    /// through the synchronous writes until step 5 deletes them.
-    pipeline: Option<Arc<dyn WritePipeline>>,
+    /// ⚠ Until the peer supplies it, an [`entity_store::Unhooked`] over
+    /// `location_index` (a peer always does: `core/peer` builds this handler
+    /// `.with_pipeline(..)`), so every write here is the awaited one.
+    pipeline: Arc<dyn WritePipeline>,
     local_peer_id: String,
     qualified_pattern: String,
     /// Local peer identity hash — used as granter+grantee for self-grants
@@ -87,8 +88,8 @@ impl HandlersHandler {
         let qualified_pattern = format!("/{}/system/handler", local_peer_id);
         Self {
             content_store,
+            pipeline: Arc::new(entity_store::Unhooked::new(location_index.clone())),
             location_index,
-            pipeline: None,
             local_peer_id,
             qualified_pattern,
             identity_hash,
@@ -103,7 +104,7 @@ impl HandlersHandler {
     /// registration. The pipeline is also the index this handler reads.
     pub fn with_pipeline(mut self, pipeline: Arc<dyn WritePipeline>) -> Self {
         self.location_index = pipeline.clone();
-        self.pipeline = Some(pipeline);
+        self.pipeline = pipeline;
         self
     }
 
@@ -952,143 +953,74 @@ impl HandlersHandler {
                 error_entity("internal_error", &format!("content store put: {}", e)),
             )
         })?;
-        match &self.pipeline {
-            Some(pipeline) => {
-                let cascade = pipeline
-                    .set_async(qualified_path, h, EmitContext::default())
-                    .await;
-                match entity_handler::write_refusal_result(&cascade, qualified_path) {
-                    Some(refused) => Err(refused),
-                    None => Ok(()),
-                }
-            }
-            None => {
-                self.bind_unwired(qualified_path, h);
-                Ok(())
-            }
+        let cascade = self
+            .pipeline
+            .set_async(qualified_path, h, EmitContext::default())
+            .await;
+        match entity_handler::write_refusal_result(&cascade, qualified_path) {
+            Some(refused) => Err(refused),
+            None => Ok(()),
         }
     }
 
     /// Unbind `qualified_path`: `Err(refusal)` when the removal did not land.
     async fn unbind(&self, qualified_path: &str) -> Result<(), HandlerResult> {
-        match &self.pipeline {
-            Some(pipeline) => {
-                let (_, cascade) = pipeline
-                    .remove_async(qualified_path, EmitContext::default())
-                    .await;
-                match entity_handler::write_refusal_result(&cascade, qualified_path) {
-                    Some(refused) => Err(refused),
-                    None => Ok(()),
-                }
-            }
-            None => {
-                self.unbind_unwired(qualified_path);
-                Ok(())
-            }
+        let (_, cascade) = self
+            .pipeline
+            .remove_async(qualified_path, EmitContext::default())
+            .await;
+        match entity_handler::write_refusal_result(&cascade, qualified_path) {
+            Some(refused) => Err(refused),
+            None => Ok(()),
         }
     }
 
-    // step 5 deletes: a handler built without `with_pipeline` writes through
-    // the synchronous writes, which report nothing.
-    #[allow(clippy::disallowed_methods)]
-    fn bind_unwired(&self, qualified_path: &str, h: Hash) {
-        self.location_index.set(qualified_path, h);
-    }
-
-    // step 5 deletes: as `bind_unwired`.
-    #[allow(clippy::disallowed_methods)]
-    fn unbind_unwired(&self, qualified_path: &str) {
-        self.location_index.remove(qualified_path);
-    }
-
-    /// `keep_ahead`, awaited when the pipeline is wired.
-    // step 5: calls a synchronous form (K-63).
-    #[allow(clippy::disallowed_methods)]
+    /// `keep_ahead`, awaited, on the handler's pipeline.
     async fn keep_ahead(
         &self,
         signature: &Entity,
         identity: &Entity,
         window: &entity_store::Retentions,
     ) -> Result<entity_handler::Kept, entity_handler::KeepRefusal> {
-        match &self.pipeline {
-            Some(pipeline) => {
-                entity_handler::keep_ahead_async(
-                    signature,
-                    identity,
-                    self.content_store.as_ref(),
-                    pipeline.as_ref(),
-                    window,
-                    EmitContext::default(),
-                )
-                .await
-                .0
-            }
-            None => {
-                entity_handler::keep_ahead(
-                    signature,
-                    identity,
-                    self.content_store.as_ref(),
-                    self.location_index.as_ref(),
-                    window,
-                )
-                .0
-            }
-        }
+        entity_handler::keep_ahead_async(
+            signature,
+            identity,
+            self.content_store.as_ref(),
+            self.pipeline.as_ref(),
+            window,
+            EmitContext::default(),
+        )
+        .await
+        .0
     }
 
-    /// `keep_chain`, awaited when the pipeline is wired.
-    // step 5: calls a synchronous form (K-63).
-    #[allow(clippy::disallowed_methods)]
+    /// `keep_chain`, awaited, on the handler's pipeline.
     async fn keep_chain(
         &self,
         chain: &[Entity],
         included: &std::collections::HashMap<Hash, Entity>,
         effect: &str,
     ) -> Result<(), entity_handler::KeepRefusal> {
-        match &self.pipeline {
-            Some(pipeline) => {
-                entity_handler::keep_chain_async(
-                    chain,
-                    included,
-                    effect,
-                    self.content_store.as_ref(),
-                    pipeline.as_ref(),
-                    &self.retentions,
-                )
-                .await
-            }
-            None => entity_handler::keep_chain(
-                chain,
-                included,
-                effect,
-                self.content_store.as_ref(),
-                self.location_index.as_ref(),
-                &self.retentions,
-            ),
-        }
+        entity_handler::keep_chain_async(
+            chain,
+            included,
+            effect,
+            self.content_store.as_ref(),
+            self.pipeline.as_ref(),
+            &self.retentions,
+        )
+        .await
     }
 
-    /// The grant's issuance record (`record_issuance`), awaited when the pipeline is wired.
-    // step 5: calls a synchronous form (K-63).
-    #[allow(clippy::disallowed_methods)]
+    /// The grant's issuance record (`record_issuance_async`), on the handler's pipeline.
     async fn note_issuance(&self, root: &Entity) -> Result<(), entity_store::StoreError> {
-        match &self.pipeline {
-            Some(pipeline) => {
-                entity_handler::record_issuance_async(
-                    &self.local_peer_id,
-                    root,
-                    self.content_store.as_ref(),
-                    pipeline.as_ref(),
-                )
-                .await
-            }
-            None => entity_handler::record_issuance(
-                &self.local_peer_id,
-                root,
-                self.content_store.as_ref(),
-                self.location_index.as_ref(),
-            ),
-        }
+        entity_handler::record_issuance_async(
+            &self.local_peer_id,
+            root,
+            self.content_store.as_ref(),
+            self.pipeline.as_ref(),
+        )
+        .await
     }
 
     /// The binding did not happen: end the generation through reads that wait
@@ -1960,14 +1892,15 @@ mod tests {
         let (l, l_sig, granter) = signed_link(31, None, 1);
         let (other, other_sig, other_granter) = signed_link(32, None, 2);
         let (child, child_sig, child_granter) = signed_link(33, Some(l.content_hash), 3);
-        let keep_l = || {
-            entity_handler::keep_with_identity(
+        let keep_l = async || {
+            entity_handler::keep_with_identity_async(
                 &l_sig,
                 &granter,
                 handler.content_store.as_ref(),
-                handler.location_index.as_ref(),
+                &entity_store::Unhooked::new(handler.location_index.clone()),
                 &retentions,
             )
+            .await
         };
         let h = &handler;
         let call = |ctx: HandlerContext| async move {
@@ -1976,10 +1909,13 @@ mod tests {
         };
 
         call(presenting("register", pattern, &l, &[&l_sig, &granter])).await;
-        assert!(keep_l().is_ok(), "registered under L: L is held");
+        assert!(keep_l().await.is_ok(), "registered under L: L is held");
         call(presenting("unregister", pattern, &l, &[&l_sig, &granter])).await;
         assert!(
-            matches!(keep_l(), Err(entity_handler::KeepRefusal::TargetNotHeld)),
+            matches!(
+                keep_l().await,
+                Err(entity_handler::KeepRefusal::TargetNotHeld)
+            ),
             "unregister ended the registration's retention"
         );
         call(presenting(
@@ -1990,7 +1926,10 @@ mod tests {
         ))
         .await;
         assert!(
-            matches!(keep_l(), Err(entity_handler::KeepRefusal::TargetNotHeld)),
+            matches!(
+                keep_l().await,
+                Err(entity_handler::KeepRefusal::TargetNotHeld)
+            ),
             "a register whose chain does not contain L holds nothing of it"
         );
         call(presenting(
@@ -2008,7 +1947,7 @@ mod tests {
         ))
         .await;
         assert!(
-            keep_l().is_ok(),
+            keep_l().await.is_ok(),
             "a register whose chain contains L holds it (per target)"
         );
     }

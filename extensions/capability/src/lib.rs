@@ -585,16 +585,29 @@ impl CapabilityHandler {
         let Some(entity) = self.content_store.load(&h).await? else {
             return Ok(None);
         };
-        Ok(self.decode_policy_entry(path, &entity))
+        self.decode_policy_entry(path, &entity).await
     }
 
     /// [`Self::read_policy_entry`]'s decode, over an entity already read.
-    fn decode_policy_entry(&self, path: &str, entity: &Entity) -> Option<PolicyEntry> {
+    /// ⛔ **`Err` when the entry's `minted_under` walk could not READ a link
+    /// or a marker** (step 5 (d2)): the synchronous walk read a failed read as
+    /// an unresolvable link, so the entry was dead and granted nothing — a
+    /// storage failure answered as a revocation.
+    async fn decode_policy_entry(
+        &self,
+        path: &str,
+        entity: &Entity,
+    ) -> Result<Option<PolicyEntry>, StoreError> {
         if entity.entity_type != TYPE_CAP_POLICY_ENTRY {
-            return None;
+            return Ok(None);
         }
-        let val: ciborium::Value = ciborium::de::from_reader(entity.data.as_slice()).ok()?;
-        let map = val.as_map()?;
+        let Ok(val) = ciborium::de::from_reader::<ciborium::Value, _>(entity.data.as_slice())
+        else {
+            return Ok(None);
+        };
+        let Some(map) = val.as_map() else {
+            return Ok(None);
+        };
         let mut grants: Option<Vec<GrantEntry>> = None;
         let mut ttl_ms: Option<u64> = None;
         let mut expires_at: Option<u64> = None;
@@ -602,10 +615,14 @@ impl CapabilityHandler {
         for (k, v) in map {
             match k.as_text() {
                 Some("grants") => {
-                    let arr = v.as_array()?;
+                    let Some(arr) = v.as_array() else {
+                        return Ok(None);
+                    };
                     let mut out = Vec::with_capacity(arr.len());
                     for entry in arr {
-                        let g = decode_grant_entry(entry).ok()?;
+                        let Ok(g) = decode_grant_entry(entry) else {
+                            return Ok(None);
+                        };
                         out.push(g);
                     }
                     grants = Some(out);
@@ -649,9 +666,9 @@ impl CapabilityHandler {
         // the configurer's token, and resolving it from a request's view would
         // let a caller carry a fresh copy of a revoked one and re-animate a
         // ceiling.
-        // The rule is `entity_protocol::stored_authority_live`, which
+        // The rule is `entity_protocol::stored_authority_live_async`, which
         // IDENTITY's `peer_config` (repair set §7.6 rule 3) answers to as well.
-        let live = entity_protocol::stored_authority_live(
+        let live = entity_protocol::stored_authority_live_async(
             expires_at,
             minted_under,
             &entity_protocol::DurableRevocationView {
@@ -659,7 +676,8 @@ impl CapabilityHandler {
                 content_store: self.content_store.as_ref(),
                 location_index: self.location_index.as_ref(),
             },
-        );
+        )
+        .await?;
         if !live {
             tracing::debug!(
                 path = %path,
@@ -670,12 +688,17 @@ impl CapabilityHandler {
         }
         // No `grants` key at all is not a policy entry we can consult — an
         // entry that carries `grants: []` IS one (the withdrawal form).
-        Some(PolicyEntry {
-            grants: if live { grants? } else { Vec::new() },
+        let grants = match (live, grants) {
+            (true, Some(grants)) => grants,
+            (true, None) => return Ok(None),
+            (false, _) => Vec::new(),
+        };
+        Ok(Some(PolicyEntry {
+            grants,
             ttl_ms,
             expires_at,
             live,
-        })
+        }))
     }
 
     async fn handle_delegate(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {

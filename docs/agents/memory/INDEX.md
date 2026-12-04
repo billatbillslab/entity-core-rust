@@ -110,7 +110,10 @@ Moving it is not doing it.)*
 | **`make test-browser` fails "schema version 0.2.130 / 0.2.129" in a fresh worktree** | `BUILD-AND-RUST.md` → same section: `Cargo.lock` is uncommitted and floated; copy the main tree's |
 | **a widened `clippy.toml` lock reports a short list of new sites** | `BUILD-AND-RUST.md` → **a function-level clippy allow hides every NEW lock entry**: the census is `#[deprecated]` + `--cap-lints warn` in a scratch tree |
 | **`make test` reads *N passed / 1 failed* and the fix turns up more reds** | `TESTING-AND-EVIDENCE.md` → **a red `make test` is not a count**: re-run with `--no-fail-fast` |
+| **a row is still red (or green) after restoring a mutation** | `TESTING-AND-EVIDENCE.md` → **a mutation restored with `mv` keeps the old mtime**: `cp` or `touch` |
 | **a row fails `BuildError("boot binding … refused")` but tests something after boot** | same entry: the boot now reads what the double fails; `UnreadableUnder::set_armed(false)` across the build |
+| **an awaited form's doc links to a deleted form, or an ordering rule vanished with a deletion** | `TESTING-AND-EVIDENCE.md` → **a deletion takes its doc block with it**: move the doc and the body's `⛔` comments onto the sibling first |
+| **a row's CONTROL fails over `UnreadableUnder` disarmed** | `TESTING-AND-EVIDENCE.md` → **a double's failure arm that ignores its own switch** (the parent-prefix `scan` arm, fixed) |
 | **concurrent awaited writes refuse each other `409 cascade_depth_exceeded`, or a call-stack measure is wrong across an await** | `CONCURRENCY-AND-STATE.md` → **state that measures a call stack must travel with the call** |
 | **a consumer row stays green under the consumer's mutation** | `TESTING-AND-EVIDENCE.md` → **a double that fails the path being written** |
 | **a comment says a store "stops" or "fails closed" on failure, and a reviewer finds it fails open** | `TESTING-AND-EVIDENCE.md` → **a comment that states another component's failure behaviour** |
@@ -178,6 +181,7 @@ Moving it is not doing it.)*
 | every wire call to a handler is `403 capability_denied` and every in-process row is green | `AUTHORIZATION-AND-CAPABILITY.md` → row 1 owes a SERVE BOUND, and a fixture that supplies one cannot see it missing |
 | `keep` answers `404 target_not_held` for a link of a chain `register`/`configure` stored | `CONCURRENCY-AND-STATE.md` → persisting is not retaining |
 | a caller's carried-but-unbound entity decides whose synced signatures are kept | `CONCURRENCY-AND-STATE.md` → a sync keeper selects from what the write BINDS |
+| **a synchronous write logs "applied" and the binding is not there** | `CONCURRENCY-AND-STATE.md` → **an awaited write polled once drops everything before its first side effect** |
 | green `make test` + green `make clippy` over a defect | `BUILD-AND-RUST.md` → the cfg matrix and the package set |
 | a store or SDK-barrier change green under the four verbs and wrong in a browser | `BUILD-AND-RUST.md` → **the browser stores have their own lanes**: `make test-browser`, the per-feature wasm clippy |
 | `Finished … in 0.0Ns` with no `Compiling` line after a mutation | `BUILD-AND-RUST.md` → the mtime trap |

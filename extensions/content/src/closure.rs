@@ -9,7 +9,7 @@
 //! already permits.
 //!
 //! **Entity-shape end-to-end.** This function returns `()`. Byte extraction
-//! is a separate local concern — call [`crate::reassemble`] over the local
+//! is a separate local concern — call [`crate::reassemble_async`] over the local
 //! `ContentStore` once closure-completion succeeds.
 //!
 //! [`at_peer`] returns a [`PeerAimedDispatcher`] for the
@@ -89,7 +89,7 @@ pub enum EnsureClosureError {
 ///
 /// Per SDK-EXTENSION-OPERATIONS §11 Amendment A. Returns `Ok(())` on
 /// closure-complete; surfaces structured errors per
-/// [`EnsureClosureError`] for the four spec-named failure modes (403 /
+/// For the four spec-named failure modes (403 /
 /// 404 / repeated 503 / unexpected).
 ///
 /// **Cap-flow.** Each dispatch is cap-checked at the dispatcher; the

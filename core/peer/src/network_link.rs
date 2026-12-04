@@ -70,7 +70,7 @@ impl PeerLink for PeerNetworkLink {
                 peer_id,
                 &self.shared.keypair,
                 self.shared.content_store.as_ref(),
-                self.shared.location_index.as_ref(),
+                self.shared.pipeline.as_ref(),
                 self.local_pid(),
                 self.shared.connector.as_ref(),
                 self.shared.config.home_hash_format,
@@ -213,9 +213,10 @@ impl PeerLink for PeerNetworkLink {
         execute_fn(uri.to_string(), operation.to_string(), params, opts).await
     }
 
-    // step 5: calls a synchronous form (K-63).
-    #[allow(clippy::disallowed_methods)]
-    fn mint_deliver_token(&self, deliver_uri: &str) -> Result<(Entity, Entity, Entity), String> {
+    async fn mint_deliver_token(
+        &self,
+        deliver_uri: &str,
+    ) -> Result<(Entity, Entity, Entity), String> {
         // Self-owned deliver token: granter == grantee == the local peer
         // (the peer both subscribes and receives). No expiry — lifecycle
         // subscriptions must survive arbitrarily long disconnects;
@@ -243,12 +244,13 @@ impl PeerLink for PeerNetworkLink {
         // subscribe envelope, on re-issue). ⛔ -K §5.1: the token is a root
         // this peer signed and is presented back here, so its issuance record
         // is written first, and a record that does not land mints nothing.
-        entity_handler::record_issuance(
+        entity_handler::record_issuance_async(
             self.local_pid(),
             &params.deliver_token,
             self.shared.content_store.as_ref(),
-            self.shared.location_index.as_ref(),
+            self.shared.pipeline.as_ref(),
         )
+        .await
         .map_err(|e| format!("deliver token issuance record: {e}"))?;
         let _ = self
             .shared
@@ -261,7 +263,7 @@ impl PeerLink for PeerNetworkLink {
         ))
     }
 
-    fn write_released(&self, peer_id: &str, identity_hash: &Hash) {
+    async fn write_released(&self, peer_id: &str, identity_hash: &Hash) {
         // §4.2 terminal write on shutdown: the relationship is deliberately
         // over — eviction alone would leave the last transition value
         // standing. Bare `{peer_id, status: disconnected}` (reason
@@ -280,10 +282,11 @@ impl PeerLink for PeerNetworkLink {
             self.shared.location_index.as_ref(),
             self.local_pid(),
             identity_hash,
-        );
+        )
+        .await;
     }
 
-    fn write_retry_exhausted(&self, peer_id: &str, identity_hash: &Hash, failing_since: u64) {
+    async fn write_retry_exhausted(&self, peer_id: &str, identity_hash: &Hash, failing_since: u64) {
         // §2.2 give-up (ruling 6). `last_error`/`last_seen` carry forward from
         // the episode's last demotion — the record an operator reads next to
         // "we stopped trying" should say what was failing, not just that we
@@ -294,7 +297,18 @@ impl PeerLink for PeerNetworkLink {
             self.shared.location_index.as_ref(),
             self.local_pid(),
             identity_hash,
-        );
+        )
+        .await
+        .unwrap_or_else(|e| {
+            // The give-up is written whatever the prior record says: one that
+            // could not be read carries no `last_error` / `last_seen` forward.
+            tracing::warn!(
+                peer = %peer_id,
+                error = %e,
+                "retry-exhausted: the prior peer-status could not be read; written without it"
+            );
+            None
+        });
         let mut data = PeerStatusData::bare(peer_id, PEER_STATUS_DISCONNECTED);
         data.reason = Some(PEER_STATUS_REASON_RETRY_EXHAUSTED.to_string());
         data.last_error = prev.as_ref().and_then(|d| d.last_error.clone());
@@ -312,16 +326,18 @@ impl PeerLink for PeerNetworkLink {
             self.shared.location_index.as_ref(),
             self.local_pid(),
             identity_hash,
-        );
+        )
+        .await;
     }
 
-    fn mark_connection_closed(&self, identity_hash: &Hash) {
+    async fn mark_connection_closed(&self, identity_hash: &Hash) {
         connection_state::mark_connection_closed(
             self.shared.content_store.as_ref(),
             self.shared.location_index.as_ref(),
             self.local_pid(),
             identity_hash,
-        );
+        )
+        .await;
     }
 
     fn schedule(&self, delay_ms: u64, task: ScheduledTask) {

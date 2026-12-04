@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use entity_attestation::StoreReads;
 use entity_attestation::{
     find_revocations_for, is_attestation_live_with, verify_attestation_signature,
     verify_specific_signer, AttestationCtx, AttestationData, AttestationIndex,
@@ -19,7 +20,7 @@ use entity_quorum::{
     current_signer_set, is_quorum_id, verify_k_of_n_signatures, QuorumCtx, ResolverRegistry,
     SignerSetCache,
 };
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::LocationIndex;
 
 use crate::kinds::{
     identity_lifecycle_kinds, valid_functions, Function, KIND_IDENTITY_CERT,
@@ -42,9 +43,14 @@ pub enum Topology {
 
 /// Identity-context bundle. Combines the attestation primitive's ctx
 /// plus quorum primitive's ctx for K-of-N dispatch.
+///
+/// ⛔ **Bodies and bindings are read through `reads`**, which the async
+/// caller fills (`IdentityHandler::judged`, over `entity_store::read_ahead`):
+/// no verdict here reads the store itself (PLAN-2026-11-18-a step 5 (d1)).
+/// `location_index` is kept for listings.
 pub struct IdentityCtx<'a> {
     pub attestation_index: &'a AttestationIndex,
-    pub content_store: &'a Arc<dyn ContentStore>,
+    pub reads: &'a dyn StoreReads,
     pub location_index: &'a Arc<dyn LocationIndex>,
     pub included: &'a HashMap<Hash, Entity>,
     pub resolver_registry: &'a ResolverRegistry,
@@ -58,7 +64,7 @@ impl<'a> IdentityCtx<'a> {
     pub fn attestation_ctx(&self) -> AttestationCtx<'a> {
         AttestationCtx {
             index: self.attestation_index,
-            content_store: self.content_store,
+            reads: self.reads,
             location_index: self.location_index,
             included: self.included,
         }
@@ -67,7 +73,7 @@ impl<'a> IdentityCtx<'a> {
     pub fn quorum_ctx(&self) -> QuorumCtx<'a> {
         QuorumCtx {
             attestation_index: self.attestation_index,
-            content_store: self.content_store,
+            reads: self.reads,
             location_index: self.location_index,
             included: self.included,
             resolver_registry: self.resolver_registry,
@@ -647,7 +653,7 @@ fn verify_step_5(
                 &a.attesting,
                 &QuorumCtx {
                     attestation_index: c.index,
-                    content_store: c.content_store,
+                    reads: c.reads,
                     location_index: c.location_index,
                     included: c.included,
                     resolver_registry,

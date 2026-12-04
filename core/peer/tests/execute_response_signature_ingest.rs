@@ -201,13 +201,14 @@ async fn a_capability_minted_in_an_execute_response_is_kept_by_its_holder_not_by
     b_shared
         .retentions
         .retain("test/holds-credential", token.content_hash);
-    let kept = entity_handler::keep_with_identity(
+    let kept = entity_handler::keep_with_identity_async(
         &sig,
         &identity,
         b_shared.content_store.as_ref(),
-        b_shared.location_index.as_ref(),
+        b_shared.pipeline.as_ref(),
         &b_shared.retentions,
     )
+    .await
     .expect("a held token's genuine signature is kept");
     assert!(kept.stored);
     assert_eq!(kept.path, pointer);

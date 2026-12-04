@@ -335,7 +335,6 @@ fn get_serves_a_cold_large_body_and_does_not_read_one_that_will_not_fit() {
         !res.included.contains_key(&second),
         "over the frame: routed to missing"
     );
-    assert_eq!(cold.cold_misses(), 0, "no synchronous get of a cold body");
     assert_eq!(
         cold.loads(),
         1,

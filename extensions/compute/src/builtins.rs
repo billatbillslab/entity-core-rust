@@ -970,6 +970,16 @@ fn dispatch_store(
 
     let qualified = qualify_path(&path, ctx.local_peer_id);
 
+    // ⛔ A read-ahead pass that has missed a body binds nothing: the value it
+    // evaluated (an error-valued read, written code-only) is not the last
+    // pass's.
+    if !ctx.may_effect() {
+        return ComputeError::InvalidExpression(
+            "store: a body this evaluation reads is not loaded yet (the pass runs again)".into(),
+        )
+        .to_value();
+    }
+
     let hash = match ctx.content_store.put(to_store) {
         Ok(h) => h,
         Err(_) => {
@@ -1148,7 +1158,7 @@ mod tests {
         let params = Entity::new(TYPE_ARITHMETIC, entity_ecf::to_ecf(&params_data)).unwrap();
 
         let mut budget = Budget::default_budget();
-        let mut ctx = EvalContext::new(&cs, &li, &included, TEST_PID);
+        let mut ctx = EvalContext::for_rows(&cs, &li, &included, TEST_PID);
         let result = dispatch_builtin(
             BUILTIN_ARITHMETIC,
             "eval",
@@ -1182,7 +1192,7 @@ mod tests {
         let params = Entity::new(TYPE_COMPARE, entity_ecf::to_ecf(&params_data)).unwrap();
 
         let mut budget = Budget::default_budget();
-        let mut ctx = EvalContext::new(&cs, &li, &included, TEST_PID);
+        let mut ctx = EvalContext::for_rows(&cs, &li, &included, TEST_PID);
         let result = dispatch_builtin(
             BUILTIN_COMPARE,
             "eval",
@@ -1246,7 +1256,7 @@ mod tests {
 
         let mut budget = Budget::default_budget();
         let mut ctx =
-            EvalContext::new(&cs, &li, &included, TEST_PID).with_authorized_hashes(authorized);
+            EvalContext::for_rows(&cs, &li, &included, TEST_PID).with_authorized_hashes(authorized);
         let result = dispatch_builtin(
             BUILTIN_STORE,
             "eval",
@@ -1287,7 +1297,7 @@ mod tests {
         .unwrap();
 
         let mut budget = Budget::default_budget();
-        let mut ctx = EvalContext::new(&cs, &li, &included, TEST_PID);
+        let mut ctx = EvalContext::for_rows(&cs, &li, &included, TEST_PID);
         let result = dispatch_builtin(
             BUILTIN_STORE,
             "eval",
@@ -1391,7 +1401,7 @@ mod tests {
 
         let params = make_store_args("app/error/minted", div_hash);
         let mut budget = Budget::default_budget();
-        let mut ctx = EvalContext::new(&cs, &li, &included, TEST_PID);
+        let mut ctx = EvalContext::for_rows(&cs, &li, &included, TEST_PID);
         let result = dispatch_builtin(
             BUILTIN_STORE,
             "eval",
@@ -1448,7 +1458,7 @@ mod tests {
 
         let params = make_store_args("app/error/value-form", authored_hash);
         let mut budget = Budget::default_budget();
-        let mut ctx = EvalContext::new(&cs, &li, &included, TEST_PID);
+        let mut ctx = EvalContext::for_rows(&cs, &li, &included, TEST_PID);
         let result = dispatch_builtin(
             BUILTIN_STORE,
             "eval",
@@ -1499,7 +1509,7 @@ mod tests {
         let params = Entity::new(TYPE_STORE_ARGS, entity_ecf::to_ecf(&data)).unwrap();
 
         let mut budget = Budget::default_budget();
-        let mut ctx = EvalContext::new(&cs, &li, &included, TEST_PID);
+        let mut ctx = EvalContext::for_rows(&cs, &li, &included, TEST_PID);
         let result = dispatch_builtin(
             BUILTIN_STORE,
             "eval",
@@ -1565,7 +1575,7 @@ mod tests {
             }
 
             let mut budget = Budget::default_budget();
-            let mut ctx = EvalContext::new(&cs, &li, &included, TEST_PID);
+            let mut ctx = EvalContext::for_rows(&cs, &li, &included, TEST_PID);
             let got = dispatch_builtin_alias(
                 builtin,
                 "eval",
@@ -1604,7 +1614,7 @@ mod tests {
 
         let params = Entity::new("test", entity_ecf::to_ecf(&entity_ecf::cbor_map! {})).unwrap();
         let mut budget = Budget::default_budget();
-        let mut ctx = EvalContext::new(&cs, &li, &included, TEST_PID);
+        let mut ctx = EvalContext::for_rows(&cs, &li, &included, TEST_PID);
 
         assert!(dispatch_builtin(
             "system/tree",

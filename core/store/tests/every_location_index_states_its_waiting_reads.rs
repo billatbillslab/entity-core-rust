@@ -137,8 +137,8 @@ fn the_scanner_sees_every_production_location_index() {
     seen.sort();
     let mut want = vec![
         "IdbLocationIndex",
-        "IndexingLocationIndex",
-        "JournaledLocationIndex",
+        // Step 5 (d2) deleted `IndexingLocationIndex` (query) and
+        // `JournaledLocationIndex` (the `persist` feature): no longer in the set.
         "MemoryLocationIndex",
         "NotifyingLocationIndex",
         "OpfsLocationIndex",

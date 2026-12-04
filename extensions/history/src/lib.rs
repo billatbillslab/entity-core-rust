@@ -26,10 +26,12 @@ use crate::engine::canonicalize_pattern;
 pub struct HistoryHandler {
     content_store: Arc<dyn ContentStore>,
     location_index: Arc<dyn LocationIndex>,
-    /// The peer's pipeline, when the builder names it: `rollback` rebinds
-    /// through its awaited write and answers a refused bind. Absent, it
-    /// rebinds through the synchronous `set` (step 5 removes the choice).
-    pipeline: Option<Arc<dyn entity_store::WritePipeline>>,
+    /// What `rollback` rebinds through (its awaited write answers a refused
+    /// bind): the peer's pipeline once the builder names it
+    /// ([`Self::with_pipeline`]); until then an [`entity_store::Unhooked`]
+    /// over `location_index` — on a peer the dispatcher, whose synchronous
+    /// write runs the consumers (the awaited write polled once).
+    pipeline: Arc<dyn entity_store::WritePipeline>,
     local_peer_id: String,
     qualified_pattern: String,
 }
@@ -43,8 +45,8 @@ impl HistoryHandler {
         let qualified_pattern = format!("/{}/system/history", local_peer_id);
         Self {
             content_store,
+            pipeline: Arc::new(entity_store::Unhooked::new(location_index.clone())),
             location_index,
-            pipeline: None,
             local_peer_id,
             qualified_pattern,
         }
@@ -53,33 +55,18 @@ impl HistoryHandler {
     /// Rebind through `pipeline`'s awaited write (step 4) — the peer's own,
     /// the same index `location_index` reads.
     pub fn with_pipeline(mut self, pipeline: Arc<dyn entity_store::WritePipeline>) -> Self {
-        self.pipeline = Some(pipeline);
+        self.pipeline = pipeline;
         self
     }
 
     /// ⛔ The rollback's rebind. Through the pipeline: a bind refused before
     /// it bound is that refusal's answer, never `restored`.
     async fn rebind(&self, path: &str, target_hash: Hash) -> Option<HandlerResult> {
-        match &self.pipeline {
-            Some(pipeline) => {
-                let cascade = pipeline
-                    .set_async(path, target_hash, entity_store::ExecutionContext::default())
-                    .await;
-                entity_handler::write_refusal_result(&cascade, "system/history:rollback")
-            }
-            None => {
-                self.rebind_unawaited(path, target_hash);
-                None
-            }
-        }
-    }
-
-    // step 5 deletes: the synchronous rebind, for a handler built without
-    // its pipeline (`core/peer` names it with `with_pipeline`). ⚠ A refused
-    // bind is not seen here and is answered `restored`.
-    #[allow(clippy::disallowed_methods)]
-    fn rebind_unawaited(&self, path: &str, target_hash: Hash) {
-        self.location_index.set(path, target_hash);
+        let cascade = self
+            .pipeline
+            .set_async(path, target_hash, entity_store::ExecutionContext::default())
+            .await;
+        entity_handler::write_refusal_result(&cascade, "system/history:rollback")
     }
 }
 

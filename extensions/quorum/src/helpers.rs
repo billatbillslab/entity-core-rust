@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use entity_attestation::{
     find_attestations_targeting, find_revocations_for, AttestationCtx, AttestationData,
-    AttestationIndex,
+    AttestationIndex, StoreReads,
 };
 use entity_entity::Entity;
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::LocationIndex;
 use entity_types::TYPE_QUORUM;
 
 use crate::cache::{SignerSet, SignerSetCache};
@@ -21,9 +21,14 @@ use crate::{QuorumError, KIND_QUORUM_UPDATE, RESOLUTION_CONCRETE};
 /// Quorum-helper context bundle. Wraps the attestation primitive's
 /// context plus quorum-specific dependencies (resolver registry, signer
 /// set cache).
+///
+/// ⛔ **Bodies and bindings are read through `reads`**, which the async
+/// caller fills (`entity_store::read_ahead`): no predicate here reads the
+/// content store itself (PLAN-2026-11-18-a step 5 (d1)). `location_index` is
+/// kept for listings.
 pub struct QuorumCtx<'a> {
     pub attestation_index: &'a AttestationIndex,
-    pub content_store: &'a Arc<dyn ContentStore>,
+    pub reads: &'a dyn StoreReads,
     pub location_index: &'a Arc<dyn LocationIndex>,
     pub included: &'a HashMap<Hash, Entity>,
     pub resolver_registry: &'a ResolverRegistry,
@@ -34,7 +39,7 @@ impl<'a> QuorumCtx<'a> {
     pub fn attestation_ctx(&self) -> AttestationCtx<'a> {
         AttestationCtx {
             index: self.attestation_index,
-            content_store: self.content_store,
+            reads: self.reads,
             location_index: self.location_index,
             included: self.included,
         }
@@ -51,19 +56,18 @@ impl<'a> QuorumCtx<'a> {
 /// The lookup is path-based (not content-store-only): a quorum is "known"
 /// only when bound at its canonical path. Stateless — re-evaluates per
 /// call (per §4.3 race semantics during bootstrap / sync catch-up).
-// step 5 (a sync walk callback, which cannot wait): under the synchronous verification stack (QUORUM's registered
-// verifier, `current_signer_set`, the sync keepers), which sync hooks reach.
-// A read that fails is skipped: the quorum is not found here, which fails
-// closed (nothing verifies as Q).
-#[allow(clippy::disallowed_methods)]
+// ⛔ Bodies AND the listing read through the ctx's `reads`: under `read_ahead`
+// a failed read is the caller's `Err`, never *not a quorum* (step 5 (d2): the
+// listing was the synchronous `LocationIndex::list`, so a listing that failed
+// answered *not a quorum* — a failed read read as absence).
 pub fn is_quorum_id(hash: &Hash, ctx: &QuorumCtx) -> bool {
     // Path is peer-relative per spec. Caller's tree convention may include
     // a `/{peer_id}/` prefix; we walk all paths matching the peer-relative
     // suffix to satisfy the local-peer scope.
     let suffix = path_quorum(hash);
-    for entry in ctx.location_index.list("/") {
+    for entry in ctx.reads.list("/") {
         if entry.path.ends_with(&suffix) || entry.path == suffix {
-            let entity = match ctx.content_store.get(&entry.hash) {
+            let entity = match ctx.reads.entity(&entry.hash) {
                 Some(e) => e,
                 None => continue,
             };
@@ -294,7 +298,7 @@ fn resolve_set(
         let outcome = crate::bound::resolve_member(*s, as_of, || {
             let mut visited: HashSet<Hash> = HashSet::new();
             let mut rctx = ResolverContext {
-                content_store: ctx.content_store,
+                reads: ctx.reads,
                 location_index: ctx.location_index,
                 as_of,
                 depth: 0,
@@ -635,10 +639,8 @@ pub fn entitled_signers(att: &AttestationData, ctx: &QuorumCtx) -> Vec<Hash> {
 /// kept — go's `46467aa`, and ours at `5f161da`. Members are resolved by the
 /// quorum's mode, as [`entitled_signers`] resolves them — a keeper that keeps
 /// for the unresolved set keeps nothing a reader counts.
-// step 5 (a sync walk callback, which cannot wait): QUORUM's and IDENTITY's sync keepers (`PreBindHook`s) call this
-// inside the synchronous bind. A read that fails selects no signer: nothing
-// is kept, and a reader then counts nothing (fail closed).
-#[allow(clippy::disallowed_methods)]
+// Read through the ctx's `reads` (QUORUM's and IDENTITY's keepers read ahead
+// from the awaited `before_bind_async`).
 pub fn entitled_signers_arriving(
     att: &AttestationData,
     ctx: &QuorumCtx,
@@ -648,7 +650,7 @@ pub fn entitled_signers_arriving(
     if is_about_a_final_revocation(att, ctx) {
         return Vec::new();
     }
-    let bound_by_this_write = |h: &Hash| binds.contains(h).then(|| ctx.content_store.get(h))?;
+    let bound_by_this_write = |h: &Hash| binds.contains(h).then(|| ctx.reads.entity(h))?;
     let arriving = |h: &Hash| -> Option<AttestationData> {
         ctx.attestation_index.get(h).or_else(|| {
             let e = bound_by_this_write(h)?;
@@ -814,7 +816,7 @@ pub fn register_attesting_verifier(
             attesting,
             &QuorumCtx {
                 attestation_index: actx.index,
-                content_store: actx.content_store,
+                reads: actx.reads,
                 location_index: actx.location_index,
                 included: actx.included,
                 resolver_registry: &claims_registry,
@@ -829,7 +831,7 @@ pub fn register_attesting_verifier(
             as_of,
             &QuorumCtx {
                 attestation_index: actx.index,
-                content_store: actx.content_store,
+                reads: actx.reads,
                 location_index: actx.location_index,
                 included: actx.included,
                 resolver_registry: &resolver_registry,
@@ -909,11 +911,7 @@ fn quorum_update_threshold(att: &AttestationData) -> Option<u64> {
     Some(n as u64)
 }
 
-// step 5 (a sync walk callback, which cannot wait): under the synchronous verification stack (QUORUM's registered
-// verifier, `current_signer_set`, the sync keepers), which sync hooks reach.
-// A read that fails is skipped: the quorum is not found here, which fails
-// closed (nothing verifies as Q).
-#[allow(clippy::disallowed_methods)]
+// Read and listed through the ctx's `reads`, as `is_quorum_id`.
 fn load_quorum(quorum_id: &Hash, ctx: &QuorumCtx) -> Result<QuorumData, QuorumError> {
     // Per the cross-impl ACME ruling R-7' (Round-6): we walk all paths
     // matching the suffix and CONTINUE on type mismatch / decode failure
@@ -927,11 +925,11 @@ fn load_quorum(quorum_id: &Hash, ctx: &QuorumCtx) -> Result<QuorumData, QuorumEr
     // `find_signature*` lookups; `load_quorum` was the only remaining
     // first-hit-or-bust scan.
     let suffix = path_quorum(quorum_id);
-    for entry in ctx.location_index.list("/") {
+    for entry in ctx.reads.list("/") {
         if !(entry.path.ends_with(&suffix) || entry.path == suffix) {
             continue;
         }
-        let entity = match ctx.content_store.get(&entry.hash) {
+        let entity = match ctx.reads.entity(&entry.hash) {
             Some(e) => e,
             None => continue, // dangling — skip
         };
@@ -1006,7 +1004,7 @@ fn constituent_signature_found(entity_hash: &Hash, candidate: &Hash, ctx: &Quoru
         candidate,
         &entity_attestation::helpers::AttestationCtx {
             index: ctx.attestation_index,
-            content_store: ctx.content_store,
+            reads: ctx.reads,
             location_index: ctx.location_index,
             included: ctx.included,
         },

@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use entity_crypto::TYPE_PEER;
 use entity_entity::{Entity, TYPE_SIGNATURE};
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::ContentStore;
 use entity_types::SignatureData;
 use thiserror::Error;
 
@@ -135,97 +135,6 @@ impl IngestScope {
     }
 }
 
-pub fn ingest_envelope_signatures(
-    root_content_hash: Option<Hash>,
-    included: &BTreeMap<Hash, Entity>,
-    content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
-    retentions: &entity_store::Retentions,
-) -> Result<usize, IngestError> {
-    ingest_envelope_signatures_scoped(
-        root_content_hash,
-        included,
-        content_store,
-        location_index,
-        retentions,
-        IngestScope::Solicited,
-    )
-}
-
-/// §6.5's ingest under S-7 rev 7's durable-write bound. See [`IngestScope`].
-///
-/// Returns the number of signatures **bound**; a request-scoped envelope
-/// always returns `0`, because *"request-scoped"* means they are visible for
-/// this dispatch through `ctx.included` and bound nowhere. A handler that looks
-/// one up (`find_signature_by_signer`) still finds it, as landed §6.5
-/// promises — the context is *"a contract surface, not a binding shape"*
-/// (`EXTENSION-ATTESTATION` §4.0).
-// step 5: a synchronous ingest whose every other step is a write
-// (`keep_with_identity`); it stays synchronous while its callers do. An identity it
-// cannot read keeps no signature (a later verify refuses, never admits).
-#[allow(clippy::disallowed_methods)]
-pub fn ingest_envelope_signatures_scoped(
-    root_content_hash: Option<Hash>,
-    included: &BTreeMap<Hash, Entity>,
-    content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
-    retentions: &entity_store::Retentions,
-    scope: IngestScope,
-) -> Result<usize, IngestError> {
-    if !scope.persists() {
-        // ⛔ **Verify, bind nothing.** The verification is not skipped: a
-        // signature that does not verify must not be *findable* either, and the
-        // consumers that read `ctx.included` verify at the point of use
-        // (`verify_specific_signer`). What is skipped is every write.
-        return Ok(0);
-    }
-    // Phase 1: persist any system/peer entities first, so signature
-    // ingestion can resolve `signer` → peer_id. Has-before-put avoids
-    // re-storing identities the peer already knows about (H-G3 Layer 2).
-    for entity in included.values() {
-        if entity.entity_type == TYPE_PEER && !content_store.has(&entity.content_hash) {
-            content_store
-                .put(entity.clone())
-                .map_err(|e| IngestError::Io(e.to_string()))?;
-        }
-    }
-
-    // Phase 2: **keep**, through `keep`, each carried signature over a target
-    // this peer HOLDS (post-`0.8.3.30` C §2 items 3, 3a, 3c).
-    //
-    // ⛔ **This used to BIND every verifying carried signature** — S-10's
-    // §6.5 ingestion, with *"a verified binding is never displaced"*. C removes
-    // both: carrying persists nothing, and *"a solicited envelope's signatures
-    // are the caller's to keep"*. A peer that SOLICITED this envelope keeps
-    // what it decides — and what it decides here is exactly what `keep` admits:
-    // a signature that verifies under the identity its `signer` names, over a
-    // target this peer holds. A signature over something this peer does not
-    // hold (`404 target_not_held`) is consumed and dropped, which is the
-    // bounded direction: a responder cannot make this peer store signatures
-    // over statements it never kept.
-    let mut count = 0;
-    for (entity, sig) in signatures_to_keep(root_content_hash, included) {
-        let Some(identity) = content_store
-            .get(&sig.signer)
-            .or_else(|| included.get(&sig.signer).cloned())
-        else {
-            continue;
-        };
-        if let Ok(kept) = entity_handler::keep_with_identity(
-            entity,
-            &identity,
-            content_store,
-            location_index,
-            retentions,
-        ) {
-            if kept.stored {
-                count += 1;
-            }
-        }
-    }
-    Ok(count)
-}
-
 /// The carried signatures a solicited envelope's ingest keeps — **one rule,
 /// both forms**: each is a signature entity that decodes, is not the
 /// envelope's own, and is a carried capability's granter signature.
@@ -254,12 +163,14 @@ fn signatures_to_keep(
         .collect()
 }
 
-/// [`ingest_envelope_signatures`] through the awaited keep (step 4): the
-/// signer identity is read through `load` and each signature kept through
-/// `keep_with_identity_async`, so its pointer binds through the pipeline's
-/// awaited write. ⛔ **An identity that could not be read, and a keep the store
-/// could not do, are `Err`** — the synchronous form skipped both as if the
-/// identity were unknown or the target not held.
+/// §6.5's ingest of a SOLICITED envelope (see [`IngestScope`]), through the
+/// awaited keep (step 4): the signer identity is read through `load` and each
+/// signature kept through `keep_with_identity_async`, so its pointer binds
+/// through the pipeline's awaited write. Returns the number of signatures
+/// **bound**. ⛔ **An identity that could not be read, and a keep the store
+/// could not do, are `Err`** — never skipped as if the identity were unknown
+/// or the target not held. (A request-scoped envelope is not ingested at all:
+/// carrying persists nothing.)
 pub async fn ingest_envelope_signatures_async(
     root_content_hash: Option<Hash>,
     included: &BTreeMap<Hash, Entity>,
@@ -267,7 +178,9 @@ pub async fn ingest_envelope_signatures_async(
     pipeline: &dyn entity_store::WritePipeline,
     retentions: &entity_store::Retentions,
 ) -> Result<usize, IngestError> {
-    // Phase 1, as the synchronous form.
+    // Phase 1: persist any system/peer entities first, so signature
+    // ingestion can resolve `signer` → peer_id. Has-before-put avoids
+    // re-storing identities the peer already knows about (H-G3 Layer 2).
     for entity in included.values() {
         if entity.entity_type == TYPE_PEER && !content_store.has(&entity.content_hash) {
             content_store
@@ -337,7 +250,7 @@ mod tests {
     use super::*;
     use entity_crypto::{Ed448Keypair, Keypair};
     use entity_hash::invariant_signature_path;
-    use entity_store::{MemoryContentStore, MemoryLocationIndex, Retentions};
+    use entity_store::{LocationIndex, MemoryContentStore, MemoryLocationIndex, Retentions};
     use std::sync::Arc;
 
     struct F {
@@ -388,8 +301,11 @@ mod tests {
                 self.target.content_hash,
             );
         }
-        fn ingest(&self, root: Option<Hash>, included: &BTreeMap<Hash, Entity>) -> usize {
-            ingest_envelope_signatures(root, included, self.cs.as_ref(), self.li.as_ref(), &self.r)
+        async fn ingest(&self, root: Option<Hash>, included: &BTreeMap<Hash, Entity>) -> usize {
+            // Through the awaited keep: the synchronous ingest goes in step 5.
+            let pipeline = entity_store::Unhooked::new(self.li.clone());
+            ingest_envelope_signatures_async(root, included, self.cs.as_ref(), &pipeline, &self.r)
+                .await
                 .unwrap()
         }
     }
@@ -413,39 +329,39 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn a_verifying_signature_over_a_held_target_is_kept_at_its_signers_pointer() {
+    #[tokio::test]
+    async fn a_verifying_signature_over_a_held_target_is_kept_at_its_signers_pointer() {
         let f = f();
         f.hold_by_binding();
         let kp = Keypair::from_seed([42u8; 32]);
         let (sig, id) = signed(&kp, f.target.content_hash);
-        assert_eq!(f.ingest(None, &carried(&[&sig, &id, &f.target])), 1);
+        assert_eq!(f.ingest(None, &carried(&[&sig, &id, &f.target])).await, 1);
         let path = invariant_signature_path(kp.peer_id().as_str(), &f.target.content_hash);
         assert_eq!(f.li.get(&path), Some(sig.content_hash));
         // Idempotent: a verifying signature is already there.
-        assert_eq!(f.ingest(None, &carried(&[&sig, &id, &f.target])), 0);
+        assert_eq!(f.ingest(None, &carried(&[&sig, &id, &f.target])).await, 0);
     }
 
-    #[test]
-    fn a_signature_over_a_target_this_peer_does_not_hold_is_consumed_not_kept() {
+    #[tokio::test]
+    async fn a_signature_over_a_target_this_peer_does_not_hold_is_consumed_not_kept() {
         let f = f();
         let kp = Keypair::from_seed([42u8; 32]);
         let (sig, id) = signed(&kp, f.target.content_hash);
         // In the content store only: not held (C item 3c).
         f.cs.put(f.target.clone()).unwrap();
-        assert_eq!(f.ingest(None, &carried(&[&sig, &id, &f.target])), 0);
+        assert_eq!(f.ingest(None, &carried(&[&sig, &id, &f.target])).await, 0);
         let path = invariant_signature_path(kp.peer_id().as_str(), &f.target.content_hash);
         assert!(f.li.get(&path).is_none());
         // Retained by a declared effect → held → kept.
         f.r.retain("connection/held:x", f.target.content_hash);
-        assert_eq!(f.ingest(None, &carried(&[&sig, &id, &f.target])), 1);
+        assert_eq!(f.ingest(None, &carried(&[&sig, &id, &f.target])).await, 1);
     }
 
     /// v7.67 Phase 2: an Ed448 signer's 57-byte key derives a SHA-256-form
     /// peer_id, and the signature lands at THAT pointer — the form
     /// `collect_chain_bundle` queries.
-    #[test]
-    fn an_ed448_signer_is_kept_at_its_canonical_sha256_form_pointer() {
+    #[tokio::test]
+    async fn an_ed448_signer_is_kept_at_its_canonical_sha256_form_pointer() {
         let kp = Ed448Keypair::from_seed(&[7u8; 57]).unwrap();
         let id = kp.peer_entity().unwrap();
         let f = f_granted_by(id.content_hash);
@@ -458,15 +374,15 @@ mod tests {
         }
         .to_entity()
         .unwrap();
-        assert_eq!(f.ingest(None, &carried(&[&sig, &id, &f.target])), 1);
+        assert_eq!(f.ingest(None, &carried(&[&sig, &id, &f.target])).await, 1);
         assert!(f
             .li
             .get(&invariant_signature_path(kp.peer_id().as_str(), &t))
             .is_some());
     }
 
-    #[test]
-    fn a_signature_that_does_not_verify_is_not_kept() {
+    #[tokio::test]
+    async fn a_signature_that_does_not_verify_is_not_kept() {
         let f = f();
         f.hold_by_binding();
         let kp = Keypair::from_seed([42u8; 32]);
@@ -481,7 +397,10 @@ mod tests {
         .to_entity()
         .unwrap();
         // Carries the capability, so the refusal is the bytes', not the filter's.
-        assert_eq!(f.ingest(None, &carried(&[&forged, &id, &f.target])), 0);
+        assert_eq!(
+            f.ingest(None, &carried(&[&forged, &id, &f.target])).await,
+            0
+        );
         assert!(f
             .li
             .get(&invariant_signature_path(kp.peer_id().as_str(), &t))
@@ -493,14 +412,14 @@ mod tests {
     /// a HELD capability, and the granter's own signature over a held
     /// NON-capability, are both consumed and not kept. Before this cut both
     /// were kept — any signer, any held target.
-    #[test]
-    fn only_a_carried_capabilitys_granter_signature_is_kept() {
+    #[tokio::test]
+    async fn only_a_carried_capabilitys_granter_signature_is_kept() {
         let f = f();
         f.hold_by_binding();
         let stranger = Keypair::from_seed([44u8; 32]);
         let (sig, id) = signed(&stranger, f.target.content_hash);
         assert_eq!(
-            f.ingest(None, &carried(&[&sig, &id, &f.target])),
+            f.ingest(None, &carried(&[&sig, &id, &f.target])).await,
             0,
             "not the granter"
         );
@@ -511,18 +430,18 @@ mod tests {
         let granter = Keypair::from_seed([42u8; 32]);
         let (sig, id) = signed(&granter, held.content_hash);
         assert_eq!(
-            f.ingest(None, &carried(&[&sig, &id, &held])),
+            f.ingest(None, &carried(&[&sig, &id, &held])).await,
             0,
             "not a capability"
         );
 
         // Control: the granter's signature over the carried capability is kept.
         let (sig, id) = signed(&granter, f.target.content_hash);
-        assert_eq!(f.ingest(None, &carried(&[&sig, &id, &f.target])), 1);
+        assert_eq!(f.ingest(None, &carried(&[&sig, &id, &f.target])).await, 1);
     }
 
-    #[test]
-    fn the_envelopes_own_signature_is_not_kept() {
+    #[tokio::test]
+    async fn the_envelopes_own_signature_is_not_kept() {
         let f = f();
         f.hold_by_binding();
         let kp = Keypair::from_seed([42u8; 32]);
@@ -530,26 +449,18 @@ mod tests {
         // The root IS the held target here: its signature is the envelope's
         // own, consumed by `verify_request` and never kept (C item 4).
         assert_eq!(
-            f.ingest(Some(f.target.content_hash), &carried(&[&sig, &id])),
+            f.ingest(Some(f.target.content_hash), &carried(&[&sig, &id]))
+                .await,
             0
         );
     }
 
+    /// A request-scoped envelope persists nothing (step 5 (d2) deleted the
+    /// synchronous scoped ingest this row drove; the scope's rule is
+    /// `persists`).
     #[test]
     fn a_request_scoped_envelope_keeps_nothing() {
-        let f = f();
-        f.hold_by_binding();
-        let kp = Keypair::from_seed([42u8; 32]);
-        let (sig, id) = signed(&kp, f.target.content_hash);
-        let n = ingest_envelope_signatures_scoped(
-            None,
-            &carried(&[&sig, &id]),
-            f.cs.as_ref(),
-            f.li.as_ref(),
-            &f.r,
-            IngestScope::RequestScoped,
-        )
-        .unwrap();
-        assert_eq!(n, 0);
+        assert!(!IngestScope::RequestScoped.persists());
+        assert!(IngestScope::Solicited.persists());
     }
 }

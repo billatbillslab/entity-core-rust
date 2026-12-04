@@ -18,7 +18,7 @@
 //! | in `included`, a candidate is a `system/signature` whose `target` and `signer` name what is asked, and nothing else carried is one (C item 2, DRAFT 7) | [`any_signature_verifies`] |
 //! | at a pointer, **no field is compared, the type included** (C item 2) | [`pointer_signature_verifies`] |
 //! | the whole read recipe: `included` candidates, then the pointer (C item 2; companion §0) | [`signer_signed`] |
-//! | the ONE way a signature is stored at a pointer (C item 3c; companion item 6) | [`keep_signature`] |
+//! | the ONE way a signature is stored at a pointer (C item 3c; companion item 6) | [`keep_signature_async`] |
 //!
 //! ⚠ **Not found is never *"B did not sign"*.** Each predicate here answers
 //! *was B's signature over H found HERE*; whether a miss is a refusal or a
@@ -128,21 +128,8 @@ pub fn pointer_signature_verifies(at_pointer: &Entity, asked: &Hash, signer: &Pe
 
 /// The entity at `signer_pid`'s invariant pointer for `target`, if both the
 /// binding and its entity resolve.
-// step 5 deletes: kept for its synchronous callers (`store_kept`,
-// `pointer_signed_by_peer_id`, and other crates'); [`load_at_pointer`] is the
-// waiting form.
-#[allow(clippy::disallowed_methods)]
-pub fn entity_at_pointer(
-    location_index: &dyn LocationIndex,
-    content_store: &dyn ContentStore,
-    signer_pid: &str,
-    target: &Hash,
-) -> Option<Entity> {
-    let bound = location_index.get(&invariant_signature_path(signer_pid, target))?;
-    content_store.get(&bound)
-}
-
-/// [`entity_at_pointer`] as a read that may wait and fail: `Ok(None)` when the
+///
+/// As a read that may wait and fail: `Ok(None)` when the
 /// pointer is unbound or its entity is not held, **`Err` when either read
 /// failed** — which a caller must not answer as *unsigned* (K-41). The same
 /// path; the sync form goes when `ContentStore::get` does (PLAN-2026-11-18-a
@@ -184,28 +171,8 @@ where
 /// `hint` resolves to — accepted only if it derives `peer_id`. `hint` is a
 /// LOOKUP aid (typically the `signer` member of the entity at the pointer):
 /// what decides is that the identity derives the peer the path names.
-// step 5 deletes: kept for `pointer_signed_by_peer_id` and other crates'
-// synchronous callers.
-#[allow(clippy::disallowed_methods)]
-pub fn identity_for_peer_id(
-    peer_id: &str,
-    content_store: &dyn ContentStore,
-    hint: Option<&Hash>,
-) -> Option<PeerData> {
-    if let Some((public_key, key_type_byte)) =
-        entity_crypto::PeerId::from(peer_id).derive_public_key()
-    {
-        let key_type = entity_crypto::KeyType::from_byte(key_type_byte).ok()?;
-        return Some(PeerData {
-            public_key,
-            key_type: key_type.label().to_string(),
-        });
-    }
-    let identity = PeerData::from_entity(&content_store.get(hint?)?).ok()?;
-    (identity.canonical_peer_id().as_deref() == Some(peer_id)).then_some(identity)
-}
-
-/// [`identity_for_peer_id`] as a read that may wait and fail: `Ok(None)` where
+///
+/// As a read that may wait and fail: `Ok(None)` where
 /// it answers `None`, **`Err` when the `hint`'s identity is held and could not
 /// be read** — never answered as *no identity* (K-41). The same path; the sync
 /// form goes when `ContentStore::get` does (PLAN-2026-11-18-a step 5).
@@ -239,30 +206,12 @@ pub async fn load_identity_for_peer_id(
 /// Did the peer `peer_id` sign `target`, **by what its invariant pointer
 /// holds**? The reader that has a peer_id rather than an identity hash (a
 /// pinned registry, a declaring destination). No field is compared; the
-/// `signer` member is read only as [`identity_for_peer_id`]'s lookup hint for
+/// `signer` member is read only as [`load_identity_for_peer_id`]'s lookup hint for
 /// a SHA-256-form peer_id, whose key appears nowhere else.
-// step 5: calls a synchronous form (K-63).
-#[allow(clippy::disallowed_methods)]
-pub fn pointer_signed_by_peer_id(
-    location_index: &dyn LocationIndex,
-    content_store: &dyn ContentStore,
-    peer_id: &str,
-    target: &Hash,
-) -> bool {
-    let Some(at_pointer) = entity_at_pointer(location_index, content_store, peer_id, target) else {
-        return false;
-    };
-    let hint = SignatureData::from_entity(&at_pointer)
-        .ok()
-        .map(|s| s.signer);
-    identity_for_peer_id(peer_id, content_store, hint.as_ref())
-        .is_some_and(|identity| pointer_signature_verifies(&at_pointer, target, &identity))
-}
-
-/// [`pointer_signed_by_peer_id`] as a read that may wait and fail: **`Err`
+///
+/// As a read that may wait and fail: **`Err`
 /// when the pointer, its entity or the hinted identity could not be read** —
-/// which a caller must not answer as *unsigned* (K-41). The same path; the
-/// sync form goes when `ContentStore::get` does (PLAN-2026-11-18-a step 5).
+/// which a caller must not answer as *unsigned* (K-41).
 pub async fn load_pointer_signed_by_peer_id(
     location_index: &dyn LocationIndex,
     content_store: &dyn ContentStore,
@@ -362,81 +311,12 @@ impl KeepRefusal {
     }
 }
 
-/// ⛔ **`system/signature:keep` — the ONE way a signature is stored at an
-/// invariant pointer `[MUST]`** (C §2 item 3c; companion item 6: *"an
-/// extension stores a signature at an invariant pointer only through
-/// `system/signature:keep`, its own signatures included"*).
-///
-/// `signature` is a `system/signature` entity; `identity_data` is the
-/// `identity` map **exactly as carried** — its members as received and the
-/// hash of the `system/peer` entity whose `data` is that map. A decoder that
-/// rebuilt the two-member identity would drop a member it does not model and
-/// judge a different identity than the one that arrived (DRAFT 7).
-///
-/// The fields locate: the key is `identity`'s, which must be the floor
-/// identity `signer` names, and the pointer is
-/// `/{its peer_id}/system/signature/{hex(target)}`. Where the signature came
-/// from (an envelope, a fetch, a sync) confers nothing and is not asked:
-/// **verification is the whole admission.**
-///
-/// It stores the signature unless the pointer already holds an entity that
-/// verifies there (then `stored: false`), and in both cases stores `identity`,
-/// so a later reader can verify a SHA-256-form signer. It never reads the
-/// calling request's `included` — a target only that request carries is not
-/// held.
-///
-/// ⚠ **No keeper removes what this stores**: a kept signature lasts while its
-/// target is held. The write is the peer's own, under `keep`'s contract; no
-/// grant over a `system/signature/` path is involved, for any caller.
-// step 5 deletes: a synchronous helper kept for other crates' synchronous callers; the awaited sibling is `keep_signature_async`.
-#[allow(clippy::disallowed_methods)]
-pub fn keep_signature(
-    signature: &Entity,
-    identity_data: &[u8],
-    content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
-    retentions: &Retentions,
-) -> Result<Kept, KeepRefusal> {
-    keep_signature_via(
-        signature,
-        identity_data,
-        content_store,
-        location_index,
-        retentions,
-        &|path, hash| location_index.set(path, hash),
-    )
-}
-
-/// [`keep_signature`] with the pointer write supplied by the caller — for a
-/// writer whose binds carry an execution context (the published-root
-/// publisher tags its own writes so the root tracker skips them). The checks,
-/// their order and what is stored are `keep`'s; only the final `set` differs.
-pub fn keep_signature_via(
-    signature: &Entity,
-    identity_data: &[u8],
-    content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
-    retentions: &Retentions,
-    bind: &dyn Fn(&str, Hash),
-) -> Result<Kept, KeepRefusal> {
-    // 1. The request against `keep-request`, `identity` against `system/peer`.
-    let request = parse_keep_request(signature, identity_data)?;
-    // 2-4. The identity floor, the key type, the bytes.
-    verify_keep_request(&request)?;
-    // 5. The peer holds the target — a binding or a declared retention, never
-    // content-store presence and never this request's `included`.
-    if !entity_store::is_held(location_index, retentions, request.target()) {
-        return Err(KeepRefusal::TargetNotHeld);
-    }
-    store_kept(&request, content_store, location_index, bind)
-}
-
 /// A `keep-request` that passed step 1 — the request against
 /// `keep-request`, `identity` against `system/peer` — and nothing else yet.
 ///
 /// ⛔ **The steps are public so that `keep`'s two roads are one statement of
 /// the rule** (`POST-0.8.3.31-A` DRAFT 2 §2.4). The peer's own `keep` runs
-/// them as [`keep_signature_via`]; a REMOTE caller's `keep` interleaves the
+/// them as [`keep_signature_async`]; a REMOTE caller's `keep` interleaves the
 /// path checks DRAFT 2 orders between them (`entity_peer::signature_handler`)
 /// and calls the same three functions, never a second copy of a check.
 pub struct KeepRequest<'a> {
@@ -526,226 +406,6 @@ pub fn verify_keep_request(request: &KeepRequest<'_>) -> Result<(), KeepRefusal>
     Ok(())
 }
 
-/// `keep`'s store, once every check its road owes has passed: the identity,
-/// then the signature at its signer's invariant pointer — unless one that
-/// verifies is already there (`stored: false`).
-// step 5: calls a synchronous form (K-63).
-#[allow(clippy::disallowed_methods)]
-pub fn store_kept(
-    request: &KeepRequest<'_>,
-    content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
-    bind: &dyn Fn(&str, Hash),
-) -> Result<Kept, KeepRefusal> {
-    let signer_pid = request.identity.canonical_peer_id().ok_or_else(|| {
-        KeepRefusal::SignatureUnverified("`identity` derives no canonical peer_id".into())
-    })?;
-    let target = &request.sig.target;
-    let path = invariant_signature_path(&signer_pid, target);
-
-    put_if_absent(content_store, &request.identity_entity)?;
-    if entity_at_pointer(location_index, content_store, &signer_pid, target)
-        .is_some_and(|e| pointer_signature_verifies(&e, target, &request.identity))
-    {
-        return Ok(Kept {
-            path,
-            stored: false,
-        });
-    }
-    put_if_absent(content_store, request.signature)?;
-    bind(&path, request.signature.content_hash);
-    Ok(Kept { path, stored: true })
-}
-
-/// [`keep_signature`] for an in-process keeper holding the signer's identity
-/// as an entity rather than as a carried map. The identity is judged as its
-/// data — the same bytes a request would carry.
-// step 5: calls a synchronous form (K-63).
-#[allow(clippy::disallowed_methods)]
-pub fn keep_with_identity(
-    signature: &Entity,
-    identity: &Entity,
-    content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
-    retentions: &Retentions,
-) -> Result<Kept, KeepRefusal> {
-    if identity.entity_type != entity_types::TYPE_PEER {
-        return Err(KeepRefusal::InvalidParams(
-            "keep: `identity` is not a system/peer".into(),
-        ));
-    }
-    keep_signature(
-        signature,
-        &identity.data,
-        content_store,
-        location_index,
-        retentions,
-    )
-}
-
-/// [`keep_with_identity`] for a keeper that has **already bound** the
-/// statement it signs: *held* is then a binding, so no retention is consulted.
-///
-/// ⛔ **That order is the reversed one** (companion DRAFT 9 item 6: *"a
-/// statement is not reachable before it is verifiable … retain, keep, bind,
-/// release"*): between the binding and this call a reader sees the statement
-/// and not its signature. A keeper of its own statement keeps FIRST with
-/// [`keep_ahead`] and a local window, then binds. No production call site
-/// remains; `signature_bind_sites.rs`'s
-/// `no_keeper_binds_its_statement_before_keeping_it` keeps it that way. Kept
-/// for a caller whose statement someone else bound earlier.
-pub fn keep_bound_statement(
-    signature: &Entity,
-    identity: &Entity,
-    content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
-) -> Result<Kept, KeepRefusal> {
-    keep_with_identity(
-        signature,
-        identity,
-        content_store,
-        location_index,
-        &Retentions::new(),
-    )
-}
-
-/// Keep `signature` over a statement its writer has stored and **will bind
-/// next** (companion DRAFT 8 item 25; go's `KeepAhead`). Bind what is
-/// referenced before the reference that makes it reachable, so a reader that
-/// sees the statement can always resolve its signature — but `keep` refuses a
-/// target that is not held, so the statement is retained until the writer's
-/// binding holds it. **The binding is the event that ends the retention**:
-/// call [`Retentions::release`] on the returned effect once the statement is
-/// bound, or has failed to bind.
-// step 5 deletes: a synchronous helper kept for other crates' synchronous callers; the awaited sibling is `keep_ahead_async`.
-#[allow(clippy::disallowed_methods)]
-pub fn keep_ahead(
-    signature: &Entity,
-    identity: &Entity,
-    content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
-    retentions: &Retentions,
-) -> (Result<Kept, KeepRefusal>, String) {
-    keep_ahead_via(
-        signature,
-        identity,
-        content_store,
-        location_index,
-        retentions,
-        &|path, hash| location_index.set(path, hash),
-    )
-}
-
-/// [`keep_ahead`] with the pointer write supplied by the caller (see
-/// [`keep_signature_via`]).
-pub fn keep_ahead_via(
-    signature: &Entity,
-    identity: &Entity,
-    content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
-    retentions: &Retentions,
-    bind: &dyn Fn(&str, Hash),
-) -> (Result<Kept, KeepRefusal>, String) {
-    let sig = match SignatureData::from_entity(signature) {
-        Ok(sig) => sig,
-        Err(e) => {
-            return (
-                Err(KeepRefusal::InvalidParams(format!("keep-ahead: {e}"))),
-                String::new(),
-            )
-        }
-    };
-    let effect = entity_store::effect_at("keep-ahead", &sig.target.to_hex());
-    retentions.retain(&effect, sig.target);
-    if identity.entity_type != entity_types::TYPE_PEER {
-        return (
-            Err(KeepRefusal::InvalidParams(
-                "keep: `identity` is not a system/peer".into(),
-            )),
-            effect,
-        );
-    }
-    let kept = keep_signature_via(
-        signature,
-        &identity.data,
-        content_store,
-        location_index,
-        retentions,
-        bind,
-    );
-    (kept, effect)
-}
-
-/// ⛔ **Authority stored for later keeps its chain** (companion DRAFT 8 item
-/// 20; core §6.5's second bullet; go's `KeepChain`).
-///
-/// A handler that stores a capability to wield or present after the request
-/// **retains every link** under `effect` — the stored authority that relies on
-/// them, named by [`entity_store::effect_at`] — and then keeps, through
-/// [`keep_signature`], each link's signature by the signers its granter
-/// entitles, with that signer's identity (which `keep` stores; no identity is
-/// stored as a separate step). Links are retained first, so each signature's
-/// target is held when kept.
-///
-/// Signatures are located in `included` by their fields (C item 2): a carried
-/// signature by anyone the granter does not entitle is not kept. A granter's
-/// signature that is not carried is not an error — it may already be kept, or
-/// be fetched later. **The event that ends the authority releases `effect`**
-/// ([`Retentions::release`]); a link another effect retains stays held.
-///
-/// ⛔ **Call it BEFORE binding the authority** (companion DRAFT 9 item 6:
-/// retain, keep, bind, release), with `effect` the authority's generation
-/// from [`Retentions::begin_bound`] — so the binding's commit, and any later
-/// write that unbinds or replaces it, ends the retention.
-// step 5 deletes: synchronous `pub`, called only from other crates' handlers
-// (compute, identity, handler-ops, capability, subscription, continuation).
-#[allow(clippy::disallowed_methods)]
-pub fn keep_chain(
-    chain: &[Entity],
-    included: &std::collections::HashMap<Hash, Entity>,
-    effect: &str,
-    content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
-    retentions: &Retentions,
-) -> Result<(), KeepRefusal> {
-    for link in chain {
-        put_if_absent(content_store, link)?;
-        retentions.retain(effect, link.content_hash);
-    }
-    for link in chain {
-        let Ok(token) = entity_capability::CapabilityToken::from_entity(link) else {
-            continue;
-        };
-        let signers: Vec<Hash> = match &token.granter {
-            entity_capability::Granter::Single(h) => vec![*h],
-            entity_capability::Granter::Multi(m) => m.signers.clone(),
-        };
-        for signer in signers {
-            let identity = included
-                .get(&signer)
-                .cloned()
-                .or_else(|| content_store.get(&signer));
-            let Some(identity) = identity else { continue };
-            for candidate in
-                entity_entity::signatures_by_signer(included.values(), &link.content_hash, &signer)
-            {
-                match keep_with_identity(
-                    candidate,
-                    &identity,
-                    content_store,
-                    location_index,
-                    retentions,
-                ) {
-                    Ok(_) => break,
-                    Err(KeepRefusal::Internal(m)) => return Err(KeepRefusal::Internal(m)),
-                    Err(_) => continue,
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 // -- The awaited keep (PLAN-2026-11-18-a step 4) ----------------------------
 //
 // ⛔ **The same checks in the same order** — `parse_keep_request`,
@@ -754,9 +414,35 @@ pub fn keep_chain(
 // pointer bound through the awaited write. A failed read is
 // `KeepRefusal::Storage`, never *not held* and never *nothing verifies there*.
 
-/// [`keep_signature`], awaited. `ctx` is the bind's execution context (the
-/// published-root publisher tags its writes; everyone else passes the
-/// default), which replaces the `_via` forms' bind closure.
+/// ⛔ **`system/signature:keep` — the ONE way a signature is stored at an
+/// invariant pointer `[MUST]`** (C §2 item 3c; companion item 6: *"an
+/// extension stores a signature at an invariant pointer only through
+/// `system/signature:keep`, its own signatures included"*).
+///
+/// `signature` is a `system/signature` entity; `identity_data` is the
+/// `identity` map **exactly as carried** — its members as received and the
+/// hash of the `system/peer` entity whose `data` is that map. A decoder that
+/// rebuilt the two-member identity would drop a member it does not model and
+/// judge a different identity than the one that arrived (DRAFT 7).
+///
+/// The fields locate: the key is `identity`'s, which must be the floor
+/// identity `signer` names, and the pointer is
+/// `/{its peer_id}/system/signature/{hex(target)}`. Where the signature came
+/// from (an envelope, a fetch, a sync) confers nothing and is not asked:
+/// **verification is the whole admission.**
+///
+/// It stores the signature unless the pointer already holds an entity that
+/// verifies there (then `stored: false`), and in both cases stores `identity`,
+/// so a later reader can verify a SHA-256-form signer. It never reads the
+/// calling request's `included` — a target only that request carries is not
+/// held.
+///
+/// ⚠ **No keeper removes what this stores**: a kept signature lasts while its
+/// target is held. The write is the peer's own, under `keep`'s contract; no
+/// grant over a `system/signature/` path is involved, for any caller.
+///
+/// `ctx` is the bind's execution context (the published-root publisher tags
+/// its writes; everyone else passes the default).
 pub async fn keep_signature_async(
     signature: &Entity,
     identity_data: &[u8],
@@ -775,7 +461,9 @@ pub async fn keep_signature_async(
     store_kept_async(&request, content_store, pipeline, ctx).await
 }
 
-/// [`store_kept`], awaited.
+/// `keep`'s store, once every check its road owes has passed: the identity,
+/// then the signature at its signer's invariant pointer — unless one that
+/// verifies is already there (`stored: false`).
 pub async fn store_kept_async(
     request: &KeepRequest<'_>,
     content_store: &dyn ContentStore,
@@ -809,7 +497,9 @@ pub async fn store_kept_async(
     Ok(Kept { path, stored: true })
 }
 
-/// [`keep_with_identity`], awaited.
+/// `keep` for an in-process keeper holding the signer's identity
+/// as an entity rather than as a carried map. The identity is judged as its
+/// data — the same bytes a request would carry.
 pub async fn keep_with_identity_async(
     signature: &Entity,
     identity: &Entity,
@@ -833,8 +523,16 @@ pub async fn keep_with_identity_async(
     .await
 }
 
-/// [`keep_ahead`], awaited, with the bind's context (see
-/// [`keep_signature_async`]).
+/// Keep `signature` over a statement its writer has stored and **will bind
+/// next** (companion DRAFT 8 item 25; go's `KeepAhead`). Bind what is
+/// referenced before the reference that makes it reachable, so a reader that
+/// sees the statement can always resolve its signature — but `keep` refuses a
+/// target that is not held, so the statement is retained until the writer's
+/// binding holds it. **The binding is the event that ends the retention**:
+/// call [`Retentions::release`] on the returned effect once the statement is
+/// bound, or has failed to bind.
+///
+/// With the bind's context (see [`keep_signature_async`]).
 pub async fn keep_ahead_async(
     signature: &Entity,
     identity: &Entity,
@@ -874,7 +572,29 @@ pub async fn keep_ahead_async(
     (kept, effect)
 }
 
-/// [`keep_chain`], awaited: a signer identity that could not be read, and a
+/// ⛔ **Authority stored for later keeps its chain** (companion DRAFT 8 item
+/// 20; core §6.5's second bullet; go's `KeepChain`).
+///
+/// A handler that stores a capability to wield or present after the request
+/// **retains every link** under `effect` — the stored authority that relies on
+/// them, named by [`entity_store::effect_at`] — and then keeps, through
+/// `keep`, each link's signature by the signers its granter
+/// entitles, with that signer's identity (which `keep` stores; no identity is
+/// stored as a separate step). Links are retained first, so each signature's
+/// target is held when kept.
+///
+/// Signatures are located in `included` by their fields (C item 2): a carried
+/// signature by anyone the granter does not entitle is not kept. A granter's
+/// signature that is not carried is not an error — it may already be kept, or
+/// be fetched later. **The event that ends the authority releases `effect`**
+/// ([`Retentions::release`]); a link another effect retains stays held.
+///
+/// ⛔ **Call it BEFORE binding the authority** (companion DRAFT 9 item 6:
+/// retain, keep, bind, release), with `effect` the authority's generation
+/// from [`Retentions::begin_bound`] — so the binding's commit, and any later
+/// write that unbinds or replaces it, ends the retention.
+///
+/// A signer identity that could not be read, and a
 /// keep the store could not do, are `Err` — the chain is not kept, and the
 /// authority it backs must not be bound as if it were.
 pub async fn keep_chain_async(

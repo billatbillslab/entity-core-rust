@@ -27,7 +27,7 @@ use crate::kinds::{
     KIND_IDENTITY_ROTATION_HANDOFF, KIND_IDENTITY_ROTATION_RECOVERY,
 };
 use crate::paths::{canonical_cert_path, path_identity_event};
-use crate::road::{Road, Unfinished};
+use crate::road::Unfinished;
 use crate::validation::{lookup_target_cert, read_function, read_mode, IdentityCtx};
 
 pub struct IdentityHandler {
@@ -117,10 +117,15 @@ impl IdentityHandler {
     /// ⛔ **IDENTITY repair set §7.6 rule 3: is this `peer_config` live?** Its
     /// own `expires_at` not passed, its `minted_under` resolvable from durable
     /// state and unrevoked — the one predicate a policy entry answers to
-    /// (`entity_protocol::stored_authority_live`). A record the peer wrote as
-    /// its own act carries neither field and is live.
-    pub(crate) fn peer_config_live(&self, pc: &crate::data::PeerConfigData) -> bool {
-        entity_protocol::stored_authority_live(
+    /// (`entity_protocol::stored_authority_live_async`). A record the peer
+    /// wrote as its own act carries neither field and is live. ⛔ **`Err` when
+    /// the `minted_under` walk could not READ a link or a marker** (step 5
+    /// (d2)) — never *dead*, which the synchronous walk answered.
+    pub(crate) async fn peer_config_live(
+        &self,
+        pc: &crate::data::PeerConfigData,
+    ) -> Result<bool, entity_store::StoreError> {
+        entity_protocol::stored_authority_live_async(
             pc.expires_at,
             pc.minted_under,
             &entity_protocol::DurableRevocationView {
@@ -129,12 +134,18 @@ impl IdentityHandler {
                 location_index: self.location_index.as_ref(),
             },
         )
+        .await
     }
 
-    pub(crate) fn ctx<'a>(&'a self, included: &'a HashMap<Hash, Entity>) -> IdentityCtx<'a> {
+    /// The ctx a verdict reads through `reads` (see [`Self::judged`]).
+    pub(crate) fn ctx<'a>(
+        &'a self,
+        reads: &'a dyn entity_attestation::StoreReads,
+        included: &'a HashMap<Hash, Entity>,
+    ) -> IdentityCtx<'a> {
         IdentityCtx {
             attestation_index: &self.attestation_index,
-            content_store: &self.content_store,
+            reads,
             location_index: &self.location_index,
             included,
             resolver_registry: &self.resolver_registry,
@@ -156,9 +167,17 @@ impl IdentityHandler {
     /// handed-off key's, a recovered key's and a sub-controller's agents were
     /// recognized nowhere (`role_recognition_follows_a_handoff_*`). ROLE may
     /// not depend on IDENTITY (the crate DAG), so the peer hands it this.
-    pub fn recognizes_agent(&self, peer: &Hash, trusts_quorum: &Hash) -> bool {
+    ///
+    /// Over `reads` — under `entity_store::read_ahead`, a read that failed is
+    /// the caller's `Err`.
+    pub fn recognizes_agent_over(
+        &self,
+        reads: &dyn entity_attestation::StoreReads,
+        peer: &Hash,
+        trusts_quorum: &Hash,
+    ) -> bool {
         let kept_only = HashMap::new();
-        let ctx = self.ctx(&kept_only);
+        let ctx = self.ctx(reads, &kept_only);
         let recognizes = |link: &AttestationData| {
             link.attesting == *trusts_quorum
                 || crate::lifecycle::contacts_entry(&link.attested, &ctx).is_some_and(|e| {
@@ -257,12 +276,24 @@ impl IdentityHandler {
         let hash = att.to_entity().map_err(invalid)?.content_hash;
         let window = entity_store::Retentions::new();
         let mut identities = Vec::new();
-        for signer in self.entitled_with_carried_signatures(
-            &hash,
-            &att,
-            &ctx.included,
-            &std::collections::HashSet::new(),
-        ) {
+        let entitled = match self
+            .entitled_with_carried_signatures(
+                &hash,
+                &att,
+                &ctx.included,
+                &std::collections::HashSet::new(),
+            )
+            .await
+        {
+            Ok(entitled) => entitled,
+            Err(e) => {
+                return Err(Box::new(entity_handler::store_refusal_result(
+                    &e,
+                    "identity: an entitled signer's statement",
+                )))
+            }
+        };
+        for signer in entitled {
             let identity = match ctx.included.get(&signer).cloned() {
                 Some(i) => i,
                 None => match self.content_store.load(&signer).await {
@@ -279,7 +310,7 @@ impl IdentityHandler {
             identities.push((signer, identity));
         }
         if let Err(e) = self
-            .keep_entitled_carried_on(Road::Awaited, &hash, &identities, &ctx.included, &window)
+            .keep_entitled_carried_on(&hash, &identities, &ctx.included, &window)
             .await
         {
             return Err(Box::new(entity_handler::store_refusal_result(
@@ -315,14 +346,23 @@ impl IdentityHandler {
     /// rolls back. Judged over what was KEPT, never over what was only
     /// carried: carrying persists nothing. None of the three ran phase 1, so
     /// each answered `200` whatever its signatures.
-    pub(crate) fn local_create_refused(
+    ///
+    /// ⛔ **A read the verdict needed and could not make is `500
+    /// storage_error` / `507`** (step 5 (d1)), never `400
+    /// attestation_not_verified`.
+    pub(crate) async fn local_create_refused(
         &self,
         hash: &Hash,
         att: &AttestationData,
     ) -> Option<HandlerResult> {
         let kept_only = HashMap::new();
-        let actx = self.ctx(&kept_only);
-        self.judge_bound(hash, att, &actx).err()
+        match self
+            .judged(&kept_only, |c| self.judge_bound(hash, att, c).err())
+            .await
+        {
+            Ok(refused) => refused,
+            Err(e) => Some(crate::ops::process_attestation::store_failure(&e)),
+        }
     }
 
     /// ⛔ **A local create runs §6.3's phase 2 too** (IDENTITY §6: *"local
@@ -344,20 +384,19 @@ impl IdentityHandler {
         author: Option<Hash>,
     ) -> Option<HandlerResult> {
         let kept_only = HashMap::new();
-        let actx = self.ctx(&kept_only);
         // The anchor first, with a read that fails (see `process_bound_on`).
-        if let Err(e) = self.read_peer_config_on(Road::Awaited).await {
+        if let Err(e) = self.read_peer_config_on().await {
             return Some(crate::ops::process_attestation::store_failure(&e));
         }
-        if let Err(r) = self.judge_bound(hash, att, &actx) {
+        if let Some(r) = self.local_create_refused(hash, att).await {
             return Some(r);
         }
         let effects = match self
-            .follow_handle_if_rotation_on(Road::Awaited, hash, att, &actx)
+            .follow_handle_if_rotation_on(hash, att, &kept_only)
             .await
         {
             Ok(()) => {
-                self.apply_cap_effects_on(Road::Awaited, hash, att, &actx, author)
+                self.apply_cap_effects_on(hash, att, &kept_only, author)
                     .await
             }
             Err(e) => Err(e),
@@ -608,16 +647,15 @@ impl IdentityHandler {
     /// answers it `500 storage_error` / `507`, a consumer halts with it.
     pub(crate) async fn revoke_peer_to_controller_cap_on(
         &self,
-        road: Road,
         controller_attested: &Hash,
     ) -> Result<(), entity_store::StoreError> {
         let mut unfinished = Unfinished::default();
-        match self.granted_controller_caps_on(road).await {
+        match self.granted_controller_caps_on().await {
             Ok(granted) => {
                 for g in granted {
-                    match self.granted_cap_grantee_on(road, &g.cap).await {
+                    match self.granted_cap_grantee_on(&g.cap).await {
                         Ok(Some(k)) if k == *controller_attested => {
-                            if let Err(e) = self.retire_granted_cap_on(road, &g).await {
+                            if let Err(e) = self.retire_granted_cap_on(&g).await {
                                 unfinished.note(format!("the marker for cap {}", g.cap), e);
                             }
                         }
@@ -629,10 +667,10 @@ impl IdentityHandler {
             Err(e) => unfinished.note("the granted-controller-cap index", e),
         }
         let prefix = self.qualify("system/capability/grants/identity/peer-to-controller/");
-        match self.listing_on(road, &prefix).await {
+        match self.listing_on(&prefix).await {
             Ok(slots) => {
                 for entry in slots {
-                    let token = match self.body_on(road, &entry.hash).await {
+                    let token = match self.body_on(&entry.hash).await {
                         Ok(Some(e)) => entity_capability::CapabilityToken::from_entity(&e).ok(),
                         Ok(None) => None,
                         Err(e) => {
@@ -648,8 +686,8 @@ impl IdentityHandler {
                     // Unbinding the path alone revokes nothing
                     // (`entity-core-go` `-06-g` §2.1) — so the slot is unbound
                     // only once the marker landed.
-                    let done = match self.mark_controller_cap_on(road, &entry.hash).await {
-                        Ok(()) => self.unbind_on(road, &entry.path).await,
+                    let done = match self.mark_controller_cap_on(&entry.hash).await {
+                        Ok(()) => self.unbind_on(&entry.path).await,
                         Err(e) => Err(e),
                     };
                     if let Err(e) = done {
@@ -662,7 +700,7 @@ impl IdentityHandler {
             }
             Err(e) => unfinished.note("the peer-to-controller slots", e),
         }
-        unfinished.absorb(self.cascade_peer_config_link_on(road).await);
+        unfinished.absorb(self.cascade_peer_config_link_on().await);
         unfinished.finish("identity: the §6.4 controller-cap cascade")
     }
 }
@@ -685,7 +723,6 @@ impl IdentityHandler {
     #[allow(clippy::too_many_arguments)] // the event's six fields, and its road
     pub(crate) async fn emit_controller_event_on(
         &self,
-        road: Road,
         event_subkind: &str,
         handler_id: &str,
         attestation_hash: &Hash,
@@ -730,7 +767,7 @@ impl IdentityHandler {
             attestation_hash,
             &event_hash,
         ));
-        if let Err(e) = self.bind_on(road, &path, event_hash).await {
+        if let Err(e) = self.bind_on(&path, event_hash).await {
             tracing::warn!("emit_controller_event: bind failed: {}", e);
         }
     }
@@ -765,7 +802,6 @@ impl IdentityHandler {
     /// could re-mint a cap this peer marked (the lockout §7.9 rule 4 closes).
     pub(crate) async fn issue_peer_to_controller_cap_on(
         &self,
-        road: Road,
         controller_peer: &Hash,
         grants: &[GrantEntry],
         author: Option<Hash>,
@@ -807,7 +843,7 @@ impl IdentityHandler {
         // Either takes a later `created_at`. The same link's own cap is
         // reused: those bytes ARE that grant.
         let granted = self
-            .granted_controller_caps_on(road)
+            .granted_controller_caps_on()
             .await
             .map_err(IssueFailure::Store)?;
         let cap_entity = loop {
@@ -815,7 +851,7 @@ impl IdentityHandler {
                 .to_entity()
                 .map_err(|e| IssueFailure::Refused(e.to_string()))?;
             let taken = self
-                .cap_marked_on(road, &e.content_hash)
+                .cap_marked_on(&e.content_hash)
                 .await
                 .map_err(IssueFailure::Store)?
                 || granted
@@ -830,7 +866,7 @@ impl IdentityHandler {
         // this peer signs and the controller presents back here, so its
         // issuance record is written before it is bound where the controller
         // reads it. The record holds the token in the content store too.
-        let pipeline = self.pipeline_on(road);
+        let pipeline = self.pipeline.clone();
         entity_handler::record_issuance_async(
             &self.local_peer_id,
             &cap_entity,
@@ -913,14 +949,10 @@ impl IdentityHandler {
         })?;
         // Rule 1 names the cap BEFORE the slot binds it: a cap reachable at
         // its slot and absent from the index is one no cascade can find.
-        self.bind_on(
-            road,
-            &self.granted_cap_path(link.as_ref(), &cap_hash),
-            cap_hash,
-        )
-        .await
-        .map_err(IssueFailure::Store)?;
-        self.bind_on(road, &cap_path, cap_hash)
+        self.bind_on(&self.granted_cap_path(link.as_ref(), &cap_hash), cap_hash)
+            .await
+            .map_err(IssueFailure::Store)?;
+        self.bind_on(&cap_path, cap_hash)
             .await
             .map_err(IssueFailure::Store)?;
         Ok(cap_hash)

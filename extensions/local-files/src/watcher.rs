@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use entity_content::create_blob_fastcdc;
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::ContentStore;
 
 use crate::writes::TreeWrites;
 use notify::{
@@ -54,33 +54,9 @@ pub struct Watcher {
 impl Watcher {
     /// Start watching `root`. The async event loop runs as a tokio task;
     /// when this `Watcher` is dropped or `stop()` is called the loop exits.
-    ///
-    /// Its writes are the synchronous ones (no pipeline); the handler starts
-    /// its watchers with its own writes instead. step 5 deletes this form.
-    pub fn start(
-        root: RootMapping,
-        debounce_ms: u64,
-        content_store: Arc<dyn ContentStore>,
-        location_index: Arc<dyn LocationIndex>,
-        local_peer_id: String,
-        stat_cache: Arc<crate::stat_cache::StatCache>,
-    ) -> Result<Self, WatcherError> {
-        Self::start_writes(
-            root,
-            debounce_ms,
-            content_store,
-            TreeWrites {
-                index: location_index,
-                pipeline: None,
-            },
-            local_peer_id,
-            stat_cache,
-        )
-    }
-
-    /// [`Self::start`] with `writes`: the task's flushes go through the
-    /// awaited pipeline when `writes` carries one.
-    pub(crate) fn start_writes(
+    /// Every flush — the seed flush here and the task's — goes through
+    /// `writes`' awaited pipeline.
+    pub(crate) async fn start_writes(
         root: RootMapping,
         debounce_ms: u64,
         content_store: Arc<dyn ContentStore>,
@@ -191,25 +167,19 @@ impl Watcher {
         });
 
         // Seed-induced state: if the initial scan produced pending entries,
-        // schedule an immediate flush via a synthetic event-less timer
-        // tick. We do this by sending nothing — instead the spawned loop
-        // checks `pending` at startup. To avoid changing the loop shape,
-        // arm a flush by sending a no-op event on the channel.
-        // Simpler approach: flush synchronously here before returning.
-        //
-        // step 5: `start` is synchronous (its callers are the synchronous
-        // startup and a synchronous helper), so this seed flush binds through
-        // the synchronous writes and reports nothing; every later flush is
-        // the task's, awaited.
-        if !pending.lock().unwrap().is_empty() {
-            flush_pending(
+        // flush them before returning, through the awaited writes on the
+        // caller's road (it joins that road's write scope).
+        let seeded = !pending.lock().unwrap().is_empty();
+        if seeded {
+            flush_pending_async(
                 &root,
                 &pending,
                 &content_store,
-                &writes.index,
+                &writes,
                 &local_peer_id,
                 &stat_cache,
-            );
+            )
+            .await;
         }
 
         Ok(Watcher {
@@ -404,11 +374,11 @@ fn coalesce(prev: Option<FsEvent>, next: FsEvent) -> Option<FsEvent> {
     })
 }
 
-/// [`flush_pending`] on the watcher's own task, in its own write scope
+/// [`flush_pending_async`] on the watcher's own task, in its own write scope
 /// (`entity_store::scope`). The task is a root, so nothing else opens one, and
 /// unscoped a flush is visible before it is kept, one commit per binding on a
 /// deferred store (`PLAN-2026-11-18-a` step 1). The seed flush in
-/// [`Watcher::start`] runs on its caller's road and joins that road's scope.
+/// [`Watcher::start_writes`] runs on its caller's road and joins that road's scope.
 async fn flush_scoped(
     root: &RootMapping,
     pending: &Arc<Mutex<HashMap<PathBuf, FsEvent>>>,
@@ -598,38 +568,6 @@ fn plan_flush(
     actions
 }
 
-/// One flush through the synchronous writes (the seed flush in
-/// [`Watcher::start_writes`], and the rows).
-// step 5 deletes: the synchronous applier, for the synchronous seed flush.
-#[allow(clippy::disallowed_methods)]
-fn flush_pending(
-    root: &RootMapping,
-    pending: &Arc<Mutex<HashMap<PathBuf, FsEvent>>>,
-    content_store: &Arc<dyn ContentStore>,
-    location_index: &Arc<dyn LocationIndex>,
-    local_peer_id: &str,
-    stat_cache: &Arc<crate::stat_cache::StatCache>,
-) {
-    for action in plan_flush(root, pending, content_store, local_peer_id, stat_cache) {
-        match action {
-            FlushAction::Unbind { qualified, fs_path } => {
-                location_index.remove(&qualified);
-                stat_cache.forget(&fs_path);
-            }
-            FlushAction::Bind {
-                qualified,
-                hash,
-                fs_path,
-                metadata,
-                blob_hash,
-            } => {
-                location_index.set(&qualified, hash);
-                stat_cache.record(&fs_path, &metadata, blob_hash);
-            }
-        }
-    }
-}
-
 /// One flush through `writes`, awaited. ⛔ **A write that did not land
 /// changes no cached state**: the stat-cache is what lets the next event skip
 /// a re-ingest, so recording a bind the tree never took would make the file
@@ -690,7 +628,7 @@ mod tests {
     // Rows plant and read fixtures through the index's synchronous primitives
     // (`LocationIndex::{get, set, list, ...}`), which step 5 keeps.
     #![allow(clippy::disallowed_methods)]
-    use super::{disk_says_gone, flush_pending, FsEvent};
+    use super::{disk_says_gone, flush_pending_async, FsEvent};
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
@@ -718,12 +656,12 @@ mod tests {
             10,
             Arc::new(entity_store::MemoryContentStore::new()),
             crate::writes::TreeWrites {
-                index: probe.clone(),
-                pipeline: Some(Arc::new(entity_store::Unhooked::new(probe.clone()))),
+                pipeline: Arc::new(entity_store::Unhooked::new(probe.clone())),
             },
             pid.to_string(),
             Arc::new(crate::stat_cache::StatCache::new()),
         )
+        .await
         .unwrap();
         assert!(probe.writes().is_empty(), "an empty root seeds nothing");
 
@@ -749,8 +687,8 @@ mod tests {
     /// The call site (A-57): a `Deleted` event flushed while the root is
     /// unplugged leaves the binding; the same event under the present root,
     /// with the file really gone, unbinds it (control).
-    #[test]
-    fn the_watcher_flush_unbinds_only_what_the_disk_shows_gone() {
+    #[tokio::test]
+    async fn the_watcher_flush_unbinds_only_what_the_disk_shows_gone() {
         let dir = std::env::temp_dir().join(format!("lf-a57-flush-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -761,7 +699,10 @@ mod tests {
             Arc::new(entity_store::MemoryLocationIndex::new());
         let stat = Arc::new(crate::stat_cache::StatCache::new());
         let qualified = format!("/{pid}/local/files/a57/f");
-        let flush = |root: &std::path::Path| {
+        let writes = crate::writes::TreeWrites {
+            pipeline: Arc::new(entity_store::Unhooked::new(li.clone())),
+        };
+        let flush = async |root: &std::path::Path| {
             li.set(&qualified, entity_hash::Hash::compute("t", b"f"));
             let mapping = crate::config::RootMapping {
                 name: "a57".into(),
@@ -776,15 +717,15 @@ mod tests {
                 root.join("f"),
                 FsEvent::Deleted,
             )])));
-            flush_pending(&mapping, &pending, &cs, &li, pid, &stat);
+            flush_pending_async(&mapping, &pending, &cs, &writes, pid, &stat).await;
             li.get(&qualified).is_some()
         };
         assert!(
-            flush(&dir.join("unplugged")),
+            flush(&dir.join("unplugged")).await,
             "an absent root unbinds nothing"
         );
         assert!(
-            !flush(&dir),
+            !flush(&dir).await,
             "control: a readable root with the file gone unbinds it"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -860,13 +801,11 @@ mod tests {
             mapping,
             10,
             Arc::new(entity_store::MemoryContentStore::new()),
-            crate::writes::TreeWrites {
-                index: pipeline.clone(),
-                pipeline: Some(pipeline),
-            },
+            crate::writes::TreeWrites { pipeline },
             pid.to_string(),
             cache,
         )
+        .await
         .unwrap();
         let file = dir.canonicalize().unwrap().join("f");
         std::fs::write(&file, b"x").unwrap();

@@ -8,8 +8,6 @@
 //! recurs in extensions/inbox or extensions/revision implementations, lift to
 //! a shared core crate.
 
-use std::sync::Arc;
-
 use entity_entity::Entity;
 use entity_hash::Hash;
 use entity_store::{ContentStore, ExecutionContext};
@@ -130,56 +128,8 @@ pub(crate) fn capture_failure_timestamp_ms() -> u64 {
 /// Per §4.7: marker is informational — MUST NOT trigger advancement,
 /// retry, or any reactive behavior beyond surfacing the failure for
 /// inspect tooling and `validate-peer`'s `CAT-CHAIN-COMPLETION` check.
-#[allow(clippy::too_many_arguments)]
-// step 5 deletes: the synchronous marker bind, for the synchronous write road
-// (the notifier's synchronous form). The awaited roads bind through
-// [`write_lost_error_marker_async`].
-#[allow(clippy::disallowed_methods)]
-pub(crate) fn write_lost_error_marker(
-    content_store: &Arc<dyn ContentStore>,
-    location_index: &Arc<dyn entity_store::WritePipeline>,
-    local_peer_id: &str,
-    chain_id: &str,
-    subscription_id: &str,
-    deliver_uri: &str,
-    reason: &str,
-    status: u32,
-    timestamp_ms: u64,
-    attribution: &MarkerAttribution,
-) {
-    let Some(marker) = lost_marker(
-        local_peer_id,
-        chain_id,
-        subscription_id,
-        deliver_uri,
-        reason,
-        status,
-        timestamp_ms,
-    ) else {
-        return;
-    };
-    let LostMarker {
-        path: marker_path,
-        entity,
-        chain_id: chain_id_original,
-    } = marker;
-    match content_store.put(entity) {
-        Ok(h) => {
-            let component_grant = location_index.get(&component_grant_path(local_peer_id));
-            let bind_ctx = marker_context(&chain_id_original, component_grant, attribution);
-            location_index.set_with_context(&marker_path, h, bind_ctx);
-        }
-        Err(e) => {
-            tracing::warn!(
-                path = %marker_path,
-                error = %e,
-                "subscription §4.7: lost-error marker bind FAILED"
-            );
-        }
-    }
-}
-
-/// [`write_lost_error_marker`] through the reads and the write that wait:
+///
+/// Through the reads and the write that wait:
 /// ⛔ **`Err` when the marker did not land** — its body refused, the
 /// component grant unreadable, or the bind refused before it bound — never a
 /// marker reported written that is not there. The caller decides what a
@@ -231,7 +181,7 @@ struct LostMarker {
     chain_id: String,
 }
 
-/// The marker [`write_lost_error_marker`] binds, built once for both roads.
+/// The marker [`write_lost_error_marker_async`] binds, built once for both roads.
 /// `None` when the body cannot be built (logged).
 fn lost_marker(
     local_peer_id: &str,
@@ -370,6 +320,7 @@ mod tests {
         CascadeHalt, LocationIndex, MemoryContentStore, MemoryLocationIndex,
         NotifyingLocationIndex, SyncTreeHook, TreeChangeEvent,
     };
+    use std::sync::Arc;
 
     /// §4.7 marker bind carries the W6 attribution split (ruling 18 — MUST).
     /// The emit-pathway `ExecutionContext` MUST record `capability`/`handler_grant`
@@ -379,24 +330,27 @@ mod tests {
     /// capture hook on the notifying index, the same surface history's W6 rule
     /// persists from. Mirrors the continuation twin's
     /// `w6_marker_bind_carries_attribution_split`.
-    #[test]
-    fn w6_marker_bind_carries_attribution_split() {
+    #[tokio::test]
+    async fn w6_marker_bind_carries_attribution_split() {
         struct Capture {
             seen: std::sync::Mutex<Vec<(String, ExecutionContext)>>,
         }
         impl SyncTreeHook for Capture {
-            fn on_tree_change(
-                &self,
-                event: &TreeChangeEvent,
-                _ctx: &mut ExecutionContext,
-            ) -> Result<(), CascadeHalt> {
-                if let Some(c) = &event.context {
-                    self.seen
-                        .lock()
-                        .unwrap()
-                        .push((event.path.clone(), c.clone()));
-                }
-                Ok(())
+            fn on_tree_change_async<'a>(
+                &'a self,
+                event: &'a TreeChangeEvent,
+                _ctx: &'a mut ExecutionContext,
+            ) -> entity_store::PipelineFuture<'a, Result<(), CascadeHalt>> {
+                let answer: Result<(), CascadeHalt> = {
+                    if let Some(c) = &event.context {
+                        self.seen
+                            .lock()
+                            .unwrap()
+                            .push((event.path.clone(), c.clone()));
+                    }
+                    Ok(())
+                };
+                Box::pin(std::future::ready(answer))
             }
             fn name(&self) -> &str {
                 "test/w6-capture"
@@ -432,9 +386,9 @@ mod tests {
 
         let caller_cap = Hash::compute("test", b"w6-caller-cap");
         let author = Hash::compute("test", b"w6-author");
-        write_lost_error_marker(
-            &content_store,
-            &location_index,
+        write_lost_error_marker_async(
+            content_store.as_ref(),
+            location_index.as_ref(),
             &peer,
             "chain-w6",
             "sub-w6",
@@ -448,7 +402,9 @@ mod tests {
                 request_id: Some("req-w6".to_string()),
                 operation: "deliver",
             },
-        );
+        )
+        .await
+        .unwrap();
 
         let seen = capture.seen.lock().unwrap();
         let (path, bind_ctx) = seen
@@ -484,15 +440,15 @@ mod tests {
     /// A `None` component grant degrades to the pre-W6 unattributed bind rather
     /// than dropping the marker — the write still lands so the failure remains
     /// observable even before the grant is bootstrapped.
-    #[test]
-    fn w6_absent_grant_degrades_to_unattributed_bind() {
+    #[tokio::test]
+    async fn w6_absent_grant_degrades_to_unattributed_bind() {
         let content_store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let location_index: Arc<dyn entity_store::WritePipeline> =
             entity_store::Unhooked::over(Arc::new(MemoryLocationIndex::new()));
         // No grant bound at the canonical path.
-        write_lost_error_marker(
-            &content_store,
-            &location_index,
+        write_lost_error_marker_async(
+            content_store.as_ref(),
+            location_index.as_ref(),
             "peerx",
             "chain-x",
             "sub-x",
@@ -506,7 +462,9 @@ mod tests {
                 request_id: None,
                 operation: "notify",
             },
-        );
+        )
+        .await
+        .unwrap();
         // The marker still bound under the reason prefix (terminal segment is
         // the marker hash), even with no authorizing grant to record.
         let bound = location_index

@@ -51,6 +51,34 @@ struct Harness {
     identity_hashes: HashMap<String, Hash>,
 }
 
+/// [`Harness::ictx`] reads through the harness's CURRENT stores (a row may
+/// swap either for a double).
+impl entity_attestation::StoreReads for Harness {
+    fn entity(&self, h: &Hash) -> Option<Entity> {
+        entity_attestation::reads::testing::ready_entity(self.content_store.as_ref(), h)
+    }
+    fn locate(&self, path: &str) -> Option<Hash> {
+        entity_attestation::reads::testing::ready_locate(self.location_index.as_ref(), path)
+    }
+    fn list(&self, prefix: &str) -> Vec<entity_store::LocationEntry> {
+        entity_attestation::reads::testing::ready_list(self.location_index.as_ref(), prefix)
+    }
+}
+
+/// `AttestationStore::lookup` over a fixture's ready stores, polled once: a
+/// store that would wait, or a read that fails, is a fixture error.
+fn looked_up(
+    store: &dyn entity_handler::AttestationStore,
+    peer: &Hash,
+) -> entity_handler::AttestationStatus {
+    let mut f = store.lookup(peer);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match f.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(r) => r.expect("the fixture's stores are readable"),
+        std::task::Poll::Pending => panic!("the fixture's stores would wait"),
+    }
+}
+
 impl Harness {
     fn new() -> Self {
         let content_store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
@@ -381,7 +409,7 @@ impl Harness {
     fn ictx(&self) -> IdentityCtx<'_> {
         IdentityCtx {
             attestation_index: &self.attestation_index,
-            content_store: &self.content_store,
+            reads: self,
             location_index: &self.location_index,
             included: leak_empty(),
             resolver_registry: &self.resolver_registry,
@@ -2980,7 +3008,7 @@ async fn pi11_create_attestation_accepts_valid_combinations() {
 
 #[test]
 fn attestation_store_finds_live_agent_cert() {
-    use entity_handler::{AttestationStatus, AttestationStore};
+    use entity_handler::AttestationStatus;
 
     let mut h = Harness::new();
     h.add_peer("ctrl", 20);
@@ -2993,7 +3021,7 @@ fn attestation_store_finds_live_agent_cert() {
     );
     let agent_hash = h.peer("agent");
     let ctrl_hash = h.peer("ctrl");
-    match store.lookup(&agent_hash) {
+    match looked_up(&store, &agent_hash) {
         AttestationStatus::Attested {
             public_identity,
             attestation_hash,
@@ -3007,7 +3035,7 @@ fn attestation_store_finds_live_agent_cert() {
 
 #[test]
 fn attestation_store_returns_not_attested_for_unknown_peer() {
-    use entity_handler::{AttestationStatus, AttestationStore};
+    use entity_handler::AttestationStatus;
 
     let h = Harness::new();
     let store = crate::IdentityAttestationStore::new(
@@ -3016,7 +3044,7 @@ fn attestation_store_returns_not_attested_for_unknown_peer() {
         h.location_index.clone(),
     );
     let unknown = Hash::zero();
-    assert_eq!(store.lookup(&unknown), AttestationStatus::NotAttested);
+    assert_eq!(looked_up(&store, &unknown), AttestationStatus::NotAttested);
 }
 
 // ===========================================================================
@@ -3658,7 +3686,7 @@ fn a_member_past_the_depth_bound_voids_its_slot() {
 /// cert, so one unsigned cert cannot re-bind a grantee whose cert was revoked.
 #[test]
 fn the_binding_checker_counts_only_a_verified_cert() {
-    use entity_handler::{AttestationStatus, AttestationStore};
+    use entity_handler::AttestationStatus;
     let mut h = Harness::new();
     let ctrl = h.add_peer("ctrl", 20);
     let grantee = h.add_peer("grantee", 30);
@@ -3669,7 +3697,7 @@ fn the_binding_checker_counts_only_a_verified_cert() {
         h.location_index.clone(),
     );
     assert!(matches!(
-        store.lookup(&grantee),
+        looked_up(&store, &grantee),
         AttestationStatus::Attested { .. }
     ));
     let rev = h.bind_attestation(AttestationData {
@@ -3683,7 +3711,7 @@ fn the_binding_checker_counts_only_a_verified_cert() {
     h.sign_with(&rev, &["ctrl"]);
     h.add_identity_cert("ctrl", "grantee", "agent", "public", &[], None);
     assert_eq!(
-        store.lookup(&grantee),
+        looked_up(&store, &grantee),
         AttestationStatus::NotAttested,
         "one unsigned cert re-bound a grantee whose agent cert was revoked"
     );
@@ -3883,7 +3911,7 @@ async fn item_34_a_synced_identity_cert_verifies_with_nothing_carried() {
         let empty = HashMap::new();
         let ictx = IdentityCtx {
             attestation_index: &h.attestation_index,
-            content_store: &h.content_store,
+            reads: &h,
             location_index: &h.location_index,
             included: &empty,
             resolver_registry: &h.resolver_registry,
@@ -5664,6 +5692,62 @@ async fn s76_a_callers_record_carries_the_link_and_a_revoked_one_mints_nothing()
     );
 }
 
+/// ⛔ **An arrival mint over a `peer_config` whose link cannot be READ is
+/// `500 storage_error`, not a dead record** (step 5 (d2)). Rule 3's liveness
+/// walks the record's `minted_under`; the synchronous walk read a held,
+/// unreadable link as revoked, so the record was dead and the arrival was
+/// answered `200` with nothing minted — a storage failure reported as a
+/// revocation. Control: readable, the same arrival mints.
+#[tokio::test]
+async fn s76_an_arrival_over_a_record_whose_link_cannot_be_read_is_a_storage_error() {
+    let (mut h, cold, q, _) = cold_d15_fixture();
+    let handler = h.handler();
+    let presented = s76_presented(&h, None);
+    let r = s76_configure_as_caller(&h, &handler, q, &presented).await;
+    assert_eq!(status_code(&r), (STATUS_OK, String::new()), "configure");
+    let link = presented.to_entity().unwrap().content_hash;
+
+    h.add_peer("early", 60);
+    let early = h.peer("early");
+    let cert = h.add_identity_cert(
+        "quorum",
+        "early",
+        "controller",
+        "public",
+        &["k1", "k2"],
+        None,
+    );
+    let r = h
+        .process(&handler, &h.qualify(&path_public_cert(&cert)))
+        .await;
+    assert_eq!(status_code(&r), (STATUS_OK, String::new()), "control");
+    assert!(
+        h.cap_live_for(early),
+        "control: a live record mints on arrival"
+    );
+
+    cold.make_unreadable(link);
+    h.add_peer("late", 61);
+    let late = h.peer("late");
+    let cert = h.add_identity_cert(
+        "quorum",
+        "late",
+        "controller",
+        "public",
+        &["k1", "k2"],
+        None,
+    );
+    let r = h
+        .process(&handler, &h.qualify(&path_public_cert(&cert)))
+        .await;
+    assert_eq!(
+        (r.status, status_code(&r).1.as_str()),
+        (500, "storage_error"),
+        "a record whose link could not be read was judged dead"
+    );
+    assert!(!h.cap_live_for(late), "and nothing is minted");
+}
+
 /// A caller-requested `configure` under `presented`, through the real op.
 async fn s76_configure_as_caller(
     h: &Harness,
@@ -5759,14 +5843,7 @@ async fn s76_revoking_the_records_link_revokes_the_controller_caps_minted_from_i
     // A cap the record did not mint, at the same prefix (other grants).
     let other = h.peer("agent");
     handler
-        .issue_peer_to_controller_cap_on(
-            crate::road::Road::Awaited,
-            &other,
-            &wildcard_handler_grant(),
-            None,
-            None,
-            None,
-        )
+        .issue_peer_to_controller_cap_on(&other, &wildcard_handler_grant(), None, None, None)
         .await
         .unwrap();
     assert!(h.cap_live_for(other));
@@ -5791,6 +5868,70 @@ async fn s76_revoking_the_records_link_revokes_the_controller_caps_minted_from_i
     assert!(
         h.cap_live_for(other),
         "control: a cap the record did not mint stands"
+    );
+}
+
+/// ⛔ **The §7.6 item 4 cascade over a link it cannot READ reports it and
+/// marks nothing** (step 5 (d2)). The cascade judges each indexed cap's link
+/// through `stored_authority_live`; the synchronous walk read a held,
+/// unreadable link as *unresolvable* — revoked — and MARKED the cap: a failed
+/// read revoked a live authority. Now the awaited walk's `Err` is noted, the
+/// cap stays live, and the hook halts `500 storage_error`.
+#[tokio::test]
+async fn s76_a_cascade_over_an_unreadable_link_marks_nothing_and_reports_it() {
+    use entity_store::SyncTreeHook;
+    let (h, cold, q, _) = cold_d15_fixture();
+    let handler = Arc::new(h.handler());
+    let hook = crate::link_cascade::PeerConfigLinkCascade::new(handler.clone());
+    let presented = s76_presented(&h, None);
+    let r = s76_configure_as_caller(&h, &handler, q, &presented).await;
+    assert_eq!(status_code(&r), (STATUS_OK, String::new()), "configure");
+    let ctrl = h.peer("ctrl");
+    assert!(
+        h.cap_live_for(ctrl),
+        "fixture: the record minted ctrl's cap"
+    );
+
+    let link = presented.to_entity().unwrap().content_hash;
+    assert!(h.content_store.has(&link), "fixture: the link is held");
+    cold.make_unreadable(link);
+    // Any revocation marker fires the cascade; this one is another token's.
+    let other = entity_hash::Hash::sha256_over_bytes(b"another token");
+    entity_handler::write_revocation_marker_async(
+        &h.local_peer_id,
+        &other,
+        h.local_identity_hash,
+        None,
+        1,
+        h.content_store.as_ref(),
+        &entity_store::Unhooked::new(h.location_index.clone()),
+    )
+    .await
+    .expect("the marker landed");
+    let path = entity_hash::revocation_marker_path(&h.local_peer_id, &other);
+    let marker = h.location_index.get(&path).unwrap();
+    let halt = hook
+        .on_tree_change_async(
+            &entity_store::TreeChangeEvent {
+                path,
+                hash: marker,
+                previous_hash: None,
+                new_hash: Some(marker),
+                change_type: entity_store::ChangeType::Created,
+                context: None,
+            },
+            &mut entity_store::ExecutionContext::default(),
+        )
+        .await
+        .expect_err("a link the cascade could not read was judged");
+    assert_eq!(
+        (halt.error_code, halt.wire_code.as_str()),
+        (500, "storage_error"),
+        "the pair"
+    );
+    assert!(
+        h.cap_live_for(ctrl),
+        "a link that could not be read revoked the cap minted from it"
     );
 }
 
@@ -6142,7 +6283,7 @@ async fn r79_revoking_the_controller_marks_every_cap_it_was_granted() {
     let handler = h.handler();
     let (_, k1, _, k1b) = r79_two_records(&h, &handler, q).await;
     handler
-        .revoke_peer_to_controller_cap_on(crate::road::Road::Awaited, &h.peer("ctrl"))
+        .revoke_peer_to_controller_cap_on(&h.peer("ctrl"))
         .await
         .unwrap();
     assert!(r79_marked(&h, k1b), "the bound cap");
@@ -7119,9 +7260,9 @@ fn g_handoff(h: &mut Harness, from: &str, to: &str, target: Hash) -> Hash {
 }
 
 /// The holders of `controller` under `q`, by key.
-fn g_holder_keys(_h: &Harness, handler: &IdentityHandler, q: Hash) -> Vec<Hash> {
+fn g_holder_keys(h: &Harness, handler: &IdentityHandler, q: Hash) -> Vec<Hash> {
     let none = HashMap::new();
-    let actx = handler.ctx(&none);
+    let actx = handler.ctx(h, &none);
     let mut keys: Vec<Hash> = crate::holders::controller_holders(&q, &actx)
         .heads
         .iter()
@@ -7228,7 +7369,7 @@ async fn r712_the_resolved_controller_after_a_handoff_is_the_new_key() {
             .expect("resolver");
         let mut visited = std::collections::HashSet::new();
         let mut rctx = entity_quorum::ResolverContext {
-            content_store: &h.content_store,
+            reads: h,
             location_index: &h.location_index,
             as_of: None,
             depth: 0,
@@ -8428,4 +8569,243 @@ async fn step4_a_peer_config_the_cascade_cannot_read_is_a_storage_error_not_no_a
         (500, Some("storage_error".to_string())),
         "an unreadable peer-config was read as no anchor, and the cascade skipped"
     );
+}
+
+// ---------------------------------------------------------------------------
+// PLAN-2026-11-18-a step 5 (d1): every verdict reads ahead, and a read it
+// could not make is the store's answer — never a statement that does not
+// verify, no anchor or no entry
+// ---------------------------------------------------------------------------
+
+/// The hash of `name`'s signature entity over `target` (as `sign_with` stores it).
+fn d1_sig(h: &Harness, target: &Hash, name: &str) -> Hash {
+    *h.carried(target, &[name]).keys().next().unwrap()
+}
+
+/// ⛔ **§6.3 phase 1 over a signature the store holds and cannot read is `500
+/// storage_error`, never `400 attestation_not_verified`** (step 5 (d1)).
+/// `identity_verify_cert` read k1's signature with `get`, so the controller
+/// cert did not verify — a verdict over a statement this peer could not read.
+/// Control: readable, it is processed `200`.
+#[tokio::test]
+async fn d1_process_over_an_unreadable_signature_is_a_storage_error_not_unverified() {
+    let (h, cold, _, cert) = cold_d15_fixture();
+    let handler = h.handler();
+    assert_eq!(process(&h, &handler, cert).await, (200, None), "control");
+    cold.make_unreadable(d1_sig(&h, &cert, "k1"));
+    assert_eq!(
+        process(&h, &handler, cert).await,
+        (500, Some("storage_error".to_string())),
+        "a signature the store could not read was answered as a statement that does not verify"
+    );
+}
+
+/// ⛔ **`revoke_attestation` over an anchor it cannot read is `500
+/// storage_error`, never `400` *no anchor*** (step 5 (d1); item 56's reader
+/// anchor is `peer-config`'s). Configured to trust Q, the `peer-config` body
+/// held and unreadable: `agent_anchor` read it with `get` and the peer
+/// answered that it holds no anchor for the target's identity.
+#[tokio::test]
+async fn d1_revoke_over_an_unreadable_anchor_is_a_storage_error_not_no_anchor() {
+    let (h, cold, q, cert) = cold_d15_fixture();
+    let handler = h.handler();
+    configure_grantees(&h, &handler, q).await;
+    let pc = h
+        .location_index
+        .get(&h.qualify(crate::paths::PATH_PEER_CONFIG))
+        .expect("fixture: configured");
+    cold.make_unreadable(pc);
+    let params = to_ecf(&Value::Map(vec![(
+        text("target_hash"),
+        Value::Bytes(cert.to_bytes().to_vec()),
+    )]));
+    let r = handler
+        .handle(&build_ctx_as_caller(
+            &h,
+            &handler,
+            "revoke_attestation",
+            None,
+            params,
+        ))
+        .await
+        .expect("handle ok");
+    assert_eq!(
+        status_code(&r),
+        (500, "storage_error".to_string()),
+        "an anchor the store could not read was answered as no anchor"
+    );
+}
+
+/// ⛔ **`configure`'s phase 2 over a controller statement it cannot read is
+/// `500 storage_error`, never a quorum with no live controller** (step 5
+/// (d1)). The holders walk read k1's signature over ctrl's cert with `get`:
+/// the cert did not verify, `configure` answered `200` and minted nothing.
+#[tokio::test]
+async fn d1_configure_over_an_unreadable_controller_signature_is_a_storage_error() {
+    let (h, cold, q, cert) = cold_d15_fixture();
+    cold.make_unreadable(d1_sig(&h, &cert, "k1"));
+    let handler = h.handler();
+    let pc_path = h.qualify(crate::paths::PATH_PEER_CONFIG);
+    let params = to_ecf(&Value::Map(vec![
+        (text("bindings"), Value::Array(vec![])),
+        (text("controller_grants"), Value::Array(vec![])),
+        (text("trusts_quorum"), Value::Bytes(q.to_bytes().to_vec())),
+    ]));
+    let r = handler
+        .handle(&build_ctx_as_caller(
+            &h,
+            &handler,
+            "configure",
+            Some(&pc_path),
+            params,
+        ))
+        .await
+        .expect("handle ok");
+    assert_eq!(
+        status_code(&r),
+        (500, "storage_error".to_string()),
+        "a controller signature the store could not read was answered as no live controller"
+    );
+    assert_eq!(
+        h.location_index.get(&pc_path),
+        None,
+        "nothing is configured"
+    );
+}
+
+/// ⛔ **The arrival pass does not UNBIND a statement whose verdict it could
+/// not read** (step 5 (d1); phase 2a's fail-closed unbind is for a statement
+/// that does not verify). ctrl's cert arrives with k1's signature held and
+/// unreadable: read with `get`, the cert did not verify and the pass removed
+/// it — a store failure turned into a deletion. Control, in the same merge:
+/// an unsigned cert is refused and unbound, so the pass ran.
+#[tokio::test]
+async fn d1_the_arrival_pass_leaves_bound_a_statement_whose_verdict_it_could_not_read() {
+    let (mut h, cold, _, cert) = cold_d15_fixture();
+    let unsigned = h.add_identity_cert("quorum", "agent", "controller", "public", &[], None);
+    cold.make_unreadable(d1_sig(&h, &cert, "k1"));
+    let handler = h.handler();
+    let (cert_path, unsigned_path) = (
+        h.qualify(&path_public_cert(&cert)),
+        h.qualify(&path_public_cert(&unsigned)),
+    );
+    let applied = vec![(cert_path.clone(), cert), (unsigned_path.clone(), unsigned)];
+    entity_store::PostMergeHook::after_merge_async(&handler, &applied).await;
+    assert_eq!(
+        h.location_index.get(&unsigned_path),
+        None,
+        "control: the unsigned cert is refused and unbound"
+    );
+    assert_eq!(
+        h.location_index.get(&cert_path),
+        Some(cert),
+        "a statement whose signature could not be read was unbound as one that does not verify"
+    );
+}
+
+/// ⛔ **A contacts seed over a quorum it cannot read is `500 storage_error`,
+/// never *not a quorum*** (step 5 (d1)). A publish by Q processed with Q's
+/// entity held and unreadable: `is_quorum_id` read it with `get`, the seed
+/// was skipped and the op answered `200` with the entry not established.
+#[tokio::test]
+async fn d1_a_contacts_seed_over_an_unreadable_quorum_is_a_storage_error() {
+    let (mut h, cold, q, _) = cold_d15_fixture();
+    let handle = h.peer("ctrl");
+    let publish = h.add_quorum_publish_cache(q, &["k1", "k2"], 2, handle, &["k1", "k2", "ctrl"]);
+    let handler = h.handler();
+    assert_eq!(process(&h, &handler, publish).await, (200, None), "control");
+    cold.make_unreadable(q);
+    assert_eq!(
+        process(&h, &handler, publish).await,
+        (500, Some("storage_error".to_string())),
+        "a quorum the store could not read was answered as no quorum"
+    );
+}
+
+/// `IdentityAttestationStore`: the lookup answers a read it could not make as
+/// `Err`, through the inherent awaited lookup and through
+/// `AttestationStore::lookup` (step 5 (d2) made the trait's lookup the awaited
+/// one; the synchronous form answered the failed read as `NotAttested`).
+/// Control: readable, it finds the agent cert.
+#[tokio::test]
+async fn d1_the_awaited_attestation_lookup_is_an_error_on_a_failed_read() {
+    let (mut h, cold, _, _) = cold_d15_fixture();
+    let agent = h.peer("agent");
+    let cert = h.add_identity_cert("ctrl", "agent", "agent", "internal", &["ctrl"], None);
+    let store = crate::IdentityAttestationStore::new(
+        h.attestation_index.clone(),
+        h.content_store.clone(),
+        h.location_index.clone(),
+    );
+    let attested = |s: &entity_handler::AttestationStatus| {
+        matches!(s, entity_handler::AttestationStatus::Attested { attestation_hash, .. }
+            if *attestation_hash == cert)
+    };
+    assert!(
+        attested(&store.lookup_awaited(&agent).await.unwrap()),
+        "control: awaited"
+    );
+    cold.make_unreadable(d1_sig(&h, &cert, "ctrl"));
+    assert!(
+        store.lookup_awaited(&agent).await.is_err(),
+        "a signature the store could not read was answered as not attested"
+    );
+    assert!(
+        entity_handler::AttestationStore::lookup(&store, &agent)
+            .await
+            .is_err(),
+        "the trait's lookup (step 5 (d2): the awaited one) answered a failed read"
+    );
+}
+
+/// ⛔ **A local create's phase 1 over a chain it cannot read is `500
+/// storage_error`, never `400 attestation_not_verified`** (step 5 (d1); item
+/// 52). An agent cert by ctrl, ctrl's signature carried; ctrl's controller
+/// cert's k1 signature is held and unreadable, so the chain to Q cannot be
+/// read. Control: readable, the create is `200`.
+#[tokio::test]
+async fn d1_a_local_create_over_an_unreadable_chain_is_a_storage_error_not_unverified() {
+    for unreadable in [false, true] {
+        let (h, cold, _, cert) = cold_d15_fixture();
+        let (ctrl, agent) = (h.peer("ctrl"), h.peer("agent"));
+        if unreadable {
+            cold.make_unreadable(d1_sig(&h, &cert, "k1"));
+        }
+        let handler = h.handler();
+        let props = vec![
+            (text("function"), text("agent")),
+            (text("kind"), text(KIND_IDENTITY_CERT)),
+            (text("mode"), text("internal")),
+        ];
+        let hash = AttestationData {
+            attesting: ctrl,
+            attested: agent,
+            properties: props.clone(),
+            supersedes: None,
+            not_before: None,
+            expires_at: None,
+        }
+        .to_entity()
+        .unwrap()
+        .content_hash;
+        let params = to_ecf(&Value::Map(vec![
+            (text("attested"), Value::Bytes(agent.to_bytes().to_vec())),
+            (text("attesting"), Value::Bytes(ctrl.to_bytes().to_vec())),
+            (text("properties"), Value::Map(props)),
+        ]));
+        let mut ctx = build_ctx_as_caller(&h, &handler, "create_attestation", None, params);
+        ctx.included.extend(h.carried(&hash, &["ctrl"]));
+        let result = handler.handle(&ctx).await.expect("handle ok");
+        let want = if unreadable {
+            (500, "storage_error".to_string())
+        } else {
+            (STATUS_OK, String::new())
+        };
+        assert_eq!(
+            status_code(&result),
+            want,
+            "unreadable: {unreadable} — a chain the store could not read was answered as one \
+             that does not verify"
+        );
+    }
 }

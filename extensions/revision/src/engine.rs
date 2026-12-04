@@ -99,30 +99,8 @@ impl RevisionEngine {
         !config.exclude.iter().any(|pat| glob_match(pat, relative))
     }
 
-    /// Load + decode every auto-version-enabled config from the location index.
-    /// Used by `cached_auto_version_configs` on cache miss and by the bootstrap
-    /// path; not called per put.
-    // step 5 deletes: the synchronous read, for the synchronous write road.
-    // ⚠ An unreadable config is skipped there (no version for its prefix);
-    // the awaited form ([`Self::loaded_auto_version_configs`]) halts.
-    #[allow(clippy::disallowed_methods)]
-    fn load_auto_version_configs(&self) -> Vec<RevisionConfig> {
-        let mut result = Vec::new();
-        let entries = self.location_index.list(&self.revision_path_prefix);
-        for entry in entries {
-            if !is_prefix_config_path(&entry.path, &self.revision_path_prefix) {
-                continue;
-            }
-            let Some(entity) = self.content_store.get(&entry.hash) else {
-                continue;
-            };
-            result.extend(auto_version_config(&entity));
-        }
-        result
-    }
-
-    /// [`Self::cached_auto_version_configs`] through the reads that wait and
-    /// fail: ⛔ `Err` when the listing or a config body could not be read —
+    /// Every auto-version-enabled config, through a read-through cache and the
+    /// reads that wait and fail: ⛔ `Err` when the listing or a config body could not be read —
     /// never a config set missing one, whose prefix then silently stops
     /// versioning.
     async fn loaded_auto_version_configs(
@@ -147,26 +125,6 @@ impl RevisionEngine {
         Ok(result)
     }
 
-    /// Read-through cache for auto-version configs.
-    fn cached_auto_version_configs(&self) -> Vec<RevisionConfig> {
-        if let Some(ref cached) = *self.cached_configs.read().unwrap() {
-            return cached.clone();
-        }
-        let loaded = self.load_auto_version_configs();
-        *self.cached_configs.write().unwrap() = Some(loaded.clone());
-        loaded
-    }
-
-    /// Collect configs whose `auto_version` is true and whose prefix + excludes
-    /// match the event. Reads from the cached config list (refreshed on writes
-    /// under the revision prefix-config subtree).
-    fn matching_configs(&self, event_path: &str) -> Vec<RevisionConfig> {
-        self.cached_auto_version_configs()
-            .into_iter()
-            .filter(|c| self.config_matches(event_path, c))
-            .collect()
-    }
-
     /// Apply the config's `exclude` / `exclude_types` to the tracked root, so
     /// the auto-version path emits the trie `commit` builds for the same live
     /// state and config (EXTENSION-REVISION §6.1 D1).
@@ -178,20 +136,8 @@ impl RevisionEngine {
     /// that does filter pays a trie rebuild per emit, which is the cost §6.1
     /// requires; the alternative is minting version identities that disagree
     /// across peers.
-    // step 5 deletes: the synchronous road's (`next_version`);
-    // [`Self::filtered_root_async`] is the awaited one.
-    #[allow(clippy::disallowed_methods)]
-    fn filtered_root(&self, tracked_root: Hash, config: &RevisionConfig) -> Result<Hash, String> {
-        if config.exclude.is_empty() && config.exclude_types.is_empty() {
-            return Ok(tracked_root);
-        }
-        let store = self.content_store.as_ref();
-        let bindings =
-            trie::collect_all_bindings_whole(store, tracked_root).map_err(|e| e.to_string())?;
-        trie::build_trie(store, &self.filter_bindings(bindings, config))
-    }
-
-    /// [`Self::filtered_root`] through the walk that waits and fails: ⛔ a
+    ///
+    /// Through the walk that waits and fails: ⛔ a
     /// trie node this peer could not READ halts `storage_error`, never a
     /// version over a snapshot missing its subtree.
     async fn filtered_root_async(
@@ -257,23 +203,8 @@ impl RevisionEngine {
     /// `commit_logic::perform_commit` applies (`augment_bindings_with_markers`).
     /// Returns `root` untouched when nothing is missing, so the common write
     /// (an edit, an add) builds no second trie.
-    // step 5 deletes: the synchronous road's (`next_version`);
-    // [`Self::with_deletion_markers_async`] is the awaited one.
-    #[allow(clippy::disallowed_methods)]
-    fn with_deletion_markers(&self, root: Hash, parent_root: Hash) -> Result<Hash, String> {
-        let store = self.content_store.as_ref();
-        // Whole or refused (K-58): a lost subtree would read as deletions.
-        let parent =
-            trie::collect_all_bindings_whole(store, parent_root).map_err(|e| e.to_string())?;
-        let current = trie::collect_all_bindings_whole(store, root).map_err(|e| e.to_string())?;
-        if parent.keys().all(|p| current.contains_key(p)) {
-            return Ok(root);
-        }
-        let augmented = crate::augment_bindings_with_markers(current, &parent, store);
-        trie::build_trie(store, &augmented)
-    }
-
-    /// [`Self::with_deletion_markers`] through the walks that wait and fail:
+    ///
+    /// Through the walks that wait and fail:
     /// whole or refused (K-58), and ⛔ a node this peer could not READ halts
     /// `storage_error` — a lost subtree would read as deletions.
     async fn with_deletion_markers_async(
@@ -295,184 +226,11 @@ impl RevisionEngine {
         trie::build_trie(store, &augmented).map_err(|e| self.invariant_halt(e))
     }
 
-    /// Execute the per-write auto-version algorithm for one config
-    /// (PROPOSAL-REVISION-AUTO-VERSION-FIX §6.1).
-    // step 5 deletes: the synchronous road. ⚠ An unreadable head reads as no
-    // head there (a version chained from nothing over the existing head's
-    // place, which the CAS-create then refuses as contention).
-    #[allow(clippy::disallowed_methods)]
-    fn auto_version_once(
-        &self,
-        config: &RevisionConfig,
-        ctx: &ExecutionContext,
-    ) -> Result<(), String> {
-        let tracked_root_path = self.tracked_root_path(&config.prefix);
-
-        // Resolve prefix to absolute form, then compute the hash-addressed
-        // subtree key (EXTENSION-REVISION v3.0 §3.1).
-        let abs_prefix = crate::resolve_prefix(&config.prefix, &self.local_peer_id_str);
-        let ph = crate::prefix_hash(&abs_prefix);
-
-        let head_path = crate::rev_head_path(&self.local_peer_id_str, &ph);
-
-        for _ in 0..MAX_HEAD_CAS_RETRIES {
-            // READ THE HEAD BEFORE THE TRACKED ROOT. The order is the invariant,
-            // not a style choice. Within one writer's cascade the root tracker
-            // (position 6) stores the tracked root strictly before this hook
-            // (position 7) advances the head, so observing another thread's head
-            // write implies its tracked-root store is already visible — reading
-            // the head first therefore guarantees the root we read below is at
-            // least as new as the head we will chain from. Reversed, a thread can
-            // read a stale root, then read a head that another writer has since
-            // advanced, and CAS a version that drops that writer's path with the
-            // dedup check passing.
-            let current_head = self.location_index.get(&head_path);
-
-            // §6.1 precondition: tracked root must be populated. If absent, the
-            // tracking-config coordination invariant is violated (§6D.5 MUST).
-            let tracked_root = self.location_index.get(&tracked_root_path).ok_or_else(|| {
-                format!(
-                    "auto-version: tracking-config missing or disabled for prefix {:?} \
-                     (no binding at {})",
-                    config.prefix, tracked_root_path
-                )
-            })?;
-
-            match self.try_emit_once(config, ctx, &head_path, &ph, current_head, tracked_root)? {
-                EmitOutcome::Settled => return Ok(()),
-                EmitOutcome::Contended => continue,
-            }
-        }
-
-        Err(format!(
-            "auto-version: head at {} lost {} CAS races — this write is in no version",
-            head_path, MAX_HEAD_CAS_RETRIES
-        ))
-    }
-
-    /// One attempt of the §6.1 emit: dedup, build, and CAS the head forward.
+    /// ⛔ **ONE emit decision** (§6.1): the revision entry to advance the head
+    /// to, or `None` when the head already records this root (dedup), over
+    /// [`Self::filter_bindings`] and [`version_entry`].
     ///
-    /// Split out so the retry loop above has exactly one exit per outcome.
-    /// `current_head` and `tracked_root` are the values the caller observed, in
-    /// that order; a CAS miss means another cascade advanced the head underneath
-    /// us and the caller must re-observe both.
-    // step 5 deletes: the synchronous road (see `auto_version_once`).
-    #[allow(clippy::disallowed_methods)]
-    #[allow(clippy::too_many_arguments)]
-    fn try_emit_once(
-        &self,
-        config: &RevisionConfig,
-        ctx: &ExecutionContext,
-        head_path: &str,
-        ph: &str,
-        current_head: Option<Hash>,
-        tracked_root: Hash,
-    ) -> Result<EmitOutcome, String> {
-        let head_entry = current_head
-            .and_then(|h| self.content_store.get(&h))
-            .and_then(|e| decode_revision_entry(&e));
-        let Some(entry) = self.next_version(config, tracked_root, current_head, head_entry)? else {
-            return Ok(EmitOutcome::Settled);
-        };
-        let entry_hash = self.content_store.put(entry).map_err(|e| e.to_string())?;
-
-        // Advance head. §6.1 "Contention handling" names two conformant
-        // mechanisms — CAS+retry, or single-writer-per-prefix serialization —
-        // and this is the CAS one.
-        //
-        // It used to be a plain `set()`, justified by a comment claiming
-        // SyncTreeHooks "fire synchronously within a single cascade thread" so
-        // the serialization arm applied. **That claim was false.**
-        // `NotifyingLocationIndex::set_impl` mutates the inner index and then
-        // calls `dispatch_event` holding no lock at all, so N threads writing N
-        // paths run N cascades — and N copies of this function — concurrently.
-        // Two of them would read the same `current_head`, build two entries both
-        // chained from it, and both `set()`: last writer wins and the loser's
-        // version is orphaned, so the head commits to a root missing that
-        // writer's path. Terminal, because the last write of a burst has no next
-        // event to re-fire. Measured against a live peer as 4 of 8 concurrent
-        // writes left in `status.pending` permanently.
-        //
-        // Single-writer-per-prefix was the other option and is NOT available
-        // here: this write re-enters the cascade, and for a universal-prefix
-        // config the path back through the root tracker re-enters this very
-        // function for the same prefix — a per-prefix mutex would deadlock.
-        let cas = match current_head {
-            Some(expected) => self.location_index.compare_and_swap_with_context(
-                head_path,
-                expected,
-                entry_hash,
-                ctx.clone(),
-            ),
-            None => self.location_index.compare_and_create_with_context(
-                head_path,
-                entry_hash,
-                ctx.clone(),
-            ),
-        };
-        if cas.is_err() {
-            // Another cascade advanced the head between our read and our write.
-            // The entry we just put is unreferenced (content-store puts are
-            // idempotent); the caller re-observes and rebuilds from the new head.
-            return Ok(EmitOutcome::Contended);
-        }
-
-        // Advance active-branch pointer when set (§6.1 algorithm step 4).
-        let ab_path = crate::rev_active_branch_path(&self.local_peer_id_str, ph);
-        if let Some(ab_hash) = self.location_index.get(&ab_path) {
-            if let Some(ab_entity) = self.content_store.get(&ab_hash) {
-                if let Some(name) = decode_active_branch_name(&ab_entity) {
-                    let branch_path = crate::rev_branch_path(&self.local_peer_id_str, ph, &name);
-                    let _cascade =
-                        self.location_index
-                            .set_with_context(&branch_path, entry_hash, ctx.clone());
-                }
-            }
-        }
-
-        Ok(EmitOutcome::Settled)
-    }
-
-    /// ⛔ **ONE emit decision, both roads** (§6.1): the revision entry to
-    /// advance the head to, or `None` when the head already records this
-    /// root (dedup). The awaited road's is [`Self::next_version_async`]; the
-    /// two share [`Self::filter_bindings`] and [`version_entry`].
-    // step 5 deletes: the synchronous road's.
-    fn next_version(
-        &self,
-        config: &RevisionConfig,
-        tracked_root: Hash,
-        current_head: Option<Hash>,
-        head_entry: Option<RevisionEntryData>,
-    ) -> Result<Option<Entity>, String> {
-        // D1 (§6.1) — the version root is the EXCLUDE-FILTERED trie, the same
-        // computation `handle_commit` performs; it is NOT the raw tracked root.
-        // The tracked root comes from EXTENSION-TREE §3.4.1a's structural
-        // summary, which knows nothing of any revision `exclude` ("a direct
-        // pointer", no filtering stage) — so adopting it wholesale emitted, one
-        // write late, a version whose root committed to exactly the data the
-        // config says is not versioned. Suppressing the version FOR an excluded
-        // write (`config_matches`, above) is the emission gate, and conflating
-        // it with the filter is the trap the ruling names: a version entry's
-        // identity IS its root, so the same tree state under the same config
-        // minted two different entry hashes depending on which path emitted it.
-        let version_root = self.filtered_root(tracked_root, config)?;
-
-        // §6.1 + v3.3 D3 — every path bound in the parent version MUST appear
-        // in this one, live or as the canonical deletion marker, and the
-        // augmentation runs BEFORE the dedup below. `commit_logic::perform_commit`
-        // has always done this; this path did not, so under `auto_version` an
-        // unbind simply vanished from the next version and — absence being *no
-        // opinion* under v3.1 — a delete never travelled through any merge.
-        let version_root = match &head_entry {
-            Some(head) => self.with_deletion_markers(version_root, head.root)?,
-            None => version_root,
-        };
-
-        version_entry(version_root, current_head, head_entry.as_ref())
-    }
-
-    /// [`Self::next_version`] through the snapshot walks that wait and fail
+    /// Through the snapshot walks that wait and fail
     /// ([`Self::filtered_root_async`], [`Self::with_deletion_markers_async`]):
     /// the same decision, every step in the same order.
     async fn next_version_async(
@@ -494,13 +252,14 @@ impl RevisionEngine {
             .map_err(|e| self.invariant_halt(e))
     }
 
-    /// [`Self::auto_version_once`] through the reads and writes that wait.
+    /// Execute the per-write auto-version algorithm for one config
+    /// (PROPOSAL-REVISION-AUTO-VERSION-FIX §6.1), through the reads and writes
+    /// that wait.
     ///
     /// ⛔ **A head, tracked root, head entry or active branch this peer could
     /// not READ halts `500 storage_error`** — never a version chained from no
     /// head, an emit skipped, or a branch left behind. A body not kept, or a
-    /// branch bind refused, halts too. The order (head before tracked root)
-    /// and the CAS retry are the synchronous road's.
+    /// branch bind refused, halts too.
     async fn auto_version_once_async(
         &self,
         config: &RevisionConfig,
@@ -514,7 +273,16 @@ impl RevisionEngine {
         let store = self.content_store.as_ref();
 
         for _ in 0..MAX_HEAD_CAS_RETRIES {
-            // READ THE HEAD BEFORE THE TRACKED ROOT (see `auto_version_once`).
+            // READ THE HEAD BEFORE THE TRACKED ROOT. The order is the invariant,
+            // not a style choice. Within one writer's cascade the root tracker
+            // (position 6) stores the tracked root strictly before this hook
+            // (position 7) advances the head, so observing another writer's head
+            // write implies its tracked-root store is already visible — reading
+            // the head first therefore guarantees the root we read below is at
+            // least as new as the head we will chain from. Reversed, a writer can
+            // read a stale root, then read a head that another writer has since
+            // advanced, and CAS a version that drops that writer's path with the
+            // dedup check passing.
             let current_head = index
                 .lookup(&head_path)
                 .await
@@ -547,6 +315,19 @@ impl RevisionEngine {
             let entry_hash = store
                 .put(entry)
                 .map_err(|e| self.storage_halt(&e, "the revision entry"))?;
+            // Advance head. §6.1 "Contention handling" names two conformant
+            // mechanisms — CAS+retry, or single-writer-per-prefix serialization —
+            // and this is the CAS one. A plain `set` was once justified by a
+            // claim that Phase-1 consumers run in a single cascade thread; it was
+            // false: the pipeline mutates the inner index and runs its consumers
+            // holding no lock, so N writes run N cascades — and N copies of this
+            // function — concurrently, and a plain `set` orphaned the loser's
+            // version (measured live: 4 of 8 concurrent writes left in
+            // `status.pending` permanently). Single-writer-per-prefix is NOT
+            // available: this write re-enters the cascade, and for a
+            // universal-prefix config the path back through the root tracker
+            // re-enters this very function for the same prefix — a per-prefix
+            // mutex would deadlock.
             let cas = match current_head {
                 Some(expected) => index
                     .compare_and_swap_async(&head_path, expected, entry_hash, ctx.clone())
@@ -558,6 +339,9 @@ impl RevisionEngine {
                     .map(|_| ()),
             };
             if cas.is_err() {
+                // Another cascade advanced the head between our read and our
+                // write. The entry we just put is unreferenced (content-store
+                // puts are idempotent); re-observe and rebuild from the new head.
                 continue;
             }
 
@@ -603,7 +387,7 @@ impl RevisionEngine {
         }
     }
 
-    /// The §6D.5 invariant halt both roads answer.
+    /// The §6D.5 invariant halt.
     fn invariant_halt(&self, e: String) -> entity_store::CascadeHalt {
         tracing::error!(error = %e, "revision: auto-version failed — halting cascade");
         entity_store::CascadeHalt {
@@ -615,7 +399,7 @@ impl RevisionEngine {
         }
     }
 
-    /// The hook's guards, both roads: `false` for a write this engine never
+    /// The hook's guards: `false` for a write this engine never
     /// versions (its own subtree — a config write there invalidates the cache
     /// — and the tracker's outputs, H-5 rule 5).
     fn versions_on(&self, event: &TreeChangeEvent) -> bool {
@@ -661,18 +445,6 @@ fn auto_version_config(entity: &Entity) -> Option<RevisionConfig> {
     decode_revision_config(&entity.data).filter(|c| c.auto_version)
 }
 
-/// Result of one [`RevisionEngine::try_emit_once`] attempt.
-///
-/// `Contended` is not a failure: it means the head moved under us and the emit
-/// must be rebuilt from the newer head. It is deliberately NOT an `Ok(())` the
-/// caller can drop on the floor — the last write of a burst has no next event,
-/// so an emit abandoned here is a write that ends up in no version at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EmitOutcome {
-    Settled,
-    Contended,
-}
-
 /// Bound on [`RevisionEngine::auto_version_once`]'s CAS-retry loop.
 ///
 /// A losing attempt means another writer's cascade advanced this prefix's head
@@ -684,27 +456,6 @@ enum EmitOutcome {
 const MAX_HEAD_CAS_RETRIES: usize = 64;
 
 impl SyncTreeHook for RevisionEngine {
-    fn on_tree_change(
-        &self,
-        event: &TreeChangeEvent,
-        ctx: &mut ExecutionContext,
-    ) -> Result<(), entity_store::CascadeHalt> {
-        if !self.versions_on(event) {
-            return Ok(());
-        }
-        for config in self.matching_configs(&event.path) {
-            match self.auto_version_once(&config, ctx) {
-                Ok(()) => tracing::debug!(
-                    prefix = %config.prefix,
-                    path = %event.path,
-                    "revision: auto-version fired"
-                ),
-                Err(e) => return Err(self.invariant_halt(e)),
-            }
-        }
-        Ok(())
-    }
-
     /// ⛔ **A config, head or branch this peer could not READ halts `500
     /// storage_error`** — see [`RevisionEngine::auto_version_once_async`].
     fn on_tree_change_async<'a>(
@@ -1250,62 +1001,7 @@ impl ConfigCoordinationHook {
         }
     }
 
-    // step 5 deletes: the synchronous write, for the synchronous write road.
-    #[allow(clippy::disallowed_methods)]
-    fn write_tracking_config(&self, prefix: &str, enabled: bool, ctx: &ExecutionContext) {
-        let Some(entity) = tracking_config_entity_for(prefix, &self.local_peer_id, enabled) else {
-            tracing::error!(prefix = %prefix, "failed to build tracking-config entity");
-            return;
-        };
-        let hash = match self.content_store.put(entity) {
-            Ok(h) => h,
-            Err(e) => {
-                tracing::error!(error = %e, "tracking-config content_store.put failed");
-                return;
-            }
-        };
-        let path = tracking_config_path_for(&self.local_peer_id, prefix);
-        let _cascade = self
-            .location_index
-            .set_with_context(&path, hash, ctx.clone());
-        if !enabled {
-            remove_legacy_tracking_config(
-                self.location_index.as_ref(),
-                &self.local_peer_id,
-                prefix,
-                ctx,
-            );
-        }
-        tracing::debug!(
-            path = %path,
-            enabled,
-            "revision: tracking-config coordinated"
-        );
-    }
-
-    fn coordinate_from_config(&self, config: &RevisionConfig, ctx: &ExecutionContext) {
-        if let Err(e) = validate_revision_config_for(config, &self.local_peer_id) {
-            tracing::error!(
-                prefix = %config.prefix,
-                error = %e.message,
-                "revision: invalid config; skipping tracking-config coordination"
-            );
-            return;
-        }
-        // Every namespace, a foreign one included (H-5 rule 1): a configured
-        // prefix is tracked where it points.
-        self.write_tracking_config(&config.prefix, config.auto_version, ctx);
-    }
-
-    // step 5 deletes: the synchronous read, for the synchronous write road.
-    // ⚠ An unreadable config is *no config* there: a written one goes
-    // unvalidated and uncoordinated, a removed one keeps its tracking.
-    #[allow(clippy::disallowed_methods)]
-    fn decode_config_at(&self, hash: &entity_hash::Hash) -> Option<RevisionConfig> {
-        top_level_config(&self.content_store.get(hash)?)
-    }
-
-    /// [`Self::decode_config_at`] through `load`: a body that could not be
+    /// Through `load`: a body that could not be
     /// read halts.
     async fn load_config_at(
         &self,
@@ -1319,7 +1015,7 @@ impl ConfigCoordinationHook {
             .and_then(|e| top_level_config(&e)))
     }
 
-    /// [`Self::write_tracking_config`] through the awaited writes. ⛔ A body
+    /// Through the awaited writes. ⛔ A body
     /// not kept, a bind refused, or a legacy key that could not be read or
     /// unbound halts: the tracker would otherwise go on tracking (or not) a
     /// prefix the config says otherwise about.
@@ -1405,32 +1101,6 @@ fn top_level_config(entity: &Entity) -> Option<RevisionConfig> {
 }
 
 impl SyncTreeHook for ConfigCoordinationHook {
-    fn on_tree_change(
-        &self,
-        event: &TreeChangeEvent,
-        ctx: &mut ExecutionContext,
-    ) -> Result<(), entity_store::CascadeHalt> {
-        if !is_prefix_config_path(&event.path, &self.revision_prefix) {
-            return Ok(());
-        }
-        match event.change_type {
-            ChangeType::Created | ChangeType::Modified => {
-                if let Some(config) = self.decode_config_at(&event.hash) {
-                    self.validated(&config)?;
-                    self.coordinate_from_config(&config, ctx);
-                }
-            }
-            ChangeType::Deleted => {
-                if let Some(prev) = event.previous_hash {
-                    if let Some(config) = self.decode_config_at(&prev) {
-                        self.write_tracking_config(&config.prefix, false, ctx);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// ⛔ **A config this peer could not READ halts `500 storage_error`**:
     /// read as absent, a written config went unvalidated and its prefix
     /// untracked, and a removed one went on being tracked.
@@ -1527,26 +1197,8 @@ pub fn tracking_config_entity_for(
 /// its local-canonical key, so a persisted peer upgraded across B-4 does not
 /// keep tracking a prefix whose config is gone. A no-op when nothing is bound
 /// there, and for a foreign prefix (which had no key).
-// step 5 deletes: the synchronous unbind, for the synchronous write road.
-#[allow(clippy::disallowed_methods)]
-pub(crate) fn remove_legacy_tracking_config(
-    location_index: &dyn entity_store::WritePipeline,
-    local_peer_id: &str,
-    prefix: &str,
-    ctx: &ExecutionContext,
-) {
-    let Some(canonical) = local_canonical_prefix(prefix, local_peer_id) else {
-        return;
-    };
-    let legacy = tracking_config_path(local_peer_id, &canonical);
-    if legacy != tracking_config_path_for(local_peer_id, prefix)
-        && location_index.get(&legacy).is_some()
-    {
-        let _ = location_index.remove_with_context(&legacy, ctx.clone());
-    }
-}
-
-/// [`remove_legacy_tracking_config`] through the awaited read and unbind:
+///
+/// Through the awaited read and unbind:
 /// `Err` when the legacy key could not be read or its unbind was refused.
 pub(crate) async fn remove_legacy_tracking_config_async(
     location_index: &dyn entity_store::WritePipeline,
@@ -1594,7 +1246,11 @@ mod tests {
     /// One key for every tag, so two roots differ in a value and never by a
     /// deletion (which would add a marker and move the version's root).
     fn held_root(store: &Arc<MemoryContentStore>, tag: u8) -> Hash {
-        entity_tree::trie::trie_put(store.as_ref(), None, "f", sample_hash(tag)).unwrap()
+        entity_tree::trie::build_trie(
+            store.as_ref(),
+            &std::collections::BTreeMap::from([("f".to_string(), sample_hash(tag))]),
+        )
+        .unwrap()
     }
 
     fn make_stores() -> (Arc<MemoryContentStore>, Arc<MemoryLocationIndex>) {
@@ -2215,7 +1871,9 @@ mod tests {
                 .await;
             let head = li.get(&crate::rev_head_path(&peer_id, &ph)).expect("head");
             let entry = decode_revision_entry(&store.load(&head).await.unwrap().unwrap()).unwrap();
-            let bound = trie::collect_all_bindings(store.as_ref(), entry.root, "");
+            let bound = trie::collect_all_bindings_async(store.as_ref(), entry.root)
+                .await
+                .unwrap();
             (head, bound)
         };
 
@@ -2871,7 +2529,9 @@ mod tests {
             emitted, tracked,
             "the raw tracked root still carries build/out.bin — adopting it is the D1 defect"
         );
-        let bindings = trie::collect_all_bindings(store.as_ref(), emitted, "");
+        let bindings = trie::collect_all_bindings_async(store.as_ref(), emitted)
+            .await
+            .unwrap();
         assert!(bindings.contains_key("keep.txt"));
         assert!(
             !bindings.contains_key("build/out.bin"),
@@ -2936,7 +2596,9 @@ mod tests {
         let emitted = decode_revision_entry(&store.load(&head).await.unwrap().unwrap())
             .unwrap()
             .root;
-        let bindings = trie::collect_all_bindings(store.as_ref(), emitted, "");
+        let bindings = trie::collect_all_bindings_async(store.as_ref(), emitted)
+            .await
+            .unwrap();
         assert!(bindings.contains_key("a"));
         assert!(!bindings.contains_key("b"), "excluded by type, at the trie");
     }
@@ -2995,7 +2657,9 @@ mod tests {
         let emitted = decode_revision_entry(&store.load(&head).await.unwrap().unwrap())
             .unwrap()
             .root;
-        let bindings = trie::collect_all_bindings(store.as_ref(), emitted, "");
+        let bindings = trie::collect_all_bindings_async(store.as_ref(), emitted)
+            .await
+            .unwrap();
         assert!(bindings.contains_key("a"));
         assert!(
             !bindings.contains_key("b"),
@@ -3010,7 +2674,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let committed = trie::collect_all_bindings(store.as_ref(), commit_root, "");
+        let committed = trie::collect_all_bindings_async(store.as_ref(), commit_root)
+            .await
+            .unwrap();
         assert!(committed.contains_key("a"));
         assert!(
             !committed.contains_key("b"),

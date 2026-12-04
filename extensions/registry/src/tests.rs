@@ -1129,12 +1129,12 @@ fn self_certifying_binding_verifies_without_signature() {
     let (cs, li) = stores();
     let included = std::collections::HashMap::new();
     let h = b.to_entity().unwrap().content_hash;
-    assert!(verify_binding_signature(&b, &h, "", &cs, &li, &included));
+    assert!(ready(verify_binding_signature(&b, &h, "", &cs, &li, &included)).unwrap());
 
     // Tampered self-certifying (name != target) → reject.
     let mut bad = b.clone();
     bad.name = "not-the-peer-id".into();
-    assert!(!verify_binding_signature(&bad, &h, "", &cs, &li, &included));
+    assert!(!ready(verify_binding_signature(&bad, &h, "", &cs, &li, &included)).unwrap());
 }
 
 /// ⛔ C §2 item 2a: *"the key is the expected signer's … never a key a
@@ -1177,28 +1177,30 @@ fn a_peer_issued_binding_verifies_only_under_the_issuers_key() {
     let forged = sig_by(&stranger, stranger_id.content_hash);
     included.insert(forged.content_hash, forged);
     included.insert(stranger_id.content_hash, stranger_id.clone());
-    assert!(!verify_binding_signature(
+    assert!(!ready(verify_binding_signature(
         &b,
         &h,
         &issuer_pid,
         &cs,
         &li,
         &included
-    ));
+    ))
+    .unwrap());
 
     // The issuer's, carried → verified.
     let genuine = sig_by(&issuer, issuer_id.content_hash);
     let mut included = std::collections::HashMap::new();
     included.insert(genuine.content_hash, genuine);
     included.insert(issuer_id.content_hash, issuer_id.clone());
-    assert!(verify_binding_signature(
+    assert!(ready(verify_binding_signature(
         &b,
         &h,
         &issuer_pid,
         &cs,
         &li,
         &included
-    ));
+    ))
+    .unwrap());
 
     // A RELABEL of the issuer's signature at the issuer's pointer → verified:
     // no field is compared at a pointer (C §2 item 2).
@@ -1209,14 +1211,15 @@ fn a_peer_issued_binding_verifies_only_under_the_issuers_key() {
         &entity_hash::invariant_signature_path(&issuer_pid, &h),
         relabel.content_hash,
     );
-    assert!(verify_binding_signature(
+    assert!(ready(verify_binding_signature(
         &b,
         &h,
         &issuer_pid,
         &cs,
         &li,
         &std::collections::HashMap::new()
-    ));
+    ))
+    .unwrap());
 }
 
 // ===========================================================================

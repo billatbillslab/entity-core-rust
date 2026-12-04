@@ -22,6 +22,7 @@ tracing.workspace = true
 web-time = "1.1"
 
 [dev-dependencies]
+entity-attestation = { workspace = true, features = ["testing"] }
 # K-46: a store that keeps large bodies cold and can refuse a write.
 entity-store = { workspace = true, features = ["testing"] }
 # Item 26: a quorum-attested controller cert verifies only through QUORUM's

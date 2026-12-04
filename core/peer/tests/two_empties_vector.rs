@@ -37,7 +37,7 @@
 //!
 //! Both are from `handler_frame_vector.rs`, and both would make these rows lie:
 //!
-//! 1. **Put before bind.** `IndexingLocationIndex` reads the entity out of the
+//! 1. **Put before bind.** The query indexer (`QueryIndexHook`) reads the entity out of the
 //!    content store to learn its type, so a bind that precedes the put indexes
 //!    nothing — and row 2 would then pass with an empty listing for no reason.
 //! 2. **A refusal is not an empty answer.** [`drive`] returns the status as a

@@ -157,7 +157,7 @@ async fn drive(row: Row) -> Result<Vec<String>, u32> {
     let server_pid = server.peer_id().to_string();
     let shared = server.shared();
 
-    // Seed one entity at a tree path. Put BEFORE bind: `IndexingLocationIndex`
+    // Seed one entity at a tree path. Put BEFORE bind: the query indexer (`QueryIndexHook`)
     // reads the entity out of the content store to learn its type, so a bind
     // that precedes the put indexes nothing and every row goes trivially empty.
     let seeded = Entity::new(SEEDED_TYPE, entity_ecf::to_ecf(&entity_ecf::text("alice")))

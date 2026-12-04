@@ -36,10 +36,11 @@ use crate::{candidate_path, DEFAULT_SCAN_CEILING};
 pub struct DiscoveryHandler {
     content_store: Arc<dyn ContentStore>,
     location_index: Arc<dyn LocationIndex>,
-    /// The write pipeline this handler binds through ([`Self::with_pipeline`]).
-    /// `None` only for a handler built with [`Self::new`] alone, which writes
-    /// through the synchronous write until step 5 deletes it.
-    pipeline: Option<Arc<dyn WritePipeline>>,
+    /// The write pipeline this handler binds through ([`Self::with_pipeline`]);
+    /// until the peer supplies it, an [`entity_store::Unhooked`] over
+    /// `location_index` — on a peer the dispatcher, whose synchronous write
+    /// runs the consumers (the awaited write polled once).
+    pipeline: Arc<dyn WritePipeline>,
     peer_id: String,
     qualified_pattern: String,
     backends: HashMap<String, Arc<dyn DiscoveryBackend>>,
@@ -94,8 +95,8 @@ impl DiscoveryHandler {
             .collect();
         Self {
             content_store,
+            pipeline: Arc::new(entity_store::Unhooked::new(location_index.clone())),
             location_index,
-            pipeline: None,
             peer_id: local_peer_id,
             qualified_pattern,
             backends,
@@ -117,33 +118,21 @@ impl DiscoveryHandler {
     /// handler reads.
     pub fn with_pipeline(mut self, pipeline: Arc<dyn WritePipeline>) -> Self {
         self.location_index = pipeline.clone();
-        self.pipeline = Some(pipeline);
+        self.pipeline = pipeline;
         self
     }
 
     /// Bind `path` → `hash`: `Err(refusal)` when the write did not land. A
     /// halt (committed, a consumer stopped the chain) answers as before.
     async fn bind(&self, path: &str, hash: entity_hash::Hash) -> Result<(), HandlerResult> {
-        match &self.pipeline {
-            Some(pipeline) => {
-                let cascade = pipeline.set_async(path, hash, EmitContext::default()).await;
-                match entity_handler::write_refusal_result(&cascade, "discovery: the candidate") {
-                    Some(refused) => Err(refused),
-                    None => Ok(()),
-                }
-            }
-            None => {
-                self.bind_unwired(path, hash);
-                Ok(())
-            }
+        let cascade = self
+            .pipeline
+            .set_async(path, hash, EmitContext::default())
+            .await;
+        match entity_handler::write_refusal_result(&cascade, "discovery: the candidate") {
+            Some(refused) => Err(refused),
+            None => Ok(()),
         }
-    }
-
-    // step 5 deletes: a handler built without `with_pipeline` binds through
-    // the synchronous write, which reports nothing.
-    #[allow(clippy::disallowed_methods)]
-    fn bind_unwired(&self, path: &str, hash: entity_hash::Hash) {
-        self.location_index.set(path, hash);
     }
 
     /// Unbind `path` if it still binds `hash`. `false` when that could not be
@@ -159,25 +148,14 @@ impl DiscoveryHandler {
                 return false;
             }
         }
-        match &self.pipeline {
-            Some(pipeline) => {
-                let (_, cascade) = pipeline.remove_async(path, EmitContext::default()).await;
-                if !cascade.binding_committed {
-                    tracing::warn!(path = %path, "discovery: reap's unbind was refused; kept for the next pass");
-                }
-                cascade.binding_committed
-            }
-            None => {
-                self.unbind_unwired(path);
-                true
-            }
+        let (_, cascade) = self
+            .pipeline
+            .remove_async(path, EmitContext::default())
+            .await;
+        if !cascade.binding_committed {
+            tracing::warn!(path = %path, "discovery: reap's unbind was refused; kept for the next pass");
         }
-    }
-
-    // step 5 deletes: as `bind_unwired`, for the reap.
-    #[allow(clippy::disallowed_methods)]
-    fn unbind_unwired(&self, path: &str) {
-        self.location_index.remove(path);
+        cascade.binding_committed
     }
 
     /// §3.0.1 rule 2: reap every keyed candidate of `backend` not seen for

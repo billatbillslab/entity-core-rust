@@ -133,24 +133,7 @@ fn default_config() -> ClockConfig {
     }
 }
 
-// step 5 deletes: the engine's synchronous read-through config cache
-// (`ClockEngine::cached_config`), for its synchronous form. A config that fails
-// to read is the default config there; the awaited form and the handler read
-// through [`load_config`].
-#[allow(clippy::disallowed_methods)]
-pub(crate) fn read_config(
-    content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
-    local_peer_id: &str,
-) -> ClockConfig {
-    let config_path = format!("/{}/system/clock/config", local_peer_id);
-    match location_index.get(&config_path) {
-        Some(h) => config_from(content_store.get(&h).as_ref()),
-        None => default_config(),
-    }
-}
-
-/// [`read_config`] as a read that may wait and fail: **`Err` when the stored
+/// As a read that may wait and fail: **`Err` when the stored
 /// config could not be read**, never the default (a different mode, so a
 /// different clock answered).
 pub(crate) async fn load_config(

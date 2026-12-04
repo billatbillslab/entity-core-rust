@@ -8,8 +8,7 @@
 //! against Go/Python.
 
 // Rows plant and read fixtures through the index's synchronous primitives
-// (`LocationIndex::{get, set, list, ...}`, which step 5 keeps), and one row drives
-// `AttestationIndex::try_load`, which step 5 (d) deletes with its arm.
+// (`LocationIndex::{get, set, list, ...}`, which step 5 keeps).
 #![allow(clippy::disallowed_methods)]
 
 use std::collections::HashMap;
@@ -43,13 +42,25 @@ struct Harness {
     identity_hashes: HashMap<String, Hash>,
     keypairs: HashMap<String, Keypair>,
     included: HashMap<Hash, Entity>,
+    /// What [`Harness::ctx`] reads through (over the two stores above).
+    reads: crate::reads::testing::ReadyReads,
 }
 
 impl Harness {
     fn new() -> Self {
+        Self::over(Arc::new(MemoryContentStore::new()))
+    }
+
+    /// [`Harness::new`] over `content_store`.
+    fn over(content_store: Arc<dyn ContentStore>) -> Self {
+        let location_index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
         Self {
-            content_store: Arc::new(MemoryContentStore::new()),
-            location_index: Arc::new(MemoryLocationIndex::new()),
+            reads: crate::reads::testing::ReadyReads::new(
+                content_store.clone(),
+                location_index.clone(),
+            ),
+            content_store,
+            location_index,
             index: Arc::new(AttestationIndex::new()),
             identity_hashes: HashMap::new(),
             keypairs: HashMap::new(),
@@ -164,7 +175,7 @@ impl Harness {
     fn ctx(&self) -> AttestationCtx<'_> {
         AttestationCtx {
             index: &self.index,
-            content_store: &self.content_store,
+            reads: &self.reads,
             location_index: &self.location_index,
             included: &self.included,
         }
@@ -1414,10 +1425,7 @@ fn x10_the_min_depth_diamond_is_accepted() {
 async fn an_unreadable_attesting_identity_is_a_storage_error_not_a_create_without_its_signature() {
     use entity_handler::Handler;
     let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
-    let mut h = Harness {
-        content_store: cold.clone(),
-        ..Harness::new()
-    };
+    let mut h = Harness::over(cold.clone());
     let (alice, bob) = (h.add_peer("alice"), h.add_peer("bob"));
     cold.make_unreadable(alice);
     let local = Keypair::from_seed([0x61; 32]).peer_id().to_string();
@@ -1591,10 +1599,7 @@ fn index_dispatcher(
 async fn an_arrival_the_index_hook_cannot_read_halts_the_write_naming_it() {
     use entity_store::WritePipeline as _;
     let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
-    let mut h = Harness {
-        content_store: cold.clone(),
-        ..Harness::new()
-    };
+    let mut h = Harness::over(cold.clone());
     let (alice, bob) = (h.add_peer("alice"), h.add_peer("bob"));
     let local = Keypair::from_seed([0x63; 32]).peer_id().to_string();
     let local = local.as_str();
@@ -1645,17 +1650,14 @@ async fn an_arrival_the_index_hook_cannot_read_halts_the_write_naming_it() {
 /// ⛔ **The boot's index rebuild refuses what it could not read** (step 4
 /// item 1; core §6.7.6 item 3). A revocation bound under
 /// `system/attestation/` and unreadable was skipped, so its target looked
-/// live for the whole run. Both forms (`load_async`, and `try_load` for the
-/// synchronous builder) index every attestation they CAN read and answer
-/// `Err` naming the one they could not — the boot fails. A hash the store
+/// live for the whole run. `load_async` indexes every attestation it CAN read
+/// and answers `Err` naming the one it could not — the boot fails (step 5
+/// deleted the synchronous `try_load` this row also drove). A hash the store
 /// does not hold is absent, not unreadable: no error (control).
 #[tokio::test]
 async fn the_boot_rebuild_refuses_an_attestation_it_cannot_read_and_indexes_the_rest() {
     let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
-    let mut h = Harness {
-        content_store: cold.clone(),
-        ..Harness::new()
-    };
+    let mut h = Harness::over(cold.clone());
     let (alice, bob) = (h.add_peer("alice"), h.add_peer("bob"));
     let local = "peerBOOT";
     let li = MemoryLocationIndex::new();
@@ -1680,20 +1682,10 @@ async fn the_boot_rebuild_refuses_an_attestation_it_cannot_read_and_indexes_the_
     li.set(&format!("/{local}/system/attestation/r"), rev_h);
     cold.make_unreadable(rev_h);
 
-    for (form, result, index) in [
-        {
-            let i = AttestationIndex::new();
-            (
-                "load_async",
-                i.load_async(cold.as_ref(), &li, local).await,
-                i,
-            )
-        },
-        {
-            let i = AttestationIndex::new();
-            ("try_load", i.try_load(cold.as_ref(), &li, local), i)
-        },
-    ] {
+    let form = "load_async";
+    let index = AttestationIndex::new();
+    let result = index.load_async(cold.as_ref(), &li, local).await;
+    {
         let e = result.expect_err(form);
         assert!(
             matches!(e, entity_store::StoreError::Internal(_)) && e.to_string().contains("/r"),
@@ -1748,4 +1740,71 @@ async fn a_keep_the_store_could_not_do_refuses_the_create() {
         "a keep the store could not do was passed by as a signature not kept"
     );
     assert_eq!(unreadable.get(&resource), None, "nothing is bound");
+}
+
+// ---------------------------------------------------------------------------
+// PLAN-2026-11-18-a step 5 (d1): the verification stack reads ahead
+// ---------------------------------------------------------------------------
+
+/// `attestation:verify` over `attestation_hash`, as a caller sends it.
+fn verify_ctx(attestation_hash: Hash) -> entity_handler::HandlerContext {
+    let params = Entity::new(
+        "system/attestation/verify-request",
+        entity_ecf::to_ecf(&ciborium::Value::Map(vec![(
+            text("attestation_hash"),
+            ciborium::Value::Bytes(attestation_hash.to_bytes()),
+        )])),
+    )
+    .unwrap();
+    let execute = Entity::new(
+        "system/protocol/execute",
+        entity_ecf::to_ecf(&ciborium::Value::Map(vec![(
+            text("operation"),
+            text("verify"),
+        )])),
+    )
+    .unwrap();
+    entity_handler::HandlerContext::builder(execute, params)
+        .pattern("system/attestation")
+        .operation("verify")
+        .build()
+}
+
+/// ⛔ **A signature the store holds and cannot read is `500 storage_error`,
+/// never `invalid_signature`** (step 5 (d1)). `attestation:verify` read the
+/// attester's signature at its pointer with `get`, so a failed read answered
+/// `200 {valid: false, reason: invalid_signature}` — a verdict about a
+/// statement this peer could not read. Control: the same attestation, read,
+/// verifies.
+#[tokio::test]
+async fn verify_over_an_unreadable_signature_is_a_storage_error_not_invalid_signature() {
+    use entity_handler::Handler;
+    let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    let mut h = Harness::over(cold.clone());
+    h.add_peer("alice");
+    h.add_peer("bob");
+    let (a_hash, _) = h.add_attestation("alice", "bob", vec![("kind", "app-x")], None, None, None);
+    let handler = crate::AttestationHandler::new(
+        h.content_store.clone(),
+        h.location_index.clone(),
+        h.index.clone(),
+        "peerVERIFY".to_string(),
+    );
+    let r = handler.handle(&verify_ctx(a_hash)).await.unwrap();
+    assert_eq!(r.status, 200, "control: the readable attestation verifies");
+    let valid = crate::data::decode_map(&r.result.data).ok().and_then(|m| {
+        m.into_iter()
+            .find(|(k, _)| k.as_text() == Some("valid"))
+            .and_then(|(_, v)| v.as_bool())
+    });
+    assert_eq!(valid, Some(true), "control: valid");
+
+    cold.make_unreadable(h.signature_by("alice", a_hash).content_hash);
+    let r = handler.handle(&verify_ctx(a_hash)).await.unwrap();
+    let code = entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c);
+    assert_eq!(
+        (r.status, code.as_deref()),
+        (500, Some("storage_error")),
+        "a signature the store could not read was answered as a verdict"
+    );
 }

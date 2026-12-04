@@ -49,8 +49,10 @@ const SITES: &[(&str, usize, &str)] = &[
     ),
     (
         "core/handler/src/issuance_record.rs",
-        2,
-        "the definition's own doc reference, and the awaited twin's definition",
+        1,
+        // Step 5 (d2) deleted the synchronous `record_issuance`, whose doc
+        // reference was the other count.
+        "the awaited definition",
     ),
     (
         "core/peer/src/connection.rs",
@@ -80,9 +82,9 @@ const SITES: &[(&str, usize, &str)] = &[
     ),
     (
         "extensions/handler-ops/src/lib.rs",
-        2,
-        "the peer's own `register` grant (no `minted_under`), on the awaited and the \
-         synchronous road",
+        1,
+        "the peer's own `register` grant (no `minted_under`), on the handler's pipeline \
+         (the unwired synchronous arm is deleted, step 5 (d1))",
     ),
     (
         "extensions/identity/src/handler.rs",
@@ -92,12 +94,8 @@ const SITES: &[(&str, usize, &str)] = &[
     (
         "extensions/role/src/handler.rs",
         1,
-        "a role-derived root at runtime (ROLE 2.9)",
-    ),
-    (
-        "extensions/role/src/startup.rs",
-        1,
-        "a role-derived root at startup (ROLE 2.9)",
+        "a role-derived root (ROLE 2.9), at startup too: the L0 \
+         `startup_role_assignment` is deleted (step 5 (d1))",
     ),
 ];
 

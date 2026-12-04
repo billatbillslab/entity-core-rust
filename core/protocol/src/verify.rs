@@ -1082,8 +1082,10 @@ pub trait RevocationView {
     // calls it.
 }
 
-/// A [`RevocationView`] over **durable state only** — the content store and
-/// the location index, never a request's `included`. A stored authority's link
+/// The durable state a revocation walk reads — the content store and the
+/// location index, never a request's `included` — walked through
+/// [`Self::is_revoked_async`] (step 5 deleted its synchronous
+/// [`RevocationView`] impl: a body read may wait). A stored authority's link
 /// names the configurer's token, and resolving it from a request's view would
 /// let a caller carry a fresh copy of a revoked one and re-animate the record.
 pub struct DurableRevocationView<'a> {
@@ -1092,30 +1094,76 @@ pub struct DurableRevocationView<'a> {
     pub location_index: &'a dyn entity_store::LocationIndex,
 }
 
-impl RevocationView for DurableRevocationView<'_> {
-    // step 5: `RevocationView::resolve` is a synchronous trait method on the
-    // revocation walk, which the write path reaches too; it stays
-    // synchronous until step 5 (PLAN-2026-11-18-a). A link it cannot resolve is
-    // reported revoked (`is_revoked`'s fail-closed arm), never live.
-    #[allow(clippy::disallowed_methods)]
+impl DurableRevocationView<'_> {
+    /// §5.1 [`is_revoked`] over durable state, **read ahead** through the
+    /// reads that wait (`entity_store::read_ahead`): the walk runs over what
+    /// has been loaded, and every link and marker it asks for is loaded before
+    /// it runs again. ⛔ **`Err` when a link or a marker could not be READ** —
+    /// never *revoked* (a different refusal) and never *not revoked*.
+    pub async fn is_revoked_async(
+        &self,
+        leaf_hash: &Hash,
+    ) -> Result<bool, entity_store::StoreError> {
+        let empty = std::collections::HashMap::new();
+        entity_store::read_ahead(self.content_store, self.location_index, &empty, |ra| {
+            is_revoked(
+                leaf_hash,
+                &ReadAheadRevocationView::new(self.local_peer_id, ra),
+            )
+        })
+        .await
+    }
+}
+
+/// A [`RevocationView`] over what its async caller read ahead
+/// (`entity_store::read_ahead`): bodies through [`entity_store::ReadAhead::entity`],
+/// bindings through [`entity_store::ReadAhead::locate`]. Every miss is noted,
+/// so the next pass has it; the walk never reads a store itself.
+///
+/// ⚠ **Durable state only, as [`DurableRevocationView`]**: a caller whose
+/// §5.1 resolution also reads a request's `included` puts it in front of or
+/// behind this view itself (`core/peer`'s `PeerRevocationView`), so the
+/// store-first order stays the caller's statement.
+pub struct ReadAheadRevocationView<'a, 'c> {
+    local_peer_id: &'a str,
+    reads: &'a entity_store::ReadAhead<'c>,
+}
+
+impl<'a, 'c> ReadAheadRevocationView<'a, 'c> {
+    pub fn new(local_peer_id: &'a str, reads: &'a entity_store::ReadAhead<'c>) -> Self {
+        Self {
+            local_peer_id,
+            reads,
+        }
+    }
+}
+
+impl RevocationView for ReadAheadRevocationView<'_, '_> {
     fn resolve(&self, h: &Hash) -> Option<Entity> {
-        self.content_store.get(h)
+        self.reads.entity(h)
     }
 
-    // step 5: `RevocationView::locate` is a synchronous trait method of
-    // `entity_protocol`'s revocation walk (`is_revoked`), which cannot wait.
-    // ⚠ It reads the marker binding, so a medium whose synchronous `get`
-    // answered *unbound* on a failed read would fail OPEN here (no marker,
-    // not revoked); the in-memory media cannot fail, and SQLite's `get` stops
-    // the process rather than answer.
-    #[allow(clippy::disallowed_methods)]
     fn locate(&self, path: &str) -> Option<Hash> {
-        self.location_index.get(path)
+        self.reads.locate(path)
     }
 
     fn local_peer_id(&self) -> &str {
         self.local_peer_id
     }
+}
+
+/// A stored authority's own `expires_at` has passed — the first half of
+/// [`stored_authority_live_async`].
+fn stored_authority_expired(expires_at: Option<u64>) -> bool {
+    expires_at.is_some_and(|exp| {
+        !entity_capability::capability_validity(
+            0,
+            None,
+            Some(exp),
+            &entity_capability::Clocks::now(),
+        )
+        .is_valid()
+    })
 }
 
 /// ⛔ **Is a stored authority live?** — the ONE statement of the rule a record
@@ -1126,25 +1174,21 @@ impl RevocationView for DurableRevocationView<'_> {
 /// field and is live. Two records answer to it: a capability policy entry
 /// (revision 15 ruling 1 / F98) and IDENTITY's `peer_config` (repair set §7.6
 /// rule 3). A dead record still MATCHES and grants — mints — nothing.
-pub fn stored_authority_live(
+///
+/// Through the reads that wait ([`DurableRevocationView::is_revoked_async`]). ⛔ **`Err` when the
+/// `minted_under` walk could not READ a link or a marker** — never *dead*
+/// (which grants nothing) and never *live*.
+pub async fn stored_authority_live_async(
     expires_at: Option<u64>,
     minted_under: Option<Hash>,
     view: &DurableRevocationView<'_>,
-) -> bool {
-    if let Some(exp) = expires_at {
-        let verdict = entity_capability::capability_validity(
-            0,
-            None,
-            Some(exp),
-            &entity_capability::Clocks::now(),
-        );
-        if !verdict.is_valid() {
-            return false;
-        }
+) -> Result<bool, entity_store::StoreError> {
+    if stored_authority_expired(expires_at) {
+        return Ok(false);
     }
     match minted_under {
-        Some(m) => view.content_store.has(&m) && !is_revoked(&m, view),
-        None => true,
+        Some(m) => Ok(view.content_store.has(&m) && !view.is_revoked_async(&m).await?),
+        None => Ok(true),
     }
 }
 

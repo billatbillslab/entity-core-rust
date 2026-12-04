@@ -1117,7 +1117,7 @@ mod tests {
             &b_pid,
             &a_shared.keypair,
             a_shared.content_store.as_ref(),
-            a_shared.location_index.as_ref(),
+            a_shared.pipeline.as_ref(),
             &a_pid,
             a_shared.connector.as_ref(),
             a_shared.config.home_hash_format,

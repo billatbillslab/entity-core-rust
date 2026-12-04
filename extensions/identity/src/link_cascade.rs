@@ -33,7 +33,7 @@ use entity_store::{
 };
 
 use crate::handler::IdentityHandler;
-use crate::road::{on_the_sync_road, Road, Unfinished};
+use crate::road::Unfinished;
 
 /// Rule 1's index: one binding per granted, unmarked controller cap.
 const GRANTED_PREFIX: &str = "system/identity/granted-controller-caps/";
@@ -73,12 +73,9 @@ impl IdentityHandler {
     /// Every controller cap this peer granted and has not marked (rule 1).
     /// ⛔ **A listing that fails is an `Err`, never an empty index**: read as
     /// empty, every cascade below marked nothing and reported done.
-    pub(crate) async fn granted_controller_caps_on(
-        &self,
-        road: Road,
-    ) -> Result<Vec<GrantedCap>, StoreError> {
+    pub(crate) async fn granted_controller_caps_on(&self) -> Result<Vec<GrantedCap>, StoreError> {
         let prefix = self.qualify(GRANTED_PREFIX);
-        let entries = self.listing_on(road, &prefix).await?;
+        let entries = self.listing_on(&prefix).await?;
         Ok(entries
             .into_iter()
             .filter_map(|entry| {
@@ -97,9 +94,9 @@ impl IdentityHandler {
     }
 
     /// Is `cap` revoked by a marker in this namespace?
-    pub(crate) async fn cap_marked_on(&self, road: Road, cap: &Hash) -> Result<bool, StoreError> {
+    pub(crate) async fn cap_marked_on(&self, cap: &Hash) -> Result<bool, StoreError> {
         let path = entity_hash::revocation_marker_path(&self.local_peer_id, cap);
-        Ok(self.binding_on(road, &path).await?.is_some())
+        Ok(self.binding_on(&path).await?.is_some())
     }
 
     /// The grantee of an indexed cap, read from the token. `Ok(None)` for a
@@ -108,11 +105,10 @@ impl IdentityHandler {
     /// sweep reports it rather than passing it by (§6.7.6 item 3).
     pub(crate) async fn granted_cap_grantee_on(
         &self,
-        road: Road,
         cap: &Hash,
     ) -> Result<Option<Hash>, StoreError> {
         Ok(self
-            .body_on(road, cap)
+            .body_on(cap)
             .await?
             .and_then(|e| CapabilityToken::from_entity(&e).ok())
             .map(|t| t.grantee))
@@ -121,17 +117,13 @@ impl IdentityHandler {
     /// Mark `cap` (S-7: a marker, never an unbind alone), idempotently.
     /// **This peer is the revoker** (rev 8 R-h): the cascade is its own.
     /// `Err` is a marker that did not land: the cap is NOT revoked.
-    pub(crate) async fn mark_controller_cap_on(
-        &self,
-        road: Road,
-        cap: &Hash,
-    ) -> Result<(), StoreError> {
-        let pipeline = self.pipeline_on(road);
+    pub(crate) async fn mark_controller_cap_on(&self, cap: &Hash) -> Result<(), StoreError> {
+        let pipeline = self.pipeline.clone();
         entity_handler::write_revocation_marker_async(
             &self.local_peer_id,
             cap,
             self.identity_hash,
-            self.marker_expiry_on(road, cap).await,
+            self.marker_expiry_on(cap).await,
             web_time::SystemTime::now()
                 .duration_since(web_time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -144,30 +136,19 @@ impl IdentityHandler {
 
     /// The marker's `expires_at`: the earliest on `cap`'s chain. ⚠ **A link
     /// that cannot be read gives `None` — a PERMANENT marker**, the direction
-    /// `write_revocation_marker` documents as safe (a marker that expires too
-    /// early resurrects the cap); refusing to mark would leave it live.
-    // step 5: calls a synchronous form (K-63).
-    #[allow(clippy::disallowed_methods)]
-    async fn marker_expiry_on(&self, road: Road, cap: &Hash) -> Option<u64> {
-        match road {
-            Road::Awaited => {
-                entity_handler::load_earliest_chain_expiry(cap, self.content_store.as_ref())
-                    .await
-                    .unwrap_or(None)
-            }
-            Road::Sync => entity_handler::earliest_chain_expiry(cap, self.content_store.as_ref()),
-        }
+    /// `write_revocation_marker_async` documents as safe (a marker that expires
+    /// too early resurrects the cap); refusing to mark would leave it live.
+    async fn marker_expiry_on(&self, cap: &Hash) -> Option<u64> {
+        entity_handler::load_earliest_chain_expiry(cap, self.content_store.as_ref())
+            .await
+            .unwrap_or(None)
     }
 
     /// Mark an indexed cap; a marked entry leaves the index — ⛔ **only after
     /// its marker landed**: an unbound unmarked cap is one no sweep finds.
-    pub(crate) async fn retire_granted_cap_on(
-        &self,
-        road: Road,
-        g: &GrantedCap,
-    ) -> Result<(), StoreError> {
-        self.mark_controller_cap_on(road, &g.cap).await?;
-        self.unbind_on(road, &g.path).await
+    pub(crate) async fn retire_granted_cap_on(&self, g: &GrantedCap) -> Result<(), StoreError> {
+        self.mark_controller_cap_on(&g.cap).await?;
+        self.unbind_on(&g.path).await
     }
 
     /// ⛔ **§7.6 item 4 by link, through rule 1's index, to a fixed point**
@@ -183,7 +164,7 @@ impl IdentityHandler {
     /// read was `list` and the marker read `get`, so a failed read was *no
     /// cap* / *not marked*, and the cascade reported success over caps it
     /// never looked at.
-    pub(crate) async fn cascade_peer_config_link_on(&self, road: Road) -> Result<(), StoreError> {
+    pub(crate) async fn cascade_peer_config_link_on(&self) -> Result<(), StoreError> {
         let view = entity_protocol::DurableRevocationView {
             local_peer_id: &self.local_peer_id,
             content_store: self.content_store.as_ref(),
@@ -191,7 +172,7 @@ impl IdentityHandler {
         };
         let mut unfinished = Unfinished::default();
         loop {
-            let granted = match self.granted_controller_caps_on(road).await {
+            let granted = match self.granted_controller_caps_on().await {
                 Ok(g) => g,
                 Err(e) => {
                     unfinished.note("the granted-controller-cap index", e);
@@ -200,9 +181,9 @@ impl IdentityHandler {
             };
             let mut marked = false;
             for g in granted {
-                match self.cap_marked_on(road, &g.cap).await {
+                match self.cap_marked_on(&g.cap).await {
                     Ok(true) => {
-                        if let Err(e) = self.unbind_on(road, &g.path).await {
+                        if let Err(e) = self.unbind_on(&g.path).await {
                             unfinished.note(format!("unindexing marked cap {}", g.cap), e);
                         }
                         continue;
@@ -214,10 +195,18 @@ impl IdentityHandler {
                     }
                 }
                 let Some(link) = g.link else { continue };
-                if entity_protocol::stored_authority_live(None, Some(link), &view) {
-                    continue;
+                // ⛔ A link whose state cannot be READ is reported, never
+                // judged dead (step 5 (d2)): the synchronous walk read a failed
+                // read as an unresolvable link and marked the cap.
+                match entity_protocol::stored_authority_live_async(None, Some(link), &view).await {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) => {
+                        unfinished.note(format!("whether cap {}'s link {link} holds", g.cap), e);
+                        continue;
+                    }
                 }
-                match self.retire_granted_cap_on(road, &g).await {
+                match self.retire_granted_cap_on(&g).await {
                     Ok(()) => marked = true,
                     Err(e) => unfinished.note(format!("the marker for cap {}", g.cap), e),
                 }
@@ -276,19 +265,6 @@ fn cascade_halt(e: &StoreError) -> CascadeHalt {
 const CONSUMER: &str = "identity/peer-config-link-cascade";
 
 impl SyncTreeHook for PeerConfigLinkCascade {
-    // step 5 deletes: the synchronous form, for the synchronous write road.
-    fn on_tree_change(
-        &self,
-        event: &TreeChangeEvent,
-        _ctx: &mut ExecutionContext,
-    ) -> Result<(), CascadeHalt> {
-        if !self.fires(event) {
-            return Ok(());
-        }
-        on_the_sync_road(self.identity.cascade_peer_config_link_on(Road::Sync))
-            .map_err(|e| cascade_halt(&e))
-    }
-
     /// ⛔ **The awaited form reads through `scan` / `lookup` / `load` and
     /// marks through the awaited write**; a cap it could not read halts the
     /// write `500 storage_error` naming it, after every readable cap is
@@ -303,7 +279,7 @@ impl SyncTreeHook for PeerConfigLinkCascade {
                 return Ok(());
             }
             self.identity
-                .cascade_peer_config_link_on(Road::Awaited)
+                .cascade_peer_config_link_on()
                 .await
                 .map_err(|e| cascade_halt(&e))
         })

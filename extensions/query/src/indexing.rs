@@ -2,33 +2,25 @@
 //! (EXTENSION-QUERY §3.3: the indexes are consistent with the tree when the
 //! write returns).
 //!
-//! Two forms, one rule ([`maintain`]):
-//!
-//! - ⭐ [`QueryIndexHook`] — a Phase-1 consumer on the write pipeline. Its
-//!   awaited form reads the bound body through `load`, so **a body that cannot
-//!   be read halts the chain `500 storage_error`** (the binding stays) rather
-//!   than leaving the path unindexed with a `200`. It must be registered
-//!   **first**: a consumer halting before it would skip it, and the indexes
-//!   would then disagree with a committed binding.
-//! - [`IndexingLocationIndex`] — the older composition: a `LocationIndex`
-//!   decorator below the pipeline whose synchronous `set` reads the body
-//!   with `ContentStore::get`, which cannot tell a failed read from an absent
-//!   body, so an unreadable body is left unindexed and the write answers
-//!   `200`. Kept for the synchronous road and its callers; step 5 deletes it.
+//! ⭐ [`QueryIndexHook`] — a Phase-1 consumer on the write pipeline, one rule
+//! ([`maintain`]). It reads the bound body through `load`, so **a body that
+//! cannot be read halts the chain `500 storage_error`** (the binding stays)
+//! rather than leaving the path unindexed with a `200`. It must be registered
+//! **first**: a consumer halting before it would skip it, and the indexes would
+//! then disagree with a committed binding. (Step 5 (d2) deleted the older
+//! `IndexingLocationIndex` decorator, whose synchronous body read failed open.)
 
 use std::sync::Arc;
 
 use entity_entity::Entity;
 use entity_hash::Hash;
 use entity_store::{
-    CascadeHalt, ContentStore, ExecutionContext, LocationEntry, LocationIndex, PipelineFuture,
-    SyncTreeHook, TreeChangeEvent,
+    CascadeHalt, ContentStore, ExecutionContext, PipelineFuture, SyncTreeHook, TreeChangeEvent,
 };
 
 use crate::index::QueryIndexStore;
 
-/// ⛔ **The one statement of what a binding change does to the indexes**, for
-/// both forms: the entries for the replaced binding go (`previous`), then the
+/// ⛔ **The one statement of what a binding change does to the indexes**: the entries for the replaced binding go (`previous`), then the
 /// new body's entries are added (`body`). A `None` body adds nothing — either
 /// the change is an unbind, or the bound body is not held here.
 fn maintain(indexes: &dyn QueryIndexStore, path: &str, previous: bool, body: Option<&Entity>) {
@@ -97,25 +89,6 @@ impl QueryIndexHook {
 }
 
 impl SyncTreeHook for QueryIndexHook {
-    // step 5 deletes: the synchronous form, for the synchronous write road.
-    // `get` cannot tell a failed read from an absent body, so on this road an
-    // unreadable body is left unindexed (fails open) — the awaited form halts.
-    #[allow(clippy::disallowed_methods)]
-    fn on_tree_change(
-        &self,
-        event: &TreeChangeEvent,
-        _ctx: &mut ExecutionContext,
-    ) -> Result<(), CascadeHalt> {
-        let body = event.new_hash.and_then(|h| self.content_store.get(&h));
-        maintain(
-            self.indexes.as_ref(),
-            &event.path,
-            event.previous_hash.is_some(),
-            body.as_ref(),
-        );
-        Ok(())
-    }
-
     fn on_tree_change_async<'a>(
         &'a self,
         event: &'a TreeChangeEvent,
@@ -149,154 +122,6 @@ impl SyncTreeHook for QueryIndexHook {
     }
 }
 
-/// A LocationIndex decorator that synchronously updates query indexes
-/// on every mutation.
-///
-/// ⚠ **The synchronous composition.** Its body read is `ContentStore::get`
-/// inside a synchronous `set`, which an awaited write reaches too (the
-/// pipeline binds through its inner index synchronously), so an unreadable
-/// body is left unindexed and the write reports a full commit. A peer
-/// registers [`QueryIndexHook`] instead; step 5 deletes this type.
-pub struct IndexingLocationIndex {
-    inner: Arc<dyn LocationIndex>,
-    content_store: Arc<dyn ContentStore>,
-    indexes: Arc<dyn QueryIndexStore>,
-}
-
-impl IndexingLocationIndex {
-    pub fn new(
-        inner: Arc<dyn LocationIndex>,
-        content_store: Arc<dyn ContentStore>,
-        indexes: Arc<dyn QueryIndexStore>,
-    ) -> Self {
-        Self {
-            inner,
-            content_store,
-            indexes,
-        }
-    }
-}
-
-// step 5 deletes: a `LocationIndex` decorator forwards the synchronous trait
-// methods it implements, and reads the body it just bound with `get` (fails
-// open: an unreadable body is left unindexed). `QueryIndexHook` is the
-// awaited form.
-#[allow(clippy::disallowed_methods)]
-impl LocationIndex for IndexingLocationIndex {
-    fn set(&self, path: &str, hash: Hash) {
-        let previous = self.inner.get(path);
-
-        // Short-circuit if hash unchanged
-        if previous == Some(hash) {
-            self.inner.set(path, hash);
-            return;
-        }
-
-        // Perform the write, then maintain the indexes for it.
-        self.inner.set(path, hash);
-        let body = self.content_store.get(&hash);
-        maintain(
-            self.indexes.as_ref(),
-            path,
-            previous.is_some(),
-            body.as_ref(),
-        );
-    }
-
-    fn get(&self, path: &str) -> Option<Hash> {
-        self.inner.get(path)
-    }
-
-    fn has(&self, path: &str) -> bool {
-        self.inner.has(path)
-    }
-
-    fn remove(&self, path: &str) -> Option<Hash> {
-        self.indexes.remove_entries_for_path(path);
-        self.inner.remove(path)
-    }
-
-    fn list(&self, prefix: &str) -> Vec<LocationEntry> {
-        self.inner.list(prefix)
-    }
-
-    fn len_prefix(&self, prefix: &str) -> usize {
-        self.inner.len_prefix(prefix)
-    }
-
-    // --- The CAS trio: FORWARDED, and it has to be. -----------------------
-    //
-    // `LocationIndex`'s default `compare_and_swap` / `compare_and_remove` /
-    // `compare_and_create` are a non-atomic `get` + `set`, and the trait says so
-    // at the definition: *"Real backends MUST override this with an atomic
-    // implementation."* This decorator is not a backend, which is exactly the
-    // trap — it forwards `get`/`set`/`remove` and reads as complete, while every
-    // method it does NOT name silently falls back to that default. It sits
-    // unconditionally between the base index and `NotifyingLocationIndex`
-    // whenever the `query` feature is on (the default), so `MemoryLocationIndex`'s
-    // genuinely-atomic CAS was reachable in unit tests and unreachable in the
-    // peer: `NotifyingLocationIndex::cas_swap_impl` called through to THIS type's
-    // inherited get+set, and every CAS in the peer degraded to a read followed by
-    // an unconditional write.
-    //
-    // Measured consequence, on a live peer: two concurrent root-tracker updates
-    // both "succeeded" a CAS against the same expected root, so one write's path
-    // was dropped from the tracked trie permanently (the last-burst-write loss).
-    // The blast radius is wider than that — §3.9's `expected_hash` on
-    // `system/tree:put` is the wire-facing concurrency primitive and it ran on
-    // the same broken path.
-    //
-    // Index maintenance mirrors `set`/`remove` above: it happens only once the
-    // inner CAS has actually committed, so a losing CAS leaves the indexes alone.
-    fn compare_and_swap(
-        &self,
-        path: &str,
-        expected: Hash,
-        new_hash: Hash,
-    ) -> Result<(), entity_store::CasError> {
-        self.inner.compare_and_swap(path, expected, new_hash)?;
-        if expected != new_hash {
-            let body = self.content_store.get(&new_hash);
-            maintain(self.indexes.as_ref(), path, true, body.as_ref());
-        }
-        Ok(())
-    }
-
-    fn compare_and_remove(
-        &self,
-        path: &str,
-        expected: Hash,
-    ) -> Result<Hash, entity_store::CasError> {
-        let removed = self.inner.compare_and_remove(path, expected)?;
-        maintain(self.indexes.as_ref(), path, true, None);
-        Ok(removed)
-    }
-
-    fn compare_and_create(&self, path: &str, new_hash: Hash) -> Result<(), entity_store::CasError> {
-        self.inner.compare_and_create(path, new_hash)?;
-        let body = self.content_store.get(&new_hash);
-        maintain(self.indexes.as_ref(), path, false, body.as_ref());
-        Ok(())
-    }
-
-    fn lookup<'a>(&'a self, path: &'a str) -> entity_store::IndexFuture<'a, Option<Hash>> {
-        self.inner.lookup(path)
-    }
-
-    fn probe<'a>(&'a self, path: &'a str) -> entity_store::IndexFuture<'a, bool> {
-        self.inner.probe(path)
-    }
-
-    fn scan<'a>(
-        &'a self,
-        prefix: &'a str,
-        after: Option<&'a str>,
-        limit: usize,
-    ) -> entity_store::IndexFuture<'a, entity_store::ScanPage> {
-        self.inner.scan(prefix, after, limit)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     // Rows build fixtures with the synchronous writes until step 5 deletes them.
@@ -304,6 +129,7 @@ mod tests {
     use super::*;
     use crate::index::QueryIndexes;
     use entity_entity::Entity;
+    use entity_store::{LocationEntry, LocationIndex};
     use entity_store::{MemoryContentStore, MemoryLocationIndex};
 
     fn make_entity(type_str: &str, data_str: &str) -> Entity {
@@ -397,26 +223,6 @@ mod tests {
         assert_eq!(indexes.query_type_index("app/user").len(), 1);
     }
 
-    #[test]
-    fn test_delegates_reads() {
-        let content_store = Arc::new(MemoryContentStore::new());
-        let base_index = Arc::new(MemoryLocationIndex::new());
-        let indexes = Arc::new(QueryIndexes::new());
-        let indexing =
-            IndexingLocationIndex::new(base_index.clone(), content_store.clone(), indexes.clone());
-
-        let entity = make_entity("app/user", "alice");
-        let hash = content_store.put(entity).unwrap();
-        indexing.set("users/alice", hash);
-
-        assert_eq!(indexing.get("users/alice"), Some(hash));
-        assert!(indexing.has("users/alice"));
-        assert!(!indexing.has("nonexistent"));
-
-        let entries = indexing.list("users/");
-        assert_eq!(entries.len(), 1);
-    }
-
     // -----------------------------------------------------------------------
     // CAS forwarding — the decorator must not synthesize it from get+set
     // -----------------------------------------------------------------------
@@ -504,49 +310,62 @@ mod tests {
         }
     }
 
-    /// ENTITY-CORE-PROTOCOL §3.9 — this decorator MUST forward the CAS trio to
-    /// the backend, never let the trait's non-atomic `get`+`set` default stand in.
+    /// ENTITY-CORE-PROTOCOL §3.9 — the composition that ships MUST reach the
+    /// backend's atomic CAS trio, never the trait's non-atomic `get`+`set`
+    /// default.
     ///
-    /// `IndexingLocationIndex` sits unconditionally between the base index and
-    /// `NotifyingLocationIndex` whenever `query` is enabled (the default), so a
-    /// CAS it does not forward is a CAS the whole peer does not have — the
-    /// backend's atomic implementation becomes unreachable in the one
-    /// composition that ships. Measured on a live peer before this was fixed:
-    /// two concurrent root-tracker updates both "won" a CAS against the same
-    /// expected root and one write was dropped from the tracked trie
-    /// permanently, and §3.9's `expected_hash` on `system/tree:put` ran on the
-    /// same broken path.
+    /// Re-taken for step 5 (d2): the row drove `IndexingLocationIndex`, the
+    /// decorator that sat between the base index and the pipeline and once
+    /// inherited the defaults (measured on a live peer: two concurrent
+    /// root-tracker updates both "won" a CAS against the same expected root,
+    /// one write dropped from the tracked trie permanently). The decorator is
+    /// deleted; the pipeline with the query indexer registered is the
+    /// composition now, so the row drives the pipeline's awaited CAS writes
+    /// over the spy and asserts the base saw the CAS entry points.
     ///
-    /// **Mutation:** delete the three CAS methods from the `impl` above (letting
-    /// the trait defaults apply) and this goes RED — `cas_calls` is 0 and the
-    /// base sees plain `set`s instead. Note the value assertions below stay
-    /// GREEN under that mutation, which is the whole point: single-threaded,
-    /// the broken path returns the right answer.
-    #[test]
-    fn cas_is_forwarded_to_the_backend_not_synthesized_from_get_and_set() {
+    /// Note the value assertions stay GREEN for a path that synthesized CAS
+    /// from `get` + `set`, which is the whole point: single-threaded, the
+    /// broken path returns the right answer. Only the spy's counts see it.
+    #[tokio::test]
+    async fn cas_is_forwarded_to_the_backend_not_synthesized_from_get_and_set() {
         let content_store = Arc::new(MemoryContentStore::new());
         let spy = Arc::new(CasSpy::new());
         let indexes = Arc::new(QueryIndexes::new());
-        let indexing = IndexingLocationIndex::new(
+        let pipeline = Arc::new(NotifyingLocationIndex::new(
             spy.clone() as Arc<dyn LocationIndex>,
+            Arc::new(|_| {}),
+        ));
+        pipeline.register_hook(Arc::new(QueryIndexHook::new(
             content_store.clone(),
             indexes.clone(),
-        );
+            PEER,
+        )));
 
         let h1 = content_store.put(make_entity("app/user", "alice")).unwrap();
         let h2 = content_store.put(make_entity("app/user", "bob")).unwrap();
+        let p = at("p/x");
+        let ctx = ExecutionContext::default;
 
         // create → swap → remove, the full trio.
-        indexing.compare_and_create("p/x", h1).expect("create");
-        indexing.compare_and_swap("p/x", h1, h2).expect("swap");
-        assert_eq!(indexing.get("p/x"), Some(h2));
-        indexing.compare_and_remove("p/x", h2).expect("remove");
-        assert_eq!(indexing.get("p/x"), None);
+        pipeline
+            .compare_and_create_async(&p, h1, ctx())
+            .await
+            .expect("create");
+        pipeline
+            .compare_and_swap_async(&p, h1, h2, ctx())
+            .await
+            .expect("swap");
+        assert_eq!(pipeline.get(&p), Some(h2));
+        pipeline
+            .compare_and_remove_async(&p, h2, ctx())
+            .await
+            .expect("remove");
+        assert_eq!(pipeline.get(&p), None);
 
         assert_eq!(
             spy.cas_calls(),
             3,
-            "the decorator did not forward the CAS trio — the backend's atomic \
+            "the pipeline did not forward the CAS trio — the backend's atomic \
              implementation was never reached, so every CAS in the peer degraded to \
              a non-atomic get+set (§3.9 says a real backend MUST be atomic)"
         );
@@ -750,17 +569,6 @@ mod tests {
     }
 
     impl SyncTreeHook for CascadeWriter {
-        fn on_tree_change(
-            &self,
-            event: &TreeChangeEvent,
-            ctx: &mut ExecutionContext,
-        ) -> Result<(), CascadeHalt> {
-            if event.path == self.trigger {
-                let pipeline = self.pipeline.get().unwrap().upgrade().unwrap();
-                pipeline.set_with_context(&self.cascaded, self.body, ctx.clone());
-            }
-            Ok(())
-        }
         fn on_tree_change_async<'a>(
             &'a self,
             event: &'a TreeChangeEvent,
@@ -792,17 +600,6 @@ mod tests {
     }
 
     impl SyncTreeHook for Querier {
-        fn on_tree_change(
-            &self,
-            event: &TreeChangeEvent,
-            _ctx: &mut ExecutionContext,
-        ) -> Result<(), CascadeHalt> {
-            self.seen.lock().unwrap().push((
-                event.path.clone(),
-                type_paths(&self.indexes, "app/cascaded"),
-            ));
-            Ok(())
-        }
         fn on_tree_change_async<'a>(
             &'a self,
             event: &'a TreeChangeEvent,
@@ -882,9 +679,10 @@ mod tests {
         );
     }
 
-    /// The synchronous form indexes on the synchronous road (until step 5).
+    /// The synchronous write on the pipeline indexes too: it is the awaited
+    /// write polled once (step 5 (d2)), so over a ready store the indexer runs.
     #[test]
-    fn the_synchronous_form_indexes_on_the_synchronous_road() {
+    fn the_synchronous_write_on_the_pipeline_indexes() {
         let store = Arc::new(MemoryContentStore::new());
         let indexes = Arc::new(QueryIndexes::new());
         let pipeline = dispatcher();
@@ -895,9 +693,9 @@ mod tests {
         )));
         let p = at("x");
         let h = store.put(make_entity("app/user", "alice")).unwrap();
-        pipeline.set_with_context(&p, h, ExecutionContext::default());
+        pipeline.set(&p, h);
         assert_eq!(type_paths(&indexes, "app/user"), vec![p.clone()]);
-        pipeline.remove_with_context(&p, ExecutionContext::default());
+        pipeline.remove(&p);
         assert!(type_paths(&indexes, "*").is_empty());
     }
 }

@@ -237,10 +237,6 @@ async fn ensure_closure_does_not_refetch_held_cold_chunks() {
     )
     .await
     .expect("first pass fetches the closure");
-    assert!(
-        cold.cold_misses() == 0,
-        "the first pass never asked get() whether a chunk is held"
-    );
 
     let again = RemoteStoreDispatcher::new(remote.clone());
     ensure_closure(&again, &local, blob_hash, NAMESPACE)
@@ -251,7 +247,6 @@ async fn ensure_closure_does_not_refetch_held_cold_chunks() {
         0,
         "held chunks are not fetched again"
     );
-    assert_eq!(cold.cold_misses(), 0);
 }
 
 #[tokio::test]
@@ -436,8 +431,6 @@ async fn ensure_closure_503_response_redrives_at_next_iteration() {
     assert_eq!(bytes, payload);
 }
 
-// step 5: the fixture asserts the synchronous form step 5 deletes; goes with it.
-#[allow(clippy::disallowed_methods)]
 #[tokio::test]
 async fn reassemble_async_reads_chunks_the_store_keeps_on_disk() {
     let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
@@ -445,10 +438,6 @@ async fn reassemble_async_reads_chunks_the_store_keeps_on_disk() {
     let payload: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
     let blob_hash = build_remote_blob_and_return_hash(&local, &payload);
 
-    assert!(
-        entity_content::reassemble(&local, &blob_hash).is_err(),
-        "fixture: the sync walk cannot see a cold chunk"
-    );
     let bytes = entity_content::reassemble_async(&local, &blob_hash)
         .await
         .expect("the async walk reads it");
@@ -500,20 +489,11 @@ fn blob_with_a_cold_manifest(store: &Arc<dyn ContentStore>) -> (Hash, Vec<u8>) {
 
 /// ⛔ `B-153` M1: `reassemble_async` reads a held manifest that is cold. It read
 /// the manifest with a sync `get` and said `BlobMissing` for a file the store holds.
-// step 5: the fixture asserts the synchronous form step 5 deletes; goes with it.
-#[allow(clippy::disallowed_methods)]
 #[tokio::test]
 async fn reassemble_async_reads_a_manifest_the_store_keeps_on_disk() {
     let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
     let local: Arc<dyn ContentStore> = cold.clone();
     let (blob_hash, payload) = blob_with_a_cold_manifest(&local);
-    assert!(
-        matches!(
-            entity_content::blob_chunk_hashes(&local, &blob_hash),
-            Err(entity_content::VerifyError::BlobMissing(_))
-        ),
-        "fixture: the sync read cannot see a cold manifest"
-    );
     let bytes = entity_content::reassemble_async(&local, &blob_hash)
         .await
         .expect("the async walk reads the manifest with load");
@@ -522,11 +502,6 @@ async fn reassemble_async_reads_a_manifest_the_store_keeps_on_disk() {
         .await
         .unwrap();
     assert_eq!(chunks.len(), 2_100);
-    assert_eq!(
-        cold.cold_misses(),
-        1,
-        "only the fixture's own sync probe missed"
-    );
 }
 
 /// ⛔ `B-153` M1: `ensure_closure` over a closure that is already complete here,
@@ -541,7 +516,6 @@ async fn ensure_closure_over_a_held_cold_manifest_is_complete() {
         .await
         .expect("a held closure is complete, however large its manifest");
     assert_eq!(*nobody.call_count.lock().unwrap(), 0, "nothing was fetched");
-    assert_eq!(cold.cold_misses(), 0, "nothing read the manifest with get");
 }
 
 /// ⛔ `B-153` M1: `ensure_closure` fetching a large file into a store that keeps
@@ -561,5 +535,4 @@ async fn ensure_closure_fetches_a_file_whose_manifest_goes_cold() {
         .await
         .unwrap();
     assert_eq!(bytes, payload);
-    assert_eq!(cold.cold_misses(), 0);
 }

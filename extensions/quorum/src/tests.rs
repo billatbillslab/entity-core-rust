@@ -40,8 +40,28 @@ struct Harness {
     included: HashMap<Hash, Entity>,
 }
 
+/// [`Harness::ctx`] reads through the harness's CURRENT stores (a row may
+/// swap either for a double).
+impl entity_attestation::StoreReads for Harness {
+    fn entity(&self, h: &Hash) -> Option<Entity> {
+        entity_attestation::reads::testing::ready_entity(self.content_store.as_ref(), h)
+    }
+    fn locate(&self, path: &str) -> Option<Hash> {
+        entity_attestation::reads::testing::ready_locate(self.location_index.as_ref(), path)
+    }
+    fn list(&self, prefix: &str) -> Vec<entity_store::LocationEntry> {
+        entity_attestation::reads::testing::ready_list(self.location_index.as_ref(), prefix)
+    }
+}
+
 impl Harness {
     fn new() -> Self {
+        Self::over(Arc::new(MemoryContentStore::new()))
+    }
+
+    /// [`Harness::new`] over `content_store`.
+    fn over(content_store: Arc<dyn ContentStore>) -> Self {
+        let location_index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
         let attestation_index = Arc::new(AttestationIndex::new());
         let resolver_registry = ResolverRegistry::new();
         let signer_set_cache = Arc::new(SignerSetCache::new());
@@ -52,8 +72,8 @@ impl Harness {
             signer_set_cache.clone(),
         );
         Self {
-            content_store: Arc::new(MemoryContentStore::new()),
-            location_index: Arc::new(MemoryLocationIndex::new()),
+            content_store,
+            location_index,
             attestation_index,
             resolver_registry,
             signer_set_cache,
@@ -172,7 +192,7 @@ impl Harness {
     fn ctx(&self) -> QuorumCtx<'_> {
         QuorumCtx {
             attestation_index: &self.attestation_index,
-            content_store: &self.content_store,
+            reads: self,
             location_index: &self.location_index,
             included: &self.included,
             resolver_registry: &self.resolver_registry,
@@ -2149,10 +2169,7 @@ async fn an_unreadable_entitled_signer_identity_is_a_storage_error_not_an_update
 ) {
     use entity_handler::{Handler, HandlerContext};
     let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
-    let mut h = Harness {
-        content_store: cold.clone(),
-        ..Harness::new()
-    };
+    let mut h = Harness::over(cold.clone());
     h.add_peer("f");
     h.add_peer("n");
     let q = h.add_quorum(&["f"], 1, None);
@@ -2436,4 +2453,224 @@ async fn step4_the_keepers_awaited_form_keeps_a_synced_updates_signature() {
             "carried = {carry}: the awaited keeper kept F's signature, so the update took effect"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// PLAN-2026-11-18-a step 5 (d1): the verification stack reads ahead
+// ---------------------------------------------------------------------------
+
+/// The signature entity `name` made over `target` in [`Harness::sign_with`].
+fn signature_entity_hash(h: &Harness, name: &str, target: &Hash) -> Hash {
+    SignatureData {
+        target: *target,
+        signer: h.peer(name),
+        signature: h.keypairs[name].sign(&target.to_bytes()).to_vec(),
+    }
+    .to_entity()
+    .unwrap()
+    .content_hash
+}
+
+/// ⛔ **A quorum entity this peer holds and cannot read is `500
+/// storage_error`, never `404 quorum_not_found`** (step 5 (d1)) — on
+/// `:update`, `:publish` and `:verify`. `is_quorum_id` and `load_quorum` read
+/// it with `get`, so a failed read was *no quorum here*. Control: readable,
+/// the three answer as for a held quorum.
+#[tokio::test]
+async fn an_unreadable_quorum_entity_is_a_storage_error_not_quorum_not_found() {
+    use entity_handler::Handler;
+    let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    let mut h = Harness::over(cold.clone());
+    h.add_peer("f");
+    let q = h.add_quorum(&["f"], 1, None);
+    let handler = handler_for(&h);
+    let at = Some(format!("/test/{}", path_quorum(&q)));
+    let publish = || {
+        vec![
+            (text("quorum_id"), Value::Bytes(q.to_bytes().to_vec())),
+            (
+                text("signers"),
+                Value::Array(vec![Value::Bytes(h.peer("f").to_bytes().to_vec())]),
+            ),
+            (text("threshold"), entity_ecf::integer(1)),
+        ]
+    };
+    let verify = || {
+        vec![
+            (
+                text("entity_hash"),
+                Value::Bytes(Hash::zero().to_bytes().to_vec()),
+            ),
+            (text("quorum_id"), Value::Bytes(q.to_bytes().to_vec())),
+        ]
+    };
+    let r = handler
+        .handle(&quorum_op_ctx("verify", verify(), None))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "control: :verify over a held quorum");
+
+    cold.make_unreadable(q);
+    let want = (500, Some("storage_error".to_string()));
+    let r = handler
+        .handle(&quorum_op_ctx(
+            "update",
+            update_params(&q, &h.peer("f")),
+            at.clone(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(status_code(&r), want, ":update");
+    let r = handler
+        .handle(&quorum_op_ctx("publish", publish(), at))
+        .await
+        .unwrap();
+    assert_eq!(status_code(&r), want, ":publish");
+    let r = handler
+        .handle(&quorum_op_ctx("verify", verify(), None))
+        .await
+        .unwrap();
+    assert_eq!(status_code(&r), want, ":verify");
+}
+
+/// ⛔ **A quorum LISTING that cannot be read is `500 storage_error`, never
+/// `404 quorum_not_found`** (step 5 (d2)). `is_quorum_id` and `load_quorum`
+/// find a quorum by listing the tree; the listing was the synchronous
+/// `LocationIndex::list`, outside the read-ahead, so a medium whose listing
+/// failed answered *not a quorum* — a failed read read as absence. Now the
+/// listing is read ahead through `scan_all`. Over an index whose waiting
+/// reads fail under `system/quorum/` (its synchronous reads still answer):
+/// `:update`, `:publish` and `:verify` refuse `(500, storage_error)`.
+/// Control: the same index readable, `:verify` answers for a held quorum.
+#[tokio::test]
+async fn an_unreadable_quorum_listing_is_a_storage_error_not_quorum_not_found() {
+    use entity_handler::Handler;
+    let unreadable = Arc::new(entity_store::testing::UnreadableUnder::new(
+        "/test/system/quorum/",
+    ));
+    unreadable.set_armed(false);
+    let mut h = Harness::new();
+    h.location_index = unreadable.clone();
+    h.add_peer("f");
+    let q = h.add_quorum(&["f"], 1, None);
+    let handler = handler_for(&h);
+    let at = Some(format!("/test/{}", path_quorum(&q)));
+    let verify = || {
+        vec![
+            (
+                text("entity_hash"),
+                Value::Bytes(Hash::zero().to_bytes().to_vec()),
+            ),
+            (text("quorum_id"), Value::Bytes(q.to_bytes().to_vec())),
+        ]
+    };
+    let r = handler
+        .handle(&quorum_op_ctx("verify", verify(), None))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "control: :verify over a held quorum");
+
+    unreadable.set_armed(true);
+    let want = (500, Some("storage_error".to_string()));
+    let r = handler
+        .handle(&quorum_op_ctx(
+            "update",
+            update_params(&q, &h.peer("f")),
+            at.clone(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(status_code(&r), want, ":update");
+    let publish = vec![
+        (text("quorum_id"), Value::Bytes(q.to_bytes().to_vec())),
+        (
+            text("signers"),
+            Value::Array(vec![Value::Bytes(h.peer("f").to_bytes().to_vec())]),
+        ),
+        (text("threshold"), entity_ecf::integer(1)),
+    ];
+    let r = handler
+        .handle(&quorum_op_ctx("publish", publish, at))
+        .await
+        .unwrap();
+    assert_eq!(status_code(&r), want, ":publish");
+    let r = handler
+        .handle(&quorum_op_ctx("verify", verify(), None))
+        .await
+        .unwrap();
+    assert_eq!(status_code(&r), want, ":verify");
+}
+
+/// ⛔ **A signature on the quorum's chain that cannot be read is `500
+/// storage_error`, never a link that does not count** (step 5 (d1)). U1
+/// moves Q to {n}, signed by f; f's signature is held and unreadable.
+/// `current_signer_set` and the keeper read it with `get`, so U1 silently
+/// stopped being a link: `:publish` was judged against Q's entity set, a
+/// successor publish kept for the wrong set and bound, `:verify` counted for
+/// the wrong set. Each is now the store's answer, and nothing binds.
+#[tokio::test]
+async fn an_unreadable_signature_on_the_chain_is_a_storage_error_not_a_set() {
+    use entity_handler::Handler;
+    let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    let mut h = Harness::over(cold.clone());
+    h.add_peer("f");
+    h.add_peer("n");
+    let q = h.add_quorum(&["f"], 1, None);
+    let u1 = h.add_quorum_update(q, &["n"], 1, None, &["f"]);
+    let handler = handler_for(&h);
+    let at = Some(format!("/test/{}", path_quorum(&q)));
+    cold.make_unreadable(signature_entity_hash(&h, "f", &u1));
+    let want = (500, Some("storage_error".to_string()));
+    let before = h.location_index.list("/").len();
+
+    // It names the set U1 puts in effect, {n}: read as Q's entity set {f},
+    // the initial check refused it `400` instead.
+    let publish = vec![
+        (text("quorum_id"), Value::Bytes(q.to_bytes().to_vec())),
+        (
+            text("signers"),
+            Value::Array(vec![Value::Bytes(h.peer("n").to_bytes().to_vec())]),
+        ),
+        (text("threshold"), entity_ecf::integer(1)),
+    ];
+    let r = handler
+        .handle(&quorum_op_ctx("publish", publish, at.clone()))
+        .await
+        .unwrap();
+    assert_eq!(status_code(&r), want, ":publish's signer set");
+
+    // A successor publish skips the initial check; its keeper selects the
+    // entitled signers from the set in effect, which reads U1's signature.
+    let successor = vec![
+        (text("quorum_id"), Value::Bytes(q.to_bytes().to_vec())),
+        (
+            text("signers"),
+            Value::Array(vec![Value::Bytes(h.peer("n").to_bytes().to_vec())]),
+        ),
+        (
+            text("supersedes"),
+            Value::Bytes(Hash::zero().to_bytes().to_vec()),
+        ),
+        (text("threshold"), entity_ecf::integer(1)),
+    ];
+    let r = handler
+        .handle(&quorum_op_ctx("publish", successor, at))
+        .await
+        .unwrap();
+    assert_eq!(
+        status_code(&r),
+        want,
+        "a successor :publish's entitled signers"
+    );
+
+    let verify = vec![
+        (text("entity_hash"), Value::Bytes(u1.to_bytes().to_vec())),
+        (text("quorum_id"), Value::Bytes(q.to_bytes().to_vec())),
+    ];
+    let r = handler
+        .handle(&quorum_op_ctx("verify", verify, None))
+        .await
+        .unwrap();
+    assert_eq!(status_code(&r), want, ":verify's count");
+    assert_eq!(h.location_index.list("/").len(), before, "nothing bound");
 }

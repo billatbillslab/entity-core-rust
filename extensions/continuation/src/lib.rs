@@ -21,9 +21,8 @@ use web_time::Instant;
 pub mod marker_collect;
 
 pub use marker_collect::{
-    collect_expired_markers, collect_expired_markers_async, retention_from_config,
-    retention_from_config_async, DEFAULT_MARKER_RETENTION_MS, MARKER_RETENTION_CONFIG_PATH,
-    MARKER_RETENTION_FIELD, RETAIN_MARKERS_FOREVER,
+    collect_expired_markers_async, retention_from_config_async, DEFAULT_MARKER_RETENTION_MS,
+    MARKER_RETENTION_CONFIG_PATH, MARKER_RETENTION_FIELD, RETAIN_MARKERS_FOREVER,
 };
 
 // ---------------------------------------------------------------------------
@@ -1088,7 +1087,7 @@ impl ContinuationHandler {
                 // grant (component authority — it cannot 403 under any
                 // chain cap), while the advancing EXECUTE's cap rides
                 // along as `caller_capability`, noted-not-authorizing.
-                // `set_with_context` carries the split on the emit
+                // The context write carries the split on the emit
                 // pathway so attribution-persisting consumers (history's
                 // W6 rule) record it; the binding itself is byte-
                 // identical to a plain `set`.
@@ -1135,7 +1134,7 @@ impl ContinuationHandler {
     /// than losing the work, and **stop** the chain (do not dispatch). The
     /// suspend reason and the global depth ride the entity body for
     /// observability (§8 anchor 1: the suspension is attributable to the global
-    /// depth). The write reuses the same W6 attribution + `set_with_context`
+    /// depth). The write reuses the same W6 attribution + context-carrying
     /// emit path as the lost-error marker; it is best-effort — a failed persist
     /// still stops the runaway (the load-bearing half), it only costs the
     /// resume affordance.
@@ -6112,7 +6111,7 @@ mod tests {
             .unwrap();
         assert_eq!(r.status, STATUS_OK, "the install answers 200");
         let keep = || {
-            entity_handler::keep_with_identity(
+            entity_handler::keep_with_identity_async(
                 &sig,
                 &author_entity,
                 cs.as_ref(),
@@ -6121,7 +6120,7 @@ mod tests {
             )
         };
         assert!(
-            keep().is_ok(),
+            keep().await.is_ok(),
             "the installed continuation retains its capability"
         );
 
@@ -6146,14 +6145,14 @@ mod tests {
         assert_ne!(rebound.content_hash, bound.content_hash);
         li.set(&path, cs.put(rebound).unwrap());
         assert!(
-            keep().is_ok(),
+            keep().await.is_ok(),
             "a rebinding that keeps its chain released it"
         );
 
         // A plain removal of the binding.
         li.remove(&path);
         assert_eq!(
-            keep().unwrap_err(),
+            keep().await.unwrap_err(),
             entity_handler::KeepRefusal::TargetNotHeld,
             "the retention outlived the binding of the authority it serves"
         );
@@ -7252,18 +7251,22 @@ mod tests {
             seen: std::sync::Mutex<Vec<(String, entity_store::ExecutionContext)>>,
         }
         impl entity_store::SyncTreeHook for Capture {
-            fn on_tree_change(
-                &self,
-                event: &entity_store::TreeChangeEvent,
-                _ctx: &mut entity_store::ExecutionContext,
-            ) -> Result<(), entity_store::CascadeHalt> {
-                if let Some(c) = &event.context {
-                    self.seen
-                        .lock()
-                        .unwrap()
-                        .push((event.path.clone(), c.clone()));
-                }
-                Ok(())
+            fn on_tree_change_async<'a>(
+                &'a self,
+                event: &'a entity_store::TreeChangeEvent,
+                _ctx: &'a mut entity_store::ExecutionContext,
+            ) -> entity_store::PipelineFuture<'a, Result<(), entity_store::CascadeHalt>>
+            {
+                let answer: Result<(), entity_store::CascadeHalt> = {
+                    if let Some(c) = &event.context {
+                        self.seen
+                            .lock()
+                            .unwrap()
+                            .push((event.path.clone(), c.clone()));
+                    }
+                    Ok(())
+                };
+                Box::pin(std::future::ready(answer))
             }
             fn name(&self) -> &str {
                 "test/w6-capture"

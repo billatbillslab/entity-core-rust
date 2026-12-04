@@ -15,7 +15,7 @@
 //! losing state only narrows (P-12).
 //!
 //! - **By subject, never by list.** Every mint site of a presentable root calls
-//!   [`record_issuance`]; children (`parent: Some`) are not recorded — their
+//!   [`record_issuance_async`]; children (`parent: Some`) are not recorded — their
 //!   chain's root is. A handler's own grant is never presented at this seat and
 //!   is checked by its own presence rule.
 //! - **A record is not authority.** Root trust needs the record AND a verifying
@@ -39,54 +39,7 @@ use entity_store::{
 /// failing: deliver nothing, answer `500 storage_error` / `507 storage_full`
 /// ([`StoreError::Full`]).
 ///
-/// ⚠ `LocationIndex::set` has no error channel yet (P5), so the bind is read
-/// back: a binding the index dropped is reported as a failure here rather than
-/// as a record nobody holds.
-// step 5 deletes: a synchronous helper kept for other crates' synchronous callers; the awaited sibling is `record_issuance_async`.
-#[allow(clippy::disallowed_methods)]
-pub fn record_issuance(
-    local_peer_id: &str,
-    root: &Entity,
-    content_store: &dyn ContentStore,
-    location_index: &dyn LocationIndex,
-) -> Result<(), StoreError> {
-    let hash = content_store.put(root.clone())?;
-    if hash != root.content_hash {
-        return Err(StoreError::Internal(format!(
-            "issuance record: the store filed the root under {hash}, not {}",
-            root.content_hash
-        )));
-    }
-    let path = issuance_record_path(local_peer_id, &hash);
-    location_index.set(&path, hash);
-    if location_index.get(&path) != Some(hash) {
-        return Err(StoreError::Internal(format!(
-            "issuance record: {path} did not bind"
-        )));
-    }
-    Ok(())
-}
-
-/// Drop `root`'s issuance record — -K §5.1 *"A peer MAY drop a record at any
-/// time"*: the root is then refused here, and **that is not revocation**. Only
-/// a record bound to `root` itself is removed.
-///
-/// ⛔ **Never as part of a revocation** (go's R3): root trust runs before the
-/// revocation step, so a revoked root whose record was dropped answers
-/// `capability_denied` instead of `capability_revoked`. Call it where the
-/// authority is no longer installed (a handler closed, a subscription
-/// dropped), not where it is revoked.
-// step 5 deletes: a synchronous helper kept for other crates' synchronous callers; the awaited sibling is `drop_issuance_record_async`.
-#[allow(clippy::disallowed_methods)]
-pub fn drop_issuance_record(local_peer_id: &str, root: &Hash, location_index: &dyn LocationIndex) {
-    let path = issuance_record_path(local_peer_id, root);
-    if location_index.get(&path) == Some(*root) {
-        location_index.remove(&path);
-    }
-}
-
-/// [`record_issuance`] through the awaited write (PLAN-2026-11-18-a step 4):
-/// the record binds with every Phase-1 consumer awaited, and a binding the
+/// Through the awaited write (PLAN-2026-11-18-a step 4): the record binds with every Phase-1 consumer awaited, and a binding the
 /// pipeline refused is `Err` — no read-back, the refusal is reported.
 ///
 /// ⚠ **A consumer halt is not a failure here**: the record is bound, and a
@@ -111,7 +64,17 @@ pub async fn record_issuance_async(
     refused_as_store_error(&cascade, &path)
 }
 
-/// [`drop_issuance_record`] through the awaited write. `Err` when the record
+/// Drop `root`'s issuance record — -K §5.1 *"A peer MAY drop a record at any
+/// time"*: the root is then refused here, and **that is not revocation**. Only
+/// a record bound to `root` itself is removed.
+///
+/// ⛔ **Never as part of a revocation** (go's R3): root trust runs before the
+/// revocation step, so a revoked root whose record was dropped answers
+/// `capability_denied` instead of `capability_revoked`. Call it where the
+/// authority is no longer installed (a handler closed, a subscription
+/// dropped), not where it is revoked.
+///
+/// Through the awaited write. `Err` when the record
 /// could not be read or the removal was refused: the caller then knows the
 /// record may still be held.
 pub async fn drop_issuance_record_async(
@@ -133,17 +96,31 @@ pub async fn drop_issuance_record_async(
     }
 }
 
-/// [`holds_issuance_record`] through a read that waits and fails: `Err` is
-/// *could not say*, never *not held*.
+/// Does this peer hold its issuance record of `root`? -K §5.5's
+/// `holds_issuance_record`: bound, and bound to `root` itself, through a read
+/// that waits and fails: `Err` is *could not say*, never *not held*.
 pub async fn holds_issuance_record_async(
     local_peer_id: &str,
     root: &Hash,
     location_index: &dyn LocationIndex,
 ) -> Result<bool, StoreError> {
-    Ok(location_index
+    let bound = location_index
         .lookup(&issuance_record_path(local_peer_id, root))
-        .await?
-        == Some(*root))
+        .await?;
+    Ok(holds_issuance_record_via(local_peer_id, root, |_| bound))
+}
+
+/// -K §5.5's `holds_issuance_record` over a binding read by the caller's own
+/// means — `locate` is asked for the record's path — ⭐ **the one statement of
+/// the predicate** (bound, and bound to `root` itself), for a synchronous
+/// computation that reads bindings through `entity_store::ReadAhead::locate`
+/// (the dispatch verify's root trust), and for both forms here.
+pub fn holds_issuance_record_via(
+    local_peer_id: &str,
+    root: &Hash,
+    locate: impl FnOnce(&str) -> Option<Hash>,
+) -> bool {
+    locate(&issuance_record_path(local_peer_id, root)) == Some(*root)
 }
 
 /// A pipeline write that did not land, as the store error its caller answers
@@ -202,16 +179,4 @@ pub fn store_refusal(e: &StoreError) -> (u32, &'static str) {
 pub fn store_refusal_result(e: &StoreError, what: &str) -> crate::HandlerResult {
     let (status, code) = store_refusal(e);
     crate::HandlerResult::error(status, crate::error_entity(code, &format!("{what}: {e}")))
-}
-
-/// Does this peer hold its issuance record of `root`? -K §5.5's
-/// `holds_issuance_record`: bound, and bound to `root` itself.
-// step 5 deletes: a synchronous helper kept for other crates' synchronous callers; the awaited sibling is `holds_issuance_record_async`.
-#[allow(clippy::disallowed_methods)]
-pub fn holds_issuance_record(
-    local_peer_id: &str,
-    root: &Hash,
-    location_index: &dyn LocationIndex,
-) -> bool {
-    location_index.get(&issuance_record_path(local_peer_id, root)) == Some(*root)
 }

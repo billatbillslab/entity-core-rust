@@ -22,17 +22,16 @@ use std::sync::Arc;
 
 use entity_attestation::{
     find_attestations_targeting, is_attestation_live, verify_attestation_signature_as_of,
-    AttestationCtx, AttestationData, AttestationIndex,
+    AttestationCtx, AttestationData, AttestationIndex, StoreReads,
 };
 use entity_capability::GrantEntry;
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::{ContentStore, LocationIndex, StoreError};
 
 use crate::data::{
     RoleData, RoleInitialGrantPolicyData, MODE_ANONYMOUS_ALLOW, MODE_ANONYMOUS_DENY,
     MODE_RECOGNIZE_ON_ATTESTATION,
 };
-use crate::helpers::is_excluded;
 use crate::paths::{path_role_definition, peer_segment_from_hash, PATH_INITIAL_GRANT_POLICY};
 
 /// Spec-pinned identity-cert kind/function strings (EXTENSION-IDENTITY
@@ -60,21 +59,12 @@ fn read_function(att: &AttestationData) -> Option<&str> {
 
 /// Read `peer-config.trusts_quorum` from the local tree. Returns `None`
 /// when peer-config is unbound or decode fails — recognition is
-/// impossible in that case.
-// step 5 (a sync walk callback, which cannot wait): read inside the connect handler's GrantResolver, a synchronous
-// `Fn` callback (`Peer::set_grant_resolver`) that cannot wait. A read that
-// fails answers as absent here, which fails closed: no policy is
-// `anonymous-deny`, no role definition issues no grants, no trusted quorum
-// recognizes nobody (`identity_required` then decides as for a stranger).
-#[allow(clippy::disallowed_methods)]
-fn read_trusted_quorum(
-    content_store: &Arc<dyn ContentStore>,
-    location_index: &Arc<dyn LocationIndex>,
-    local_peer_id: &str,
-) -> Option<Hash> {
+/// impossible in that case. Read through `reads` (see
+/// [`resolve_grants_over`]).
+fn read_trusted_quorum(reads: &dyn StoreReads, local_peer_id: &str) -> Option<Hash> {
     let path = format!("/{}/system/identity/peer-config", local_peer_id);
-    let pc_hash = location_index.get(&path)?;
-    let pc_entity = content_store.get(&pc_hash)?;
+    let pc_hash = reads.locate(&path)?;
+    let pc_entity = reads.entity(&pc_hash)?;
     let value: ciborium::Value = ciborium::from_reader(pc_entity.data.as_slice()).ok()?;
     let map = value.as_map()?;
     let bytes = map.iter().find_map(|(k, v)| {
@@ -88,23 +78,14 @@ fn read_trusted_quorum(
 }
 
 /// Read the policy entity. Defaults to `anonymous-deny` when absent or
-/// when decode fails (HANDOFF §3 / §6 fall-closed default).
-// step 5 (a sync walk callback, which cannot wait): read inside the connect handler's GrantResolver, a synchronous
-// `Fn` callback (`Peer::set_grant_resolver`) that cannot wait. A read that
-// fails answers as absent here, which fails closed: no policy is
-// `anonymous-deny`, no role definition issues no grants, no trusted quorum
-// recognizes nobody (`identity_required` then decides as for a stranger).
-#[allow(clippy::disallowed_methods)]
-fn read_policy(
-    content_store: &Arc<dyn ContentStore>,
-    location_index: &Arc<dyn LocationIndex>,
-    local_peer_id: &str,
-) -> RoleInitialGrantPolicyData {
+/// when decode fails (HANDOFF §3 / §6 fall-closed default). Read through
+/// `reads`.
+fn read_policy(reads: &dyn StoreReads, local_peer_id: &str) -> RoleInitialGrantPolicyData {
     let path = format!("/{}/{}", local_peer_id, PATH_INITIAL_GRANT_POLICY);
-    let Some(hash) = location_index.get(&path) else {
+    let Some(hash) = reads.locate(&path) else {
         return RoleInitialGrantPolicyData::default();
     };
-    let Some(entity) = content_store.get(&hash) else {
+    let Some(entity) = reads.entity(&hash) else {
         return RoleInitialGrantPolicyData::default();
     };
     RoleInitialGrantPolicyData::from_entity(&entity).unwrap_or_default()
@@ -112,16 +93,10 @@ fn read_policy(
 
 /// Read a role definition's grant list. Returns `None` when the
 /// role-definition entity is unbound or unparseable (fail-closed —
-/// don't issue a phantom cap with empty grants per HANDOFF §6).
-// step 5 (a sync walk callback, which cannot wait): read inside the connect handler's GrantResolver, a synchronous
-// `Fn` callback (`Peer::set_grant_resolver`) that cannot wait. A read that
-// fails answers as absent here, which fails closed: no policy is
-// `anonymous-deny`, no role definition issues no grants, no trusted quorum
-// recognizes nobody (`identity_required` then decides as for a stranger).
-#[allow(clippy::disallowed_methods)]
+/// don't issue a phantom cap with empty grants per HANDOFF §6). Read
+/// through `reads`.
 fn read_role_def_grants(
-    content_store: &Arc<dyn ContentStore>,
-    location_index: &Arc<dyn LocationIndex>,
+    reads: &dyn StoreReads,
     local_peer_id: &str,
     context: &str,
     role_name: &str,
@@ -131,8 +106,8 @@ fn read_role_def_grants(
         local_peer_id,
         path_role_definition(context, role_name)
     );
-    let hash = location_index.get(&path)?;
-    let entity = content_store.get(&hash)?;
+    let hash = reads.locate(&path)?;
+    let entity = reads.entity(&hash)?;
     let role = RoleData::from_entity(&entity).ok()?;
     Some(role.grants)
 }
@@ -153,7 +128,7 @@ fn read_role_def_grants(
 /// hash. The walk is "find certs targeting this peer-hash" recursively.
 pub fn recognize_identity_cert(
     attestation_index: &AttestationIndex,
-    content_store: &Arc<dyn ContentStore>,
+    reads: &dyn StoreReads,
     location_index: &Arc<dyn LocationIndex>,
     connecting_peer_hash: &Hash,
     trusted_quorum: &Hash,
@@ -163,7 +138,7 @@ pub fn recognize_identity_cert(
     let included: HashMap<Hash, entity_entity::Entity> = HashMap::new();
     let ctx = AttestationCtx {
         index: attestation_index,
-        content_store,
+        reads,
         location_index,
         included: &included,
     };
@@ -241,58 +216,57 @@ pub struct PolicyResolverDeps {
     pub local_peer_id: String,
 }
 
-/// Build the resolver function for `Peer::set_grant_resolver`. The
-/// closure captures `deps` and dispatches per HANDOFF §6.
-///
-/// Contract: returns `Some(grants)` when the resolver decides to issue
-/// connection grants, `None` to fall through to the connect handler's
-/// static fallback.
-#[allow(clippy::type_complexity)]
-pub fn build_policy_resolver(
-    deps: PolicyResolverDeps,
-) -> Arc<dyn Fn(&entity_crypto::PeerId, &Hash) -> Option<Vec<GrantEntry>> + Send + Sync> {
-    build_policy_resolver_with(deps, None)
-}
-
 /// ⛔ **ROLE §4.7 recognition IS IDENTITY's `identity_verify_cert`** (IDENTITY
-/// repair set §7.14 item 5, §7.15 rule 3): `(connecting peer, trusts_quorum)
-/// → recognized`. ROLE may not depend on IDENTITY, so a peer that hosts
-/// IDENTITY hands its verifier in here (`IdentityHandler::recognizes_agent`).
-pub type AgentRecognizer = Arc<dyn Fn(&Hash, &Hash) -> bool + Send + Sync>;
+/// repair set §7.14 item 5, §7.15 rule 3): `(reads, connecting peer,
+/// trusts_quorum) → recognized`, over the reads the caller made ahead. ROLE
+/// may not depend on IDENTITY, so a peer that hosts IDENTITY hands its
+/// verifier in here (`IdentityHandler::recognizes_agent_over`), and
+/// [`resolve_grants_awaited`] reads recognition ahead with the policy it
+/// decides under. With `None`, [`recognize_identity_cert`] stands in, for a
+/// peer that hosts ROLE without IDENTITY.
+pub type ReadingRecognizer = Arc<dyn Fn(&dyn StoreReads, &Hash, &Hash) -> bool + Send + Sync>;
 
-/// [`build_policy_resolver`], recognizing through `recognizer` — IDENTITY's
-/// verifier where the peer hosts it. With `None`, [`recognize_identity_cert`]
-/// stands in, for a peer that hosts ROLE without IDENTITY.
-#[allow(clippy::type_complexity)]
-pub fn build_policy_resolver_with(
-    deps: PolicyResolverDeps,
-    recognizer: Option<AgentRecognizer>,
-) -> Arc<dyn Fn(&entity_crypto::PeerId, &Hash) -> Option<Vec<GrantEntry>> + Send + Sync> {
-    Arc::new(move |_peer_id, identity_hash| {
-        resolve_grants_with(&deps, identity_hash, recognizer.as_ref())
-    })
-}
-
-/// Pure dispatch entry point — separated for unit testing without
-/// constructing a `PeerId`.
-pub fn resolve_grants(
+/// ⭐ **§4.7's resolution through reads that wait and fail**
+/// (`entity_store::read_ahead`): the policy, the trusted quorum, the role
+/// definition and recognition, read ahead together. `Ok(Some(grants))` when
+/// the policy issues connection grants, `Ok(None)` to fall through to the
+/// connect handler's static fallback. ⛔ **A read that failed is `Err`** —
+/// the connect handler's to refuse, never the static fallback (another key's
+/// grants) or *not recognized*.
+pub async fn resolve_grants_awaited(
     deps: &PolicyResolverDeps,
     connecting_peer_hash: &Hash,
-) -> Option<Vec<GrantEntry>> {
-    resolve_grants_with(deps, connecting_peer_hash, None)
+    recognizer: Option<&ReadingRecognizer>,
+) -> Result<Option<Vec<GrantEntry>>, StoreError> {
+    entity_store::read_ahead(
+        deps.content_store.as_ref(),
+        deps.location_index.as_ref(),
+        &HashMap::new(),
+        |ra| {
+            let recognize = recognizer.map(|r| move |p: &Hash, q: &Hash| r(ra, p, q));
+            resolve_grants_over(
+                deps,
+                ra,
+                connecting_peer_hash,
+                recognize.as_ref().map(|r| r as &Recognize<'_>),
+            )
+        },
+    )
+    .await
 }
 
-/// [`resolve_grants`], recognizing through `recognizer` when given.
-pub fn resolve_grants_with(
+/// `(connecting peer, trusts_quorum) → recognized`, as one resolution asks it.
+type Recognize<'a> = dyn Fn(&Hash, &Hash) -> bool + 'a;
+
+/// ⛔ **ROLE §4.7's resolution, once, over `reads`**. Free of side effects (it
+/// runs once per read-ahead pass).
+fn resolve_grants_over(
     deps: &PolicyResolverDeps,
+    reads: &dyn StoreReads,
     connecting_peer_hash: &Hash,
-    recognizer: Option<&AgentRecognizer>,
+    recognizer: Option<&Recognize<'_>>,
 ) -> Option<Vec<GrantEntry>> {
-    let policy = read_policy(
-        &deps.content_store,
-        &deps.location_index,
-        &deps.local_peer_id,
-    );
+    let policy = read_policy(reads, &deps.local_peer_id);
 
     // Layer-2 exclusion fires before mode dispatch (§6.1). When a
     // default_context is configured AND the connecting peer is excluded
@@ -300,7 +274,8 @@ pub fn resolve_grants_with(
     if let Some(ctx) = policy.default_context.as_deref() {
         let qualified_prefix = format!("/{}/", deps.local_peer_id);
         let peer_seg = peer_segment_from_hash(connecting_peer_hash);
-        if is_excluded(&deps.location_index, &qualified_prefix, ctx, &peer_seg) {
+        let exclusion = crate::helpers::exclusion_path(&qualified_prefix, ctx, &peer_seg);
+        if reads.locate(&exclusion).is_some() {
             tracing::debug!(
                 context = ctx,
                 peer_seg = %peer_seg,
@@ -323,13 +298,7 @@ pub fn resolve_grants_with(
                 "default_role",
                 MODE_ANONYMOUS_ALLOW,
             )?;
-            read_role_def_grants(
-                &deps.content_store,
-                &deps.location_index,
-                &deps.local_peer_id,
-                ctx,
-                role,
-            )
+            read_role_def_grants(reads, &deps.local_peer_id, ctx, role)
         }
         MODE_RECOGNIZE_ON_ATTESTATION => {
             let ctx = require_policy_field(
@@ -345,16 +314,12 @@ pub fn resolve_grants_with(
             // Recognition requires a configured trusted_quorum. If
             // peer-config is unbound, recognition is impossible —
             // fall back per identity_required.
-            let recognized = match read_trusted_quorum(
-                &deps.content_store,
-                &deps.location_index,
-                &deps.local_peer_id,
-            ) {
+            let recognized = match read_trusted_quorum(reads, &deps.local_peer_id) {
                 Some(trusted_quorum) => match recognizer {
                     Some(r) => r(connecting_peer_hash, &trusted_quorum),
                     None => recognize_identity_cert(
                         &deps.attestation_index,
-                        &deps.content_store,
+                        reads,
                         &deps.location_index,
                         connecting_peer_hash,
                         &trusted_quorum,
@@ -365,24 +330,12 @@ pub fn resolve_grants_with(
                 None => false,
             };
             if recognized {
-                return read_role_def_grants(
-                    &deps.content_store,
-                    &deps.location_index,
-                    &deps.local_peer_id,
-                    ctx,
-                    role,
-                );
+                return read_role_def_grants(reads, &deps.local_peer_id, ctx, role);
             }
             if policy.identity_required {
                 None
             } else {
-                read_role_def_grants(
-                    &deps.content_store,
-                    &deps.location_index,
-                    &deps.local_peer_id,
-                    ctx,
-                    role,
-                )
+                read_role_def_grants(reads, &deps.local_peer_id, ctx, role)
             }
         }
         // Unknown mode → fail closed (HANDOFF §6).

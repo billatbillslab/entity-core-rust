@@ -40,12 +40,17 @@ impl IdentityAttestationStore {
     }
 }
 
-impl AttestationStore for IdentityAttestationStore {
-    fn lookup(&self, peer_identity_hash: &Hash) -> AttestationStatus {
+impl IdentityAttestationStore {
+    /// The lookup over `reads` — one statement for both forms.
+    fn lookup_over(
+        &self,
+        reads: &dyn entity_attestation::StoreReads,
+        peer_identity_hash: &Hash,
+    ) -> AttestationStatus {
         let included = std::collections::HashMap::new();
         let ctx = AttestationCtx {
             index: &self.attestation_index,
-            content_store: &self.content_store,
+            reads,
             location_index: &self.location_index,
             included: &included,
         };
@@ -69,5 +74,33 @@ impl AttestationStore for IdentityAttestationStore {
             }
         }
         AttestationStatus::NotAttested
+    }
+
+    /// The lookup through reads that wait and fail
+    /// (`entity_store::read_ahead`): ⛔ a read that failed is `Err`, never
+    /// `NotAttested`. The form a caller that can wait uses.
+    pub async fn lookup_awaited(
+        &self,
+        peer_identity_hash: &Hash,
+    ) -> Result<AttestationStatus, entity_store::StoreError> {
+        entity_store::read_ahead(
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+            &std::collections::HashMap::new(),
+            |ra| self.lookup_over(ra, peer_identity_hash),
+        )
+        .await
+    }
+}
+
+/// `AttestationStore::lookup` is [`IdentityAttestationStore::lookup_awaited`]
+/// (step 5 (d2) deleted the synchronous form, which read a failed read as
+/// `NotAttested`).
+impl AttestationStore for IdentityAttestationStore {
+    fn lookup<'a>(
+        &'a self,
+        peer_identity_hash: &'a Hash,
+    ) -> entity_store::PipelineFuture<'a, Result<AttestationStatus, entity_store::StoreError>> {
+        Box::pin(self.lookup_awaited(peer_identity_hash))
     }
 }

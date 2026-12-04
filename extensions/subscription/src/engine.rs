@@ -1,6 +1,6 @@
 //! Subscription engine — processes tree change events and delivers notifications.
 //!
-//! Architecture: The sync `on_tree_change()` hook (position 8) performs all
+//! Architecture: The Phase-1 hook (`on_tree_change_async`, position 8) performs all
 //! matching, limit checking, token validation, and notification entity
 //! construction synchronously.  Pre-built `DeliveryWork` items are sharded
 //! by `subscription_id` across `DELIVERY_SHARD_COUNT` mpsc channels.  The
@@ -187,7 +187,7 @@ pub const DELIVERY_SHARD_COUNT: usize = 4;
 /// The subscription engine that processes events and delivers notifications.
 ///
 /// Matching and notification construction happen synchronously in
-/// `on_tree_change()` (SyncTreeHook position 8).  Delivery happens
+/// `on_tree_change_async()` (SyncTreeHook position 8).  Delivery happens
 /// asynchronously in `start()` via a pool of `DELIVERY_SHARD_COUNT`
 /// workers, each draining an independent mpsc receiver. Work items are
 /// routed to a shard by `hash(subscription_id) % DELIVERY_SHARD_COUNT`,
@@ -221,7 +221,7 @@ pub struct Engine {
     /// bound-authority generation at the subscription's path
     /// ([`delivery_authority`]), and the retention ends when that authority
     /// is no longer bound there (DRAFT 9 item 6) — `unsubscribe`,
-    /// [`Engine::terminate_subscription`], a plain `tree:put` removal, or a
+    /// [`Engine::terminate_subscription_async`], a plain `tree:put` removal, or a
     /// renewal that replaces the token.
     retentions: Arc<entity_store::Retentions>,
 }
@@ -366,32 +366,8 @@ impl Engine {
     /// path_index entry is append-only, so subsequent rebuilds would
     /// duplicate. This method is intended to be called once per build,
     /// before any runtime `register()` calls.
-    // step 5 deletes: called once from the synchronous peer builder
-    // (`core/peer` `PeerBuilder::build`). ⚠ FAILS OPEN: a subscription whose
-    // body fails to read is skipped here (logged), so its notifications drop.
-    // [`Self::load_async`] refuses instead; the builder moves to it.
-    #[allow(clippy::disallowed_methods)]
-    pub fn load(&self) {
-        let prefix = self.subscription_prefix();
-        let mut loaded = 0usize;
-        for entry in self.location_index.list(&prefix) {
-            let Some(entity) = self.content_store.get(&entry.hash) else {
-                tracing::error!(
-                    path = %entry.path,
-                    "subscription engine: a bound subscription could not be read; skipped"
-                );
-                continue;
-            };
-            loaded += self.register_stored(&entity);
-        }
-        tracing::debug!(
-            local_peer_id = %self.local_peer_id,
-            loaded,
-            "subscription engine routing index rebuilt from tree"
-        );
-    }
-
-    /// [`Self::load`] through the reads that wait and fail: the routing index
+    ///
+    /// Through the reads that wait and fail: the routing index
     /// rebuilt from the bound subscriptions, and how many it registered.
     ///
     /// ⛔ **A subscription this peer could not READ refuses the load (`Err`),
@@ -424,33 +400,6 @@ impl Engine {
             "subscription engine routing index rebuilt from tree"
         );
         Ok(loaded)
-    }
-
-    /// [`Self::load_async`] for a synchronous boot (`PeerBuilder::build`): the
-    /// same rule, read synchronously. A bound subscription the store HOLDS and
-    /// cannot read refuses the load and registers nothing; one it does not
-    /// hold is skipped. ⚠ "Held and unreadable" is `has` true and `get` none,
-    /// which is exact for a body kept in memory — a subscription is small —
-    /// and is the attestation index's `try_load` rule. Step 5 deletes it with
-    /// the synchronous read, when the boot can wait.
-    // step 5 deletes: the synchronous boot's form.
-    #[allow(clippy::disallowed_methods)]
-    pub fn try_load(&self) -> Result<usize, entity_store::StoreError> {
-        let prefix = self.subscription_prefix();
-        let mut stored = Vec::new();
-        for entry in self.location_index.list(&prefix) {
-            match self.content_store.get(&entry.hash) {
-                Some(entity) => stored.push(entity),
-                None if self.content_store.has(&entry.hash) => {
-                    return Err(entity_store::StoreError::Internal(format!(
-                        "the subscription at {} is held and could not be read",
-                        entry.path
-                    )))
-                }
-                None => {}
-            }
-        }
-        Ok(stored.iter().map(|e| self.register_stored(e)).sum())
     }
 
     fn subscription_prefix(&self) -> String {
@@ -526,7 +475,7 @@ impl Engine {
     ///
     /// Takes the internal per-shard mpsc receivers (can only be called once)
     /// and spawns `DELIVERY_SHARD_COUNT` worker tasks, one per shard. Each
-    /// worker consumes `DeliveryWork` produced by `on_tree_change()` for the
+    /// worker consumes `DeliveryWork` produced by `on_tree_change_async()` for the
     /// subscriptions hashing to its shard, and performs network delivery via
     /// the configured `DeliverFn`. Cross-shard deliveries run concurrently;
     /// within-shard deliveries are FIFO (v3.15 §5.2 within-sub ordering).
@@ -597,65 +546,6 @@ impl Engine {
 const CASCADE_DEPTH_SUBSCRIPTION_SUPPRESS: u32 = 8;
 
 impl SyncTreeHook for Engine {
-    // step 5 deletes: the synchronous form, for the synchronous write road.
-    // ⚠ Its reads cannot fail: a deliver_token that fails to read is the
-    // §4.7 capability rejection there (a lost marker, the subscription
-    // ended); the awaited form halts instead.
-    #[allow(clippy::disallowed_methods)]
-    fn on_tree_change(
-        &self,
-        event: &TreeChangeEvent,
-        ctx: &mut ExecutionContext,
-    ) -> Result<(), entity_store::CascadeHalt> {
-        let Some((event_name, matched)) = self.matched(event, ctx) else {
-            return Ok(());
-        };
-        let attribution = sync_attribution(ctx);
-        let mut to_terminate = Vec::new();
-        for m in matched {
-            let outcome = match m {
-                Matched::Marker(marker) => Outcome::Marker(marker),
-                Matched::Deliver(sub) => {
-                    let token = self.content_store.get(&sub.deliver_token);
-                    let payload = payload_hash(&sub, event).and_then(|h| {
-                        let found = self.content_store.get(&h);
-                        if found.is_none() {
-                            payload_miss(&sub, event, &h, None);
-                        }
-                        found.map(|e| (h, e))
-                    });
-                    self.decide(event, event_name, ctx, sub, token, payload)
-                }
-            };
-            match outcome {
-                Outcome::Marker(marker) => {
-                    crate::chain_error::write_lost_error_marker(
-                        &self.content_store,
-                        &self.location_index,
-                        &self.local_peer_id,
-                        ctx.chain_id.as_deref().unwrap_or(""),
-                        &marker.subscription_id,
-                        &marker.deliver_uri,
-                        marker.reason,
-                        marker.status,
-                        crate::chain_error::capture_failure_timestamp_ms(),
-                        &attribution,
-                    );
-                    if marker.terminate {
-                        to_terminate.push(marker.subscription_id);
-                    }
-                }
-                Outcome::Queue(queued) => self.queue(*queued),
-                Outcome::Skip => {}
-            }
-        }
-        // Terminate subscriptions outside the matching loop (avoids lock contention).
-        for id in to_terminate {
-            self.terminate_subscription(&id);
-        }
-        Ok(())
-    }
-
     /// ⛔ **A deliver_token this peer could not READ halts the notifier `500
     /// storage_error`; it is never the §4.7 capability rejection.** Read as
     /// missing, the token's failed read bound a `capability_denied` marker
@@ -847,7 +737,7 @@ enum Matched {
     Deliver(SubscriptionData),
 }
 
-/// [`Matched`] with its reads taken (the awaited form reads all first).
+/// With its reads taken (the awaited form reads all first).
 #[allow(clippy::large_enum_variant)]
 enum Read {
     Marker(LostMarker),
@@ -1208,19 +1098,7 @@ impl Engine {
         results
     }
 
-    // step 5 deletes: the synchronous unbind, for the notifier's synchronous
-    // form (the synchronous write road).
-    #[allow(clippy::disallowed_methods)]
-    fn terminate_subscription(&self, id: &str) {
-        self.remove(id);
-        let path = self.subscription_path(id);
-        self.location_index.remove(&path);
-        // An end §3 gives the subscription: its authority ends, and so does
-        // the retention of its chain (companion item 20), after the unbinding.
-        self.retentions.release_bound_at(&path);
-    }
-
-    /// [`Self::terminate_subscription`] through the awaited unbind. ⛔ An
+    /// Through the awaited unbind. ⛔ An
     /// unbind refused before it unbound is `Err`, and the retention of the
     /// subscription's chain is NOT released: it is still bound.
     async fn terminate_subscription_async(&self, id: &str) -> Result<(), entity_store::StoreError> {

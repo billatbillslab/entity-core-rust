@@ -39,7 +39,7 @@ use crate::data::{
     decode_grant_array_value, decode_map, field_hash, field_text, field_u64_opt, get_field,
     hex_segment, RoleAssignmentData, RoleData, RoleDerivedTokenLinkData, RoleExclusionData,
 };
-use crate::helpers::{resolve_grant_templates, Road};
+use crate::helpers::resolve_grant_templates;
 use crate::paths::{
     hash_from_peer_segment, parse_assignment_path, parse_exclusion_path,
     parse_role_definition_path, path_role_assignment, path_role_definition, path_role_derived_link,
@@ -663,7 +663,6 @@ impl RoleHandler {
         revoked_by: Option<Hash>,
     ) -> Result<(), StoreError> {
         crate::helpers::write_marker_on(
-            Road::Awaited,
             self.content_store.as_ref(),
             self.pipeline.as_ref(),
             &self.local_peer_id,
@@ -2015,7 +2014,6 @@ impl RoleHandler {
         peer_id: &str,
     ) -> Result<Vec<Hash>, crate::helpers::SweepFailure> {
         crate::helpers::sweep_role_derived_tokens_on(
-            Road::Awaited,
             self.content_store.as_ref(),
             &self.location_index,
             &self.pipeline,

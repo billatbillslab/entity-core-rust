@@ -172,28 +172,38 @@ fn in_production_only_the_dispatcher_and_unhooked_implement_the_pipeline() {
     );
 }
 
-/// ⚠ **Step 4's transitional exception, closed** (PLAN-2026-11-18-a; step 5
-/// deletes it with the synchronous write). These handlers write the
-/// synchronous road through an `Unhooked` over **their own index**, and default
-/// their pipeline to one until the peer wires its own (`with_pipeline`). On a
-/// peer that index IS the dispatcher, so an `Unhooked` over it runs the
-/// synchronous consumers, exactly as the plain `set` it replaced did — the
+/// ⚠ **The handlers that default their pipeline to an `Unhooked` over THEIR
+/// OWN INDEX** until the peer wires its own (`with_pipeline`). On a peer that
+/// index IS the dispatcher, so an `Unhooked` over it runs the consumers (its
+/// synchronous `set` is the awaited write polled once, step 5 (d2)) — the
 /// hazard this gate exists for (a bare index, every consumer skipped) is not
-/// what they build. The cost is quieter: an unwired construction takes the
-/// synchronous road. `PeerBuilder::build` wires every one.
+/// what they build. The cost is quieter: an unwired construction's halts are
+/// not reported. `PeerBuilder::build` wires every one.
+///
+/// Step 5 (d2) moved the list, and a deletion is the reason each time: the
+/// synchronous roads' `Unhooked` (`identity/road.rs`, `role/helpers.rs`'s
+/// `pipeline_on`) went with `Road::Sync`; the handlers whose unwired arm bound
+/// through the synchronous index (`bind_unwired`, deleted) default to an
+/// `Unhooked` over their own index instead (compute, discovery, history,
+/// inbox, local-files, relay).
 const OWN_INDEX_ROAD: &[&str] = &[
     "extensions/attestation/src/handler.rs",
     "extensions/capability/src/lib.rs",
+    "extensions/compute/src/lib.rs",
+    "extensions/discovery/src/handler.rs",
+    "extensions/handler-ops/src/lib.rs",
+    "extensions/history/src/lib.rs",
     "extensions/identity/src/handler.rs",
-    "extensions/identity/src/road.rs",
+    "extensions/inbox/src/lib.rs",
+    "extensions/local-files/src/handler.rs",
     "extensions/quorum/src/handler.rs",
     "extensions/registry/src/local_name.rs",
     "extensions/registry/src/log.rs",
     "extensions/registry/src/peer_issued.rs",
     "extensions/registry/src/registration.rs",
     "extensions/registry/src/resolver.rs",
+    "extensions/relay/src/handler.rs",
     "extensions/role/src/handler.rs",
-    "extensions/role/src/helpers.rs",
     "extensions/role/src/hook.rs",
 ];
 

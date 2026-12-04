@@ -668,27 +668,13 @@ impl ContentStore for OpfsContentStore {
         Ok(hash)
     }
 
-    /// A small body from memory; a large one read from the journal, synchronously
-    /// (OPFS reads are synchronous in a worker, so there is no cold miss here),
-    /// and re-hashed. A large body that cannot be produced is `None` here and
-    /// `Err` from [`load`](ContentStore::load).
-    // step 5 deletes: this store's own synchronous `get`; its in-memory tier
-    // is a `MemoryContentStore`, whose `get` is a map read.
-    #[allow(clippy::disallowed_methods)]
-    fn get(&self, hash: &Hash) -> Option<Entity> {
-        if let Some(e) = self.small.get(hash) {
-            return Some(e);
-        }
-        self.read_large(hash).ok().flatten()
-    }
-
-    /// ⛔ `Err` is held-and-unreadable, never absence (W-B6): the default
-    /// (`Ok(get)`) answered a failed read as *not held*.
-    // step 5: the in-memory tier is a `MemoryContentStore`, whose `get` is a
-    // map read that neither waits nor fails; a body off memory is read below.
-    #[allow(clippy::disallowed_methods)]
+    /// A small body from memory; a large one read from the journal,
+    /// synchronously (OPFS reads are synchronous in a worker), and re-hashed.
+    /// ⛔ `Err` is held-and-unreadable, never absence (W-B6).
+    // The in-memory tier is a `MemoryContentStore`, whose `get_now` is a map
+    // read that neither waits nor fails; a body off memory is read below.
     fn load<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a> {
-        let result = match self.small.get(hash) {
+        let result = match self.small.get_now(hash) {
             Some(e) => Ok(Some(e)),
             None => self.read_large(hash),
         };

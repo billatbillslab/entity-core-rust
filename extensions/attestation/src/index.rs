@@ -18,7 +18,7 @@
 //! wiring; not implemented in Phase 2).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, RwLock};
+use std::sync::RwLock;
 
 use entity_entity::Entity;
 use entity_hash::Hash;
@@ -199,48 +199,6 @@ impl AttestationIndex {
         self.len() == 0
     }
 
-    /// Rebuild the index from durable tree state. Walks the
-    /// `/{local_peer_id}/system/attestation/` prefix via the
-    /// backend-agnostic `LocationIndex::list` API, decodes each entity,
-    /// and inserts it into the in-memory index.
-    ///
-    /// Satisfies the EXTENSION-ATTESTATION §5.7 invariant that "index
-    /// lookups are consistent with current tree state across process
-    /// restarts." Peer-builder calls this once during construction
-    /// before serving traffic, so that handlers reading the index see
-    /// the same answers a continuously-running peer would.
-    ///
-    /// Idempotent: re-inserting an already-known hash is a no-op (see
-    /// `insert`). Backend-portable — uses only `ContentStore` and
-    /// `LocationIndex` trait methods.
-    ///
-    /// ⚠ **Fails OPEN, and is kept only for its caller** (`core/peer`'s
-    /// synchronous builder): what [`Self::try_load`] or [`Self::load_async`]
-    /// would refuse is logged here and the boot goes on, so an unreadable
-    /// supersede or revocation leaves its target looking live. Step 5
-    /// deletes it; a caller moves to [`Self::load_async`] (or, from a
-    /// synchronous builder, [`Self::try_load`]) and fails the boot.
-    // step 5: calls a synchronous form (K-63).
-    #[allow(clippy::disallowed_methods)]
-    pub fn load(
-        &self,
-        content_store: &Arc<dyn ContentStore>,
-        location_index: &Arc<dyn LocationIndex>,
-        local_peer_id: &str,
-    ) {
-        if let Err(e) = self.try_load(
-            content_store.as_ref(),
-            location_index.as_ref(),
-            local_peer_id,
-        ) {
-            tracing::error!(
-                local_peer_id,
-                error = %e,
-                "AttestationIndex rebuilt with attestations it could not read: their targets may read as live"
-            );
-        }
-    }
-
     /// ⛔ **The rebuild, refusing what it could not read** (EXTENSION-
     /// ATTESTATION §5.7; core §6.7.6 item 3). An attestation this peer holds
     /// and cannot read is not *no attestation*: skipped, an unreadable
@@ -255,32 +213,8 @@ impl AttestationIndex {
     /// The synchronous form, for a synchronous builder: *held and
     /// unreadable* is `has` without a `get`. [`Self::load_async`] is the
     /// form that waits.
-    // step 5 deletes: the synchronous reads, for `core/peer`'s synchronous
-    // builder (`load_async` reads through `scan_all` / `load`).
-    #[allow(clippy::disallowed_methods)]
-    pub fn try_load(
-        &self,
-        content_store: &dyn ContentStore,
-        location_index: &dyn LocationIndex,
-        local_peer_id: &str,
-    ) -> Result<usize, StoreError> {
-        let prefix = attestation_prefix(local_peer_id);
-        let mut rebuild = Rebuild::default();
-        for entry in location_index.list(&prefix) {
-            let body = match content_store.get(&entry.hash) {
-                Some(e) => Ok(Some(e)),
-                None if content_store.has(&entry.hash) => Err(StoreError::Internal(format!(
-                    "{} is held and its body could not be read",
-                    entry.hash
-                ))),
-                None => Ok(None),
-            };
-            rebuild.admit(self, &entry, body);
-        }
-        rebuild.finish(local_peer_id)
-    }
-
-    /// [`Self::try_load`] through reads that wait and fail: the listing is
+    ///
+    /// Through reads that wait and fail: the listing is
     /// `scan_all` (a listing that fails refuses the boot) and each body is
     /// `load`. **The boot's caller answers `Err` by not starting.**
     pub async fn load_async(

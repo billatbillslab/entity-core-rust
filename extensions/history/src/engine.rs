@@ -54,35 +54,9 @@ impl HistoryEngine {
         }
     }
 
-    /// Load+decode every history config from the location index.
-    // step 5 deletes: the synchronous read, for the synchronous write road
-    // (`on_tree_change`, the legacy `process_event`). ⚠ An unreadable config
-    // is skipped on that road, and skipping can change which config wins;
-    // the awaited form ([`Self::loaded_configs`]) halts instead.
-    #[allow(clippy::disallowed_methods)]
-    fn load_all_configs(&self) -> Vec<HistoryConfig> {
-        let entries = self.location_index.list(&self.config_path_prefix);
-        entries
-            .into_iter()
-            .filter_map(|e| {
-                let entity = self.content_store.get(&e.hash)?;
-                decode_history_config(&entity, config_name_of(&e.path))
-            })
-            .collect()
-    }
-
-    /// Read-through cache: populate on first call, return cloned slice
-    /// (small list — O(configured patterns), not O(tree size)).
-    fn cached_configs(&self) -> Vec<HistoryConfig> {
-        if let Some(ref cached) = *self.cached_configs.read().unwrap() {
-            return cached.clone();
-        }
-        let loaded = self.load_all_configs();
-        *self.cached_configs.write().unwrap() = Some(loaded.clone());
-        loaded
-    }
-
-    /// [`Self::cached_configs`] through the reads that wait and fail: `Err`
+    /// Every history config, through a read-through cache (small list —
+    /// O(configured patterns), not O(tree size)) and the reads that wait and
+    /// fail: `Err`
     /// when the config listing or a config body could not be read — never a
     /// config set missing one, which could select a less specific config or
     /// none. A config bound and not held, or not decoding, is skipped, as
@@ -160,18 +134,6 @@ impl HistoryEngine {
 // ---------------------------------------------------------------------------
 
 impl SyncTreeHook for HistoryEngine {
-    fn on_tree_change(
-        &self,
-        event: &TreeChangeEvent,
-        ctx: &mut ExecutionContext,
-    ) -> Result<(), entity_store::CascadeHalt> {
-        if !self.records_on(event) {
-            return Ok(());
-        }
-        self.process_event_with_context(event, ctx);
-        Ok(())
-    }
-
     /// ⛔ **A config or a head pointer this peer could not READ halts the
     /// recorder `500 storage_error`** — never a transition recorded under the
     /// wrong config, or none, or one whose `previous` is cut off (a chain
@@ -264,13 +226,6 @@ impl HistoryEngine {
             self.invalidate_cache();
         }
         true
-    }
-
-    /// Process a tree change event with cascade context preserved.
-    /// The ctx carries inherited cascade fields (chain_id, author, etc.)
-    /// and per-write fields set by the dispatcher to history's values.
-    fn process_event_with_context(&self, event: &TreeChangeEvent, ctx: &ExecutionContext) {
-        self.process_event_inner(event, Some(ctx));
     }
 
     /// Process a single tree change event (legacy path without cascade
@@ -367,47 +322,6 @@ impl HistoryEngine {
             clock: cascade_ctx.and_then(|c| c.clock.as_ref()),
             previous,
         })
-    }
-
-    // step 5 deletes: the synchronous recorder, for the synchronous write
-    // road. ⚠ A head that fails to read starts a new chain there (`previous`
-    // absent); the awaited form halts.
-    #[allow(clippy::disallowed_methods)]
-    fn process_event_inner(&self, event: &TreeChangeEvent, cascade_ctx: Option<&ExecutionContext>) {
-        let configs = self.cached_configs();
-        let Some((event_name, head_pointer_path)) = self.recordable(event, &configs) else {
-            return;
-        };
-        let previous_transition_hash = self.location_index.get(&head_pointer_path);
-        let transition = self.transition(event, event_name, cascade_ctx, previous_transition_hash);
-
-        match self.content_store.put(transition) {
-            Ok(transition_hash) => {
-                // Update head pointer with cascade context preserved
-                if let Some(ctx) = cascade_ctx {
-                    let _cascade = self.location_index.set_with_context(
-                        &head_pointer_path,
-                        transition_hash,
-                        ctx.clone(),
-                    );
-                } else {
-                    self.location_index.set(&head_pointer_path, transition_hash);
-                }
-                tracing::trace!(
-                    path = %event.path,
-                    event = event_name,
-                    transition_hash = %transition_hash,
-                    "history: recorded transition"
-                );
-            }
-            Err(e) => {
-                tracing::warn!(
-                    path = %event.path,
-                    error = %e,
-                    "history: failed to store transition"
-                );
-            }
-        }
     }
 }
 

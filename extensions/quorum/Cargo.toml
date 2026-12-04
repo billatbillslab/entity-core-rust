@@ -22,5 +22,6 @@ tracing.workspace = true
 web-time = "1.1"
 
 [dev-dependencies]
+entity-attestation = { workspace = true, features = ["testing"] }
 entity-store = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }

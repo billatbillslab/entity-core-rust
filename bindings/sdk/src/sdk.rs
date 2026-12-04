@@ -1277,9 +1277,9 @@ impl PeerContextBuilder {
     /// **Without this hook,** non-role compositions (peers built
     /// without the role extension wired in) have no programmatic way
     /// to install custom connection-grant policy and are stuck on the
-    /// static fallback. The `role` extension uses
-    /// `set_grant_resolver` internally via its `build_policy_resolver`
-    /// helper; this method exposes the same seam directly.
+    /// static fallback. The peer's own §4.7 policy resolver is
+    /// consulted when no resolver is set; a resolver installed here
+    /// (the `Peer::set_grant_resolver` seam) wins over it.
     ///
     /// Per Godot ask D2.
     pub fn with_grant_resolver<F>(mut self, resolver: F) -> Self
@@ -1913,17 +1913,22 @@ async fn mint_owner_self_cap(
     // reusing it would refuse every dispatch the SDK makes, at every build. A
     // fresh `created_at` is a new token, which is what a revocation asks for.
     let peer_id = keypair.peer_id().to_string();
-    let revoked = |hash: &Hash| {
-        entity_protocol::is_revoked(
-            hash,
-            &entity_protocol::DurableRevocationView {
+    let candidate = previous.map(mint).transpose()?;
+    // Through the awaited walk (step 5 (d2)): a marker that could not be read
+    // fails the build, as every boot read does — never *not revoked*.
+    let revoked = match &candidate {
+        Some((_, entity)) if Some(entity.content_hash) == stored => {
+            entity_protocol::DurableRevocationView {
                 local_peer_id: &peer_id,
                 content_store,
                 location_index,
-            },
-        )
+            }
+            .is_revoked_async(&entity.content_hash)
+            .await
+            .map_err(unreadable)?
+        }
+        _ => false,
     };
-    let candidate = previous.map(mint).transpose()?;
     let holds_record = match &candidate {
         Some((_, entity)) => entity_handler::holds_issuance_record_async(
             &peer_id,
@@ -1939,9 +1944,7 @@ async fn mint_owner_self_cap(
         // holds — a tree that kept the cap and lost the record is the
         // restart K5 makes honor nothing issued before it.
         Some((token, entity))
-            if Some(entity.content_hash) == stored
-                && !revoked(&entity.content_hash)
-                && holds_record =>
+            if Some(entity.content_hash) == stored && !revoked && holds_record =>
         {
             (token, entity)
         }
@@ -6211,6 +6214,55 @@ mod tests {
         assert!(mint().await.is_err());
     }
 
+    /// ⛔ Step 5 (d2): **the owner self-cap's revocation check reads through
+    /// the awaited walk**, so a marker binding that cannot be READ fails the
+    /// mint — never *not revoked*, which reused a cap a revocation may have
+    /// ended. The synchronous walk read the marker with the index's `get`.
+    /// Control: the same index readable, last session's cap is reused.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_owner_self_cap_mint_refuses_a_revocation_marker_it_cannot_read() {
+        use entity_store::LocationIndex as _;
+        let ctx = PeerContextBuilder::new()
+            .generate_keypair()
+            .build()
+            .unwrap();
+        let shared = ctx.peer_shared();
+        let pid = shared.peer_id.as_str().to_string();
+        let cap_path = format!("/{pid}/{OWNER_SELF_CAP_PATH}");
+        let index = entity_store::testing::UnreadableUnder::new(format!(
+            "/{pid}/{}",
+            entity_hash::REVOCATIONS_PREFIX
+        ));
+        index.set(&cap_path, shared.location_index.get(&cap_path).unwrap());
+        for entry in shared
+            .location_index
+            .list(&format!("/{pid}/system/capability/issued/"))
+        {
+            index.set(&entry.path, entry.hash);
+        }
+        let mint = || {
+            mint_owner_self_cap(
+                shared.keypair.as_ed25519().unwrap(),
+                shared.identity_hash,
+                shared.content_store.as_ref(),
+                &index,
+                shared.pipeline.as_ref(),
+                &shared.retentions,
+            )
+        };
+        index.set_armed(false);
+        let (_, again) = mint()
+            .await
+            .expect("control: a readable index reuses the cap");
+        assert_eq!(again, ctx.owner_capability_hash(), "control: the same cap");
+
+        index.set_armed(true);
+        assert!(
+            mint().await.is_err(),
+            "a revocation marker that could not be read was answered as not revoked"
+        );
+    }
+
     /// K-57: *is X installed* is answered from this list, so a manifest that
     /// cannot be read is an error, never a handler that is not there.
     #[tokio::test(flavor = "current_thread")]
@@ -6536,14 +6588,14 @@ mod tests {
             "a revoked owner self-cap was reused at a restart"
         );
         let shared = ctx.peer_shared();
-        assert!(!entity_protocol::is_revoked(
-            &ctx.owner_capability_hash,
-            &entity_protocol::DurableRevocationView {
-                local_peer_id: &pid,
-                content_store: shared.content_store.as_ref(),
-                location_index: shared.location_index.as_ref(),
-            },
-        ));
+        assert!(!entity_protocol::DurableRevocationView {
+            local_peer_id: &pid,
+            content_store: shared.content_store.as_ref(),
+            location_index: shared.location_index.as_ref(),
+        }
+        .is_revoked_async(&ctx.owner_capability_hash)
+        .await
+        .unwrap());
     }
 
     /// ⛔ `B-153`: a session that ends without dropping its L1 subscriptions (a
@@ -8231,26 +8283,12 @@ mod tests {
 
     #[test]
     fn no_grant_resolver_default_surfaces_no_custom_grants() {
-        // Default path (no `.with_grant_resolver`): the connect handler must
-        // fall through to its static fallback — no *custom* grants surface.
-        //
-        // Two feature-dependent shapes satisfy that invariant:
-        //   - Without role+attestation: `grant_resolver` stays None.
-        //   - With both (EXTENSION-ROLE §4.7 auto-wire): it is Some, but the
-        //     policy resolver defaults to anonymous-deny — it returns None
-        //     when no initial-grant-policy entity is bound, which is the case
-        //     for a freshly built peer.
-        // Assert the behavior (deny / absent), not the presence, so the test
-        // holds under every feature combination including `--all-features`.
+        // Default path (no `.with_grant_resolver`): no custom resolver is
+        // installed. The auto-wired §4.7 policy resolver is the peer's own,
+        // and its deny-by-default row lives in `entity_peer`
+        // (`a_fresh_peers_policy_resolver_denies_by_default`).
         let ctx = make_peer_context();
-        if let Some(resolver) = ctx.shared.grant_resolver.as_ref() {
-            let pid = ctx.shared.peer_id.clone();
-            let hash = ctx.shared.identity_hash;
-            assert!(
-                resolver(&pid, &hash).is_none(),
-                "auto-wired §4.7 policy resolver must deny when no policy entity is bound"
-            );
-        }
+        assert!(ctx.shared.grant_resolver.is_none());
     }
 
     #[test]
@@ -8794,7 +8832,6 @@ mod tests {
         fn discard(&self, _scope: entity_store::scope::ScopeId) {}
     }
 
-    #[allow(clippy::disallowed_methods)]
     impl entity_store::ContentStore for RefusingWhenTold {
         fn put(&self, entity: Entity) -> Result<Hash, entity_store::StoreError> {
             if let Some(me) = self.me.get().and_then(std::sync::Weak::upgrade) {
@@ -8803,11 +8840,14 @@ mod tests {
             }
             self.inner.put(entity)
         }
-        fn get(&self, hash: &Hash) -> Option<Entity> {
-            self.inner.get(hash)
+        fn header(&self, hash: &Hash) -> Option<entity_store::Header> {
+            self.inner.header(hash)
         }
         fn has(&self, hash: &Hash) -> bool {
             self.inner.has(hash)
+        }
+        fn load<'a>(&'a self, hash: &'a Hash) -> entity_store::LoadFuture<'a> {
+            Box::pin(std::future::ready(Ok(self.inner.get_now(hash))))
         }
         fn remove(&self, hash: &Hash) -> bool {
             self.inner.remove(hash)

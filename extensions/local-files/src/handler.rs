@@ -30,10 +30,11 @@ pub struct LocalFilesHandler {
     pub(crate) local_peer_id: String,
     pub(crate) content_store: Arc<dyn ContentStore>,
     pub(crate) location_index: Arc<dyn LocationIndex>,
-    /// The write pipeline this handler writes through ([`Self::with_pipeline`]).
-    /// `None` only for a handler built with [`Self::new`] alone, which writes
-    /// through the synchronous writes until step 5 deletes them.
-    pub(crate) pipeline: Option<Arc<dyn WritePipeline>>,
+    /// The write pipeline this handler writes through ([`Self::with_pipeline`]);
+    /// until the peer supplies it, an [`entity_store::Unhooked`] over
+    /// `location_index` — on a peer the dispatcher, whose synchronous write
+    /// runs the consumers (the awaited write polled once).
+    pub(crate) pipeline: Arc<dyn WritePipeline>,
     pub(crate) roots: Arc<RwLock<HashMap<String, RootMapping>>>,
     pub(crate) watchers: Arc<RwLock<HashMap<String, crate::watcher::Watcher>>>,
     /// v1.3 §10.2 L7 stat-cache — shared between reverse-write
@@ -55,8 +56,8 @@ impl LocalFilesHandler {
             qualified_pattern: qualified,
             local_peer_id: pid,
             content_store,
+            pipeline: Arc::new(entity_store::Unhooked::new(location_index.clone())),
             location_index,
-            pipeline: None,
             roots: Arc::new(RwLock::new(HashMap::new())),
             watchers: Arc::new(RwLock::new(HashMap::new())),
             stat_cache: Arc::new(crate::stat_cache::StatCache::new()),
@@ -70,19 +71,18 @@ impl LocalFilesHandler {
     /// this handler reads.
     pub fn with_pipeline(mut self, pipeline: Arc<dyn WritePipeline>) -> Self {
         self.location_index = pipeline.clone();
-        self.pipeline = Some(pipeline);
+        self.pipeline = pipeline;
         self
     }
 
     /// Where this handler's tree writes go.
     pub(crate) fn writes(&self) -> crate::writes::TreeWrites {
         crate::writes::TreeWrites {
-            index: self.location_index.clone(),
             pipeline: self.pipeline.clone(),
         }
     }
 
-    /// [`Self::add_root`] through the awaited write: `Err` when the config
+    /// Through the awaited write: `Err` when the config
     /// entity was not stored or its binding did not land (the mapping is
     /// then not added, so the in-memory roots never name a config the tree
     /// does not hold).
@@ -140,32 +140,15 @@ impl LocalFilesHandler {
         Ok(roots.insert(name.to_string(), mapping))
     }
 
-    /// Add a root mapping, persisting the config entity at
-    /// `/{peer_id}/system/config/local/files/{name}`. Rejects overlapping
-    /// prefixes.
-    ///
-    /// step 5 deletes: the synchronous form, whose binding reports nothing;
-    /// [`Self::add_root_async`] is the awaited one.
-    #[allow(clippy::disallowed_methods)]
-    pub fn add_root(&self, name: &str, cfg: RootConfigData) -> Result<(), String> {
-        self.insert_root(name, &cfg)?;
-
-        let entity = cfg.to_entity()?;
-        let hash = self
-            .content_store
-            .put(entity)
-            .map_err(|e| format!("store config entity: {e}"))?;
-        let path = format!("/{}/{}{}", self.local_peer_id, CONFIG_PATH_PREFIX, name);
-        self.location_index.set(&path, hash);
-        Ok(())
-    }
-
     /// Start the filesystem watcher for `root_name`. Idempotent — replaces
     /// any existing watcher for that name. Returns Err if the root is not
     /// registered. Public so peer startup (after `load`) can wire watchers
     /// for rehydrated roots without dispatching an `EXECUTE local/files
     /// watch` (v1.3 §10.2 auto-start SHOULD).
-    pub fn start_watcher(&self, root_name: &str, debounce_ms: u64) -> Result<(), String> {
+    ///
+    /// Awaited (step 5 (d2)): the watcher's seed flush — every file already
+    /// under the root — binds through the pipeline before this returns.
+    pub async fn start_watcher(&self, root_name: &str, debounce_ms: u64) -> Result<(), String> {
         let root = self
             .roots
             .read()
@@ -181,6 +164,7 @@ impl LocalFilesHandler {
             self.local_peer_id.clone(),
             self.stat_cache.clone(),
         )
+        .await
         .map_err(|e| format!("start watcher: {e}"))?;
         let mut ws = self.watchers.write().unwrap();
         if let Some(old) = ws.remove(root_name) {
@@ -203,24 +187,8 @@ impl LocalFilesHandler {
     /// freshly-registered roots but not on rehydrated ones. Watcher
     /// startup failures are logged-not-fatal: the root mapping itself
     /// loaded fine, only the observability path is degraded.
-    //
-    // step 5: called once from the synchronous peer startup (`PeerBuilder::
-    // build`), so its reads are the synchronous ones and it FAILS OPEN: a root
-    // config whose body cannot be read is skipped (that root is not served,
-    // with no error). [`Self::load_async`] is the honest form, for a startup
-    // that can wait.
-    #[allow(clippy::disallowed_methods)]
-    pub fn load(&self) {
-        let prefix = format!("/{}/{}", self.local_peer_id, CONFIG_PATH_PREFIX);
-        let mut loaded = 0;
-        for entry in self.location_index.list(&prefix) {
-            let ent = self.content_store.get(&entry.hash);
-            loaded += self.rehydrate(&prefix, &entry.path, ent.as_ref());
-        }
-        self.after_load(loaded);
-    }
-
-    /// [`Self::load`] through the reads that wait and fail. ⛔ **`Err` when the
+    ///
+    /// Through the reads that wait and fail. ⛔ **`Err` when the
     /// config listing or a config body could not be read** — never a root
     /// silently not served (§6.7.6: a failed read is not absence). The roots
     /// read before the failure stay loaded; the caller refuses the startup or
@@ -235,7 +203,7 @@ impl LocalFilesHandler {
             let ent = self.content_store.load(&entry.hash).await?;
             loaded += self.rehydrate(&prefix, &entry.path, ent.as_ref());
         }
-        self.after_load(loaded);
+        self.after_load(loaded).await;
         Ok(loaded)
     }
 
@@ -269,14 +237,14 @@ impl LocalFilesHandler {
         1
     }
 
-    fn after_load(&self, loaded: usize) {
+    async fn after_load(&self, loaded: usize) {
         if loaded > 0 {
             tracing::info!(loaded, "local-files: rehydrated roots from tree");
             // v1.3 §10.2 auto-start SHOULD. Snapshot names then start
             // watchers — start_watcher takes its own lock.
             let names: Vec<String> = self.roots.read().unwrap().keys().cloned().collect();
             for name in names {
-                match self.start_watcher(&name, 2000) {
+                match self.start_watcher(&name, 2000).await {
                     Ok(()) => tracing::info!(root = name, "watcher auto-started"),
                     Err(e) => tracing::warn!(root = name, error = %e, "watcher auto-start failed"),
                 }

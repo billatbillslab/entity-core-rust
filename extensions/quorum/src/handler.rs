@@ -47,30 +47,6 @@ pub struct QuorumHandler {
     local_peer_id: String,
 }
 
-/// Which write road the keeper runs on (PLAN-2026-11-18-a step 4, rule 2):
-/// one statement of it, the road deciding only how a body is read and which
-/// pipeline the keep binds through.
-#[derive(Clone, Copy)]
-enum Road {
-    /// Inside a synchronous write (step 5 deletes it): `get`, and the
-    /// synchronous writes through `Unhooked` over the index.
-    Sync,
-    /// An awaited write: `load`, and the peer's pipeline.
-    Awaited,
-}
-
-/// Complete a [`Road::Sync`] future: every read and write on that road is
-/// synchronous, so it is ready at its first poll. One that is not is
-/// answered as nothing kept — a keeper never blocks a bind.
-fn on_the_sync_road<T>(f: impl std::future::Future<Output = Option<T>>) -> Option<T> {
-    let mut f = std::pin::pin!(f);
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    match f.as_mut().poll(&mut cx) {
-        std::task::Poll::Ready(out) => out,
-        std::task::Poll::Pending => None,
-    }
-}
-
 impl QuorumHandler {
     pub fn new(
         content_store: Arc<dyn ContentStore>,
@@ -107,31 +83,6 @@ impl QuorumHandler {
         self
     }
 
-    fn pipeline_on(&self, road: Road) -> Arc<dyn WritePipeline> {
-        match road {
-            Road::Awaited => self.pipeline.clone(),
-            Road::Sync => Arc::new(entity_store::Unhooked::new(self.location_index.clone())),
-        }
-    }
-
-    async fn body_on(
-        &self,
-        road: Road,
-        hash: &Hash,
-    ) -> Result<Option<Entity>, entity_store::StoreError> {
-        match road {
-            Road::Awaited => self.content_store.load(hash).await,
-            Road::Sync => Ok(self.sync_body(hash)),
-        }
-    }
-
-    // step 5 deletes: the synchronous road's read (a failed read there is an
-    // absence, as it was).
-    #[allow(clippy::disallowed_methods)]
-    fn sync_body(&self, hash: &Hash) -> Option<Entity> {
-        self.content_store.get(hash)
-    }
-
     /// Bind an event or a quorum through the awaited write. ⛔ **A bind that
     /// did not commit is the store's answer**, never `200` (step 4).
     async fn bind(&self, path: &str, hash: Hash, what: &str) -> Option<HandlerResult> {
@@ -150,10 +101,32 @@ impl QuorumHandler {
         self.signer_set_cache.clone()
     }
 
-    fn ctx<'a>(&'a self, included: &'a HashMap<Hash, Entity>) -> QuorumCtx<'a> {
+    /// ⭐ **Run `compute` over a [`QuorumCtx`]** (PLAN-2026-11-18-a step 5
+    /// (d1)), read ahead (`entity_store::read_ahead`): ⛔ **a read that failed
+    /// is `Err`** — the caller's `500 storage_error`, never *not a quorum* or
+    /// *not signed*. `compute` runs once per pass: free of side effects.
+    async fn judged<R>(
+        &self,
+        included: &HashMap<Hash, Entity>,
+        compute: impl Fn(&QuorumCtx<'_>) -> R,
+    ) -> Result<R, entity_store::StoreError> {
+        entity_store::read_ahead(
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+            &HashMap::new(),
+            |ra| compute(&self.ctx(ra, included)),
+        )
+        .await
+    }
+
+    fn ctx<'a>(
+        &'a self,
+        reads: &'a dyn entity_attestation::StoreReads,
+        included: &'a HashMap<Hash, Entity>,
+    ) -> QuorumCtx<'a> {
         QuorumCtx {
             attestation_index: &self.attestation_index,
-            content_store: &self.content_store,
+            reads,
             location_index: &self.location_index,
             included,
             resolver_registry: &self.resolver_registry,
@@ -191,15 +164,29 @@ impl QuorumHandler {
     /// ⛔ **`404 quorum_not_found` when no quorum is bound at Q's path**
     /// (companion DRAFT 14 item 47). `:update` never asked: an update naming
     /// a quorum this peer does not hold bound under it and answered `200`.
+    /// ⛔ A quorum entity that could not be READ is `500 storage_error`, never
+    /// `404 quorum_not_found` (step 5 (d1)).
     // A refusal is a response, carried as the `Err` arm on a cold path.
     #[allow(clippy::result_large_err)]
-    fn require_quorum(&self, quorum_id: &Hash, ctx: &HandlerContext) -> Result<(), HandlerResult> {
-        if crate::helpers::is_quorum_id(quorum_id, &self.ctx(&ctx.included)) {
-            Ok(())
-        } else {
-            Err(set_refusal(crate::QuorumError::NotFound {
+    async fn require_quorum(
+        &self,
+        quorum_id: &Hash,
+        ctx: &HandlerContext,
+    ) -> Result<(), HandlerResult> {
+        match self
+            .judged(&ctx.included, |q| {
+                crate::helpers::is_quorum_id(quorum_id, q)
+            })
+            .await
+        {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(set_refusal(crate::QuorumError::NotFound {
                 quorum_id_hex: crate::data::hex_segment(quorum_id),
-            }))
+            })),
+            Err(e) => Err(entity_handler::store_refusal_result(
+                &e,
+                "quorum: the quorum entity",
+            )),
         }
     }
 
@@ -467,7 +454,7 @@ impl QuorumHandler {
             Ok(p) => p,
             Err(e) => return Ok(e),
         };
-        if let Err(e) = self.require_quorum(&quorum_id, ctx) {
+        if let Err(e) = self.require_quorum(&quorum_id, ctx).await {
             return Ok(e);
         }
         // ⛔ Retain, keep, bind, release (companion DRAFT 9 items 6, 23): the
@@ -594,7 +581,7 @@ impl QuorumHandler {
             Ok(p) => p,
             Err(e) => return Ok(e),
         };
-        if let Err(e) = self.require_quorum(&quorum_id, ctx) {
+        if let Err(e) = self.require_quorum(&quorum_id, ctx).await {
             return Ok(e);
         }
         // ⛔ **§6.3's initial check: the publish names the RESOLVED set, as a
@@ -608,9 +595,18 @@ impl QuorumHandler {
         // mode `400 quorum_resolver_unavailable` (item 47). Runs after the
         // derived path, as every other judgement does (D DRAFT 3).
         if supersedes.is_none() {
-            match current_signer_set(&quorum_id, &self.ctx(&ctx.included)) {
-                Err(e) => return Ok(set_refusal(e)),
-                Ok(set) => {
+            let set = self
+                .judged(&ctx.included, |q| current_signer_set(&quorum_id, q))
+                .await;
+            match set {
+                Err(e) => {
+                    return Ok(entity_handler::store_refusal_result(
+                        &e,
+                        "quorum:publish: the signer set",
+                    ))
+                }
+                Ok(Err(e)) => return Ok(set_refusal(e)),
+                Ok(Ok(set)) => {
                     let named: HashSet<&Hash> = signers.iter().collect();
                     let in_effect: HashSet<&Hash> = set.signers.iter().collect();
                     if named != in_effect || threshold != set.threshold {
@@ -679,7 +675,9 @@ impl QuorumHandler {
         ctx: &HandlerContext,
         window: &entity_store::Retentions,
     ) -> Result<(), entity_store::StoreError> {
-        let signers = crate::helpers::entitled_signers(att, &self.ctx(&ctx.included));
+        let signers = self
+            .judged(&ctx.included, |q| crate::helpers::entitled_signers(att, q))
+            .await?;
         let mut identities = Vec::new();
         for signer in signers_with_carried_signatures(att_hash, &signers, &ctx.included) {
             let identity = match ctx.included.get(&signer).cloned() {
@@ -691,7 +689,7 @@ impl QuorumHandler {
             };
             identities.push((signer, identity));
         }
-        self.keep_carried_signatures_on(Road::Awaited, att_hash, &identities, &ctx.included, window)
+        self.keep_carried_signatures_on(att_hash, &identities, &ctx.included, window)
             .await
     }
 
@@ -706,13 +704,12 @@ impl QuorumHandler {
     /// store (step 4).
     async fn keep_carried_signatures_on(
         &self,
-        road: Road,
         att_hash: &Hash,
         identities: &[(Hash, Entity)],
         carried: &HashMap<Hash, Entity>,
         window: &entity_store::Retentions,
     ) -> Result<(), entity_store::StoreError> {
-        let pipeline = self.pipeline_on(road);
+        let pipeline = &self.pipeline;
         for (signer, identity) in identities {
             for candidate in entity_entity::signatures_by_signer(carried.values(), att_hash, signer)
             {
@@ -743,18 +740,17 @@ impl QuorumHandler {
         Ok(())
     }
 
-    /// QUORUM's keeper, once, for both forms of the hook. A keeper keeps; it
+    /// QUORUM's keeper. A keeper keeps; it
     /// judges nothing and refuses nothing, so **a read that fails keeps
     /// nothing**: the event binds unkept and is not counted as a link (fail
     /// closed).
     async fn keep_arriving_on(
         &self,
-        road: Road,
         hash: Hash,
         carried: &HashMap<Hash, Entity>,
         binds: &std::collections::HashSet<Hash>,
     ) -> Option<entity_store::PreBindRelease> {
-        let entity = self.body_on(road, &hash).await.ok()??;
+        let entity = self.content_store.load(&hash).await.ok()??;
         if entity.entity_type != entity_types::TYPE_ATTESTATION {
             return None;
         }
@@ -764,7 +760,13 @@ impl QuorumHandler {
         if !own_event && att.kind() != Some(entity_attestation::KIND_REVOCATION) {
             return None;
         }
-        let signers = crate::helpers::entitled_signers_arriving(&att, &self.ctx(carried), binds);
+        // A read that fails keeps nothing, as above.
+        let signers = self
+            .judged(carried, |q| {
+                crate::helpers::entitled_signers_arriving(&att, q, binds)
+            })
+            .await
+            .ok()?;
         if signers.is_empty() {
             return None;
         }
@@ -772,7 +774,7 @@ impl QuorumHandler {
         for signer in signers_with_carried_signatures(&hash, &signers, carried) {
             let identity = match carried.get(&signer).cloned() {
                 Some(i) => i,
-                None => match self.body_on(road, &signer).await {
+                None => match self.content_store.load(&signer).await {
                     Ok(Some(i)) => i,
                     Ok(None) | Err(_) => continue,
                 },
@@ -782,7 +784,7 @@ impl QuorumHandler {
         let window = entity_store::Retentions::new();
         // A keep the store could not do keeps nothing: fail closed, as above.
         let _ = self
-            .keep_carried_signatures_on(road, &hash, &identities, carried, &window)
+            .keep_carried_signatures_on(&hash, &identities, carried, &window)
             .await;
         Some(Box::new(move || drop(window)))
     }
@@ -804,8 +806,24 @@ impl QuorumHandler {
             Ok(h) => h,
             Err(e) => return Ok(error(STATUS_BAD_REQUEST, "invalid_params", &e.to_string())),
         };
-        let qctx = self.ctx(&ctx.included);
-        let set = match current_signer_set(&quorum_id, &qctx) {
+        // ⛔ One read-ahead for the set and the count, so the two read one
+        // state; a read that failed is `500 storage_error`, never a verdict.
+        let judged = self
+            .judged(&ctx.included, |q| {
+                current_signer_set(&quorum_id, q)
+                    .map(|set| (constituents_signed(&entity_hash, &set.signers, q), set))
+            })
+            .await;
+        let judged = match judged {
+            Ok(j) => j,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "quorum:verify: the signer set or a signature",
+                ))
+            }
+        };
+        let (signed_by, set) = match judged {
             Ok(s) => s,
             // Item 31: *"nothing verifies as the quorum"* — a verdict, not a
             // refusal: `200 {valid: false, signed_by: [], reason}` (companion
@@ -823,7 +841,6 @@ impl QuorumHandler {
         };
         // §6.4's `signed_by` was never emitted here; the descriptor had it.
         // The verdict is counted from the same list, so the two cannot differ.
-        let signed_by = constituents_signed(&entity_hash, &set.signers, &qctx);
         let valid = set.threshold == 0 || signed_by.len() as u64 >= set.threshold;
         Ok(verify_result(valid, &signed_by, None))
     }
@@ -843,19 +860,8 @@ impl entity_store::PreBindHook for QuorumHandler {
         "quorum/sync-keeper"
     }
 
-    // step 5 deletes: the synchronous form, for the synchronous write road.
-    fn before_bind(
-        &self,
-        _path: &str,
-        hash: Hash,
-        carried: &HashMap<Hash, Entity>,
-        binds: &std::collections::HashSet<Hash>,
-    ) -> Option<entity_store::PreBindRelease> {
-        on_the_sync_road(self.keep_arriving_on(Road::Sync, hash, carried, binds))
-    }
-
-    /// The awaited form: bodies through `load`, the keep through the awaited
-    /// keep on the peer's pipeline.
+    /// Bodies through `load`, the keep through the awaited keep on the peer's
+    /// pipeline.
     fn before_bind_async<'a>(
         &'a self,
         _path: &'a str,
@@ -863,7 +869,7 @@ impl entity_store::PreBindHook for QuorumHandler {
         carried: &'a HashMap<Hash, Entity>,
         binds: &'a std::collections::HashSet<Hash>,
     ) -> entity_store::PipelineFuture<'a, Option<entity_store::PreBindRelease>> {
-        Box::pin(self.keep_arriving_on(Road::Awaited, hash, carried, binds))
+        Box::pin(self.keep_arriving_on(hash, carried, binds))
     }
 }
 
