@@ -169,6 +169,9 @@ impl RegisteredHandler {
         self.peer_handler_registry.unregister(&self.pattern);
         // 2. Tree entries in reverse write order: grant, handler, interface.
         if let Some(gp) = &self.grant_path {
+            // ⛔ Its signature stays bound at `system/signature/{grant}`: only
+            // `keep` writes or unbinds a signature pointer, and it has no unbind
+            // yet (`B-153`; entity-browser-rust's tracker, `K-39`).
             self.location_index.remove(gp);
         }
         self.location_index.remove(&self.pattern);

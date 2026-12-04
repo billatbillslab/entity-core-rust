@@ -86,6 +86,10 @@ ciborium = { workspace = true }
 # wasm32 — keep it off-target so the IDB browser tests can compile.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 rusqlite = { workspace = true }
+# The write-behind core's native tests (`write_behind.rs`): a oneshot, and a
+# single-threaded pool to drive the drain the way `spawn_local` does.
+futures = "0.3"
+futures-channel = "0.3"
 
 # Real-browser tests for the IndexedDB backend (wasm-idb-persist). Native
 # `cargo test` never touches these; run via wasm-bindgen-test in a browser.

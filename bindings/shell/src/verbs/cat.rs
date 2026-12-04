@@ -21,9 +21,19 @@ use crate::shell::Shell;
 /// `EntityView`. Reusable from non-shell consumers (palette forms,
 /// admin panels) without going through the verb-parser.
 pub fn cat_op(binding: &dyn PeerBinding, target: &str) -> Result<VerbOutput, ShellError> {
-    let entity = binding
-        .get_entity(binding.peer_id(), target)
-        .ok_or_else(|| ShellError::not_found(format!("cat: not found: {}", target)))?;
+    let Some(entity) = binding.get_entity(binding.peer_id(), target) else {
+        // ⛔ Bound but not readable synchronously (a large body kept on disk) is
+        // not "not found": say what is there.
+        if let Some((entity_type, size)) = binding.entity_header(binding.peer_id(), target) {
+            return Ok(VerbOutput::Entity(EntityView {
+                path: target.to_string(),
+                entity_type,
+                byte_len: size as usize,
+                body: format!("({size} bytes, kept on disk: too large for cat to read here)"),
+            }));
+        }
+        return Err(ShellError::not_found(format!("cat: not found: {}", target)));
+    };
     let body = format::entity_data(&entity.data);
     Ok(VerbOutput::Entity(EntityView {
         path: target.to_string(),
@@ -56,6 +66,54 @@ mod tests {
     struct StubBinding {
         bound: String,
         entities: Vec<(String, EntityRead)>,
+    }
+
+    /// Holds one entity it cannot read synchronously (its body is on disk).
+    struct OnDisk;
+
+    impl PeerBinding for OnDisk {
+        fn peer_id(&self) -> &str {
+            "alice"
+        }
+        fn primary_peer_id(&self) -> String {
+            "alice".into()
+        }
+        fn peer_ids(&self) -> Vec<String> {
+            vec!["alice".into()]
+        }
+        fn connected_peers(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn peer_label(&self, _pid: &str) -> Option<String> {
+            None
+        }
+        fn tree_listing(&self, _pid: &str, _prefix: &str) -> Vec<TreeListingEntry> {
+            Vec::new()
+        }
+        fn get_entity(&self, _pid: &str, _path: &str) -> Option<EntityRead> {
+            None
+        }
+        fn entity_header(&self, _pid: &str, path: &str) -> Option<(String, u64)> {
+            (path == "/alice/big").then(|| ("app/app-save".to_string(), 70_000))
+        }
+    }
+
+    /// ⛔ A held entity `get_entity` cannot read is described, never "not found".
+    #[test]
+    fn a_held_entity_that_cannot_be_read_here_is_described_not_missing() {
+        let shell = Shell::with_wd("alice", "/alice/");
+        match cat(&shell, &["big"], &OnDisk).expect("held") {
+            VerbOutput::Entity(v) => {
+                assert_eq!(
+                    (v.entity_type.as_str(), v.byte_len),
+                    ("app/app-save", 70_000)
+                );
+                assert!(v.body.contains("kept on disk"), "{}", v.body);
+            }
+            other => panic!("{other:?}"),
+        }
+        let err = cat(&shell, &["absent"], &OnDisk).unwrap_err();
+        assert_eq!(err.code, crate::result::ErrorCode::NotFound);
     }
 
     impl PeerBinding for StubBinding {

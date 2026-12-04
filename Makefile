@@ -138,7 +138,7 @@ lint: toolchain
 # `cfg(target_arch = "wasm32")` behind features nothing native turns on, so the
 # native clippy above compiles neither and `make wasm` builds them without
 # linting. This lane is the only thing that reads them for lint.
-WASM_STORE_CLIPPY := -p entity-store --features wasm-idb-persist,wasm-persist,testing --lib --test idb_browser --test opfs_browser
+WASM_STORE_CLIPPY := -p entity-store --features wasm-idb-persist,wasm-persist,testing --lib --test idb_browser --test idb_worker_browser --test opfs_browser
 clippy-wasm: toolchain
 	$(call RUN_TOOLCHAIN,cargo clippy --target wasm32-unknown-unknown $(WASM_STORE_CLIPPY) -- -D warnings)
 
@@ -278,7 +278,10 @@ wasm: toolchain
 # own driver, so no Selenium grid, host port or display is involved. Why not a
 # grid: the Dockerfile's `wasm-test` comment. `--shm-size`: Firefox's content
 # processes share memory through /dev/shm, and podman's default is 64 MiB.
-BROWSER_TEST_CRATES := -p entity-store --features wasm-idb-persist,wasm-persist,testing --test idb_browser --test opfs_browser
+BROWSER_TEST_CRATES := -p entity-store --features wasm-idb-persist,wasm-persist,testing --test idb_browser --test idb_worker_browser --test opfs_browser
+# The SDK's own browser case (the "saved" barrier, `DESIGN-2026-11-16-b` §7 gate 8):
+# a separate invocation, since `--features` names one package's set.
+BROWSER_TEST_SDK := -p entity-sdk --no-default-features --features wasm-idb-persist,subscription,history --test idb_barrier_browser
 wasm-test-image:
 	podman build $(PODMAN_BUILD_CAPS) --target wasm-test -t $(IMAGE)-wasm-test .
 
@@ -292,7 +295,7 @@ test-browser: wasm-test-image
 		-v $(TARGET_CACHE):/target:Z \
 		-w /work \
 		$(IMAGE)-wasm-test \
-		sh -c 'cargo test --target wasm32-unknown-unknown $(BROWSER_TEST_CRATES)'
+		sh -c 'cargo test --target wasm32-unknown-unknown $(BROWSER_TEST_CRATES) && cargo test --target wasm32-unknown-unknown $(BROWSER_TEST_SDK)'
 
 # ----------------------------------------------------------------------------
 # Browser probes — runtime facts a compile cannot establish

@@ -76,18 +76,23 @@ pub fn reassemble(store: &Arc<dyn ContentStore>, blob_hash: &Hash) -> Result<Vec
     Ok(out)
 }
 
-/// [`reassemble`] for a caller that can await: each chunk is read with
-/// `ContentStore::load`, so a chunk the store keeps on disk is read rather
-/// than reported missing (`DESIGN-2026-11-15-b`). The blob entity itself is
-/// small and is read synchronously.
+/// [`reassemble`] for a caller that can await: the blob entity and each chunk
+/// are read with `ContentStore::load`, so what the store keeps on disk is read
+/// rather than reported missing (`DESIGN-2026-11-15-b`).
+///
+/// ⛔ **The blob entity too** (`B-153` M1): a manifest is ~35 bytes per chunk,
+/// so past ~1,870 chunks (a ~1.8 GiB file at the default chunk size) it is
+/// itself over the large-body line and cold, and a sync read of it said
+/// `BlobMissing` for a file the store holds.
 pub async fn reassemble_async(
     store: &Arc<dyn ContentStore>,
     blob_hash: &Hash,
 ) -> Result<Vec<u8>, VerifyError> {
-    let (total_size, chunk_hashes) = decode_blob(store, blob_hash)?;
+    let (total_size, chunk_hashes) = decode_blob_async(store, blob_hash).await?;
     let mut out: Vec<u8> = Vec::with_capacity(total_size as usize);
     for ch in &chunk_hashes {
-        let chunk = store.load(ch).await.ok_or(VerifyError::ChunkMissing(*ch))?;
+        let chunk = entity_store::error_as_absent(store.load(ch).await, ch)
+            .ok_or(VerifyError::ChunkMissing(*ch))?;
         let payload = chunk_payload_bytes(&chunk)
             .map_err(|e| VerifyError::BadBlob(format!("chunk decode: {}", e)))?;
         out.extend_from_slice(&payload);
@@ -133,6 +138,17 @@ pub fn blob_chunk_hashes(
     decode_blob(store, blob_hash)
 }
 
+/// [`blob_chunk_hashes`] for a caller that can await: the blob entity is read
+/// with `ContentStore::load`, so a manifest the store keeps on disk (a large
+/// file's: ~35 bytes per chunk) is read rather than reported `BlobMissing`.
+/// An async caller should use this one.
+pub async fn blob_chunk_hashes_async(
+    store: &Arc<dyn ContentStore>,
+    blob_hash: &Hash,
+) -> Result<(u64, Vec<Hash>), VerifyError> {
+    decode_blob_async(store, blob_hash).await
+}
+
 /// Read the `chunk_size` field off a `system/content/blob` entity
 /// (CONTENT v3.5 §3.5 — recorded per-blob at chunking time).
 ///
@@ -153,7 +169,9 @@ pub fn blob_chunk_size(blob_entity: &Entity) -> Result<u64, VerifyError> {
         .ok_or_else(|| VerifyError::BadBlob("missing chunk_size".into()))
 }
 
-/// Decode a blob entity to `(total_size, chunk_hashes_in_order)`.
+/// Decode a blob entity to `(total_size, chunk_hashes_in_order)`. A synchronous
+/// read: a manifest the store keeps on disk is `BlobMissing` here, so an async
+/// caller uses [`decode_blob_async`].
 fn decode_blob(
     store: &Arc<dyn ContentStore>,
     blob_hash: &Hash,
@@ -161,6 +179,20 @@ fn decode_blob(
     let blob = store
         .get(blob_hash)
         .ok_or(VerifyError::BlobMissing(*blob_hash))?;
+    decode_blob_entity(&blob)
+}
+
+/// [`decode_blob`], reading the blob entity with `load`.
+async fn decode_blob_async(
+    store: &Arc<dyn ContentStore>,
+    blob_hash: &Hash,
+) -> Result<(u64, Vec<Hash>), VerifyError> {
+    let blob = entity_store::error_as_absent(store.load(blob_hash).await, blob_hash)
+        .ok_or(VerifyError::BlobMissing(*blob_hash))?;
+    decode_blob_entity(&blob)
+}
+
+fn decode_blob_entity(blob: &Entity) -> Result<(u64, Vec<Hash>), VerifyError> {
     if blob.entity_type != TYPE_CONTENT_BLOB {
         return Err(VerifyError::NotABlob);
     }

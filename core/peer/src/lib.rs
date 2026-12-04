@@ -1744,12 +1744,18 @@ impl PeerBuilder {
         // Wrap content store with emit pathway dispatcher (parallel to tree events)
         let (content_event_tx, _) = broadcast::channel::<ContentStoreEvent>(256);
         let content_event_tx_clone = content_event_tx.clone();
-        let content_dispatcher = Arc::new(NotifyingContentStore::new(
-            base_content_store,
-            Arc::new(move |evt| {
-                let _ = content_event_tx_clone.send(evt);
-            }),
-        ));
+        let content_event_tx_count = content_event_tx.clone();
+        let content_dispatcher = Arc::new(
+            NotifyingContentStore::new(
+                base_content_store,
+                Arc::new(move |evt| {
+                    let _ = content_event_tx_clone.send(evt);
+                }),
+            )
+            .with_listeners(Arc::new(move || {
+                content_event_tx_count.receiver_count() > 0
+            })),
+        );
         let content_store: Arc<dyn ContentStore> = content_dispatcher.clone();
         let retentions = Arc::new(entity_store::Retentions::new());
 

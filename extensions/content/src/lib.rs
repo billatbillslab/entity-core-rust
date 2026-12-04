@@ -26,11 +26,12 @@ pub mod verify;
 
 pub use chunker::{
     create_blob_fastcdc, create_blob_fastcdc_stream, create_blob_fixed, ChunkerError,
+    FastCdcChunker,
 };
 pub use closure::{at_peer, ensure_closure, EnsureClosureError, GET_BATCH_SIZE};
 pub use handler::SystemContentHandler;
 pub use miss_hook::{MissOutcome, MissResolver};
 pub use verify::{
-    blob_chunk_hashes, blob_chunk_size, reassemble, reassemble_async, reassemble_stream,
-    verify_content, VerifyError,
+    blob_chunk_hashes, blob_chunk_hashes_async, blob_chunk_size, reassemble, reassemble_async,
+    reassemble_stream, verify_content, VerifyError,
 };

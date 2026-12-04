@@ -200,7 +200,7 @@ async fn a_large_body_is_on_disk_not_in_memory() {
     let got = cs.get(&bh).unwrap();
     assert_eq!(got.data, big.data);
     assert_eq!(got.content_hash, bh);
-    assert_eq!(cs.load(&bh).await.unwrap().data, big.data);
+    assert_eq!(cs.load(&bh).await.unwrap().unwrap().data, big.data);
     assert_eq!(cs.get(&sh).unwrap().data, small.data);
     let h = cs.health();
     assert_eq!(h.disk_reads, 2);
@@ -216,9 +216,16 @@ async fn boot_reads_headers_not_bodies() {
     let root = root("boot-memory");
     const MIB: usize = 1024 * 1024;
     const BODY: usize = 48 * MIB;
-    // Any valid hash: replay does not verify bodies, and this test only reads headers.
-    let hash = entity("stand-in").content_hash.to_bytes().to_vec();
     let ty = b"test/type";
+    // The record's REAL hash, fed a piece at a time (this test never holds the
+    // body): replay validates the LAST record of a journal, where a crash lands.
+    let piece = vec![b'x'; MIB];
+    let mut hasher =
+        entity_hash::ContentHasher::new("test/type", entity_hash::HASH_ALGORITHM_SHA256).unwrap();
+    for _ in 0..BODY / MIB {
+        hasher.update(&piece);
+    }
+    let hash = hasher.finish().to_bytes().to_vec();
     raw(&root, "entities.log", |h| {
         let payload_len = hash.len() + 2 + ty.len() + BODY;
         let mut head = vec![1u8];
@@ -227,7 +234,6 @@ async fn boot_reads_headers_not_bodies() {
         head.extend_from_slice(&(ty.len() as u16).to_be_bytes());
         head.extend_from_slice(ty);
         append(h, &head);
-        let piece = vec![b'x'; MIB];
         for _ in 0..BODY / MIB {
             append(h, &piece);
         }
@@ -406,4 +412,179 @@ async fn an_unknown_record_is_skipped_and_a_torn_tail_is_cut() {
         "the write after a torn tail was lost"
     );
     assert!(cs.health().journal_bytes > clean);
+}
+
+/// Overwrite `bytes` at `at` in `file`.
+fn write_at(h: &FileSystemSyncAccessHandle, at: u64, bytes: &[u8]) {
+    let opts = FileSystemReadWriteOptions::new();
+    opts.set_at(at as f64);
+    let n = h.write_with_u8_array_and_options(bytes, &opts).unwrap();
+    assert_eq!(n as usize, bytes.len());
+}
+
+/// ⛔ `B-153` H1: one damaged length in the middle of either journal loses that
+/// record and nothing after it, and the file is not truncated. It used to be
+/// treated as a torn tail: the file was cut there and every record after it — a
+/// large body and a small one, a binding — was gone for good.
+#[wasm_bindgen_test]
+async fn a_damaged_record_mid_journal_loses_nothing_after_it() {
+    let root = root("damaged-mid");
+    let (a, b, c, big) = (
+        entity("before-damage"),
+        entity("damaged"),
+        entity("after-damage"),
+        large("after-damage-big", 3 * LINE),
+    );
+    {
+        let (cs, li) = open(&root).await;
+        cs.put(a.clone()).unwrap();
+        li.set(&path("a"), a.content_hash);
+    }
+    // Where the second record of each journal starts.
+    let entities_at = file_size(&root, "entities.log").await;
+    let locations_at = file_size(&root, "locations.log").await;
+    {
+        let (cs, li) = open(&root).await;
+        cs.put(b.clone()).unwrap();
+        li.set(&path("b"), b.content_hash);
+        cs.put(big.clone()).unwrap();
+        cs.put(c.clone()).unwrap();
+        li.set(&path("c"), c.content_hash);
+    }
+    let entities_size = file_size(&root, "entities.log").await;
+    let locations_size = file_size(&root, "locations.log").await;
+    // A length prefix over the record limit, in the record after the first.
+    let absurd = 0xFFFF_FFF0u32.to_be_bytes();
+    raw(&root, "entities.log", |h| {
+        write_at(h, entities_at + 1, &absurd)
+    })
+    .await;
+    raw(&root, "locations.log", |h| {
+        write_at(h, locations_at + 1, &absurd)
+    })
+    .await;
+
+    let (cs, li) = open(&root).await;
+    assert!(cs.has(&a.content_hash));
+    assert!(
+        cs.has(&c.content_hash),
+        "a record after the damage was lost"
+    );
+    assert!(
+        cs.has(&big.content_hash),
+        "a large record after the damage was lost"
+    );
+    assert_eq!(cs.get(&big.content_hash).unwrap().data, big.data);
+    assert!(
+        !cs.has(&b.content_hash),
+        "the damaged record cannot be read"
+    );
+    assert_eq!(li.get(&path("a")), Some(a.content_hash));
+    assert_eq!(
+        li.get(&path("c")),
+        Some(c.content_hash),
+        "a binding after the damage was lost"
+    );
+    let damage = cs.health().journal_damage;
+    assert_eq!(damage.damaged_regions, 1, "{damage:?}");
+    assert_eq!(
+        damage.torn_tail_bytes, 0,
+        "damage is not a torn tail: {damage:?}"
+    );
+    assert_eq!(li.journal_damage().damaged_regions, 1);
+    drop((cs, li));
+    assert_eq!(
+        file_size(&root, "entities.log").await,
+        entities_size,
+        "damage mid-journal must not truncate it"
+    );
+    assert_eq!(file_size(&root, "locations.log").await, locations_size);
+}
+
+/// No build writes a version-0 record, so zeros to the end of a journal are a
+/// torn tail and are cut; the next write lands where they began.
+#[wasm_bindgen_test]
+async fn a_zero_filled_tail_is_cut() {
+    let root = root("zero-tail");
+    let (a, b) = (entity("before-zeros"), entity("after-zeros"));
+    {
+        let (cs, _li) = open(&root).await;
+        cs.put(a.clone()).unwrap();
+    }
+    let clean = file_size(&root, "entities.log").await;
+    raw(&root, "entities.log", |h| append(h, &vec![0u8; 4096])).await;
+    {
+        let (cs, _li) = open(&root).await;
+        let damage = cs.health().journal_damage;
+        assert_eq!(damage.torn_tail_bytes, 4096, "{damage:?}");
+        assert_eq!(damage.damaged_regions, 0, "{damage:?}");
+        assert_eq!(cs.health().journal_bytes, clean, "the zeros were cut");
+        cs.put(b.clone()).unwrap();
+    }
+    let (cs, _li) = open(&root).await;
+    assert!(cs.has(&a.content_hash) && cs.has(&b.content_hash));
+    assert_eq!(cs.health().journal_damage, Default::default());
+}
+
+/// ⛔ `B-153` H2: a put whose record would be over the journal's record limit
+/// is refused — an `Err`, nothing written, nothing held. It used to be written
+/// whole, and the next boot's replay rejected its frame.
+#[wasm_bindgen_test]
+async fn a_record_over_the_limit_is_refused_and_nothing_is_written() {
+    let root = root("over-limit");
+    let small = entity("beside-the-refused-one");
+    let (cs, li) = open(&root).await;
+    cs.put(small.clone()).unwrap();
+    let before = cs.health().journal_bytes;
+    // Over 256 MiB of body. Built without hashing it (the store does not check),
+    // so the test costs one allocation.
+    let huge = Entity {
+        entity_type: "test/huge".into(),
+        data: vec![0u8; 256 * 1024 * 1024 + 1],
+        content_hash: entity("stand-in-for-huge").content_hash,
+    };
+    let hash = huge.content_hash;
+    assert!(
+        cs.put(huge).is_err(),
+        "a record over the limit was accepted"
+    );
+    let h = cs.health();
+    assert_eq!(h.records_refused, 1);
+    assert_eq!(h.journal_bytes, before, "a refused record was written");
+    assert!(!cs.has(&hash));
+    drop((cs, li));
+    let (cs, _li) = open(&root).await;
+    assert!(cs.has(&small.content_hash));
+    assert_eq!(cs.health().journal_damage, Default::default());
+}
+
+/// ⛔ `B-153` M4: a remove whose record does not reach the journal removes
+/// nothing and says so. It used to report `true` and drop the entity from memory,
+/// and the entity was back at the next boot — a deleted file reappearing.
+#[wasm_bindgen_test]
+async fn a_remove_that_did_not_reach_the_journal_removes_nothing() {
+    let root = root("remove-not-durable");
+    let (s, l) = (entity("kept-small"), large("kept-large", 2 * LINE));
+    let (cs, li) = open(&root).await;
+    cs.put(s.clone()).unwrap();
+    cs.put(l.clone()).unwrap();
+    entity_store::opfs::testing::fail_appends(true);
+    let removed = (cs.remove(&s.content_hash), cs.remove(&l.content_hash));
+    entity_store::opfs::testing::fail_appends(false);
+    assert_eq!(
+        removed,
+        (false, false),
+        "a remove that is not durable reported success"
+    );
+    assert!(cs.has(&s.content_hash) && cs.has(&l.content_hash));
+    assert_eq!(cs.get(&l.content_hash).unwrap().data, l.data);
+    assert_eq!(cs.health().remove_write_failures, 2);
+    assert!(
+        cs.remove(&s.content_hash),
+        "a remove that lands still removes"
+    );
+    drop((cs, li));
+    let (cs, _li) = open(&root).await;
+    assert!(!cs.has(&s.content_hash));
+    assert!(cs.has(&l.content_hash));
 }

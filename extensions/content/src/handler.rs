@@ -210,7 +210,7 @@ impl SystemContentHandler {
                         missing.push(h);
                         continue;
                     }
-                    self.content_store.load(&h).await
+                    entity_store::error_as_absent(self.content_store.load(&h).await, &h)
                 }
                 None => None,
             };
@@ -320,12 +320,14 @@ impl SystemContentHandler {
             Ok(p) => p,
             Err(e) => return e,
         };
-        let params: Value = match ciborium::from_reader(ctx.params.data.as_slice()) {
+        let mut params: Value = match ciborium::from_reader(ctx.params.data.as_slice()) {
             Ok(v) => v,
             Err(e) => return bad_request("invalid_params", &format!("cbor: {}", e)),
         };
-        let envelope = params.get("envelope").cloned();
-        let entity_v = params.get("entity").cloned();
+        // Taken, never cloned: the envelope carries every chunk of a file, and a
+        // clone was one more whole copy of it at the peak (`B-153` P3).
+        let envelope = take_field(&mut params, "envelope");
+        let entity_v = take_field(&mut params, "entity");
         let env_present = !matches!(envelope, None | Some(Value::Null));
         let ent_present = !matches!(entity_v, None | Some(Value::Null));
         match (env_present, ent_present) {
@@ -389,15 +391,15 @@ impl SystemContentHandler {
         }
     }
 
-    fn ingest_envelope(&self, envelope: Value, namespace_uri: &str) -> HandlerResult {
+    fn ingest_envelope(&self, mut envelope: Value, namespace_uri: &str) -> HandlerResult {
         // The envelope value here is the in-params envelope shape: a map
         // with optional `root` (inline core/entity map) and optional
         // `included` (map of {content_hash → entity}). We store root +
         // every included entry, validating each included entity's hash
         // matches its key.
         let mut count: u64 = 0;
-        let root_v = envelope.get("root").cloned();
-        let root_entity_opt = match &root_v {
+        let root_v = take_field(&mut envelope, "root");
+        let root_entity_opt = match root_v {
             None | Some(Value::Null) => None,
             Some(v) => match decode_core_entity(v) {
                 Ok(e) => Some(e),
@@ -421,9 +423,10 @@ impl SystemContentHandler {
             Hash::zero()
         };
 
-        if let Some(included_map) = envelope.get("included").and_then(|v| v.as_map().cloned()) {
-            for (key, ent_v) in &included_map {
-                let key_hash = match decode_hash_record(key) {
+        if let Some(Value::Map(included_map)) = take_field(&mut envelope, "included") {
+            // Consumed as it is stored, so each chunk's bytes are held once.
+            for (key, ent_v) in included_map {
+                let key_hash = match decode_hash_record(&key) {
                     Ok(h) => h,
                     Err(msg) => {
                         return bad_request("invalid_envelope", &format!("included key: {}", msg))
@@ -467,7 +470,7 @@ impl SystemContentHandler {
         // and the absence of a table is not an unfilled slot. Same token, same
         // ruling as the tree `put` decode row — this site is in that sweep even
         // though it is a different handler in a different extension.
-        let entity = match decode_core_entity(&entity_v) {
+        let entity = match decode_core_entity(entity_v) {
             Ok(e) => e,
             Err(msg) => return bad_request("invalid_request", &msg),
         };
@@ -630,19 +633,28 @@ fn decode_hash_record(value: &Value) -> Result<Hash, String> {
     Hash::from_bytes(bytes).map_err(|e| e.to_string())
 }
 
+/// Remove and return the first value under text key `key` of a map (`None`
+/// when `value` is not a map or has no such key).
+fn take_field(value: &mut Value, key: &str) -> Option<Value> {
+    let Value::Map(m) = value else { return None };
+    let at = m.iter().position(|(k, _)| k.as_text() == Some(key))?;
+    Some(m.remove(at).1)
+}
+
 /// Decode an inline `core/entity` value (`{type, data, content_hash?}`)
 /// back into a typed `Entity`. We re-encode `data` to CBOR bytes to
 /// preserve byte fidelity for hashing.
-fn decode_core_entity(value: &Value) -> Result<Entity, String> {
-    let m = value
-        .as_map()
-        .ok_or_else(|| "entity not a map".to_string())?;
+fn decode_core_entity(value: Value) -> Result<Entity, String> {
+    let Value::Map(m) = value else {
+        return Err("entity not a map".to_string());
+    };
     let mut etype: Option<String> = None;
     let mut edata: Option<Value> = None;
     for (k, v) in m {
         match k.as_text() {
             Some("type") => etype = v.as_text().map(String::from),
-            Some("data") => edata = Some(v.clone()),
+            // Moved, not cloned: a chunk's `data` is its bytes.
+            Some("data") => edata = Some(v),
             _ => {}
         }
     }

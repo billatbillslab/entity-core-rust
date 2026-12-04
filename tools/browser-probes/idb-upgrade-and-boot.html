@@ -1,0 +1,173 @@
+<!doctype html><meta charset=utf-8><title>idb-upgrade-and-boot</title>
+<body><pre id=out>running…</pre><script>
+// entity-browser-rust DESIGN-2026-11-16-b §8 q3, as ENGINE facts, on a page (the
+// Direct arm upgrades on the main thread). A v1 profile shaped like ours —
+// `entity-peer-X` {entities, locations} + `entity-peer-X-index` {headers, small
+// bodies inline}; SMALL small bodies and LARGE 2 MiB chunks — upgraded to v2 (a
+// `headers` store in the main database) two ways:
+//   scan   fill `headers` from a cursor over every entity, inside onupgradeneeded
+//          (reads every large body once)
+//   index  read the `-index` records BEFORE the upgrade, write them inside it
+//          (reads no entity at all; the design's §4 plan)
+// Also: how long a second open connection (another tab that closes on
+// versionchange) holds the upgrade, and boot with small bodies read by key vs
+// inline in `headers`.
+// Verdict: PASS iff each upgrade produced one header per entity and each boot
+// read every small body. Times and heap are data.
+var SMALL = 20000, SMALL_BYTES = 1024, LARGE = 100, LARGE_BYTES = 2 * 1024 * 1024, INLINE_MAX = 64 * 1024;
+function report(lines, pass){
+  lines.push("result=" + (pass ? "PASS" : "FAIL"));
+  var blob = "\n===PROBE-BEGIN===\n" + lines.join("\n") + "\n===PROBE-END===\n";
+  try { if (typeof dump === "function") dump(blob); } catch (e) {}
+  try { console.log(blob); } catch (e) {}
+  document.getElementById('out').textContent = lines.join("\n");
+  setTimeout(function(){ window.close(); }, 300);
+}
+// Progress as it happens: a hang then says WHERE (the verdict is still the end report).
+function step(l){ var m = "===STEP=== " + l; try { if (typeof dump === "function") dump(m + "\n"); } catch (e) {} try { console.log(m); } catch (e) {} }
+function req(r){ return new Promise(function(ok, err){ r.onsuccess = function(){ ok(r.result); }; r.onerror = function(){ err(r.error); }; }); }
+// Attach BEFORE awaiting anything else: a transaction that completes while
+// nobody listens never resolves (this probe's first cut hung on exactly that).
+function done(tx){ return new Promise(function(ok, err){ tx.oncomplete = function(){ ok(); }; tx.onabort = function(){ err(tx.error || new Error("abort")); }; }); }
+function now(){ return performance.now(); }
+var peakHeap = 0;
+function heap(){ if (performance.memory) peakHeap = Math.max(peakHeap, performance.memory.usedJSHeapSize); }
+function heapNote(h0){ return performance.memory ? " heap_peak_delta_MiB=" + ((peakHeap - h0) / 1048576).toFixed(1) : ""; }
+function key(i){ var k = new Uint8Array(33); k[0] = 0x12; k[1] = i & 0xff; k[2] = (i >> 8) & 0xff; k[3] = (i >> 16) & 0xff; return k; }
+var TYPE = new TextEncoder().encode("system/content/chunk");
+function entityValue(size){ var v = new Uint8Array(2 + TYPE.length + size); v[1] = TYPE.length; v.set(TYPE, 2); v[2 + TYPE.length] = 7; return v; }
+function header(size, inlineBody){ // INDEX_RECORD_V1's shape, approximately
+  var body = inlineBody || new Uint8Array(0), v = new Uint8Array(12 + TYPE.length + body.length);
+  v[0] = 1; v[1] = inlineBody ? 1 : 0; new DataView(v.buffer).setUint32(6, size); v[11] = TYPE.length; v.set(TYPE, 12); v.set(body, 12 + TYPE.length); return v;
+}
+function open(name, version, upgrade){
+  var r = indexedDB.open(name, version);
+  r.onupgradeneeded = function(){ upgrade(r.result, r.transaction); };
+  return r;
+}
+async function cursorAll(store, onValue){
+  var n = 0;
+  await new Promise(function(ok, err){
+    var c = store.openCursor();
+    c.onsuccess = function(){ var cur = c.result; if (!cur) return ok(); onValue(cur.key, cur.value); n++; if ((n & 255) === 0) heap(); cur.continue(); };
+    c.onerror = function(){ err(c.error); };
+  });
+  return n;
+}
+async function deleteDb(name){ await req(indexedDB.deleteDatabase(name)); }
+
+async function buildV1(name){
+  var db = await req(open(name, 1, function(d){ d.createObjectStore("entities"); d.createObjectStore("locations"); }));
+  var idx = await req(open(name + "-index", 1, function(d){ d.createObjectStore("headers"); }));
+  for (var b = 0; b < SMALL; b += 1000) {
+    var tx = db.transaction(["entities", "locations"], "readwrite"), ti = idx.transaction(["headers"], "readwrite");
+    var both = Promise.all([done(tx), done(ti)]);
+    for (var i = b; i < b + 1000; i++) {
+      var v = entityValue(SMALL_BYTES);
+      tx.objectStore("entities").put(v, key(i)); tx.objectStore("locations").put(key(i), "/p/s/" + i);
+      ti.objectStore("headers").put(header(SMALL_BYTES, v.subarray(2 + TYPE.length)), key(i));
+    }
+    await both;
+  }
+  for (var j = 0; j < LARGE; j++) {
+    var tl = db.transaction(["entities", "locations"], "readwrite"), th = idx.transaction(["headers"], "readwrite");
+    var pair = Promise.all([done(tl), done(th)]);
+    tl.objectStore("entities").put(entityValue(LARGE_BYTES), key(SMALL + j)); tl.objectStore("locations").put(key(SMALL + j), "/p/l/" + j);
+    th.objectStore("headers").put(header(LARGE_BYTES, null), key(SMALL + j));
+    await pair;
+  }
+  db.close(); idx.close();
+}
+
+// Upgrade v1 → v2 with another "tab" holding a v1 connection that closes on
+// versionchange. `fromIndex`: records read before the upgrade, written inside it.
+async function upgrade(name, fromIndex){
+  var pre = null, tPre = 0;
+  if (fromIndex) {
+    var t = now(), idx = await req(open(name + "-index", 1, function(){}));
+    pre = [];
+    await cursorAll(idx.transaction(["headers"]).objectStore("headers"), function(k, v){ pre.push([k, v]); });
+    idx.close(); tPre = now() - t;
+  }
+  var other = await req(open(name, 1, function(){}));
+  var closedAfter = null, tOpen = now();
+  other.onversionchange = function(){ closedAfter = now() - tOpen; other.close(); };
+  peakHeap = 0; heap(); var h0 = peakHeap;
+  var blocked = false, filled = 0;
+  var upReq = open(name, 2, function(d, tx){
+    var hs = d.createObjectStore("headers");
+    if (pre) {
+      for (var i = 0; i < pre.length; i++) { hs.put(pre[i][1], pre[i][0]); filled++; }
+      return;
+    }
+    var c = tx.objectStore("entities").openCursor();
+    c.onsuccess = function(){
+      var cur = c.result;
+      if (!cur) return;
+      var v = cur.value, size = v.length - 2 - v[1];
+      hs.put(header(size, size <= INLINE_MAX ? v.subarray(2 + v[1]) : null), cur.key);
+      filled++; if ((filled & 255) === 0) heap();
+      cur.continue();
+    };
+  });
+  upReq.onblocked = function(){ blocked = true; };
+  var db2 = await req(upReq);
+  var tDone = now();
+  db2.close();
+  return { line: "total_ms=" + (tDone - tOpen).toFixed(0) + (fromIndex ? " pre_read_ms=" + tPre.toFixed(0) : "")
+             + " other_conn_closed_after_ms=" + (closedAfter === null ? "never" : closedAfter.toFixed(0))
+             + " blocked_event=" + blocked + " headers_filled=" + filled + heapNote(h0),
+           filled: filled };
+}
+
+(async function(){
+  var r = [], pass = true, base = "probe-up-" + Date.now();
+  r.push("ua=" + navigator.userAgent);
+  r.push("shape small=" + SMALL + "x" + SMALL_BYTES + "B large=" + LARGE + "x" + LARGE_BYTES + "B");
+  try {
+    var variants = ["scan", "index"];
+    for (var vi = 0; vi < variants.length; vi++) {
+      var name = base + "-" + variants[vi];
+      step("build " + variants[vi]);
+      var t0 = now(); await buildV1(name);
+      r.push(variants[vi] + ".build_v1_ms=" + (now() - t0).toFixed(0));
+      if (vi === 0) {
+        step("boot_v1");
+        peakHeap = 0; heap(); var h0 = peakHeap; t0 = now();
+        var d1 = await req(open(name, 1, function(){})), x1 = await req(open(name + "-index", 1, function(){})), inl1 = 0;
+        await cursorAll(x1.transaction(["headers"]).objectStore("headers"), function(k, v){ if (v[1] === 1) inl1++; });
+        var locs = await cursorAll(d1.transaction(["locations"]).objectStore("locations"), function(){});
+        r.push("boot_v1_ms=" + (now() - t0).toFixed(0) + " inline_bodies=" + inl1 + " locations=" + locs + heapNote(h0));
+        d1.close(); x1.close();
+      }
+      step("upgrade " + variants[vi]);
+      var u = await upgrade(name, variants[vi] === "index");
+      r.push(variants[vi] + ".upgrade " + u.line);
+      if (u.filled !== SMALL + LARGE) pass = false;
+      await deleteDb(name + "-index");
+      if (vi === 0) {
+        step("boot_v2");
+        t0 = now();
+        var d3 = await req(open(name, 2, function(){})), smallKeys = [];
+        await cursorAll(d3.transaction(["headers"]).objectStore("headers"), function(k, v){ if (v[1] === 1) smallKeys.push(k); });
+        var es = d3.transaction(["entities"]).objectStore("entities"), got = 0;
+        await Promise.all(smallKeys.map(function(k){ return req(es.get(k)).then(function(v){ if (v) got++; }); }));
+        await cursorAll(d3.transaction(["locations"]).objectStore("locations"), function(){});
+        r.push("boot_v2_keyed_ms=" + (now() - t0).toFixed(0) + " small_bodies_read=" + got);
+        if (got !== SMALL) pass = false;
+        t0 = now(); var inl = 0;
+        await cursorAll(d3.transaction(["headers"]).objectStore("headers"), function(k, v){ if (v[1] === 1) inl++; });
+        await cursorAll(d3.transaction(["locations"]).objectStore("locations"), function(){});
+        r.push("boot_v2_inline_ms=" + (now() - t0).toFixed(0) + " small_bodies_read=" + inl);
+        if (inl !== SMALL) pass = false;
+        d3.close();
+      }
+      await deleteDb(name);
+    }
+  } catch (err) {
+    r.push("probe=THREW:" + (err && (err.name + ":" + err.message)));
+    pass = false;
+  }
+  report(r, pass);
+})();
+</script>

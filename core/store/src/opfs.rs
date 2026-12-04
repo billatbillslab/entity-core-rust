@@ -27,9 +27,16 @@
 //! Each record is `[version:u8] [length:u32 big-endian] [payload]`. The
 //! version byte is forward-compat: if we ever change the payload schema,
 //! bump version. Older records replay against their version; newer
-//! records ignored or upgraded at compaction. Length-prefix makes torn-
-//! write recovery cheap — on replay, if remaining bytes < `length`, the
-//! file is truncated at the record's start.
+//! records ignored or upgraded at compaction. The format and the replay live
+//! in `journal.rs`, which runs natively under `make test` too.
+//!
+//! ⛔ **Only a torn TAIL is truncated** (`B-153` H1): a final record that runs
+//! past the end of the file, or zeros to the end. Any other frame that is not a
+//! record is damage — replay resyncs to the next record that validates (a put
+//! whose body hashes to its key) and **truncates nothing**, so one damaged
+//! length no longer deletes every record after it. Counted in
+//! [`OpfsHealth::journal_damage`]. ⛔ And a writer refuses a record over the
+//! record limit rather than framing one replay would reject (H2).
 //!
 //! Custom binary, NOT CBOR. CBOR framing adds parse cost for zero benefit
 //! when the writer controls both sides of the wire.
@@ -97,36 +104,15 @@ use web_sys::{
     FileSystemReadWriteOptions, FileSystemSyncAccessHandle,
 };
 
+pub use crate::journal::JournalDamage;
+use crate::journal::{
+    encode_entity_record, encode_entity_remove, encode_location_remove, encode_location_set,
+    replay_entities, replay_locations, EntityMirror, JournalError, JournalSource, LargeEntry,
+};
 use crate::{
     CasError, ContentStore, Header, LocationEntry, LocationIndex, MemoryContentStore,
     MemoryLocationIndex, StoreError, LARGE_BODY_BYTES,
 };
-
-// ---------------------------------------------------------------------------
-// Record format constants
-// ---------------------------------------------------------------------------
-
-/// Current record version. Bumped on payload schema changes. In
-/// `entities.log` it is the PUT record; removes have their own version so a
-/// build from before them skips them rather than misreading them.
-const RECORD_VERSION: u8 = 1;
-
-/// `entities.log` remove record: `[hash: wire form]`. Only this build and later
-/// write or read it; an older build skips it (unknown version), which is the
-/// only rollback-safe choice, since version 1 is the put every build reads.
-const RECORD_VERSION_ENTITY_REMOVE: u8 = 2;
-
-/// The replay's read window. Boot holds this plus the small bodies.
-const REPLAY_WINDOW: usize = 1024 * 1024;
-
-/// Location op codes.
-const LOC_OP_SET: u8 = 0;
-const LOC_OP_REMOVE: u8 = 1;
-
-/// Maximum reasonable record length. Protects replay against absurd values
-/// from corrupted length prefixes (e.g., reading random bytes interpreted as
-/// a u32). 256 MB ceiling — well above any plausible single entity.
-const MAX_RECORD_LEN: u32 = 256 * 1024 * 1024;
 
 const FILENAME_ENTITIES: &str = "entities.log";
 const FILENAME_LOCATIONS: &str = "locations.log";
@@ -143,6 +129,15 @@ pub enum OpfsError {
     Io(String),
     #[error("journal decode: {0}")]
     Decode(String),
+}
+
+impl From<JournalError> for OpfsError {
+    fn from(e: JournalError) -> Self {
+        match e {
+            JournalError::Io(m) => OpfsError::Io(m),
+            other => OpfsError::Decode(other.to_string()),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -252,6 +247,8 @@ impl JournalHandle {
 
     /// Append `bytes` at the current cursor and flush. Updates `self.size`.
     fn append_and_flush(&mut self, bytes: &[u8]) -> Result<(), OpfsError> {
+        #[cfg(feature = "testing")]
+        testing::append_fault()?;
         let opts = FileSystemReadWriteOptions::new();
         opts.set_at(self.size as f64);
         let written = self
@@ -301,6 +298,17 @@ impl JournalHandle {
             .flush()
             .map_err(|e| OpfsError::Io(format!("flush after truncate: {e:?}")))?;
         Ok(())
+    }
+}
+
+impl JournalSource for JournalHandle {
+    fn source_size(&self) -> u64 {
+        self.size
+    }
+
+    fn read_at(&self, at: u64, buf: &mut [u8]) -> Result<(), JournalError> {
+        self.read_exact_at(at, buf)
+            .map_err(|e| JournalError::Io(e.to_string()))
     }
 }
 
@@ -393,14 +401,6 @@ impl OpfsStore {
 // OpfsContentStore
 // ---------------------------------------------------------------------------
 
-/// Where a large body sits in `entities.log`, and what it is. The body itself
-/// is not in memory; `get` reads it from `at`.
-struct LargeEntry {
-    header: Header,
-    /// File offset of the body's first byte.
-    at: u64,
-}
-
 struct ContentInner {
     journal: JournalHandle,
     large: HashMap<Hash, LargeEntry>,
@@ -409,6 +409,9 @@ struct ContentInner {
     held_large_bytes: u64,
     disk_reads: u64,
     disk_read_errors: u64,
+    damage: JournalDamage,
+    records_refused: u64,
+    remove_write_failures: u64,
 }
 
 /// What [`OpfsContentStore`] holds, and where. The Worker arm's half of the
@@ -428,6 +431,16 @@ pub struct OpfsHealth {
     /// Size of `entities.log`, including what has been removed (nothing
     /// compacts it yet).
     pub journal_bytes: u64,
+    /// What this open's replay of `entities.log` found wrong with it. Damage is
+    /// stepped over and kept, never truncated (`B-153` H1). **Should be all 0
+    /// but `torn_tail_bytes`.**
+    pub journal_damage: JournalDamage,
+    /// Puts refused because the record would be over the journal's record limit
+    /// (`B-153` H2): an `Err` to the caller, nothing written. Should be 0.
+    pub records_refused: u64,
+    /// Removes whose remove record could not be written: the entity is kept and
+    /// the remove reported `false` (`B-153` M4). Should be 0.
+    pub remove_write_failures: u64,
 }
 
 pub struct OpfsContentStore {
@@ -449,21 +462,18 @@ impl OpfsContentStore {
         let small = MemoryContentStore::new();
         let mut large = HashMap::new();
         let mut resident_bytes = 0u64;
-        let good_end = replay_entities(
+        let end = replay_entities(
             &journal,
-            &small,
-            &mut large,
-            &mut resident_bytes,
-            large_body_bytes,
+            &mut EntityMirror {
+                small: &small,
+                large: &mut large,
+                resident_bytes: &mut resident_bytes,
+                large_body_bytes,
+            },
         )?;
-        if good_end < journal.size {
-            // Torn record at the tail — truncate.
-            tracing::warn!(
-                journal_size = journal.size,
-                good_end,
-                "entities.log torn at tail, truncating"
-            );
-            journal.truncate(good_end)?;
+        // ⛔ Only a torn TAIL is cut (`journal.rs`); damage is kept in the file.
+        if let Some(at) = end.truncate_to {
+            journal.truncate(at)?;
         }
         let held_large_bytes = large.values().map(|e: &LargeEntry| e.header.size).sum();
         Ok(Self {
@@ -475,6 +485,9 @@ impl OpfsContentStore {
                 held_large_bytes,
                 disk_reads: 0,
                 disk_read_errors: 0,
+                damage: end.damage,
+                records_refused: 0,
+                remove_write_failures: 0,
             }),
             large_body_bytes,
         })
@@ -496,6 +509,9 @@ impl OpfsContentStore {
             disk_reads: inner.disk_reads,
             disk_read_errors: inner.disk_read_errors,
             journal_bytes: inner.journal.size,
+            journal_damage: inner.damage.clone(),
+            records_refused: inner.records_refused,
+            remove_write_failures: inner.remove_write_failures,
         }
     }
 }
@@ -509,7 +525,17 @@ impl ContentStore for OpfsContentStore {
             // re-seeds every core type at every boot).
             return Ok(hash);
         }
-        let record = encode_entity_record(&hash, &entity);
+        // ⛔ A record replay would reject is refused, never written (`B-153` H2):
+        // over the record limit it was framed with a wrapped length and lost at
+        // the next boot.
+        let record = match encode_entity_record(&hash, &entity) {
+            Ok(r) => r,
+            Err(e) => {
+                self.lock().records_refused += 1;
+                tracing::error!(hash = %hash, size = entity.data.len(), error = %e, "opfs entities.log: put refused");
+                return Err(StoreError::Internal(format!("opfs entities.log: {e}")));
+            }
+        };
         let mut inner = self.lock();
         let record_start = inner.journal.size;
         // The maps move only once the bytes are on disk, so a failed append
@@ -585,6 +611,12 @@ impl ContentStore for OpfsContentStore {
 
     /// Removes the entity and appends a remove record, so it stays removed after
     /// a restart. The bytes stay in `entities.log` until it is compacted (P4).
+    ///
+    /// ⛔ **A remove whose record did not land removes nothing** (`B-153` M4):
+    /// the entity stays, in memory as on disk, the remove returns `false`, and it
+    /// is counted (`remove_write_failures`). It used to leave memory and return
+    /// `true`, and the entity came back at the next boot — a deleted file
+    /// reappearing.
     fn remove(&self, hash: &Hash) -> bool {
         let mut inner = self.lock();
         let size = if let Some(h) = self.small.header(hash) {
@@ -595,9 +627,9 @@ impl ContentStore for OpfsContentStore {
             return false;
         };
         if let Err(e) = inner.journal.append_and_flush(&encode_entity_remove(hash)) {
-            // Removed from memory but not from disk: it is back at the next boot,
-            // which is what every remove did before remove records existed.
-            tracing::error!(hash = %hash, error = %e, "opfs entities.log: remove record not written");
+            inner.remove_write_failures += 1;
+            tracing::error!(hash = %hash, error = %e, "opfs entities.log: remove record not written; the entity is kept");
+            return false;
         }
         if self.small.remove(hash) {
             inner.resident_bytes -= size;
@@ -618,6 +650,7 @@ impl ContentStore for OpfsContentStore {
 
 pub struct OpfsLocationIndex {
     memory: MemoryLocationIndex,
+    damage: JournalDamage,
     journal: Mutex<RefCell<JournalHandle>>,
     /// Paths whose last journal write failed, so memory is ahead of disk. A
     /// same-hash `set` of one of these is written, not skipped: it is the retry.
@@ -632,20 +665,24 @@ impl OpfsLocationIndex {
     fn new(mut journal: JournalHandle) -> Result<Self, OpfsError> {
         let memory = MemoryLocationIndex::new();
         let bytes = journal.read_all()?;
-        let good_end = replay_locations(&bytes, &memory)?;
-        if good_end < bytes.len() as u64 {
-            tracing::warn!(
-                journal_size = bytes.len(),
-                good_end,
-                "locations.log torn at tail, truncating"
-            );
-            journal.truncate(good_end)?;
+        let end = replay_locations(bytes.as_slice(), &memory)?;
+        drop(bytes);
+        // ⛔ Only a torn TAIL is cut (`journal.rs`); damage is kept in the file.
+        if let Some(at) = end.truncate_to {
+            journal.truncate(at)?;
         }
         Ok(Self {
             memory,
+            damage: end.damage,
             journal: Mutex::new(RefCell::new(journal)),
             unsynced: Mutex::new(HashSet::new()),
         })
+    }
+
+    /// What this open's replay of `locations.log` found wrong with it (`B-153`
+    /// H1). Damage is stepped over and kept, never truncated.
+    pub fn journal_damage(&self) -> JournalDamage {
+        self.damage.clone()
     }
 
     /// The path is bound to `hash` in memory and on disk, so a set of it is a
@@ -674,7 +711,7 @@ impl OpfsLocationIndex {
     }
 
     fn append_set(&self, path: &str, hash: &Hash) -> Result<(), OpfsError> {
-        let bytes = encode_location_set(path, hash);
+        let bytes = encode_location_set(path, hash)?;
         let guard = self
             .journal
             .lock()
@@ -684,7 +721,7 @@ impl OpfsLocationIndex {
     }
 
     fn append_remove(&self, path: &str) -> Result<(), OpfsError> {
-        let bytes = encode_location_remove(path);
+        let bytes = encode_location_remove(path)?;
         let guard = self
             .journal
             .lock()
@@ -778,368 +815,27 @@ impl LocationIndex for OpfsLocationIndex {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Record encoding
-// ---------------------------------------------------------------------------
+/// Faults a browser test plants in the journals. Never in a shipped build.
+#[cfg(feature = "testing")]
+pub mod testing {
+    use super::OpfsError;
 
-/// Wrap a payload with the outer frame: `[version][length: u32 BE][payload]`.
-fn frame_record(payload: Vec<u8>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(5 + payload.len());
-    out.push(RECORD_VERSION);
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(&payload);
-    out
-}
-
-fn encode_entity_record(hash: &Hash, entity: &Entity) -> Vec<u8> {
-    let hash_bytes = hash.to_bytes();
-    let type_bytes = entity.entity_type.as_bytes();
-    let mut payload =
-        Vec::with_capacity(hash_bytes.len() + 2 + type_bytes.len() + entity.data.len());
-    payload.extend_from_slice(&hash_bytes);
-    payload.extend_from_slice(&(type_bytes.len() as u16).to_be_bytes());
-    payload.extend_from_slice(type_bytes);
-    payload.extend_from_slice(&entity.data);
-    frame_record(payload)
-}
-
-fn encode_entity_remove(hash: &Hash) -> Vec<u8> {
-    let payload = hash.to_bytes().to_vec();
-    let mut out = Vec::with_capacity(5 + payload.len());
-    out.push(RECORD_VERSION_ENTITY_REMOVE);
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(&payload);
-    out
-}
-
-fn decode_entity_remove(payload: &[u8]) -> Result<Hash, OpfsError> {
-    let hash_len = head_hash_len(payload)?;
-    if payload.len() != hash_len {
-        return Err(OpfsError::Decode(
-            "entity remove record: wrong length".into(),
-        ));
+    thread_local! {
+        static FAIL_APPENDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
-    Hash::from_bytes(payload).map_err(|e| OpfsError::Decode(format!("hash: {e}")))
-}
 
-fn encode_location_set(path: &str, hash: &Hash) -> Vec<u8> {
-    let path_bytes = path.as_bytes();
-    let hash_bytes = hash.to_bytes();
-    let mut payload = Vec::with_capacity(1 + 2 + path_bytes.len() + hash_bytes.len());
-    payload.push(LOC_OP_SET);
-    payload.extend_from_slice(&(path_bytes.len() as u16).to_be_bytes());
-    payload.extend_from_slice(path_bytes);
-    payload.extend_from_slice(&hash_bytes);
-    frame_record(payload)
-}
+    /// Make every journal append fail (a full disk, a lost handle) until set
+    /// back. Reads are untouched.
+    pub fn fail_appends(on: bool) {
+        FAIL_APPENDS.with(|f| f.set(on));
+    }
 
-fn encode_location_remove(path: &str) -> Vec<u8> {
-    let path_bytes = path.as_bytes();
-    let mut payload = Vec::with_capacity(1 + 2 + path_bytes.len());
-    payload.push(LOC_OP_REMOVE);
-    payload.extend_from_slice(&(path_bytes.len() as u16).to_be_bytes());
-    payload.extend_from_slice(path_bytes);
-    frame_record(payload)
-}
-
-// ---------------------------------------------------------------------------
-// Replay
-// ---------------------------------------------------------------------------
-
-/// Walk `entities.log`, building the small-body mirror and the large-body
-/// index. Returns the byte offset of the first torn / corrupt record (or the
-/// file's size if the journal is clean). Callers truncate the file to it.
-///
-/// ⛔ **Never reads a large body.** The file is read through a bounded window
-/// ([`ChunkReader`]); a large record's header is read and its body skipped, so
-/// what a boot holds is the small bodies plus one window, whatever the
-/// journal's size (`B-153`). It used to read the whole file into one buffer.
-///
-/// Record versions: 1 = entity put, 2 = entity remove. A build from before
-/// remove records skips version 2 as an unknown version, so a rollback reads a
-/// removed entity as held — what every remove meant before.
-fn replay_entities(
-    journal: &JournalHandle,
-    small: &MemoryContentStore,
-    large: &mut HashMap<Hash, LargeEntry>,
-    resident_bytes: &mut u64,
-    large_body_bytes: usize,
-) -> Result<u64, OpfsError> {
-    let size = journal.size;
-    let mut reader = ChunkReader::new(journal);
-    let mut cursor = 0u64;
-    while cursor < size {
-        let record_start = cursor;
-        if size - cursor < 5 {
-            return Ok(record_start);
+    pub(super) fn append_fault() -> Result<(), OpfsError> {
+        if FAIL_APPENDS.with(|f| f.get()) {
+            return Err(OpfsError::Io(
+                "QuotaExceededError: injected by a test".into(),
+            ));
         }
-        let frame = reader.bytes(cursor, 5)?;
-        let version = frame[0];
-        let length = u32::from_be_bytes([frame[1], frame[2], frame[3], frame[4]]);
-        if length > MAX_RECORD_LEN {
-            tracing::warn!(
-                at = record_start,
-                length,
-                "entities.log frame invalid, truncating"
-            );
-            return Ok(record_start);
-        }
-        let payload_start = cursor + 5;
-        let payload_end = payload_start + length as u64;
-        if payload_end > size {
-            // Truncated payload at the tail.
-            return Ok(record_start);
-        }
-        let result = match version {
-            RECORD_VERSION => replay_entity_put(
-                &mut reader,
-                payload_start,
-                length as usize,
-                small,
-                large,
-                resident_bytes,
-                large_body_bytes,
-            ),
-            RECORD_VERSION_ENTITY_REMOVE => reader
-                .bytes(payload_start, length as usize)
-                .and_then(decode_entity_remove)
-                .map(|hash| {
-                    if let Some(h) = small.header(&hash) {
-                        small.remove(&hash);
-                        *resident_bytes -= h.size;
-                    } else {
-                        large.remove(&hash);
-                    }
-                }),
-            _ => {
-                // Unknown version — skip (forward-compat).
-                tracing::warn!(version, "entities.log unknown record version, skipping");
-                Ok(())
-            }
-        };
-        if let Err(e) = result {
-            tracing::warn!(at = record_start, error = %e, "entities.log record decode failed, skipping");
-        }
-        cursor = payload_end;
-    }
-    Ok(size)
-}
-
-/// One put record. The prefix (hash, type) is always read; the body only if it
-/// is small.
-fn replay_entity_put(
-    reader: &mut ChunkReader<'_>,
-    payload_start: u64,
-    length: usize,
-    small: &MemoryContentStore,
-    large: &mut HashMap<Hash, LargeEntry>,
-    resident_bytes: &mut u64,
-    large_body_bytes: usize,
-) -> Result<(), OpfsError> {
-    // The hash's width follows its own format byte (§8.4.5).
-    let first = reader.bytes(payload_start, length.min(1))?;
-    let hash_len = head_hash_len(first)?;
-    if length < hash_len + 2 {
-        return Err(OpfsError::Decode("entity payload too short".into()));
-    }
-    let head = reader.bytes(payload_start, hash_len + 2)?;
-    let hash =
-        Hash::from_bytes(&head[..hash_len]).map_err(|e| OpfsError::Decode(format!("hash: {e}")))?;
-    let type_len = u16::from_be_bytes([head[hash_len], head[hash_len + 1]]) as usize;
-    let body_offset = hash_len + 2 + type_len;
-    if body_offset > length {
-        return Err(OpfsError::Decode("entity_type truncated".into()));
-    }
-    let data_len = length - body_offset;
-    if data_len > large_body_bytes {
-        let type_bytes = reader.bytes(payload_start + (hash_len + 2) as u64, type_len)?;
-        let entity_type = std::str::from_utf8(type_bytes)
-            .map_err(|e| OpfsError::Decode(format!("entity_type utf-8: {e}")))?
-            .to_string();
-        if small.has(&hash) || large.contains_key(&hash) {
-            return Ok(());
-        }
-        large.insert(
-            hash,
-            LargeEntry {
-                header: Header {
-                    entity_type,
-                    size: data_len as u64,
-                },
-                at: payload_start + body_offset as u64,
-            },
-        );
-        return Ok(());
-    }
-    let payload = reader.bytes(payload_start, length)?;
-    let entity_type = std::str::from_utf8(&payload[hash_len + 2..body_offset])
-        .map_err(|e| OpfsError::Decode(format!("entity_type utf-8: {e}")))?
-        .to_string();
-    if small.has(&hash) || large.contains_key(&hash) {
-        return Ok(());
-    }
-    *resident_bytes += data_len as u64;
-    let _ = small.put(Entity {
-        entity_type,
-        data: payload[body_offset..].to_vec(),
-        content_hash: hash,
-    });
-    Ok(())
-}
-
-/// Sequential reads of a journal through one reused buffer of at least
-/// [`REPLAY_WINDOW`] bytes. A request outside the buffer refills it from the
-/// requested offset, so skipping a large body costs nothing.
-struct ChunkReader<'a> {
-    journal: &'a JournalHandle,
-    buf: Vec<u8>,
-    start: u64,
-}
-
-impl<'a> ChunkReader<'a> {
-    fn new(journal: &'a JournalHandle) -> Self {
-        Self {
-            journal,
-            buf: Vec::new(),
-            start: 0,
-        }
-    }
-
-    /// `len` bytes at `at`. The caller has checked `at + len` is within the file.
-    fn bytes(&mut self, at: u64, len: usize) -> Result<&[u8], OpfsError> {
-        let end = at + len as u64;
-        if at < self.start || end > self.start + self.buf.len() as u64 {
-            let available = (self.journal.size - at) as usize;
-            let want = len.max(REPLAY_WINDOW).min(available);
-            if want < len {
-                return Err(OpfsError::Decode("read past the end of the journal".into()));
-            }
-            self.buf.resize(want, 0);
-            self.journal.read_exact_at(at, &mut self.buf)?;
-            self.start = at;
-        }
-        let off = (at - self.start) as usize;
-        Ok(&self.buf[off..off + len])
-    }
-}
-
-fn replay_locations(bytes: &[u8], memory: &MemoryLocationIndex) -> Result<u64, OpfsError> {
-    let mut cursor = 0usize;
-    while cursor < bytes.len() {
-        let record_start = cursor;
-        let (version, length, payload_start) = match read_frame(bytes, cursor) {
-            FrameResult::Ok {
-                version,
-                length,
-                payload_start,
-            } => (version, length, payload_start),
-            FrameResult::Torn => return Ok(record_start as u64),
-            FrameResult::Invalid(msg) => {
-                tracing::warn!(at = record_start, reason = %msg, "locations.log frame invalid, truncating");
-                return Ok(record_start as u64);
-            }
-        };
-        let payload_end = payload_start + length;
-        if payload_end > bytes.len() {
-            return Ok(record_start as u64);
-        }
-        let payload = &bytes[payload_start..payload_end];
-
-        if version != RECORD_VERSION {
-            tracing::warn!(version, "locations.log unknown record version, skipping");
-        } else if let Err(e) = apply_location_record(payload, memory) {
-            tracing::warn!(at = record_start, error = %e, "locations.log record decode failed, skipping");
-        }
-        cursor = payload_end;
-    }
-    Ok(bytes.len() as u64)
-}
-
-enum FrameResult {
-    Ok {
-        version: u8,
-        length: usize,
-        payload_start: usize,
-    },
-    /// Frame header itself is truncated (< 5 bytes remaining).
-    Torn,
-    /// Frame header is present but corrupt (length absurdly large, etc.).
-    Invalid(String),
-}
-
-fn read_frame(bytes: &[u8], cursor: usize) -> FrameResult {
-    if bytes.len() - cursor < 5 {
-        return FrameResult::Torn;
-    }
-    let version = bytes[cursor];
-    let length = u32::from_be_bytes([
-        bytes[cursor + 1],
-        bytes[cursor + 2],
-        bytes[cursor + 3],
-        bytes[cursor + 4],
-    ]);
-    if length > MAX_RECORD_LEN {
-        return FrameResult::Invalid(format!("record length {length} exceeds max"));
-    }
-    FrameResult::Ok {
-        version,
-        length: length as usize,
-        payload_start: cursor + 5,
-    }
-}
-
-/// Wire length of the hash at the head of `payload`, read from its own leading
-/// format byte.
-///
-/// **Never assume a width** (`SPECIFICATION-FORMAT` §8.4.5): the writer emits
-/// `Hash::to_bytes`, which is 33 bytes under ECFv1-SHA-256 (`0x00`) and 49
-/// under ECFv1-SHA-384 (`0x01`). A fixed 33 here framed every subsequent field
-/// from the wrong offset the moment a peer's home format was not SHA-256 — a
-/// write-shape/read-shape asymmetry inside one file, silent while one algorithm
-/// ships. Single-byte format codes only, as everywhere else in this tree: no
-/// multi-byte LEB128 code is allocated (v7.67 §5.4).
-fn head_hash_len(payload: &[u8]) -> Result<usize, OpfsError> {
-    let code = *payload
-        .first()
-        .ok_or_else(|| OpfsError::Decode("payload carries no hash".into()))?;
-    entity_hash::digest_len_for_format(code)
-        .map(|digest| 1 + digest)
-        .ok_or_else(|| OpfsError::Decode(format!("unsupported content_hash_format {code:#04x}")))
-}
-
-fn apply_location_record(payload: &[u8], memory: &MemoryLocationIndex) -> Result<(), OpfsError> {
-    if payload.is_empty() {
-        return Err(OpfsError::Decode("location payload empty".into()));
-    }
-    let op = payload[0];
-    if payload.len() < 3 {
-        return Err(OpfsError::Decode("location payload truncated".into()));
-    }
-    let path_len = u16::from_be_bytes([payload[1], payload[2]]) as usize;
-    let path_start = 3;
-    let path_end = path_start + path_len;
-    if path_end > payload.len() {
-        return Err(OpfsError::Decode("location path truncated".into()));
-    }
-    let path = std::str::from_utf8(&payload[path_start..path_end])
-        .map_err(|e| OpfsError::Decode(format!("path utf-8: {e}")))?;
-    match op {
-        LOC_OP_SET => {
-            let hash_start = path_end;
-            // Width follows the hash's own format byte, never a constant (§8.4.5).
-            let hash_end = hash_start + head_hash_len(&payload[hash_start..])?;
-            if hash_end > payload.len() {
-                return Err(OpfsError::Decode("location hash truncated".into()));
-            }
-            let hash = Hash::from_bytes(&payload[hash_start..hash_end])
-                .map_err(|e| OpfsError::Decode(format!("hash: {e}")))?;
-            memory.set(path, hash);
-            Ok(())
-        }
-        LOC_OP_REMOVE => {
-            memory.remove(path);
-            Ok(())
-        }
-        other => Err(OpfsError::Decode(format!("unknown location op: {other}"))),
+        Ok(())
     }
 }

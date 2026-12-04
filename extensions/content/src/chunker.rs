@@ -104,8 +104,7 @@ pub fn create_blob_fastcdc(
 /// Reads from `reader` in `max_size`-sized windows, emits chunks to
 /// `store` as they're found. **Produces byte-identical chunk boundaries
 /// as `create_blob_fastcdc` on the same input** (cross-impl gate
-/// CONTENT v3.5 §3.6.5) — uses the same `find_boundary` function over
-/// the same gear-table fingerprint.
+/// CONTENT v3.5 §3.6.5) — it is [`FastCdcChunker`] over a `Read`.
 ///
 /// Steady-state memory: `max_size` bytes (2 MiB for the v3.6 1 MiB default
 /// target). A 10 GB file streams through this with constant ~8 MiB
@@ -118,77 +117,157 @@ pub fn create_blob_fastcdc_stream<R: std::io::Read>(
     mut reader: R,
     target_size: usize,
 ) -> Result<Hash, ChunkerError> {
-    let params = CdcParams::from_target(target_size).map_err(ChunkerError::Invalid)?;
-    let mut buf: Vec<u8> = Vec::with_capacity(params.max_size);
-    let mut chunks: Vec<Hash> = Vec::new();
-    let mut total_size: u64 = 0;
+    let mut chunker = FastCdcChunker::new(target_size)?;
+    let mut window = vec![0u8; chunker.window_bytes()];
     let mut eof = false;
-
-    while !eof || !buf.is_empty() {
-        // Fill the buffer up to max_size.
-        if !eof && buf.len() < params.max_size {
-            let want = params.max_size - buf.len();
-            buf.resize(buf.len() + want, 0);
-            let head = buf.len() - want;
-            let mut filled = 0;
-            while filled < want {
-                match reader.read(&mut buf[head + filled..]) {
-                    Ok(0) => {
-                        eof = true;
-                        break;
-                    }
-                    Ok(n) => filled += n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(ChunkerError::Entity(format!("read: {e}"))),
-                }
+    loop {
+        while !eof && chunker.wants_more() {
+            match reader.read(&mut window) {
+                Ok(0) => eof = true,
+                Ok(n) => chunker.push(&window[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(ChunkerError::Entity(format!("read: {e}"))),
             }
-            // Truncate any unread tail.
-            buf.truncate(head + filled);
         }
-
-        if buf.is_empty() {
-            break;
-        }
-
-        // Find the next boundary within the current window. Treat
-        // offset=0 (we slid the buffer); find_boundary returns an
-        // absolute index into `buf`.
-        let end = if buf.len() <= params.min_size {
-            // Final piece: emit as-is.
-            buf.len()
-        } else {
-            find_boundary(&buf, 0, &params)
-        };
-
-        let chunk_hash = put_chunk(store, &buf[..end])?;
-        chunks.push(chunk_hash);
-        total_size += end as u64;
-        buf.drain(..end);
-
-        // If we hit EOF and the buffer is drained, we're done.
-        if eof && buf.is_empty() {
-            break;
+        match chunker.next_chunk(eof)? {
+            Some(chunk) => {
+                store.put(chunk)?;
+            }
+            None if eof => break,
+            None => {}
         }
     }
+    Ok(store.put(chunker.blob()?)?)
+}
 
-    put_blob(
-        store,
-        total_size,
-        target_size as u64,
-        CONTENT_CHUNKING_FASTCDC,
-        &chunks,
-    )
+/// ⭐ **FastCDC/NC2 (§3.6) one piece at a time: bytes in as they are read,
+/// chunk entities out as soon as their boundary is certain.**
+///
+/// For a caller whose bytes arrive asynchronously (a browser `File` read in
+/// slices), which a `std::io::Read` cannot express. It holds at most
+/// `max_size` plus one pushed piece, so a file of any size costs a few MiB.
+///
+/// **Byte-identical to [`create_blob_fastcdc`]** on the same bytes, however
+/// they are split into pushes: a boundary depends only on the bytes in
+/// `[offset + min_size, offset + max_size)`, so it is cut only once `max_size`
+/// bytes are buffered, or at the end of the input.
+///
+/// ```text
+/// push(..) while wants_more() · next_chunk(eof) until None · blob()
+/// ```
+pub struct FastCdcChunker {
+    params: CdcParams,
+    target_size: usize,
+    buf: Vec<u8>,
+    total_size: u64,
+    chunks: Vec<Hash>,
+}
+
+impl FastCdcChunker {
+    /// `target_size` MUST be > 0.
+    pub fn new(target_size: usize) -> Result<Self, ChunkerError> {
+        let params = CdcParams::from_target(target_size).map_err(ChunkerError::Invalid)?;
+        Ok(Self {
+            buf: Vec::new(),
+            params,
+            target_size,
+            total_size: 0,
+            chunks: Vec::new(),
+        })
+    }
+
+    /// The largest push that never grows the buffer: the largest chunk this
+    /// chunker can cut.
+    pub fn window_bytes(&self) -> usize {
+        self.params.max_size
+    }
+
+    /// Fewer bytes are buffered than the next cut needs.
+    pub fn wants_more(&self) -> bool {
+        self.buf.len() < self.params.max_size
+    }
+
+    /// Bytes buffered and not yet cut.
+    pub fn buffered(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Append the next bytes of the input.
+    ///
+    /// The buffer grows to exactly what an input under one window needs (a
+    /// small file costs its own size), and once an input reaches a window it is
+    /// sized ONCE for a full window plus a push of up to [`Self::window_bytes`],
+    /// so no later push reallocates, and so copies, it.
+    pub fn push(&mut self, bytes: &[u8]) {
+        let needed = self.buf.len() + bytes.len();
+        if needed > self.buf.capacity() {
+            let room = if needed < self.params.max_size {
+                needed
+            } else {
+                needed.max(2 * self.params.max_size)
+            };
+            self.buf.reserve_exact(room - self.buf.len());
+        }
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// The next chunk entity, when its boundary is certain: `max_size` bytes
+    /// are buffered, or `eof` says no more are coming. `None` means push more
+    /// (or, at `eof`, that every chunk has been cut).
+    pub fn next_chunk(&mut self, eof: bool) -> Result<Option<Entity>, ChunkerError> {
+        if self.buf.is_empty() || (!eof && self.wants_more()) {
+            return Ok(None);
+        }
+        let end = if self.buf.len() <= self.params.min_size {
+            // Final piece: too small to split further.
+            self.buf.len()
+        } else {
+            find_boundary(&self.buf, 0, &self.params)
+        };
+        let chunk = chunk_entity(&self.buf[..end])?;
+        self.buf.drain(..end);
+        self.chunks.push(chunk.content_hash);
+        self.total_size += end as u64;
+        Ok(Some(chunk))
+    }
+
+    /// Bytes cut into chunks so far.
+    pub fn total_size(&self) -> u64 {
+        self.total_size
+    }
+
+    /// The `system/content/blob` manifest over every chunk cut. Call after
+    /// `next_chunk(true)` has returned `None`; bytes still buffered are an error,
+    /// because a manifest that leaves them out names a different file.
+    pub fn blob(&self) -> Result<Entity, ChunkerError> {
+        if !self.buf.is_empty() {
+            return Err(ChunkerError::Invalid(
+                "blob() with bytes not yet cut into chunks",
+            ));
+        }
+        blob_entity(
+            self.total_size,
+            self.target_size as u64,
+            CONTENT_CHUNKING_FASTCDC,
+            &self.chunks,
+        )
+    }
 }
 
 /// Build + store a single `system/content/chunk` entity.
 fn put_chunk(store: &Arc<dyn ContentStore>, payload: &[u8]) -> Result<Hash, ChunkerError> {
-    let data = entity_ecf::to_ecf(&ciborium::Value::Map(vec![(
-        entity_ecf::text("payload"),
-        ciborium::Value::Bytes(payload.to_vec()),
-    )]));
-    let chunk =
-        Entity::new(TYPE_CONTENT_CHUNK, data).map_err(|e| ChunkerError::Entity(e.to_string()))?;
-    Ok(store.put(chunk)?)
+    Ok(store.put(chunk_entity(payload)?)?)
+}
+
+/// A `system/content/chunk` entity over `payload`: the ECF of
+/// `{payload: <bstr>}`, written straight from the slice. (Building the `Value`
+/// first held the payload twice: its own copy and the encoding.)
+fn chunk_entity(payload: &[u8]) -> Result<Entity, ChunkerError> {
+    let mut data = Vec::with_capacity(payload.len() + 18);
+    entity_ecf::encode_head(&mut data, 5 << 5, 1);
+    entity_ecf::encode_cbor_text(&mut data, "payload");
+    entity_ecf::encode_cbor_bstr(&mut data, payload);
+    Entity::new(TYPE_CONTENT_CHUNK, data).map_err(|e| ChunkerError::Entity(e.to_string()))
 }
 
 /// Build + store the `system/content/blob` manifest. `chunks` is the
@@ -201,6 +280,16 @@ fn put_blob(
     chunking: u64,
     chunks: &[Hash],
 ) -> Result<Hash, ChunkerError> {
+    Ok(store.put(blob_entity(total_size, chunk_size, chunking, chunks)?)?)
+}
+
+/// The `system/content/blob` manifest entity.
+fn blob_entity(
+    total_size: u64,
+    chunk_size: u64,
+    chunking: u64,
+    chunks: &[Hash],
+) -> Result<Entity, ChunkerError> {
     let chunks_arr = ciborium::Value::Array(chunks.iter().map(hash_to_bstr).collect::<Vec<_>>());
     let data = entity_ecf::to_ecf(&ciborium::Value::Map(vec![
         (
@@ -217,9 +306,7 @@ fn put_blob(
         ),
         (entity_ecf::text("chunks"), chunks_arr),
     ]));
-    let blob =
-        Entity::new(TYPE_CONTENT_BLOB, data).map_err(|e| ChunkerError::Entity(e.to_string()))?;
-    Ok(store.put(blob)?)
+    Entity::new(TYPE_CONTENT_BLOB, data).map_err(|e| ChunkerError::Entity(e.to_string()))
 }
 
 /// Render a `Hash` as a 33-byte CBOR bstr (`algorithm || digest`) — the
@@ -336,6 +423,109 @@ mod tests {
         let blob_buf = s1.get(&buffered_hash).unwrap();
         let blob_stream = s2.get(&stream_hash).unwrap();
         assert_eq!(blob_buf.data, blob_stream.data, "blob data byte-identical");
+    }
+
+    /// ⭐ The incremental chunker cuts the buffered chunker's chunks however the
+    /// input is split into pushes — the property that keeps a file uploaded in
+    /// slices the same file (same blob hash) as one chunked whole.
+    #[test]
+    fn fastcdc_chunker_is_byte_identical_to_buffered_for_any_push_split() {
+        let noise = |len: usize, mut rng: u64| -> Vec<u8> {
+            (0..len)
+                .map(|_| {
+                    rng = rng
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (rng >> 24) as u8
+                })
+                .collect()
+        };
+        let target = 4096;
+        let max = CdcParams::from_target(target).unwrap().max_size;
+        let min = CdcParams::from_target(target).unwrap().min_size;
+        // Empty, under min, exactly min, exactly max, max + 1, many chunks,
+        // and a long run of one byte (every cut forced at max).
+        let inputs: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            noise(100, 1),
+            noise(min, 2),
+            noise(max, 3),
+            noise(max + 1, 4),
+            noise(1 << 18, 5),
+            vec![0xAB; 5 * max + 17],
+        ];
+        for raw in &inputs {
+            let s1 = store();
+            let buffered = create_blob_fastcdc(&s1, raw, target).unwrap();
+            for split in [1usize, 7, 1000, max - 1, max, max + 3, 1 << 20] {
+                let s2 = store();
+                let mut chunker = FastCdcChunker::new(target).unwrap();
+                let mut at = 0;
+                loop {
+                    while at < raw.len() && chunker.wants_more() {
+                        let end = (at + split).min(raw.len());
+                        chunker.push(&raw[at..end]);
+                        at = end;
+                    }
+                    let eof = at == raw.len();
+                    match chunker.next_chunk(eof).unwrap() {
+                        Some(chunk) => {
+                            assert!(
+                                chunker.buffered() < max + split,
+                                "holds at most max + one push"
+                            );
+                            s2.put(chunk).unwrap();
+                        }
+                        None if eof => break,
+                        None => {}
+                    }
+                }
+                assert_eq!(chunker.total_size(), raw.len() as u64);
+                let blob = chunker.blob().unwrap();
+                assert_eq!(
+                    blob.content_hash,
+                    buffered,
+                    "len {} split {split}: the incremental chunker cut a different file",
+                    raw.len()
+                );
+                assert_eq!(
+                    s1.len(),
+                    s2.len() + 1,
+                    "len {} split {split}: same chunks",
+                    raw.len()
+                );
+            }
+        }
+    }
+
+    /// The chunk body is written by hand; it must be the ECF `to_ecf` writes,
+    /// at every bstr head width, or chunk hashes stop matching other seats'.
+    #[test]
+    fn a_chunk_body_is_the_ecf_of_its_payload() {
+        for len in [0usize, 1, 23, 24, 255, 256, 65_535, 65_536, (1 << 20) + 3] {
+            let payload = vec![0x5au8; len];
+            let want = entity_ecf::to_ecf(&ciborium::Value::Map(vec![(
+                entity_ecf::text("payload"),
+                ciborium::Value::Bytes(payload.clone()),
+            )]));
+            assert_eq!(chunk_entity(&payload).unwrap().data, want, "len {len}");
+        }
+    }
+
+    #[test]
+    fn fastcdc_chunker_refuses_a_manifest_over_bytes_not_yet_cut() {
+        let mut chunker = FastCdcChunker::new(4096).unwrap();
+        chunker.push(&[1, 2, 3]);
+        assert!(
+            chunker.next_chunk(false).unwrap().is_none(),
+            "not certain before eof"
+        );
+        assert!(
+            chunker.blob().is_err(),
+            "a manifest without the buffered bytes names a different file"
+        );
+        assert!(chunker.next_chunk(true).unwrap().is_some());
+        assert!(chunker.blob().is_ok());
     }
 
     #[test]

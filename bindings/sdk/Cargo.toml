@@ -85,6 +85,10 @@ wasm-bindgen-futures = "0.4"
 wasm-bindgen = "0.2"
 js-sys = "0.3"
 
+# `tests/idb_barrier_browser.rs` (gate 8's SDK half, `make test-browser`).
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"
+
 # `tests/connect_renew_dialer_side.rs` needs §4.4's policy union, which reads the
 # `system/capability` handler; entity-sdk's own feature set does not compile it
 # (a consumer enables it on `entity-peer`, as `entity-browser-rust` does). Test

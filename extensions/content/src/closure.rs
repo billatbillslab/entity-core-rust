@@ -29,7 +29,7 @@ use entity_hash::Hash;
 use entity_store::ContentStore;
 use thiserror::Error;
 
-use crate::verify::{blob_chunk_hashes, VerifyError};
+use crate::verify::{blob_chunk_hashes_async, VerifyError};
 
 /// Initial `GET_BATCH_SIZE` per CONTENT v3.6 §7.1 streaming wire ingest.
 /// Sender-side batching SHOULD (§7.4 transport-aware batching responsibility
@@ -125,8 +125,10 @@ pub async fn ensure_closure(
     }
 
     // Step 2 — enumerate chunks. blob_chunk_hashes validates the entity
-    // type and decodes the in-order chunk list.
-    let (_total_size, chunk_hashes) = blob_chunk_hashes(store, &blob_hash)?;
+    // type and decodes the in-order chunk list. ⛔ Read with `load` (`B-153`
+    // M1): a large file's manifest is itself over the large-body line, and a
+    // sync `get` of a held cold one reported `BlobMissing` here.
+    let (_total_size, chunk_hashes) = blob_chunk_hashes_async(store, &blob_hash).await?;
 
     // Step 3/4 — drain missing chunks in GET_BATCH_SIZE windows with
     // partial-sync retries.

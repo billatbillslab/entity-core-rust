@@ -2807,7 +2807,9 @@ impl RevisionHandler {
         for h in &hashes {
             if valid_hashes.contains(h) {
                 // `load`: a value may be a large body the store keeps on disk.
-                if let Some(entity) = self.content_store.load(h).await {
+                if let Some(entity) =
+                    entity_store::error_as_absent(self.content_store.load(h).await, h)
+                {
                     found.push(entity_ecf::Value::Bytes(h.to_bytes().to_vec()));
                     included.insert(*h, entity);
                 } else {

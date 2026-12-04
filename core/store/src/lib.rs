@@ -1090,6 +1090,8 @@ pub struct NotifyingContentStore {
     inner: Arc<dyn ContentStore>,
     sync_hooks: RwLock<Vec<Arc<dyn SyncContentHook>>>,
     on_store_broadcast: Arc<dyn Fn(ContentStoreEvent) + Send + Sync>,
+    /// Whether the broadcast has anyone to tell ([`Self::with_listeners`]).
+    listening: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl NotifyingContentStore {
@@ -1101,7 +1103,19 @@ impl NotifyingContentStore {
             inner,
             sync_hooks: RwLock::new(Vec::new()),
             on_store_broadcast,
+            listening: Arc::new(|| true),
         }
+    }
+
+    /// Say whether the broadcast has any receiver. With no hook and no
+    /// receiver a put builds no event: the event owns a clone of the entity,
+    /// so without this every body stored was copied once more for nobody
+    /// (`B-153` P3, measured on the browser's upload path). ⚠ A receiver that
+    /// subscribes and does not keep up holds every event it has not read, up
+    /// to the channel's capacity: whole bodies, not headers.
+    pub fn with_listeners(mut self, listening: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        self.listening = listening;
+        self
     }
 
     /// Register a synchronous hook. Hooks fire in registration order.
@@ -1124,6 +1138,11 @@ impl ContentStore for NotifyingContentStore {
             return Ok(hash);
         }
 
+        let hooks: Vec<Arc<dyn SyncContentHook>> = self.sync_hooks.read().unwrap().clone();
+        if hooks.is_empty() && !(self.listening)() {
+            return self.inner.put(entity);
+        }
+
         // Store the entity in the inner store.
         let result = self.inner.put(entity.clone())?;
 
@@ -1134,7 +1153,6 @@ impl ContentStore for NotifyingContentStore {
         };
 
         // Phase 1: synchronous hooks in registration order.
-        let hooks: Vec<Arc<dyn SyncContentHook>> = self.sync_hooks.read().unwrap().clone();
         for hook in &hooks {
             if let Err(halt) = hook.on_content_stored(&event) {
                 tracing::warn!(
@@ -1202,15 +1220,35 @@ impl Header {
     }
 }
 
+/// What [`ContentStore::load`] answers: the entity, `Ok(None)` when it is not
+/// held, and **`Err` when it is held and cannot be produced** — a read that
+/// failed, or bytes that do not re-hash to their key. `EIO` is not `ENOENT`
+/// (`entity-browser-rust` `DESIGN-2026-11-16-b` §1): an error is never absence.
+pub type LoadResult = Result<Option<Entity>, StoreError>;
+
+/// ⚠ **Collapses a store error to absence** — what every `load` caller did
+/// before [`LoadResult`] could tell them apart. Logged, never silent. A caller
+/// whose answer can carry `500 storage_error` should match the `Err` instead;
+/// every use of this is a site that does not yet (`B-153`, ask `K-41`).
+pub fn error_as_absent(result: LoadResult, hash: &Hash) -> Option<Entity> {
+    match result {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::error!(%hash, error = %e, "a held entity could not be read — answered as not held");
+            None
+        }
+    }
+}
+
 /// What [`ContentStore::load`] returns: `Send` on native, where handlers are
 /// `Send`; not on wasm, where a store's futures (IndexedDB) cannot be. The same
 /// split as `entity_handler::Handler`.
 #[cfg(not(target_arch = "wasm32"))]
 pub type LoadFuture<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Option<Entity>> + Send + 'a>>;
+    std::pin::Pin<Box<dyn std::future::Future<Output = LoadResult> + Send + 'a>>;
 /// What [`ContentStore::load`] returns (wasm: not `Send`).
 #[cfg(target_arch = "wasm32")]
-pub type LoadFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Option<Entity>> + 'a>>;
+pub type LoadFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = LoadResult> + 'a>>;
 
 /// A content-addressed entity store.
 ///
@@ -1241,10 +1279,11 @@ pub trait ContentStore: Send + Sync {
     /// a synchronous `get` of it is `None` (`DESIGN-2026-11-15-b` §2).
     ///
     /// The body comes back by value and the caller holds it as long as it
-    /// needs it; nothing is pinned. The default is `get`, which is the whole
-    /// answer for a store that keeps every body in memory.
+    /// needs it; nothing is pinned. **`Err` is not absence** ([`LoadResult`]).
+    /// The default is `get`, which is the whole answer for a store that keeps
+    /// every body in memory.
     fn load<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a> {
-        Box::pin(std::future::ready(self.get(hash)))
+        Box::pin(std::future::ready(Ok(self.get(hash))))
     }
 
     /// Remove an entity. Returns true if it was present.
@@ -1763,11 +1802,17 @@ pub mod sqlite;
 #[cfg(feature = "persist")]
 pub mod persist;
 
+#[cfg(any(test, all(target_arch = "wasm32", feature = "wasm-persist")))]
+mod journal;
+
 #[cfg(all(target_arch = "wasm32", feature = "wasm-persist"))]
 pub mod opfs;
 
 #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
 pub mod idb;
+
+#[cfg(any(all(target_arch = "wasm32", feature = "wasm-idb-persist"), test))]
+mod write_behind;
 
 #[cfg(test)]
 pub(crate) mod test_suite;
@@ -1776,6 +1821,11 @@ pub(crate) mod test_suite;
 pub enum StoreError {
     #[error("store error: {0}")]
     Internal(String),
+    /// The store refused the write rather than hold more of it in memory: a
+    /// bound on bytes not yet on disk is set, and they are at it (core §4.9(c):
+    /// *signal, never silently drop*). The write did not happen.
+    #[error("{0}")]
+    Full(String),
 }
 
 #[cfg(test)]
@@ -2275,6 +2325,29 @@ mod tests {
 
     fn test_entity(label: &str) -> Entity {
         Entity::new("test/type", entity_ecf::to_ecf(&entity_ecf::text(label))).unwrap()
+    }
+
+    /// Nobody listening: the put is stored and no event is built. A listener
+    /// arriving later is told about the next one.
+    #[test]
+    fn a_put_with_nobody_listening_builds_no_event() {
+        let inner = Arc::new(MemoryContentStore::new());
+        let events: Arc<Mutex<Vec<ContentStoreEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let listening = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = listening.clone();
+        let store =
+            NotifyingContentStore::new(inner, Arc::new(move |e| sink.lock().unwrap().push(e)))
+                .with_listeners(Arc::new(move || {
+                    flag.load(std::sync::atomic::Ordering::Relaxed)
+                }));
+        let a = test_entity("a");
+        store.put(a.clone()).unwrap();
+        assert!(store.has(&a.content_hash), "stored");
+        assert!(events.lock().unwrap().is_empty(), "no event for nobody");
+        listening.store(true, std::sync::atomic::Ordering::Relaxed);
+        store.put(test_entity("b")).unwrap();
+        assert_eq!(events.lock().unwrap().len(), 1);
     }
 
     #[test]

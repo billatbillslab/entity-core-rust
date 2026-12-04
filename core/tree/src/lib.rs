@@ -1144,7 +1144,9 @@ impl TreeHandler {
         // `load`, not `get`: the body may be a large one the store keeps on
         // disk, which a synchronous read answers with `None`.
         let loaded = match self.location_index.get(&target_path) {
-            Some(hash) => self.content_store.load(&hash).await,
+            Some(hash) => {
+                entity_store::error_as_absent(self.content_store.load(&hash).await, &hash)
+            }
             None => None,
         };
         match loaded {
@@ -2601,14 +2603,17 @@ impl TreeHandler {
             if bindings.values().any(|bh| bh == h) || *h == snapshot.content_hash {
                 continue;
             }
-            if let Some(entity) = self.content_store.load(h).await {
+            if let Some(entity) = entity_store::error_as_absent(self.content_store.load(h).await, h)
+            {
                 envelope.include(entity);
             }
         }
 
         // Data entities referenced by bindings (`load`: one may be large and cold)
         for hash in bindings.values() {
-            if let Some(entity) = self.content_store.load(hash).await {
+            if let Some(entity) =
+                entity_store::error_as_absent(self.content_store.load(hash).await, hash)
+            {
                 envelope.include(entity);
             }
         }

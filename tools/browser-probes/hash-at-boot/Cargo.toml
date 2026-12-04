@@ -1,0 +1,43 @@
+# The wasm half of `hash-at-boot.html` (DESIGN-2026-11-16-b §8 q8 in
+# entity-browser-rust): what re-hashing every resident small body costs at boot,
+# in wasm, with the real `entity-hash`. Its own workspace — never a member, never
+# shipped. Built by `make probe-hash-at-boot-build` into `pkg/` (git-ignored).
+[package]
+name = "hash-at-boot-probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+entity-hash = { path = "../../../core/hash" }
+wasm-bindgen = "=0.2.129"
+
+[workspace]
+
+# The shipping app's profile (entity-browser-rust Cargo.toml [profile.release]):
+# size-optimized, fat LTO, entity-hash at 2 — and sha2 NOT listed, so at "z".
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "unwind"
+
+[profile.release.package.entity-hash]
+opt-level = 2
+
+# The same with sha2 speed-tuned too — the variant the app does not ship today.
+[profile.sha2fast]
+inherits = "release"
+
+[profile.sha2fast.package.entity-hash]
+opt-level = 2
+
+[profile.sha2fast.package.sha2]
+opt-level = 2
+
+[profile.sha2fast.package.block-buffer]
+opt-level = 2

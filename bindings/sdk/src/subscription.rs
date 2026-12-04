@@ -724,7 +724,7 @@ impl PeerContext {
             .duration_since(web_time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let bare_pattern = format!("system/sdk/subs/{}", sub_nonce);
+        let bare_pattern = format!("{SDK_SUBS}{}", sub_nonce);
 
         // Register through the SDK primitive — writes interface + handler
         // + grant tree entries and installs the body adapter into the
@@ -1614,6 +1614,105 @@ fn parse_subscription_id(result: &Entity) -> Option<String> {
 // Tests
 // ---------------------------------------------------------------------------
 
+/// The SDK-internal namespace every L1 subscription's delivery handler is
+/// registered under (§11.5.7): `system/sdk/subs/{nonce}`.
+const SDK_SUBS: &str = "system/sdk/subs/";
+
+/// ⛔ **A durable store outlives the session that wrote its SDK subscriptions**
+/// (`B-153`, measured 2026-11-16 on the browser's Worker arm, OPFS: +27
+/// subscriptions, +27 signatures, +136 paths and ~20 KB of journal per reload,
+/// none ever removed). Each L1 subscription registers its own delivery handler
+/// under [`SDK_SUBS`] and is torn down by its handle's `Drop`, which a page
+/// unload or a killed process never runs. When a peer context is built nothing
+/// of this session is registered yet, so every such registration in the tree is
+/// a previous session's, and its subscriptions deliver to a handler that no
+/// longer exists.
+///
+/// This removes what [`L1SubscriptionHandle`]'s `Drop` and
+/// [`RegisteredHandler::close`] would have: each subscription delivering to
+/// this peer's [`SDK_SUBS`] (its binding and its retention), and the handler,
+/// interface and grant entries. ⛔ Not a grant's signature binding
+/// (`system/signature/{grant}`): only `keep` writes or unbinds a signature
+/// pointer, and it has no unbind yet (entity-browser-rust's tracker, `K-39`), so
+/// one small binding per registration still outlives it. Only delivery
+/// addresses that name THIS peer are touched: a subscription a remote
+/// peer holds here delivers elsewhere. Returns the paths removed.
+///
+/// ⛔ **And each one leaves the subscription ENGINE too** (`B-153` H3). The
+/// engine's routing index is loaded from the tree inside `PeerBuilder::build`
+/// (`Engine::load`), before this runs, so removing the tree entry alone left
+/// every swept subscription matching writes for the whole session: measured
+/// 2026-11-16, three swept subscriptions → three notifications built and three
+/// local deliveries dispatched to handlers that no longer exist, per matching
+/// write (`a_swept_subscription_no_longer_routes_and_binds_no_lost_marker`).
+pub(crate) fn sweep_previous_sessions(
+    peer: &entity_peer::Peer,
+    shared: &PeerShared,
+    peer_id: &str,
+) -> usize {
+    #[cfg(feature = "subscription")]
+    let engine = peer.subscription_engine();
+    #[cfg(not(feature = "subscription"))]
+    let _ = peer;
+    let index = shared.location_index.as_ref();
+    let local_deliver = format!("/{peer_id}/{SDK_SUBS}");
+    let sub_prefix = format!("/{peer_id}/system/subscription/");
+    let mut removed = 0usize;
+    for entry in index.list(&sub_prefix) {
+        let Some(sub) = shared.content_store.get(&entry.hash) else {
+            continue;
+        };
+        let Ok(v) = ciborium::from_reader::<ciborium::Value, _>(sub.data.as_slice()) else {
+            continue;
+        };
+        let field = |k: &str| {
+            v.as_map().and_then(|m| {
+                m.iter()
+                    .find(|(key, _)| key.as_text() == Some(k))
+                    .map(|(_, val)| val.clone())
+            })
+        };
+        let delivers_here = field("deliver_uri")
+            .and_then(|u| u.as_text().map(|t| t.starts_with(&local_deliver)))
+            .unwrap_or(false);
+        if !delivers_here {
+            continue;
+        }
+        index.remove(&entry.path);
+        shared.retentions.release_bound_at(&entry.path);
+        #[cfg(feature = "subscription")]
+        if let Some(engine) = engine {
+            // The id the engine registered it under is the entity's own
+            // (`decode_subscription_entity`); the path's last segment is the
+            // same id as the subscribe handler binds it.
+            let id = field("subscription_id")
+                .and_then(|v| v.as_text().map(str::to_string))
+                .unwrap_or_else(|| entry.path[sub_prefix.len()..].to_string());
+            engine.remove(&id);
+        }
+        removed += 1;
+    }
+    for prefix in [
+        format!("/{peer_id}/{SDK_SUBS}"),
+        format!("/{peer_id}/system/handler/{SDK_SUBS}"),
+        format!("/{peer_id}/system/capability/grants/{SDK_SUBS}"),
+    ] {
+        for entry in index.list(&prefix) {
+            if index.remove(&entry.path).is_some() {
+                removed += 1;
+            }
+        }
+    }
+    if removed > 0 {
+        tracing::info!(
+            peer_id,
+            removed,
+            "sdk: removed a previous session's subscriptions from the tree"
+        );
+    }
+    removed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1639,6 +1738,38 @@ mod tests {
     /// event lands on the broadcast.
     async fn pump() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    /// `B-153`: a dropped subscription leaves nothing bound but its grant's
+    /// signature pointer (`K-39`).
+    #[tokio::test]
+    async fn a_dropped_subscription_leaves_no_binding_behind() {
+        let ctx = make_peer_context();
+        let pid = ctx.peer_id().to_string();
+        let shared = ctx.peer_shared();
+        // Signature pointers aside: only `keep` may unbind one, and it cannot
+        // yet (`K-39`).
+        let all = || {
+            shared
+                .location_index
+                .list(&format!("/{pid}/"))
+                .iter()
+                .filter(|e| !e.path.contains("/system/signature/"))
+                .count()
+        };
+        let before = all();
+        let handle = ctx
+            .subscribe(format!("/{pid}/app/test/drop/*"), |_| {})
+            .await
+            .unwrap();
+        assert!(all() > before);
+        drop(handle);
+        pump().await;
+        assert_eq!(
+            all(),
+            before,
+            "a closed subscription left bindings in the tree"
+        );
     }
 
     #[tokio::test]
@@ -2503,5 +2634,189 @@ mod tests {
         drop(handle);
 
         assert!(ctx.subscription().list().is_empty());
+    }
+
+    /// ⛔ `B-153` H3: the sweep that removes a previous session's subscriptions
+    /// from a durable tree must also take them out of the subscription ENGINE.
+    /// `PeerBuilder::build` loads the engine's routing index from the tree
+    /// (`Engine::load`) before the SDK sweeps it, so a sweep that only edits the
+    /// tree left every swept subscription matching writes for the whole session,
+    /// each delivery dispatched to a handler that no longer exists. (Measured:
+    /// 3 swept → 3 deliveries per matching write, each reported 200, so 0 `lost`
+    /// chain-error markers — wasted routing, not tree growth. The test asserts
+    /// both stay at 0.)
+    ///
+    /// A subscription that does not deliver to this peer's SDK namespace (a
+    /// remote's, or one registered without the SDK) is not the sweep's, and must
+    /// still route.
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        feature = "sqlite",
+        feature = "subscription"
+    ))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_swept_subscription_no_longer_routes_and_binds_no_lost_marker() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct TempDb(std::path::PathBuf);
+        impl Drop for TempDb {
+            fn drop(&mut self) {
+                for ext in ["db", "db-wal", "db-shm"] {
+                    let mut p = self.0.clone();
+                    p.set_extension(ext);
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+        let unique = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!("entity-sdk-swept-routes-{unique}.db"));
+        let _cleanup = TempDb(db_path.clone());
+        let seed = [23u8; 32];
+        let pid = Keypair::from_seed(seed).peer_id().to_string();
+        let build = || {
+            PeerContextBuilder::new()
+                .keypair(Keypair::from_seed(seed))
+                .sqlite(&db_path)
+                .build()
+                .unwrap()
+        };
+        let chain_errors = |ctx: &PeerContext| {
+            ctx.peer_shared()
+                .location_index
+                .list(&format!("/{pid}/system/runtime/chain-errors/"))
+                .len()
+        };
+        let foreign_id = "not-the-sdks-subscription";
+        {
+            let ctx = build();
+            for i in 0..3 {
+                let h = ctx
+                    .subscribe(format!("/{pid}/app/test/swept/s{i}/*"), |_| {})
+                    .await
+                    .unwrap();
+                // The session ends without the handle's Drop, as a page unload does.
+                std::mem::forget(h);
+            }
+            // A subscription that delivers somewhere other than this peer's SDK
+            // namespace (here: another peer's inbox), written to the tree as a
+            // remote's subscribe would leave it: not the sweep's to remove.
+            let shared = ctx.peer_shared();
+            let token = shared
+                .content_store
+                .put(make_entity("test/token", "foreign-token"))
+                .unwrap();
+            let other = Keypair::from_seed([24u8; 32]).peer_id().to_string();
+            let text = |t: &str| ciborium::Value::Text(t.to_string());
+            let sub = ciborium::Value::Map(vec![
+                (text("subscription_id"), text(foreign_id)),
+                (text("pattern"), text(&format!("/{pid}/app/test/foreign/*"))),
+                (
+                    text("events"),
+                    ciborium::Value::Array(vec![text("created"), text("updated")]),
+                ),
+                (text("deliver_uri"), text(&format!("/{other}/app/inbox"))),
+                (text("deliver_operation"), text("notify")),
+                (
+                    text("subscriber_identity"),
+                    ciborium::Value::Bytes(shared.identity_hash.to_bytes()),
+                ),
+                (
+                    text("deliver_token"),
+                    ciborium::Value::Bytes(token.to_bytes()),
+                ),
+                (text("created_at"), ciborium::Value::Integer(1u64.into())),
+            ]);
+            let mut data = Vec::new();
+            ciborium::into_writer(&sub, &mut data).unwrap();
+            let sub = shared
+                .content_store
+                .put(Entity::new("system/subscription", data).unwrap())
+                .unwrap();
+            shared
+                .location_index
+                .set(&format!("/{pid}/system/subscription/{foreign_id}"), sub);
+        }
+
+        let ctx = build();
+        let engine = ctx.peer().subscription_engine().unwrap().clone();
+        let attempted = Arc::new(AtomicUsize::new(0));
+        let seen = attempted.clone();
+        engine.add_deliver_hook("h3-count", move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+        });
+        let matched: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let m = matched.clone();
+        engine.add_emit_hook("h3-match", move |ev| {
+            m.lock().unwrap().push(ev.subscription_id.clone());
+        });
+        // A real session subscribes too, which is what starts the engine's
+        // delivery workers: without one, queued deliveries are never attempted
+        // and the measurement below would read 0 for the wrong reason.
+        let live = Arc::new(AtomicUsize::new(0));
+        let live_sink = live.clone();
+        let _live = ctx
+            .subscribe(format!("/{pid}/app/test/live/*"), move |_| {
+                live_sink.fetch_add(1, Ordering::SeqCst);
+            })
+            .await
+            .unwrap();
+        let markers_before = chain_errors(&ctx);
+        for i in 0..3 {
+            ctx.store()
+                .put(
+                    &format!("/{pid}/app/test/swept/s{i}/write"),
+                    make_entity("test/v", &format!("w{i}")),
+                )
+                .unwrap();
+        }
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let attempted = attempted.load(Ordering::SeqCst);
+        let markers = chain_errors(&ctx) - markers_before;
+        let routed = matched.lock().unwrap().len();
+        eprintln!(
+            "H3 measure: notifications routed = {routed}, deliveries attempted = {attempted}, \
+             chain-error markers bound = {markers}"
+        );
+        assert_eq!(
+            routed, 0,
+            "a swept subscription still matched {routed} writes"
+        );
+        ctx.store()
+            .put(
+                &format!("/{pid}/app/test/live/write"),
+                make_entity("test/v", "live"),
+            )
+            .unwrap();
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            live.load(Ordering::SeqCst),
+            1,
+            "this session's own subscription must still deliver"
+        );
+        assert_eq!(
+            attempted, 0,
+            "a swept subscription still routed {attempted} deliveries to a dead handler"
+        );
+        assert_eq!(
+            markers, 0,
+            "a swept subscription bound {markers} chain-error markers into the durable tree"
+        );
+        ctx.store()
+            .put(
+                &format!("/{pid}/app/test/foreign/write"),
+                make_entity("test/v", "foreign"),
+            )
+            .unwrap();
+        assert!(
+            matched.lock().unwrap().iter().any(|id| id == foreign_id),
+            "the sweep took a subscription that is not the SDK's out of the engine"
+        );
     }
 }

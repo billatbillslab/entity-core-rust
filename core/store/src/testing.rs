@@ -73,7 +73,7 @@ impl ContentStore for ColdBodiesStore {
         {
             self.loads.fetch_add(1, Ordering::Relaxed);
         }
-        Box::pin(std::future::ready(entity))
+        Box::pin(std::future::ready(Ok(entity)))
     }
 
     fn remove(&self, hash: &Hash) -> bool {
@@ -119,7 +119,9 @@ mod tests {
         assert_eq!(header.size, (LARGE_BODY_BYTES + 1) as u64);
         assert_eq!(store.cold_misses(), 1, "a header is not a miss");
 
-        let loaded = futures_lite_block_on(store.load(&large)).expect("load reads a cold body");
+        let loaded = futures_lite_block_on(store.load(&large))
+            .expect("the read succeeds")
+            .expect("load reads a cold body");
         assert_eq!(loaded.data.len(), LARGE_BODY_BYTES + 1);
         assert_eq!((store.cold_misses(), store.loads()), (1, 1));
     }

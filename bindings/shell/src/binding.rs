@@ -106,6 +106,16 @@ pub trait PeerBinding {
     /// entity" from any other error via this `Option`.
     fn get_entity(&self, peer_id: &str, path: &str) -> Option<EntityRead>;
 
+    /// The type and size of the entity at `path`, without reading its body:
+    /// `Some` when one is bound there even if [`Self::get_entity`] cannot read
+    /// it synchronously (a store that keeps large bodies on disk answers a
+    /// synchronous read of one with `None`). `cat` asks this before it says
+    /// *not found*. Default `None`: a binding whose `get_entity` always reads
+    /// what it holds needs nothing here.
+    fn entity_header(&self, _peer_id: &str, _path: &str) -> Option<(String, u64)> {
+        None
+    }
+
     /// Read the entity with `hash_hex` content hash from `peer_id`'s
     /// store, or `None` when no such entity is reachable. Used by
     /// `inspect dump`. Default returns `None` so bindings without

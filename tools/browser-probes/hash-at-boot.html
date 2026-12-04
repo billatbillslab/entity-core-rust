@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>hash-at-boot probe</title>
+<!--
+  entity-browser-rust DESIGN-2026-11-16-b §8 q8 (R2): what re-hashing the resident
+  small bodies costs at boot, in wasm, with the real entity-hash. Two builds of the
+  same crate (hash-at-boot/): `z` is the shipping profile (sha2 at opt-level "z"),
+  `fast` speed-tunes sha2. Needs an http origin; build first (README).
+-->
+<script type="module">
+const out = (s) => { try { dump(s + "\n"); } catch (_) {} console.log(s); };
+const WORK = [[20000, 1024], [320, 65536], [2000, 10240]];
+out("===PROBE-BEGIN===");
+out("ua=" + navigator.userAgent);
+for (const v of ["z", "fast"]) {
+  const m = await import(`./hash-at-boot/pkg-${v}/hash_at_boot_probe.js`);
+  await m.default();
+  m.hash_bodies(100, 1024); // warm
+  for (const [n, sz] of WORK) {
+    const runs = [];
+    for (let r = 0; r < 3; r++) runs.push(m.hash_bodies(n, sz)[0]);
+    const mib = (n * sz) / 1048576;
+    const best = Math.min(...runs);
+    out(`build=${v} count=${n} size=${sz} MiB=${mib.toFixed(1)} ms=${runs.map(x => x.toFixed(0)).join("/")} MiB_per_s=${(mib / (best / 1000)).toFixed(0)}`);
+  }
+}
+out("result=PASS");
+out("===PROBE-END===");
+setTimeout(() => window.close(), 200);
+</script>

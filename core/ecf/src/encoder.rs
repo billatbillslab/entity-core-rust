@@ -72,6 +72,20 @@ pub fn ecf_for_hash(entity_type: &str, data: &[u8]) -> Vec<u8> {
     output
 }
 
+/// [`ecf_for_hash`] as the bytes around `data`: `(prefix, suffix)`, so that
+/// `prefix ‖ data ‖ suffix` is exactly `ecf_for_hash(entity_type, data)`. A
+/// hasher fed the three parts never copies the body (`ecf_for_hash` builds a
+/// copy of it to hash, on every entity created).
+pub fn ecf_for_hash_parts(entity_type: &str) -> (Vec<u8>, Vec<u8>) {
+    let mut prefix = Vec::with_capacity(6);
+    prefix.push(MAJOR_MAP | 2);
+    encode_cbor_text(&mut prefix, "data");
+    let mut suffix = Vec::with_capacity(6 + entity_type.len() + 9);
+    encode_cbor_text(&mut suffix, "type");
+    encode_cbor_text(&mut suffix, entity_type);
+    (prefix, suffix)
+}
+
 /// Encode `{type, data}` for hash computation, with a Value for data.
 ///
 /// Convenience variant that ECF-encodes the value first, then calls

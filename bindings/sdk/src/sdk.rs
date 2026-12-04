@@ -924,6 +924,88 @@ pub enum SdkError {
         code: Option<String>,
         message: String,
     },
+    /// ⭐ The write was accepted and is **held and retried**, but it is not on
+    /// disk yet: the commit that held it failed, or a failed one's retry is
+    /// backed off (`DESIGN-2026-11-16-b` §1b). Never say *failed* for this —
+    /// say *not saved yet*, and await `idb_checkpoint()`
+    /// `.eventually_durable_through(seq)` to say *saved*.
+    #[error("not saved yet: {message} — the write is held and retried")]
+    NotYetSaved {
+        /// The store sequence that, once on disk, makes this write saved.
+        seq: u64,
+        /// What the write produced (a `put`'s content hash), when it has one.
+        hash: Option<Hash>,
+        message: String,
+    },
+}
+
+/// What a dispatched write waits for before it answers (`DESIGN-2026-11-16-b`
+/// §1b: **nothing is reported saved before it is on disk**). Taken when the
+/// call starts; [`after`](Self::after) waits, once the dispatch has answered,
+/// for the commit holding whatever it wrote. A dispatch that wrote nothing
+/// waits for nothing — sound because a write that changed nothing still
+/// moves the store's `seq` while it is not on disk (`write_behind`'s `touch`,
+/// §11 R1). Native stores commit inside the call: nothing to wait for.
+pub(crate) struct DiskBarrier {
+    #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
+    store: Option<entity_store::idb::IdbCheckpoint>,
+    #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
+    from: u64,
+}
+
+impl DiskBarrier {
+    /// Wait, before the dispatch, until the store has room for what it writes
+    /// (`WriteBehind::room`, gate 5) — at once unless a bound on unsaved bytes
+    /// is set and half-reached. `Err` is **507 `storage_full`**: the disk is
+    /// refusing and nothing was written. A remove is never held (it frees).
+    #[cfg_attr(
+        not(all(target_arch = "wasm32", feature = "wasm-idb-persist")),
+        allow(clippy::unused_async)
+    )]
+    pub(crate) async fn room(&self) -> Result<(), SdkError> {
+        #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
+        if let Some(store) = &self.store {
+            store.room().await.map_err(|e| SdkError::Internal {
+                status: 507,
+                code: Some("storage_full".into()),
+                message: e.to_string(),
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The store's count of puts it refused at the bound so far — compared
+    /// across one dispatch, whether *that* dispatch was refused.
+    pub(crate) fn refused(&self) -> u64 {
+        #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
+        if let Some(store) = &self.store {
+            return store.health().unsaved_refused;
+        }
+        0
+    }
+
+    /// `Err(NotYetSaved)` when what this dispatch wrote is not on disk.
+    #[cfg_attr(
+        not(all(target_arch = "wasm32", feature = "wasm-idb-persist")),
+        allow(clippy::unused_async, unused_variables)
+    )]
+    pub(crate) async fn after(self, what: &str, hash: Option<Hash>) -> Result<(), SdkError> {
+        #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
+        if let Some(store) = self.store {
+            let to = store.seq();
+            if to > self.from {
+                return store
+                    .durable_through(to)
+                    .await
+                    .map_err(|e| SdkError::NotYetSaved {
+                        seq: to,
+                        hash,
+                        message: format!("{what}: {e}"),
+                    });
+            }
+        }
+        Ok(())
+    }
 }
 
 impl SdkError {
@@ -1017,6 +1099,8 @@ impl SdkError {
             SdkError::NoKeypair | SdkError::PeerBuild(_) => status::INTERNAL,
             SdkError::UnknownPeer(_) => status::NOT_FOUND,
             SdkError::TreeError(_) | SdkError::HandlerError(_) => status::INTERNAL,
+            // Core §3.3: a storage failure is a 500 (`storage_error`).
+            SdkError::NotYetSaved { .. } => status::INTERNAL,
             SdkError::BadRequest { status, .. }
             | SdkError::Forbidden { status, .. }
             | SdkError::NotFound { status, .. }
@@ -1514,6 +1598,9 @@ impl PeerContextBuilder {
             &shared.retentions,
         )?;
 
+        // Before anything of this session subscribes: a durable store still
+        // holds the last session's (`subscription::sweep_previous_sessions`).
+        crate::subscription::sweep_previous_sessions(&peer, &shared, &peer_id_string);
         Ok(PeerContext {
             peer,
             shared,
@@ -1647,6 +1734,9 @@ impl PeerContextBuilder {
             &shared.retentions,
         )?;
 
+        // Before anything of this session subscribes: a durable store still
+        // holds the last session's (`subscription::sweep_previous_sessions`).
+        crate::subscription::sweep_previous_sessions(&peer, &shared, &peer_id_string);
         Ok(PeerContext {
             peer,
             shared,
@@ -1675,6 +1765,9 @@ impl PeerContextBuilder {
 /// mint paths) work uniformly across local L1 dispatch and remote
 /// connection-cap-bearing dispatch. This is the Rust analog of Go's
 /// `mintOwnerSelfCap`.
+/// Where the owner self-cap is bound, under the peer: SDK-internal (§11.5.7).
+const OWNER_SELF_CAP_PATH: &str = "system/sdk/owner-self-cap";
+
 fn mint_owner_self_cap(
     keypair: &Keypair,
     identity_hash: Hash,
@@ -1746,24 +1839,42 @@ fn mint_owner_self_cap(
         allowances: None,
     });
 
-    let token = entity_capability::CapabilityToken {
-        minted_under: None,
-        grants,
-        granter: entity_capability::Granter::Single(identity_hash),
-        grantee: identity_hash,
-        parent: None,
-        created_at: now_ms,
-        expires_at: None,
-        not_before: None,
-        delegation_caveats: None,
+    // ⭐ **Last session's cap, when nothing it grants has changed** (`B-153`):
+    // a fresh `created_at` at every build was a new token, and a new kept
+    // signature, in a durable tree at every reload. Re-minted at the stored
+    // `created_at`, an unchanged cap has the stored hash, and the puts below
+    // write nothing. A cap whose grants changed (a new build) is minted now.
+    let cap_path = format!("/{}/{}", keypair.peer_id(), OWNER_SELF_CAP_PATH);
+    let stored = location_index.get(&cap_path);
+    let mint = |created_at: u64| -> Result<(entity_capability::CapabilityToken, Entity), SdkError> {
+        let token = entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: grants.clone(),
+            granter: entity_capability::Granter::Single(identity_hash),
+            grantee: identity_hash,
+            parent: None,
+            created_at,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+        };
+        let entity = token
+            .to_entity()
+            .map_err(|e| SdkError::PeerBuild(format!("encode owner self-cap: {}", e)))?;
+        Ok((token, entity))
     };
-
-    let cap_entity = token
-        .to_entity()
-        .map_err(|e| SdkError::PeerBuild(format!("encode owner self-cap: {}", e)))?;
+    let previous = stored
+        .and_then(|h| content_store.get(&h))
+        .and_then(|e| entity_capability::CapabilityToken::from_entity(&e).ok())
+        .map(|t| t.created_at);
+    let (token, cap_entity) = match previous.map(mint).transpose()? {
+        Some((token, entity)) if Some(entity.content_hash) == stored => (token, entity),
+        _ => mint(now_ms)?,
+    };
     content_store
         .put(cap_entity.clone())
         .map_err(|e| SdkError::PeerBuild(format!("persist owner self-cap: {}", e)))?;
+    location_index.set(&cap_path, cap_entity.content_hash);
 
     // Sign the cap entity's content hash and persist the signature
     // so chain walkers that resolve granter signatures find them.
@@ -3039,6 +3150,18 @@ impl PeerContext {
         self.peer.idb_checkpoint()
     }
 
+    /// The barrier a dispatched write answers behind ([`DiskBarrier`]).
+    pub(crate) fn disk_barrier(&self) -> DiskBarrier {
+        #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
+        {
+            let store = self.peer.idb_checkpoint().cloned();
+            let from = store.as_ref().map_or(0, |s| s.seq());
+            DiskBarrier { store, from }
+        }
+        #[cfg(not(all(target_arch = "wasm32", feature = "wasm-idb-persist")))]
+        DiskBarrier {}
+    }
+
     /// What this peer's OPFS store holds in memory and on disk: `Some` only for a
     /// peer built over OPFS (the Worker arm).
     #[cfg(all(target_arch = "wasm32", feature = "wasm-persist"))]
@@ -3371,11 +3494,64 @@ impl PeerContext {
         opts: entity_handler::ExecuteOptions,
     ) -> impl std::future::Future<Output = Result<entity_handler::HandlerResult, SdkError>> + 'static
     {
+        self.execute_on_disk(handler, operation, params, opts, false)
+    }
+
+    /// [`execute`](Self::execute) for a caller that **tells the person about
+    /// the disk itself** (a mark on the store's `seq`, taken before it
+    /// dispatched): a success whose writes are applied but not yet on disk
+    /// answers `Ok` with the handler's result, rather than `NotYetSaved`
+    /// without it. The writes are held and the store retries them; nothing
+    /// is lost by going on. Without this, a multi-step flow stops at the first
+    /// step a struggling disk has not yet taken, and leaves the rest undone.
+    #[cfg(target_arch = "wasm32")]
+    pub fn execute_held(
+        &self,
+        handler: impl Into<String>,
+        operation: impl Into<String>,
+        params: Entity,
+        opts: entity_handler::ExecuteOptions,
+    ) -> impl std::future::Future<Output = Result<entity_handler::HandlerResult, SdkError>> + 'static
+    {
+        self.execute_on_disk(handler, operation, params, opts, true)
+    }
+
+    /// Native: nothing is ever held — the store commits inside the call.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn execute_held(
+        &self,
+        handler: impl Into<String>,
+        operation: impl Into<String>,
+        params: Entity,
+        opts: entity_handler::ExecuteOptions,
+    ) -> impl std::future::Future<Output = Result<entity_handler::HandlerResult, SdkError>>
+           + Send
+           + 'static {
+        self.execute(handler, operation, params, opts)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn execute_on_disk(
+        &self,
+        handler: impl Into<String>,
+        operation: impl Into<String>,
+        params: Entity,
+        opts: entity_handler::ExecuteOptions,
+        hold: bool,
+    ) -> impl std::future::Future<Output = Result<entity_handler::HandlerResult, SdkError>> + 'static
+    {
         let shared = self.shared.clone();
         let owner_cap = self.owner_self_cap.clone();
         let handler = handler.into();
         let operation = operation.into();
+        let barrier = self.disk_barrier();
         async move {
+            // ⛔ Back-pressure, not a gate: `execute` cannot tell a read from a
+            // write, and a full disk must not fail every query (audit (h) low).
+            // The store refuses a put past the bound itself, before it changes
+            // anything, so a write still fails — and is then answered 507.
+            let full = barrier.room().await.err();
+            let refused_before = barrier.refused();
             let local_identity = shared.identity_hash;
             let execute_fn = entity_peer::connection::make_execute_fn(
                 shared,
@@ -3386,9 +3562,33 @@ impl PeerContext {
                 // The owner's own SDK handle — the peer acting as itself (D1).
                 entity_peer::connection::DispatchCeiling::PeerRoot,
             );
-            execute_fn(handler, operation, params, opts)
+            let what = format!("{handler}:{operation}");
+            let result = execute_fn(handler, operation, params, opts)
                 .await
-                .map_err(|e| SdkError::HandlerError(e.to_string()))
+                .map_err(|e| SdkError::HandlerError(e.to_string()))?;
+            // 507 only for a failure that IS the bound: the store refused a put
+            // during this dispatch. Any other 500 — a quarantined read, a
+            // handler's own error — is answered as it is (audit (i)).
+            if result.status >= 500 && barrier.refused() > refused_before {
+                return Err(full.unwrap_or_else(|| SdkError::Internal {
+                    status: 507,
+                    code: Some("storage_full".into()),
+                    message: format!(
+                        "{what}: the store refused a write — too much is waiting for the disk"
+                    ),
+                }));
+            }
+            // A refusal is the answer as it stands; a success waits for the
+            // disk. ⚠ A read that overlapped another caller's write waits for
+            // that commit too, and while a failed one is backed off reports
+            // NotYetSaved — rare, and on the safe side (B-153).
+            if (200..300).contains(&result.status) {
+                match barrier.after(&what, None).await {
+                    Err(SdkError::NotYetSaved { .. }) if hold => {}
+                    other => other?,
+                }
+            }
+            Ok(result)
         }
     }
 
@@ -3496,7 +3696,9 @@ impl PeerContext {
         let shared = self.shared.clone();
         let generation = self.generation.clone();
         let path: String = path.into();
+        let barrier = self.disk_barrier();
         async move {
+            barrier.room().await?;
             let opts = entity_handler::ExecuteOptions {
                 resource: Some(entity_capability::ResourceTarget {
                     targets: vec![path.clone()],
@@ -3518,7 +3720,11 @@ impl PeerContext {
             match execute_fn("system/tree".into(), "put".into(), params, opts).await {
                 Ok(result) if result.status == 200 => {
                     generation.fetch_add(1, Ordering::Relaxed);
-                    parse_content_hash(&result.result)
+                    let hash = parse_content_hash(&result.result)?;
+                    barrier
+                        .after(&format!("tree put: {path}"), Some(hash))
+                        .await?;
+                    Ok(hash)
                 }
                 Ok(result) => Err(SdkError::from_handler_result(
                     &result,
@@ -3719,11 +3925,17 @@ impl PeerContext {
     ) -> impl std::future::Future<Output = Result<(), SdkError>> + Send + 'static {
         let path = path.into();
         let shared = self.shared.clone();
+        // A rollback writes the restored value: it answers once that is on disk,
+        // as `execute` does (`DESIGN-2026-11-16-b` §1b).
+        let barrier = self.disk_barrier();
         async move {
+            barrier.room().await?;
             let params = build_history_rollback_params(path, target_hash)?;
             let result = dispatch_execute(shared, "system/history", "rollback", params).await?;
             if result.status == 200 {
-                Ok(())
+                barrier
+                    .after("system/history:rollback", Some(target_hash))
+                    .await
             } else {
                 Err(
                     SdkError::from_handler_result(&result, "history rollback").unwrap_or_else(
@@ -3748,11 +3960,17 @@ impl PeerContext {
     ) -> impl std::future::Future<Output = Result<(), SdkError>> + 'static {
         let path = path.into();
         let shared = self.shared.clone();
+        // A rollback writes the restored value: it answers once that is on disk,
+        // as `execute` does (`DESIGN-2026-11-16-b` §1b).
+        let barrier = self.disk_barrier();
         async move {
+            barrier.room().await?;
             let params = build_history_rollback_params(path, target_hash)?;
             let result = dispatch_execute(shared, "system/history", "rollback", params).await?;
             if result.status == 200 {
-                Ok(())
+                barrier
+                    .after("system/history:rollback", Some(target_hash))
+                    .await
             } else {
                 Err(
                     SdkError::from_handler_result(&result, "history rollback").unwrap_or_else(
@@ -3778,7 +3996,9 @@ impl PeerContext {
         let shared = self.shared.clone();
         let generation = self.generation.clone();
         let path: String = path.into();
+        let barrier = self.disk_barrier();
         async move {
+            barrier.room().await?;
             let opts = entity_handler::ExecuteOptions {
                 resource: Some(entity_capability::ResourceTarget {
                     targets: vec![path.clone()],
@@ -3800,7 +4020,11 @@ impl PeerContext {
             match execute_fn("system/tree".into(), "put".into(), params, opts).await {
                 Ok(result) if result.status == 200 => {
                     generation.fetch_add(1, Ordering::Relaxed);
-                    parse_content_hash(&result.result)
+                    let hash = parse_content_hash(&result.result)?;
+                    barrier
+                        .after(&format!("tree put: {path}"), Some(hash))
+                        .await?;
+                    Ok(hash)
                 }
                 Ok(result) => Err(SdkError::from_handler_result(
                     &result,
@@ -3904,6 +4128,7 @@ impl PeerContext {
             ..Default::default()
         };
         let params = build_remove_params()?;
+        let barrier = self.disk_barrier();
         match self
             .peer
             .execute_with_options("system/tree", "put", params, opts)
@@ -3911,6 +4136,7 @@ impl PeerContext {
         {
             Ok(result) if result.status == 200 => {
                 self.generation.fetch_add(1, Ordering::Relaxed);
+                barrier.after(&format!("tree remove: {path}"), None).await?;
                 Ok(true)
             }
             Ok(result) if result.status == 404 => Ok(false),
@@ -4665,8 +4891,9 @@ impl ContentLookup {
 
     /// Any held entity, in memory or not (`ContentStore::load`). The read for
     /// a caller that can await; [`Self::get_by_hash`] is `None` for a large
-    /// body the store keeps on disk.
-    pub async fn load(&self, hash: &Hash) -> Option<Entity> {
+    /// body the store keeps on disk. `Err` is a held entity that could not be
+    /// read — never absence (`entity_store::LoadResult`).
+    pub async fn load(&self, hash: &Hash) -> entity_store::LoadResult {
         self.store.load(hash).await
     }
 }
@@ -4798,8 +5025,9 @@ impl<'a> StoreAccess<'a> {
     }
 
     /// [`Self::get_by_hash`] for a caller that can await: reads a large body
-    /// the store keeps on disk, where `get_by_hash` answers `None`.
-    pub async fn load_by_hash(&self, hash: &Hash) -> Option<Entity> {
+    /// the store keeps on disk, where `get_by_hash` answers `None`. `Err` is a
+    /// held entity that could not be read — never absence.
+    pub async fn load_by_hash(&self, hash: &Hash) -> entity_store::LoadResult {
         self.peer_ctx.peer.content_store().load(hash).await
     }
 
@@ -5823,6 +6051,134 @@ mod tests {
     }
 
     #[cfg(all(not(target_arch = "wasm32"), feature = "sqlite"))]
+    /// `B-153`: the owner self-cap is the same token across restarts over a
+    /// durable store — it was minted with a new `created_at` at every build, a
+    /// new token and a new kept signature in the tree at every reload.
+    #[test]
+    fn the_owner_self_cap_is_the_same_token_across_restarts() {
+        let unique = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!("entity-sdk-ownercap-{}.db", unique));
+        let _cleanup = TempPath(db_path.clone());
+        let seed = [11u8; 32];
+        let pid = Keypair::from_seed(seed).peer_id().to_string();
+        let build = || {
+            PeerContextBuilder::new()
+                .keypair(Keypair::from_seed(seed))
+                .sqlite(&db_path)
+                .build()
+                .unwrap()
+        };
+        let sigs = |ctx: &PeerContext| {
+            ctx.peer_shared()
+                .location_index
+                .list(&format!("/{pid}/system/signature/"))
+                .len()
+        };
+        let (first, sigs_first) = {
+            let ctx = build();
+            (ctx.owner_capability_hash, sigs(&ctx))
+        };
+        let ctx = build();
+        assert_eq!(
+            ctx.owner_capability_hash, first,
+            "a new owner self-cap at a restart"
+        );
+        assert_eq!(sigs(&ctx), sigs_first, "a new kept signature at a restart");
+    }
+
+    /// ⛔ `B-153`: a session that ends without dropping its L1 subscriptions (a
+    /// page unload, a killed process) leaves them in a durable tree, each
+    /// delivering to a handler that no longer exists; measured +27 per reload in
+    /// the browser. The next build removes them, and a new one still delivers.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_previous_sessions_subscriptions_are_removed_from_a_durable_tree() {
+        let unique = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!("entity-sdk-subs-{}.db", unique));
+        let _cleanup = TempPath(db_path.clone());
+        let seed = [9u8; 32];
+        let pid = Keypair::from_seed(seed).peer_id().to_string();
+        let count = |ctx: &PeerContext, rel: &str| {
+            ctx.peer_shared()
+                .location_index
+                .list(&format!("/{pid}/{rel}"))
+                .len()
+        };
+        let mut tokens = Vec::new();
+        {
+            let ctx = PeerContextBuilder::new()
+                .keypair(Keypair::from_seed(seed))
+                .sqlite(&db_path)
+                .build()
+                .unwrap();
+            for i in 0..3 {
+                let h = ctx
+                    .subscribe(format!("/{pid}/app/test/s{i}/*"), |_| {})
+                    .await
+                    .unwrap();
+                tokens.push(h.subscription_id().to_string());
+                // The session ends without the handle's Drop, as a page unload does.
+                std::mem::forget(h);
+            }
+            assert_eq!(count(&ctx, "system/subscription/"), 3);
+            assert_eq!(count(&ctx, "system/sdk/subs/"), 3);
+        }
+        let ctx = PeerContextBuilder::new()
+            .keypair(Keypair::from_seed(seed))
+            .sqlite(&db_path)
+            .build()
+            .unwrap();
+        assert_eq!(
+            count(&ctx, "system/subscription/"),
+            0,
+            "the last session's subscriptions are still in the tree"
+        );
+        assert_eq!(
+            count(&ctx, "system/sdk/subs/"),
+            0,
+            "its delivery handlers are still in the tree"
+        );
+        assert_eq!(
+            count(&ctx, "system/handler/system/sdk/subs/"),
+            0,
+            "their interfaces are still in the tree"
+        );
+        assert_eq!(
+            count(&ctx, "system/capability/grants/system/sdk/subs/"),
+            0,
+            "their grants are still in the tree"
+        );
+
+        let got = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sink = got.clone();
+        let _live = ctx
+            .subscribe(format!("/{pid}/app/test/live/*"), move |_| {
+                sink.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+            .await
+            .unwrap();
+        ctx.store()
+            .put(
+                &format!("/{pid}/app/test/live/one"),
+                make_entity("test/v", "x"),
+            )
+            .unwrap();
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            got.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a subscription made after the sweep delivers"
+        );
+        assert_eq!(count(&ctx, "system/subscription/"), 1);
+    }
+
     #[test]
     fn sqlite_backed_peer_persists_tree_across_restarts() {
         // First session: build a peer with a sqlite-backed tree, write

@@ -141,6 +141,75 @@ pub struct Hash {
     digest: [u8; HASH_MAX_DIGEST_LEN],
 }
 
+/// The digest of `ecf_for_hash(entity_type, data)`, fed in three parts so the
+/// body is hashed in place: building the ECF bytes first copied every entity's
+/// body once per hash (`B-153` P3, measured on the upload path).
+fn digest_entity<D: Digest>(entity_type: &str, data: &[u8]) -> sha2::digest::Output<D> {
+    let (prefix, suffix) = entity_ecf::ecf_for_hash_parts(entity_type);
+    let mut hasher = D::new();
+    hasher.update(&prefix);
+    hasher.update(data);
+    hasher.update(&suffix);
+    hasher.finalize()
+}
+
+/// A content hash computed over a body fed in pieces: the same digest as
+/// [`Hash::compute_format`] over the concatenation of every [`update`](Self::update).
+///
+/// For a reader that must hash a body it does not hold whole — a store
+/// validating a record on disk through a bounded window (`entity-store`'s OPFS
+/// journal resync, `B-153`) — where reading it into one buffer first is the
+/// unbounded allocation the reader exists to avoid.
+pub struct ContentHasher {
+    state: HasherState,
+    suffix: Vec<u8>,
+}
+
+enum HasherState {
+    Sha256(Sha256),
+    Sha384(Sha384),
+}
+
+impl ContentHasher {
+    /// Start hashing an entity of `entity_type` under `format_code`.
+    /// `UnsupportedAlgorithm` for an unallocated format, as
+    /// [`Hash::compute_format`].
+    pub fn new(entity_type: &str, format_code: u8) -> Result<Self, HashError> {
+        let (prefix, suffix) = entity_ecf::ecf_for_hash_parts(entity_type);
+        let mut state = match format_code {
+            HASH_ALGORITHM_SHA256 => HasherState::Sha256(Sha256::new()),
+            HASH_ALGORITHM_SHA384 => HasherState::Sha384(Sha384::new()),
+            other => return Err(HashError::UnsupportedAlgorithm(other)),
+        };
+        state.update(&prefix);
+        Ok(Self { state, suffix })
+    }
+
+    /// The next piece of `data`.
+    pub fn update(&mut self, piece: &[u8]) {
+        self.state.update(piece);
+    }
+
+    /// The content hash of everything fed.
+    pub fn finish(mut self) -> Hash {
+        let suffix = std::mem::take(&mut self.suffix);
+        self.state.update(&suffix);
+        match self.state {
+            HasherState::Sha256(h) => Hash::new(HASH_ALGORITHM_SHA256, h.finalize()),
+            HasherState::Sha384(h) => Hash::new(HASH_ALGORITHM_SHA384, h.finalize()),
+        }
+    }
+}
+
+impl HasherState {
+    fn update(&mut self, bytes: &[u8]) {
+        match self {
+            HasherState::Sha256(h) => h.update(bytes),
+            HasherState::Sha384(h) => h.update(bytes),
+        }
+    }
+}
+
 impl Hash {
     /// Construct from a format code and digest bytes. Low-level: trusts the
     /// caller that `digest` is the correct length for `algorithm`. The wire
@@ -212,8 +281,7 @@ impl Hash {
     /// (peer-startup local state); connection-bound authoring selects the
     /// negotiated active format via [`Hash::compute_format`] (V7 §4.5a).
     pub fn compute(entity_type: &str, data: &[u8]) -> Self {
-        let ecf_bytes = entity_ecf::ecf_for_hash(entity_type, data);
-        let digest: [u8; SHA256_DIGEST_LEN] = Sha256::digest(&ecf_bytes).into();
+        let digest: [u8; SHA256_DIGEST_LEN] = digest_entity::<Sha256>(entity_type, data).into();
         Self::new(HASH_ALGORITHM_SHA256, digest)
     }
 
@@ -226,10 +294,9 @@ impl Hash {
         data: &[u8],
         format_code: u8,
     ) -> Result<Self, HashError> {
-        let ecf_bytes = entity_ecf::ecf_for_hash(entity_type, data);
         let digest: Vec<u8> = match format_code {
-            HASH_ALGORITHM_SHA256 => Sha256::digest(&ecf_bytes).to_vec(),
-            HASH_ALGORITHM_SHA384 => Sha384::digest(&ecf_bytes).to_vec(),
+            HASH_ALGORITHM_SHA256 => digest_entity::<Sha256>(entity_type, data).to_vec(),
+            HASH_ALGORITHM_SHA384 => digest_entity::<Sha384>(entity_type, data).to_vec(),
             other => return Err(HashError::UnsupportedAlgorithm(other)),
         };
         Ok(Self::new(format_code, &digest))
@@ -638,6 +705,31 @@ pub enum HashError {
 mod tests {
     use super::*;
 
+    /// The streamed hash is the one-shot hash, whatever the pieces, under both
+    /// allocated formats; an unallocated format is refused as `compute_format` does.
+    #[test]
+    fn a_content_hash_fed_in_pieces_is_the_one_shot_hash() {
+        let data: Vec<u8> = (0..10_000u32).map(|i| (i % 253) as u8).collect();
+        for format in [HASH_ALGORITHM_SHA256, HASH_ALGORITHM_SHA384] {
+            let whole = Hash::compute_format("test/type", &data, format).unwrap();
+            for piece in [1usize, 7, 4096, data.len()] {
+                let mut h = ContentHasher::new("test/type", format).unwrap();
+                for p in data.chunks(piece) {
+                    h.update(p);
+                }
+                assert_eq!(h.finish(), whole, "format {format}, pieces of {piece}");
+            }
+            assert_eq!(
+                ContentHasher::new("test/type", format).unwrap().finish(),
+                Hash::compute_format("test/type", &[], format).unwrap()
+            );
+        }
+        assert!(matches!(
+            ContentHasher::new("test/type", 0x7e),
+            Err(HashError::UnsupportedAlgorithm(0x7e))
+        ));
+    }
+
     #[test]
     fn test_compute_deterministic() {
         let data = entity_ecf::to_ecf(&entity_ecf::text("hello"));
@@ -789,6 +881,28 @@ mod tests {
     }
 
     // --- v7.69: SHA-384 through the unified Hash type ---
+
+    #[test]
+    fn hashing_in_parts_is_hashing_the_ecf_bytes() {
+        for (ty, data) in [
+            ("test/x", vec![0xa0u8]),
+            ("system/content/chunk", vec![0x5a; 70_000]),
+            (
+                "a/type/name/that/is/longer/than/twenty-three/bytes",
+                vec![0x41, 0x00],
+            ),
+        ] {
+            let ecf = entity_ecf::ecf_for_hash(ty, &data);
+            let want = Hash::new(HASH_ALGORITHM_SHA256, Sha256::digest(&ecf));
+            assert_eq!(Hash::compute(ty, &data), want, "{ty}");
+            let want384 = Hash::new(HASH_ALGORITHM_SHA384, Sha384::digest(&ecf));
+            assert_eq!(
+                Hash::compute_format(ty, &data, HASH_ALGORITHM_SHA384).unwrap(),
+                want384,
+                "{ty}"
+            );
+        }
+    }
 
     #[test]
     fn sha384_compute_wire_round_trip() {

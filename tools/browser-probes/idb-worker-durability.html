@@ -1,0 +1,76 @@
+<!doctype html><meta charset=utf-8><title>idb-worker-durability</title>
+<body><pre id=out>running…</pre><script>
+// Questions entity-browser-rust's one-store design (DESIGN-2026-11-16-b §8) asks
+// of the ENGINE before any code is written:
+//   q1  does IndexedDB work in a dedicated worker, and does a worker killed in
+//       the middle of a three-store transaction leave all of it or none of it —
+//       and can the next worker still open the database?
+//   q2  what one commit costs at each durability, grouped, and (WebKit's strict
+//       is a full WAL checkpoint) after a backlog
+//   q6  what quota the engine grants, from the page and from the worker
+// Verdict: PASS iff IDB works in the worker, every round trip matches, and every
+// kill left equal counts of 0 or N. Timings and quota are data, never a verdict.
+function report(lines, pass){
+  lines.push("result=" + (pass ? "PASS" : "FAIL"));
+  var blob = "\n===PROBE-BEGIN===\n" + lines.join("\n") + "\n===PROBE-END===\n";
+  try { if (typeof dump === "function") dump(blob); } catch (e) {}
+  try { console.log(blob); } catch (e) {}
+  document.getElementById('out').textContent = lines.join("\n");
+  setTimeout(function(){ window.close(); }, 300);
+}
+function worker(){ return new Worker("idb-worker-durability.worker.js"); }
+function ask(w, msg, want){
+  return new Promise(function(ok, err){
+    var t = setTimeout(function(){ err(new Error("timeout waiting for " + want)); }, 60000);
+    w.onmessage = function(ev){
+      if (ev.data[0] === want) { clearTimeout(t); ok(ev.data[1]); }
+      else if (ev.data[0] === "error") { clearTimeout(t); err(new Error(ev.data[1])); }
+    };
+    w.onerror = function(e){ clearTimeout(t); err(new Error("worker error: " + e.message)); };
+    w.postMessage(msg);
+  });
+}
+function sleep(ms){ return new Promise(function(ok){ setTimeout(ok, ms); }); }
+
+(async function(){
+  var r = [], pass = true;
+  r.push("ua=" + navigator.userAgent);
+  var prefix = "probe-" + Date.now();
+  try {
+    if (navigator.storage && navigator.storage.estimate) {
+      var e = await navigator.storage.estimate();
+      r.push("page.quota_bytes=" + e.quota + " page.usage_bytes=" + e.usage);
+      r.push("page.persisted=" + (navigator.storage.persisted ? await navigator.storage.persisted() : "n/a"));
+    } else r.push("page.navigator_storage=ABSENT");
+
+    var w = worker();
+    var lines = await ask(w, ["measure", prefix], "measured");
+    w.terminate();
+    r = r.concat(lines);
+    if (lines.indexOf("worker.typeof_indexedDB=object") < 0) pass = false;
+    lines.forEach(function(l){ if (l.indexOf("MISMATCH") >= 0) pass = false; });
+
+    // Kill mid-transaction, at a spread of delays after the puts were issued.
+    var N = 200, delays = [0, 2, 10, 30, 100, 400];
+    for (var i = 0; i < delays.length; i++) {
+      var name = prefix + "-doomed-" + i;
+      var d = worker();
+      await ask(d, ["doomed", {name: name, n: N}], "doomed-started");
+      if (delays[i]) await sleep(delays[i]);
+      d.terminate();
+      var ins = worker(), got;
+      try { got = await ask(ins, ["inspect", name], "inspected"); }
+      catch (err) { r.push("kill.delay_" + delays[i] + "ms=REOPEN_FAILED:" + err.message); pass = false; ins.terminate(); continue; }
+      ins.terminate();
+      var c = got.counts, whole = c[0] === c[1] && c[1] === c[2] && (c[0] === 0 || c[0] === N);
+      if (!whole) pass = false;
+      r.push("kill.delay_" + delays[i] + "ms counts=" + c.join("/") + " " + (whole ? "ALL_OR_NOTHING" : "TORN")
+             + " reopen_ms=" + got.open_ms.toFixed(1));
+    }
+  } catch (err) {
+    r.push("probe=THREW:" + err.message);
+    pass = false;
+  }
+  report(r, pass);
+})();
+</script>

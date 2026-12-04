@@ -302,7 +302,9 @@ impl QueryHandler {
             // `load`, not `get`: a large body need not be in memory, and a
             // synchronous `get` of one is `None`, silently left out (`B-153`).
             for m in &page {
-                if let Some(entity) = self.content_store.load(&m.hash).await {
+                if let Some(entity) =
+                    entity_store::error_as_absent(self.content_store.load(&m.hash).await, &m.hash)
+                {
                     included.insert(m.hash, entity);
                 }
             }

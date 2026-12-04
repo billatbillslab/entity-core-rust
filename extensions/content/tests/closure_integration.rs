@@ -435,3 +435,85 @@ async fn reassemble_async_reads_chunks_the_store_keeps_on_disk() {
     assert_eq!(bytes, payload);
     assert!(cold.loads() >= 2, "every chunk was read from 'disk'");
 }
+
+/// A blob whose MANIFEST is over the large-body line: 2,100 chunks × ~35 bytes
+/// of manifest each. The chunks are tiny (32 bytes of payload) so the test stays
+/// cheap; only the manifest's size matters. A real file reaches this at ~1,870
+/// chunks of the default 1 MiB target — about 1.8 GiB.
+fn blob_with_a_cold_manifest(store: &Arc<dyn ContentStore>) -> (Hash, Vec<u8>) {
+    const CHUNKS: usize = 2_100;
+    const CHUNK: usize = 32;
+    let payload: Vec<u8> = (0..CHUNKS * CHUNK).map(|i| (i % 251) as u8).collect();
+    let blob_hash = create_blob_fixed(store, &payload, CHUNK).unwrap();
+    let manifest = store.header(&blob_hash).expect("the manifest is held");
+    assert!(
+        manifest.size as usize > entity_store::LARGE_BODY_BYTES,
+        "fixture: the manifest ({} bytes) must be over the large-body line",
+        manifest.size
+    );
+    (blob_hash, payload)
+}
+
+/// ⛔ `B-153` M1: `reassemble_async` reads a held manifest that is cold. It read
+/// the manifest with a sync `get` and said `BlobMissing` for a file the store holds.
+#[tokio::test]
+async fn reassemble_async_reads_a_manifest_the_store_keeps_on_disk() {
+    let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    let local: Arc<dyn ContentStore> = cold.clone();
+    let (blob_hash, payload) = blob_with_a_cold_manifest(&local);
+    assert!(
+        matches!(
+            entity_content::blob_chunk_hashes(&local, &blob_hash),
+            Err(entity_content::VerifyError::BlobMissing(_))
+        ),
+        "fixture: the sync read cannot see a cold manifest"
+    );
+    let bytes = entity_content::reassemble_async(&local, &blob_hash)
+        .await
+        .expect("the async walk reads the manifest with load");
+    assert_eq!(bytes, payload);
+    let (_, chunks) = entity_content::blob_chunk_hashes_async(&local, &blob_hash)
+        .await
+        .unwrap();
+    assert_eq!(chunks.len(), 2_100);
+    assert_eq!(
+        cold.cold_misses(),
+        1,
+        "only the fixture's own sync probe missed"
+    );
+}
+
+/// ⛔ `B-153` M1: `ensure_closure` over a closure that is already complete here,
+/// with a cold manifest, is done — no dispatch, no `BlobMissing`.
+#[tokio::test]
+async fn ensure_closure_over_a_held_cold_manifest_is_complete() {
+    let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    let local: Arc<dyn ContentStore> = cold.clone();
+    let (blob_hash, _payload) = blob_with_a_cold_manifest(&local);
+    let nobody = RemoteStoreDispatcher::new(Arc::new(MemoryContentStore::new()));
+    ensure_closure(&nobody, &local, blob_hash, NAMESPACE)
+        .await
+        .expect("a held closure is complete, however large its manifest");
+    assert_eq!(*nobody.call_count.lock().unwrap(), 0, "nothing was fetched");
+    assert_eq!(cold.cold_misses(), 0, "nothing read the manifest with get");
+}
+
+/// ⛔ `B-153` M1: `ensure_closure` fetching a large file into a store that keeps
+/// large bodies on disk: the manifest it just stored is cold, and enumerating its
+/// chunks must read it with `load`.
+#[tokio::test]
+async fn ensure_closure_fetches_a_file_whose_manifest_goes_cold() {
+    let remote: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+    let (blob_hash, payload) = blob_with_a_cold_manifest(&remote);
+    let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    let local: Arc<dyn ContentStore> = cold.clone();
+    let dispatcher = RemoteStoreDispatcher::new(remote);
+    ensure_closure(&dispatcher, &local, blob_hash, NAMESPACE)
+        .await
+        .expect("the closure completes");
+    let bytes = entity_content::reassemble_async(&local, &blob_hash)
+        .await
+        .unwrap();
+    assert_eq!(bytes, payload);
+    assert_eq!(cold.cold_misses(), 0);
+}
