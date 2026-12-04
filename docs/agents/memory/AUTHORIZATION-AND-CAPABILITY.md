@@ -1677,6 +1677,52 @@ build: `r79_a_replaced_records_cap_is_revoked_with_its_own_link`,
 mint or a cap cascade:** a `location_index.list(` over a `grants/` prefix used to decide what to
 revoke.
 
+**Second instance, ROLE (2026-11-12, found by a fixture, not a row).** Two roles with equal
+resolved grants assigned to one peer in one millisecond were ONE token under two linkages, so
+unassigning one marked the other's; the same shape makes a re-assign after an exclusion born
+revoked. Two of this session's own rows first failed on it as "fixture artifacts" before it was
+read as the defect. `mint_role_root` now takes a later `created_at` for bytes it already holds;
+row `two_roles_with_equal_grants_assigned_in_one_millisecond_are_two_tokens`. ⚠ **A fixture
+collision in a content-addressed store is a defect report about the mint until shown otherwise.**
+
+## ⛔ Relaxing a shared refusal moves an obligation onto EVERY caller — and a road that never called the check inherits nothing
+
+*(Core companion post-`0.8.3.33`-A item 1, 2026-11-12. go's instance: arch `-11-e` §2.)*
+
+**Symptom.** A capability is admitted on one road and refused on another: a continuation installs
+and dies on its first advance; a pre-flight says yes and the far side says no.
+
+**Mechanism.** C-10 refused every presented `minted_under` link in
+`verify_capability_chain_structure`, so every caller got the refusal for free. The companion
+relaxes it: a third-party mint is ADMITTED at its granter on the condition that its `minted_under`
+chain is then judged for validity and revocation, which the structure check cannot do (it is
+step 4, after scope). That judgement is now the CALLER's. go's continuation install took the
+relaxation without the obligation. **Ours had a worse shape: our install never ran the chain step
+at all** — `check_creator_authority` only, no validity, no revocation — so it already admitted an
+expired or revoked `dispatch_capability` that every advance refuses. The `minted_under` half is
+built at install (`ContinuationHandler::minted_under_refusal`); **the general gap is not**, and is
+reported rather than widened unasked.
+
+**The rule.** Every caller of the chain step judges the targets: the dispatcher through
+`PendingChecks` (`with_held_lookup`), a standing capability through `minted_under_standing`,
+install through the same. A caller with no store arms no held lookup and refuses every
+`minted_under` link, the pre-companion verdict (the outbound pre-flight, which is advisory).
+
+⛔ **But a caller judges only what IT will be presented.** The first install build judged every
+`dispatch_capability`, and go's `c3_inscope_lands` went red: a cross-peer continuation carries a
+B-rooted chain whose B-minted link has a `minted_under` only B holds, and *"a third-party mint is
+judged only at its granter"*. Install now judges a chain ROOTED HERE and leaves the rest to its
+target. **Wire it into every road, then ask of each road whose frame the capability is used in** —
+an in-process row built on local roots cannot see the second question; only the multi-peer pass
+did.
+
+**Enforcement.** `an_install_under_a_mint_whose_minted_under_is_revoked_is_refused_at_install`
+and `an_install_whose_chain_is_rooted_at_another_peer_leaves_minted_under_to_its_granter`
+(continuation), go's `convergence.c3_*` (pass 7), the K rows in `core/protocol/tests/companion_a_third_party_mint_is_judged_at_its_granter.rs`,
+and `minted_under_standing`'s doc, which names the roads. **Grep before adding a road that accepts
+a capability:** `verify_capability_chain` or `collect_authority_chain` with no
+`minted_under_standing` beside it.
+
 ## ⛔ "Under `public/`" has one statement: where it is bound, then its target's tier, then its `mode`
 
 *(Repair set §7.7 step 4a, cut E, 2026-11-09. An instance of the ratified* one rule, every

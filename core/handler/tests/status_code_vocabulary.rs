@@ -516,6 +516,13 @@ fn codes_at_sites(sources: &[String], consts: &[(String, String)]) -> (BTreeSet<
         }
         // `STATUS_X,` followed by the code — the `build_error_response` and
         // `HandlerResult::error` shapes.
+        //
+        // ⚠ **This shape also matches a TEST assertion tuple**, unlike `Some((`
+        // above: `assert_eq!((r.status, s), (STATUS_OK, "merged"))` in a `mod
+        // tests` filed the result status `merged` as a NEW code (H-7 build,
+        // 2026-11-12). The remedy is in the test — assert the status and the
+        // literal apart — not a widened exclusion here, which would hide a real
+        // emit spelled the same way.
         for (idx, _) in s.match_indices("STATUS_") {
             let after = &s[idx..];
             let Some(comma) = after.find(',') else {

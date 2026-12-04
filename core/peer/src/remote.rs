@@ -4101,7 +4101,7 @@ pub async fn send_execute(
         // attributable rather than a misleading `401 unresolvable_grantee`.
         None => {
             originating_owned = conn.originating_capability().ok_or_else(|| {
-                PeerError::ConnectionError(format!(
+                PeerError::NoOriginatingAuthority(format!(
                     "no originating authority for {}: this endpoint holds no capability granted \
                      to us by the remote, only one we minted for it. A dispatch over an accepted \
                      connection must carry the caller-minted reentry capability explicitly \

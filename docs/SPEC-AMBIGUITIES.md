@@ -7466,3 +7466,21 @@ its store. Not a spec ambiguity; recorded so the difference is not rediscovered 
 **Ambiguity.** A merge keeps each statement's entitled carried signatures before it binds, then judges. A `put` keeps nothing it carries. If a `put` is an arrival and judged the same way, a K-of-N cert put with its signatures only carried is always unbound. A merge of the same bytes and carriage keeps it.
 
 **Interim choice (superseded by the ruling).** `put` kept nothing and was judged over what was already kept.
+
+## `A-H7-1` — `pull-params` copies `fetch-params`, which cannot name the peer `pull` pulls from
+
+**Spec:** `PROPOSAL-A-KEPT-VERSION-KEEPS-EVERY-BYTE-IT-NAMES-AND-A-CONFIG-DELETE-NAMES-ITS-PREFIX` DRAFT 4 §3c.3 item 1 (*"every field of `system/revision/fetch-params` (§4.4.6), with the same meaning"*); `EXTENSION-REVISION` 3.16 §4.4.6 (`fetch-params` = `prefix`, `remote_prefix`, `since`, `depth`).
+**Status:** found 2026-11-12 building H-7; to report to arch with the H-7 build.
+
+**Ambiguity.** `pull` dispatches outbound, so it must be told which peer to pull from. `fetch-params` has no member for that, so a `pull-params` built exactly as the draft says cannot run. Both measured implementations read an undeclared `remote` (go's `RevisionPullParamsData.Remote`, ours `decode_fetch_params`) and answer `400 invalid_params` without it.
+
+**Interim choice.** Our published `system/revision/pull-params` declares `remote` (optional, `primitive/string`), as go's reflected struct carries it. Gate `core/types/tests/revision_per_call_rule_types.rs` names it as ours, not the draft's.
+
+## `A-H7-2` — a per-call `deletion_resolution` that is a handler path
+
+**Spec:** DRAFT 4 §3c.3 item 4 (*"any value outside §2.3's tables answers `400 invalid_strategy`"*); `EXTENSION-REVISION` §2.3's `deletion_resolution` table, whose last row is *"Custom handler path"*.
+**Status:** found 2026-11-12 building H-7; to report to arch with the H-7 build.
+
+**Ambiguity.** §2.3's table admits a handler path as a `deletion_resolution`, so by item 4's wording a per-call path is inside the table and must be accepted. No implementation dispatches a deletion handler: accepting it means resolving the path by the default the caller asked to override. go refuses it (`ValidateDeletionResolution` accepts exactly the four named values).
+
+**Interim choice.** Refuse: a per-call `deletion_resolution` is one of the four named values, else `400 invalid_strategy` (`merge::PerCallRule::from_call`). Our config-write path still refuses only `lww`/`keep-both` for this field, so the two roads differ on a path value; that difference is pre-existing and not changed here.

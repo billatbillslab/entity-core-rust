@@ -52,6 +52,79 @@ impl DeletionResolution {
     }
 }
 
+/// A merge rule for one call — both halves of §2.3's rule, carried on `merge`
+/// and on `pull` (H-7, `PROPOSAL-A-KEPT-VERSION-KEEPS-EVERY-BYTE-IT-NAMES-AND-A-
+/// CONFIG-DELETE-NAMES-ITS-PREFIX` DRAFT 4 §3c.3).
+///
+/// - `strategy` decides every **edit-against-edit** path of the merge, and
+///   `deletion_resolution` every **delete-against-edit** path, each above every
+///   step of §5.1's cascade. A half left `None` is resolved by the cascade.
+/// - The values are read for that one merge and **never written** — there is no
+///   field on this type that reaches the store.
+/// - Built only through [`PerCallRule::from_call`], which is the one statement of
+///   §3c.3 item 4's refusal; `merge` and `pull` both call it, so the rule cannot
+///   drift between the two operations that carry it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PerCallRule {
+    pub strategy: Option<MergeStrategy>,
+    pub deletion_resolution: Option<DeletionResolution>,
+}
+
+impl PerCallRule {
+    /// Validate a per-call rule as received (§3c.3 item 4). `Err(reason)` is a
+    /// `400 invalid_strategy`, answered before anything is fetched or merged.
+    ///
+    /// - **`deletion_resolution`** must be one of §2.3's four named values.
+    ///   `keep-both` and `lww` are refused (the config-write rejection, applied
+    ///   at the moment a per-call value is written), and so is anything else —
+    ///   including a handler path, which §2.3's table admits but which this peer
+    ///   cannot dispatch for a deletion and which a call has no way to qualify;
+    ///   accepting it would resolve the path by the default the caller asked to
+    ///   override.
+    /// - **`strategy`** must be in §2.3's table. `lww` is accepted (v3.10: it
+    ///   stays in the vocabulary and degrades to a conflict entity). The
+    ///   `handler` sentinel is refused: a call cannot carry its companion
+    ///   `handler` path, and §2.3 refuses the sentinel without one.
+    /// - **An empty string is not a spelling of absent** (one value, one
+    ///   encoding): it is outside both tables and is refused.
+    pub fn from_call(
+        strategy: Option<&str>,
+        deletion_resolution: Option<&str>,
+    ) -> Result<Self, String> {
+        let strategy = match strategy {
+            None => None,
+            Some(STRATEGY_HANDLER_SENTINEL) => {
+                return Err(
+                    "strategy: \"handler\" is the custom-dispatch sentinel and needs its \
+                     companion `handler` path, which a per-call rule cannot carry \
+                     (EXTENSION-REVISION §2.3; H-7 §3c.3 item 4)"
+                        .to_string(),
+                );
+            }
+            Some(s) => Some(MergeStrategy::parse(s, None).ok_or_else(|| {
+                format!(
+                    "strategy: {s:?} is not in EXTENSION-REVISION §2.3's table (three-way, \
+                     source-wins, target-wins, lww, keep-both, manual)"
+                )
+            })?),
+        };
+        let deletion_resolution = match deletion_resolution {
+            None => None,
+            Some(s) => Some(DeletionResolution::parse(s).ok_or_else(|| {
+                format!(
+                    "deletion_resolution: {s:?} is not a per-call value (EXTENSION-REVISION \
+                     §2.3; H-7 §3c.3 item 4): use one of preserve-on-conflict | \
+                     deletion-wins | three-way-fallthrough | deterministic"
+                )
+            })?),
+        };
+        Ok(Self {
+            strategy,
+            deletion_resolution,
+        })
+    }
+}
+
 // crate::dag is not directly used here; merge operates on flat bindings.
 
 // ---------------------------------------------------------------------------
@@ -200,6 +273,42 @@ pub fn merge_snapshots(
     _remote_version: Hash,
     local_peer_id: &str,
 ) -> MergeResult {
+    // The pre-H-7 reading of a bare override, kept for the callers that carry
+    // one without validating it (cherry-pick, revert): a value outside the
+    // table falls to the cascade, as it always has.
+    let rule = PerCallRule {
+        strategy: strategy_override.and_then(|s| MergeStrategy::parse(s, None)),
+        deletion_resolution: None,
+    };
+    merge_snapshots_with_rule(
+        ancestor,
+        local,
+        remote,
+        _prefix,
+        &rule,
+        store,
+        location_index,
+        _local_version,
+        _remote_version,
+        local_peer_id,
+    )
+}
+
+/// [`merge_snapshots`] under a validated [`PerCallRule`] — H-7's two halves,
+/// each outranking every step of §5.1 for this merge only.
+#[allow(clippy::too_many_arguments)]
+pub fn merge_snapshots_with_rule(
+    ancestor: Option<&BTreeMap<String, Hash>>,
+    local: &BTreeMap<String, Hash>,
+    remote: &BTreeMap<String, Hash>,
+    _prefix: &str,
+    rule: &PerCallRule,
+    store: &dyn ContentStore,
+    location_index: &dyn LocationIndex,
+    _local_version: Hash,
+    _remote_version: Hash,
+    local_peer_id: &str,
+) -> MergeResult {
     let empty = BTreeMap::new();
     let base = ancestor.unwrap_or(&empty);
 
@@ -281,9 +390,11 @@ pub fn merge_snapshots(
                             deletions.push(path.clone());
                         }
                     } else {
-                        // Both changed differently — `deletion_resolution`.
-                        let dr =
-                            find_deletion_resolution(path, location_index, store, local_peer_id);
+                        // Both changed differently — `deletion_resolution`:
+                        // the per-call half first (H-7), else the cascade.
+                        let dr = rule.deletion_resolution.unwrap_or_else(|| {
+                            find_deletion_resolution(path, location_index, store, local_peer_id)
+                        });
                         let entity_side_hash = if l_marker { *r } else { *l };
                         match dr {
                             DeletionResolution::PreserveOnConflict => {
@@ -324,15 +435,19 @@ pub fn merge_snapshots(
                     }
                 } else {
                     // Standard edit-vs-edit divergence — both real entities.
-                    let strategy = find_merge_strategy(
-                        path,
-                        strategy_override,
-                        location_index,
-                        store,
-                        Some(l),
-                        Some(r),
-                        local_peer_id,
-                    );
+                    // The per-call half first (H-7), else the cascade.
+                    let strategy = match &rule.strategy {
+                        Some(s) => s.clone(),
+                        None => find_merge_strategy(
+                            path,
+                            None,
+                            location_index,
+                            store,
+                            Some(l),
+                            Some(r),
+                            local_peer_id,
+                        ),
+                    };
                     match strategy {
                         MergeStrategy::SourceWins => {
                             merged.insert(path.clone(), *r);

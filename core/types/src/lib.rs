@@ -239,6 +239,7 @@ pub const TYPE_REVISION_MERGE_RESPONSE: &str = "system/revision/merge-response";
 pub const TYPE_REVISION_RESOLVE_PARAMS: &str = "system/revision/resolve-params";
 pub const TYPE_REVISION_RESOLVE_RESULT: &str = "system/revision/resolve-result";
 pub const TYPE_REVISION_FETCH_PARAMS: &str = "system/revision/fetch-params";
+pub const TYPE_REVISION_PULL_PARAMS: &str = "system/revision/pull-params";
 pub const TYPE_REVISION_FETCH_RESULT: &str = "system/revision/fetch-result";
 pub const TYPE_REVISION_FETCH_ENTITIES_PARAMS: &str = "system/revision/fetch-entities-params";
 pub const TYPE_REVISION_FETCH_ENTITIES_RESULT: &str = "system/revision/fetch-entities-result";

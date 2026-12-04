@@ -14,7 +14,7 @@ publish reconciles — but that is a deliberate act, not tidying.
 
 ## Overview
 
-Rust implementation of Entity Core Protocol v7.9, replacing `entity-core-rs`. This repo
+Rust implementation of `ENTITY-CORE-PROTOCOL` 0.8.3.33, replacing `entity-core-rs`. This repo
 **implements** the spec; it does not design protocol. Three deployment roles from one codebase:
 data toolkit, embedded peer, standalone server. Crate DAG and rationale: `docs/ARCHITECTURE.md`;
 WASM and the worker stack: `docs/ARCHITECTURE-WASM-AND-TRANSPORT.md`.
@@ -256,7 +256,7 @@ py. `WIRE-AND-ENCODING.md`; gate
 post-`0.8.3.25`). `is_revoked` checks **every link's** marker and reads no storage path, so
 **every operation that revokes owes a marker write** — `revoke`, ROLE's
 unassign/exclude/re-derive, IDENTITY's cascade; all four of ours revoked by unbinding alone with
-**every role test still green**. `revoked_by` is **required** (rev 8 R-h). Helper:
+**every role test still green**. ⚠ `revoked_by` is rev 8's, **withdrawn by rev 12** (R-14a-3). Helper:
 `entity_handler::write_revocation_marker`; gate
 `every_role_revocation_path_writes_a_marker_not_only_an_unbind`. **Grep before touching a
 revocation path: an unbind with no marker write.** `AUTHORIZATION-AND-CAPABILITY.md`.

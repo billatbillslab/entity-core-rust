@@ -2904,3 +2904,158 @@ async fn x12_re_derive_reads_the_callers_capability_in_its_granters_frame() {
         .unwrap();
     assert!(!skipped(&r), "control: a foreign `/*/*` re-mints");
 }
+
+fn linked_token(
+    cs: &Arc<dyn ContentStore>,
+    li: &Arc<dyn LocationIndex>,
+    pid: &str,
+    context: &str,
+    seg: &str,
+    role: &str,
+) -> Option<Hash> {
+    let h = li.get(&format!(
+        "/{}/{}",
+        pid,
+        path_role_derived_link(context, seg, role)
+    ))?;
+    RoleDerivedTokenLinkData::from_entity(&cs.get(&h)?)
+        .ok()
+        .map(|l| l.token_hash)
+}
+
+fn marked(li: &Arc<dyn LocationIndex>, pid: &str, token: &Hash) -> bool {
+    li.get(&entity_hash::revocation_marker_path(pid, token))
+        .is_some()
+}
+
+/// ⛔ **RD-MULTI / N3: re-deriving R1 revokes ONLY R1's T_old.** B holds R1 and
+/// R2 in one context, and holds a third token there it did not get from R1;
+/// all three live under `role-derived/{ctx}/{B}/`. Re-derive used to sweep
+/// that whole prefix, marking R2's token and the third one too. Judged by the
+/// MARKER, which is what `is_revoked` reads, never by whether a path is bound.
+#[tokio::test]
+async fn rd_multi_re_deriving_one_role_leaves_the_peers_other_tokens_live() {
+    let (handler, cs, li, pid, identity_hash) = fixture();
+    let ctxn = "admin";
+    put_role_definition(&cs, &li, &pid, ctxn, "r1", vec![shared_template_grant()]);
+    // R2's grants differ from R1's, so B's two tokens are two entities.
+    let mut r2_grant = shared_template_grant();
+    r2_grant.operations = IdScope::new(vec!["get".into()]);
+    put_role_definition(&cs, &li, &pid, ctxn, "r2", vec![r2_grant]);
+    let (_, b_seg) = make_assignee(&cs, 0xA2);
+    for role in ["r1", "r2"] {
+        let r = handler
+            .handle(&build_ctx(
+                "assign",
+                &format!("/{}/{}", pid, path_role_assignment(ctxn, &b_seg, role)),
+                assign_params(role),
+                Some(wildcard_cap(identity_hash)),
+                &pid,
+                identity_hash,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status, STATUS_OK);
+    }
+    let b_r1_old = linked_token(&cs, &li, &pid, ctxn, &b_seg, "r1").unwrap();
+    let b_r2 = linked_token(&cs, &li, &pid, ctxn, &b_seg, "r2").unwrap();
+    assert_ne!(b_r2, b_r1_old, "fixture: distinct tokens");
+    // A token under B's prefix that no linkage of B's names (a delegation B
+    // received has this shape).
+    let other = cs
+        .put(
+            Entity::new(
+                "system/capability/token",
+                to_ecf(&Value::Map(vec![(text("other"), text("token"))])),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    li.set(
+        &format!(
+            "/{}/{}{}",
+            pid,
+            prefix_role_derived_peer(ctxn, &b_seg),
+            "other"
+        ),
+        other,
+    );
+
+    // Re-derive R1 only, after the clock moves.
+    tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+    let r = handler
+        .handle(&build_ctx(
+            "re-derive",
+            &format!("/{}/{}", pid, path_role_definition(ctxn, "r1")),
+            empty_params(),
+            Some(wildcard_cap(identity_hash)),
+            &pid,
+            identity_hash,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status, STATUS_OK);
+
+    assert!(marked(&li, &pid, &b_r1_old), "R1's T_old is revoked");
+    let b_r1_new = linked_token(&cs, &li, &pid, ctxn, &b_seg, "r1").unwrap();
+    assert_ne!(b_r1_new, b_r1_old);
+    assert!(!marked(&li, &pid, &b_r1_new), "R1's T_new is live");
+    assert!(
+        !marked(&li, &pid, &b_r2),
+        "N3: re-deriving R1 revoked B's R2 token — the whole prefix was swept"
+    );
+    assert!(
+        !marked(&li, &pid, &other),
+        "N3: re-deriving R1 revoked a token no R1 linkage names"
+    );
+}
+
+/// ⛔ **A millisecond does not make a role mint unique.** Two roles with
+/// EQUAL resolved grants, assigned to one peer back to back, minted
+/// byte-identical tokens whenever the two `created_at`s fell in one
+/// millisecond — one entity under two linkages, so unassigning R1 marked the
+/// token R2's linkage names. Twenty peers raise the odds that an unfixed tree
+/// collides at least once (the identity cascade measured 26 of 40 in-process).
+#[tokio::test]
+async fn two_roles_with_equal_grants_assigned_in_one_millisecond_are_two_tokens() {
+    let (handler, cs, li, pid, identity_hash) = fixture();
+    let ctxn = "admin";
+    put_role_definition(&cs, &li, &pid, ctxn, "r1", vec![shared_template_grant()]);
+    put_role_definition(&cs, &li, &pid, ctxn, "r2", vec![shared_template_grant()]);
+    for seed in 0x10u8..0x24 {
+        let (_, seg) = make_assignee(&cs, seed);
+        for role in ["r1", "r2"] {
+            let r = handler
+                .handle(&build_ctx(
+                    "assign",
+                    &format!("/{}/{}", pid, path_role_assignment(ctxn, &seg, role)),
+                    assign_params(role),
+                    Some(wildcard_cap(identity_hash)),
+                    &pid,
+                    identity_hash,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(r.status, STATUS_OK);
+        }
+        let t1 = linked_token(&cs, &li, &pid, ctxn, &seg, "r1").unwrap();
+        let t2 = linked_token(&cs, &li, &pid, ctxn, &seg, "r2").unwrap();
+        assert_ne!(t1, t2, "seed {seed:#x}: R1 and R2 minted ONE token");
+        let r = handler
+            .handle(&build_ctx(
+                "unassign",
+                &format!("/{}/{}", pid, path_role_assignment(ctxn, &seg, "r1")),
+                empty_params(),
+                Some(wildcard_cap(identity_hash)),
+                &pid,
+                identity_hash,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status, STATUS_OK);
+        assert!(
+            !marked(&li, &pid, &t2),
+            "seed {seed:#x}: unassigning R1 revoked R2"
+        );
+    }
+}

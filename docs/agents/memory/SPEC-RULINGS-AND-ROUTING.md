@@ -68,6 +68,16 @@ from here.** Memory is where a finding waits while it is still only prose.
   check the finding under it is the one in front of you. A finding that arrives with a section
   reference and no number **has** no number — cite the section.
 
+- **A delegated code read is a hypothesis until every path and symbol it cites resolves in OUR tree.**
+  *(Candidate: bit us once, 2026-11-13, the `-H` review.)* Two read-only search agents answered with confident
+  tables: `core/capability/src/verify.rs`, `core/handler/src/context.rs`, `core/peer/src/dispatch/authorize.rs` and
+  seven more. **None of the ten files exists.** The layout was plausible, and the facts were half right (the
+  defect it named was real), which is why it read as evidence. A third agent, run the same way, was accurate. Nothing
+  in a report says which kind you have. A fabricated path in a routed packet is a citation a sibling cannot resolve,
+  and AGENTS-STANDARD treats an unre-derivable claim as an opinion. **Enforcement:** before committing a packet,
+  run `grep -o '`[a-z_./-]*/[a-z_./-]*\.rs`' <packet> | tr -d '`' | sort -u | while read p; do [ -e "$p" ] || echo MISSING $p; done`
+  and grep each cited symbol. Treat an agent's report as a list of places to look, never as text to paste.
+
 ## An enumeration in a ruling is a hypothesis about your tree
 
 - **An enumeration inside a ruling is a hypothesis about YOUR tree — recount it, and recount the
@@ -805,3 +815,13 @@ exactly like a live one.**
   `grep -n -i 'deferred\|until cut' docs/status/TRACKER-*.md`. Re-test each hit's condition. If it
   has fired, the row becomes **open** in the same edit, and the next packet to that seat says so
   (our `ROUTING-2026-11-10-d-entity-browser-rust-…` §5 did).
+
+## Removing a withdrawn draft whose commits also carry landed-defect fixes (2026-11-14, `126eadd`)
+
+`664ecde` bundled ROLE DRAFT 2 with N1 and N3, two defects against the *landed* text. A whole-commit `git revert`
+also reverts the memory written in those commits, and it removes the fixes along with the draft. What worked:
+`git diff <first>~1 <last> -- . ':!docs' ':!CHANGELOG.md' | git apply -R -3`, then re-port each keeper onto the
+landed code. **Re-take each keeper's row on the landed fixtures; do not port it.** The draft's N3 row was built on
+DRAFT 2's `:delegate` fixtures and could not run once they were gone. Check that each touched file now equals the
+pre-draft parent plus only the later commits (`git diff --cached <first>~1 --stat`). **An unreleased CHANGELOG entry
+for a withdrawn draft is replaced, not answered with a revert note**, because it never shipped.

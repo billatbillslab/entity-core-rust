@@ -1143,6 +1143,16 @@ the row is named for."** Read the mutation's *value*, never just its colour:
   first failed `403 capability_denied` and would have read as "the audience gate refuses
   everything."
 
+⚠ **The converse, measured 2026-11-12: a mutation that leaves a row GREEN because a STRONGER
+guard answers the same pair.** K-5 (*a third-party mint presented at a peer other than its granter
+is refused*) was written as a root presented elsewhere. Deleting the granter rule left it green:
+§5.5 root trust refuses a foreign root with the same `(403, capability_denied)`. The rule is
+reachable only on an INTERIOR link, where root trust is satisfied, and that row
+(`k5_an_interior_mint_whose_granter_is_not_this_peer_is_refused_though_its_minted_under_is_held`)
+goes red. **When a guard sits behind another that answers the same pair, the row has to reach the
+inner one's input with the outer one satisfied** — and asserting the message, not only the pair,
+names which guard answered.
+
 ## ⛔ MUTATION ANSWERS ARE MEASURED, NOT PREDICTED — THREE OF FOUR PREDICTIONS WERE WRONG
 
 The header table of `session_audience_and_authorship.rs` was written from reasoning, then the
@@ -1493,3 +1503,26 @@ re-taken rows drive what the text actually refuses: a shape failure (non-Base58)
 ⚠ **Adjacent, same session:** an assertion MESSAGE shaped like an emission pair (`STATUS_OK,
 "control"`) is read by `status_code_vocabulary.rs` as a new code. Write messages as sentences.
 
+
+## A probing request in a row's BEFORE arm can change the state its AFTER arm measures
+
+*(2026-11-12, the dialer-side `connect:renew` rows.)* Row 2 drove a *"refused before the renew"*
+dispatch over an accepted connection, then renewed. The renew answered *"no connection"*. The cause
+was the probe, not renew: `send_execute`'s local `no originating authority` refusal (nothing sent)
+comes back as `PeerError::ConnectionError`, and `make_execute_fn` treats every `send_execute` error
+as a transport failure. So `demote_peer_on_transport_error` **evicted the live accepted endpoint**
+and wrote the peer `suspect`. **Do:** when a before arm exists only to show *not yet authorized*,
+read it as **state** (`originating_capability().is_none()`) unless the refusal itself is under
+test. When a probe changes the outcome, the probe has found something. Here it is an open defect,
+pinned by the ignored row
+`a_dispatch_refused_before_sending_does_not_evict_the_accepted_connection`
+(`bindings/sdk/tests/connect_renew_dialer_side.rs`, red under `--ignored`).
+
+⚠ **Same file, second trap: an `entity-sdk`-only test build has NO `system/capability` handler.**
+entity-sdk builds `entity-peer` with `default-features = false` and does not forward
+`capability-handler`. §4.4's policy union is gated on that handler being registered. Without it,
+a policy entry a fixture writes is **silently ignored**, every renew re-mints the floor, and a
+positive row can only be red for a reason unrelated to its subject. The workspace-wide `make test`
+unifies the feature back on, so the row would *pass there and fail under `-p entity-sdk`*.
+**Enforcement:** the crate's `[dev-dependencies]` enables `entity-peer/capability-handler`, and
+`widen_policy` asserts the handler is registered before writing.

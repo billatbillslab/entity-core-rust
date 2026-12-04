@@ -44,8 +44,8 @@ use crate::paths::{
     hash_from_peer_segment, parse_assignment_path, parse_exclusion_path,
     parse_role_definition_path, path_role_assignment, path_role_definition, path_role_derived_link,
     path_role_derived_token, peer_segment_from_hash, prefix_role_assignment,
-    prefix_role_assignment_peer, prefix_role_derived_links_peer, prefix_role_derived_peer,
-    ParsedAssignmentPath, ParsedExclusionPath, ParsedRoleDefPath,
+    prefix_role_assignment_peer, prefix_role_derived_links_peer, ParsedAssignmentPath,
+    ParsedExclusionPath, ParsedRoleDefPath,
 };
 use crate::{
     OP_ASSIGN, OP_DEFINE, OP_DELEGATE, OP_EXCLUDE, OP_RE_DERIVE, OP_UNASSIGN, OP_UNEXCLUDE,
@@ -521,6 +521,16 @@ impl RoleHandler {
         );
     }
 
+    /// The token the linkage for `(context, peer, role)` names, if any.
+    fn linked_token(&self, context: &str, peer_id_hex: &str, role_name: &str) -> Option<Hash> {
+        let link_path = self.qualify(&path_role_derived_link(context, peer_id_hex, role_name));
+        let link_hash = self.location_index.get(&link_path)?;
+        let link_entity = self.content_store.get(&link_hash)?;
+        RoleDerivedTokenLinkData::from_entity(&link_entity)
+            .ok()
+            .map(|l| l.token_hash)
+    }
+
     /// SI-5 + IA12: read the linkage entity for `(context, peer, role)`,
     /// **write a revocation marker for the bound role-derived cap** (S-7),
     /// unbind it at the R4 path, and remove the linkage entity itself. Returns
@@ -720,7 +730,19 @@ impl RoleHandler {
             not_before: None,
             delegation_caveats: None,
         };
-        let cap_entity = token.to_entity().map_err(|e| e.to_string())?;
+        // ⛔ **A millisecond does not make a mint unique** (the identity
+        // cascade's §7.9 lesson, `r79_same_terms_…`): `created_at` is in ms,
+        // so two same-terms mints in one millisecond are ONE entity — two
+        // roles with equal resolved grants would share a token across two
+        // linkages (unassigning one marks the other's), and a re-mint after a
+        // revocation would reproduce the marked bytes and be born revoked. A
+        // mint whose bytes this peer already holds takes a later `created_at`.
+        let mut token = token;
+        let mut cap_entity = token.to_entity().map_err(|e| e.to_string())?;
+        while self.content_store.get(&cap_entity.content_hash).is_some() {
+            token.created_at += 1;
+            cap_entity = token.to_entity().map_err(|e| e.to_string())?;
+        }
         let cap_hash = self
             .content_store
             .put(cap_entity.clone())
@@ -1497,6 +1519,13 @@ impl RoleHandler {
             }
 
             // IA9 issue-first: persist T_new before revoking T_old.
+            // ⛔ **N3: T_old is the token THIS (peer, role)'s linkage names,
+            // read BEFORE T_new overwrites the linkage** (§5.5, §2.2). The
+            // whole `role-derived/{ctx}/{peer}/` prefix also holds the peer's
+            // OTHER roles' tokens and the delegations it received, and
+            // re-deriving one role used to revoke all of them.
+            let t_old = self.linked_token(context, &assignee_hex, role_name);
+
             // PR-1: parent: None — role-derived caps are root caps.
             let new_token_hash = match self.derive_and_persist_token(
                 context,
@@ -1542,38 +1571,20 @@ impl RoleHandler {
 
             summary.new_token_hashes.push(new_token_hash);
 
-            // Now sweep prior tokens (everything at the role-derived path
-            // for this peer that ISN'T the new token). Signatures no longer
-            // live under this prefix (V7 §3.5 v7.44 — invariant pointer
-            // path), so each swept cap's sig is unbound there explicitly.
-            // The linkage entity for this (peer, role) was overwritten by
-            // `derive_and_persist_token` — cascade is correct.
-            let derived_prefix = self.qualify(&prefix_role_derived_peer(context, &assignee_hex));
-            let new_cap_path = self.qualify(&path_role_derived_token(
-                context,
-                &assignee_hex,
-                &hex_segment(&new_token_hash),
-            ));
-            for prior in self.location_index.list(&derived_prefix) {
-                if prior.path == new_cap_path {
-                    continue;
-                }
-                let is_cap = self
-                    .content_store
-                    .get(&prior.hash)
-                    .map(|e| e.entity_type == "system/capability/token")
-                    .unwrap_or(false);
-                if let Some(h) = self.location_index.remove(&prior.path) {
-                    if is_cap {
-                        // ⚠ **Re-derive writes `T_old`'s marker, and this is
-                        // the one easiest to miss**: the old token may be
-                        // **wider** than the one replacing it, so rebinding
-                        // without marking the predecessor leaves the wider
-                        // authority live (go `-06-g` §2.1).
-                        self.write_revocation_marker_for(h, None);
-                        summary.revoked_token_hashes.push(h);
-                    }
-                }
+            // Revoke T_old — and only T_old: a marker (S-7), then the unbind
+            // as bookkeeping. ⚠ The old token may be **wider** than the new one,
+            // so the marker is what keeps the wider authority from staying live
+            // (go `-06-g` §2.1). A re-derive that reproduced the same bytes
+            // names one token for both — nothing to revoke.
+            if let Some(old) = t_old.filter(|h| *h != new_token_hash) {
+                self.write_revocation_marker_for(old, None);
+                let old_path = self.qualify(&path_role_derived_token(
+                    context,
+                    &assignee_hex,
+                    &hex_segment(&old),
+                ));
+                self.location_index.remove(&old_path);
+                summary.revoked_token_hashes.push(old);
             }
             summary.re_derived_count += 1;
         }
@@ -1581,32 +1592,18 @@ impl RoleHandler {
         Ok(summary)
     }
 
-    /// Layer-1 sweep: delete every role-derived token for (context,
-    /// peer_id). Returns the hashes of the swept tokens for the result
-    /// payload.
+    /// Layer-1 sweep: mark and unbind every role-derived token for
+    /// (context, peer_id) — [`crate::helpers::sweep_role_derived_tokens`], the
+    /// one statement the sync hook shares. Returns the swept hashes.
     fn sweep_role_derived(&self, context: &str, peer_id: &str) -> Vec<Hash> {
-        let prefix = self.qualify(&prefix_role_derived_peer(context, peer_id));
-        let entries = self.location_index.list(&prefix);
-        let mut revoked = Vec::new();
-        for entry in entries {
-            // Only count caps in the returned revoked list. Each swept cap
-            // gets a **marker** (S-7); its signature stays bound, because
-            // *"a signature is not authority (markers are), and an orphaned
-            // signature is harmless"* and S-10 forbids displacing a verified
-            // binding. This site used to unbind it "for tree hygiene".
-            let is_cap = self
-                .content_store
-                .get(&entry.hash)
-                .map(|e| e.entity_type == "system/capability/token")
-                .unwrap_or(false);
-            if let Some(h) = self.location_index.remove(&entry.path) {
-                if is_cap {
-                    self.write_revocation_marker_for(h, None);
-                    revoked.push(h);
-                }
-            }
-        }
-        revoked
+        crate::helpers::sweep_role_derived_tokens(
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+            &self.local_peer_id,
+            self.identity_hash,
+            context,
+            peer_id,
+        )
     }
 }
 

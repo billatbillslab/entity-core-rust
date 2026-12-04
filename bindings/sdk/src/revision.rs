@@ -106,6 +106,104 @@ pub struct RevisionLog {
     pub has_more: bool,
 }
 
+/// A decoded `system/revision/conflict` entity (`EXTENSION-REVISION` §2.2),
+/// read from `system/revision/{H}/conflicts/{path}`.
+///
+/// ⚠ **`local` / `remote` are the MERGE's sides, not the caller's.** §2.2
+/// defines `local` as *what is visible at the path*, and under the default
+/// `merge_order: "deterministic"` (§4.4.4 `normalize_merge_sides`) that is the
+/// side whose **version** hash is lower — the caller's own edit half the time,
+/// the other peer's the other half. Reading `local` as *mine* keeps the wrong
+/// version on *keep mine* in exactly those merges. The caller's side is
+/// recovered from `version_local`, which §2.2 records as the caller's head
+/// before normalization — [`RevisionConflict::caller_sides`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevisionConflict {
+    pub path: String,
+    pub base: Option<Hash>,
+    /// The entity at the path after the merge (§2.2). `None`: that side deleted it.
+    pub local: Option<Hash>,
+    pub remote: Option<Hash>,
+    pub strategy: String,
+    /// The caller's head when it merged — never normalized.
+    pub version_local: Hash,
+    /// The version merged in.
+    pub version_remote: Hash,
+}
+
+/// One conflict's two entity hashes, named from the caller's side. `None` is
+/// a side that deleted the path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConflictSides {
+    pub mine: Option<Hash>,
+    pub theirs: Option<Hash>,
+}
+
+impl RevisionConflict {
+    /// Decode a `system/revision/conflict` entity.
+    pub fn decode(entity: &Entity) -> Result<Self, SdkError> {
+        if entity.entity_type != "system/revision/conflict" {
+            return Err(SdkError::HandlerError(format!(
+                "not a system/revision/conflict: {}",
+                entity.entity_type
+            )));
+        }
+        let val: ciborium::Value = ciborium::de::from_reader(entity.data.as_slice())
+            .map_err(|e| SdkError::HandlerError(format!("decode conflict: {}", e)))?;
+        let map = val
+            .as_map()
+            .ok_or_else(|| SdkError::HandlerError("conflict not a map".into()))?;
+        let (mut path, mut strategy) = (None, String::new());
+        let (mut base, mut local, mut remote, mut vl, mut vr) = (None, None, None, None, None);
+        for (k, v) in map {
+            match k.as_text() {
+                Some("path") => path = v.as_text().map(str::to_string),
+                Some("strategy") => strategy = v.as_text().unwrap_or_default().to_string(),
+                Some("base") => base = decode_hash_field(v),
+                Some("local") => local = decode_hash_field(v),
+                Some("remote") => remote = decode_hash_field(v),
+                Some("version_local") => vl = decode_hash_field(v),
+                Some("version_remote") => vr = decode_hash_field(v),
+                _ => {}
+            }
+        }
+        let missing = |f: &str| SdkError::HandlerError(format!("conflict missing `{f}`"));
+        Ok(Self {
+            path: path.ok_or_else(|| missing("path"))?,
+            base,
+            local,
+            remote,
+            strategy,
+            version_local: vl.ok_or_else(|| missing("version_local"))?,
+            version_remote: vr.ok_or_else(|| missing("version_remote"))?,
+        })
+    }
+
+    /// ⭐ **Which entity is the caller's and which the other peer's.**
+    ///
+    /// `merge_order` is the order the merge ran under — the prefix's
+    /// `merge_order` config, `"deterministic"` when none is set (§2.4, the
+    /// default this SDK's callers inherit). It restates §4.4.4's
+    /// `normalize_merge_sides`: under `deterministic` the sides were swapped
+    /// iff the caller's head is the higher version hash; under
+    /// `caller-perspective` they never were.
+    pub fn caller_sides(&self, merge_order: &str) -> ConflictSides {
+        let swapped =
+            merge_order != "caller-perspective" && self.version_local > self.version_remote;
+        if swapped {
+            ConflictSides {
+                mine: self.remote,
+                theirs: self.local,
+            }
+        } else {
+            ConflictSides {
+                mine: self.local,
+                theirs: self.remote,
+            }
+        }
+    }
+}
+
 /// Decoded result of `system/revision:resolve`. Per `EXTENSION-
 /// REVISION §4.3.10` (R2).
 #[derive(Debug, Clone)]
@@ -339,6 +437,42 @@ pub struct RevisionFetchDiff {
     /// use: persist all of these into their local content store
     /// before pointing their HEAD at `root`.
     pub included: std::collections::HashMap<Hash, Entity>,
+}
+
+/// A merge rule for one call — H-7 (`PROPOSAL-A-KEPT-VERSION-KEEPS-EVERY-BYTE-
+/// IT-NAMES-AND-A-CONFIG-DELETE-NAMES-ITS-PREFIX` DRAFT 4 §3c), carried by
+/// [`RevisionOps::pull_with_rule`] and [`RevisionOps::merge_with_rule`].
+///
+/// `strategy` decides every edit-against-edit path of that merge and
+/// `deletion_resolution` every delete-against-edit path, each above every step
+/// of the peer's merge-config cascade, **for that one merge only** — nothing is
+/// written. A half left `None` is resolved by the cascade, and is absent on the
+/// wire. This is the road for a rule that belongs to one subject (a folder's
+/// rule on its folder record, `APP-CONVENTION-FILES` F-13): a match-all
+/// `merge-config` written around the pull is peer-wide while it exists.
+///
+/// The handler validates both values (`400 invalid_strategy` for a value
+/// outside EXTENSION-REVISION §2.3's tables — `keep-both`/`lww` as
+/// `deletion_resolution`, the `handler` sentinel as `strategy`), before it
+/// fetches or merges anything; the SDK does not pre-judge them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PerCallMergeRule {
+    pub strategy: Option<String>,
+    pub deletion_resolution: Option<String>,
+}
+
+impl PerCallMergeRule {
+    fn push_fields(&self, fields: &mut Vec<(ciborium::Value, ciborium::Value)>) {
+        if let Some(s) = &self.strategy {
+            fields.push((entity_ecf::text("strategy"), entity_ecf::text(s)));
+        }
+        if let Some(dr) = &self.deletion_resolution {
+            fields.push((
+                entity_ecf::text("deletion_resolution"),
+                entity_ecf::text(dr),
+            ));
+        }
+    }
 }
 
 /// Typed accessor for `system/revision` operations.
@@ -812,6 +946,126 @@ impl<'a> RevisionOps<'a> {
         async move {
             let result = fut.await?;
             if let Some(err) = SdkError::from_handler_result(&result, "system/revision:pull") {
+                return Err(err);
+            }
+            decode_merge_result(&result.result)
+        }
+    }
+
+    /// [`pull`](Self::pull) carrying a [`PerCallMergeRule`] (H-7): the handler
+    /// forwards both halves, unchanged, to the merge it runs after the fetch.
+    /// Params are `system/revision/pull-params` ([`build_pull_params_with_rule`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn pull_with_rule(
+        &self,
+        prefix: impl Into<String>,
+        remote: impl Into<String>,
+        remote_prefix: Option<String>,
+        depth: Option<usize>,
+        since: Option<Hash>,
+        rule: &PerCallMergeRule,
+    ) -> impl std::future::Future<Output = Result<MergeResult, SdkError>> + Send + 'static {
+        let params = build_pull_params_with_rule(
+            prefix.into(),
+            remote.into(),
+            remote_prefix,
+            depth,
+            since,
+            rule,
+        );
+        let fut = self
+            .ctx
+            .execute("system/revision", "pull", params, ExecuteOptions::default());
+        async move {
+            let result = fut.await?;
+            if let Some(err) = SdkError::from_handler_result(&result, "system/revision:pull") {
+                return Err(err);
+            }
+            decode_merge_result(&result.result)
+        }
+    }
+
+    /// WASM variant — no `Send` bound.
+    #[cfg(target_arch = "wasm32")]
+    pub fn pull_with_rule(
+        &self,
+        prefix: impl Into<String>,
+        remote: impl Into<String>,
+        remote_prefix: Option<String>,
+        depth: Option<usize>,
+        since: Option<Hash>,
+        rule: &PerCallMergeRule,
+    ) -> impl std::future::Future<Output = Result<MergeResult, SdkError>> + 'static {
+        let params = build_pull_params_with_rule(
+            prefix.into(),
+            remote.into(),
+            remote_prefix,
+            depth,
+            since,
+            rule,
+        );
+        let fut = self
+            .ctx
+            .execute("system/revision", "pull", params, ExecuteOptions::default());
+        async move {
+            let result = fut.await?;
+            if let Some(err) = SdkError::from_handler_result(&result, "system/revision:pull") {
+                return Err(err);
+            }
+            decode_merge_result(&result.result)
+        }
+    }
+
+    /// [`merge`](Self::merge) carrying both halves of a [`PerCallMergeRule`]
+    /// (H-7) — `merge`'s `strategy` argument is the rule's `strategy` here,
+    /// and `deletion_resolution` is the half `merge` could not carry before.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn merge_with_rule(
+        &self,
+        prefix: impl Into<String>,
+        remote_version: Hash,
+        rule: &PerCallMergeRule,
+        dry_run: bool,
+        merge_order: Option<String>,
+    ) -> impl std::future::Future<Output = Result<MergeResult, SdkError>> + Send + 'static {
+        let params =
+            build_merge_params_with_rule(prefix.into(), remote_version, rule, dry_run, merge_order);
+        let fut = self.ctx.execute(
+            "system/revision",
+            "merge",
+            params,
+            ExecuteOptions::default(),
+        );
+        async move {
+            let result = fut.await?;
+            if let Some(err) = SdkError::from_handler_result(&result, "system/revision:merge") {
+                return Err(err);
+            }
+            decode_merge_result(&result.result)
+        }
+    }
+
+    /// WASM variant — no `Send` bound.
+    #[cfg(target_arch = "wasm32")]
+    pub fn merge_with_rule(
+        &self,
+        prefix: impl Into<String>,
+        remote_version: Hash,
+        rule: &PerCallMergeRule,
+        dry_run: bool,
+        merge_order: Option<String>,
+    ) -> impl std::future::Future<Output = Result<MergeResult, SdkError>> + 'static {
+        let params =
+            build_merge_params_with_rule(prefix.into(), remote_version, rule, dry_run, merge_order);
+        let fut = self.ctx.execute(
+            "system/revision",
+            "merge",
+            params,
+            ExecuteOptions::default(),
+        );
+        async move {
+            let result = fut.await?;
+            if let Some(err) = SdkError::from_handler_result(&result, "system/revision:merge") {
                 return Err(err);
             }
             decode_merge_result(&result.result)
@@ -1316,7 +1570,10 @@ pub fn build_fetch_params(prefix: String, depth: Option<usize>, since: Option<Ha
 /// and `pull` consume this type. The `remote` field is consumed by `pull`
 /// (§4.4.8) to identify the peer to pull from; `fetch` itself ignores it."* So
 /// this is not a second shape — it is the same shape carrying the two fields
-/// only `pull` reads.
+/// only `pull` reads. (H-7 declares `system/revision/pull-params` for `pull`;
+/// to carry a per-call merge rule use [`build_pull_params_with_rule`], which
+/// emits that tag. This builder's output stays valid: it is a pull-params with
+/// both rule halves absent.)
 ///
 /// ⛔ **Why it exists:** [`build_fetch_params`] emits `{depth, prefix, since}`
 /// and can express **neither** `remote` nor `remote_prefix`, so no consumer of
@@ -1361,6 +1618,33 @@ pub fn build_pull_params(
     let data = entity_ecf::to_ecf(&ciborium::Value::Map(fields));
     Entity::new("system/revision/fetch-params", data)
         .expect("fetch-params entity construction is infallible")
+}
+
+/// Build **`system/revision/pull-params`** (H-7, DRAFT 4 §3c.3 item 1): the
+/// fields [`build_pull_params`] emits, plus a [`PerCallMergeRule`] the handler
+/// forwards to `pull`'s merge. A half the rule leaves `None` is absent.
+///
+/// ⚠ **The type tag differs from [`build_pull_params`]'s on purpose.** H-7
+/// gives `pull` its own params type; [`build_pull_params`] keeps its
+/// documented `fetch-params` tag (a fetch-params entity is a pull-params with
+/// both halves absent, and the handler reads both).
+pub fn build_pull_params_with_rule(
+    prefix: String,
+    remote: String,
+    remote_prefix: Option<String>,
+    depth: Option<usize>,
+    since: Option<Hash>,
+    rule: &PerCallMergeRule,
+) -> Entity {
+    let base = build_pull_params(prefix, remote, remote_prefix, depth, since);
+    let mut fields = match ciborium::from_reader::<ciborium::Value, _>(base.data.as_slice()) {
+        Ok(ciborium::Value::Map(m)) => m,
+        _ => unreachable!("build_pull_params encodes a map"),
+    };
+    rule.push_fields(&mut fields);
+    let data = entity_ecf::to_ecf(&ciborium::Value::Map(fields));
+    Entity::new("system/revision/pull-params", data)
+        .expect("pull-params entity construction is infallible")
 }
 
 pub fn decode_log_result(entity: &Entity) -> Result<RevisionLog, SdkError> {
@@ -1676,6 +1960,27 @@ pub fn build_merge_params(
     if let Some(s) = strategy {
         fields.push((entity_ecf::text("strategy"), entity_ecf::text(&s)));
     }
+    let data = entity_ecf::to_ecf(&ciborium::Value::Map(fields));
+    Entity::new("system/revision/merge-params", data)
+        .expect("merge-params entity construction is infallible")
+}
+
+/// [`build_merge_params`] with both halves of a [`PerCallMergeRule`] (H-7, DRAFT
+/// 4 §3c.3 item 2): the rule's `strategy` in `strategy`, and
+/// `deletion_resolution` beside it. A half the rule leaves `None` is absent.
+pub fn build_merge_params_with_rule(
+    prefix: String,
+    remote_version: Hash,
+    rule: &PerCallMergeRule,
+    dry_run: bool,
+    merge_order: Option<String>,
+) -> Entity {
+    let base = build_merge_params(prefix, remote_version, None, dry_run, merge_order);
+    let mut fields = match ciborium::from_reader::<ciborium::Value, _>(base.data.as_slice()) {
+        Ok(ciborium::Value::Map(m)) => m,
+        _ => unreachable!("build_merge_params encodes a map"),
+    };
+    rule.push_fields(&mut fields);
     let data = entity_ecf::to_ecf(&ciborium::Value::Map(fields));
     Entity::new("system/revision/merge-params", data)
         .expect("merge-params entity construction is infallible")
@@ -2120,6 +2425,83 @@ mod tests {
     use super::*;
     use crate::sdk::PeerContextBuilder;
 
+    /// ⛔ **`local` is the merge's side, not the caller's** — the decode names
+    /// the caller's side from `version_local`, under both merge orders.
+    /// Earned by `entity-browser-rust` `B-135`: reading `local` as *mine* kept
+    /// the other peer's version on *keep mine* in 4 of 8 measured merges.
+    #[test]
+    fn a_conflict_names_the_callers_side_under_either_merge_order() {
+        let h = |b: u8| {
+            let mut bytes = [0u8; 33];
+            bytes[1] = b;
+            Hash::from_bytes(&bytes).unwrap()
+        };
+        let encode = |local: Hash, remote: Hash, vl: Hash, vr: Hash| {
+            let field = |k: &str, v: Hash| {
+                (
+                    entity_ecf::text(k),
+                    ciborium::Value::Bytes(v.to_bytes().to_vec()),
+                )
+            };
+            let fields = vec![
+                field("local", local),
+                (entity_ecf::text("path"), entity_ecf::text("notes.txt")),
+                field("remote", remote),
+                (entity_ecf::text("strategy"), entity_ecf::text("three-way")),
+                field("version_local", vl),
+                field("version_remote", vr),
+            ];
+            Entity::new(
+                "system/revision/conflict",
+                entity_ecf::to_ecf(&ciborium::Value::Map(fields)),
+            )
+            .unwrap()
+        };
+        let (my_edit, their_edit) = (h(1), h(2));
+        let (low_v, high_v) = (h(10), h(20));
+
+        // The caller's head is the LOWER version: no swap, `local` is mine.
+        let c = RevisionConflict::decode(&encode(my_edit, their_edit, low_v, high_v)).unwrap();
+        assert_eq!(c.path, "notes.txt");
+        assert_eq!(
+            c.caller_sides("deterministic"),
+            ConflictSides {
+                mine: Some(my_edit),
+                theirs: Some(their_edit)
+            }
+        );
+
+        // The caller's head is the HIGHER version: the merge put the other
+        // peer's side at the path, so `local` is THEIRS.
+        let c = RevisionConflict::decode(&encode(their_edit, my_edit, high_v, low_v)).unwrap();
+        assert_eq!(
+            c.caller_sides("deterministic"),
+            ConflictSides {
+                mine: Some(my_edit),
+                theirs: Some(their_edit)
+            }
+        );
+
+        // `caller-perspective` never swaps.
+        let c = RevisionConflict::decode(&encode(my_edit, their_edit, high_v, low_v)).unwrap();
+        assert_eq!(
+            c.caller_sides("caller-perspective"),
+            ConflictSides {
+                mine: Some(my_edit),
+                theirs: Some(their_edit)
+            }
+        );
+
+        assert!(RevisionConflict::decode(
+            &Entity::new(
+                "primitive/string",
+                entity_ecf::to_ecf(&entity_ecf::text("x"))
+            )
+            .unwrap()
+        )
+        .is_err());
+    }
+
     /// Read the keys a `*-params` body actually carries, in encoded order.
     fn param_keys(entity: &Entity) -> Vec<String> {
         let val: ciborium::Value =
@@ -2156,6 +2538,61 @@ mod tests {
     /// [`build_pull_params`] and this test reds. The first assertion is the one
     /// that matters — it is keyed on the **handler's** key spelling, so a rename
     /// on either side of the wire breaks it rather than going quiet.
+    /// H-7: the `_with_rule` builders emit both halves under the keys
+    /// `decode_pull_params` / `decode_merge_params` read, absent when `None`,
+    /// and `pull`'s carries the `pull-params` tag.
+    ///
+    /// **The falsifier:** drop either push from `PerCallMergeRule::push_fields`
+    /// and this test reds.
+    #[test]
+    fn the_with_rule_builders_carry_both_halves_and_omit_an_absent_one() {
+        let rule = PerCallMergeRule {
+            strategy: Some("three-way".into()),
+            deletion_resolution: Some("deletion-wins".into()),
+        };
+        let pull = build_pull_params_with_rule(
+            "/me/files/abc/".into(),
+            "2KRemotePeer".into(),
+            None,
+            None,
+            None,
+            &rule,
+        );
+        assert_eq!(pull.entity_type, "system/revision/pull-params");
+        assert_eq!(
+            param_keys(&pull),
+            vec!["deletion_resolution", "prefix", "remote", "strategy"]
+        );
+        assert_eq!(
+            param_text(&pull, "deletion_resolution").as_deref(),
+            Some("deletion-wins")
+        );
+        assert_eq!(param_text(&pull, "strategy").as_deref(), Some("three-way"));
+
+        let merge =
+            build_merge_params_with_rule("/me/files/abc/".into(), Hash::zero(), &rule, false, None);
+        assert_eq!(merge.entity_type, "system/revision/merge-params");
+        assert_eq!(
+            param_keys(&merge),
+            vec![
+                "deletion_resolution",
+                "prefix",
+                "remote_version",
+                "strategy"
+            ]
+        );
+
+        let none = build_pull_params_with_rule(
+            "/me/files/abc/".into(),
+            "2KRemotePeer".into(),
+            None,
+            None,
+            None,
+            &PerCallMergeRule::default(),
+        );
+        assert_eq!(param_keys(&none), vec!["prefix", "remote"]);
+    }
+
     #[test]
     fn build_pull_params_can_express_every_key_the_pull_handler_reads() {
         let full = build_pull_params(

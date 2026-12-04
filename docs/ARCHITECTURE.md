@@ -2,7 +2,7 @@
 
 ## 1. Overview
 
-This is a clean rewrite of the Rust implementation of Entity Core Protocol v7.9. The previous implementation (entity-core-rs) accumulated ~34K LOC with significant architectural debt. This rewrite targets:
+This is a clean rewrite of the Rust implementation of the Entity Core Protocol (now built to `ENTITY-CORE-PROTOCOL` 0.8.3.33). The previous implementation (entity-core-rs) accumulated ~34K LOC with significant architectural debt. This rewrite targets:
 
 - **Parity with Go** — Same clean architecture, same interop compliance
 - **Modularity** — Fine-grained crate DAG enforced at compile time

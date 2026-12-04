@@ -1,6 +1,6 @@
 # Entity Core Rust
 
-Rust implementation of Entity Core Protocol v7.9. Clean rewrite
+Rust implementation of `ENTITY-CORE-PROTOCOL` 0.8.3.33. Clean rewrite
 replacing `entity-core-rs`.
 
 It is one of three independent reference implementations (alongside the

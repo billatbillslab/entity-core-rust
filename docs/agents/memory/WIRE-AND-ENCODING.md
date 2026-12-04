@@ -1070,3 +1070,24 @@ counter (*"the count of messages in that direction from zero"*).
   **unused type** rather than on a test: **the enabling change can be a sibling commit, so the
   trigger to re-price a deferral is "did anything it names become true?", not "did I touch this
   file?"**
+
+## ⛔ A HAND-WRITTEN DESCRIPTOR LAGS ITS STRUCT, AND KEEPS A WITHDRAWN REVISION'S MEMBERS (2026-11-14)
+
+**Symptom.** go's `type_system_*_match` WARNs against us. They are open-type-tolerable, so they **accumulate while
+every category reads green**: twelve at `074f5b8`.
+
+**What they were** (read member by member against the landed text; our go `-14-a` §3):
+- **On five, our code matched the spec and only `core/types/src/core_types.rs` lagged**: relay forward-request
+  `expires_at`, advertise-limits `max_retention_ms`, pending-binding `transports` typed as strings over a `Vec<Hash>`,
+  renew-request's required `nonce`/`issued_at`, and continuation's `round_id` members.
+- **On three, the descriptor kept members a withdrawn revision added**: `revoked_by` and `expires_at` on revocation,
+  `audience` on multi-granter (post-`0.8.3.25` rev 5–8, deleted by rev 12 `d46f852`), and `now`/`bound` on error.
+  `MultiGranter::validate` had already dropped `audience` for rev 12; the descriptor two files away had not.
+- **go had weakened its own descriptor to match ours** (`core.go` overrides renew-request's `nonce`/`issued_at` to
+  optional *"to match Rust + Python"*). A WARN can be **cohort-consistent and wrong on both sides**.
+
+**Rule (candidate).** When a revision withdraws a member, grep the **descriptor** as well as the struct and the
+reader. ⭐ **The check this should become:** `connect_types_match_3_8.rs`'s closed member set, widened past the
+connect types to every descriptor whose struct exists. Until then, `validate-peer -category type_system` A/B is the
+instrument, and a WARN there is read against the spec, never against go.
+

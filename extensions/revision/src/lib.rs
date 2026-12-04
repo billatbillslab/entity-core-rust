@@ -1727,9 +1727,17 @@ impl RevisionHandler {
 impl RevisionHandler {
     async fn handle_merge(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         let mp = decode_merge_params(&ctx.params.data)?;
+        // H-7 (§3c.3 item 4): the per-call rule is validated when it is
+        // written, which is now — before the head is read or anything merged.
+        let rule = match per_call_rule_or_refusal(
+            mp.strategy.as_deref(),
+            mp.deletion_resolution.as_deref(),
+        ) {
+            Ok(rule) => rule,
+            Err(refusal) => return Ok(*refusal),
+        };
         let prefix = mp.prefix;
         let remote_version = mp.remote_version;
-        let strategy = mp.strategy;
         let dry_run = mp.dry_run;
 
         let abs_prefix = resolve_prefix(&prefix, &self.local_peer_id);
@@ -1864,13 +1872,14 @@ impl RevisionHandler {
                 merge_order,
             );
 
-        // Perform merge
-        let mut merge_result = merge_snapshots(
+        // Perform merge — under the per-call rule (H-7), which outranks every
+        // step of §5.1 for this merge and is never written.
+        let mut merge_result = merge::merge_snapshots_with_rule(
             ancestor_bindings.as_ref(),
             norm_local,
             norm_remote,
             &prefix,
-            strategy.as_deref(),
+            &rule,
             self.content_store.as_ref(),
             self.location_index.as_ref(),
             norm_local_ver,
@@ -2986,7 +2995,7 @@ const PULL_MAX_ROUNDS: usize = 32;
 
 impl RevisionHandler {
     async fn handle_pull(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
-        let params = decode_fetch_params(&ctx.params.data)?;
+        let (params, strategy, deletion_resolution) = decode_pull_params(&ctx.params.data)?;
         if params.prefix.is_empty() {
             return Ok(error_result(
                 STATUS_BAD_REQUEST,
@@ -3004,6 +3013,15 @@ impl RevisionHandler {
                 ));
             }
         };
+        // H-7 (§3c.3 item 4): a per-call rule outside §2.3's tables is refused
+        // HERE, before the outbound fetch — the merge below would refuse it
+        // too, but only after the remote had been dialled and its versions
+        // ingested. The validated values are forwarded unchanged (item 1).
+        if let Err(refusal) =
+            per_call_rule_or_refusal(strategy.as_deref(), deletion_resolution.as_deref())
+        {
+            return Ok(*refusal);
+        }
         let local_prefix = resolve_prefix(&params.prefix, &self.local_peer_id);
 
         let execute_fn = match ctx.execute_fn.as_ref() {
@@ -3199,14 +3217,26 @@ impl RevisionHandler {
             }
         }
 
-        // 4. Local merge against the freshly-fetched remote head.
-        let merge_params_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+        // 4. Local merge against the freshly-fetched remote head, carrying the
+        //    per-call rule unchanged (H-7 §3c.3 item 1): a value absent on the
+        //    `pull` is absent on the `merge`.
+        let mut merge_fields = vec![
             (entity_ecf::text("prefix"), entity_ecf::text(&local_prefix)),
             (
                 entity_ecf::text("remote_version"),
                 entity_ecf::Value::Bytes(head.to_bytes().to_vec()),
             ),
-        ]));
+        ];
+        if let Some(s) = &strategy {
+            merge_fields.push((entity_ecf::text("strategy"), entity_ecf::text(s)));
+        }
+        if let Some(dr) = &deletion_resolution {
+            merge_fields.push((
+                entity_ecf::text("deletion_resolution"),
+                entity_ecf::text(dr),
+            ));
+        }
+        let merge_params_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(merge_fields));
         let merge_params_entity = Entity::new("system/revision/merge-params", merge_params_data)
             .map_err(|e| HandlerError::Internal(e.to_string()))?;
         let merge_ctx = clone_ctx_with(ctx, merge_params_entity, "merge".to_string());
@@ -3884,6 +3914,34 @@ fn decode_fetch_params(data: &[u8]) -> Result<FetchParams, HandlerError> {
     })
 }
 
+/// `system/revision/pull-params` (H-7, §3c.3 item 1): every field of
+/// `fetch-params` with the same meaning — read by the one fetch-params decoder,
+/// so the two cannot drift — plus the per-call `strategy` and
+/// `deletion_resolution`, returned as received for `pull` to validate and
+/// forward. A `fetch-params` entity decodes here with both absent.
+fn decode_pull_params(
+    data: &[u8],
+) -> Result<(FetchParams, Option<String>, Option<String>), HandlerError> {
+    let fetch = decode_fetch_params(data)?;
+    let val: ciborium::Value = ciborium::from_reader(data)
+        .map_err(|e| HandlerError::InvalidParams(format!("decode: {}", e)))?;
+    let map = val
+        .as_map()
+        .ok_or_else(|| HandlerError::InvalidParams("params not a map".into()))?;
+    let mut strategy = None;
+    let mut deletion_resolution = None;
+    for (k, v) in map {
+        match k.as_text() {
+            Some("strategy") => strategy = Some(per_call_text(v, "strategy")?),
+            Some("deletion_resolution") => {
+                deletion_resolution = Some(per_call_text(v, "deletion_resolution")?)
+            }
+            _ => {}
+        }
+    }
+    Ok((fetch, strategy, deletion_resolution))
+}
+
 /// `system/revision/log-params` (§4.4.2): `prefix`, optional `limit`, optional
 /// `start_at`.
 ///
@@ -4126,6 +4184,8 @@ struct MergeParams {
     prefix: String,
     remote_version: Hash,
     strategy: Option<String>,
+    /// H-7 (§3c.3 item 2): the delete-against-edit half of a per-call rule.
+    deletion_resolution: Option<String>,
     dry_run: bool,
     merge_order: Option<String>,
 }
@@ -4140,6 +4200,7 @@ fn decode_merge_params(data: &[u8]) -> Result<MergeParams, HandlerError> {
     let mut prefix = None;
     let mut remote_version = None;
     let mut strategy = None;
+    let mut deletion_resolution = None;
     let mut dry_run = false;
     let mut merge_order = None;
 
@@ -4151,7 +4212,10 @@ fn decode_merge_params(data: &[u8]) -> Result<MergeParams, HandlerError> {
                     remote_version = Hash::from_bytes(b).ok();
                 }
             }
-            Some("strategy") => strategy = v.as_text().map(|s| s.to_string()),
+            Some("strategy") => strategy = Some(per_call_text(v, "strategy")?),
+            Some("deletion_resolution") => {
+                deletion_resolution = Some(per_call_text(v, "deletion_resolution")?)
+            }
             Some("dry_run") => dry_run = v.as_bool().unwrap_or(false),
             Some("merge_order") => merge_order = v.as_text().map(|s| s.to_string()),
             _ => {}
@@ -4165,8 +4229,34 @@ fn decode_merge_params(data: &[u8]) -> Result<MergeParams, HandlerError> {
         prefix,
         remote_version,
         strategy,
+        deletion_resolution,
         dry_run,
         merge_order,
+    })
+}
+
+/// A per-call rule member (H-7) is a `primitive/string`. Any other CBOR type is
+/// a malformed member, `400 invalid_params` — never read as absent, which would
+/// resolve the merge by the cascade the caller asked to override.
+fn per_call_text(v: &ciborium::Value, member: &str) -> Result<String, HandlerError> {
+    v.as_text()
+        .map(|s| s.to_string())
+        .ok_or_else(|| HandlerError::InvalidParams(format!("'{member}' must be a string")))
+}
+
+/// §3c.3 item 4, as `merge` and `pull` answer it: a per-call rule outside
+/// §2.3's tables is `400 invalid_strategy`. One function, called first by both
+/// operations, so the refusal precedes every fetch, merge and binding.
+fn per_call_rule_or_refusal(
+    strategy: Option<&str>,
+    deletion_resolution: Option<&str>,
+) -> Result<merge::PerCallRule, Box<HandlerResult>> {
+    merge::PerCallRule::from_call(strategy, deletion_resolution).map_err(|reason| {
+        Box::new(error_result(
+            STATUS_BAD_REQUEST,
+            "invalid_strategy",
+            &reason,
+        ))
     })
 }
 
@@ -6838,5 +6928,452 @@ mod tests {
             .unwrap()
             .to_string();
         assert_eq!(code, "base_not_a_version");
+    }
+
+    // -----------------------------------------------------------------------
+    // H-7 — a merge rule for one call (`PROPOSAL-A-KEPT-VERSION-KEEPS-EVERY-
+    // BYTE-IT-NAMES-AND-A-CONFIG-DELETE-NAMES-ITS-PREFIX` DRAFT 4 §3c). Every row
+    // drives `handler.handle` — the operation's real entry — never
+    // `PerCallRule::from_call` or `merge_snapshots_with_rule` directly, so a
+    // row stays red if the call site that reads the rule is deleted.
+    // -----------------------------------------------------------------------
+
+    fn h7_head(li: &MemoryLocationIndex) -> Option<Hash> {
+        li.get(&rev_head_path(&test_peer_id(), &test_ph("data/")))
+    }
+
+    async fn h7_commit(handler: &RevisionHandler) -> Hash {
+        let r = handler
+            .handle(&make_ctx("commit", make_params("data/", vec![])))
+            .await
+            .unwrap();
+        assert_eq!(r.status, STATUS_OK, "setup commit");
+        extract_version_hash(&r.result)
+    }
+
+    fn h7_merge_ctx(remote_version: Hash, rule: &[(&str, &str)]) -> HandlerContext {
+        let mut fields = vec![
+            (entity_ecf::text("prefix"), entity_ecf::text("data/")),
+            (
+                entity_ecf::text("remote_version"),
+                entity_ecf::Value::Bytes(remote_version.to_bytes().to_vec()),
+            ),
+        ];
+        for (k, v) in rule {
+            fields.push((entity_ecf::text(*k), entity_ecf::text(*v)));
+        }
+        let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(fields));
+        make_ctx(
+            "merge",
+            Entity::new("system/revision/merge-params", data).unwrap(),
+        )
+    }
+
+    async fn h7_merge_config(
+        handler: &RevisionHandler,
+        pattern: &str,
+        s: Option<&str>,
+        dr: Option<&str>,
+    ) {
+        let p = make_merge_config_params("path", "h7", "set", Some(pattern), s, dr);
+        let r = handler.handle(&make_ctx("merge-config", p)).await.unwrap();
+        assert_eq!(r.status, STATUS_OK, "setup merge-config");
+    }
+
+    fn h7_code(result: &HandlerResult) -> Option<String> {
+        let val: ciborium::Value = ciborium::from_reader(result.result.data.as_slice()).ok()?;
+        val.as_map()?
+            .iter()
+            .find(|(k, _)| k.as_text() == Some("code"))
+            .and_then(|(_, v)| v.as_text().map(str::to_string))
+    }
+
+    fn h7_status(result: &HandlerResult) -> String {
+        decode_result_field(&result.result, "status")
+            .and_then(|v| v.as_text().map(str::to_string))
+            .unwrap_or_default()
+    }
+
+    /// Two branches off `v0 = {a.md: base, b: b0}`: the remote edits `a.md`, the
+    /// local edits `b`. Nothing overlaps, so a three-way merge is clean — and a
+    /// `*.md` `manual` path config makes `a.md` a conflict anyway. Head is left
+    /// at the local branch; returns the remote branch's version.
+    async fn h7_edit_apart(
+        handler: &RevisionHandler,
+        store: &MemoryContentStore,
+        li: &MemoryLocationIndex,
+    ) -> Hash {
+        put_entity(store, li, "data/a.md", "base");
+        put_entity(store, li, "data/b", "b0");
+        let v0 = h7_commit(handler).await;
+        put_entity(store, li, "data/a.md", "remote-edit");
+        let vr = h7_commit(handler).await;
+        li.set(&rev_head_path(&test_peer_id(), &test_ph("data/")), v0);
+        put_entity(store, li, "data/a.md", "base");
+        put_entity(store, li, "data/b", "b-local");
+        h7_commit(handler).await;
+        vr
+    }
+
+    /// Two branches off `v0 = {f: base, s: stable}`: the remote edits `f`, the
+    /// local UNBINDS `f` and commits — so the local version binds `f` to the
+    /// canonical deletion marker (§6.1 Amendment 2). Delete against edit. Head is
+    /// left at the local branch; returns the remote branch's version.
+    async fn h7_delete_against_edit(
+        handler: &RevisionHandler,
+        store: &MemoryContentStore,
+        li: &MemoryLocationIndex,
+    ) -> Hash {
+        put_entity(store, li, "data/f", "base");
+        put_entity(store, li, "data/s", "stable");
+        let v0 = h7_commit(handler).await;
+        put_entity(store, li, "data/f", "remote-edit");
+        let vr = h7_commit(handler).await;
+        li.set(&rev_head_path(&test_peer_id(), &test_ph("data/")), v0);
+        li.remove(&format!("/{}/data/f", test_peer_id()));
+        let vl = h7_commit(handler).await;
+        assert_eq!(
+            handler.get_version_bindings(vl).unwrap().get("f"),
+            Some(&entity_entity::canonical_deletion_marker_hash()),
+            "setup: the local commit must bind f to the marker, or this is not a delete"
+        );
+        vr
+    }
+
+    /// `REV-PER-CALL-OUTRANKS-PATH` (§3c.4; §3c.3 item 3): a `*.md` path config
+    /// with `strategy: manual` makes a non-conflicting `.md` change a conflict;
+    /// the same merge carrying `strategy: three-way` merges it cleanly. And the
+    /// call wrote nothing: the config binding is unchanged afterwards.
+    ///
+    /// Falsified: `merge::merge_snapshots_with_rule`'s edit-vs-edit arm reading
+    /// `find_merge_strategy(path, None, …)` regardless of `rule.strategy` → RED
+    /// on the per-call arm's status.
+    #[tokio::test]
+    async fn h7_a_per_call_strategy_outranks_a_path_config_for_that_merge_only() {
+        for (rule, want) in [
+            (&[][..], "merged_with_conflicts"),
+            (&[("strategy", "three-way")][..], "merged"),
+        ] {
+            let (store, li) = make_stores();
+            let handler = make_handler(store.clone(), li.clone());
+            h7_merge_config(&handler, "*.md", Some("manual"), None).await;
+            let cfg_path = format!("/{}/system/revision/config/merge/path/h7", test_peer_id());
+            let cfg_before = li.get(&cfg_path);
+            let vr = h7_edit_apart(&handler, &store, &li).await;
+            let r = handler.handle(&h7_merge_ctx(vr, rule)).await.unwrap();
+            assert_eq!(r.status, STATUS_OK);
+            assert_eq!(
+                h7_status(&r),
+                want,
+                "rule {rule:?} under a *.md manual path config: a per-call strategy \
+                 outranks every step of §5.1 (H-7 §3c.3 item 3); with none, the config \
+                 governs (the control)"
+            );
+            assert_eq!(
+                li.get(&cfg_path),
+                cfg_before,
+                "a per-call rule is never written"
+            );
+        }
+    }
+
+    /// `REV-PULL-PER-CALL-RULE`'s merge half (§3c.4; §3c.3 items 2–3): under a
+    /// match-all `deletion_resolution: preserve-on-conflict` config a
+    /// delete-against-edit keeps the edit; the same merge carrying
+    /// `deletion_resolution: deletion-wins` binds the marker in the merge
+    /// version and unbinds the live path. A per-call `strategy` alone is the
+    /// OTHER half and must not decide the delete. The config is never written.
+    ///
+    /// Falsified: the delete-vs-edit arm reading `find_deletion_resolution`
+    /// regardless of `rule.deletion_resolution` → RED on the deletion-wins arm.
+    #[tokio::test]
+    async fn h7_a_per_call_deletion_resolution_outranks_a_match_all_config() {
+        let marker = entity_entity::canonical_deletion_marker_hash();
+        for (rule, want_deleted) in [
+            (&[][..], false),
+            (&[("deletion_resolution", "deletion-wins")][..], true),
+            (&[("strategy", "source-wins")][..], false),
+        ] {
+            let (store, li) = make_stores();
+            let handler = make_handler(store.clone(), li.clone());
+            h7_merge_config(&handler, "*", None, Some("preserve-on-conflict")).await;
+            let cfg_path = format!("/{}/system/revision/config/merge/path/h7", test_peer_id());
+            let cfg_before = li.get(&cfg_path);
+            let vr = h7_delete_against_edit(&handler, &store, &li).await;
+            let r = handler.handle(&h7_merge_ctx(vr, rule)).await.unwrap();
+            assert_eq!(r.status, STATUS_OK, "rule {rule:?}");
+            let merged = extract_version_hash(&r.result);
+            let f = handler
+                .get_version_bindings(merged)
+                .unwrap()
+                .get("f")
+                .copied();
+            let live = li.get(&format!("/{}/data/f", test_peer_id()));
+            if want_deleted {
+                assert_eq!(
+                    f,
+                    Some(marker),
+                    "rule {rule:?}: the merge version binds the marker"
+                );
+                assert_eq!(
+                    live, None,
+                    "rule {rule:?}: the delete reaches the live tree"
+                );
+            } else {
+                assert!(
+                    f.is_some() && f != Some(marker),
+                    "rule {rule:?}: preserve-on-conflict keeps the edit — a per-call \
+                     strategy is the edit-against-edit half and does not decide a delete"
+                );
+                assert!(live.is_some(), "rule {rule:?}: the edit stays live");
+            }
+            assert_eq!(
+                li.get(&cfg_path),
+                cfg_before,
+                "a per-call rule is never written"
+            );
+        }
+    }
+
+    /// `REV-PER-CALL-REJECTS` on `merge` (§3c.3 item 4). ⛔ **An order row that
+    /// fails two steps**: every input here is a merge that WOULD land — the
+    /// branches diverge, so an admitted call creates a version and moves the
+    /// head (the twin at the bottom proves it) — and carries a value outside
+    /// §2.3's tables. The answer is `400 invalid_strategy`, asserted as the
+    /// pair, with no head move, no new content-store entry and no binding.
+    ///
+    /// Falsified: `handle_merge`'s `per_call_rule_or_refusal` call removed (the
+    /// rule built leniently) → RED: `200` and a moved head.
+    #[tokio::test]
+    async fn h7_a_per_call_rule_outside_the_tables_is_refused_before_merge_moves_anything() {
+        let (store, li) = make_stores();
+        let handler = make_handler(store.clone(), li.clone());
+        let vr = h7_delete_against_edit(&handler, &store, &li).await;
+        let head = h7_head(&li);
+        let entries = store.len();
+        let bindings = li.list("/").len();
+        for rule in [
+            &[("deletion_resolution", "keep-both")][..],
+            &[("deletion_resolution", "lww")][..],
+            &[("deletion_resolution", "app/merge/delete-handler")][..],
+            &[("deletion_resolution", "")][..],
+            &[("strategy", "handler")][..],
+            &[("strategy", "field-level")][..],
+            &[("strategy", "")][..],
+            &[
+                ("strategy", "three-way"),
+                ("deletion_resolution", "keep-both"),
+            ][..],
+        ] {
+            let r = handler.handle(&h7_merge_ctx(vr, rule)).await.unwrap();
+            assert_eq!(
+                (r.status, h7_code(&r).as_deref()),
+                (STATUS_BAD_REQUEST, Some("invalid_strategy")),
+                "merge carrying {rule:?} (H-7 §3c.3 item 4)"
+            );
+            assert_eq!(
+                h7_head(&li),
+                head,
+                "{rule:?}: a refused rule moved the head"
+            );
+            assert_eq!(
+                store.len(),
+                entries,
+                "{rule:?}: a refused rule stored something"
+            );
+            assert_eq!(
+                li.list("/").len(),
+                bindings,
+                "{rule:?}: a refused rule bound something"
+            );
+        }
+        // The admitted twin — `lww` IS a per-call strategy (v3.10: accepted,
+        // degrades to a conflict entity) — so the refusals above are the
+        // rule's, not the request shape's.
+        let r = handler
+            .handle(&h7_merge_ctx(
+                vr,
+                &[
+                    ("strategy", "lww"),
+                    ("deletion_resolution", "deletion-wins"),
+                ],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status, STATUS_OK);
+        assert_ne!(h7_head(&li), head, "the admitted twin merges");
+    }
+
+    /// A stub remote that counts what it is asked for: `pull` must refuse a bad
+    /// rule before it dials.
+    fn h7_counting_execute_fn(
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> entity_handler::ExecuteFn {
+        Arc::new(move |_h, _op, _p, _o| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move { Err(HandlerError::Internal("the remote was dialled".into())) })
+        })
+    }
+
+    fn h7_pull_ctx(rule: &[(&str, &str)]) -> HandlerContext {
+        let mut extra = vec![("remote", entity_ecf::text("remote-peer-id"))];
+        for (k, v) in rule {
+            extra.push((*k, entity_ecf::text(*v)));
+        }
+        make_ctx("pull", make_params("data/", extra))
+    }
+
+    /// `REV-PER-CALL-REJECTS` on `pull` (§3c.3 item 4): *"before anything is
+    /// fetched or merged"*. Two steps fail on every input: the remote is
+    /// reachable (a counting stub), and the rule is outside §2.3's tables. The
+    /// answer is the rule's `400 invalid_strategy` and the stub saw **zero**
+    /// calls — the merge would refuse it too, but only after the dial; only the
+    /// count tells the two sites apart. The valid twin dials.
+    ///
+    /// Falsified: `handle_pull`'s `per_call_rule_or_refusal` call removed → RED:
+    /// the stub is dialled and the answer is `502 remote_fetch_failed`.
+    #[tokio::test]
+    async fn h7_pull_refuses_a_bad_rule_before_it_fetches() {
+        let (store, li) = make_stores();
+        let handler = make_handler(store.clone(), li.clone());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for rule in [
+            &[("deletion_resolution", "keep-both")][..],
+            &[("deletion_resolution", "lww")][..],
+            &[("strategy", "handler")][..],
+            &[("strategy", "not-a-strategy")][..],
+        ] {
+            let mut ctx = h7_pull_ctx(rule);
+            ctx.execute_fn = Some(h7_counting_execute_fn(calls.clone()));
+            let r = handler.handle(&ctx).await.unwrap();
+            assert_eq!(
+                (r.status, h7_code(&r).as_deref()),
+                (STATUS_BAD_REQUEST, Some("invalid_strategy")),
+                "pull carrying {rule:?}"
+            );
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "pull carrying {rule:?} dialled the remote before refusing the rule"
+            );
+        }
+        let mut ctx = h7_pull_ctx(&[("deletion_resolution", "deletion-wins")]);
+        ctx.execute_fn = Some(h7_counting_execute_fn(calls.clone()));
+        let r = handler.handle(&ctx).await.unwrap();
+        assert_eq!(
+            r.status, STATUS_BAD_GATEWAY,
+            "the valid twin reaches the stub"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// An `execute_fn` that routes `pull`'s outbound `fetch` / `fetch-entities`
+    /// to a second, real `RevisionHandler` over its own stores — the remote.
+    fn h7_route_to(remote: Arc<RevisionHandler>) -> entity_handler::ExecuteFn {
+        Arc::new(move |_h, op, params, _o| {
+            let remote = remote.clone();
+            Box::pin(async move { remote.handle(&make_ctx(&op, params)).await })
+        })
+    }
+
+    /// Two peers that share `v0`, then diverge: the remote edits `f` (or `a.md`)
+    /// and the local deletes `f` (or edits `b`). Version identity is `{root,
+    /// parents}`, so committing the same bytes on both yields the same `v0`.
+    async fn h7_two_peers(
+        delete: bool,
+    ) -> (
+        RevisionHandler,
+        Arc<MemoryLocationIndex>,
+        Arc<RevisionHandler>,
+    ) {
+        let (rs, rl) = make_stores();
+        let remote = Arc::new(make_handler(rs.clone(), rl.clone()));
+        let (ls, ll) = make_stores();
+        let local = make_handler(ls.clone(), ll.clone());
+        let (edited, other) = if delete {
+            ("data/f", "data/s")
+        } else {
+            ("data/a.md", "data/b")
+        };
+        for (s, l, h) in [(&rs, &rl, remote.as_ref()), (&ls, &ll, &local)] {
+            put_entity(s.as_ref(), l.as_ref(), edited, "base");
+            put_entity(s.as_ref(), l.as_ref(), other, "other");
+            h7_commit(h).await;
+        }
+        assert_eq!(
+            h7_head(&rl),
+            h7_head(&ll),
+            "setup: both peers hold the same v0"
+        );
+        put_entity(rs.as_ref(), rl.as_ref(), edited, "remote-edit");
+        h7_commit(&remote).await;
+        if delete {
+            ll.remove(&format!("/{}/{}", test_peer_id(), edited));
+        } else {
+            put_entity(ls.as_ref(), ll.as_ref(), other, "local-edit");
+        }
+        h7_commit(&local).await;
+        (local, ll, remote)
+    }
+
+    /// `REV-PULL-PER-CALL-RULE` (§3c.4) and §3c.3 item 1 — **`pull` forwards
+    /// both halves to its merge, unchanged.** Two real handlers, the follower's
+    /// outbound fetch routed to the remote's. Under a match-all
+    /// `preserve-on-conflict` config, a `pull` carrying `deletion-wins` resolves
+    /// the delete-against-edit as a delete; the same pull without it keeps the
+    /// edit. Under a `*.md` `manual` config, a `pull` carrying `three-way`
+    /// merges a non-conflicting `.md` change; without it, a conflict.
+    ///
+    /// This is the row go's `4e3df87` said it had and did not (`7df2c2c`): the
+    /// merge's own override and pull's refusal are each covered above, and
+    /// neither can see a `pull` that validates the rule and then drops it.
+    ///
+    /// Falsified: the two `merge_fields.push` lines in `handle_pull` removed →
+    /// RED on both forwarding arms.
+    #[tokio::test]
+    async fn h7_pull_forwards_the_per_call_rule_to_its_merge() {
+        let marker = entity_entity::canonical_deletion_marker_hash();
+        for (rule, want_deleted) in [
+            (&[][..], false),
+            (&[("deletion_resolution", "deletion-wins")][..], true),
+        ] {
+            let (local, ll, remote) = h7_two_peers(true).await;
+            h7_merge_config(&local, "*", None, Some("preserve-on-conflict")).await;
+            let mut ctx = h7_pull_ctx(rule);
+            ctx.execute_fn = Some(h7_route_to(remote));
+            let r = local.handle(&ctx).await.unwrap();
+            // Status and merge-result status asserted apart: `merged` is a
+            // result value, not a refusal code, and the vocabulary gate reads
+            // a `STATUS_*` constant followed by a literal as an emit site.
+            assert_eq!(r.status, STATUS_OK, "pull {rule:?}");
+            assert_eq!(h7_status(&r), "merged", "pull {rule:?}");
+            let f = local
+                .get_version_bindings(h7_head(&ll).unwrap())
+                .unwrap()
+                .get("f")
+                .copied();
+            assert_eq!(
+                f == Some(marker),
+                want_deleted,
+                "pull carrying {rule:?} under a match-all preserve-on-conflict config: \
+                 f = {f:?} — pull forwards deletion_resolution to its merge (§3c.3 item 1)"
+            );
+        }
+        for (rule, want) in [
+            (&[][..], "merged_with_conflicts"),
+            (&[("strategy", "three-way")][..], "merged"),
+        ] {
+            let (local, _ll, remote) = h7_two_peers(false).await;
+            h7_merge_config(&local, "*.md", Some("manual"), None).await;
+            let mut ctx = h7_pull_ctx(rule);
+            ctx.execute_fn = Some(h7_route_to(remote));
+            let r = local.handle(&ctx).await.unwrap();
+            assert_eq!(
+                (r.status, h7_status(&r).as_str()),
+                (STATUS_OK, want),
+                "pull carrying {rule:?} under a *.md manual config — pull forwards \
+                 strategy to its merge (§3c.3 item 1)"
+            );
+        }
     }
 }

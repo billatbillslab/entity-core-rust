@@ -2493,6 +2493,7 @@ impl PeerBuilder {
                 content_store.clone(),
                 notifying_li.clone(),
                 pid.clone(),
+                identity_hash,
             ));
             emit_dispatcher.register_hook(exclusion_sweep_hook);
         }
@@ -3805,6 +3806,21 @@ pub enum PeerError {
     /// always, which re-runs work that may have happened.
     #[error("not admitted: {0}")]
     NotAdmitted(String),
+
+    /// ⛔ **Refused HERE, before anything was sent: this endpoint holds no
+    /// originating authority** — no capability the remote granted us, only one
+    /// we minted for it (an accepted connection before its §6.5 reciprocal
+    /// grant lands, or a plain dial that gets none).
+    ///
+    /// ⭐ **A distinct variant because it is a distinct REMEDY.** The connection
+    /// is live and nothing crossed it, so it is not a transport failure: the
+    /// remedy is authority (`connect:renew`, a reciprocal grant, an explicit
+    /// dispatch capability), never a redial. As a `ConnectionError` it read as
+    /// one, and the dispatch site's §A1 demotion evicted a live accepted
+    /// endpoint and wrote the peer `suspect` — after which the renew that was
+    /// the remedy answered *no connection* (`connect_renew_dialer_side.rs`).
+    #[error("no originating authority: {0}")]
+    NoOriginatingAuthority(String),
 
     /// ⛔ **§4.0 / §6.12: OUTCOME UNKNOWN.** The transport ended without a
     /// received `CLOSE` (*"truncated, whatever the binding reports"*), **or** a

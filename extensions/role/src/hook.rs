@@ -24,12 +24,13 @@
 
 use std::sync::Arc;
 
+use entity_hash::Hash;
 use entity_store::{
     CascadeHalt, ContentStore, ExecutionContext, LocationIndex, SyncTreeHook, TreeChangeEvent,
 };
 use entity_types::TYPE_ROLE_EXCLUSION;
 
-use crate::paths::{parse_exclusion_path, prefix_role_derived_peer};
+use crate::paths::parse_exclusion_path;
 
 /// Sweeps role-derived tokens whenever a `system/role/exclusion` entity
 /// is bound on the tree.
@@ -42,8 +43,13 @@ use crate::paths::{parse_exclusion_path, prefix_role_derived_peer};
 pub struct RoleExclusionSweepHook {
     content_store: Arc<dyn ContentStore>,
     location_index: Arc<dyn LocationIndex>,
+    local_peer_id: String,
+    /// This peer's identity hash — the `revoked_by` of every marker the sweep
+    /// writes (rev 8 R-h: *"a marker this peer writes on its own decision …
+    /// names this peer"*). A parameter, so a hook cannot be built that sweeps
+    /// without being able to mark.
+    identity_hash: Hash,
     qualified_pattern: String,
-    qualified_prefix: String,
 }
 
 impl RoleExclusionSweepHook {
@@ -51,14 +57,15 @@ impl RoleExclusionSweepHook {
         content_store: Arc<dyn ContentStore>,
         location_index: Arc<dyn LocationIndex>,
         local_peer_id: String,
+        identity_hash: Hash,
     ) -> Self {
         let qualified_pattern = format!("/{}/system/role", local_peer_id);
-        let qualified_prefix = format!("/{}/", local_peer_id);
         Self {
             content_store,
             location_index,
+            local_peer_id,
+            identity_hash,
             qualified_pattern,
-            qualified_prefix,
         }
     }
 }
@@ -91,14 +98,16 @@ impl SyncTreeHook for RoleExclusionSweepHook {
             Some(p) => p,
             None => return Ok(()),
         };
-        let prefix = format!(
-            "{}{}",
-            self.qualified_prefix,
-            prefix_role_derived_peer(&parsed.context, &parsed.peer_id)
+        // ⛔ **N1: a MARKER per swept cap, then the unbind** — through the
+        // handler's own sweep, so the two roads cannot drift again.
+        crate::helpers::sweep_role_derived_tokens(
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+            &self.local_peer_id,
+            self.identity_hash,
+            &parsed.context,
+            &parsed.peer_id,
         );
-        for entry in self.location_index.list(&prefix) {
-            self.location_index.remove(&entry.path);
-        }
         Ok(())
     }
 
@@ -115,8 +124,7 @@ impl SyncTreeHook for RoleExclusionSweepHook {
 mod tests {
     use super::*;
     use crate::data::RoleExclusionData;
-    use crate::paths::path_role_exclusion;
-    use entity_hash::Hash;
+    use crate::paths::{path_role_exclusion, prefix_role_derived_peer};
     use entity_store::{ChangeType, ExecutionContext, MemoryContentStore, MemoryLocationIndex};
 
     fn fixture() -> (
@@ -132,6 +140,7 @@ mod tests {
             cs.clone(),
             li.clone(),
             pid.clone(),
+            Hash::compute("system/peer", b"this-peer"),
         ));
         (hook, cs, li, pid)
     }
@@ -214,6 +223,73 @@ mod tests {
             li.list(&alice_prefix).len(),
             1,
             "alice's tokens (different peer) must NOT be swept"
+        );
+    }
+
+    /// ⛔ **RD-IA8 / N1: an exclusion that arrives by SYNC revokes — a marker
+    /// per swept cap**, which is the only thing `is_revoked` reads (S-7).
+    ///
+    /// `hook_sweeps_on_exclusion_arrival` asserts the prefix is empty, which an
+    /// unbind-only hook also satisfies; that is how N1 lived beside it. This
+    /// row reads `revocation_marker_path` for each token captured BEFORE the
+    /// sweep, and the marker's `revoked_by` is this peer.
+    #[test]
+    fn a_sync_arrived_exclusion_writes_a_marker_for_every_swept_cap() {
+        let (hook, cs, li, pid) = fixture();
+        let a = plant_role_derived_token(&cs, &li, &pid, "ctx", "dave", "tok-a");
+        // The planted stub is one shared entity, so the second token is distinct.
+        let b_entity = entity_entity::Entity::new(
+            "system/capability/token",
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
+                entity_ecf::text("n"),
+                entity_ecf::uinteger(2),
+            )])),
+        )
+        .unwrap();
+        let b = cs.put(b_entity).unwrap();
+        li.set(
+            &format!("/{}/{}tok-b", pid, prefix_role_derived_peer("ctx", "dave")),
+            b,
+        );
+        assert_ne!(a, b, "fixture: distinct tokens");
+
+        let exclusion = RoleExclusionData {
+            excluded_by: Hash::zero(),
+            excluded_at: 1,
+            reason: None,
+        };
+        let exclusion_hash = cs.put(exclusion.to_entity().unwrap()).unwrap();
+        let event = TreeChangeEvent {
+            path: format!("/{}/{}", pid, path_role_exclusion("ctx", "dave")),
+            hash: exclusion_hash,
+            previous_hash: None,
+            new_hash: Some(exclusion_hash),
+            change_type: ChangeType::Created,
+            context: None,
+        };
+        hook.on_tree_change(&event, &mut ExecutionContext::default())
+            .unwrap();
+
+        for (name, tok) in [("tok-a", a), ("tok-b", b)] {
+            let marker = li
+                .get(&entity_hash::revocation_marker_path(&pid, &tok))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{name}: the sync-arrived exclusion unbound the cap and wrote NO marker \
+                         — under S-7 that revokes nothing (N1)"
+                    )
+                });
+            let m = cs.get(&marker).unwrap();
+            assert_eq!(m.entity_type, "system/capability/revocation");
+        }
+        assert!(
+            li.list(&format!(
+                "/{}/{}",
+                pid,
+                prefix_role_derived_peer("ctx", "dave")
+            ))
+            .is_empty(),
+            "and the paths are unbound, as bookkeeping"
         );
     }
 

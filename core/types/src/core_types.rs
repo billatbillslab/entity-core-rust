@@ -2056,6 +2056,41 @@ fn system_revision_merge_result() -> TypeDefinition {
         .build()
 }
 
+/// `system/revision/merge-params` (EXTENSION-REVISION §4.4.4), with H-7's
+/// `deletion_resolution` (`PROPOSAL-A-KEPT-VERSION-KEEPS-EVERY-BYTE-IT-NAMES-
+/// AND-A-CONFIG-DELETE-NAMES-ITS-PREFIX` DRAFT 4 §3c.3 item 2): the per-call
+/// delete-against-edit half beside the per-call `strategy`.
+fn system_revision_merge_params() -> TypeDefinition {
+    TypeDefBuilder::new("system/revision/merge-params")
+        .field("prefix", t("system/tree/path"))
+        .field("remote_version", t("system/hash"))
+        .field("strategy", opt("primitive/string"))
+        .field("dry_run", opt("primitive/bool"))
+        // REVISION 3.17 DRAFT 4 H-7 (§3c.3 item 2).
+        .field("deletion_resolution", opt("primitive/string"))
+        .build()
+}
+
+/// `system/revision/pull-params` (H-7, DRAFT 4 §3c.3 item 1): every field of
+/// `fetch-params` (§4.4.6) with the same meaning, plus the two halves of a
+/// per-call merge rule that `pull` forwards unchanged to its `merge`.
+///
+/// ⚠ **`remote` is declared and the draft does not list it.** `pull` cannot run
+/// without naming the peer it pulls from (`400 invalid_params` here and at go),
+/// and §4.4.6's `fetch-params` — which pull-params copies — has no such member.
+/// Reported to arch as a draft that does not build as written.
+fn system_revision_pull_params() -> TypeDefinition {
+    TypeDefBuilder::new("system/revision/pull-params")
+        .field("prefix", t("system/tree/path"))
+        .field("remote_prefix", opt("system/tree/path"))
+        .field("since", opt("system/hash"))
+        .field("depth", opt("primitive/uint"))
+        .field("remote", opt("primitive/string"))
+        .field("strategy", opt("primitive/string"))
+        .field("deletion_resolution", opt("primitive/string"))
+        .build()
+}
+
 fn system_revision_checkout_result() -> TypeDefinition {
     TypeDefBuilder::new("system/revision/checkout-result")
         .field("branch", opt("primitive/string"))
@@ -3151,7 +3186,7 @@ pub fn all_core_types() -> Vec<TypeDefinition> {
         system_clock_tick(),
         // Tree snapshot node (trie)
         system_tree_snapshot_node(),
-        // Revision extension (12 types)
+        // Revision extension (14 types)
         system_revision_entry(),
         system_revision_conflict(),
         system_revision_config_params(),
@@ -3159,7 +3194,9 @@ pub fn all_core_types() -> Vec<TypeDefinition> {
         system_revision_cascade_warning(),
         system_revision_commit_params(),
         system_revision_commit_result(),
+        system_revision_merge_params(),
         system_revision_merge_result(),
+        system_revision_pull_params(),
         system_revision_checkout_result(),
         system_revision_cherry_pick_result(),
         system_revision_revert_result(),

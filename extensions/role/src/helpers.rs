@@ -10,9 +10,10 @@
 use std::sync::Arc;
 
 use entity_capability::{GrantEntry, IdScope, PathScope};
-use entity_store::LocationIndex;
+use entity_hash::Hash;
+use entity_store::{ContentStore, LocationIndex};
 
-use crate::paths::{path_role_exclusion, resolve_template_str};
+use crate::paths::{path_role_exclusion, prefix_role_derived_peer, resolve_template_str};
 
 /// `is_excluded(context, peer_id)` per §6.2. A single tree lookup; returns
 /// `true` iff an exclusion entity is bound at
@@ -32,6 +33,77 @@ pub fn is_excluded(
         path_role_exclusion(context, peer_id)
     );
     location_index.get(&path).is_some()
+}
+
+/// ⛔ **Layer 1's sweep — the ONE statement of it** (§6.5, S-7): every
+/// role-derived token at `role-derived/{context}/{peer_id}/` gets a revocation
+/// **marker** naming this peer (rev 8 R-h), then its path is unbound as
+/// bookkeeping. Returns the swept token hashes.
+///
+/// Both roads in call this: the handler's `exclude` and the
+/// `RoleExclusionSweepHook` an exclusion arriving by sync fires. The hook used
+/// to keep its own copy that only unbound — **N1**, a sync-arrived exclusion
+/// that revoked nothing, since markers are the sole revocation authority —
+/// while every handler row stayed green (go `-11-d` §1, arch `-11-d` §1).
+pub(crate) fn sweep_role_derived_tokens(
+    content_store: &dyn ContentStore,
+    location_index: &dyn LocationIndex,
+    local_peer_id: &str,
+    identity_hash: Hash,
+    context: &str,
+    peer_id: &str,
+) -> Vec<Hash> {
+    let prefix = format!(
+        "/{}/{}",
+        local_peer_id,
+        prefix_role_derived_peer(context, peer_id)
+    );
+    let mut revoked = Vec::new();
+    for entry in location_index.list(&prefix) {
+        // Each swept cap's signature stays bound: *"a signature is not
+        // authority (markers are), and an orphaned signature is harmless"*.
+        let is_cap = content_store
+            .get(&entry.hash)
+            .map(|e| e.entity_type == "system/capability/token")
+            .unwrap_or(false);
+        if is_cap {
+            write_marker(
+                content_store,
+                location_index,
+                local_peer_id,
+                identity_hash,
+                entry.hash,
+            );
+        }
+        if location_index.remove(&entry.path).is_some() && is_cap {
+            revoked.push(entry.hash);
+        }
+    }
+    revoked
+}
+
+/// Write `token`'s revocation marker, `revoked_by` this peer, expiring with the
+/// token's chain. Idempotent (`entity_handler::write_revocation_marker`).
+pub(crate) fn write_marker(
+    content_store: &dyn ContentStore,
+    location_index: &dyn LocationIndex,
+    local_peer_id: &str,
+    revoked_by: Hash,
+    token: Hash,
+) {
+    let expires_at = entity_handler::earliest_chain_expiry(&token, content_store);
+    entity_handler::write_revocation_marker(
+        local_peer_id,
+        &token,
+        revoked_by,
+        expires_at,
+        web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64,
+        content_store,
+        location_index,
+    );
 }
 
 /// Resolve `{context}` and `{peer_id}` template variables in every path

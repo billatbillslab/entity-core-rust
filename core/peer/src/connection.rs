@@ -5390,6 +5390,15 @@ async fn process_async_delivery(
                     "async delivery: remote delivery completed"
                 );
             }
+            Err(e @ PeerError::NoOriginatingAuthority(_)) => {
+                // Refused before sending — the connection is live; keep it.
+                tracing::warn!(
+                    request_id = %original_request_id,
+                    remote_peer = %remote_peer_id,
+                    error = %e,
+                    "async delivery: refused locally, nothing sent"
+                );
+            }
             Err(e) => {
                 tracing::warn!(
                     request_id = %original_request_id,
@@ -7023,6 +7032,14 @@ pub fn make_execute_fn(
                     .await
                     {
                         Ok(r) => r,
+                        // ⛔ Refused before sending: the connection is live and
+                        // nothing crossed it, so there is nothing to demote.
+                        Err(e @ PeerError::NoOriginatingAuthority(_)) => {
+                            return Err(HandlerError::Internal(format!(
+                                "remote execute to {}: {}",
+                                remote_peer_id, e
+                            )));
+                        }
                         Err(e) => {
                             // Transport error on a connection we believed active
                             // (§10 step 1): evict the dead conn from the pool AND
@@ -8585,6 +8602,12 @@ fn handshake_error_envelope(inbound: &Envelope, err: &PeerError, default_code: &
             "service_unavailable".to_string(),
             s.clone(),
         ),
+        // Caller-side too: OUR outbound dispatch refused before sending. It
+        // cannot arise building a handshake refusal; if it ever does, it is an
+        // authority failure, not the caller's bytes.
+        PeerError::NoOriginatingAuthority(s) => {
+            (STATUS_FORBIDDEN, "capability_denied".to_string(), s.clone())
+        }
     };
     build_error_response(&request_id, status, &code, &message)
         .unwrap_or_else(|_| Envelope::new(inbound.root.clone()))
