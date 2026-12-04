@@ -564,6 +564,35 @@ pub fn walk_attesting_chain_with<T>(
 where
     T: Fn(&AttestationData, &AttestationCtx) -> bool,
 {
+    walk_attesting_chain_excluding(
+        start_hash,
+        start,
+        terminate,
+        max_depth,
+        ctx,
+        admissible,
+        &|_, _| false,
+    )
+}
+
+/// [`walk_attesting_chain_with`], less every candidate link `excluded`
+/// names. ⚠ **Not the same as narrowing `admissible`**: `admissible` also
+/// decides which successors and revocations count, so excluding a link there
+/// would let an excluded successor stop superseding — and revive — what it
+/// superseded. `excluded` only removes a link from the walk (IDENTITY's
+/// recovered and retired certs, signature companion DRAFT 16 item 57).
+pub fn walk_attesting_chain_excluding<T>(
+    start_hash: &Hash,
+    start: &AttestationData,
+    terminate: T,
+    max_depth: usize,
+    ctx: &AttestationCtx,
+    admissible: &dyn Fn(&Hash, &AttestationData) -> bool,
+    excluded: &dyn Fn(&Hash, &AttestationData) -> bool,
+) -> Option<Vec<(Hash, AttestationData)>>
+where
+    T: Fn(&AttestationData, &AttestationCtx) -> bool,
+{
     let mut visited = std::collections::HashSet::new();
     visited.insert(*start_hash);
     let mut chain = vec![(*start_hash, start.clone())];
@@ -574,6 +603,7 @@ where
         max_depth,
         ctx,
         admissible,
+        excluded,
     ) {
         Some(chain)
     } else {
@@ -588,6 +618,7 @@ fn walk_existential<T>(
     remaining: usize,
     ctx: &AttestationCtx,
     admissible: &dyn Fn(&Hash, &AttestationData) -> bool,
+    excluded: &dyn Fn(&Hash, &AttestationData) -> bool,
 ) -> bool
 where
     T: Fn(&AttestationData, &AttestationCtx) -> bool,
@@ -600,11 +631,19 @@ where
         return false;
     }
     for (p_hash, p) in find_authorizing_candidates_with(&current.attesting, ctx, admissible) {
-        if !visited.insert(p_hash) {
+        if excluded(&p_hash, &p) || !visited.insert(p_hash) {
             continue;
         }
         chain.push((p_hash, p));
-        if walk_existential(chain, visited, terminate, remaining - 1, ctx, admissible) {
+        if walk_existential(
+            chain,
+            visited,
+            terminate,
+            remaining - 1,
+            ctx,
+            admissible,
+            excluded,
+        ) {
             return true;
         }
         chain.pop();

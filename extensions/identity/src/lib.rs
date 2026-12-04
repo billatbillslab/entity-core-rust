@@ -31,10 +31,13 @@
 // budget on a cold path.
 #![allow(clippy::result_large_err)]
 
+mod arrival;
 pub mod attestation_store;
+mod confinement;
 pub mod data;
 pub mod handler;
 pub mod kinds;
+mod lifecycle;
 mod ops;
 pub mod paths;
 pub mod sync_keeper;

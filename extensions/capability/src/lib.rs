@@ -117,6 +117,17 @@ pub struct CapabilityHandler {
     /// Local peer keypair — signs every minted token. Polymorphic over
     /// key_type (v7.67 Phase 2) so an Ed448 peer signs with Ed448.
     keypair: IdentityKeypair,
+    /// The peer's declared retentions (post-`0.8.3.30` C DRAFT 10 item 3c):
+    /// the chain a `configure` at a caller's request stores is held while its
+    /// entry is bound. Share the peer's set via [`Self::with_retentions`].
+    retentions: Arc<entity_store::Retentions>,
+}
+
+/// The authority a policy entry binds at `system/capability/policy/{key}`:
+/// the entry itself, so a re-`configure` is a new generation and a plain
+/// `tree:put` removing or replacing the entry ends the old one (CAP-3).
+fn policy_entry_authority(entity: &Entity) -> Option<String> {
+    (entity.entity_type == TYPE_CAP_POLICY_ENTRY).then(|| entity.content_hash.to_string())
 }
 
 impl CapabilityHandler {
@@ -137,7 +148,21 @@ impl CapabilityHandler {
             identity_hash,
             identity_entity,
             keypair,
+            retentions: Self::registered(Arc::new(entity_store::Retentions::new())),
         }
+    }
+
+    /// Share the peer's declared retentions (see the field).
+    pub fn with_retentions(mut self, retentions: Arc<entity_store::Retentions>) -> Self {
+        self.retentions = Self::registered(retentions);
+        self
+    }
+
+    /// `retentions`, told which authority a policy entry binds — so the commit
+    /// observer ends an entry's retention at a write this handler did not make.
+    fn registered(retentions: Arc<entity_store::Retentions>) -> Arc<entity_store::Retentions> {
+        retentions.register_authority("capability/configure", Arc::new(policy_entry_authority));
+        retentions
     }
 
     fn handle_request(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
@@ -457,6 +482,10 @@ impl CapabilityHandler {
             Some(h) => h,
             None => return, // raced — already gone, nothing to canonicalize
         };
+        // C DRAFT 10 item 3c: the entry's retention moves with it — the same
+        // authority, now bound at the hex key — before either write, so
+        // neither commit ends it.
+        self.retentions.move_bound(b58_path, hex_path);
         // Write hex (idempotent — overwriting with same bytes is a no-op).
         self.location_index.set(hex_path, h);
         // Delete Base58 (idempotent — absent is a no-op).
@@ -946,11 +975,21 @@ impl CapabilityHandler {
         // it did not say *the rule is wrong*, it said *the row cannot tell*. A
         // deny-only row would have passed — the entry grants nothing after the
         // revoke, which is what the row wants, for entirely the wrong reason.
+        // The presented chain, leaf first — what C 3c's retention holds.
+        let mut presented_chain: Vec<Entity> = Vec::new();
         if let Some(h) = ctx.capability_hash {
             if let Some(e) = ctx.included.get(&h) {
                 if self.content_store.get(&h).is_none() {
                     let _ = self.content_store.put(e.clone());
                 }
+            }
+            if ctx.principal_capability.is_some() {
+                presented_chain.extend(
+                    ctx.included
+                        .get(&h)
+                        .cloned()
+                        .or_else(|| self.content_store.get(&h)),
+                );
             }
         }
         if let Some(presented) = ctx.principal_capability.as_ref() {
@@ -967,6 +1006,7 @@ impl CapabilityHandler {
                 let next = CapabilityToken::from_entity(&link)
                     .ok()
                     .and_then(|t| t.parent);
+                presented_chain.push(link.clone());
                 if self.content_store.get(&h).is_none() {
                     let _ = self.content_store.put(link);
                 }
@@ -1000,7 +1040,46 @@ impl CapabilityHandler {
             "/{}/system/capability/policy/{}",
             self.local_peer_id, peer_pattern
         );
+        // ⛔ **The authority `configure` stores at a caller's request is HELD
+        // while its entry is bound, and released when it is not** (post-
+        // `0.8.3.30` C DRAFT 10 item 3c). Persisted above (S-10) and retained
+        // by nothing until now. One generation per entry at its key: the
+        // entry's removal by a plain `tree:put` (CAP-3) or a `configure` at
+        // the same key ends it at the commit (`RetentionEndHook`), and §6.9a.1's
+        // canonicalization moves it with the entry. Per target: a replacement
+        // whose chain holds the same link keeps it held.
+        let generation = (!presented_chain.is_empty()).then(|| {
+            self.retentions.begin_bound(
+                &path,
+                &policy_entry_authority(&stored_entry).unwrap_or_default(),
+            )
+        });
+        let kept = generation.as_ref().map(|g| {
+            entity_handler::keep_chain(
+                &presented_chain,
+                &ctx.included,
+                g.effect(),
+                self.content_store.as_ref(),
+                self.location_index.as_ref(),
+                &self.retentions,
+            )
+        });
+        if let Some(Err(entity_handler::KeepRefusal::Internal(e))) = kept {
+            if let Some(g) = generation {
+                g.abandon(self.location_index.as_ref(), self.content_store.as_ref());
+            }
+            return Ok(HandlerResult::error(
+                STATUS_INTERNAL,
+                error_entity("internal_error", &format!("keep the entry's chain: {e}")),
+            ));
+        }
         self.location_index.set(&path, entry_hash);
+        match generation {
+            Some(g) => g.bound(),
+            // The peer's own entry presents no chain: it replaces whatever a
+            // caller's entry at this key retained.
+            None => self.retentions.settle_bound(&path, Some(&stored_entry)),
+        }
 
         Ok(HandlerResult::ok(stored_entry))
     }

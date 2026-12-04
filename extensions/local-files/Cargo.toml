@@ -5,11 +5,12 @@ edition.workspace = true
 description = "DOMAIN-LOCAL-FILES v1.2 — local/files handler over CONTENT v3.5 substrate"
 
 [dependencies]
-# Cross-target workspace deps — the crate body is empty on wasm32 via
-# `#![cfg(not(target_arch = "wasm32"))]` at src/lib.rs, but these are
-# cheap pure-Rust workspace primitives and are kept here so cargo
-# metadata / docs / IDE tooling sees a consistent dep graph across
-# targets.
+# Cross-target workspace deps. On wasm32 the crate is its vocabulary
+# only (`types` + `domain_types`; the native modules are gated one by one
+# in src/lib.rs), which needs entity-ecf/-hash/-entity/-types and
+# ciborium. The rest are cheap pure-Rust workspace primitives kept here
+# so cargo metadata / docs / IDE tooling sees a consistent dep graph
+# across targets.
 entity-ecf.workspace = true
 entity-hash.workspace = true
 entity-entity.workspace = true
@@ -23,7 +24,7 @@ ciborium.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
-# Native-only deps. The crate's entire surface is gated on
+# Native-only deps. The crate's native modules are gated on
 # `cfg(not(target_arch = "wasm32"))`, but Cargo resolves and builds the
 # dep graph BEFORE applying source-level cfg gates — so leaving these
 # in the unconditional `[dependencies]` table caused

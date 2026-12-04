@@ -8,7 +8,7 @@
 //! the appropriate properties shape (`kind="quorum-update"` /
 //! `kind="quorum-publish"`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -17,7 +17,7 @@ use entity_ecf::{text, to_ecf, Value};
 use entity_entity::Entity;
 use entity_handler::{
     error_entity, Handler, HandlerContext, HandlerError, HandlerResult, STATUS_BAD_REQUEST,
-    STATUS_CONFLICT, STATUS_NOT_SUPPORTED, STATUS_OK,
+    STATUS_CONFLICT, STATUS_FORBIDDEN, STATUS_NOT_FOUND, STATUS_NOT_SUPPORTED, STATUS_OK,
 };
 use entity_hash::Hash;
 use entity_store::{ContentStore, LocationIndex};
@@ -88,7 +88,6 @@ impl QuorumHandler {
         }
     }
 
-    #[allow(dead_code)]
     fn qualify(&self, bare: &str) -> String {
         format!("/{}/{}", self.local_peer_id, bare)
     }
@@ -114,6 +113,80 @@ impl QuorumHandler {
             &self.local_peer_id,
             what,
         )
+    }
+
+    /// ⛔ **`404 quorum_not_found` when no quorum is bound at Q's path**
+    /// (companion DRAFT 14 item 47). `:update` never asked: an update naming
+    /// a quorum this peer does not hold bound under it and answered `200`.
+    // A refusal is a response, carried as the `Err` arm on a cold path.
+    #[allow(clippy::result_large_err)]
+    fn require_quorum(&self, quorum_id: &Hash, ctx: &HandlerContext) -> Result<(), HandlerResult> {
+        if crate::helpers::is_quorum_id(quorum_id, &self.ctx(&ctx.included)) {
+            Ok(())
+        } else {
+            Err(set_refusal(crate::QuorumError::NotFound {
+                quorum_id_hex: crate::data::hex_segment(quorum_id),
+            }))
+        }
+    }
+
+    /// ⛔ **Where a quorum self-event binds: its own path, never the
+    /// resource** (QUORUM §3.2 / §3.3: *"Stored at:
+    /// `system/quorum/{quorum_id_hex}/event/{hash_hex}`"*). `:update` and
+    /// `:publish` bound at `resource.targets[0]`, and the resource go's
+    /// validator and **our own SDK** name is the quorum's path,
+    /// `system/quorum/{quorum_id_hex}` — so the event REPLACED the quorum
+    /// entity, `is_quorum_id` turned false, and nothing verified as Q again.
+    /// Found by go's DRAFT 13 rows (`quorum_first_publish_judged_by_the_current_set`,
+    /// `quorum_publish_is_not_resolved_again`), the first to publish through
+    /// the operation. A resource is still required (§6, `path_required`).
+    /// The event path is derived here, so dispatch never authorized it: it is
+    /// checked as §6.8 ROW 1, the caller's authority, unless the peer acts
+    /// as itself.
+    // A §3.3 refusal is a response, carried as the `Err` arm on a cold path
+    // (`core/handler`'s `require_single_resource_path` makes the same call).
+    #[allow(clippy::result_large_err)]
+    fn event_binding(
+        &self,
+        ctx: &HandlerContext,
+        quorum_id: &Hash,
+        att_hash: &Hash,
+        what: &str,
+    ) -> Result<String, HandlerResult> {
+        // ⛔ **The resource names the quorum, and is compared** (companion
+        // DRAFT 14 item 44): its single effective target is
+        // `system/quorum/{hex(params.quorum_id)}`, anything else `400
+        // invalid_request`. It was required and never compared, so a handler
+        // acted on Q while dispatch had authorized Q′.
+        let named = self.resource_path(ctx, what)?;
+        let subject = self.qualify(&crate::data::path_quorum(quorum_id));
+        if named != subject {
+            return Err(error(
+                STATUS_BAD_REQUEST,
+                CODE_INVALID_REQUEST,
+                &format!("item 44: the resource names the quorum, {subject}; got {named}"),
+            ));
+        }
+        let path = format!(
+            "/{}/{}",
+            self.local_peer_id,
+            crate::data::path_quorum_event(quorum_id, att_hash)
+        );
+        if !ctx.peer_root {
+            if let Err(denial) =
+                ctx.check_caller_path(&ctx.operation, &path, "system/quorum", &self.local_peer_id)
+            {
+                // The variant says which half of row 1 refused; two of them
+                // are not about the caller's grant at all.
+                tracing::debug!(path = %path, refusal = ?denial, "quorum event path refused");
+                return Err(error(
+                    STATUS_FORBIDDEN,
+                    "capability_denied",
+                    denial.message(),
+                ));
+            }
+        }
+        Ok(path)
     }
 }
 
@@ -145,6 +218,21 @@ impl Handler for QuorumHandler {
     fn operations(&self) -> &[&str] {
         &["create", "update", "publish", "verify"]
     }
+
+    /// ⛔ **QUORUM serves a path its CALLER causes** — `:update` / `:publish`
+    /// bind at an event path derived here, checked as §6.8 row 1
+    /// (`event_binding`) — **so it declares a serve bound**. With none, the
+    /// bound is the empty own grant and row 1 admits nothing: the first build
+    /// of `event_binding` refused every wire `update` and `publish`
+    /// (`403 capability_denied`, six convergence rows, measured 2026-11-03)
+    /// while every in-process row passed on peer-root fixtures. A ceiling,
+    /// not authority: the caller's capability is what narrows the access.
+    fn max_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
+        Some(entity_capability::serve_bound_scope(
+            &["system/quorum"],
+            &["create", "update", "publish", "verify"],
+        ))
+    }
 }
 
 impl QuorumHandler {
@@ -168,7 +256,7 @@ impl QuorumHandler {
         if threshold == 0 || threshold > signers.len() as u64 {
             return Ok(error(
                 STATUS_BAD_REQUEST,
-                "invalid_threshold",
+                CODE_INVALID_REQUEST,
                 "threshold must satisfy 1 ≤ K ≤ |signers|",
             ));
         }
@@ -197,7 +285,13 @@ impl QuorumHandler {
         };
         let entity = match q.to_entity() {
             Ok(e) => e,
-            Err(e) => return Ok(error(STATUS_BAD_REQUEST, "encode_failed", &e.to_string())),
+            Err(e) => {
+                return Ok(error(
+                    STATUS_BAD_REQUEST,
+                    CODE_INVALID_REQUEST,
+                    &e.to_string(),
+                ))
+            }
         };
         let q_hash = entity.content_hash;
         // Path-as-resource MUST per V7 §3.2 (architectural-side; spec
@@ -208,7 +302,11 @@ impl QuorumHandler {
                 Err(e) => return Ok(e),
             };
         if let Err(e) = self.content_store.put(entity) {
-            return Ok(error(STATUS_BAD_REQUEST, "store_failed", &e.to_string()));
+            return Ok(error(
+                STATUS_BAD_REQUEST,
+                CODE_INVALID_REQUEST,
+                &e.to_string(),
+            ));
         }
         self.location_index.set(&path, q_hash);
         Ok(create_result("quorum_id", q_hash))
@@ -238,7 +336,7 @@ impl QuorumHandler {
         if new_threshold == 0 || new_threshold > new_signers.len() as u64 {
             return Ok(error(
                 STATUS_BAD_REQUEST,
-                "invalid_threshold",
+                CODE_INVALID_REQUEST,
                 "new_threshold must satisfy 1 ≤ K ≤ |new_signers|",
             ));
         }
@@ -274,22 +372,40 @@ impl QuorumHandler {
         };
         let att_entity = match att.to_entity() {
             Ok(e) => e,
-            Err(e) => return Ok(error(STATUS_BAD_REQUEST, "encode_failed", &e.to_string())),
+            Err(e) => {
+                return Ok(error(
+                    STATUS_BAD_REQUEST,
+                    CODE_INVALID_REQUEST,
+                    &e.to_string(),
+                ))
+            }
         };
         let att_hash = att_entity.content_hash;
-        // Path-as-resource MUST per spec §6 / SI-7.
-        let path =
-            match self.resource_path(ctx, "system/quorum:update requires resource.targets[0]") {
-                Ok(p) => p,
-                Err(e) => return Ok(e),
-            };
+        // Path-as-resource MUST per spec §6 / SI-7; the event binds at its
+        // own path (§3.2), never at the resource.
+        let path = match self.event_binding(
+            ctx,
+            &quorum_id,
+            &att_hash,
+            "system/quorum:update requires resource.targets[0]",
+        ) {
+            Ok(p) => p,
+            Err(e) => return Ok(e),
+        };
+        if let Err(e) = self.require_quorum(&quorum_id, ctx) {
+            return Ok(e);
+        }
         // ⛔ Retain, keep, bind, release (companion DRAFT 9 items 6, 23): the
         // entitled signatures are kept BEFORE the event binds, held until
         // then by `window`, which ends when this function returns.
         let window = entity_store::Retentions::new();
         self.keep_entitled_signatures(&att_hash, &att, ctx, &window);
         if let Err(e) = self.content_store.put(att_entity) {
-            return Ok(error(STATUS_BAD_REQUEST, "store_failed", &e.to_string()));
+            return Ok(error(
+                STATUS_BAD_REQUEST,
+                CODE_INVALID_REQUEST,
+                &e.to_string(),
+            ));
         }
         self.location_index.set(&path, att_hash);
         // Index the attestation with the substrate primitive's index.
@@ -328,26 +444,6 @@ impl QuorumHandler {
             Ok(v) => v,
             Err(e) => return Ok(error(STATUS_BAD_REQUEST, "invalid_params", &e.to_string())),
         };
-        // ⛔ **§6.3's initial check needs the set, and a fork determines none:
-        // `409 quorum_chain_forked`** (companion DRAFT 12 item 38, QUORUM
-        // §6.6), carrying `quorum_id` and the fork point. This answered `200`
-        // and bound the publish: the check had never been built, so nothing
-        // here asked for the set. ⚠ **Only the fork half is built.** §6.3's
-        // *"signers and threshold match `current_signer_set`"* is not, because
-        // under `identity-resolved` the landed text does not say whether a
-        // publish's `signers` are the members or their resolved controllers
-        // (`docs/SPEC-AMBIGUITIES.md`, A-R33-1).
-        if supersedes.is_none() {
-            if let Err(e @ crate::QuorumError::ChainForked { .. }) =
-                current_signer_set(&quorum_id, &self.ctx(&ctx.included))
-            {
-                return Ok(error(
-                    STATUS_CONFLICT,
-                    "quorum_chain_forked",
-                    &e.to_string(),
-                ));
-            }
-        }
         // Merge consumer-supplied `properties` map (per §6.3) into the
         // attestation's properties, alongside the standard quorum-publish
         // fields.
@@ -391,21 +487,65 @@ impl QuorumHandler {
         };
         let att_entity = match att.to_entity() {
             Ok(e) => e,
-            Err(e) => return Ok(error(STATUS_BAD_REQUEST, "encode_failed", &e.to_string())),
+            Err(e) => {
+                return Ok(error(
+                    STATUS_BAD_REQUEST,
+                    CODE_INVALID_REQUEST,
+                    &e.to_string(),
+                ))
+            }
         };
         let att_hash = att_entity.content_hash;
-        let path =
-            match self.resource_path(ctx, "system/quorum:publish requires resource.targets[0]") {
-                Ok(p) => p,
-                Err(e) => return Ok(e),
-            };
+        let path = match self.event_binding(
+            ctx,
+            &quorum_id,
+            &att_hash,
+            "system/quorum:publish requires resource.targets[0]",
+        ) {
+            Ok(p) => p,
+            Err(e) => return Ok(e),
+        };
+        if let Err(e) = self.require_quorum(&quorum_id, ctx) {
+            return Ok(e);
+        }
+        // ⛔ **§6.3's initial check: the publish names the RESOLVED set, as a
+        // set, with an equal threshold** (companion DRAFT 13 item 41, A-R33-1).
+        // A publish's `signers` are keys — what `current_signer_set` returns
+        // at publication — and no reader resolves them again, so the check is
+        // against the resolved answer. Order and repetition carry nothing:
+        // K-of-N counts each signer once. A mismatch is `400` with the default
+        // code. No set determined is the set's own refusal
+        // (`set_refusal`): a fork `409 quorum_chain_forked`, an unregistered
+        // mode `400 quorum_resolver_unavailable` (item 47). Runs after the
+        // derived path, as every other judgement does (D DRAFT 3).
+        if supersedes.is_none() {
+            match current_signer_set(&quorum_id, &self.ctx(&ctx.included)) {
+                Err(e) => return Ok(set_refusal(e)),
+                Ok(set) => {
+                    let named: HashSet<&Hash> = signers.iter().collect();
+                    let in_effect: HashSet<&Hash> = set.signers.iter().collect();
+                    if named != in_effect || threshold != set.threshold {
+                        return Ok(error(
+                            STATUS_BAD_REQUEST,
+                            CODE_INVALID_REQUEST,
+                            "§6.3: an initial publish's signers and threshold match \
+                             current_signer_set's resolved answer, as a set",
+                        ));
+                    }
+                }
+            }
+        }
         // ⛔ Retain, keep, bind, release (companion DRAFT 9 items 6, 23): the
         // entitled signatures are kept BEFORE the event binds, held until
         // then by `window`, which ends when this function returns.
         let window = entity_store::Retentions::new();
         self.keep_entitled_signatures(&att_hash, &att, ctx, &window);
         if let Err(e) = self.content_store.put(att_entity) {
-            return Ok(error(STATUS_BAD_REQUEST, "store_failed", &e.to_string()));
+            return Ok(error(
+                STATUS_BAD_REQUEST,
+                CODE_INVALID_REQUEST,
+                &e.to_string(),
+            ));
         }
         self.location_index.set(&path, att_hash);
         self.attestation_index.insert(att_hash, att);
@@ -496,13 +636,12 @@ impl QuorumHandler {
             Err(crate::QuorumError::ChainForked { .. }) => {
                 return Ok(verify_result(false, &[], Some(REASON_CHAIN_FORKED)))
             }
-            Err(e) => {
-                return Ok(error(
-                    STATUS_BAD_REQUEST,
-                    "signer_set_failed",
-                    &e.to_string(),
-                ))
+            // Item 47: no set is determined, so `:verify` answers it as a
+            // read — `reason`'s second value — never the operation's `400`.
+            Err(crate::QuorumError::ResolverUnavailable { .. }) => {
+                return Ok(verify_result(false, &[], Some(CODE_RESOLVER_UNAVAILABLE)))
             }
+            Err(e) => return Ok(set_refusal(e)),
         };
         // §6.4's `signed_by` was never emitted here; the descriptor had it.
         // The verdict is counted from the same list, so the two cannot differ.
@@ -531,6 +670,7 @@ impl entity_store::PreBindHook for QuorumHandler {
         _path: &str,
         hash: Hash,
         carried: &HashMap<Hash, Entity>,
+        binds: &std::collections::HashSet<Hash>,
     ) -> Option<entity_store::PreBindRelease> {
         let entity = self.content_store.get(&hash)?;
         if entity.entity_type != entity_types::TYPE_ATTESTATION {
@@ -542,7 +682,7 @@ impl entity_store::PreBindHook for QuorumHandler {
         if !own_event && att.kind() != Some(entity_attestation::KIND_REVOCATION) {
             return None;
         }
-        let signers = crate::helpers::entitled_signers_arriving(&att, &self.ctx(carried));
+        let signers = crate::helpers::entitled_signers_arriving(&att, &self.ctx(carried), binds);
         if signers.is_empty() {
             return None;
         }
@@ -576,8 +716,47 @@ fn create_result(field: &str, hash: Hash) -> HandlerResult {
     }
 }
 
-/// `quorum:verify`'s one `reason` value (companion DRAFT 12 item 38).
+/// `quorum:verify`'s first `reason` value (companion DRAFT 12 item 38).
 const REASON_CHAIN_FORKED: &str = "quorum_chain_forked";
+
+/// QUORUM §6.6's `404` row (companion DRAFT 14 item 47).
+const CODE_QUORUM_NOT_FOUND: &str = "quorum_not_found";
+
+/// QUORUM §6.6's `400` row for §5.3.1, and `:verify`'s second `reason` value
+/// (companion DRAFT 14 item 47).
+const CODE_RESOLVER_UNAVAILABLE: &str = "quorum_resolver_unavailable";
+
+/// ⛔ **The refusal of an operation that needs Q's set and has none** — one
+/// mapping, so `:publish` and `:verify` cannot answer one condition two ways.
+/// QUORUM's slot is its table (§6.6, items 38 and 47) plus core's rows:
+/// `409 quorum_chain_forked`, `404 quorum_not_found`, `400
+/// quorum_resolver_unavailable`, and the `400` default for anything else.
+fn set_refusal(e: crate::QuorumError) -> HandlerResult {
+    match e {
+        crate::QuorumError::ChainForked { .. } => {
+            error(STATUS_CONFLICT, "quorum_chain_forked", &e.to_string())
+        }
+        crate::QuorumError::NotFound { .. } => {
+            error(STATUS_NOT_FOUND, CODE_QUORUM_NOT_FOUND, &e.to_string())
+        }
+        crate::QuorumError::ResolverUnavailable { .. } => error(
+            STATUS_BAD_REQUEST,
+            CODE_RESOLVER_UNAVAILABLE,
+            &e.to_string(),
+        ),
+        other => error(STATUS_BAD_REQUEST, CODE_INVALID_REQUEST, &other.to_string()),
+    }
+}
+
+/// ⛔ **Every QUORUM refusal but the fork's carries its status's default
+/// code** (companion DRAFT 12 item 38: *"Every other refusal QUORUM's
+/// operations answer carries its status's default code (core §3.3,
+/// default-code force), until a row is added here"*). `invalid_threshold`,
+/// `signer_set_failed`, `encode_failed` and `store_failed` were emitted at
+/// `400` and defined in no code set; we missed the sentence at DRAFT 12 and go
+/// found the same four-of-a-kind at its own seat (`-11-03-d` §4).
+/// `invalid_params` is core §3.3's own 400 code and stays.
+const CODE_INVALID_REQUEST: &str = "invalid_request";
 
 /// §6.4: `{valid, signed_by, reason?}` — `signed_by` always present (`[]` when
 /// none), `reason` only when no set is determined. Keys in ECF order.

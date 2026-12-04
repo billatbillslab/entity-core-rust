@@ -810,6 +810,23 @@ measurement outlives your turn.** So: pick unusual ports, use a throwaway `ENTIT
 
 ---
 
+### Running go's full harness from an EXPORT, and why the tree must stay still (2026-11-04)
+
+`validate-complete.sh` builds go's peers from **its working directory** and refuses to score outside
+a git checkout. To measure at go's tip without running anything in go's checkout:
+
+```bash
+cd ../entity-core-go && git fetch -q origin && git archive origin/dev | tar -x -C /tmp/go-X
+cd /tmp/go-X && git init -q && git add -A && git -c user.name=s -c user.email=s@l commit -qm export
+ln -s <church>/entity-core-protocol <church>/entity-system-architecture /tmp/   # else passes 0/0b NOT RUN
+ENTITY_RUST_DIR=<this repo> POLL_PORT=14451 PI_PORT=14401 ./scripts/validate-complete.sh rust
+```
+
+⚠ **Do not edit this tree while it runs.** `peer-manager` rebuilds our image before each pass, and a
+dirty tree is built as **`<sha>-dirty`**: on 2026-11-04 pass 1 ran clean and passes 2–8 ran
+`-dirty` because the report was being written in `docs/`. Docs-only dirt leaves the code under test
+unchanged, but the number then needs a provenance paragraph. Draft in `/tmp` until the run ends.
+
 ## A bare peer's reds are mostly posture, and only the A/B tells you which
 
 **Symptom.** `validate-peer` against a peer you just started reports far more failures than the

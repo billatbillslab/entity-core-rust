@@ -59,6 +59,17 @@ pub struct HandlersHandler {
     /// grant would fail-close at the next dispatch. Polymorphic over
     /// key_type (v7.67 Phase 2) so an Ed448 peer signs its own grants.
     keypair: IdentityKeypair,
+    /// The peer's declared retentions (post-`0.8.3.30` C DRAFT 10 item 3c):
+    /// the chain a `register` at a caller's request stores is held while its
+    /// grant is bound. Share the peer's set via [`Self::with_retentions`].
+    retentions: Arc<entity_store::Retentions>,
+}
+
+/// The authority a handler grant binds at `system/capability/grants/{pattern}`:
+/// the grant itself, so a re-`register` is a new generation and a plain
+/// `tree:put` replacing or removing the grant ends the old one.
+fn grant_authority(entity: &Entity) -> Option<String> {
+    (entity.entity_type == entity_types::TYPE_CAP_TOKEN).then(|| entity.content_hash.to_string())
 }
 
 impl HandlersHandler {
@@ -77,7 +88,22 @@ impl HandlersHandler {
             qualified_pattern,
             identity_hash,
             keypair,
+            retentions: Self::registered(Arc::new(entity_store::Retentions::new())),
         }
+    }
+
+    /// Share the peer's declared retentions (see the field).
+    pub fn with_retentions(mut self, retentions: Arc<entity_store::Retentions>) -> Self {
+        self.retentions = Self::registered(retentions);
+        self
+    }
+
+    /// `retentions`, told which authority a handler grant binds — so the
+    /// commit observer ends a registration's retention at a write this
+    /// handler did not make.
+    fn registered(retentions: Arc<entity_store::Retentions>) -> Arc<entity_store::Retentions> {
+        retentions.register_authority("handler/register", Arc::new(grant_authority));
+        retentions
     }
 
     fn handle_register(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
@@ -416,13 +442,20 @@ impl HandlersHandler {
         // gate must classify** — `register` persists authority because a caller
         // asked, which is the same class the gate in
         // `core/handler/tests/mint_site_authority.rs` exists to catch.
+        // The presented chain, leaf first — what C 3c's retention holds.
+        let mut presented_chain: Vec<Entity> = Vec::new();
         {
             let mut to_persist: Vec<Entity> = Vec::new();
             if let Some(h) = ctx.capability_hash {
                 // The leaf: prefer the request's view, fall back to anything
                 // already durable (a re-register under the same token).
-                if let Some(e) = ctx.included.get(&h) {
-                    to_persist.push(e.clone());
+                if let Some(e) = ctx
+                    .included
+                    .get(&h)
+                    .cloned()
+                    .or_else(|| self.content_store.get(&h))
+                {
+                    to_persist.push(e);
                 }
             }
             // Each ancestor link, plus every `system/peer` and signature the
@@ -447,6 +480,9 @@ impl HandlersHandler {
                     .and_then(|t| t.parent);
                 to_persist.push(link);
                 cursor = next;
+            }
+            if presented.is_some() {
+                presented_chain = to_persist.clone();
             }
             // ⚠ **Signatures and identities are taken by TYPE, not by name.** A
             // signature is keyed in `included` by its own content hash, which
@@ -574,8 +610,52 @@ impl HandlersHandler {
                 ),
             ));
         }
+        // ⛔ **The authority `register` stores at a caller's request is HELD
+        // while its grant is bound, and released when it is not** (post-
+        // `0.8.3.30` C DRAFT 10 item 3c). The chain was persisted above (S-10)
+        // and retained by nothing, so `keep` of a link's signature after a
+        // `register` answered `404 target_not_held` — go's `46467aa` had the
+        // same gap. One generation per grant at the grant's path: `unregister`
+        // releases it, and a plain `tree:put` or a later `register` that
+        // replaces the grant ends it at the commit (`RetentionEndHook`). Per
+        // target: a replacement whose chain holds the same link keeps it held.
+        // The peer's own act presents no chain and retains nothing here.
+        let generation = (!presented_chain.is_empty()).then(|| {
+            self.retentions.begin_bound(
+                &grant_qualified,
+                &grant_authority(&grant_entity).unwrap_or_default(),
+            )
+        });
+        let kept = generation.as_ref().map(|g| {
+            entity_handler::keep_chain(
+                &presented_chain,
+                &ctx.included,
+                g.effect(),
+                self.content_store.as_ref(),
+                self.location_index.as_ref(),
+                &self.retentions,
+            )
+        });
+        if let Some(Err(entity_handler::KeepRefusal::Internal(e))) = kept {
+            if let Some(g) = generation {
+                g.abandon(self.location_index.as_ref(), self.content_store.as_ref());
+            }
+            return Ok(HandlerResult::error(
+                STATUS_INTERNAL,
+                error_entity(
+                    "internal_error",
+                    &format!("keep the registration's chain: {e}"),
+                ),
+            ));
+        }
         if let Err(e) = self.put_at(&grant_qualified, grant_entity.clone()) {
+            if let Some(g) = generation {
+                g.abandon(self.location_index.as_ref(), self.content_store.as_ref());
+            }
             return Ok(HandlerResult::error(STATUS_INTERNAL, e));
+        }
+        if let Some(g) = generation {
+            g.bound();
         }
         if let Err(e) = self.put_at(&qualified_pattern, manifest_entity) {
             return Ok(HandlerResult::error(STATUS_INTERNAL, e));
@@ -735,6 +815,10 @@ impl HandlersHandler {
         self.location_index.remove(&qualified_pattern);
         self.location_index.remove(&interface_qualified);
         self.location_index.remove(&grant_qualified);
+        // C DRAFT 10 item 3c: the registration's authority is no longer bound,
+        // so its retention ends — after the unbinding. A link another bound
+        // authority relies on stays held.
+        self.retentions.release_bound_at(&grant_qualified);
 
         tracing::info!(pattern = %pattern, "handler unregistered");
 
@@ -1463,6 +1547,123 @@ mod tests {
              hold anyway — this grant's granter is the local peer and its parent's \
              grantee is the caller — so one field holding both meanings is what made a \
              stored grant presentable"
+        );
+    }
+
+    /// A capability link from `granter` (seed) to the test author, over every
+    /// handler, with `parent`, signed by the granter: `(link, its signature,
+    /// the granter's identity)`.
+    fn signed_link(seed: u8, parent: Option<Hash>, created_at: u64) -> (Entity, Entity, Entity) {
+        let kp = entity_crypto::Keypair::from_seed([seed; 32]);
+        let identity = kp.peer_entity().unwrap();
+        let link = entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: entity_capability::unrestricted_handler_scope(),
+            granter: entity_capability::Granter::Single(identity.content_hash),
+            grantee: Hash::compute("test", b"author"),
+            parent,
+            created_at,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+        }
+        .to_entity()
+        .unwrap();
+        let sig = entity_types::SignatureData {
+            target: link.content_hash,
+            signer: identity.content_hash,
+            signature: kp.sign(&link.content_hash.to_bytes()).to_vec(),
+        }
+        .to_entity()
+        .unwrap();
+        (link, sig, identity)
+    }
+
+    /// `op` at `pattern` presenting `leaf`, carrying `carried`.
+    fn presenting(op: &str, pattern: &str, leaf: &Entity, carried: &[&Entity]) -> HandlerContext {
+        let params = if op == "register" {
+            build_register_request(pattern, true, None)
+        } else {
+            empty_params()
+        };
+        let mut ctx = ctx_with_params(params, op, pattern);
+        let token = entity_capability::CapabilityToken::from_entity(leaf).unwrap();
+        ctx.caller_capability = Some(token.clone());
+        ctx.principal_capability = Some(token);
+        ctx.capability_hash = Some(leaf.content_hash);
+        ctx.included = std::iter::once(leaf)
+            .chain(carried.iter().copied())
+            .map(|e| (e.content_hash, e.clone()))
+            .collect();
+        ctx
+    }
+
+    /// ⛔ **A core retention ends at its event** (post-`0.8.3.30` C DRAFT 10
+    /// §6, item 3c; go's `signature_keep_core_retention_ends_at_unregister_or_
+    /// replacement`). `register` under a link L nothing else holds → `keep` of
+    /// L's signature succeeds; `unregister` → `target_not_held`; a register at
+    /// the same pattern whose chain does not contain L → not held; one whose
+    /// chain contains L (a link delegated from it) → held. **Before this,
+    /// the first step failed**: the chain was persisted and retained by
+    /// nothing, so L was never held at all.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_registrations_retention_ends_at_unregister_and_holds_per_target() {
+        let retentions = Arc::new(entity_store::Retentions::new());
+        let handler = test_handler().with_retentions(retentions.clone());
+        let pattern = "app/c10";
+        let (l, l_sig, granter) = signed_link(31, None, 1);
+        let (other, other_sig, other_granter) = signed_link(32, None, 2);
+        let (child, child_sig, child_granter) = signed_link(33, Some(l.content_hash), 3);
+        let keep_l = || {
+            entity_handler::keep_with_identity(
+                &l_sig,
+                &granter,
+                handler.content_store.as_ref(),
+                handler.location_index.as_ref(),
+                &retentions,
+            )
+        };
+        let h = &handler;
+        let call = |ctx: HandlerContext| async move {
+            let r = h.handle(&ctx).await.unwrap();
+            assert_eq!(r.status, 200, "{} answered {}", ctx.operation, r.status);
+        };
+
+        call(presenting("register", pattern, &l, &[&l_sig, &granter])).await;
+        assert!(keep_l().is_ok(), "registered under L: L is held");
+        call(presenting("unregister", pattern, &l, &[&l_sig, &granter])).await;
+        assert!(
+            matches!(keep_l(), Err(entity_handler::KeepRefusal::TargetNotHeld)),
+            "unregister ended the registration's retention"
+        );
+        call(presenting(
+            "register",
+            pattern,
+            &other,
+            &[&other_sig, &other_granter],
+        ))
+        .await;
+        assert!(
+            matches!(keep_l(), Err(entity_handler::KeepRefusal::TargetNotHeld)),
+            "a register whose chain does not contain L holds nothing of it"
+        );
+        call(presenting(
+            "unregister",
+            pattern,
+            &other,
+            &[&other_sig, &other_granter],
+        ))
+        .await;
+        call(presenting(
+            "register",
+            pattern,
+            &child,
+            &[&child_sig, &child_granter, &l, &l_sig, &granter],
+        ))
+        .await;
+        assert!(
+            keep_l().is_ok(),
+            "a register whose chain contains L holds it (per target)"
         );
     }
 

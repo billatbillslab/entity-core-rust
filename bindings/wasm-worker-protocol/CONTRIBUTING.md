@@ -40,12 +40,13 @@ time, but here's the full checklist:
    variant — the macro relies on this convention.
 6. **Add the host dispatch arm** to `bindings/wasm-worker-host/src/lib.rs`
    so the worker can actually serve the new method.
-7. **Bump `PROTOCOL_VERSION`** in `wasm-worker-protocol` only if the new
-   variant's shape differs structurally from existing ones (new argument
-   *types* like a never-before-seen wire type, not just new variant
-   *names*). Variant additions are forward-compat as long as the proxy and
-   host ship together; the version bump is for "wire-shape evolved
-   incompatibly."
+7. **Bump `PROTOCOL_VERSION`** in `wasm-worker-protocol` for every new
+   variant, including one that introduces no new argument *types*, and add
+   its paragraph to the version history above the constant. The proxy/host
+   handshake compares versions for equality, so without a bump a proxy that
+   sends the new variant and a host that has never heard of it report the
+   same version, and the mismatch fails at decode instead of at the
+   handshake (the v10 ruling, `DisconnectPeer`).
 
 ## Drift protection (CI lane + compile-time check)
 

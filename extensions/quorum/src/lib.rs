@@ -23,8 +23,9 @@ pub use cache::{SignerSet, SignerSetCache};
 pub use data::{hex_segment, path_quorum, path_quorum_event, QuorumData};
 pub use handler::QuorumHandler;
 pub use helpers::{
-    current_signer_set, current_signer_set_as_of, is_quorum_id, register_attesting_verifier,
-    verify_as_quorum, verify_k_of_n_signatures, QuorumCtx, QUORUM_VERIFIER_NAME,
+    current_signer_set, current_signer_set_as_of, is_quorum_id, publish_head, publish_is_revoked,
+    publish_links_back, publish_verifies, published_handle, register_attesting_verifier,
+    verify_as_quorum, verify_k_of_n_signatures, PublishHead, QuorumCtx, QUORUM_VERIFIER_NAME,
 };
 pub use resolver::{
     RegisterError, ResolverContext, ResolverError, ResolverFn, ResolverRegistry, MAX_RESOLVER_DEPTH,
@@ -53,6 +54,14 @@ pub enum QuorumError {
     Encode(String),
     #[error("invalid quorum: {0}")]
     Invalid(String),
+    /// ⛔ **No `system/quorum` entity is bound at `system/quorum/{quorum_id}`**
+    /// (companion DRAFT 14 item 47: QUORUM §6.6's `404 quorum_not_found`). It
+    /// was `Invalid("quorum_not_found: …")` and answered `400`, and `:update`
+    /// never asked, so an update for an absent quorum bound and answered `200`
+    /// (go's DRAFT 14 row, measured at our `32f0a32`). A refusal whose code
+    /// differs earns a variant.
+    #[error("quorum_not_found: quorum={quorum_id_hex}")]
+    NotFound { quorum_id_hex: String },
     /// Per §5.3.1 — a quorum specified a `signer_resolution` mode for which
     /// no resolver is registered. Implementations MUST fail-closed.
     #[error("quorum_resolver_unavailable: mode={mode_name} quorum={quorum_id_hex}")]

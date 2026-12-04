@@ -242,11 +242,19 @@ clean:
 # mandatory** — our `CH-R1` to arch, and the row we offered to own. It will
 # arrive transitively once `core/peer` carries the session, and it is named now
 # so the coverage never depended on that happening.
+#
+# `entity-local-files` is named for its VOCABULARY (K-12, 2026-11-05): `types`
+# and `domain_types` are cross-target so a browser host can speak `local/files`'
+# nouns, while the handler half stays native, gated module by module in its
+# lib.rs. Without this row nothing builds that half for wasm32 — the feature
+# is not in WASM_FEATURES, since a wasm peer serves no `local/files` handler —
+# and a native import slipped into `types.rs` would fail at the consumer.
 WASM_FEATURES := inbox,continuation,subscription,clock,revision,query,history,compute,handlers,identity,role,registry,discovery,type-system,content,signaling,network
 WASM_WORKER_CRATES := -p entity-wasm-worker-host -p entity-wasm-worker-proxy -p entity-wasm-worker-protocol
 WASM_SESSION_CRATE := -p entity-session
+WASM_VOCAB_CRATES := -p entity-local-files
 wasm: toolchain
-	$(call RUN_TOOLCHAIN,cargo build --target wasm32-unknown-unknown -p entity-peer --no-default-features --features $(WASM_FEATURES) $(WASM_WORKER_CRATES) $(WASM_SESSION_CRATE))
+	$(call RUN_TOOLCHAIN,cargo build --target wasm32-unknown-unknown -p entity-peer --no-default-features --features $(WASM_FEATURES) $(WASM_WORKER_CRATES) $(WASM_SESSION_CRATE) $(WASM_VOCAB_CRATES))
 
 # ----------------------------------------------------------------------------
 # Browser probes — runtime facts a compile cannot establish

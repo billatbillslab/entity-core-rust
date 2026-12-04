@@ -4,7 +4,7 @@
 //! rotation). For other kinds, predecessor's attesting/attested are
 //! preserved (substrate `:supersede` semantics).
 
-use entity_attestation::{persist_attestation, AttestationData};
+use entity_attestation::AttestationData;
 use entity_handler::{
     HandlerContext, HandlerError, HandlerResult, STATUS_BAD_REQUEST, STATUS_NOT_FOUND,
 };
@@ -63,7 +63,7 @@ impl IdentityHandler {
         };
         let previous = match self.attestation_index.get(&supersedes) {
             Some(p) => p,
-            None => return Ok(error(STATUS_NOT_FOUND, "previous_not_found", "")),
+            None => return Ok(error(STATUS_NOT_FOUND, "attestation_not_found", "")),
         };
         let prev_kind_str = previous.kind().unwrap_or("").to_string();
         let is_rebind_kind = REBIND_KINDS.iter().any(|k| *k == prev_kind_str);
@@ -127,7 +127,7 @@ impl IdentityHandler {
         if prev_kind_str != new_kind {
             return Ok(error(
                 STATUS_BAD_REQUEST,
-                "kind_mismatch",
+                "invalid_request",
                 &format!(
                     "supersede crosses kinds: prev={} new={}",
                     prev_kind_str, new_kind
@@ -167,21 +167,25 @@ impl IdentityHandler {
             None => {
                 return Ok(error(
                     STATUS_BAD_REQUEST,
-                    "embedded_supersede",
+                    "invalid_request",
                     "cannot supersede an embedded-mode cert at a tree path",
                 ));
             }
         };
-        let hash = match persist_attestation(
-            &self.content_store,
-            &self.location_index,
-            &self.attestation_index,
-            &path,
-            att,
-        ) {
+        // Item 45: the successor's tier path is derived here.
+        if let Err(e) =
+            self.check_derived_path(ctx, "system/identity", "supersede_attestation", &path)
+        {
+            return Ok(e);
+        }
+        let hash = match self.persist_kept(ctx, &path, att.clone()) {
             Ok(h) => h,
-            Err(e) => return Ok(error(STATUS_BAD_REQUEST, "store_failed", &e.to_string())),
+            Err(e) => return Ok(error(STATUS_BAD_REQUEST, "invalid_request", &e.to_string())),
         };
+        // §6.3 phase 1 on a local create (companion DRAFT 15 item 52).
+        if let Some(refused) = self.local_create_refused(&hash, &att) {
+            return Ok(refused);
+        }
         Ok(supersede_attestation_result(hash, Some(&path)))
     }
 }

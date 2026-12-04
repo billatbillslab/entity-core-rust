@@ -106,7 +106,9 @@ Moved out of `AGENTS.md` on 2026-10-15 when that file hit its 30 KiB cap — bot
 
 ```bash
 cargo build --target wasm32-unknown-unknown -p entity-peer --no-default-features \
-  --features "inbox,continuation,subscription,clock,revision,query,history,compute,handlers,identity,role,registry,discovery,type-system,content,signaling,network"
+  --features "inbox,continuation,subscription,clock,revision,query,history,compute,handlers,identity,role,registry,discovery,type-system,content,signaling,network" \
+  -p entity-wasm-worker-host -p entity-wasm-worker-proxy -p entity-wasm-worker-protocol \
+  -p entity-session -p entity-local-files
 ```
 
 - `websocket` is **excluded**: tokio-tungstenite does not compile for wasm32.
@@ -118,11 +120,22 @@ cargo build --target wasm32-unknown-unknown -p entity-peer --no-default-features
   peer can complete"* (channel §5). ⚠ **In a build without it a TLS `ClientHello` falls through to
   *"opens no binding this responder serves"* and is closed with no byte** — the conformant answer,
   not a silent downgrade.
-- Add `-p entity-wasm-worker-host -p entity-wasm-worker-proxy -p entity-wasm-worker-protocol`
-  when touching the worker crates.
+- `make wasm` always builds the three worker crates (since 2026-08-10), so there is nothing to
+  add by hand.
+- ⛔ **A new worker `Request`/`Response` variant bumps `PROTOCOL_VERSION`, even with no new wire
+  type** (the v10 ruling, written above the constant: the handshake compares for equality, so
+  an unbumped variant fails at decode instead). The crate's `CONTRIBUTING.md` step 7 said
+  otherwise until 2026-11-05, when a sibling asked whose bump it was. That is "one rule, every
+  statement" again: **the history paragraph above the constant is the ruling**, and anything
+  else that states the rule restates it. Grep ``Bump `PROTOCOL_VERSION` `` before answering a
+  bump question.
 - `attestation` / `quorum` are **transitive via `identity`** — list them only when testing
   without identity.
-- `local-files` MAY be enabled on wasm32 and is conventionally left out for clarity.
+- `local-files` MAY be enabled on wasm32 and is conventionally left out for clarity. ⚠ **Since
+  K-12 (2026-11-05) the crate is NOT empty on wasm32**: its vocabulary (`types`,
+  `domain_types`) is cross-target and the handler half is gated module by module, so the lane
+  adds `-p entity-local-files` to build that half. A new module there is cross-target unless
+  gated.
 - A wasm check is owed for changes to **async/await, time, networking or spawn**, and is noise
   otherwise.
 

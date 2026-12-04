@@ -185,7 +185,8 @@ const FROZEN: &[&str] = &[
     "ambiguous_resource",
     "assignee_excluded",
     "assigner_authority_insufficient",
-    "attestation_not_indexed",
+    "attestation_not_found",
+    "attestation_not_verified",
     "authentication_failed",
     "backend_error",
     "bad_gateway",
@@ -203,18 +204,13 @@ const FROZEN: &[&str] = &[
     "branch_not_found",
     "bucket_full",
     "candidate_write_failed",
-    "cap_issuance_failed",
     "capability_denied",
     "capability_expired",
     "capability_not_yet_valid",
     "capability_revoked",
-    "cert_invalid",
-    "cert_not_found",
     "chain_depth_exceeded",
-    "chain_to_quorum_not_found",
     "chain_unreachable",
     "checkout_denied_under_auto_version",
-    "compromise_recovery_rejected",
     "connection_already_established",
     "connection_failed",
     "content_store_requires_type_scope",
@@ -223,9 +219,6 @@ const FROZEN: &[&str] = &[
     "delegator_must_be_local_peer",
     "deliver_token_insufficient",
     "embedded_cap_unauthorized",
-    "embedded_no_path",
-    "embedded_supersede",
-    "embedded_target_no_revocation_path",
     "empty_query",
     "encode_failed",
     "endpoint_decode",
@@ -252,7 +245,6 @@ const FROZEN: &[&str] = &[
     "invalid_expression",
     "invalid_kind",
     "invalid_manifest",
-    "invalid_mode",
     "invalid_params",
     "invalid_parent",
     "invalid_path",
@@ -267,25 +259,20 @@ const FROZEN: &[&str] = &[
     // `missing_signature`.
     "invalid_scope",
     "invalid_strategy",
-    "invalid_threshold",
+    "invalid_target_mode",
     "invalid_transform_args",
     "io_error",
     "join_error",
     "join_requires_slot_path",
-    "kind_mismatch",
     "linkage_decode_failed",
     "malformed_resource",
     "manifest_pattern_mismatch",
     "message_too_large",
     "missing_author",
     "missing_caller_capability",
-    "missing_contact_id",
     "missing_deliver_token",
     "missing_dispatch_capability",
-    "missing_function",
     "missing_input",
-    "missing_mode",
-    "missing_target_cert",
     "name_taken",
     "namespace_invalid",
     "no_authorization_path",
@@ -301,6 +288,7 @@ const FROZEN: &[&str] = &[
     "not_entitled",
     "not_found",
     "not_in_history",
+    "not_publishable_kind",
     "not_registered",
     "not_subscription_owner",
     "not_suspended",
@@ -314,17 +302,16 @@ const FROZEN: &[&str] = &[
     "permission_denied",
     "policy_rejected",
     "previous_not_found",
-    "publish_only_for_agents",
     "put_by_mismatch",
     "quorum_chain_forked",
     "quorum_not_found",
+    "quorum_resolver_unavailable",
     "rate_limited",
     "reentry_dispatch_failed",
     "remote_fetch_failed",
     "replay_detected",
     "request_expired",
     "resolved_not_found",
-    "resource_target_mismatch",
     "result_encode_failed",
     "role_decode_failed",
     "role_not_found",
@@ -350,7 +337,6 @@ const FROZEN: &[&str] = &[
     // `404 target_not_held` is the held check's answer, defined in the same
     // item.
     "signature_unverified",
-    "signer_set_failed",
     "snapshot_not_found",
     "stale_expected_hash",
     "stale_request",
@@ -363,7 +349,6 @@ const FROZEN: &[&str] = &[
     // `system/signature:keep`'s held check (post-`0.8.3.30` C §2 item 3c).
     "target_not_held",
     "tag_not_found",
-    "target_not_found",
     "token_derivation_failed",
     "ttl_exhausted",
     "type_not_authorized",
@@ -378,7 +363,6 @@ const FROZEN: &[&str] = &[
     "unsupported_key_type",
     "unsupported_mode",
     "unsupported_operation",
-    "verify_failed",
     "watcher_error",
     "wrong_entry_type",
     "wrong_substitute_type",
@@ -411,11 +395,15 @@ fn scan() -> (BTreeSet<String>, usize) {
         .iter()
         .map(|p| std::fs::read_to_string(p).unwrap_or_default())
         .collect();
+    let consts = code_consts(&sources);
+    codes_at_sites(&sources, &consts)
+}
 
-    // `const CODE_X: &str = "y";` — resolved first, because a call site may
-    // reference a constant defined in another crate.
+/// `const CODE_X: &str = "y";` — resolved first, because a call site may
+/// reference a constant defined in another crate.
+fn code_consts(sources: &[String]) -> Vec<(String, String)> {
     let mut consts: Vec<(String, String)> = Vec::new();
-    for s in &sources {
+    for s in sources {
         for (idx, _) in s.match_indices("const CODE_") {
             let rest = &s[idx + "const ".len()..];
             let Some(colon) = rest.find(':') else {
@@ -429,10 +417,26 @@ fn scan() -> (BTreeSet<String>, usize) {
             }
         }
     }
+    consts
+}
 
+/// Every code at a refusal site in `sources`, and how many sites matched.
+fn codes_at_sites(sources: &[String], consts: &[(String, String)]) -> (BTreeSet<String>, usize) {
     let mut codes = BTreeSet::new();
     let mut sites = 0usize;
-    for s in &sources {
+    for s in sources {
+        // ⛔ **A file's OWN constant wins, as Rust resolves it** (found by a
+        // mutation of the QUORUM slot gate, 2026-11-04). The table is the whole
+        // tree's and was searched by NAME, first match — and
+        // `CODE_INVALID_REQUEST` is defined in three crates. So QUORUM's own
+        // constant could be respelled `"invalid_quorum"` and every gate here
+        // stayed green, reading another crate's `"invalid_request"`. The
+        // tree-wide table is the fallback, for a path-qualified constant.
+        let scoped: Vec<(String, String)> = code_consts(std::slice::from_ref(s))
+            .into_iter()
+            .chain(consts.iter().cloned())
+            .collect();
+        let consts = scoped.as_slice();
         for (needle, skip) in [
             ("error_entity(", "error_entity(".len()),
             ("bad_request(", "bad_request(".len()),
@@ -457,7 +461,7 @@ fn scan() -> (BTreeSet<String>, usize) {
         ] {
             for (idx, _) in s.match_indices(needle) {
                 let after = &s[idx + skip..];
-                if let Some(code) = first_arg_code(after, &consts) {
+                if let Some(code) = first_arg_code(after, consts) {
                     codes.insert(code);
                     sites += 1;
                 }
@@ -502,7 +506,7 @@ fn scan() -> (BTreeSet<String>, usize) {
             let Some(tail) = after[digits.len()..].trim_start().strip_prefix(',') else {
                 continue;
             };
-            if let Some(code) = first_arg_code(tail, &consts) {
+            if let Some(code) = first_arg_code(tail, consts) {
                 codes.insert(code);
                 sites += 1;
             }
@@ -517,7 +521,7 @@ fn scan() -> (BTreeSet<String>, usize) {
             if after[..comma].contains(|c: char| !(c.is_ascii_uppercase() || c == '_')) {
                 continue;
             }
-            if let Some(code) = first_arg_code(&after[comma + 1..], &consts) {
+            if let Some(code) = first_arg_code(&after[comma + 1..], consts) {
                 codes.insert(code);
                 sites += 1;
             }
@@ -569,7 +573,7 @@ fn scan() -> (BTreeSet<String>, usize) {
                 let Some(tail) = after[digits.len()..].trim_start().strip_prefix(',') else {
                     continue;
                 };
-                if let Some(code) = first_arg_code(tail, &consts) {
+                if let Some(code) = first_arg_code(tail, consts) {
                     codes.insert(code);
                     sites += 1;
                 }
@@ -740,5 +744,126 @@ fn no_refusal_emits_a_status_code_spelling_outside_the_frozen_set() {
          Paste-ready replacement for FROZEN:
 {paste}
 "
+    );
+}
+
+// ===========================================================================
+// The code SLOT, per extension (companion DRAFT 14 item 47)
+// ===========================================================================
+
+/// Core §3.3's rows a domain handler can reach: the 400 default and the
+/// more-specific 400s a handler's own resource and params checks raise, the
+/// two 403 codes (§6.6 item 2), the 404/501 handler-resolution rows, and the
+/// 500 rows.
+const CORE_SLOT: &[&str] = &[
+    "invalid_request",
+    "invalid_params",
+    "invalid_path",
+    "path_required",
+    "ambiguous_resource",
+    "malformed_resource",
+    "capability_denied",
+    "permission_denied",
+    "handler_not_found",
+    "unsupported_operation",
+    "internal_error",
+    "storage_error",
+];
+
+/// Every code `extensions/{crate_dir}/src` emits outside its tests — the
+/// consts table is the whole tree's, since a site may name another crate's.
+fn slot_of(crate_dir: &str) -> (BTreeSet<String>, usize) {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut all = Vec::new();
+    for dir in ["core", "extensions", "cmd", "bindings"] {
+        collect_rs(&root.join(dir), &mut all);
+    }
+    let read = |ps: &[PathBuf]| -> Vec<String> {
+        ps.iter()
+            .map(|p| std::fs::read_to_string(p).unwrap_or_default())
+            .collect()
+    };
+    let consts = code_consts(&read(&all));
+    let mut own = Vec::new();
+    collect_rs(
+        &root.join("extensions").join(crate_dir).join("src"),
+        &mut own,
+    );
+    own.retain(|p| p.file_name().is_some_and(|n| n != "tests.rs"));
+    assert!(
+        !own.is_empty(),
+        "no sources under extensions/{crate_dir}/src — the slot scan is blind"
+    );
+    codes_at_sites(&read(&own), &consts)
+}
+
+fn assert_slot(crate_dir: &str, table: &[&str], held: &[(&str, &str)], floor: usize) {
+    let (found, sites) = slot_of(crate_dir);
+    assert!(
+        sites >= floor,
+        "{crate_dir}: the slot scan matched only {sites} sites (floor {floor}) — a scanner \
+         that finds nothing reports clean"
+    );
+    let allowed: BTreeSet<&str> = CORE_SLOT
+        .iter()
+        .chain(table)
+        .copied()
+        .chain(held.iter().map(|(c, _)| *c))
+        .collect();
+    let outside: Vec<_> = found
+        .iter()
+        .filter(|c| !allowed.contains(c.as_str()))
+        .collect();
+    assert!(
+        outside.is_empty(),
+        "{crate_dir} emits {outside:?}, in neither its specification's code table nor core \
+         §3.3's rows. Core §3.3's default-code force (companion DRAFT 14 item 47): an \
+         undefined spelling falls back to its status's default."
+    );
+}
+
+/// ⛔ **QUORUM's slot is §6.6's table and core's rows** (items 38, 47).
+#[test]
+fn quorum_emits_only_its_code_slot() {
+    assert_slot(
+        "quorum",
+        &[
+            "quorum_chain_forked",
+            "quorum_not_found",
+            "quorum_resolver_unavailable",
+        ],
+        &[],
+        20,
+    );
+}
+
+/// ⛔ **IDENTITY's slot is its §6 table and core's rows** (item 47). Swept
+/// 2026-11-04: twenty-one spellings defined nowhere fell back to their
+/// status's default or to the table code naming the same condition.
+#[test]
+fn identity_emits_only_its_code_slot() {
+    assert_slot(
+        "identity",
+        &[
+            "invalid_mode_for_function",
+            "invalid_target_mode",
+            "not_publishable_kind",
+            "binding_controller_not_live",
+            "binding_cert_wrong_kind",
+            "binding_missing_agent_cert",
+            "binding_missing_handle_cert",
+            "scope_exceeds_authority",
+            "attestation_not_found",
+            "binding_cert_not_found",
+            // Companion DRAFT 15 item 52: a statement that does not verify,
+            // in create/supersede/revoke/process_attestation, §9.4 and item 55.
+            "attestation_not_verified",
+            // Item 53: `configure` naming a `trusts_quorum` this peer does not
+            // hold. HELD here as a routed divergence (A-R35-1, go `-11-03-h`
+            // (d)) until arch ruled it into IDENTITY's table.
+            "quorum_not_found",
+        ],
+        &[],
+        40,
     );
 }

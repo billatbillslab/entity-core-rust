@@ -106,9 +106,19 @@ impl IdentityHandler {
         // that chains to it gets `400 binding_controller_not_live` below. This
         // filtered on liveness alone and left the verify to phase 3, so one
         // unsigned cert under the trusted quorum refused the whole call.
+        //
+        // ⛔ **A retired or recovered cert is not a live controller** (§5.1:
+        // retiring a cert MUST update the indexes so `enumerate_live_*` no
+        // longer returns it; companion DRAFT 16 item 57 treats an applied
+        // recovery's target the same — the recovery itself is enumerated and
+        // mints to its new key). This revoked a retired controller's cap in
+        // `process_attestation` and the next `configure` minted it again.
         let live_controller_certs: Vec<(Hash, AttestationData)> = candidate_certs
             .into_iter()
             .filter(|(h, a)| identity_controller_counts(h, a, &actx))
+            .filter(|(h, a)| {
+                crate::lifecycle::controller_candidate_stands(h, a, &trusts_quorum, &actx)
+            })
             .collect();
         // ⛔ **No live controller is not an error** (companion DRAFT 10 item
         // 28; IDENTITY §6.0a). Phase 2's output may be empty; phases 3 and 4
@@ -206,7 +216,7 @@ impl IdentityHandler {
             {
                 Ok(h) => issued.push(h),
                 Err(e) => {
-                    return Ok(error(STATUS_BAD_REQUEST, "cap_issuance_failed", &e));
+                    return Ok(error(STATUS_BAD_REQUEST, "invalid_request", &e));
                 }
             }
         }
@@ -219,11 +229,11 @@ impl IdentityHandler {
         };
         let pc_entity = match pc.to_entity() {
             Ok(e) => e,
-            Err(e) => return Ok(error(STATUS_BAD_REQUEST, "encode_failed", &e.to_string())),
+            Err(e) => return Ok(error(STATUS_BAD_REQUEST, "invalid_request", &e.to_string())),
         };
         let pc_hash = pc_entity.content_hash;
         if let Err(e) = self.content_store.put(pc_entity) {
-            return Ok(error(STATUS_BAD_REQUEST, "store_failed", &e.to_string()));
+            return Ok(error(STATUS_BAD_REQUEST, "invalid_request", &e.to_string()));
         }
         self.location_index.set(&expected, pc_hash);
 
@@ -334,7 +344,7 @@ impl IdentityHandler {
             if let Err(e) = identity_verify_cert(cert_hash, &cert, actx) {
                 return Err(error(
                     STATUS_FORBIDDEN,
-                    "cert_invalid",
+                    "capability_denied",
                     &format!("{}: {}", label, e),
                 ));
             }
@@ -387,6 +397,7 @@ impl IdentityHandler {
         let attestation_index = self.attestation_index.clone();
         let resolver_registry = self.resolver_registry.clone();
         let signer_set_cache = self.signer_set_cache.clone();
+        let local_peer_id = self.local_peer_id.clone();
         let resolver: entity_quorum::ResolverFn = Arc::new(move |identity_ref, rctx| {
             // identity_ref is interpreted as a quorum_id (canonical handle
             // for an identity in `identity-resolved` mode per §6.1).
@@ -403,6 +414,7 @@ impl IdentityHandler {
                 included: &included,
                 resolver_registry: &resolver_registry,
                 signer_set_cache: &signer_set_cache,
+                local_peer_id: &local_peer_id,
             };
             crate::validation::walk_cert_chain_to_current_controller(identity_ref, &ctx)
                 .map(|(_, cert)| cert.attested)

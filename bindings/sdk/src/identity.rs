@@ -961,9 +961,9 @@ mod tests {
         match r {
             Err(SdkError::NotFound {
                 status: 404, code, ..
-            }) if code.as_deref() == Some("target_not_found") => {}
+            }) if code.as_deref() == Some("attestation_not_found") => {}
             other => panic!(
-                "expected 404 target_not_found for synthetic hash, got {:?}",
+                "expected 404 attestation_not_found for synthetic hash, got {:?}",
                 other
             ),
         }
@@ -1028,7 +1028,7 @@ mod tests {
         match r {
             Err(SdkError::NotFound {
                 status: 404, code, ..
-            }) if code.as_deref() == Some("previous_not_found") => {}
+            }) if code.as_deref() == Some("attestation_not_found") => {}
             Ok(ok) => panic!("unexpected success: {:?}", ok.attestation_hash),
             Err(other) => panic!("unexpected error variant: {:?}", other),
         }
@@ -1051,7 +1051,7 @@ mod tests {
         match r {
             Err(SdkError::NotFound {
                 status: 404, code, ..
-            }) if code.as_deref() == Some("cert_not_found") => {}
+            }) if code.as_deref() == Some("attestation_not_found") => {}
             Ok(ok) => panic!(
                 "unexpected success: hash={:?} new_path={}",
                 ok.attestation_hash, ok.new_path

@@ -26,8 +26,8 @@ pub use helpers::{
     find_authorizing_candidates_with, find_live_head, find_live_head_with, find_revocations_for,
     is_attestation_live, is_attestation_live_with, signature_by_signer_found,
     verify_attestation_signature, verify_attestation_signature_as_of, verify_specific_signer,
-    walk_attesting_chain, walk_attesting_chain_default, walk_attesting_chain_with,
-    walk_supersedes_chain, AttestationCtx,
+    walk_attesting_chain, walk_attesting_chain_default, walk_attesting_chain_excluding,
+    walk_attesting_chain_with, walk_supersedes_chain, AttestationCtx,
 };
 pub use hook::AttestationIndexHook;
 pub use index::AttestationIndex;

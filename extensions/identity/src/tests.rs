@@ -7,7 +7,7 @@
 //! kind+function topology dispatch, chain walking, §9.4 fail-closed
 //! recovery validation, peer-config + cap issuance.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use entity_attestation::{AttestationData, AttestationIndex};
@@ -152,6 +152,83 @@ impl Harness {
             let path = entity_hash::invariant_signature_path(kp.peer_id().as_str(), target);
             self.location_index.set(&path, sig_hash);
         }
+    }
+
+    /// The named signers' signatures over `target`, CARRIED — built, not
+    /// stored or bound: what a caller sends in `envelope.included` so that
+    /// a local create keeps them before it binds (item 22) and its phase 1
+    /// finds them (companion DRAFT 15 item 52).
+    fn carried(&self, target: &Hash, signer_names: &[&str]) -> HashMap<Hash, Entity> {
+        signer_names
+            .iter()
+            .map(|name| {
+                let sig = SignatureData {
+                    target: *target,
+                    signer: self.peer(name),
+                    signature: self.keypair(name).sign(&target.to_bytes()).to_vec(),
+                }
+                .to_entity()
+                .unwrap();
+                (sig.content_hash, sig)
+            })
+            .collect()
+    }
+
+    /// The content hash of the revocation `revoke_attestation` authors for
+    /// `target` under `quorum` — what a caller computes and signs, so the
+    /// signatures travel with the request (companion DRAFT 15 item 52).
+    fn revocation_hash(&self, quorum: Hash, target: Hash, reason: &str) -> Hash {
+        AttestationData {
+            attesting: quorum,
+            attested: target,
+            properties: vec![
+                (text("kind"), text(entity_attestation::KIND_REVOCATION)),
+                (text("reason"), text(reason)),
+            ],
+            supersedes: None,
+            not_before: None,
+            expires_at: None,
+        }
+        .to_entity()
+        .unwrap()
+        .content_hash
+    }
+
+    /// This peer is one of `quorum`'s identity's agents: `peer-config` names
+    /// it `trusts_quorum` — the reader's anchor at the identity's agents
+    /// (companion DRAFT 15 item 55).
+    fn trust_quorum(&self, quorum: Hash) {
+        let pc = crate::data::PeerConfigData {
+            trusts_quorum: quorum,
+            controller_grants: vec![],
+            bindings: vec![],
+        }
+        .to_entity()
+        .unwrap();
+        let pc_hash = pc.content_hash;
+        self.content_store.put(pc).unwrap();
+        self.location_index
+            .set(&self.qualify(crate::paths::PATH_PEER_CONFIG), pc_hash);
+    }
+
+    /// `process_attestation` as item 59 rules its request: the resource is
+    /// the attestation's stored path, and params carry nothing.
+    async fn process(
+        &self,
+        handler: &IdentityHandler,
+        path: &str,
+    ) -> entity_handler::HandlerResult {
+        let empty = to_ecf(&Value::Map(vec![]));
+        handler
+            .handle(&build_ctx_as_caller(
+                self,
+                handler,
+                "process_attestation",
+                Some(path),
+                empty,
+            ))
+            .await
+            .expect("handle ok")
     }
 
     /// Build, sign, persist, and index an `identity-cert` attestation.
@@ -302,6 +379,7 @@ impl Harness {
             included: leak_empty(),
             resolver_registry: &self.resolver_registry,
             signer_set_cache: &self.signer_set_cache,
+            local_peer_id: &self.local_peer_id,
         }
     }
 }
@@ -430,6 +508,99 @@ fn missing_quorum_signature_fails_chain_validation() {
 
 use entity_handler::{Handler, HandlerContext, STATUS_OK};
 
+/// [`build_ctx`] for a BROAD wire caller: a principal over `/*/*` on IDENTITY
+/// and QUORUM, every operation, and the serve bound dispatch builds — the
+/// handler's own `max_scope` over an empty own grant, never a bound the
+/// fixture supplies. Rows that test what an operation does use this, so they
+/// also witness that IDENTITY's declared bound admits a real caller (item 45:
+/// an undeclared bound refuses every derived write, go's `06dc70d`).
+fn build_ctx_as_caller(
+    h: &Harness,
+    handler: &IdentityHandler,
+    operation: &str,
+    resource: Option<&str>,
+    params_data: Vec<u8>,
+) -> HandlerContext {
+    let broad = grant(&["system/identity", "system/quorum"], &["*"], &["/*/*"]);
+    build_ctx_with_grants(h, handler, operation, resource, params_data, vec![broad])
+}
+
+/// The `(status, code)` pair a result answers — a row asserting the status
+/// alone cannot see a wrong code. `""` for a success.
+fn status_code(r: &entity_handler::HandlerResult) -> (u32, String) {
+    let code = ciborium::from_reader::<ciborium::Value, _>(r.result.data.as_slice())
+        .ok()
+        .and_then(|v| {
+            v.as_map()?
+                .iter()
+                .find_map(|(k, v)| {
+                    (k.as_text() == Some("code")).then(|| v.as_text().map(String::from))
+                })
+                .flatten()
+        })
+        .unwrap_or_default();
+    (
+        r.status,
+        if r.status == STATUS_OK {
+            String::new()
+        } else {
+            code
+        },
+    )
+}
+
+fn grant(
+    handlers: &[&str],
+    operations: &[&str],
+    resources: &[&str],
+) -> entity_capability::GrantEntry {
+    let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    entity_capability::GrantEntry {
+        readable: true,
+        handlers: entity_capability::PathScope::new(v(handlers)),
+        resources: entity_capability::PathScope::new(v(resources)),
+        operations: entity_capability::IdScope::new(v(operations)),
+        peers: None,
+        constraints: None,
+        allowances: None,
+    }
+}
+
+/// [`build_ctx_as_caller`] for a caller holding exactly `grants`.
+fn build_ctx_with_grants(
+    h: &Harness,
+    handler: &IdentityHandler,
+    operation: &str,
+    resource: Option<&str>,
+    params_data: Vec<u8>,
+    grants: Vec<entity_capability::GrantEntry>,
+) -> HandlerContext {
+    use entity_handler::Handler;
+    let token = |grants| entity_capability::CapabilityToken {
+        minted_under: None,
+        grants,
+        granter: entity_capability::Granter::Single(h.local_identity_hash),
+        grantee: h.local_identity_hash,
+        parent: None,
+        created_at: 0,
+        expires_at: None,
+        not_before: None,
+        delegation_caveats: None,
+    };
+    let broad = token(grants);
+    let mut ctx = build_ctx(handler, operation, resource, params_data);
+    ctx.serve_bound = Some(entity_capability::ServeBound::for_handler(
+        handler.max_scope(),
+        &token(Vec::new()),
+    ));
+    ctx.principal_capability = Some(broad.clone());
+    ctx.caller_capability = Some(broad);
+    // Row 1 resolves the principal's granter from the envelope (PR-8).
+    let granter = h.local_keypair.peer_entity().unwrap();
+    ctx.included.insert(granter.content_hash, granter);
+    ctx
+}
+
 fn build_ctx(
     handler: &IdentityHandler,
     operation: &str,
@@ -494,17 +665,43 @@ async fn create_attestation_writes_at_canonical_path_and_indexes() {
             ]),
         ),
     ]));
-    let ctx = build_ctx(&handler, "create_attestation", None, params);
+    let ctx = build_ctx_as_caller(&h, &handler, "create_attestation", None, params);
     let result = handler.handle(&ctx).await.expect("handle ok");
+    // ⛔ **A local create runs phase 1, and a statement that does not verify
+    // is `400 attestation_not_verified` with the binding KEPT** (companion
+    // DRAFT 15 item 52; landed §6.3 phase 2a: *"without unbinding the
+    // entity"*). This cert is unsigned and chains to no quorum. It answered
+    // `200`, because no local create verified anything.
     assert_eq!(
-        result.status, STATUS_OK,
-        "create_attestation should succeed"
+        status_code(&result),
+        (400, "attestation_not_verified".into()),
+        "an unsigned agent cert does not verify"
     );
-    // The attestation is now in the index.
+    // The attestation is in the index, and bound at its canonical path.
     assert_eq!(
         h.attestation_index.len(),
         1,
         "exactly one attestation indexed"
+    );
+    let hash = AttestationData {
+        attesting: ctrl,
+        attested: agent,
+        properties: vec![
+            (text("function"), text("agent")),
+            (text("kind"), text(KIND_IDENTITY_CERT)),
+            (text("mode"), text("internal")),
+        ],
+        supersedes: None,
+        not_before: None,
+        expires_at: None,
+    }
+    .to_entity()
+    .unwrap()
+    .content_hash;
+    assert_eq!(
+        h.location_index.get(&h.qualify(&path_internal_cert(&hash))),
+        Some(hash),
+        "the binding stays: the caller re-submits or rolls back"
     );
 }
 
@@ -604,7 +801,7 @@ async fn create_quorum_preserves_name_and_metadata_for_canonical_path() {
         ),
         (text("threshold"), entity_ecf::integer(2)),
     ]));
-    let ctx = build_ctx(&handler, "create_quorum", Some(&canonical_path), params);
+    let ctx = build_ctx_as_caller(&h, &handler, "create_quorum", Some(&canonical_path), params);
     let result = handler.handle(&ctx).await.expect("handle ok");
     assert_eq!(
         result.status, STATUS_OK,
@@ -666,7 +863,7 @@ async fn create_quorum_rejects_when_request_diverges_from_canonical_path() {
         ),
         (text("threshold"), entity_ecf::integer(2)),
     ]));
-    let ctx = build_ctx(&handler, "create_quorum", Some(&no_name_path), params);
+    let ctx = build_ctx_as_caller(&h, &handler, "create_quorum", Some(&no_name_path), params);
     let result = handler.handle(&ctx).await.expect("handle ok");
     assert_eq!(
         result.status, 400,
@@ -1099,7 +1296,8 @@ async fn pr7_prime_configure_via_dispatch_full_acme_flow() {
         (text("threshold"), entity_ecf::integer(2)),
     ]));
     let r1 = handler
-        .handle(&build_ctx(
+        .handle(&build_ctx_as_caller(
+            &h,
             &handler,
             "create_quorum",
             Some(&q_path),
@@ -1133,15 +1331,21 @@ async fn pr7_prime_configure_via_dispatch_full_acme_flow() {
         (text("attesting"), Value::Bytes(q_hash.to_bytes().to_vec())),
         (text("properties"), Value::Map(cert_props)),
     ]));
-    let r2 = handler
-        .handle(&build_ctx(
-            &handler,
-            "create_attestation",
-            Some(&cert_path),
-            cert_params,
-        ))
-        .await
-        .unwrap();
+    // The founders' signatures travel WITH the create (companion DRAFT 15
+    // item 52: a local create runs phase 1, so a cert created first and
+    // signed afterwards is `400 attestation_not_verified`), and the create
+    // keeps them before it binds (item 22).
+    let mut cert_ctx = build_ctx_as_caller(
+        &h,
+        &handler,
+        "create_attestation",
+        Some(&cert_path),
+        cert_params,
+    );
+    cert_ctx
+        .included
+        .extend(h.carried(&cert_hash, &["k1", "k2"]));
+    let r2 = handler.handle(&cert_ctx).await.unwrap();
     assert_eq!(
         r2.status,
         STATUS_OK,
@@ -1150,26 +1354,9 @@ async fn pr7_prime_configure_via_dispatch_full_acme_flow() {
         String::from_utf8_lossy(&r2.result.data)
     );
 
-    // Step 3: bind 2-of-3 founder signatures at their V7 invariant
-    // pointers: /{founder_i's peer_id}/system/signature/{att_hex}. (This
-    // used the founder's identity-hash hex as the first segment, which only a
-    // suffix scan could find.)
-    for n in ["k1", "k2"] {
-        let kp = h.keypair(n);
-        let signer = h.peer(n);
-        let sig_bytes = kp.sign(&cert_hash.to_bytes());
-        let sig_data = SignatureData {
-            target: cert_hash,
-            signer,
-            signature: sig_bytes.to_vec(),
-        };
-        let sig_entity = sig_data.to_entity().unwrap();
-        let sig_hash = sig_entity.content_hash;
-        h.content_store.put(sig_entity).unwrap();
-        let _ = signer;
-        let sig_path = entity_hash::invariant_signature_path(kp.peer_id().as_str(), &cert_hash);
-        h.location_index.set(&sig_path, sig_hash);
-    }
+    // Step 3 bound 2-of-3 founder signatures at their invariant pointers
+    // AFTER the create; they were kept by the create itself above, so
+    // configure below reads only what the create kept.
 
     // Step 4: dispatch :configure. Expected: 200 with one cap.
     let pc_path = h.qualify(crate::paths::PATH_PEER_CONFIG);
@@ -1182,7 +1369,8 @@ async fn pr7_prime_configure_via_dispatch_full_acme_flow() {
         ),
     ]));
     let r4 = handler
-        .handle(&build_ctx(
+        .handle(&build_ctx_as_caller(
+            &h,
             &handler,
             "configure",
             Some(&pc_path),
@@ -1368,7 +1556,15 @@ async fn pr12_revoke_attestation_creates_revocation_entity() {
             Value::Bytes(target_cert.to_bytes().to_vec()),
         ),
     ]));
-    let ctx = build_ctx(&handler, "revoke_attestation", None, params);
+    // This peer is the identity's agent, so `trusts_quorum` is the anchor
+    // the revocation is authored under (companion DRAFT 16 item 56), and its
+    // K-of-N travels with the request (DRAFT 15 item 52).
+    h.trust_quorum(q_hash);
+    let mut ctx = build_ctx_as_caller(&h, &handler, "revoke_attestation", None, params);
+    ctx.included.extend(h.carried(
+        &h.revocation_hash(q_hash, target_cert, "test rotation cleanup"),
+        &["k1", "k2"],
+    ));
     let result = handler.handle(&ctx).await.expect("handle ok");
     assert_eq!(
         result.status,
@@ -1904,7 +2100,14 @@ async fn pr8_supersede_attestation_succeeds_with_attestation_data_shape() {
             Value::Bytes(ctrl_cert.to_bytes().to_vec()),
         ),
     ]));
-    let ctx = build_ctx(&handler, "supersede_attestation", None, params);
+    // The successor's signatures travel with it (companion DRAFT 15 item 52).
+    let successor = AttestationData {
+        supersedes: Some(ctrl_cert),
+        ..predecessor.clone()
+    };
+    let mut ctx = build_ctx_as_caller(&h, &handler, "supersede_attestation", None, params);
+    ctx.included
+        .extend(h.carried(&successor.to_entity().unwrap().content_hash, &["k1", "k2"]));
     let result = handler.handle(&ctx).await.expect("handle ok");
     assert_eq!(
         result.status, STATUS_OK,
@@ -1967,7 +2170,15 @@ async fn pr8_prime_supersede_allows_attested_change_for_rotation() {
             Value::Bytes(old_cert.to_bytes().to_vec()),
         ),
     ]));
-    let ctx = build_ctx(&handler, "supersede_attestation", None, params);
+    // The successor's signatures travel with it (companion DRAFT 15 item 52).
+    let successor = AttestationData {
+        attested: new_ctrl,
+        supersedes: Some(old_cert),
+        ..predecessor.clone()
+    };
+    let mut ctx = build_ctx_as_caller(&h, &handler, "supersede_attestation", None, params);
+    ctx.included
+        .extend(h.carried(&successor.to_entity().unwrap().content_hash, &["k1", "k2"]));
     let result = handler.handle(&ctx).await.expect("handle ok");
     assert_eq!(
         result.status,
@@ -2092,7 +2303,17 @@ async fn pi1_supersede_non_rebind_kind_preserves_attesting_attested() {
             Value::Bytes(prev_hash.to_bytes().to_vec()),
         ),
     ]));
-    let ctx = build_ctx(&handler, "supersede_attestation", None, params);
+    // The successor's signatures travel with it (companion DRAFT 15 item 52),
+    // and this peer is the identity's agent, so `trusts_quorum` is the
+    // recovery's anchor (item 55).
+    h.trust_quorum(q_hash);
+    let successor = AttestationData {
+        supersedes: Some(prev_hash),
+        ..prev_data.clone()
+    };
+    let mut ctx = build_ctx_as_caller(&h, &handler, "supersede_attestation", None, params);
+    ctx.included
+        .extend(h.carried(&successor.to_entity().unwrap().content_hash, &["k1", "k2"]));
     let result = handler.handle(&ctx).await.expect("handle ok");
     assert_eq!(
         result.status, 200,
@@ -2159,7 +2380,7 @@ async fn pr11_publish_attestation_moves_does_not_duplicate() {
         ),
         (text("new_mode"), text("public")),
     ]));
-    let ctx = build_ctx(&handler, "publish_attestation", None, params);
+    let ctx = build_ctx_as_caller(&h, &handler, "publish_attestation", None, params);
     let result = handler.handle(&ctx).await.expect("handle ok");
     assert_eq!(result.status, STATUS_OK);
 
@@ -2206,7 +2427,7 @@ async fn publish_attestation_result_uses_new_path_field() {
         ),
         (text("new_mode"), text("public")),
     ]));
-    let ctx = build_ctx(&handler, "publish_attestation", None, params);
+    let ctx = build_ctx_as_caller(&h, &handler, "publish_attestation", None, params);
     let result = handler.handle(&ctx).await.expect("handle ok");
     assert_eq!(result.status, STATUS_OK, "publish_attestation must succeed");
     assert_eq!(
@@ -2288,14 +2509,13 @@ async fn process_attestation_validates_then_succeeds() {
         None,
     );
     let handler = h.handler();
-    let params = to_ecf(&Value::Map(vec![(
-        text("attestation_hash"),
-        Value::Bytes(cert_hash.to_bytes().to_vec()),
-    )]));
-    let ctx = build_ctx(&handler, "process_attestation", None, params);
-    let result = handler.handle(&ctx).await.expect("handle ok");
+    // Item 59: the request is the stored path; params carry nothing.
+    let result = h
+        .process(&handler, &h.qualify(&path_public_cert(&cert_hash)))
+        .await;
     assert_eq!(
-        result.status, STATUS_OK,
+        status_code(&result),
+        (STATUS_OK, String::new()),
         "process_attestation should succeed"
     );
 }
@@ -2329,15 +2549,27 @@ async fn rotation_recovery_fails_closed_without_cached_quorum_publish() {
     let (recovery_hash, _) =
         h.add_rotation_recovery(q_hash, new_key, target_cert, old_handle, &["k1", "k2"]);
     let handler = h.handler();
-    let params = to_ecf(&Value::Map(vec![(
-        text("attestation_hash"),
-        Value::Bytes(recovery_hash.to_bytes().to_vec()),
-    )]));
-    let ctx = build_ctx(&handler, "process_attestation", None, params);
-    let result = handler.handle(&ctx).await.expect("handle ok");
-    assert_ne!(
-        result.status, STATUS_OK,
-        "recovery without cached quorum-publish must fail-closed (§9.4)"
+    let path = h.qualify(&path_public_cert(&recovery_hash));
+    // ⚠ **This row asserted only `!= 200`**, so when item 59 refused its
+    // params-only request `400 path_required` it stayed green, measuring
+    // nothing. The pair, and the path the request now names.
+    //
+    // No cached publish and no `trusts_quorum`: this reader holds NO anchor
+    // for the identity, so the recovery is not applied (item 55), with item
+    // 52's one code — and §9.4's reason is not on the wire, which would tell
+    // a caller whether this contact holds an anchor for the handle.
+    let result = h.process(&handler, &path).await;
+    assert_eq!(
+        status_code(&result),
+        (400, "attestation_not_verified".into()),
+        "a recovery this reader holds no anchor for fails closed"
+    );
+    // ⚠ **This asserted `None`, "phase 2a: unbound"** — the defect item 59
+    // (DRAFT 17) names: phase 2a is for a binding that ARRIVES, and this
+    // path was invoked. Refused, and still bound.
+    assert!(
+        h.location_index.get(&path).is_some(),
+        "an invoked process_attestation unbinds nothing (item 59)"
     );
 }
 
@@ -2368,29 +2600,30 @@ async fn rotation_recovery_succeeds_with_cached_quorum_publish() {
     let (recovery_hash, _) =
         h.add_rotation_recovery(q_hash, new_key, target_cert, old_handle, &["k1", "k2"]);
     let handler = h.handler();
-    let params = to_ecf(&Value::Map(vec![(
-        text("attestation_hash"),
-        Value::Bytes(recovery_hash.to_bytes().to_vec()),
-    )]));
-    let ctx = build_ctx(&handler, "process_attestation", None, params);
-    let result = handler.handle(&ctx).await.expect("handle ok");
+    let result = h
+        .process(&handler, &h.qualify(&path_public_cert(&recovery_hash)))
+        .await;
     assert_eq!(
-        result.status, STATUS_OK,
+        status_code(&result),
+        (STATUS_OK, String::new()),
         "recovery with cached quorum-publish should succeed"
     );
 }
 
 // ===========================================================================
-// PI-5 (PROPOSAL-IDENTITY-COMPOSITION-CLEANUP §PI-5, Rev 3): controller-
-// events stream. v2 scope = failure-only emission. When a phase-2 handler
-// fails (e.g., retirement with target_cert pointing to a missing entity),
-// a `system/identity/event` entity MUST be bound at
-// `system/identity/events/{ts}/{handler_id}/{att_hash}/{event_hash}`
-// with `event_subkind = "failure_observation"`.
+// Companion DRAFT 15 item 55: a lifecycle event whose `target_cert` is not
+// found is `404 attestation_not_found`, and it is not applied.
+//
+// ⚠ **This row was PI-5's "a phase-2 failure emits a failure_observation"**,
+// driven by exactly this retirement: phase 1 passed, the missing target
+// failed in phase 2, and the handler emitted an event and answered `200`.
+// Item 55 moves the missing target into phase 1, so that road to the event
+// stream is gone. The stream itself remains, for a cap-issuance failure,
+// which no row drives.
 // ===========================================================================
 
 #[tokio::test]
-async fn pi5_process_attestation_emits_failure_observation_on_handler_failure() {
+async fn item55_a_lifecycle_event_with_no_target_is_404_and_not_applied() {
     let mut h = Harness::new();
     h.add_peer("k1", 10);
     h.add_peer("k2", 11);
@@ -2400,11 +2633,7 @@ async fn pi5_process_attestation_emits_failure_observation_on_handler_failure() 
     h.identity_hashes.insert("quorum".into(), q_hash);
     h.keypairs
         .insert("quorum".into(), Keypair::from_seed([99u8; 32]));
-
-    // Build a retirement attestation pointing at a target_cert hash that
-    // is NOT in the attestation index — handler will emit a
-    // failure-observation event.
-    let bogus_target = Hash::compute("test/missing", b"target");
+    h.trust_quorum(q_hash);
     let _ctrl_cert = h.add_identity_cert(
         "quorum",
         "ctrl",
@@ -2413,21 +2642,17 @@ async fn pi5_process_attestation_emits_failure_observation_on_handler_failure() 
         &["k1", "k2"],
         None,
     );
-
+    let bogus_target = Hash::compute("test/missing", b"target");
     let retirement = AttestationData {
         attesting: q_hash,
         attested: h.peer("retired"),
-        properties: {
-            let mut p: Vec<(Value, Value)> = vec![
-                (text("kind"), text(crate::kinds::KIND_IDENTITY_RETIREMENT)),
-                (
-                    text("target_cert"),
-                    Value::Bytes(bogus_target.to_bytes().to_vec()),
-                ),
-            ];
-            p.sort_by(|a, b| a.0.as_text().unwrap_or("").cmp(b.0.as_text().unwrap_or("")));
-            p
-        },
+        properties: vec![
+            (text("kind"), text(crate::kinds::KIND_IDENTITY_RETIREMENT)),
+            (
+                text("target_cert"),
+                Value::Bytes(bogus_target.to_bytes().to_vec()),
+            ),
+        ],
         supersedes: None,
         not_before: None,
         expires_at: None,
@@ -2437,83 +2662,29 @@ async fn pi5_process_attestation_emits_failure_observation_on_handler_failure() 
     h.content_store.put(entity).unwrap();
     h.attestation_index.insert(retirement_hash, retirement);
     h.sign_with(&retirement_hash, &["k1", "k2"]);
+    let path = h.qualify(&path_public_cert(&retirement_hash));
+    h.location_index.set(&path, retirement_hash);
 
-    // Snapshot event-stream count before dispatch.
     let events_prefix = h.qualify("system/identity/events/");
-    let before: Vec<String> = h
-        .location_index
-        .list(&events_prefix)
-        .into_iter()
-        .map(|e| e.path)
-        .collect();
-
+    let before = h.location_index.list(&events_prefix).len();
     let handler = h.handler();
-    let params = to_ecf(&Value::Map(vec![(
-        text("attestation_hash"),
-        Value::Bytes(retirement_hash.to_bytes().to_vec()),
-    )]));
-    let ctx = build_ctx(&handler, "process_attestation", None, params);
-    let result = handler.handle(&ctx).await.expect("handle ok");
-    // Phase 1 (validate) passes for retirement (kind-only sig check); the
-    // failure happens in Phase 2 (target_cert lookup), which doesn't
-    // propagate to the response status. v2 scope: phase-2 failures emit
-    // events, return ok at the dispatch level.
+    let result = h.process(&handler, &path).await;
     assert_eq!(
-        result.status, STATUS_OK,
-        "process_attestation phase-2 failures emit events; status stays OK"
+        status_code(&result),
+        (404, "attestation_not_found".into()),
+        "a retirement whose target is not found is 404 (item 55)"
     );
-
-    // Check the events stream picked up an entry for this retirement.
-    let after = h.location_index.list(&events_prefix);
-    let new_entries: Vec<&entity_store::LocationEntry> =
-        after.iter().filter(|e| !before.contains(&e.path)).collect();
-    assert!(
-        !new_entries.is_empty(),
-        "PI-5: phase-2 handler failure MUST emit a controller-event"
-    );
-    let event_entry = new_entries[0];
-    assert!(
-        event_entry
-            .path
-            .contains("/revoke_local_caps_for_attested/"),
-        "PI-5: event path should embed the handler_id; got {}",
-        event_entry.path
-    );
-
-    // Read the event entity and check event_subkind = "failure_observation".
-    let event_entity = h
-        .content_store
-        .get(&event_entry.hash)
-        .expect("event entity in store");
-    assert_eq!(event_entity.entity_type, entity_types::TYPE_IDENTITY_EVENT);
-    let value: ciborium::Value =
-        ciborium::from_reader(event_entity.data.as_slice()).expect("decode event");
-    let event_map = value.as_map().expect("event is map");
-    let subkind = event_map
-        .iter()
-        .find_map(|(k, v)| {
-            if k.as_text() == Some("event_subkind") {
-                v.as_text()
-            } else {
-                None
-            }
-        })
-        .unwrap_or("");
     assert_eq!(
-        subkind, "failure_observation",
-        "PI-5: phase-2 handler failures MUST be tagged failure_observation"
+        h.location_index.get(&path),
+        Some(retirement_hash),
+        "an invoked process_attestation unbinds nothing (DRAFT 17 item 59)"
+    );
+    assert_eq!(
+        h.location_index.list(&events_prefix).len(),
+        before,
+        "nothing reached phase 2, so nothing was emitted"
     );
 }
-
-// ===========================================================================
-// PI-13 (PROPOSAL-IDENTITY-COMPOSITION-CLEANUP §PI-13, Rev 3): revoke
-// cascade-by-default. When :revoke_attestation succeeds against a
-// controller cert, the implementation MUST cascade cap cleanup:
-// walk `system/capability/grants/identity/peer-to-controller/*` and
-// unbind caps whose grantee matches the revoked controller's `attested`,
-// AND unbind their cap signatures at the V7 invariant pointer path
-// (EXTENSION-IDENTITY v3.6, I-7).
-// ===========================================================================
 
 #[tokio::test]
 async fn pi13_revoke_attestation_writes_a_marker_and_keeps_the_signature() {
@@ -2545,7 +2716,8 @@ async fn pi13_revoke_attestation_writes_a_marker_and_keeps_the_signature() {
             Value::Bytes(q_hash.to_bytes().to_vec()),
         ),
     ]));
-    let configure_ctx = build_ctx(&handler, "configure", Some(&pc_path), configure_params);
+    let configure_ctx =
+        build_ctx_as_caller(&h, &handler, "configure", Some(&pc_path), configure_params);
     let configure_result = handler.handle(&configure_ctx).await.expect("configure ok");
     assert_eq!(configure_result.status, STATUS_OK, "configure must succeed");
 
@@ -2580,7 +2752,12 @@ async fn pi13_revoke_attestation_writes_a_marker_and_keeps_the_signature() {
             Value::Bytes(ctrl_cert.to_bytes().to_vec()),
         ),
     ]));
-    let revoke_ctx = build_ctx(&handler, "revoke_attestation", None, revoke_params);
+    let mut revoke_ctx =
+        build_ctx_as_caller(&h, &handler, "revoke_attestation", None, revoke_params);
+    revoke_ctx.included.extend(h.carried(
+        &h.revocation_hash(q_hash, ctrl_cert, "PI-13 cascade test"),
+        &["k1", "k2"],
+    ));
     let revoke_result = handler.handle(&revoke_ctx).await.expect("revoke ok");
     assert_eq!(revoke_result.status, STATUS_OK, "revoke must succeed");
 
@@ -3049,6 +3226,9 @@ fn item_18_an_unsigned_authority_revocation_revokes_nothing() {
     );
     let agent_cert = h.add_identity_cert("ctrl", "agent", "agent", "internal", &["ctrl"], None);
     let agent_data = h.attestation_index.get(&agent_cert).unwrap();
+    // The reader is the identity's agent: a quorum's revocation counts only
+    // where the reader's own anchor is that quorum (companion DRAFT 16 item 56).
+    h.trust_quorum(q_hash);
 
     let revocation = |n: &str| AttestationData {
         attesting: q_hash,
@@ -3401,6 +3581,7 @@ fn item_34_a_synced_update_keeps_for_the_resolved_set() {
             u,
             Default::default(),
             &carried,
+            &HashSet::from([u]),
         );
         let stranger_kp = h.keypairs.get("stranger").unwrap();
         let stranger_kept = h
@@ -3468,6 +3649,7 @@ fn item_34_a_synced_identity_cert_verifies_with_nothing_carried() {
             c,
             Default::default(),
             &carried,
+            &HashSet::from([c]),
         );
         let empty = HashMap::new();
         let ictx = IdentityCtx {
@@ -3477,6 +3659,7 @@ fn item_34_a_synced_identity_cert_verifies_with_nothing_carried() {
             included: &empty,
             resolver_registry: &h.resolver_registry,
             signer_set_cache: &h.signer_set_cache,
+            local_peer_id: &h.local_peer_id,
         };
         identity_verify_cert(&c, &cert, &ictx).is_ok()
     };
@@ -3538,12 +3721,13 @@ fn item_34_a_sync_carrying_the_quorum_and_its_chain_keeps_in_any_bind_order() {
     carried.extend(carried_signatures(&h, &u2, &["s1"]));
 
     let li = sync_dispatcher(&h);
+    let binds = HashSet::from([u2, u1, q]);
     for (path, hash) in [
         (h.qualify(&path_quorum_event(&q, &u2)), u2),
         (h.qualify(&path_quorum_event(&q, &u1)), u1),
         (h.qualify(&path_quorum(&q)), q),
     ] {
-        li.set_with_context_carrying(&path, hash, Default::default(), &carried);
+        li.set_with_context_carrying(&path, hash, Default::default(), &carried, &binds);
     }
     assert!(
         h.verifies_as(q, "by-s2", &["s2"]),
@@ -3552,5 +3736,2000 @@ fn item_34_a_sync_carrying_the_quorum_and_its_chain_keeps_in_any_bind_order() {
     assert!(
         !h.verifies_as(q, "by-s1", &["s1"]),
         "control: S1 no longer holds Q"
+    );
+}
+
+/// ⛔ **Binds, not carries** (companion DRAFT 13 item 42's control; go's
+/// `TestQuorumSyncSelectsFromAPredecessorOnlyWhenTheWriteBindsIt`). Q = [S0]
+/// bound. A merge binds U2 (superseding U1) and only CARRIES U1 → [X], with
+/// X's signature over U2 carried. U1 is in the content store — a merge's
+/// envelope is, before anything binds — and is under no authority here, so
+/// selecting U2's entitled set from it would let the caller choose X →
+/// nothing is kept at X's pointer for U2. **Control:** the same merge binding
+/// U1 as well → X's signature is kept, in either bind order.
+#[test]
+fn item_42_a_keeper_selects_from_what_the_merge_binds_not_what_it_carries() {
+    let run = |bind_u1: bool, u1_first: bool| -> bool {
+        let mut h = Harness::new();
+        h.add_peer("s0", 60);
+        h.add_peer("x", 61);
+        let q = h.add_quorum(&["s0"], 1);
+        let update = |h: &Harness, to: &str, supersedes: Option<Hash>| {
+            let mut props = vec![
+                (text("kind"), text(entity_quorum::KIND_QUORUM_UPDATE)),
+                (
+                    text("new_signers"),
+                    Value::Array(vec![Value::Bytes(h.peer(to).to_bytes().to_vec())]),
+                ),
+                (text("new_threshold"), entity_ecf::integer(1)),
+            ];
+            props.sort_by(|a, b| a.0.as_text().unwrap_or("").cmp(b.0.as_text().unwrap_or("")));
+            AttestationData {
+                attesting: q,
+                attested: q,
+                properties: props,
+                supersedes,
+                not_before: None,
+                expires_at: None,
+            }
+        };
+        let u1e = update(&h, "x", None).to_entity().unwrap();
+        let u1 = u1e.content_hash;
+        let u2e = update(&h, "s0", Some(u1)).to_entity().unwrap();
+        let u2 = u2e.content_hash;
+        h.content_store.put(u1e).unwrap(); // the merge's ingest: carried
+        h.content_store.put(u2e).unwrap();
+        let mut carried = carried_signatures(&h, &u1, &["s0"]);
+        carried.extend(carried_signatures(&h, &u2, &["x"]));
+        let li = sync_dispatcher(&h);
+        let u1_write = (h.qualify(&path_quorum_event(&q, &u1)), u1);
+        let u2_write = (h.qualify(&path_quorum_event(&q, &u2)), u2);
+        let (writes, binds) = match (bind_u1, u1_first) {
+            (false, _) => (vec![u2_write], HashSet::from([u2])),
+            (true, true) => (vec![u1_write, u2_write], HashSet::from([u1, u2])),
+            (true, false) => (vec![u2_write, u1_write], HashSet::from([u1, u2])),
+        };
+        for (path, hash) in writes {
+            li.set_with_context_carrying(&path, hash, Default::default(), &carried, &binds);
+        }
+        let x_kp = h.keypairs.get("x").unwrap();
+        h.location_index
+            .get(&entity_hash::invariant_signature_path(
+                x_kp.peer_id().as_str(),
+                &u2,
+            ))
+            .is_some()
+    };
+    assert!(
+        !run(false, false),
+        "a predecessor the merge only carries selects nothing: X's signature over U2 is not kept"
+    );
+    assert!(
+        run(true, true),
+        "control: the merge binds U1 first → X's signature over U2 is kept"
+    );
+    assert!(
+        run(true, false),
+        "control: the merge binds U2 before U1 → kept all the same (one write's order changes nothing)"
+    );
+}
+
+/// ⛔ **A controller cert merged with its QUORUM keeps its signers' signatures**
+/// (go R-G-05f-1; go's `identity_d17_two_peer_one_merge_is_judged_after_its_
+/// last_binding` arm 1; §6.3, item 42). One merge binds Q's controller cert
+/// for hk (signed by a), Q, and Q's publish (signed by a and hk) — in path
+/// order, the cert first. The cert's keeper asked whether Q is a quorum from
+/// BOUND state only, found none, read the cert as single-sig by Q, and kept
+/// nothing; the arrival pass then found the cert unsigned and unbound it.
+/// → the cert stays bound and the publish seeds the entry for hk, in either
+/// bind order.
+#[test]
+fn a_controller_cert_merged_with_its_quorum_keeps_its_signers_and_stays_bound() {
+    let run = |cert_first: bool| -> (bool, bool) {
+        let mut h = Harness::new();
+        h.add_peer("a", 70);
+        h.add_peer("hk", 71);
+        let q_entity = QuorumData {
+            signers: vec![h.peer("a")],
+            threshold: 1,
+            signer_resolution: None,
+            name: None,
+            metadata: None,
+        }
+        .to_entity()
+        .unwrap();
+        let q = q_entity.content_hash;
+        h.content_store.put(q_entity).unwrap(); // the merge's ingest
+        let mut props = vec![
+            (text("function"), text("controller")),
+            (text("kind"), text(KIND_IDENTITY_CERT)),
+            (text("mode"), text("public")),
+        ];
+        props.sort_by(|a, b| a.0.as_text().unwrap_or("").cmp(b.0.as_text().unwrap_or("")));
+        let cert_e = AttestationData {
+            attesting: q,
+            attested: h.peer("hk"),
+            properties: props,
+            supersedes: None,
+            not_before: None,
+            expires_at: None,
+        }
+        .to_entity()
+        .unwrap();
+        let cert = cert_e.content_hash;
+        h.content_store.put(cert_e).unwrap();
+        let pub_e = AttestationData {
+            attesting: q,
+            attested: q,
+            properties: vec![
+                (text("kind"), text(entity_quorum::KIND_QUORUM_PUBLISH)),
+                (
+                    text("published_handle"),
+                    Value::Bytes(h.peer("hk").to_bytes().to_vec()),
+                ),
+                (
+                    text("signers"),
+                    Value::Array(vec![Value::Bytes(h.peer("a").to_bytes().to_vec())]),
+                ),
+                (text("threshold"), entity_ecf::integer(1)),
+            ],
+            supersedes: None,
+            not_before: None,
+            expires_at: None,
+        }
+        .to_entity()
+        .unwrap();
+        let publish = pub_e.content_hash;
+        h.content_store.put(pub_e).unwrap();
+        let mut carried = carried_signatures(&h, &cert, &["a"]);
+        carried.extend(carried_signatures(&h, &publish, &["a", "hk"]));
+
+        let li = sync_dispatcher(&h);
+        li.register_post_merge_hook(Arc::new(h.handler()));
+        let cert_w = (h.qualify(&path_public_cert(&cert)), cert);
+        let q_w = (h.qualify(&path_quorum(&q)), q);
+        let pub_w = (h.qualify(&path_quorum_event(&q, &publish)), publish);
+        let writes = if cert_first {
+            vec![cert_w.clone(), q_w, pub_w]
+        } else {
+            vec![q_w, pub_w, cert_w.clone()]
+        };
+        let binds = HashSet::from([cert, q, publish]);
+        for (path, hash) in &writes {
+            li.set_with_context_carrying(path, *hash, Default::default(), &carried, &binds);
+        }
+        li.merge_committed(&writes);
+        (
+            h.location_index.get(&cert_w.0) == Some(cert),
+            h.cached(&h.peer("hk")) == Some(publish),
+        )
+    };
+    assert_eq!(
+        run(true),
+        (true, true),
+        "the cert binding BEFORE its quorum: (cert stays bound, publish seeds the entry)"
+    );
+    assert_eq!(
+        run(false),
+        (true, true),
+        "control: the quorum binding first — the same verdict"
+    );
+}
+
+/// ⛔ **A publish is not resolved again** (companion DRAFT 13 item 41, A-R33-2;
+/// §4's row). G = [I1, I2] identity-resolved, K = 2, with controllers C1 and
+/// C2; a first publish naming [C1, C2] — the resolved set, keys — then a
+/// superseding publish signed by C1 and C2 → valid as G's. **Control:** the
+/// successor signed by C1 alone → not valid. A verifier that resolved the
+/// first publish's `signers` again asked for the controller of a controller,
+/// found none, and voided every slot (item 39's failure, `verify_as_quorum` →
+/// `verifies_k_of_n_over`).
+#[test]
+fn a_publish_is_not_resolved_again() {
+    let run = |signers: &[&str]| {
+        let mut h = Harness::new();
+        h.add_peer("k1", 10);
+        h.add_peer("k2", 11);
+        let c1 = h.add_peer("c1", 42);
+        let c2 = h.add_peer("c2", 43);
+        let i1 = h.add_quorum(&["k1"], 1);
+        let i2 = h.add_quorum(&["k2"], 1);
+        let g = h.add_quorum_mode(&[i1, i2], 2, "identity-resolved");
+        h.handler().register_identity_resolved_resolver();
+        let cert1 = h.controller_cert(i1, c1);
+        h.sign_with(&cert1, &["k1"]);
+        let cert2 = h.controller_cert(i2, c2);
+        h.sign_with(&cert2, &["k2"]);
+        let publish = |supersedes: Option<Hash>, tag: &str| {
+            let mut props = vec![
+                (text("kind"), text(entity_quorum::KIND_QUORUM_PUBLISH)),
+                (
+                    text("signers"),
+                    Value::Array(vec![
+                        Value::Bytes(c1.to_bytes().to_vec()),
+                        Value::Bytes(c2.to_bytes().to_vec()),
+                    ]),
+                ),
+                (text("tag"), text(tag)),
+                (text("threshold"), entity_ecf::integer(2)),
+            ];
+            props.sort_by(|a, b| a.0.as_text().unwrap_or("").cmp(b.0.as_text().unwrap_or("")));
+            AttestationData {
+                attesting: g,
+                attested: g,
+                properties: props,
+                supersedes,
+                not_before: None,
+                expires_at: None,
+            }
+        };
+        let first = h.bind_attestation(publish(None, "first"));
+        h.sign_with(&first, &["c1", "c2"]);
+        let successor = publish(Some(first), "second");
+        let s = h.bind_attestation(successor.clone());
+        h.sign_with(&s, signers);
+        entity_attestation::verify_attestation_signature(
+            &s,
+            &successor,
+            &h.ictx().attestation_ctx(),
+        )
+    };
+    assert!(
+        run(&["c1", "c2"]),
+        "a superseding publish signed K-of-N by its predecessor's keys verifies"
+    );
+    assert!(!run(&["c1"]), "control: one of two → not valid");
+}
+
+// ===========================================================================
+// Companion DRAFT 14 item 46 — a cached anchor is its handle's quorum's, is
+// set once, and moves only along its chain; §9.4 compares `attesting`
+// ===========================================================================
+
+impl Harness {
+    /// A bound, signed, indexed `quorum-publish` — the cache is NOT seeded:
+    /// `process_attestation` is what seeds it.
+    fn add_publish(
+        &mut self,
+        q: Hash,
+        signer_names: &[&str],
+        threshold: u64,
+        handle: Hash,
+        supersedes: Option<Hash>,
+        sign_with: &[&str],
+    ) -> Hash {
+        let signers: Vec<Value> = signer_names
+            .iter()
+            .map(|n| Value::Bytes(self.peer(n).to_bytes().to_vec()))
+            .collect();
+        let att = AttestationData {
+            attesting: q,
+            attested: q,
+            properties: vec![
+                (text("kind"), text(entity_quorum::KIND_QUORUM_PUBLISH)),
+                (
+                    text("published_handle"),
+                    Value::Bytes(handle.to_bytes().to_vec()),
+                ),
+                (text("signers"), Value::Array(signers)),
+                (text("threshold"), entity_ecf::integer(threshold as i64)),
+            ],
+            supersedes,
+            not_before: None,
+            expires_at: None,
+        };
+        let entity = att.to_entity().unwrap();
+        let hash = entity.content_hash;
+        self.content_store.put(entity).unwrap();
+        self.location_index
+            .set(&self.qualify(&path_quorum_event(&q, &hash)), hash);
+        self.attestation_index.insert(hash, att);
+        self.sign_with(&hash, sign_with);
+        hash
+    }
+
+    /// A bound, signed, indexed `quorum-update` of `q` to `to`, K = 1.
+    fn add_update(&mut self, q: Hash, to: &[&str], sign_with: &[&str]) -> Hash {
+        let att = AttestationData {
+            attesting: q,
+            attested: q,
+            properties: vec![
+                (text("kind"), text(entity_quorum::KIND_QUORUM_UPDATE)),
+                (
+                    text("new_signers"),
+                    Value::Array(
+                        to.iter()
+                            .map(|n| Value::Bytes(self.peer(n).to_bytes().to_vec()))
+                            .collect(),
+                    ),
+                ),
+                (text("new_threshold"), entity_ecf::integer(1)),
+            ],
+            supersedes: None,
+            not_before: None,
+            expires_at: None,
+        };
+        self.bind_attestation(att.clone());
+        let hash = att.to_entity().unwrap().content_hash;
+        self.sign_with(&hash, sign_with);
+        hash
+    }
+
+    fn cached(&self, handle: &Hash) -> Option<Hash> {
+        self.location_index
+            .get(&self.qualify(&crate::paths::path_contact_quorum_publish(handle)))
+    }
+}
+
+/// `process_attestation` of the attestation `att` at the path it is bound at —
+/// its quorum event path, or its public tier path (item 59: the request is
+/// the stored path).
+async fn process(h: &Harness, handler: &IdentityHandler, att: Hash) -> (u32, Option<String>) {
+    let a = h.attestation_index.get(&att).expect("indexed");
+    let path = [
+        h.qualify(&path_quorum_event(&a.attesting, &att)),
+        h.qualify(&path_public_cert(&att)),
+    ]
+    .into_iter()
+    .find(|p| h.location_index.get(p) == Some(att))
+    .expect("bound");
+    let r = h.process(handler, &path).await;
+    let v: Value = ciborium::from_reader(r.result.data.as_slice()).unwrap();
+    let code = v.as_map().and_then(|m| {
+        m.iter()
+            .find(|(k, _)| k.as_text() == Some("code"))
+            .and_then(|(_, c)| c.as_text().map(str::to_string))
+    });
+    (r.status, code)
+}
+
+/// Q = [k1, k2, k3], K = 2, and a controller cert by Q for `ctrl_old` signed
+/// by k1 and k2; Q′ = [k1, k2], K = 2, which SHARES Q's keys — so a refusal
+/// of Q′ comes from the comparison and not from K-of-N (go's §2 trap).
+fn item46_fixture() -> (Harness, Hash, Hash, Hash, Hash) {
+    let mut h = Harness::new();
+    for (n, seed) in [
+        ("k1", 10),
+        ("k2", 11),
+        ("k3", 12),
+        ("ctrl_old", 20),
+        ("ctrl_new", 21),
+    ] {
+        h.add_peer(n, seed);
+    }
+    let q = h.add_quorum(&["k1", "k2", "k3"], 2);
+    let q2 = h.add_quorum(&["k1", "k2"], 2);
+    h.identity_hashes.insert("quorum".into(), q);
+    h.keypairs
+        .insert("quorum".into(), Keypair::from_seed([99u8; 32]));
+    let cert = h.add_identity_cert(
+        "quorum",
+        "ctrl_old",
+        "controller",
+        "public",
+        &["k1", "k2"],
+        None,
+    );
+    let handle = h.peer("ctrl_old");
+    (h, q, q2, cert, handle)
+}
+
+/// ⛔ **A handle names its quorum; a quorum cannot name a handle alone**
+/// (companion DRAFT 15 item 54). Q′'s publish naming the victim's handle —
+/// well-formed, and verifying as Q′'s (asserted, or the row passes for the
+/// wrong reason) — is not signed by the handle → nothing seeded. **Control:**
+/// Q's publish, signed by the handle → seeded. A recovery by Q′ against Q's
+/// cached publish → refused (§9.4's comparison), and **control:** Q's
+/// recovery → accepted.
+#[tokio::test]
+async fn item54_only_a_publish_the_handle_signed_seeds() {
+    let (mut h, q, q2, cert, handle) = item46_fixture();
+    let handler = h.handler();
+    let foreign = h.add_publish(q2, &["k1", "k2"], 2, handle, None, &["k1", "k2"]);
+    {
+        let ictx = h.ictx();
+        let qctx = ictx.quorum_ctx();
+        assert!(
+            matches!(entity_quorum::publish_head(&q2, None, &qctx),
+                entity_quorum::PublishHead::Head(hh, _) if hh == foreign),
+            "fixture: Q′'s publish verifies and is its chain's head"
+        );
+    }
+    assert_eq!(process(&h, &handler, foreign).await.0, STATUS_OK);
+    assert_eq!(
+        h.cached(&handle),
+        None,
+        "the handle did not sign Q′'s publish"
+    );
+    let own = h.add_publish(
+        q,
+        &["k1", "k2", "k3"],
+        2,
+        handle,
+        None,
+        &["k1", "k2", "ctrl_old"],
+    );
+    assert_eq!(process(&h, &handler, own).await.0, STATUS_OK);
+    assert_eq!(
+        h.cached(&handle),
+        Some(own),
+        "control: the publish the handle signed seeds"
+    );
+
+    let new_key = h.peer("ctrl_new");
+    let (by_q2, _) = h.add_rotation_recovery(q2, new_key, cert, handle, &["k1", "k2"]);
+    assert_eq!(
+        process(&h, &handler, by_q2).await,
+        (400, Some("attestation_not_verified".to_string())),
+        "Q′'s recovery against Q's anchor is refused — K-of-N alone would pass"
+    );
+    let (by_q, _) = h.add_rotation_recovery(q, new_key, cert, handle, &["k1", "k2"]);
+    assert_eq!(
+        process(&h, &handler, by_q).await.0,
+        STATUS_OK,
+        "control: Q's recovery"
+    );
+}
+
+/// ⛔ **A handle cert no longer seeds; only the handle's signature does**
+/// (item 54 withdraws DRAFT 14's cert condition). This row was *"the cert
+/// arriving second seeds"*: a publish held with no handle cert, then the
+/// cert's arrival seeded it. Now the cert's arrival seeds nothing, and the
+/// handle's signature over the publish does.
+#[tokio::test]
+async fn item54_a_handle_cert_seeds_nothing_and_the_handle_s_signature_does() {
+    let mut h = Harness::new();
+    for (n, seed) in [("k1", 10), ("k2", 11), ("ctrl_old", 20)] {
+        h.add_peer(n, seed);
+    }
+    let q = h.add_quorum(&["k1", "k2"], 2);
+    h.identity_hashes.insert("quorum".into(), q);
+    h.keypairs
+        .insert("quorum".into(), Keypair::from_seed([99u8; 32]));
+    let handle = h.peer("ctrl_old");
+    let handler = h.handler();
+    let p = h.add_publish(q, &["k1", "k2"], 2, handle, None, &["k1", "k2"]);
+    process(&h, &handler, p).await;
+    assert_eq!(h.cached(&handle), None, "the handle has not signed");
+    let cert = h.add_identity_cert(
+        "quorum",
+        "ctrl_old",
+        "controller",
+        "public",
+        &["k1", "k2"],
+        None,
+    );
+    assert_eq!(process(&h, &handler, cert).await.0, STATUS_OK);
+    assert_eq!(
+        h.cached(&handle),
+        None,
+        "Q's cert of the handle is Q's claim, not h's"
+    );
+    h.sign_with(&p, &["ctrl_old"]);
+    process(&h, &handler, p).await;
+    assert_eq!(h.cached(&handle), Some(p), "the handle's signature seeds");
+}
+
+/// ⛔ **A cached anchor is not overwritten by agreement** (DRAFT 14 §4). P is
+/// cached; U → [ctrl_new]; a first publish P2 naming the new set and signed by
+/// it verifies, and is the sole head, and does not supersede P → the cache
+/// still holds P. **Control:** a successor of P whose link verifies (signed
+/// by P's keys and the new set) → it replaces P.
+#[tokio::test]
+async fn item46_a_cached_anchor_moves_only_along_its_chain() {
+    let run = |link: bool| async move {
+        let (mut h, q, _, cert, handle) = item46_fixture();
+        let handler = h.handler();
+        let p = h.add_publish(
+            q,
+            &["k1", "k2", "k3"],
+            2,
+            handle,
+            None,
+            &["k1", "k2", "ctrl_old"],
+        );
+        process(&h, &handler, p).await;
+        assert_eq!(h.cached(&handle), Some(p));
+        h.add_update(q, &["ctrl_new"], &["k1", "k2"]);
+        let _ = cert;
+        let next = if link {
+            h.add_publish(
+                q,
+                &["ctrl_new"],
+                1,
+                handle,
+                Some(p),
+                &["k1", "k2", "ctrl_new"],
+            )
+        } else {
+            h.add_publish(q, &["ctrl_new"], 1, handle, None, &["ctrl_new"])
+        };
+        process(&h, &handler, next).await;
+        (h.cached(&handle), p, next)
+    };
+    let (cached, p, _) = run(false).await;
+    assert_eq!(
+        cached,
+        Some(p),
+        "agreement with the current set replaces nothing"
+    );
+    let (cached, _, next) = run(true).await;
+    assert_eq!(
+        cached,
+        Some(next),
+        "control: a linked successor replaces it"
+    );
+}
+
+// ===========================================================================
+// Companion DRAFT 14 item 45 — a derived path is checked in the frame of the
+// namespace it lands in
+// ===========================================================================
+
+/// ⛔ **The frame of a composed write** (DRAFT 14 §4). `create_quorum` by a
+/// caller whose grant names `system/identity` `create_quorum` over
+/// `system/quorum/*` and no `system/quorum` `create` → `403
+/// capability_denied`, and no quorum is bound. **Control:** with
+/// `system/quorum` `create` over the same path → `200`. Until DRAFT 14 the
+/// IDENTITY grant alone created the quorum.
+#[tokio::test]
+async fn item45_create_quorum_is_checked_as_quorum_create() {
+    let run = |with_quorum_create: bool| async move {
+        let mut h = Harness::new();
+        h.add_peer("k1", 10);
+        let handler = h.handler();
+        let q = QuorumData {
+            signers: vec![h.peer("k1")],
+            threshold: 1,
+            signer_resolution: None,
+            name: None,
+            metadata: None,
+        };
+        let path = h.qualify(&path_quorum(&q.to_entity().unwrap().content_hash));
+        let params = to_ecf(&Value::Map(vec![
+            (
+                text("signers"),
+                Value::Array(vec![Value::Bytes(h.peer("k1").to_bytes().to_vec())]),
+            ),
+            (text("threshold"), entity_ecf::integer(1)),
+        ]));
+        let quorums = format!("/{}/system/quorum/*", h.local_peer_id);
+        let mut grants = vec![grant(&["system/identity"], &["create_quorum"], &[&quorums])];
+        if with_quorum_create {
+            grants.push(grant(&["system/quorum"], &["create"], &[&quorums]));
+        }
+        let ctx = build_ctx_with_grants(&h, &handler, "create_quorum", Some(&path), params, grants);
+        let r = handler.handle(&ctx).await.unwrap();
+        let v: Value = ciborium::from_reader(r.result.data.as_slice()).unwrap();
+        let code = v.as_map().and_then(|m| {
+            m.iter()
+                .find(|(k, _)| k.as_text() == Some("code"))
+                .and_then(|(_, c)| c.as_text().map(str::to_string))
+        });
+        (r.status, code, h.location_index.get(&path).is_some())
+    };
+    assert_eq!(
+        run(false).await,
+        (403, Some("capability_denied".to_string()), false),
+        "an IDENTITY grant is not a grant of quorum creation"
+    );
+    assert_eq!(
+        run(true).await,
+        (200, None, true),
+        "control: system/quorum create"
+    );
+}
+
+/// ⛔ **A derived tier path is the caller's access** (DRAFT 14 §4). A
+/// `create_attestation` with no resource, by a caller whose grant does not
+/// cover the tier path it derives → `403`, nothing bound. **Control:** a
+/// grant covering it → `200`.
+#[tokio::test]
+async fn item45_create_attestation_checks_the_derived_tier_path() {
+    let run = |tier: &'static str| async move {
+        let mut h = Harness::new();
+        h.add_peer("ctrl", 20);
+        h.add_peer("agent", 30);
+        let handler = h.handler();
+        let params = to_ecf(&Value::Map(vec![
+            (
+                text("attested"),
+                Value::Bytes(h.peer("agent").to_bytes().to_vec()),
+            ),
+            (
+                text("attesting"),
+                Value::Bytes(h.peer("ctrl").to_bytes().to_vec()),
+            ),
+            (
+                text("properties"),
+                Value::Map(vec![
+                    (text("function"), text("agent")),
+                    (text("kind"), text(KIND_IDENTITY_CERT)),
+                    (text("mode"), text("internal")),
+                ]),
+            ),
+        ]));
+        let scope = format!("/{}/system/identity/{tier}/*", h.local_peer_id);
+        let grants = vec![grant(
+            &["system/identity"],
+            &["create_attestation"],
+            &[&scope],
+        )];
+        let ctx = build_ctx_with_grants(&h, &handler, "create_attestation", None, params, grants);
+        let r = handler.handle(&ctx).await.unwrap();
+        (status_code(&r), h.attestation_index.len())
+    };
+    assert_eq!(
+        run("public").await,
+        ((403, "capability_denied".into()), 0),
+        "the internal tier is not covered"
+    );
+    // The control passes the path check and binds; the cert has no chain to a
+    // quorum, so phase 1 then answers `400 attestation_not_verified` and the
+    // binding STAYS (companion DRAFT 15 item 52, landed §6.3 phase 2a).
+    assert_eq!(
+        run("internal").await,
+        ((400, "attestation_not_verified".into()), 1),
+        "control: the derived tier is covered"
+    );
+}
+
+// ===========================================================================
+// Companion DRAFT 15 (items 49–55) and DRAFT 16 (items 56–60): a lifecycle
+// event answers to the READER'S OWN ANCHOR, never to a chain's root.
+// ===========================================================================
+
+use crate::kinds::{KIND_IDENTITY_RETIREMENT, KIND_IDENTITY_ROTATION_HANDOFF};
+
+impl Harness {
+    /// Bind `att` at its public tier path, index it, and sign it.
+    fn bind_signed(&mut self, att: AttestationData, sign_with: &[&str]) -> Hash {
+        let hash = self.bind_attestation(att);
+        self.sign_with(&hash, sign_with);
+        hash
+    }
+
+    /// The peer→controller cap for `grantee` is bound and carries no
+    /// revocation marker.
+    fn cap_live_for(&self, grantee: Hash) -> bool {
+        let path = self.qualify(&format!(
+            "system/capability/grants/identity/peer-to-controller/{}",
+            entity_attestation::hex_segment(&grantee)
+        ));
+        self.location_index.get(&path).is_some_and(|cap| {
+            self.location_index
+                .get(&entity_hash::revocation_marker_path(
+                    &self.local_peer_id,
+                    &cap,
+                ))
+                .is_none()
+        })
+    }
+}
+
+/// A handoff, recovery or retirement of `target` by `attesting`. `n` is a
+/// free field, ground to order the event's hash against another's.
+fn lifecycle_event(
+    kind: &str,
+    attesting: Hash,
+    attested: Hash,
+    target: Hash,
+    old_handle: Option<Hash>,
+    n: u32,
+) -> AttestationData {
+    let mut properties = vec![
+        (text("kind"), text(kind)),
+        (
+            text("target_cert"),
+            Value::Bytes(target.to_bytes().to_vec()),
+        ),
+    ];
+    if let Some(o) = old_handle {
+        properties.push((text("old_handle"), Value::Bytes(o.to_bytes().to_vec())));
+    }
+    if n > 0 {
+        properties.push((text("n"), entity_ecf::integer(n as i64)));
+    }
+    properties.sort_by(|a, b| a.0.as_text().unwrap_or("").cmp(b.0.as_text().unwrap_or("")));
+    AttestationData {
+        attesting,
+        attested,
+        properties,
+        supersedes: None,
+        not_before: None,
+        expires_at: None,
+    }
+}
+
+/// The first `make(n)` whose content hash `keep` accepts — content hashes are
+/// grindable by any free field, which is the attack items 56 and 57 close.
+fn grind(make: impl Fn(u32) -> AttestationData, keep: impl Fn(Hash) -> bool) -> AttestationData {
+    (1..10_000)
+        .map(&make)
+        .find(|a| keep(a.to_entity().unwrap().content_hash))
+        .expect("a hash in range within 10k tries")
+}
+
+/// `configure` trusting `q`; the grantees of the caps it issued.
+async fn configure_grantees(h: &Harness, handler: &IdentityHandler, q: Hash) -> Vec<Hash> {
+    let pc_path = h.qualify(crate::paths::PATH_PEER_CONFIG);
+    let params = to_ecf(&Value::Map(vec![
+        (text("bindings"), Value::Array(vec![])),
+        (text("controller_grants"), Value::Array(vec![])),
+        (text("trusts_quorum"), Value::Bytes(q.to_bytes().to_vec())),
+    ]));
+    let r = handler
+        .handle(&build_ctx_as_caller(
+            h,
+            handler,
+            "configure",
+            Some(&pc_path),
+            params,
+        ))
+        .await
+        .expect("handle ok");
+    assert_eq!(status_code(&r), (STATUS_OK, String::new()), "configure");
+    let v: Value = ciborium::from_reader(r.result.data.as_slice()).unwrap();
+    v.as_map()
+        .and_then(|m| {
+            m.iter()
+                .find(|(k, _)| k.as_text() == Some("local_peer_to_controller_caps"))
+        })
+        .and_then(|(_, v)| v.as_array().cloned())
+        .expect("caps field")
+        .iter()
+        .map(|c| {
+            let cap = Hash::from_bytes(c.as_bytes().unwrap()).unwrap();
+            entity_capability::CapabilityToken::from_entity(&h.content_store.get(&cap).unwrap())
+                .unwrap()
+                .grantee
+        })
+        .collect()
+}
+
+/// Q = [k1, k2], K = 2, certified `ctrl` as its controller (public). Q′ =
+/// [z], K = 1, is another identity's quorum — a well-formed one, so a
+/// refusal of Q′ comes from the anchor and never from K-of-N.
+fn d15_fixture() -> (Harness, Hash, Hash, Hash) {
+    let mut h = Harness::new();
+    for (n, seed) in [
+        ("k1", 10),
+        ("k2", 11),
+        ("ctrl", 20),
+        ("ctrl_new", 21),
+        ("agent", 30),
+        ("z", 40),
+    ] {
+        h.add_peer(n, seed);
+    }
+    let q = h.add_quorum(&["k1", "k2"], 2);
+    let q2 = h.add_quorum(&["z"], 1);
+    h.identity_hashes.insert("quorum".into(), q);
+    h.keypairs
+        .insert("quorum".into(), Keypair::from_seed([99u8; 32]));
+    let cert = h.add_identity_cert(
+        "quorum",
+        "ctrl",
+        "controller",
+        "public",
+        &["k1", "k2"],
+        None,
+    );
+    (h, q, q2, cert)
+}
+
+/// ⛔ **Item 55 — go's wire row `identity_d15_a_retirement_by_another_quorum_
+/// revokes_no_cap`, in-process.** The agent trusts Q; Q′'s retirement of Q's
+/// controller cert verifies over Q′'s OWN set (asserted) → `400
+/// attestation_not_verified`, and the cap stays live. Live at rust until
+/// this build: `process_attestation`'s retirement arm revoked the cap for
+/// whatever target a verifying retirement named. **Control:** Q's
+/// retirement → `200`, the cap revoked — and the next `configure` mints
+/// nothing for the retired controller (§5.1; go `-11-04-c` §4's second
+/// defect, which this tree had too).
+#[tokio::test]
+async fn item55_a_retirement_by_another_quorum_revokes_no_cap() {
+    let (mut h, q, q2, cert) = d15_fixture();
+    let ctrl = h.peer("ctrl");
+    let handler = h.handler();
+    assert_eq!(configure_grantees(&h, &handler, q).await, vec![ctrl]);
+    assert!(h.cap_live_for(ctrl));
+
+    let foreign = h.bind_signed(
+        lifecycle_event(KIND_IDENTITY_RETIREMENT, q2, ctrl, cert, None, 0),
+        &["z"],
+    );
+    let fa = h.attestation_index.get(&foreign).unwrap();
+    assert!(
+        identity_verify_cert(&foreign, &fa, &h.ictx()).is_ok(),
+        "fixture: Q′'s retirement verifies over Q′'s own set"
+    );
+    assert_eq!(
+        process(&h, &handler, foreign).await,
+        (400, Some("attestation_not_verified".to_string())),
+        "Q′ is not this reader's anchor"
+    );
+    assert!(h.cap_live_for(ctrl), "the victim's cap is untouched");
+    assert!(
+        h.location_index
+            .get(&h.qualify(&path_quorum_event(&q2, &foreign)))
+            .or_else(|| h
+                .location_index
+                .get(&h.qualify(&path_public_cert(&foreign))))
+            == Some(foreign),
+        "and the refused event stays bound: item 59 holds on the lifecycle arm too"
+    );
+
+    let own = h.bind_signed(
+        lifecycle_event(KIND_IDENTITY_RETIREMENT, q, ctrl, cert, None, 0),
+        &["k1", "k2"],
+    );
+    assert_eq!(
+        process(&h, &handler, own).await.0,
+        STATUS_OK,
+        "control: Q's retirement"
+    );
+    assert!(
+        !h.cap_live_for(ctrl),
+        "control: the retired controller's cap is revoked"
+    );
+    assert_eq!(
+        configure_grantees(&h, &handler, q).await,
+        Vec::<Hash>::new(),
+        "a retired controller is not enumerated live (§5.1)"
+    );
+}
+
+/// ⛔ **Item 57: an applied recovery ends its target as a holder of its
+/// function** — go's wire row `identity_d16_a_recovered_target_holds_nothing`,
+/// in-process, plus its resolver and chain halves. Configure trusting Q → one
+/// cap, to C. Q's recovery of C onto C′, processed → `200`. Re-configure →
+/// one cap, to C′; the controller walk answers the recovery; an agent cert the
+/// compromised key issues afterwards no longer verifies. ⚠ **Fixture trap**
+/// (go `-11-04-e` §3): the recovery is ground to sort ABOVE its target, or the
+/// lowest-hash pick answers the new key whether or not the target ended.
+#[tokio::test]
+async fn item57_a_recovered_target_holds_nothing() {
+    let (mut h, q, _, cert) = d15_fixture();
+    let (ctrl, ctrl_new) = (h.peer("ctrl"), h.peer("ctrl_new"));
+    let handler = h.handler();
+    assert_eq!(configure_grantees(&h, &handler, q).await, vec![ctrl]);
+    let before = h.add_identity_cert("ctrl", "agent", "agent", "internal", &["ctrl"], None);
+    let before_data = h.attestation_index.get(&before).unwrap();
+    assert!(
+        identity_verify_cert(&before, &before_data, &h.ictx()).is_ok(),
+        "control: C's agent cert verifies before the recovery"
+    );
+
+    let recovery = grind(
+        |n| {
+            lifecycle_event(
+                KIND_IDENTITY_ROTATION_RECOVERY,
+                q,
+                ctrl_new,
+                cert,
+                Some(ctrl),
+                n,
+            )
+        },
+        |hash| hash > cert,
+    );
+    let rec = h.bind_signed(recovery, &["k1", "k2", "ctrl_new"]);
+    assert!(rec > cert, "fixture: the recovery sorts above its target");
+    assert_eq!(process(&h, &handler, rec).await.0, STATUS_OK);
+
+    assert_eq!(
+        configure_grantees(&h, &handler, q).await,
+        vec![ctrl_new],
+        "one cap, to the recovered key"
+    );
+    assert_eq!(
+        crate::validation::walk_cert_chain_to_current_controller(&q, &h.ictx()).map(|(h, _)| h),
+        Some(rec),
+        "the identity-resolved controller is the recovery, never its target"
+    );
+    let after = h.add_identity_cert("ctrl", "agent", "agent", "public", &["ctrl"], None);
+    let after_data = h.attestation_index.get(&after).unwrap();
+    assert!(
+        identity_verify_cert(&after, &after_data, &h.ictx()).is_err(),
+        "the compromised key's agent certs lose their chain with it"
+    );
+}
+
+/// ⛔ **Item 56: a quorum's revocation answers to the reader's anchor, never
+/// to a chain's root.** The agent trusts Q; C (Q's controller) certified
+/// agent A. Q′ certifies C as ITS controller with a cert ground to sort
+/// BELOW Q's (asserted — keystone's F202 trap), so the existential walk from
+/// A ends at Q′ first; Q′ revokes A → A still verifies. **Control:** Q's
+/// revocation of A → `authority_revoked`.
+#[test]
+fn item56_a_revocation_is_judged_by_the_readers_anchor() {
+    item56_at(false);
+}
+
+/// Item 56 at a CONTACT: no `trusts_quorum`; the anchor is the entry the
+/// target names (A is an agent cert, so its `attesting` — C's handle), which
+/// caches Q's publish (go's `ARevocationIsJudgedByTheReadersAnchor` runs both).
+#[test]
+fn item56_at_a_contact_the_entry_the_target_names_decides() {
+    item56_at(true);
+}
+
+fn item56_at(contact: bool) {
+    let (mut h, q, q2, cert) = d15_fixture();
+    let ctrl = h.peer("ctrl");
+    if contact {
+        let p = h.add_publish(q, &["k1", "k2"], 2, ctrl, None, &["k1", "k2", "ctrl"]);
+        h.location_index.set(
+            &h.qualify(&crate::paths::path_contact_quorum_publish(&ctrl)),
+            p,
+        );
+        assert_eq!(
+            crate::lifecycle::agent_anchor(&h.ictx()),
+            None,
+            "fixture: a contact"
+        );
+    } else {
+        h.trust_quorum(q);
+    }
+    let a = h.add_identity_cert("ctrl", "agent", "agent", "internal", &["ctrl"], None);
+    let a_data = h.attestation_index.get(&a).unwrap();
+    let rival = grind(
+        |n| {
+            let mut c = AttestationData {
+                attesting: q2,
+                attested: ctrl,
+                properties: vec![
+                    (text("function"), text("controller")),
+                    (text("kind"), text(KIND_IDENTITY_CERT)),
+                    (text("mode"), text("public")),
+                    (text("n"), entity_ecf::integer(n as i64)),
+                ],
+                supersedes: None,
+                not_before: None,
+                expires_at: None,
+            };
+            c.properties
+                .sort_by(|a, b| a.0.as_text().unwrap_or("").cmp(b.0.as_text().unwrap_or("")));
+            c
+        },
+        |hash| hash < cert,
+    );
+    let rival = h.bind_signed(rival, &["z"]);
+    assert!(rival < cert, "fixture: Q′'s cert of C sorts first");
+
+    let revocation = |by: Hash| AttestationData {
+        attesting: by,
+        attested: a,
+        properties: vec![(text("kind"), text(entity_attestation::KIND_REVOCATION))],
+        supersedes: None,
+        not_before: None,
+        expires_at: None,
+    };
+    h.bind_signed(revocation(q2), &["z"]);
+    assert!(
+        identity_verify_cert(&a, &a_data, &h.ictx()).is_ok(),
+        "Q′ is not this reader's anchor for A's identity, however its chain sorts"
+    );
+    h.bind_signed(revocation(q), &["k1", "k2"]);
+    assert!(
+        matches!(
+            identity_verify_cert(&a, &a_data, &h.ictx()),
+            Err(crate::VerifyCertError::AuthorityRevoked)
+        ),
+        "control: Q's revocation of A counts"
+    );
+}
+
+/// ⛔ **Item 58: the reader's own quorum alone decides for the handles it
+/// certified.** The agent trusts Q, and Q certified C. A thief holding C's key
+/// signs Q′'s publish naming C, so the agent seeds an entry naming Q′
+/// (asserted — item 54's stated cost). Q′'s recovery of C → refused; Q's →
+/// `200`. Consulting the entry first inverted both.
+#[tokio::test]
+async fn item58_the_readers_own_quorum_decides_over_a_contacts_entry() {
+    let (mut h, q, q2, cert) = d15_fixture();
+    let (ctrl, ctrl_new) = (h.peer("ctrl"), h.peer("ctrl_new"));
+    h.trust_quorum(q);
+    let handler = h.handler();
+    let thief = h.add_publish(q2, &["z"], 1, ctrl, None, &["z", "ctrl"]);
+    process(&h, &handler, thief).await;
+    assert_eq!(
+        h.cached(&ctrl),
+        Some(thief),
+        "fixture: the stolen key seeded Q′"
+    );
+
+    let by_q2 = h.bind_signed(
+        lifecycle_event(
+            KIND_IDENTITY_ROTATION_RECOVERY,
+            q2,
+            ctrl_new,
+            cert,
+            Some(ctrl),
+            0,
+        ),
+        &["z"],
+    );
+    assert_eq!(
+        process(&h, &handler, by_q2).await,
+        (400, Some("attestation_not_verified".to_string())),
+        "the entry does not outrank the reader's own quorum"
+    );
+    let by_q = h.bind_signed(
+        lifecycle_event(
+            KIND_IDENTITY_ROTATION_RECOVERY,
+            q,
+            ctrl_new,
+            cert,
+            Some(ctrl),
+            0,
+        ),
+        &["k1", "k2"],
+    );
+    assert_eq!(
+        process(&h, &handler, by_q).await.0,
+        STATUS_OK,
+        "Q's recovery applies"
+    );
+}
+
+/// ⛔ **Items 50 and 59: a dead entry refuses what TAKES and applies what
+/// removes.** A contact (no `trusts_quorum`) caches Q's publish for C, signed
+/// by C; Q revokes the publish (K of its own snapshot) → the entry is dead.
+/// Q's recovery of C → refused; Q′'s retirement → refused; Q's retirement →
+/// `200`.
+#[tokio::test]
+async fn item59_a_dead_entry_applies_a_retirement_and_refuses_a_recovery() {
+    let (mut h, q, q2, cert) = d15_fixture();
+    let (ctrl, ctrl_new) = (h.peer("ctrl"), h.peer("ctrl_new"));
+    let handler = h.handler();
+    let p = h.add_publish(q, &["k1", "k2"], 2, ctrl, None, &["k1", "k2", "ctrl"]);
+    process(&h, &handler, p).await;
+    assert_eq!(h.cached(&ctrl), Some(p));
+    h.bind_signed(
+        AttestationData {
+            attesting: q,
+            attested: p,
+            properties: vec![(text("kind"), text(entity_attestation::KIND_REVOCATION))],
+            supersedes: None,
+            not_before: None,
+            expires_at: None,
+        },
+        &["k1", "k2"],
+    );
+    assert!(
+        crate::lifecycle::entry_dead(&p, &h.ictx()),
+        "fixture: the entry is dead"
+    );
+
+    let rec = h.bind_signed(
+        lifecycle_event(
+            KIND_IDENTITY_ROTATION_RECOVERY,
+            q,
+            ctrl_new,
+            cert,
+            Some(ctrl),
+            0,
+        ),
+        &["k1", "k2"],
+    );
+    assert_eq!(
+        process(&h, &handler, rec).await,
+        (400, Some("attestation_not_verified".to_string())),
+        "a dead entry refuses every recovery (item 50)"
+    );
+    let foreign = h.bind_signed(
+        lifecycle_event(KIND_IDENTITY_RETIREMENT, q2, ctrl, cert, None, 0),
+        &["z"],
+    );
+    assert_eq!(
+        process(&h, &handler, foreign).await,
+        (400, Some("attestation_not_verified".to_string())),
+        "a retirement at a dead entry still names the entry's quorum"
+    );
+    let own = h.bind_signed(
+        lifecycle_event(KIND_IDENTITY_RETIREMENT, q, ctrl, cert, None, 0),
+        &["k1", "k2"],
+    );
+    assert_eq!(
+        process(&h, &handler, own).await.0,
+        STATUS_OK,
+        "the entry's quorum's retirement applies at a dead entry (item 59)"
+    );
+}
+
+/// ⛔ **Item 60: handle-bearing is identifier, or controller bound under
+/// `public/cert/`**; a rotation inherits its target's.
+#[test]
+fn item60_handle_bearing_is_function_and_path() {
+    let (mut h, q, _, cert) = d15_fixture();
+    let ctrl_new = h.peer("ctrl_new");
+    let internal = h.add_identity_cert(
+        "quorum",
+        "ctrl_new",
+        "controller",
+        "internal",
+        &["k1", "k2"],
+        None,
+    );
+    let identifier = h.add_identity_cert(
+        "quorum",
+        "agent",
+        "identifier",
+        "internal",
+        &["k1", "k2"],
+        None,
+    );
+    let agent = h.add_identity_cert("ctrl", "agent", "agent", "public", &["ctrl"], None);
+    let rotation = h.bind_signed(
+        lifecycle_event(KIND_IDENTITY_ROTATION_RECOVERY, q, ctrl_new, cert, None, 0),
+        &["k1", "k2"],
+    );
+    let ictx = h.ictx();
+    let bearing = |x: Hash| {
+        crate::lifecycle::handle_bearing(&x, &h.attestation_index.get(&x).unwrap(), &ictx)
+    };
+    assert!(bearing(cert), "a controller under public/cert/");
+    assert!(
+        !bearing(internal),
+        "a controller under internal/cert/ is not"
+    );
+    assert!(bearing(identifier), "an identifier, wherever it is bound");
+    assert!(!bearing(agent), "an agent is not");
+    assert!(bearing(rotation), "a rotation of a public controller");
+}
+
+/// ⛔ **Item 54: the entry follows its handle only where the NEW handle
+/// signed.** A contact caches Q's publish for C. Q's recovery of C onto C′
+/// signed by Q alone → `200`, and C′ gets no entry. A recovery also signed by
+/// C′ → C′'s entry is C's publish, and C's entry is kept.
+#[tokio::test]
+async fn item54_the_entry_follows_its_handle_only_where_the_new_key_signed() {
+    let (mut h, q, _, cert) = d15_fixture();
+    let (ctrl, ctrl_new) = (h.peer("ctrl"), h.peer("ctrl_new"));
+    let handler = h.handler();
+    let p = h.add_publish(q, &["k1", "k2"], 2, ctrl, None, &["k1", "k2", "ctrl"]);
+    process(&h, &handler, p).await;
+    assert_eq!(h.cached(&ctrl), Some(p));
+
+    let unsigned = h.bind_signed(
+        lifecycle_event(
+            KIND_IDENTITY_ROTATION_RECOVERY,
+            q,
+            ctrl_new,
+            cert,
+            Some(ctrl),
+            1,
+        ),
+        &["k1", "k2"],
+    );
+    assert_eq!(process(&h, &handler, unsigned).await.0, STATUS_OK);
+    assert_eq!(h.cached(&ctrl_new), None, "C′ did not sign: nothing moves");
+    let signed = h.bind_signed(
+        lifecycle_event(
+            KIND_IDENTITY_ROTATION_RECOVERY,
+            q,
+            ctrl_new,
+            cert,
+            Some(ctrl),
+            2,
+        ),
+        &["k1", "k2", "ctrl_new"],
+    );
+    assert_eq!(process(&h, &handler, signed).await.0, STATUS_OK);
+    assert_eq!(h.cached(&ctrl_new), Some(p), "C′ signed: the entry follows");
+    assert_eq!(h.cached(&ctrl), Some(p), "and C's entry is kept (§5.1)");
+}
+
+/// ⛔ **Item 55's bindings.** A recovery whose `old_handle` is not its
+/// target's `attested` → refused. A handoff of a target the reader has seen
+/// recovered → refused; **control:** the same handoff before the recovery →
+/// `200`.
+#[tokio::test]
+async fn item55_a_lifecycle_event_binds_its_target() {
+    let run = |recovered: bool| async move {
+        let (mut h, q, _, cert) = d15_fixture();
+        let (ctrl, ctrl_new, z) = (h.peer("ctrl"), h.peer("ctrl_new"), h.peer("z"));
+        h.trust_quorum(q);
+        let handler = h.handler();
+        let wrong = h.bind_signed(
+            lifecycle_event(
+                KIND_IDENTITY_ROTATION_RECOVERY,
+                q,
+                ctrl_new,
+                cert,
+                Some(z),
+                0,
+            ),
+            &["k1", "k2"],
+        );
+        assert_eq!(
+            process(&h, &handler, wrong).await,
+            (400, Some("attestation_not_verified".to_string())),
+            "old_handle is not the target's attested"
+        );
+        if recovered {
+            let rec = h.bind_signed(
+                lifecycle_event(
+                    KIND_IDENTITY_ROTATION_RECOVERY,
+                    q,
+                    ctrl_new,
+                    cert,
+                    Some(ctrl),
+                    1,
+                ),
+                &["k1", "k2"],
+            );
+            assert_eq!(process(&h, &handler, rec).await.0, STATUS_OK);
+        }
+        // A SECOND, unrecovered cert of the same key keeps the handoff's
+        // chain alive, so item 57's walk exclusion cannot be what refuses
+        // it — only item 55's "a handoff of an ended target" can (without
+        // this cert the row stayed green with that rule deleted). ⚠ PUBLIC,
+        // made distinct by `not_before`: an INTERNAL cert of ctrl by this
+        // reader's anchor confines ctrl under §9.2 (repair set §7.1), and
+        // the control's public handoff signed by ctrl is then refused for
+        // that reason instead.
+        let mut second = h.attestation_index.get(&cert).unwrap();
+        second.not_before = Some(1);
+        let second = h.bind_attestation(second);
+        h.sign_with(&second, &["k1", "k2"]);
+        let handoff = h.bind_signed(
+            lifecycle_event(KIND_IDENTITY_ROTATION_HANDOFF, ctrl, z, cert, None, 0),
+            &["ctrl", "z"],
+        );
+        process(&h, &handler, handoff).await
+    };
+    assert_eq!(
+        run(false).await.0,
+        STATUS_OK,
+        "control: a handoff of a live target"
+    );
+    assert_eq!(
+        run(true).await,
+        (400, Some("attestation_not_verified".to_string())),
+        "a handoff by the key a recovery replaced would undo it"
+    );
+}
+
+/// ⛔ **Item 51: `publish_attestation` checks the path it LEAVES, and a move
+/// to the current mode is a no-op.** An agent cert bound internal; a caller
+/// granted only the public tier → `403`, both paths as they were. **Control:**
+/// granted both → moved. A move to the current tier → `200`, still bound. And
+/// `new_path` is checked before phase 1 answers: an absent attestation the
+/// caller could not reach → `403`, not `404`.
+#[tokio::test]
+async fn item51_a_move_checks_the_path_it_leaves() {
+    let (mut h, _, _, _) = d15_fixture();
+    let agent = h.add_identity_cert("ctrl", "agent", "agent", "internal", &["ctrl"], None);
+    let handler = h.handler();
+    let tier = |t: &str| format!("/{}/system/identity/{t}/*", h.local_peer_id);
+    let publish = |hash: Hash, mode: &str, tiers: &[&str]| {
+        let params = to_ecf(&Value::Map(vec![
+            (
+                text("attestation_hash"),
+                Value::Bytes(hash.to_bytes().to_vec()),
+            ),
+            (text("new_mode"), text(mode)),
+        ]));
+        let scopes: Vec<String> = tiers.iter().map(|t| tier(t)).collect();
+        let scopes: Vec<&str> = scopes.iter().map(String::as_str).collect();
+        let g = vec![grant(
+            &["system/identity"],
+            &["publish_attestation"],
+            &scopes,
+        )];
+        build_ctx_with_grants(&h, &handler, "publish_attestation", None, params, g)
+    };
+    let internal = h.qualify(&path_internal_cert(&agent));
+    let public = h.qualify(&path_public_cert(&agent));
+
+    let r = handler
+        .handle(&publish(agent, "public", &["public"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        status_code(&r),
+        (403, "capability_denied".into()),
+        "the old tier is not covered"
+    );
+    assert_eq!(
+        h.location_index.get(&internal),
+        Some(agent),
+        "nothing unbound"
+    );
+    assert_eq!(h.location_index.get(&public), None, "nothing bound");
+
+    let absent = Hash::compute("test", b"absent");
+    let r = handler
+        .handle(&publish(absent, "internal", &["public"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        status_code(&r),
+        (403, "capability_denied".into()),
+        "new_path before phase 1"
+    );
+
+    let r = handler
+        .handle(&publish(agent, "internal", &["internal"]))
+        .await
+        .unwrap();
+    assert_eq!(status_code(&r), (STATUS_OK, String::new()), "the same mode");
+    assert_eq!(
+        h.location_index.get(&internal),
+        Some(agent),
+        "is a no-op: still bound"
+    );
+
+    let r = handler
+        .handle(&publish(agent, "public", &["public", "internal"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        status_code(&r),
+        (STATUS_OK, String::new()),
+        "control: both tiers"
+    );
+    assert_eq!(h.location_index.get(&public), Some(agent));
+    assert_eq!(h.location_index.get(&internal), None);
+
+    // ⚠ **`old_path` is where the cert is bound NOW, not where its `mode`
+    // puts it** (go `-11-04-c` §4's third defect, which this tree had too):
+    // the cert's `mode` still says internal, so a move back read
+    // `old_path == new_path` and was a silent no-op while it sat at public.
+    let r = handler
+        .handle(&publish(agent, "internal", &["public", "internal"]))
+        .await
+        .unwrap();
+    assert_eq!(status_code(&r), (STATUS_OK, String::new()), "a move back");
+    assert_eq!(h.location_index.get(&internal), Some(agent), "moved back");
+    assert_eq!(h.location_index.get(&public), None, "and left public");
+}
+
+/// ⛔ **Item 52 at `revoke_attestation`: a revocation that does not verify
+/// revokes nothing.** The agent trusts Q and holds C's cap; a revoke of C's
+/// cert with no signatures carried → `400 attestation_not_verified`, and the
+/// cap is NOT cascaded. (The carried case is `pi13_…`.)
+#[tokio::test]
+async fn item52_an_unsigned_local_revoke_cascades_nothing() {
+    let (h, q, _, cert) = d15_fixture();
+    let ctrl = h.peer("ctrl");
+    let handler = h.handler();
+    configure_grantees(&h, &handler, q).await;
+    let params = to_ecf(&Value::Map(vec![(
+        text("target_hash"),
+        Value::Bytes(cert.to_bytes().to_vec()),
+    )]));
+    let r = handler
+        .handle(&build_ctx_as_caller(
+            &h,
+            &handler,
+            "revoke_attestation",
+            None,
+            params,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(status_code(&r), (400, "attestation_not_verified".into()));
+    assert!(h.cap_live_for(ctrl), "no cascade");
+}
+
+/// **Item 53: IDENTITY's table lists `404 quorum_not_found` for `configure`.**
+#[tokio::test]
+async fn item53_configure_naming_an_absent_quorum_is_404() {
+    let h = Harness::new();
+    let handler = h.handler();
+    let pc_path = h.qualify(crate::paths::PATH_PEER_CONFIG);
+    let params = to_ecf(&Value::Map(vec![
+        (text("bindings"), Value::Array(vec![])),
+        (text("controller_grants"), Value::Array(vec![])),
+        (
+            text("trusts_quorum"),
+            Value::Bytes(Hash::compute("test", b"no quorum").to_bytes().to_vec()),
+        ),
+    ]));
+    let r = handler
+        .handle(&build_ctx_as_caller(
+            &h,
+            &handler,
+            "configure",
+            Some(&pc_path),
+            params,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(status_code(&r), (404, "quorum_not_found".into()));
+}
+
+/// ⛔ **Item 59 (DRAFT 17, `SA-PY-112`): an invoked `process_attestation`
+/// unbinds nothing** — go's wire row `identity_d16_an_invoked_process_
+/// attestation_unbinds_nothing`, in-process. A local create of an agent cert
+/// nobody signed → `400 attestation_not_verified`, still bound (control, item
+/// 52); `process_attestation` over that path → the same `400`, and **still
+/// bound**. Both phase-1 arms unbound here, so any caller granted the op
+/// deleted a create kept for its signatures. **Control:** once the
+/// controller's signature is kept, the same path answers `200` — the write
+/// order item 52 leaves free, which only holds because the binding stayed.
+#[tokio::test]
+async fn item59_an_invoked_process_attestation_unbinds_nothing() {
+    let (mut h, _, _, _) = d15_fixture();
+    let handler = h.handler();
+    let (ctrl, agent) = (h.peer("ctrl"), h.peer("agent"));
+    let props = vec![
+        (text("function"), text("agent")),
+        (text("kind"), text(KIND_IDENTITY_CERT)),
+        (text("mode"), text("internal")),
+    ];
+    let params = to_ecf(&Value::Map(vec![
+        (text("attested"), Value::Bytes(agent.to_bytes().to_vec())),
+        (text("attesting"), Value::Bytes(ctrl.to_bytes().to_vec())),
+        (text("properties"), Value::Map(props.clone())),
+    ]));
+    let created = handler
+        .handle(&build_ctx_as_caller(
+            &h,
+            &handler,
+            "create_attestation",
+            None,
+            params,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        status_code(&created),
+        (400, "attestation_not_verified".into()),
+        "control: a local create of an unsigned cert (item 52)"
+    );
+    let hash = AttestationData {
+        attesting: ctrl,
+        attested: agent,
+        properties: props,
+        supersedes: None,
+        not_before: None,
+        expires_at: None,
+    }
+    .to_entity()
+    .unwrap()
+    .content_hash;
+    let path = h.qualify(&path_internal_cert(&hash));
+    assert_eq!(h.location_index.get(&path), Some(hash), "control: kept");
+
+    let r = h.process(&handler, &path).await;
+    assert_eq!(
+        status_code(&r),
+        (400, "attestation_not_verified".into()),
+        "an invoked process_attestation answers the verdict"
+    );
+    assert_eq!(
+        h.location_index.get(&path),
+        Some(hash),
+        "and unbinds nothing (item 59)"
+    );
+
+    h.sign_with(&hash, &["ctrl"]);
+    let r = h.process(&handler, &path).await;
+    assert_eq!(
+        status_code(&r),
+        (STATUS_OK, String::new()),
+        "control: once its signature is kept, the same path answers 200"
+    );
+}
+
+/// **Item 59's request**: the path alone works (every row above), and an
+/// unbound path with a bound attestation's hash in params → `404
+/// attestation_not_found` — params are not the request.
+#[tokio::test]
+async fn item59_process_attestation_reads_its_path_not_its_params() {
+    let (h, _, _, cert) = d15_fixture();
+    let handler = h.handler();
+    let params = to_ecf(&Value::Map(vec![(
+        text("attestation_hash"),
+        Value::Bytes(cert.to_bytes().to_vec()),
+    )]));
+    let unbound = h.qualify(&path_internal_cert(&Hash::compute("test", b"unbound")));
+    let r = handler
+        .handle(&build_ctx_as_caller(
+            &h,
+            &handler,
+            "process_attestation",
+            Some(&unbound),
+            params,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(status_code(&r), (404, "attestation_not_found".into()));
+}
+
+/// ⛔ **Only a controller of THIS agent's quorum gets this agent's cap** —
+/// item 55's door on the grant side, live at rust until this build. An agent
+/// configured to trust Q; Q′'s controller cert, verifying over Q′'s own set
+/// (asserted) → `process_attestation` minted this agent's peer→controller
+/// cap to Q′'s controller. §5's `resolve_controller_for_grants`: *"return the
+/// cert that terminates at"* `trusts_quorum`. **Control:** Q's own controller
+/// cert → the cap is minted.
+#[tokio::test]
+async fn a_foreign_quorums_controller_cert_mints_this_agent_no_cap() {
+    let (mut h, q, q2, _cert) = d15_fixture();
+    let handler = h.handler();
+    let _ = configure_grantees(&h, &handler, q).await;
+    h.identity_hashes.insert("quorum2".into(), q2);
+    h.keypairs
+        .insert("quorum2".into(), Keypair::from_seed([98u8; 32]));
+    let thief = h.peer("agent");
+    let foreign = h.add_identity_cert("quorum2", "agent", "controller", "public", &["z"], None);
+    let fa = h.attestation_index.get(&foreign).unwrap();
+    assert!(
+        identity_verify_cert(&foreign, &fa, &h.ictx()).is_ok(),
+        "fixture: Q′'s controller cert verifies over Q′'s own set"
+    );
+    let _ = h
+        .process(&handler, &h.qualify(&path_public_cert(&foreign)))
+        .await;
+    assert!(
+        !h.cap_live_for(thief),
+        "Q′'s controller is minted no cap at an agent of Q"
+    );
+
+    let ctrl_new = h.peer("ctrl_new");
+    let own = h.add_identity_cert(
+        "quorum",
+        "ctrl_new",
+        "controller",
+        "public",
+        &["k1", "k2"],
+        None,
+    );
+    let r = h
+        .process(&handler, &h.qualify(&path_public_cert(&own)))
+        .await;
+    assert_eq!(status_code(&r), (STATUS_OK, String::new()));
+    assert!(
+        h.cap_live_for(ctrl_new),
+        "control: Q's own controller is minted the cap"
+    );
+}
+
+/// ⛔ **Item 49 at the keeper: a synced recovery keeps K of the CACHED
+/// publish's set, not only the current one's** — go's wire row
+/// `identity_d17_two_peer_a_recovery_passes_both_anchors`, whose control was
+/// red here (go `-11-05-d` §2 shape 1). A contact caching Q's publish naming
+/// S = [k1, k2, k3]; Q updates to N = [n]; Q's recovery arrives by sync
+/// carrying n's, k1's and k2's signatures → `process_attestation` answers
+/// `200`. The keeper kept n's alone, so §9.4 found no K of S and refused
+/// every correct recovery after an update.
+#[tokio::test]
+async fn item49_a_synced_recovery_keeps_the_cached_publishs_set_too() {
+    let (mut h, q, _, cert, handle) = item46_fixture();
+    h.add_peer("n", 50);
+    let handler = h.handler();
+    let own = h.add_publish(
+        q,
+        &["k1", "k2", "k3"],
+        2,
+        handle,
+        None,
+        &["k1", "k2", "ctrl_old"],
+    );
+    assert_eq!(process(&h, &handler, own).await.0, STATUS_OK);
+    assert_eq!(h.cached(&handle), Some(own), "fixture: S is cached");
+    h.add_update(q, &["n"], &["k1", "k2"]);
+
+    let new_key = h.peer("ctrl_new");
+    let (rec, _) = h.add_rotation_recovery(q, new_key, cert, handle, &[]);
+    let path = h.qualify(&path_public_cert(&rec));
+    h.location_index.remove(&path);
+    let carried = carried_signatures(&h, &rec, &["n", "k1", "k2"]);
+    sync_dispatcher(&h).set_with_context_carrying(
+        &path,
+        rec,
+        Default::default(),
+        &carried,
+        &HashSet::from([rec]),
+    );
+    assert_eq!(
+        process(&h, &handler, rec).await,
+        (STATUS_OK, None),
+        "K of N and K of S were carried, and both were kept"
+    );
+}
+
+/// ⛔ **A recovery OF A HANDOFF binds at its cert's tier** (go `-11-05-d` §2
+/// shape 3; items 55 and 60 bind this shape). A handoff carries no `mode`,
+/// and the tier was read off it, so `create_attestation` of Q's recovery of
+/// a handoff of a public controller cert failed as an internal error. Now
+/// it binds under `public/cert/` — the cert's tier — whatever its verdict.
+#[tokio::test]
+async fn a_recovery_of_a_handoff_binds_at_the_certs_tier() {
+    let (mut h, q, _, cert, handle) = item46_fixture();
+    let handler = h.handler();
+    let new_key = h.peer("ctrl_new");
+    let handoff = h.bind_attestation(lifecycle_event(
+        KIND_IDENTITY_ROTATION_HANDOFF,
+        handle,
+        new_key,
+        cert,
+        None,
+        0,
+    ));
+    let rec = lifecycle_event(
+        KIND_IDENTITY_ROTATION_RECOVERY,
+        q,
+        handle,
+        handoff,
+        Some(new_key),
+        0,
+    );
+    let params = to_ecf(&Value::Map(vec![
+        (
+            text("attested"),
+            Value::Bytes(rec.attested.to_bytes().to_vec()),
+        ),
+        (
+            text("attesting"),
+            Value::Bytes(rec.attesting.to_bytes().to_vec()),
+        ),
+        (text("properties"), Value::Map(rec.properties.clone())),
+    ]));
+    let r = handler
+        .handle(&build_ctx_as_caller(
+            &h,
+            &handler,
+            "create_attestation",
+            None,
+            params,
+        ))
+        .await;
+    let r = r.expect("a recovery of a handoff is not an internal error");
+    assert_ne!(r.status, 500, "not an internal error");
+    let hash = rec.to_entity().unwrap().content_hash;
+    assert_eq!(
+        h.location_index.get(&h.qualify(&path_public_cert(&hash))),
+        Some(hash),
+        "bound at the cert's tier"
+    );
+}
+
+// ===========================================================================
+// IDENTITY §6.3 on the sync road — the arrival pass (`crate::arrival`)
+// ===========================================================================
+
+/// A dispatcher over the harness's index with the identity handler's arrival
+/// pass registered — the road a `tree:merge` takes (`merge_committed`).
+fn arrival_dispatcher(
+    h: &Harness,
+    handler: &Arc<IdentityHandler>,
+) -> Arc<entity_store::NotifyingLocationIndex> {
+    let li = Arc::new(entity_store::NotifyingLocationIndex::new(
+        h.location_index.clone(),
+        Arc::new(|_| {}),
+    ));
+    li.register_post_merge_hook(handler.clone());
+    li
+}
+
+/// ⛔ **Phase 2a on ARRIVAL: a synced statement that does not verify is
+/// unbound** (landed §6.3, *"applies to attestations arriving via cross-peer
+/// sync"*; DRAFT 17 item 59 confines it to this road). A merge binding an
+/// agent cert nobody signed and one its controller signed → the first is
+/// unbound, the second stays. Before the arrival pass a merge judged nothing:
+/// both stayed.
+#[tokio::test]
+async fn an_arrival_that_does_not_verify_is_unbound_and_one_that_does_stays() {
+    let (mut h, _, _, _) = d15_fixture();
+    let handler = Arc::new(h.handler());
+    let agent_cert = |h: &mut Harness, attested: Hash| {
+        let mut props = vec![
+            (text("function"), text("agent")),
+            (text("kind"), text(KIND_IDENTITY_CERT)),
+            (text("mode"), text("public")),
+        ];
+        props.sort_by(|a, b| a.0.as_text().unwrap_or("").cmp(b.0.as_text().unwrap_or("")));
+        let ctrl = h.peer("ctrl");
+        h.bind_attestation(AttestationData {
+            attesting: ctrl,
+            attested,
+            properties: props,
+            supersedes: None,
+            not_before: None,
+            expires_at: None,
+        })
+    };
+    let (a, z) = (h.peer("agent"), h.peer("z"));
+    let unsigned = agent_cert(&mut h, a);
+    let signed = agent_cert(&mut h, z);
+    h.sign_with(&signed, &["ctrl"]);
+    let (pu, ps) = (
+        h.qualify(&path_public_cert(&unsigned)),
+        h.qualify(&path_public_cert(&signed)),
+    );
+    arrival_dispatcher(&h, &handler)
+        .merge_committed(&[(pu.clone(), unsigned), (ps.clone(), signed)]);
+    assert_eq!(
+        h.location_index.get(&pu),
+        None,
+        "unverified on arrival: unbound"
+    );
+    assert_eq!(
+        h.location_index.get(&ps),
+        Some(signed),
+        "control: a verifying arrival stays bound"
+    );
+}
+
+/// ⛔ **Two statements reading ONE contacts entry: the merge's order decides
+/// no verdict** (repair set §7.2, R-3's second row; go R-G-05h-1, go's
+/// `identity_d17_two_peer_two_statements_reading_one_entry_in_both_orders`).
+/// The entry for k1 is Q′'s publish (k1 signed it). One merge carries R, Q's
+/// recovery of its cert for hk onto k1, signed by Q's set and by k1 — which,
+/// accepted, moves the entry for k1 to Q's publish (item 54) — and X, Q′'s
+/// recovery naming `old_handle = k1`. Judged once in bind order, X passed
+/// against Q′'s entry when it bound first and nothing judged it again after R
+/// moved the entry; R first, X was refused. → R bound, the entry Q's publish,
+/// and X refused and unbound, in BOTH orders.
+#[tokio::test]
+async fn two_statements_reading_one_entry_have_one_verdict_in_both_bind_orders() {
+    let run = |r_first: bool| {
+        let mut h = Harness::new();
+        for (n, seed) in [("a", 80), ("hk", 81), ("b", 82), ("k1", 83), ("to", 84)] {
+            h.add_peer(n, seed);
+        }
+        let q = h.add_quorum(&["a"], 1);
+        let q2 = h.add_quorum(&["b"], 1);
+        let (hk, k1, to) = (h.peer("hk"), h.peer("k1"), h.peer("to"));
+        let cert = h.controller_cert(q, hk);
+        h.sign_with(&cert, &["a"]);
+        let pub_q = h.add_quorum_publish_cache(q, &["a"], 1, hk, &["a", "hk"]);
+        let cert2 = h.controller_cert(q2, k1);
+        h.sign_with(&cert2, &["b"]);
+        let pub_q2 = h.add_quorum_publish_cache(q2, &["b"], 1, k1, &["b", "k1"]);
+        assert_eq!(h.cached(&k1), Some(pub_q2), "fixture: k1's entry is Q′'s");
+        let (r, _) = h.add_rotation_recovery(q, k1, cert, hk, &["a", "k1"]);
+        let (x, _) = h.add_rotation_recovery(q2, to, cert2, k1, &["b"]);
+        let at = |hash: &Hash| h.qualify(&path_public_cert(hash));
+        let (rw, xw) = ((at(&r), r), (at(&x), x));
+        let merge = if r_first {
+            vec![rw.clone(), xw.clone()]
+        } else {
+            vec![xw.clone(), rw.clone()]
+        };
+        let handler = Arc::new(h.handler());
+        arrival_dispatcher(&h, &handler).merge_committed(&merge);
+        (
+            h.location_index.get(&rw.0) == Some(r),
+            h.cached(&k1) == Some(pub_q),
+            h.location_index.get(&xw.0) == Some(x),
+        )
+    };
+    assert_eq!(
+        run(true),
+        (true, true, false),
+        "R first: (R bound, the entry for k1 Q's publish, X bound)"
+    );
+    assert_eq!(
+        run(false),
+        (true, true, false),
+        "X first — the same verdicts: X is judged again once R moves the entry it read"
+    );
+}
+
+/// ⛔ **Item 54 on arrival: a publish seeds when it ARRIVES, and the pass
+/// seeds before it judges** (DRAFT 17: *"evaluated when the publish
+/// arrives"*). One merge carrying Q's recovery of the handle, Q′'s recovery
+/// of it, Q′'s publish naming it, and Q's publish the handle signed — the
+/// recoveries listed FIRST, as a merge binds `system/identity/…` before
+/// `system/quorum/…`. → the entry is Q's publish; Q's recovery passes §9.4
+/// against it and stays; Q′'s is refused and unbound. Judged in bind order,
+/// both recoveries would have met no entry and both been unbound.
+#[tokio::test]
+async fn item54_on_arrival_a_publish_seeds_before_a_recovery_in_the_same_merge_is_judged() {
+    let (mut h, q, q2, cert, handle) = item46_fixture();
+    let handler = Arc::new(h.handler());
+    let new_key = h.peer("ctrl_new");
+    let (by_q, _) = h.add_rotation_recovery(q, new_key, cert, handle, &["k1", "k2"]);
+    let (by_q2, _) = h.add_rotation_recovery(q2, new_key, cert, handle, &["k1", "k2"]);
+    let foreign = h.add_publish(q2, &["k1", "k2"], 2, handle, None, &["k1", "k2"]);
+    let own = h.add_publish(
+        q,
+        &["k1", "k2", "k3"],
+        2,
+        handle,
+        None,
+        &["k1", "k2", "ctrl_old"],
+    );
+    let at = |hash: &Hash| h.qualify(&path_public_cert(hash));
+    let ev = |quorum: &Hash, hash: &Hash| h.qualify(&path_quorum_event(quorum, hash));
+    let merge = vec![
+        (at(&by_q), by_q),
+        (at(&by_q2), by_q2),
+        (ev(&q2, &foreign), foreign),
+        (ev(&q, &own), own),
+    ];
+    assert_eq!(
+        h.cached(&handle),
+        None,
+        "fixture: no entry before the merge"
+    );
+    arrival_dispatcher(&h, &handler).merge_committed(&merge);
+    assert_eq!(
+        h.cached(&handle),
+        Some(own),
+        "the publish the handle signed seeded on arrival; Q′'s did not"
+    );
+    assert_eq!(
+        h.location_index.get(&at(&by_q)),
+        Some(by_q),
+        "Q's recovery passed §9.4 against the entry seeded in the same pass"
+    );
+    assert_eq!(
+        h.location_index.get(&at(&by_q2)),
+        None,
+        "Q′'s recovery is refused on arrival, and unbound"
+    );
+}
+
+/// ⛔ **Items 55 and 58 on arrival: a synced retirement answers to this
+/// reader's own anchor.** An agent trusting Q; one merge carrying Q′'s
+/// retirement of Q's controller cert → refused, unbound, the cap live; then
+/// a merge carrying Q's → applied, the cap revoked.
+#[tokio::test]
+async fn item55_on_arrival_a_retirement_by_another_quorum_is_unbound_and_revokes_no_cap() {
+    let (mut h, q, q2, cert) = d15_fixture();
+    let ctrl = h.peer("ctrl");
+    let handler = Arc::new(h.handler());
+    assert_eq!(configure_grantees(&h, &handler, q).await, vec![ctrl]);
+    let li = arrival_dispatcher(&h, &handler);
+
+    let foreign = h.bind_signed(
+        lifecycle_event(KIND_IDENTITY_RETIREMENT, q2, ctrl, cert, None, 0),
+        &["z"],
+    );
+    let pf = h.qualify(&path_public_cert(&foreign));
+    li.merge_committed(&[(pf.clone(), foreign)]);
+    assert_eq!(h.location_index.get(&pf), None, "Q′'s retirement: unbound");
+    assert!(h.cap_live_for(ctrl), "and the cap is untouched");
+
+    let own = h.bind_signed(
+        lifecycle_event(KIND_IDENTITY_RETIREMENT, q, ctrl, cert, None, 0),
+        &["k1", "k2"],
+    );
+    let po = h.qualify(&path_public_cert(&own));
+    li.merge_committed(&[(po.clone(), own)]);
+    assert_eq!(
+        h.location_index.get(&po),
+        Some(own),
+        "control: applied, bound"
+    );
+    assert!(!h.cap_live_for(ctrl), "control: the cap is revoked");
+}
+
+// ===========================================================================
+// IDENTITY §9.2 as ruled — repair set §7.1 (`crate::confinement`)
+// ===========================================================================
+
+impl Harness {
+    /// A public agent cert `by` signed, bound and then merged: was it kept?
+    fn agent_cert_by_is_kept(&mut self, by: &str, to: &str) -> (bool, String) {
+        let cert = self.add_identity_cert(by, to, "agent", "public", &[by], None);
+        let path = self.qualify(&path_public_cert(&cert));
+        let handler = Arc::new(self.handler());
+        arrival_dispatcher(self, &handler).merge_committed(&[(path.clone(), cert)]);
+        (self.location_index.get(&path) == Some(cert), path)
+    }
+
+    /// A lifecycle event signed by `sign_with`, bound at `tier`, then merged:
+    /// was it kept?
+    fn lifecycle_is_kept(
+        &mut self,
+        att: AttestationData,
+        internal: bool,
+        sign_with: &[&str],
+    ) -> bool {
+        let e = att.to_entity().unwrap();
+        let hash = e.content_hash;
+        self.content_store.put(e).unwrap();
+        let bare = if internal {
+            path_internal_cert(&hash)
+        } else {
+            path_public_cert(&hash)
+        };
+        let path = self.qualify(&bare);
+        self.location_index.set(&path, hash);
+        self.attestation_index.insert(hash, att);
+        self.sign_with(&hash, sign_with);
+        let handler = Arc::new(self.handler());
+        arrival_dispatcher(self, &handler).merge_committed(&[(path.clone(), hash)]);
+        self.location_index.get(&path) == Some(hash)
+    }
+}
+
+/// ⛔ **§9.2 confines the controllers that are NOT the handle** (repair set
+/// §7.1; go R-G-05h-2, go's `identity_d17_two_peer_9_2_confines_the_
+/// controllers_that_are_not_the_handle`). At the identity's agent:
+///
+/// - **three-key** (the controller c IS the handle): c's public agent cert and
+///   a dual-signed handoff of c are kept — §9.2 built literally refused both;
+/// - **a foreign quorum's internal cert for c confines nothing** (the ruling's
+///   *whose certs count*: only those verifying to this reader's anchor);
+/// - **four-key** (c4 internal, i its identifier): a public agent cert signed
+///   by c4 is refused — on the arrival road (unbound) AND on the invoked road
+///   (`400 attestation_not_verified`); control, one signed by i is kept; and
+///   after Q4 retires c4's cert, c4's is refused still (an ended controller
+///   stays in the set).
+#[tokio::test]
+async fn s9_2_confines_the_controllers_that_are_not_the_handle() {
+    // Three-key.
+    let mut h = Harness::new();
+    for (n, seed) in [
+        ("a", 90),
+        ("c", 91),
+        ("k1", 92),
+        ("a2", 93),
+        ("x1", 94),
+        ("x2", 95),
+    ] {
+        h.add_peer(n, seed);
+    }
+    let q = h.add_quorum(&["a"], 1);
+    h.identity_hashes.insert("q".into(), q);
+    let cert = h.add_identity_cert("q", "c", "controller", "public", &["a"], None);
+    h.trust_quorum(q);
+    let q2 = h.add_quorum(&["a2"], 1);
+    h.identity_hashes.insert("q2".into(), q2);
+    h.add_identity_cert("q2", "c", "controller", "internal", &["a2"], None);
+    assert!(
+        h.agent_cert_by_is_kept("c", "x1").0,
+        "three-key: the handle's public agent cert is kept, a foreign quorum's internal cert for it notwithstanding"
+    );
+    let (c, k1) = (h.peer("c"), h.peer("k1"));
+    let ho = lifecycle_event(KIND_IDENTITY_ROTATION_HANDOFF, c, k1, cert, None, 0);
+    assert!(
+        h.lifecycle_is_kept(ho, false, &["c", "k1"]),
+        "three-key: a dual-signed handoff of the handle is kept"
+    );
+
+    // Four-key.
+    let mut h = Harness::new();
+    for (n, seed) in [
+        ("a4", 100),
+        ("c4", 101),
+        ("i", 102),
+        ("x1", 103),
+        ("x2", 104),
+        ("x3", 105),
+    ] {
+        h.add_peer(n, seed);
+    }
+    let q4 = h.add_quorum(&["a4"], 1);
+    h.identity_hashes.insert("q4".into(), q4);
+    let ctl = h.add_identity_cert("q4", "c4", "controller", "internal", &["a4"], None);
+    h.add_identity_cert("c4", "i", "identifier", "internal", &["c4"], None);
+    h.trust_quorum(q4);
+    let (kept, path) = h.agent_cert_by_is_kept("c4", "x1");
+    assert!(
+        !kept,
+        "four-key: a public agent cert signed by the internal controller is unbound on arrival"
+    );
+    let cert = h.add_identity_cert("c4", "x1", "agent", "public", &["c4"], None);
+    assert_eq!(path, h.qualify(&path_public_cert(&cert)));
+    let handler = h.handler();
+    assert_eq!(
+        process(&h, &handler, cert).await,
+        (400, Some("attestation_not_verified".to_string())),
+        "four-key, invoked road: the same refusal, and the pair"
+    );
+    assert!(
+        h.agent_cert_by_is_kept("i", "x2").0,
+        "four-key control: one signed by the identifier is kept, so the refusal above is §9.2's"
+    );
+    let ret = lifecycle_event(KIND_IDENTITY_RETIREMENT, q4, h.peer("c4"), ctl, None, 0);
+    assert!(
+        h.lifecycle_is_kept(ret, true, &["a4"]),
+        "fixture: Q4 retires c4's cert"
+    );
+    assert!(
+        !h.agent_cert_by_is_kept("c4", "x3").0,
+        "four-key: a RETIRED internal controller stays confined"
     );
 }

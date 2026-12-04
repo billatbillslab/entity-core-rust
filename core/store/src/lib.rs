@@ -3,7 +3,7 @@
 //! All entity storage flows through these traits — there is exactly
 //! one storage pathway, including bootstrap.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 
 use entity_entity::Entity;
@@ -140,17 +140,55 @@ pub type PreBindRelease = Box<dyn FnOnce() + Send>;
 /// the sync's merge today. A keeper keeps; it judges nothing and refuses
 /// nothing: a statement whose signatures were not carried still binds, and
 /// is unverifiable at its readers exactly as before.
+///
+/// ⛔ **A keeper selects from what is bound and from `binds`, never from what
+/// is only carried** (companion DRAFT 13 item 42: *binds, not carries*).
+/// `binds` is every hash the same write will bind, so one write's bind order
+/// changes nothing kept. Everything a merge carries is in the content store
+/// before anything binds, so content-store presence is *carried*, and a
+/// keeper that selected by it would let a caller choose whose signatures are
+/// kept by carrying a quorum or a predecessor it never binds.
 pub trait PreBindHook: Send + Sync {
     /// Diagnostic name.
     fn name(&self) -> &str;
 
-    /// Keep what `hash`, about to bind at `path`, relies on from `carried`.
+    /// Keep what `hash`, about to bind at `path`, relies on from `carried`,
+    /// selecting by bound state and by `binds` (the hashes this write binds).
     fn before_bind(
         &self,
         path: &str,
         hash: Hash,
         carried: &HashMap<Hash, Entity>,
+        binds: &HashSet<Hash>,
     ) -> Option<PreBindRelease>;
+}
+
+// ---------------------------------------------------------------------------
+// PostMergeHook — an arrival pass that runs AFTER a whole merge commits
+// ---------------------------------------------------------------------------
+
+/// ⛔ **An arrival is judged over the whole merge, never binding by binding**
+/// (`EXTENSION-IDENTITY` §6.3: *"`process_attestation` is the convergence
+/// point for any identity-context attestation entering the local tree …
+/// regardless of source (sync, …)"*; companion DRAFT 15 item 54, *"evaluated
+/// when the publish arrives"*). A [`SyncTreeHook`] fires per binding, and a
+/// merge binds in path order — `system/identity/…` before `system/quorum/…` —
+/// so a statement judged as it bound would be judged before the quorum it
+/// names, arriving in the same merge, was reachable: a fail-closed pass would
+/// unbind every cert synced together with its quorum.
+///
+/// Fires once per committed `system/tree:merge`, after its last binding, with
+/// every `(path, hash)` it bound (a dry run binds none and fires nothing) —
+/// and once per committed `system/tree:put` that binds, with its one binding
+/// (identity repair set §7.3: a `put` is an arrival too).
+/// The hook may read and write the tree; its writes are ordinary writes
+/// through the index, with their own cascades.
+pub trait PostMergeHook: Send + Sync {
+    /// Diagnostic name.
+    fn name(&self) -> &str;
+
+    /// Judge what the merge bound. `applied` is in the merge's bind order.
+    fn after_merge(&self, applied: &[(String, Hash)]);
 }
 
 // ---------------------------------------------------------------------------
@@ -350,6 +388,8 @@ pub struct NotifyingLocationIndex {
     context_field_registry: RwLock<Vec<ContextFieldRegistration>>,
     /// Keepers run before a carrying write commits (companion DRAFT 12 item 34).
     pre_bind_hooks: RwLock<Vec<Arc<dyn PreBindHook>>>,
+    /// Arrival passes run once a whole merge has committed ([`PostMergeHook`]).
+    post_merge_hooks: RwLock<Vec<Arc<dyn PostMergeHook>>>,
 }
 
 /// Formal registration of a context field contributed by an extension (F4).
@@ -379,6 +419,7 @@ impl NotifyingLocationIndex {
             chain_cascade_depths: Mutex::new(HashMap::new()),
             context_field_registry: RwLock::new(Vec::new()),
             pre_bind_hooks: RwLock::new(Vec::new()),
+            post_merge_hooks: RwLock::new(Vec::new()),
         }
     }
 
@@ -386,6 +427,12 @@ impl NotifyingLocationIndex {
     /// ([`PreBindHook`]). Keepers run in registration order.
     pub fn register_pre_bind_hook(&self, hook: Arc<dyn PreBindHook>) {
         self.pre_bind_hooks.write().unwrap().push(hook);
+    }
+
+    /// Register an arrival pass run after each committed merge
+    /// ([`PostMergeHook`]). Passes run in registration order.
+    pub fn register_post_merge_hook(&self, hook: Arc<dyn PostMergeHook>) {
+        self.post_merge_hooks.write().unwrap().push(hook);
     }
 
     /// Register a synchronous hook. Hooks fire in registration order.
@@ -852,12 +899,21 @@ impl LocationIndex for NotifyingLocationIndex {
         self.set_impl(path, hash, Some(ctx))
     }
 
+    fn merge_committed(&self, applied: &[(String, Hash)]) {
+        // Cloned so no lock is held while a pass writes through this index.
+        let hooks: Vec<Arc<dyn PostMergeHook>> = self.post_merge_hooks.read().unwrap().clone();
+        for hook in hooks {
+            hook.after_merge(applied);
+        }
+    }
+
     fn set_with_context_carrying(
         &self,
         path: &str,
         hash: Hash,
         ctx: ExecutionContext,
         carried: &HashMap<Hash, Entity>,
+        binds: &HashSet<Hash>,
     ) -> CascadeResult {
         // Retain, keep — then bind, then release. The hook list is cloned so
         // no lock is held while a keeper writes its signature pointers (a
@@ -868,7 +924,7 @@ impl LocationIndex for NotifyingLocationIndex {
             let hooks: Vec<Arc<dyn PreBindHook>> = self.pre_bind_hooks.read().unwrap().clone();
             hooks
                 .iter()
-                .filter_map(|h| h.before_bind(path, hash, carried))
+                .filter_map(|h| h.before_bind(path, hash, carried, binds))
                 .collect()
         };
         let result = self.set_impl(path, hash, Some(ctx));
@@ -1247,16 +1303,26 @@ pub trait LocationIndex: Send + Sync {
     /// DRAFT 12 item 34). ⚠ The default runs no keeper and binds as
     /// [`LocationIndex::set_with_context`]: a wrapper index that delegates
     /// `set_with_context` must delegate this too, or its carrying writes bind
-    /// without their keep.
+    /// without their keep. `binds` is every hash the same write binds — what a
+    /// keeper may select from besides bound state ([`PreBindHook`]).
     fn set_with_context_carrying(
         &self,
         path: &str,
         hash: Hash,
         ctx: EmitContext,
         _carried: &HashMap<Hash, Entity>,
+        _binds: &HashSet<Hash>,
     ) -> CascadeResult {
         self.set_with_context(path, hash, ctx)
     }
+
+    /// A `system/tree:merge` (or a binding `system/tree:put`) has committed
+    /// every binding in `applied`, in its bind order: run the [`PostMergeHook`]
+    /// arrival passes registered on the
+    /// dispatcher. ⚠ The default runs none: a wrapper index that delegates
+    /// [`LocationIndex::set_with_context_carrying`] must delegate this too, or
+    /// its merges arrive unjudged.
+    fn merge_committed(&self, _applied: &[(String, Hash)]) {}
 
     /// Remove a path with execution context for richer event notifications.
     /// Default implementation ignores context and delegates to `remove`.
@@ -1708,6 +1774,7 @@ mod tests {
                 path: &str,
                 hash: Hash,
                 carried: &HashMap<Hash, Entity>,
+                _binds: &HashSet<Hash>,
             ) -> Option<PreBindRelease> {
                 self.log.lock().unwrap().push(format!(
                     "before bound={} carried={}",
@@ -1733,13 +1800,25 @@ mod tests {
         let carried: HashMap<Hash, Entity> = [(e.content_hash, e)].into_iter().collect();
         let h = Hash::compute("t", &entity_ecf::to_ecf(&entity_ecf::text("stmt")));
         let path = format!("/{}/synced/a", TEST_PEER);
-        index.set_with_context_carrying(&path, h, ExecutionContext::default(), &carried);
+        index.set_with_context_carrying(
+            &path,
+            h,
+            ExecutionContext::default(),
+            &carried,
+            &HashSet::from([h]),
+        );
         assert_eq!(
             *log.lock().unwrap(),
             ["before bound=false carried=1", "release bound=true"]
         );
         let other = format!("/{}/synced/b", TEST_PEER);
-        index.set_with_context_carrying(&other, h, ExecutionContext::default(), &HashMap::new());
+        index.set_with_context_carrying(
+            &other,
+            h,
+            ExecutionContext::default(),
+            &HashMap::new(),
+            &HashSet::from([h]),
+        );
         assert_eq!(
             log.lock().unwrap().len(),
             2,

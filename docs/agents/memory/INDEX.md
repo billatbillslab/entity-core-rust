@@ -53,6 +53,10 @@ Moving it is not doing it.)*
 
 | you are seeing | start at |
 |---|---|
+| **a recovery, retirement or revocation VERIFIES and must still be refused** | `AUTHORIZATION-AND-CAPABILITY.md` → **a lifecycle event answers to the reader's own anchor** (companion DRAFTS 15/16). K-of-N proves who signed, never who may: any quorum certifies any key. `extensions/identity/src/lifecycle.rs`, one module; grep for a `target_cert` side effect with no `lifecycle_applies` above it |
+| **a statement synced by `tree:merge` is never judged** (stays bound unverified, seeds nothing, applies nothing) while every invoked row is green | `TESTING-AND-EVIDENCE.md` → **a rule every row reaches by INVOKING the op is not built on the sync road.** The arrival pass runs once per merge (`entity_store::PostMergeHook`), never per binding: a merge binds identity paths before quorum paths |
+| **a statement synced together with its quorum is unbound, or one merge's verdict flips with bind order** | `CONCURRENCY-AND-STATE.md` → **a sync keeper runs before the merge has bound what selects its set** (ratified: every predicate on the selection path sees `binds`); `TESTING-AND-EVIDENCE.md` → **a pass that judges each statement once, in bind order** (judge to a fixed point) |
+| **a cert from ANOTHER quorum earns this agent's cap** | `AUTHORIZATION-AND-CAPABILITY.md` → **an anchor rule fixed on the removal side leaves the grant side open.** Grep an `issue_*_cap` with no `agent_anchor` beside it |
 | "the suite is green and the wire is not" | `TESTING-AND-EVIDENCE.md`, then `CONFORMANCE-GATES.md` |
 | **a sibling's row is still FAIL after my fix, but its MESSAGE changed** | `TESTING-AND-EVIDENCE.md` → **the verdict carried no information and the message carried all of it.** S-26 was three nested defects, each reachable only once the one before it landed; both tips read FAIL and only the detail line moved. Read the detail of a row that was already red, never the pass/fail counts alone |
 | **my fix has a mutation-verified row and the defect is still live** | `TESTING-AND-EVIDENCE.md` → **a row asserting a RETURN VALUE cannot see a second consumer**, and a row calling the checked function **directly** cannot witness its call site. Grep the consumers; drive the real entry point |
@@ -87,6 +91,9 @@ Moving it is not doing it.)*
 | "I just rewrote a flow and want to know what I missed" | `CONFORMANCE-GATES.md` → a refusal path nobody re-read is invisible to everything but a code sweep |
 | "a sibling just built this surface and I am about to measure" | `CONFORMANCE-GATES.md` → read their defect list FIRST; it tells you which of your gaps are the dangerous shape |
 | "`cargo test` is hanging, not failing" | `TESTING-AND-EVIDENCE.md` → no per-test timeout exists; a hang names nothing and wedges the container |
+| an architect's per-seat table says "check" or "unchanged" for your seat | `SPEC-RULINGS-AND-ROUTING.md` → a per-seat "check" is a reading done without building; build the control row. And list every `[MUST]` sentence of an item you build — item 38's last sentence went unbuilt for a round |
+| resuming a round a previous session did not finish (crash, full disk, cut-off) | `SPEC-RULINGS-AND-ROUTING.md` → the watermark and the CHANGELOG entry are the writes that vanish silently; check both before anything else |
+| a sibling asks whether a worker-protocol change needs a `PROTOCOL_VERSION` bump | `BUILD-AND-RUST.md` → yes, for every new variant: the v10 paragraph above the constant is the ruling; `CONTRIBUTING.md` restated it wrong until 2026-11-05 |
 | "the packet says nothing I shipped moves" | `SPEC-RULINGS-AND-ROUTING.md` → a delta is against the *sibling's* tree; a withdrawal redirects the input somewhere |
 | **a sibling's harness prints NOT RUN for us, run after run** | `CONFORMANCE-GATES.md` → **a capability nobody serves has no failing row.** `ecs`-only was conformant and also unmeasured: go's `plain`/`tls13` passes skipped for weeks with all four `make` verbs green. A declined option is a standing claim in someone else's tree |
 | a responder's first frame arriving in the SECOND transport message | `WIRE-AND-ENCODING.md` → **one `poll_write` is one transport message.** `write_frame`'s two `write_all`s made every frame two messages, the first carrying only the 4-byte length. Legal, and visible to exactly one of the cohort's checks |
@@ -124,6 +131,10 @@ Moving it is not doing it.)*
 | a retry, reconnect or re-negotiation that works once and then never | `CONCURRENCY-AND-STATE.md` → residue is an input |
 | a 100×+ slowdown on put | `CONCURRENCY-AND-STATE.md` → hot paths |
 | `keep` answers `200` after the authority that retained its target is gone or replaced | `CONCURRENCY-AND-STATE.md` → a retention's lifetime is its authority's binding |
+| an operation's event replaced the entity it is about, or binds where the caller's resource points | `AUTHORIZATION-AND-CAPABILITY.md` → a handler that binds where the CALLER named |
+| every wire call to a handler is `403 capability_denied` and every in-process row is green | `AUTHORIZATION-AND-CAPABILITY.md` → row 1 owes a SERVE BOUND, and a fixture that supplies one cannot see it missing |
+| `keep` answers `404 target_not_held` for a link of a chain `register`/`configure` stored | `CONCURRENCY-AND-STATE.md` → persisting is not retaining |
+| a caller's carried-but-unbound entity decides whose synced signatures are kept | `CONCURRENCY-AND-STATE.md` → a sync keeper selects from what the write BINDS |
 | green `make test` + green `make clippy` over a defect | `BUILD-AND-RUST.md` → the cfg matrix and the package set |
 | `Finished … in 0.0Ns` with no `Compiling` line after a mutation | `BUILD-AND-RUST.md` → the mtime trap |
 | a `Send`/lifetime wall in the SDK accessors | `BUILD-AND-RUST.md` → `'static` futures |
@@ -150,6 +161,9 @@ Moving it is not doing it.)*
 | a gate reordered and the suite green in BOTH orders | `TESTING-AND-EVIDENCE.md` → to test an order the input must fail both gates |
 | one classifier, two codes, and nine green negative rows | `TESTING-AND-EVIDENCE.md` → a negative corpus can be biased toward the hidden branch |
 | a sibling reports a code "not found in any spec" and you emit it | `CONFORMANCE-GATES.md` → a literal grep misses the `CODE_*` constant hop, and English words return prose |
+| you respell a crate's own `CODE_*` constant and no vocabulary gate notices | `TESTING-AND-EVIDENCE.md` → instance table: a constant defined in several crates resolved by name, first match |
+| go's `validate-complete.sh` must run at go's tip without touching go's checkout, or the image came out `-dirty` mid-run | `CONFORMANCE-GATES.md` → *running go's full harness from an EXPORT* |
+| a seat asks you to "check yours" and a doc comment says the check runs | `TESTING-AND-EVIDENCE.md` → *a comment can say a MUST runs when nothing implements it*: open the function |
 | an error `code` at 401 / 409 / 429 / 503, or any status at 502 | `CONFORMANCE-GATES.md` → §3.3's Default-code force, and 502 is in no row |
 | a new authority added to a check, and every existing row still passes | `AUTHORIZATION-AND-CAPABILITY.md` → they all live in the cells where the two authorities agree |
 | "where does this ceiling / row-1 check belong?" | `AUTHORIZATION-AND-CAPABILITY.md` → a shared helper cannot decide the row; the three entitlement shapes that are not row 1 |

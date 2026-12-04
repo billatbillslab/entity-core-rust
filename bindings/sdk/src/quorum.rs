@@ -67,7 +67,8 @@ pub struct NewQuorum {
     pub signers: Vec<Hash>,
     /// Threshold K — number of signatures required. The handler
     /// rejects values outside `1 ≤ K ≤ |signers|` with
-    /// `400 invalid_threshold`.
+    /// `400 invalid_request`, the status's default code: QUORUM's code set
+    /// defines no more specific one (companion DRAFT 12 item 38).
     pub threshold: u64,
     /// Resolver mode identifier per §5.1. `None` defaults to
     /// `"concrete"`; `"identity-resolved"` is registered by the
@@ -654,8 +655,9 @@ mod tests {
         );
     }
 
-    /// Invalid threshold (K > N) rejects with 400. Documents
-    /// handler-side validation through the wrapper.
+    /// Invalid threshold (K > N) rejects with `400 invalid_request` — the
+    /// default code; `invalid_threshold` is defined in no code set (item 38).
+    /// Documents handler-side validation through the wrapper.
     #[tokio::test(flavor = "current_thread")]
     async fn create_threshold_above_signers_rejects_400() {
         let ctx = make_ctx();
@@ -671,8 +673,8 @@ mod tests {
         match result {
             Err(SdkError::BadRequest {
                 status: 400, code, ..
-            }) if code.as_deref() == Some("invalid_threshold") => {}
-            other => panic!("expected 400 invalid_threshold, got {:?}", other),
+            }) if code.as_deref() == Some("invalid_request") => {}
+            other => panic!("expected 400 invalid_request, got {:?}", other),
         }
     }
 

@@ -7351,7 +7351,7 @@ its store. Not a spec ambiguity; recorded so the difference is not rediscovered 
 ## `A-R33-1` — §6.3's initial publish must *"match `current_signer_set`"*, and under `identity-resolved` the set is controllers while a publish names members
 
 **Spec:** `EXTENSION-QUORUM` §6.3 (*"Validates `signers` and `threshold` match `current_signer_set(quorum_id)` for the initial publish"*); §3.3's pinning; companion DRAFT 11 item 29 (a `quorum-publish`'s `signers` are the set it puts in effect, *"members resolved as §4.2's historical rule says"*); DRAFT 12 item 38.
-**Status:** fork half built (2026-11-02); match half **not built**; ROUTED to arch in `ROUTING-2026-11-02-b-entity-core-go-entity-system-architecture-companion-draft-12-is-built-at-rust-a-final-revocation-was-final-only-in-the-walk-and-the-sync-keeper-is-in` §5.
+**Status:** ⭐ **RULED** by companion DRAFT 13 item 41 (arch `f2d3f9c`, packet `ROUTING-2026-11-03-a-entity-core-go-entity-core-keystone-companion-draft-13-a-publish-names-keys-a-keeper-does-not-depend-on-bind-order-and-a-core-retention-ends` §1): a publish names **keys** — `current_signer_set`'s resolved answer at publication — compared **as a set** with an equal threshold; mismatch `400 invalid_request`; the fork first. **Built 2026-11-03** (`QuorumHandler::handle_publish`; row `the_initial_publish_compares_sets`). Was: fork half built (2026-11-02), match half not built; ROUTED in `ROUTING-2026-11-02-b-entity-core-go-entity-system-architecture-companion-draft-12-is-built-at-rust-a-final-revocation-was-final-only-in-the-walk-and-the-sync-keeper-is-in` §5.
 
 **Passage.** §6.3 compares a publish's `signers` with `current_signer_set`. Item 29 reads a publish's `signers` as **members**, resolved when judged, and `current_signer_set` returns the **resolved** set (§5.2, item 39).
 
@@ -7364,7 +7364,7 @@ its store. Not a spec ambiguity; recorded so the difference is not rediscovered 
 ## `A-R33-2` — §9.4's trust anchor is a cached `quorum-publish`, which does not say how its signers resolve
 
 **Spec:** `EXTENSION-IDENTITY` §9.4 (*"validate the K-of-N signatures against the cached `quorum-publish` attestation … the contact's prior cached signer set is the trust anchor"*); `EXTENSION-QUORUM` §3.3 (a publish pins `signers` and `threshold`), §5 (`signer_resolution` is a field of the quorum ENTITY); companion DRAFT 12 item 39 (`verify_k_of_n_signatures` takes a resolved set).
-**Status:** found 2026-11-02; interim unchanged; to route.
+**Status:** ⭐ **RULED** by companion DRAFT 13 item 41 with A-R33-1: §9.4's anchor *"needs no resolution mode, because it holds keys"* — K-of-N over the cached publish's `signers` as written. Our §9.4 check already did exactly that, so it is now right by rule, not by `concrete` coincidence; what changed (2026-11-03) is that no QUORUM reader resolves a publish again (`EventSet::Keys`, `extensions/quorum/src/helpers.rs`; row `a_publish_is_not_resolved_again`), and the initial publish must name the resolved set. The accepted cost (arch): after a member's controller rotates, the snapshot names the old controller until the next publish. Was: found 2026-11-02, ROUTED in the same packet's §7.
 
 **Passage.** §9.4 checks a recovery against the cached publish's signer set. Item 39 says the K-of-N check takes a **resolved** set.
 
@@ -7373,3 +7373,96 @@ its store. Not a spec ambiguity; recorded so the difference is not rediscovered 
 **Interim choice.** Unchanged: `IdentityHandler`'s §9.4 check (`ops/process_attestation.rs`) passes the cached `signers` as they are. That is correct under `concrete` and counts nothing under `identity-resolved`, so it fails **closed** (the recovery is rejected).
 
 **Impact.** Compromise recovery of an identity-resolved identity cannot pass §9.4 at any contact. No row drives it.
+
+## `A-R34-1` — what `quorum:update` / `quorum:publish` name as their resource, when the event they bind is stored at a path the caller cannot know in advance
+
+**Spec:** `EXTENSION-QUORUM` §3.2 / §3.3 (*"Stored at: `system/quorum/{quorum_id_hex}/event/{hash_hex}`"*), §6 (*"Path-as-resource (MUST) … The operation's resource targets the tree binding location"*; no resource → `400 path_required`).
+**Status:** found 2026-11-03 by go's DRAFT 13 wire rows; **CLOSED 2026-11-04 by ruling** — companion DRAFT 14 item 44 adopts the reading (the resource names the quorum, the derived event path is §6.8 row 1) **and adds a comparison**: any other target is `400 invalid_request`. Built (`QuorumHandler::event_binding`); row `item44_update_and_publish_refuse_a_resource_naming_another_quorum`.
+
+**Passage.** The event's binding location is fixed by §3.2/§3.3, and it names the event's own hash. §6 says the resource *targets the tree binding location*.
+
+**Ambiguity.** Read literally, a caller must name `system/quorum/{q}/event/{hash}`, computing the hash of the attestation the handler will build. go's validator, go's handler and **our own SDK** (`bindings/sdk/src/quorum.rs`) name the quorum's path, `system/quorum/{q}`, and go binds at the event path regardless.
+
+**Interim choice.** A resource is still required (`path_required` and the arity codes as before). The event binds at its §3.2/§3.3 path whatever the resource names (`QuorumHandler::event_binding`). That derived path is checked as §6.8 row 1 for a caller (`403 capability_denied` when the caller's capability does not cover it), and QUORUM declares a serve bound (`max_scope`) so row 1 can admit anything. We bound at the resource until now, so a resource naming the quorum's path **replaced the quorum entity** with the event.
+
+**Impact.** A caller holding a capability over `system/quorum/{q}` exactly, and nothing under it, can no longer `update` or `publish` at rust. go's reading may differ on that (whether `att.Create`'s `TreeSet` checks the event path at all is not read here).
+
+## `A-R34-2` — a `tree:merge` with neither prefix: "relative paths as-is" in a peer-id namespace
+
+**Spec:** `EXTENSION-TREE` §5.2 (*"When neither [`source_prefix` nor `target_prefix`] is provided, bindings use relative paths as-is"*); core §3.2 (peer-relative paths are canonicalized to absolute).
+**Status:** found 2026-11-03 (go's `quorum_keeper_selects_from_what_the_merge_binds` fixture answered `400 invalid_path` at rust, head and parent); interim built; no route planned unless a seat reads it otherwise.
+
+**Interim choice.** *As-is* is **peer-relative**: each relative path is qualified to this peer's namespace (`target_of` in `handle_merge`), as go's namespaced index does. We wrote the bare relative key, which the boundary check refused, so a prefix-less merge never succeeded here. Row: `a_merge_with_no_prefix_binds_its_relative_paths_in_this_peers_namespace`.
+
+## `A-R34-3` — IDENTITY's undefined codes, the same gap item 38 closed for QUORUM
+
+**Spec:** core §3.3 *Default-code force*; companion DRAFT 12 item 38 (QUORUM only).
+**Status:** found 2026-11-03; **CLOSED 2026-11-04 by ruling** — companion DRAFT 14 item 47 gives IDENTITY a table of ten codes and sends every other spelling to its status's default. Swept (twenty spellings GONE from `FROZEN`); gate `identity_emits_only_its_code_slot`. One spelling is held, not swept: `A-R35-1` below.
+
+**Passage / ambiguity.** `extensions/identity/src/ops/create_quorum.rs` answers `400 invalid_threshold`, which no IDENTITY table defines. Core §3.3 already makes an undefined spelling non-conformant everywhere, but item 38 names QUORUM's operations only and go has asked whether IDENTITY's table has the same gap (go `ROUTING-2026-11-03-d-entity-system-architecture-entity-core-keystone-draft-13-c-10-and-d-3-are-built-at-go-and-a-first-publish-judged-at-the-reader-s-as-of-stops-verifying-after-an-update` §4).
+
+**Interim choice.** Unchanged until arch answers; then the same move as QUORUM (`invalid_request`), or a table row.
+
+## `A-R35-1` — `identity:configure` naming a `trusts_quorum` this peer does not hold: which 404 code
+
+**Spec:** companion DRAFT 14 item 47 (IDENTITY's table: `404 attestation_not_found`, `binding_cert_not_found`); core §3.3's 404 row (default `handler_not_found`, *"distinct also from a 404 raised inside a registered handler because the requested entity … is absent — that is a domain outcome carrying the domain's own code"*).
+**Status:** found 2026-11-04 sweeping item 47; **CLOSED 2026-11-04 by ruling** — companion DRAFT 15 item 53 lists `404 quorum_not_found` in IDENTITY's table (arch `ROUTING-2026-11-04-a-entity-core-go-entity-core-keystone-companion-draft-15-a-recovery-passes-both-anchors-a-handle-names-its-quorum-and-a-lifecycle-event-answers-to-the-reader-s-anchor` §4); moved from `held` into IDENTITY's slot. Was **held**, joining go's `ROUTING-2026-11-03-h-entity-system-architecture-entity-core-keystone-draft-14-is-built-at-go-section-9-4-was-never-built-here-and-four-readings-for-the-fold` (d) at arch.
+
+**Ambiguity.** `configure` answers `404 quorum_not_found`. IDENTITY's two 404 codes name an attestation and a cert; a quorum is neither. Core's 404 default names a missing **handler**, a different remedy, and core says a handler-internal 404 carries the domain's code. QUORUM's table has `quorum_not_found`, but that is QUORUM's slot, not IDENTITY's.
+
+**Interim choice.** Keep `quorum_not_found` as a **named divergence**, listed as `held` in `identity_emits_only_its_code_slot` (§3.3: *"holds it as a named divergence and routes it for a table row rather than minting a site"*).
+
+## `A-R35-2` — §9.4's cached-publish check and `identity_verify_cert` both run on a recovery
+
+**Spec:** companion DRAFT 14 item 46 (§9.4: *"a recovery is validated only against a cached publish whose `attesting` is the recovery's"*); IDENTITY §6.3 phase 1 (`identity_verify_cert`).
+**Status:** found 2026-11-04; **CLOSED 2026-11-04 by ruling** — companion DRAFT 15 item 49: both checks stay, as built (arch `-11-04-a` §1). Was: not changed; joined go's `-11-03-h` (a).
+
+**Ambiguity.** A recovery passes §9.4 (K-of-N over the cached publish's keys) **and then** `identity_verify_cert`, which judges it as the quorum's statement over the contact's **current** set. A contact holding only the cached publish, and not the quorum's chain, therefore refuses every recovery the anchor admits — which is the case §9.4 exists for.
+
+**Interim choice.** Both run (fail-closed), as go built. If arch rules §9.4 *replaces* the current-set check for a recovery, the change is `handle_process_attestation`'s order, and the row is a contact with the publish cached and no update held.
+
+
+## `A-R36-1` — a recovery with no `old_handle`: what item 55 binds
+
+**Spec:** companion DRAFT 15 item 55 (*"A recovery's `old_handle` MUST equal `target_cert`'s `attested`"*; *"a contact, recovery: the cached entry for `old_handle`"*); IDENTITY §9.4 (a recovery with no `old_handle` is not for a handle-bearing cert).
+**Status:** found 2026-11-04 building DRAFT 15; **not routed** — go reads it the same way (`lifecycleBindings` / `lifecycleApplies`, go `0ce4b3e`), so the cohort does not split.
+
+**Ambiguity.** Item 55 binds a PRESENT `old_handle` to the target's `attested`. Absent, it could be a mismatch (refuse) or simply nothing for §9.4 to name.
+
+**Interim choice.** Absent is no binding to check and no contacts entry to consult: the recovery is judged by `trusts_quorum` alone, and applied only at the identity's own agents (`lifecycle::lifecycle_applies`). A contact, which has no `trusts_quorum` for that identity, does not apply it.
+
+## `A-R37-1` — the tier of a lifecycle event whose target is a rotation
+
+**Spec:** IDENTITY §5.3 (*"same audience tier as target cert"*; a rotation's path at its target's tier); companion DRAFT 16 items 55 and 60 (a recovery or retirement of a handoff is a shape they bind).
+**Status:** found 2026-11-05 on go's read (`ROUTING-2026-11-05-d-entity-core-rust-entity-core-py-the-four-contact-rows-are-in-run-them-with-item-59-and-check-your-keeper-for-the-three-shapes-they-found-at-go` §2 shape 3); **not routed by us** — go sends it to arch as a reading, and we build the same one, so the cohort does not split.
+
+**Ambiguity.** §5.3 derives a lifecycle event's path from its target cert's `mode`. A handoff or recovery carries no `mode`, so a recovery or retirement whose `target_cert` is a rotation has no tier to read. Rust failed the create as an internal error; go answered `400`.
+
+**Interim choice.** Follow `target_cert` through handoffs and recoveries to the cert and take that cert's tier (`IdentityHandler::compute_storage_path`; row `a_recovery_of_a_handoff_binds_at_the_certs_tier`). `revoke_attestation`'s same read of a rotation target falls back to `system/attestation/{h}` and is **not** changed this round (arch `-11-05-a` §3: nobody changes `revoke_attestation`).
+
+## `A-R38-1` — repair set §7.2's *"or any side effect"* against an entry move that a later pass withdraws
+
+**Spec:** identity repair set §7.2 (companion DRAFT 18): *"…phase 1 runs for them after the write's last binding, and the order in which the write binds them MUST NOT change any verdict or any side effect."* Item 54 (the entry move).
+**Status:** found 2026-11-05 building R-G-05h-1; **routed** in our `ROUTING-2026-11-05-d-entity-core-go-draft-18-at-rust-the-cert-merged-with-its-quorum-was-the-keeper-a-merge-is-judged-to-a-fixed-point-and-9-2-and-r-5-are-built` §4.
+
+**Ambiguity.** A fixed point needs the entry move to run during the iteration, because it is what another statement's verdict reads. A statement accepted in pass 1 has moved an entry; if a later pass refuses it, the move is not undone. Its verdict is then order-independent and its side effect is not. go runs every side effect on first acceptance.
+
+**Interim choice.** The entry move (`follow_handle_if_rotation`) runs on a statement's first acceptance, as go's does. The cap effects (issue on a controller cert, revoke on a retirement), which no verdict reads, run **once, at the fixed point, only for what is still accepted** (`crate::arrival`). Row `two_statements_reading_one_entry_have_one_verdict_in_both_bind_orders`.
+
+## `A-R38-2` — §9.2 when one key is both the handle and an internal controller of the same anchor
+
+**Spec:** identity repair set §7.1 (the set: keys `attested` by a controller cert that is not handle-bearing, issued under the reader's anchor).
+**Status:** found 2026-11-05: one of our fixtures had exactly this shape (`item55_a_lifecycle_event_binds_its_target`'s second cert); **routed**, same packet §4.
+
+**Ambiguity.** Q certifies key C as its public controller (the handle) **and** as an internal controller. Read literally, C is in the set, and every public statement C signs is refused, including its own handoff. That may be intended (an internal key must never sign publicly), or the handle-bearing cert may exempt the key.
+
+**Interim choice.** Literal: C is confined (`crate::confinement::confined_keys`). The fixture now uses a second **public** cert, which is what it needed.
+
+## `A-R38-3` — does a `tree:put` arrival keep its carried entitled signatures?
+
+**Spec:** identity repair set §7.3 (R-5: a remote `system/tree:put` of an identity-context attestation is an arrival); post-`0.8.3.30` C §2 item 3 (*"carrying persists nothing"*, for `put`); companion items 22 and 34 (the keeper, stated for sync).
+**Status:** found 2026-11-05 building R-5; **routed**, same packet §4.
+
+**Ambiguity.** A merge keeps each statement's entitled carried signatures before it binds, then judges. A `put` keeps nothing it carries. If a `put` is an arrival and judged the same way, a K-of-N cert put with its signatures only carried is always unbound. A merge of the same bytes and carriage keeps it.
+
+**Interim choice.** `put` keeps nothing. It is judged over what is already kept (`TreeHandler::handle_put` → `merge_committed`; row `a_put_that_binds_runs_its_arrival_passes_once`).

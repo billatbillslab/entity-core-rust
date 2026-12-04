@@ -49,6 +49,14 @@ impl IdentityHandler {
             Ok(p) => p,
             Err(e) => return Ok(e),
         };
+        // ⛔ **The quorum is checked as `system/quorum` `create`, never as
+        // `system/identity` `create_quorum`** (companion DRAFT 14 item 45).
+        // IDENTITY's surface is a route to QUORUM's authority, not a second
+        // grant of it: dispatch checked the resource in IDENTITY's frame, and
+        // that alone bound a quorum here.
+        if let Err(e) = self.check_derived_path(ctx, "system/quorum", "create", &resource_path) {
+            return Ok(e);
+        }
         let map = match decode_map(&ctx.params.data) {
             Ok(m) => m,
             Err(e) => return Ok(error(STATUS_BAD_REQUEST, "invalid_params", &e.to_string())),
@@ -64,7 +72,7 @@ impl IdentityHandler {
         if threshold == 0 || threshold > signers.len() as u64 {
             return Ok(error(
                 STATUS_BAD_REQUEST,
-                "invalid_threshold",
+                "invalid_request",
                 "1 ≤ K ≤ |signers|",
             ));
         }
@@ -94,11 +102,11 @@ impl IdentityHandler {
         };
         let entity = match q.to_entity() {
             Ok(e) => e,
-            Err(e) => return Ok(error(STATUS_BAD_REQUEST, "encode_failed", &e.to_string())),
+            Err(e) => return Ok(error(STATUS_BAD_REQUEST, "invalid_request", &e.to_string())),
         };
         let q_hash = entity.content_hash;
         if let Err(e) = self.content_store.put(entity) {
-            return Ok(error(STATUS_BAD_REQUEST, "store_failed", &e.to_string()));
+            return Ok(error(STATUS_BAD_REQUEST, "invalid_request", &e.to_string()));
         }
         // R-3: caller-supplied path must match the canonical quorum path.
         // Cross-impl conformance: SDK sends canonical, handler validates.
@@ -106,7 +114,7 @@ impl IdentityHandler {
         if resource_path != canonical_path {
             return Ok(error(
                 STATUS_BAD_REQUEST,
-                "resource_target_mismatch",
+                "invalid_request",
                 &format!("expected {}, got {}", canonical_path, resource_path),
             ));
         }

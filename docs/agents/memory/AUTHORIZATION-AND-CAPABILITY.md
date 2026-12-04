@@ -1505,3 +1505,98 @@ empty spellings decode and grant nothing, and the three malformed ones still err
   parameter was a second copy of the check, which is exactly what F67's margin records going
   wrong. The three fields it reads were found by deleting the parameter and letting the compiler
   enumerate — not by reading.
+
+## A handler that binds where the CALLER named — and the serve bound the fixture supplied
+
+*(2026-11-03, companion DRAFT 13 round; two defects only go's wire rows reached, one of them
+introduced by the fix for the other.)*
+
+- ⛔ **`quorum:update` / `quorum:publish` bound the event at `resource.targets[0]`**, and QUORUM
+  §3.2/§3.3 fix where an event is *"Stored at"* (`system/quorum/{q}/event/{hash}`). go's
+  validator and **our own SDK** name the quorum's path as the resource, so every SDK `update` or
+  `publish` against a rust peer **replaced the quorum entity with the event**, and `is_quorum_id`
+  turned false. No row of ours published through the operation at the quorum path. go's DRAFT 13
+  rows were the first. Fix: `QuorumHandler::event_binding` (the spec path, whatever the resource
+  says; A-R34-1). **Grep for a handler that binds at `require_single_resource_path`'s answer when
+  the spec says *"Stored at"*.**
+- ⛔ **A path derived at handler time owes §6.8 row 1, and row 1 owes a SERVE BOUND.** The first
+  `event_binding` checked the derived path with `check_caller_path` and refused **every** wire
+  `update`/`publish` (`403 capability_denied`, six convergence rows red), because QUORUM declared
+  no `max_scope`, so its serve bound was the empty own grant (revision 14: *an empty serve bound
+  admits nothing*). **Every in-process row stayed green**, because the fixture built the context
+  itself: `peer_root: true` (no check at all), or `ServeBound::for_handler(Some(unrestricted…))`,
+  a bound production never builds for QUORUM. **A row whose fixture supplies the serve bound
+  cannot see the handler's missing one.** That is *a row that calls the checked function
+  directly cannot witness the call site* (`AGENTS.md`) moved into the context. **Enforcement:**
+  `a_self_event_binds_at_its_own_path_never_over_the_quorum` takes the bound from
+  `handler.max_scope()`, as dispatch does, and goes red with `max_scope` → `None` (measured). ⚠
+  **When a handler gains its first `check_caller_path`, it gains a `max_scope` in the same edit**
+  (`serve_bound_scope(&[its pattern], &[its operations])`), and the row reads it from the
+  handler.
+- ⚠ **And a 403 row needs a 200 control with ONE difference.** The first draft's refusal came
+  from an unresolvable granter (`Hash::zero()`) and from the fixture's non-peer-id local id
+  `"test"`, both `(403, capability_denied)` like the path refusal. Only the covering-capability
+  control (`{q_path}/*` → `200`) showed which site answered.
+
+## ⛔ A lifecycle event answers to the READER'S OWN ANCHOR — a verifying statement by the wrong quorum is still refused
+
+*(Companion DRAFTS 15 and 16, items 54–60, built 2026-11-04. Ratified upstream; three doors here.)*
+
+**Symptom.** A recovery, retirement or revocation verifies — K of N good signatures — and the peer
+must still refuse it, because the quorum that signed it is not the one this reader trusts for
+that identity.
+
+**Mechanism.** `identity_topology_for` judges a lifecycle event K-of-N over **its own**
+`attesting` quorum, and nothing tied that quorum to the target. Every quorum can certify any key
+without that key signing (§3.6), so *"who signed"* is never *"who may"*. Three doors were open in
+this tree, each with every IDENTITY row green:
+
+| door | what Q′ could do |
+|---|---|
+| `process_attestation`'s retirement arm | revoke the victim's peer→controller cap at the victim's own agent — **go measured it live here** |
+| `identity_is_authorized_revoker`'s chain-root walk | revoke every agent cert under a controller key, by certifying that key with a cert ground to sort first |
+| `walk_cert_chain_to_current_controller`'s lowest-hash pick | answer a compromised key after its recovery, about half the time |
+
+**The rule** (`extensions/identity/src/lifecycle.rs`, one module, every consumer): the reader's own
+quorum for a handle it certified decides alone (found by a **named** lookup of Q's attestations,
+never a walk); else the contacts entry the target names; else `trusts_quorum`; else not applied.
+A recovered or retired target is excluded from `configure`, the controller walk and
+`identity_verify_cert`'s chain walk — **from the walk, never from `admissible`**, which also
+decides supersession (a retired successor would revive what it superseded):
+`entity_attestation::walk_attesting_chain_excluding`.
+
+⚠ **Recursion trap.** Deciding whether a recovery applies asks whether Q certified the handle.
+That lookup reads DEFAULT liveness, never "has this been recovered", or it asks itself.
+
+⚠ **A keeper on one road is a rule with one statement.** Item 22 (*the creating operation keeps
+its entitled signers' carried signatures before it binds*) was built on the sync path and in the
+attestation handler, never in IDENTITY's own creates — invisible while no local create verified
+anything, and exactly the `400` on every signed create the moment item 52 made them verify.
+`IdentityHandler::keep_entitled_carried` is now the one selection both roads call (the ratified
+*one rule, every statement*).
+
+**Enforcement.** Rows in `extensions/identity/src/tests.rs`, each mutation-verified red:
+`item55_a_retirement_by_another_quorum_revokes_no_cap`, `item56_a_revocation_is_judged_by_the_readers_anchor`
+(asserts the rival cert sorts first), `item57_a_recovered_target_holds_nothing` (asserts the
+recovery sorts ABOVE its target), `item58_the_readers_own_quorum_decides_over_a_contacts_entry`,
+`item59_a_dead_entry_applies_a_retirement_and_refuses_a_recovery`, `item60_handle_bearing_is_function_and_path`,
+`item54_only_a_publish_the_handle_signed_seeds`, `item55_a_lifecycle_event_binds_its_target`.
+**Grep before adding any IDENTITY side effect:** a `match kind` arm acting on `target_cert` with
+no `lifecycle_applies` above it.
+
+## ⛔ An anchor rule fixed on the REMOVAL side leaves the GRANT side open
+
+*(2026-11-05, found building DRAFT 17's receiving side; pre-existing.)* Item 55 tied a
+retirement to the reader's own anchor, and we built it on the arm that **revokes** a cap. The arm
+that **mints** one — `maybe_issue_local_controller_cap` — kept issuing this agent's
+peer→controller cap for any controller cert that verified, and phase 1 verifies a cert over **its
+own** quorum: Q′'s controller cert at an agent of Q answered `200` with the cap live. go never had
+it (its `identity-cert` branch mints nothing), so no sibling row could see it. And the arrival
+pass, which runs the same dispatch on every sync, would have opened it to any peer that could get a
+cert merged.
+
+**Do:** when an anchor rule lands on one side of a `(grant, revoke)` pair, grep the other side of
+the same `match kind` in the same edit. The rule is §5's `resolve_controller_for_grants`
+(*"return the cert that terminates at"* `trusts_quorum`): `agent_anchor == att.attesting`.
+**Enforcement:** `a_foreign_quorums_controller_cert_mints_this_agent_no_cap` (mutation-verified red
+with the gate removed). **Grep:** an `issue_*_cap` call with no `agent_anchor` beside it.

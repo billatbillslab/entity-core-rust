@@ -49,6 +49,9 @@ pub struct IdentityCtx<'a> {
     pub included: &'a HashMap<Hash, Entity>,
     pub resolver_registry: &'a ResolverRegistry,
     pub signer_set_cache: &'a SignerSetCache,
+    /// The reading peer: its anchors (`peer-config`, `contacts/*`) are bound
+    /// in its own namespace (companion DRAFT 15 item 55).
+    pub local_peer_id: &'a str,
 }
 
 impl<'a> IdentityCtx<'a> {
@@ -282,47 +285,25 @@ pub fn identity_is_live(att_hash: &Hash, att: &AttestationData, ctx: &IdentityCt
 // §3.6 identity_is_authorized_revoker
 // ===========================================================================
 
-/// Identity rule: only the quorum at the root of `target_cert`'s chain
-/// (or its constituents K-of-N) can revoke. Self-revocation is handled
-/// at the primitive layer.
+/// ⛔ **A quorum's revocation of an identity cert counts only where the
+/// READER'S OWN ANCHOR for the target is that quorum** (companion DRAFT 16
+/// item 56): `trusts_quorum` at the identity's agents, and at a contact the
+/// entry the target names (items 55, 58–60). Self-revocation is unchanged and
+/// handled at the primitive layer.
+///
+/// ⛔ **This accepted the quorum at the root of `target_cert`'s chain.** A
+/// root is not an authority (item 55): Q′ certifies the victim's controller
+/// key with a cert whose content hash sorts below Q's, the walk ends every
+/// agent cert of that key at Q′, and Q′'s revocation of each one counted at
+/// every reader. The chain walk is withdrawn.
 pub fn identity_is_authorized_revoker(
     revoker: &Hash,
     target_cert_hash: &Hash,
     target_cert: &AttestationData,
     ctx: &IdentityCtx,
 ) -> bool {
-    let actx = ctx.attestation_ctx();
-    let chain = entity_attestation::walk_attesting_chain_with(
-        target_cert_hash,
-        target_cert,
-        |a, c| {
-            // closure lifetime: borrow of QuorumCtx can't outlive AttestationCtx;
-            // re-derive locally using is_quorum_id against the same stores.
-            is_quorum_id(
-                &a.attesting,
-                &QuorumCtx {
-                    attestation_index: c.index,
-                    content_store: c.content_store,
-                    location_index: c.location_index,
-                    included: c.included,
-                    resolver_registry: ctx.resolver_registry,
-                    signer_set_cache: ctx.signer_set_cache,
-                },
-            )
-        },
-        entity_attestation::DEFAULT_MAX_DEPTH,
-        &actx,
-        &|h, a| identity_statement_verified(h, a, ctx),
-    );
-    let chain = match chain {
-        Some(c) => c,
-        None => return false,
-    };
-    let quorum_id = match chain.last() {
-        Some((_, a)) => a.attesting,
-        None => return false,
-    };
-    revoker == &quorum_id
+    let named = crate::lifecycle::named_handle(target_cert_hash, target_cert, ctx);
+    crate::lifecycle::removal_answers_to_anchor(&named, revoker, ctx).is_ok()
 }
 
 // ===========================================================================
@@ -404,7 +385,8 @@ pub fn identity_verify_cert(
     // Identity-specific structural validation.
     let kind = att.kind().ok_or(VerifyCertError::NotIdentity)?;
     let lifecycle = identity_lifecycle_kinds();
-    if kind != KIND_IDENTITY_CERT && !lifecycle.contains(&kind) {
+    let revocation = kind == entity_attestation::KIND_REVOCATION;
+    if kind != KIND_IDENTITY_CERT && !lifecycle.contains(&kind) && !revocation {
         return Err(VerifyCertError::NotIdentity);
     }
     if kind == KIND_IDENTITY_CERT {
@@ -456,43 +438,59 @@ pub fn identity_verify_cert(
     // keypair, so the single-sig check necessarily fails. We reorder to
     // dispatch on topology first; signature validation runs in the
     // topology-appropriate variant.
-    let topology = match identity_topology_for(att, ctx) {
-        Some(t) => t,
-        None => {
-            return Err(VerifyCertError::TopologyDispatchFailed(
-                diagnose_topology_failure(att, ctx),
-            ));
+    // ⛔ **A revocation is verified as its `attesting` party's statement**
+    // — K-of-N through QUORUM's registered verifier when that party is a
+    // quorum (item 26), as step 3 verifies one. This refused a revocation as
+    // `not_identity_attestation`, so phase 1 on a local revoke (companion
+    // DRAFT 15 item 52) would have refused every one (go `-11-04-c` §4 found
+    // the same at go, by another road).
+    if revocation {
+        if !verify_attestation_signature(att_hash, att, &actx) {
+            return Err(VerifyCertError::InvalidSignature);
         }
-    };
-    match topology {
-        Topology::KofN { signers, threshold } => {
-            let qctx = ctx.quorum_ctx();
-            if !verify_k_of_n_signatures(att_hash, &signers, threshold, &qctx) {
-                return Err(VerifyCertError::KofNFailed);
+    } else {
+        let topology = match identity_topology_for(att, ctx) {
+            Some(t) => t,
+            None => {
+                return Err(VerifyCertError::TopologyDispatchFailed(
+                    diagnose_topology_failure(att, ctx),
+                ));
             }
-        }
-        Topology::Single { expected_signer } => {
-            if att.attesting != expected_signer {
-                return Err(VerifyCertError::WrongSigner);
+        };
+        match topology {
+            Topology::KofN { signers, threshold } => {
+                let qctx = ctx.quorum_ctx();
+                if !verify_k_of_n_signatures(att_hash, &signers, threshold, &qctx) {
+                    return Err(VerifyCertError::KofNFailed);
+                }
             }
-            if !verify_attestation_signature(att_hash, att, &actx) {
-                return Err(VerifyCertError::InvalidSignature);
+            Topology::Single { expected_signer } => {
+                if att.attesting != expected_signer {
+                    return Err(VerifyCertError::WrongSigner);
+                }
+                if !verify_attestation_signature(att_hash, att, &actx) {
+                    return Err(VerifyCertError::InvalidSignature);
+                }
             }
-        }
-        Topology::Dual { signers } => {
-            for signer in &signers {
-                if !verify_specific_signer(att_hash, att, signer, &actx) {
-                    return Err(VerifyCertError::MissingDualSig(format!("{:?}", signer)));
+            Topology::Dual { signers } => {
+                for signer in &signers {
+                    if !verify_specific_signer(att_hash, att, signer, &actx) {
+                        return Err(VerifyCertError::MissingDualSig(format!("{:?}", signer)));
+                    }
                 }
             }
         }
     }
 
-    // Chain walk back to quorum (for non-top-level certs).
+    // Chain walk back to quorum (for non-top-level certs) — ⛔ never through
+    // a link this reader has seen recovered or retired (companion DRAFT 16
+    // item 57). Excluded from the walk, not from `admissible`: admissible also
+    // decides supersession, and a retired successor must not revive what it
+    // superseded.
     if !identity_is_quorum_link(att, ctx) {
         let resolver_registry = ctx.resolver_registry;
         let signer_set_cache = ctx.signer_set_cache;
-        let chain = entity_attestation::walk_attesting_chain_with(
+        let chain = entity_attestation::walk_attesting_chain_excluding(
             att_hash,
             att,
             |a, c| {
@@ -511,6 +509,7 @@ pub fn identity_verify_cert(
             entity_attestation::DEFAULT_MAX_DEPTH,
             &actx,
             &|h, a| identity_statement_verified(h, a, ctx),
+            &|h, _| crate::lifecycle::target_ended(h, ctx),
         );
         let chain = chain.ok_or(VerifyCertError::ChainToQuorumNotFound)?;
         // Validate every link in the chain (excluding `att` itself which
@@ -607,9 +606,14 @@ pub fn walk_cert_chain_to_current_controller(
     // controller in every identity-resolved group I belongs to. The verify
     // runs inside the reader's resolution bound (`entity_quorum::bound`),
     // which is thread-local, so it cannot restart it.
+    // ⛔ **A recovered or retired controller is not current** (companion
+    // DRAFT 16 item 57): a recovery carries `target_cert`, not `supersedes`,
+    // so both were live here and the lowest hash answered the compromised
+    // key about half the time. A recovery counts only where item 55 binds it.
     let live: Vec<_> = confers
         .into_iter()
         .filter(|(h, a)| identity_controller_counts(h, a, ctx))
+        .filter(|(h, a)| crate::lifecycle::controller_candidate_stands(h, a, quorum_id, ctx))
         .collect();
     if live.is_empty() {
         return None;

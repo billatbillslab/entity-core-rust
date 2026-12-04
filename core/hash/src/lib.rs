@@ -197,8 +197,11 @@ impl Hash {
     ///
     /// ⚠ **Do not reach for this to hash an entity.** An entity hashed this way
     /// gets an address no other seat computes, and the two are indistinguishable
-    /// by type. `entity_wire::envelope_name` is the only caller that should
-    /// exist; a second one needs a reason in the spec.
+    /// by type. Every caller needs a reason in a specification: today
+    /// `entity_wire::envelope_name` (above), and a consumer's digest over
+    /// a field that is not an entity — e.g. `PROPOSAL-APP-CONVENTION-APPLICATION`
+    /// R12's per-app key segment, SHA-256 over a release's `publisher` bytes.
+    /// Call this rather than hand-rolling a second SHA-256.
     pub fn sha256_over_bytes(bytes: &[u8]) -> Self {
         let digest: [u8; SHA256_DIGEST_LEN] = Sha256::digest(bytes).into();
         Self::new(HASH_ALGORITHM_SHA256, digest)

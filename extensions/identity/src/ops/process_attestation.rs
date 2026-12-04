@@ -9,11 +9,15 @@ use entity_handler::{
 };
 use entity_hash::Hash;
 
-use crate::data::{decode_map, field_hash, PeerConfigData};
+use crate::data::PeerConfigData;
 use crate::handler::{error, status_ok, IdentityHandler};
-use crate::kinds::{KIND_IDENTITY_CERT, KIND_IDENTITY_RETIREMENT, KIND_IDENTITY_ROTATION_RECOVERY};
+use crate::kinds::{
+    KIND_IDENTITY_CERT, KIND_IDENTITY_RETIREMENT, KIND_IDENTITY_ROTATION_HANDOFF,
+    KIND_IDENTITY_ROTATION_RECOVERY,
+};
+use crate::lifecycle::{self, LifecycleRefusal};
 use crate::paths::{path_contact_quorum_publish, PATH_PEER_CONFIG};
-use crate::validation::{identity_verify_cert, read_function};
+use crate::validation::{identity_confers_function, identity_verify_cert, read_function};
 
 impl IdentityHandler {
     pub(crate) async fn handle_process_attestation(
@@ -21,65 +25,144 @@ impl IdentityHandler {
         ctx: &HandlerContext,
     ) -> Result<HandlerResult, HandlerError> {
         // §6.3 algorithm (per spec v3.3 / SI-10):
-        //   Phase 1 — validate via identity_verify_cert
-        //   Phase 2a — on validation failure, unbind path (fail-closed)
+        //   Phase 1 — validate via identity_verify_cert, then whether THIS
+        //             reader applies it (companion DRAFT 15 item 55)
+        //   Phase 2a — NOT here: an invoked op unbinds nothing (item 59)
         //   Phase 2b — on success, dispatch side effects in deterministic order
         //   Phase 3 — quorum-publish cache seeding (separate from kind dispatch)
-        let map = match decode_map(&ctx.params.data) {
-            Ok(m) => m,
-            Err(e) => return Ok(error(STATUS_BAD_REQUEST, "invalid_params", &e.to_string())),
+        //
+        // ⛔ **The request is the stored path, and params carry nothing**
+        // (companion DRAFT 16 item 59; §6's table, *"attestation's stored
+        // path"*). This required `params.attestation_hash`, which is not part
+        // of the request — so every caller sending the path alone, go's rows
+        // among them, was refused `400 invalid_params`. A params field naming
+        // the attestation is ignored, as any unknown field is.
+        let path =
+            match self.resource_path(ctx, "process_attestation (the attestation's stored path)") {
+                Ok(p) => p,
+                Err(e) => return Ok(e),
+            };
+        let Some(attestation_hash) = self.location_index.get(&path) else {
+            return Ok(error(
+                STATUS_NOT_FOUND,
+                CODE_ATTESTATION_NOT_FOUND,
+                "nothing is bound at the path",
+            ));
         };
-        let attestation_hash = match field_hash(&map, "attestation_hash") {
-            Ok(h) => h,
-            Err(e) => return Ok(error(STATUS_BAD_REQUEST, "invalid_params", &e.to_string())),
+        let actx = self.ctx(&ctx.included);
+        let Some(att) = lifecycle::find_attestation(&attestation_hash, &actx) else {
+            return Ok(error(
+                STATUS_BAD_REQUEST,
+                CODE_INVALID_REQUEST,
+                "the entity bound at the path is not an attestation",
+            ));
         };
-        // Resource target (when supplied) is the attestation's stored path
-        // — used for fail-closed unbind. Optional in v3.3 to keep
-        // explicit-call path callable without staging a binding first.
-        let bound_path = match self
-            .optional_resource_path(ctx, "process_attestation (the attestation's stored path)")
-        {
-            Ok(p) => p,
-            Err(e) => return Ok(e),
-        };
-        let att = match self.attestation_index.get(&attestation_hash) {
-            Some(a) => a,
-            None => return Ok(error(STATUS_NOT_FOUND, "attestation_not_indexed", "")),
-        };
-        // For quorum-publish, route to the dedicated cache-seed path
-        // (the substrate validates K-of-N for quorum entities itself; we
-        // just cache the published_handle for §9.4 compromise-recovery).
+        Ok(self.process_bound(&attestation_hash, &att, &actx, ctx.author))
+    }
+
+    /// ⛔ **§6.3 over a statement a caller names, on the INVOKED road.** Its
+    /// parts — [`Self::judge_bound`], [`Self::follow_handle_if_rotation`],
+    /// [`Self::apply_cap_effects`] — are the arrival pass's too
+    /// ([`crate::arrival`]), so the rule is stated once; the arrival pass
+    /// orders them to a fixed point over a whole merge (repair set §7.2) and
+    /// alone unbinds (phase 2a).
+    pub(crate) fn process_bound(
+        &self,
+        attestation_hash: &Hash,
+        att: &AttestationData,
+        actx: &crate::validation::IdentityCtx,
+        author: Option<Hash>,
+    ) -> HandlerResult {
+        // ⛔ A quorum-publish seeds the contacts cache only as its handle's
+        // quorum's head, signed by the handle (companion DRAFT 14 item 46,
+        // DRAFT 15 item 54, `seed_contacts_cache`).
         let kind = att.kind().unwrap_or("");
         if kind == entity_quorum::KIND_QUORUM_PUBLISH {
-            self.seed_contact_quorum_publish_cache(&att, attestation_hash);
-            return Ok(status_ok());
+            self.seed_contacts_cache(&att.attesting);
+            return status_ok();
         }
 
-        // Identity-context kinds: Phase 1 — validate via identity_verify_cert.
-        let actx = self.ctx(&ctx.included);
-        // §9.4 fail-closed: rotation-recovery for handle-bearing certs MUST
-        // validate K-of-N against the cached quorum-publish (§9.4 normative).
-        if kind == KIND_IDENTITY_ROTATION_RECOVERY {
-            if let Some(reason) = self.compromise_recovery_fail_closed(&att) {
-                // Phase 2a — fail-closed unbind.
-                if let Some(path) = &bound_path {
-                    self.location_index.remove(path);
-                }
-                return Ok(error(
-                    STATUS_BAD_REQUEST,
-                    "compromise_recovery_rejected",
-                    reason,
-                ));
-            }
+        // Phase 1. ⛔ **A statement that does not verify is the request's
+        // fault, not an authorization verdict: `400 attestation_not_verified`**
+        // (companion DRAFT 15 item 52), one code for `identity_verify_cert`,
+        // §9.4 and item 55 alike. This answered `400 invalid_request` with the
+        // verifier's reason, and §9.4 a distinguishing message — which told a
+        // caller whether this contact holds an anchor for the handle.
+        //
+        // ⛔ **Phase 2a's fail-closed unbind is for an ARRIVAL only**
+        // (companion DRAFT 17 item 59, `SA-PY-112`; landed §6.3 *"applies to
+        // attestations arriving via cross-peer sync"*). A path a caller names
+        // is already bound — by an arrival, or by a local create item 52 keeps
+        // — and removing it is a write the op's grant does not give. Both arms
+        // below unbound on the invoked road, so any caller granted the op
+        // deleted a kept create waiting for its signatures (item 49's window).
+        if let Err(r) = self.judge_bound(attestation_hash, att, actx) {
+            return r;
         }
-        if let Err(e) = identity_verify_cert(&attestation_hash, &att, &actx) {
-            // Phase 2a — fail-closed unbind per §6.3.
-            if let Some(path) = &bound_path {
-                self.location_index.remove(path);
-            }
-            return Ok(error(STATUS_BAD_REQUEST, "verify_failed", &e.to_string()));
-        }
+        self.follow_handle_if_rotation(attestation_hash, att, actx);
+        self.apply_cap_effects(attestation_hash, att, actx, author);
+        status_ok()
+    }
 
+    /// ⛔ **§6.3 phase 1 — ONE statement of it, for every road**: a local
+    /// create ([`Self::local_create_refused`]), an invoked
+    /// `process_attestation`, and a sync arrival ([`crate::arrival`]).
+    /// `identity_verify_cert`, then whether THIS reader applies it (item 55;
+    /// §9.4), then §9.2's confinement. The refusal is the wire answer; nothing
+    /// is written.
+    pub(crate) fn judge_bound(
+        &self,
+        attestation_hash: &Hash,
+        att: &AttestationData,
+        actx: &crate::validation::IdentityCtx,
+    ) -> Result<(), HandlerResult> {
+        if let Err(e) = identity_verify_cert(attestation_hash, att, actx) {
+            return Err(error(
+                STATUS_BAD_REQUEST,
+                CODE_ATTESTATION_NOT_VERIFIED,
+                &e.to_string(),
+            ));
+        }
+        // ⛔ **And it is applied only where this reader's own anchor is its
+        // quorum** (item 55; §9.4 for a contact's recovery, items 46, 49, 50,
+        // 58). Q′'s retirement of the victim's controller cert verified over
+        // Q′'s own set, and the arm below revoked the victim's cap.
+        if let Err(r) = lifecycle::lifecycle_applies(attestation_hash, att, actx) {
+            return Err(lifecycle_refusal(&r));
+        }
+        // ⛔ **§9.2: a public statement no controller that is not the handle
+        // signs** (repair set §7.1; `crate::confinement`).
+        crate::confinement::confinement_applies(attestation_hash, att, actx)
+            .map_err(|r| lifecycle_refusal(&r))
+    }
+
+    /// Phase 2b's ONE side effect another statement's verdict reads: a
+    /// handoff's or recovery's contacts-entry move (item 54). Split from
+    /// [`Self::apply_cap_effects`] so the arrival pass can run it as a
+    /// statement is accepted and judge again (repair set §7.2).
+    pub(crate) fn follow_handle_if_rotation(
+        &self,
+        attestation_hash: &Hash,
+        att: &AttestationData,
+        actx: &crate::validation::IdentityCtx,
+    ) {
+        if matches!(
+            att.kind(),
+            Some(KIND_IDENTITY_ROTATION_HANDOFF | KIND_IDENTITY_ROTATION_RECOVERY)
+        ) {
+            self.follow_handle(attestation_hash, att, actx);
+        }
+    }
+
+    /// Phase 2b's cap side effects, which no identity verdict reads.
+    pub(crate) fn apply_cap_effects(
+        &self,
+        attestation_hash: &Hash,
+        att: &AttestationData,
+        actx: &crate::validation::IdentityCtx,
+        author: Option<Hash>,
+    ) {
+        let kind = att.kind().unwrap_or("");
         // PI-5 (PROPOSAL-IDENTITY-COMPOSITION-CLEANUP §PI-5, Rev 3):
         // Phase 2 — dispatch side-effect handlers per (kind, function).
         // Each handler runs independently; failures MUST NOT propagate
@@ -88,16 +171,26 @@ impl IdentityHandler {
         // failure-only emission — no informational success events).
         match kind {
             KIND_IDENTITY_CERT => {
-                if read_function(&att) == Some("controller") {
+                // ⛔ **Only a controller of THIS agent's quorum gets this
+                // agent's cap** (§5's `resolve_controller_for_grants`:
+                // *"trusted_quorum = peer_config.trusts_quorum; return the cert
+                // that terminates at the quorum"*). Phase 1 verifies a cert over
+                // its OWN quorum, so Q′'s controller cert verified here and was
+                // minted this agent's peer→controller cap — item 55's door on
+                // the grant side, and the arrival road would have opened it to
+                // every sync.
+                if read_function(att) == Some("controller")
+                    && lifecycle::agent_anchor(actx) == Some(att.attesting)
+                {
                     let handler_id = "maybe_issue_local_controller_cap";
                     if let Some(grants) = self.read_peer_config_controller_grants() {
                         if let Err(e) =
-                            self.issue_peer_to_controller_cap(&att.attested, &grants, ctx.author)
+                            self.issue_peer_to_controller_cap(&att.attested, &grants, author)
                         {
                             self.emit_controller_event(
                                 "failure_observation",
                                 handler_id,
-                                &attestation_hash,
+                                attestation_hash,
                                 kind,
                                 "cap_issuance_failed",
                                 &e,
@@ -107,159 +200,66 @@ impl IdentityHandler {
                 }
             }
             KIND_IDENTITY_RETIREMENT => {
-                let handler_id = "revoke_local_caps_for_attested";
-                let target_hash = att
-                    .properties
-                    .iter()
-                    .find_map(|(k, v)| {
-                        if k.as_text() == Some("target_cert") {
-                            v.as_bytes()
-                        } else {
-                            None
-                        }
-                    })
-                    .and_then(|b| Hash::from_bytes(b).ok());
-                match target_hash {
-                    Some(t) => match self.attestation_index.get(&t) {
-                        Some(target) => {
-                            if read_function(&target) == Some("controller") {
-                                self.revoke_peer_to_controller_cap(&target.attested);
-                            }
-                        }
-                        None => self.emit_controller_event(
-                            "failure_observation",
-                            handler_id,
-                            &attestation_hash,
-                            kind,
-                            "target_cert_missing",
-                            "retirement.target_cert not in attestation index",
-                        ),
-                    },
-                    None => self.emit_controller_event(
-                        "failure_observation",
-                        handler_id,
-                        &attestation_hash,
-                        kind,
-                        "target_cert_missing",
-                        "retirement properties missing target_cert",
-                    ),
+                // `revoke_local_caps_for_attested`: phase 1 found the target
+                // (item 55: an absent one is `404`), and judged the
+                // retirement by this reader's anchor for it.
+                if let Ok(Some((_, target))) = lifecycle::lifecycle_target(att, actx) {
+                    if identity_confers_function(&target, "controller", actx) {
+                        self.revoke_peer_to_controller_cap(&target.attested);
+                    }
                 }
             }
-            KIND_IDENTITY_ROTATION_RECOVERY => {
-                // update_handle_cache_on_recovery is best-effort and
-                // logs internally; nothing observable to emit on failure
-                // at this granularity in v2.
-                self.update_handle_cache_on_recovery(&att);
-            }
+            // KIND_IDENTITY_ROTATION_{HANDOFF,RECOVERY}: `update_handle_cache_to`
+            // (item 54) is `follow_handle_if_rotation`.
             _ => {}
         }
-        Ok(status_ok())
     }
 
-    /// §9.4 fail-closed gate. Returns `Some(reason)` if a handle-bearing
-    /// rotation-recovery has no cached `quorum-publish` to validate
-    /// against, or the K-of-N signers don't match the cached signer set.
-    fn compromise_recovery_fail_closed(&self, att: &AttestationData) -> Option<&'static str> {
-        let old_handle = att
-            .properties
-            .iter()
-            .find_map(|(k, v)| {
-                if k.as_text() == Some("old_handle") {
-                    v.as_bytes()
-                } else {
-                    None
+    /// ⛔ **The contacts entry follows its handle, only where the NEW handle
+    /// signed** (companion DRAFT 15 item 54). After an applied handoff of h's
+    /// cert (its dual signature already carries h′'s), or an applied recovery
+    /// that also carries a signature by its `attested` key over the recovery,
+    /// the entry for h′ is set to the entry for h — the same publish, so a
+    /// dead entry stays dead (item 50) — replacing any entry h′ had, because
+    /// h′ consented. The entry for h is kept (§5.1's cache-lifetime rule).
+    /// Without h′'s signature a recovery moves nothing: Q′ would otherwise
+    /// recover a cert of its own onto the victim's key v and seed the
+    /// victim's empty `contacts/{hex(v)}`. Returns whether an entry moved.
+    pub(crate) fn follow_handle(
+        &self,
+        ev_hash: &Hash,
+        ev: &AttestationData,
+        actx: &crate::validation::IdentityCtx,
+    ) -> bool {
+        let old = match ev.kind() {
+            Some(KIND_IDENTITY_ROTATION_HANDOFF) => ev.attesting,
+            Some(KIND_IDENTITY_ROTATION_RECOVERY) => {
+                let Some(old) = lifecycle::old_handle(ev) else {
+                    return false;
+                };
+                if !entity_attestation::verify_specific_signer(
+                    ev_hash,
+                    ev,
+                    &ev.attested,
+                    &actx.attestation_ctx(),
+                ) {
+                    return false;
                 }
-            })
-            .and_then(|b| Hash::from_bytes(b).ok());
-        let old_handle = old_handle?;
-        let cache_path = self.qualify(&path_contact_quorum_publish(&old_handle));
-        let cached_hash = match self.location_index.get(&cache_path) {
-            Some(h) => h,
-            None => return Some("no cached quorum-publish for old_handle (§9.4)"),
+                old
+            }
+            _ => return false,
         };
-        // Read the cached quorum-publish and check that the recovery's
-        // K-of-N is signed by the cached signer set. This is the §9.4
-        // trust anchor.
-        let cached_publish = match self.attestation_index.get(&cached_hash) {
-            Some(a) => a,
-            None => return Some("cached quorum-publish entity missing"),
-        };
-        let cached_signers: Vec<Hash> = cached_publish
-            .properties
-            .iter()
-            .find_map(|(k, v)| {
-                if k.as_text() == Some("signers") {
-                    v.as_array()
-                } else {
-                    None
-                }
-            })
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_bytes().and_then(|b| Hash::from_bytes(b).ok()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let cached_threshold: u64 = cached_publish
-            .properties
-            .iter()
-            .find_map(|(k, v)| {
-                if k.as_text() == Some("threshold") {
-                    v.as_integer()
-                } else {
-                    None
-                }
-            })
-            .and_then(|i| {
-                let n: i128 = i.into();
-                if n < 0 {
-                    None
-                } else {
-                    Some(n as u64)
-                }
-            })
-            .unwrap_or(0);
-        if cached_signers.is_empty() || cached_threshold == 0 {
-            return Some("cached quorum-publish has empty signer set");
+        if old == ev.attested {
+            return false;
         }
-        let included = std::collections::HashMap::new();
-        let qctx = entity_quorum::QuorumCtx {
-            attestation_index: &self.attestation_index,
-            content_store: &self.content_store,
-            location_index: &self.location_index,
-            included: &included,
-            resolver_registry: &self.resolver_registry,
-            signer_set_cache: &self.signer_set_cache,
+        let Some(entry) = lifecycle::contacts_entry(&old, actx) else {
+            return false;
         };
-        // Re-derive the recovery's content_hash by re-encoding (cheap
-        // round-trip — already in index but we don't have hash here).
-        let recovery_hash = match att.to_entity() {
-            Ok(e) => e.content_hash,
-            Err(_) => return Some("recovery entity encode failed"),
-        };
-        let valid = entity_quorum::verify_k_of_n_signatures(
-            &recovery_hash,
-            &cached_signers,
-            cached_threshold,
-            &qctx,
+        self.location_index.set(
+            &self.qualify(&path_contact_quorum_publish(&ev.attested)),
+            entry,
         );
-        if !valid {
-            return Some("recovery K-of-N does not satisfy cached quorum-publish signer set");
-        }
-        None
-    }
-
-    fn update_handle_cache_on_recovery(&self, att: &AttestationData) {
-        // Recovery's `attested` is the new handle key. Bind a new
-        // contact-cache pointer; old cache entry is retained per §5.1
-        // "Cache lifetime across rotations" until impl-defined GC.
-        let new_handle = att.attested;
-        // We don't have the new quorum-publish here — that arrives
-        // separately. The cache update happens when the next
-        // quorum-publish for the new key fires seed_contact_quorum_publish_cache.
-        // No-op slot kept here for the post-rotation indexing if we want
-        // to track the rotation event itself.
-        let _ = new_handle;
+        true
     }
 
     fn read_peer_config_controller_grants(&self) -> Option<Vec<GrantEntry>> {
@@ -270,34 +270,90 @@ impl IdentityHandler {
         Some(pc.controller_grants)
     }
 
-    /// Seed the contact-quorum-publish cache for a published_handle.
+    /// ⛔ **`seed_contacts_cache` for `quorum_id`** (IDENTITY §6.3 and
+    /// §9.4; companion DRAFT 14 item 46, DRAFT 15 items 50 and 54). With h the
+    /// `published_handle` of the head of Q's publish chain (items 41, 50):
     ///
-    /// **Convergence assumption (PROPOSAL-CROSS-IMPL-STANDARDIZATION-CATCHUP
-    /// §6 latent-hole tracking):** the write at `path` is unconditional — no
-    /// CAS anchor, no compare-against-existing. The single-writer assumption
-    /// is "for a given `published_handle`, at most one canonical quorum-
-    /// publish exists at a time; processing two concurrently from different
-    /// sources yields last-write-wins under §9.4 recovery, with the
-    /// fail-closed K-of-N gate as the trust anchor that catches divergence".
-    /// If/when identity sync becomes a peer-mirroring surface where multiple
-    /// concurrent publishers are valid, this path is one of the sites that
-    /// the receiver-local CAS/convergent-mirroring primitive (Go track) will
-    /// need to anchor.
-    fn seed_contact_quorum_publish_cache(&self, att: &AttestationData, att_hash: Hash) {
-        let handle = att
-            .properties
-            .iter()
-            .find_map(|(k, v)| {
-                if k.as_text() == Some("published_handle") {
-                    v.as_bytes()
-                } else {
-                    None
-                }
-            })
-            .and_then(|b| Hash::from_bytes(b).ok());
-        if let Some(h) = handle {
-            let path = self.qualify(&path_contact_quorum_publish(&h));
-            self.location_index.set(&path, att_hash);
+    /// - **no entry for h:** the head seeds it only when **h itself signed
+    ///   it** — a `system/signature` by h over the head's content hash, core
+    ///   §3.5's read recipe (item 54). DRAFT 14 asked instead for a live
+    ///   handle cert verified as Q's, which proved only Q's claim: Q′
+    ///   certifies the victim's handle as its own controller and seeds every
+    ///   contact with no entry for it; and in the four-key shape the
+    ///   identifier cert is internal, so no contact ever held it.
+    /// - **a live entry:** the head replaces it only if its `supersedes`
+    ///   chain runs back to the cached publish, every link verifying over its
+    ///   predecessor's keys as written (item 46). Agreement with this peer's
+    ///   current set never replaces an entry.
+    /// - **a dead entry** (item 50): a successor that links back to it, or a
+    ///   head of the **same quorum's** chain that h has signed — h's signature
+    ///   over THAT head. A dead entry that read as empty would reopen the
+    ///   first-seed race item 54 closes.
+    ///
+    /// A fork, or a chain whose only candidate is revoked, seeds nothing.
+    /// Returns the hash seeded.
+    pub(crate) fn seed_contacts_cache(&self, quorum_id: &Hash) -> Option<Hash> {
+        let included = std::collections::HashMap::new();
+        let actx = self.ctx(&included);
+        let qctx = actx.quorum_ctx();
+        if !entity_quorum::is_quorum_id(quorum_id, &qctx) {
+            return None;
+        }
+        let entity_quorum::PublishHead::Head(head, publish) =
+            entity_quorum::publish_head(quorum_id, None, &qctx)
+        else {
+            return None;
+        };
+        let handle = entity_quorum::published_handle(&publish)?;
+        let handle_signed = || {
+            entity_attestation::verify_specific_signer(
+                &head,
+                &publish,
+                &handle,
+                &actx.attestation_ctx(),
+            )
+        };
+        if let Some(cached) = lifecycle::contacts_entry(&handle, &actx) {
+            if cached == head {
+                return None;
+            }
+            let linked = entity_quorum::publish_links_back(&head, &publish, &cached, &qctx);
+            let revived = !linked
+                && lifecycle::entry_dead(&cached, &actx)
+                && lifecycle::cached_publish(&cached, &actx)
+                    .is_some_and(|p| p.attesting == *quorum_id)
+                && handle_signed();
+            if !linked && !revived {
+                return None;
+            }
+        } else if !handle_signed() {
+            return None;
+        }
+        self.location_index
+            .set(&self.qualify(&path_contact_quorum_publish(&handle)), head);
+        Some(head)
+    }
+}
+
+/// A lifecycle refusal on the wire: `404 attestation_not_found` for a target
+/// that is not found, else `400 attestation_not_verified` (items 52, 55).
+pub(crate) fn lifecycle_refusal(r: &LifecycleRefusal) -> HandlerResult {
+    match r {
+        LifecycleRefusal::TargetNotFound(m) => {
+            error(STATUS_NOT_FOUND, CODE_ATTESTATION_NOT_FOUND, m)
+        }
+        LifecycleRefusal::NotVerified(m) => {
+            error(STATUS_BAD_REQUEST, CODE_ATTESTATION_NOT_VERIFIED, m)
         }
     }
 }
+
+/// IDENTITY's 400 slot outside its table is core §3.3's default (item 47).
+const CODE_INVALID_REQUEST: &str = "invalid_request";
+
+/// IDENTITY §6's `400` row for a statement that does not verify (companion
+/// DRAFT 15 item 52).
+pub(crate) const CODE_ATTESTATION_NOT_VERIFIED: &str = "attestation_not_verified";
+
+/// IDENTITY §6's `404` row for an absent attestation (item 47).
+const CODE_ATTESTATION_NOT_FOUND: &str = "attestation_not_found";

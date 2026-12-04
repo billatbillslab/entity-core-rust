@@ -705,3 +705,48 @@ the handshake that ran. It was checked explicitly against our peer over both bin
 reasoned about, and the check passes on both. ⚠ **A packet addressed to someone else (we were
 `cc:` at best) carried the most directly useful finding of the day** — which is the argument for
 reading the ones not addressed to us.
+
+## An architect's per-seat "check" is a hypothesis, and so is the sentence you think you built
+
+*(2026-11-03, companion DRAFT 13; candidate — an instance of "an enumeration in a ruling is a
+hypothesis about your tree", in the per-seat-table shape.)*
+
+- **Arch's §4 table read our tree at `db60b47` and said item 42 was *"built; check"*.** It was
+  a real defect: `entitled_signers_arriving` selected from the content store, which a merge
+  fills with everything it **carries**. go's identical row was the same defect at go, and so was
+  its *"D order unchanged"*. ⭐ **go's relay said so in its own words** ("the arch 'check' was a
+  real defect at go") — the relay was the better reading again (F122). **A "check" cell is a
+  reading done without building; treat it as "build the control row and see".** Ours:
+  `item_42_a_keeper_selects_from_what_the_merge_binds_not_what_it_carries`.
+- **And we built DRAFT 12 item 38 from the proposal text, not the packet, and still missed a
+  sentence of it**: *"Every other refusal QUORUM's operations answer carries its status's default
+  code."* It sits at the end of an item whose subject is the fork, so a build that took the item
+  as *"add the fork row"* stopped before it. Four undefined QUORUM 400 codes stayed on the wire
+  for a round (`invalid_threshold`, `signer_set_failed`, `encode_failed`, `store_failed`); go
+  found the same four-of-a-kind at its seat. **Enforcement:** for each item you build, list every
+  `[MUST]`-bearing sentence of it and name the site that implements each — a sentence with no
+  site is either a check you owe or a "not ours" you write down. `status_code_vocabulary.rs` is
+  the gate that would have shown it, had the codes been read against QUORUM's new §6.6 rather
+  than frozen as emitted (the freeze records what we EMIT, `AGENTS.md`).
+
+## A session cut short drops the writes nobody checks: the watermark and the changelog
+
+*(2026-11-05; candidate, bit us once. No enforcement point yet.)*
+
+A round ran out of host disk midway (btrfs metadata full). The next session found the code
+committed, but two of the round's writes had never happened, and **both read as clean**:
+
+- **Three `entity-browser-rust` packets addressed `To:` us had been read and acted on** (one
+  produced a doc fix), and **no tracker row was written and no watermark moved**. The tracker
+  still printed a watermark two packets old, which is indistinguishable from *"nothing since"*.
+- **Three code commits carrying a breaking wire change had no `CHANGELOG.md` entry.** Every
+  earlier round had one, and nothing checks for it.
+
+Neither is a new rule: both are writes the round's close-out owes. What failed is that the
+close-out lived in the session's head, and **the session that dies takes it with it**.
+**On resuming an interrupted round, before anything else:** (1) for every tracker, list the
+counterpart's outbox past the watermark and check that each packet `To:` us has a row; (2) `git
+log --oneline <last CHANGELOG commit>..` over code paths, and check each `feat`/`fix` is in the
+`[Unreleased]` section. A script that does (1) across `TRACKER-*.md` would make this a check, and
+then this entry is deleted.
+

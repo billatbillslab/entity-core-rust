@@ -3,13 +3,12 @@
 //! target's same-tier path, per EXTENSION-IDENTITY §6 + EXTENSION-ATTESTATION
 //! §6.3.
 
-use entity_attestation::{persist_attestation, AttestationData, KIND_REVOCATION};
+use entity_attestation::{AttestationData, KIND_REVOCATION};
 use entity_ecf::text;
 use entity_handler::{
     HandlerContext, HandlerError, HandlerResult, STATUS_BAD_REQUEST, STATUS_NOT_FOUND,
 };
 use entity_hash::Hash;
-use entity_quorum::{is_quorum_id, QuorumCtx};
 
 use crate::data::{decode_map, field_hash, field_string_opt};
 use crate::handler::{error, revoke_attestation_result, IdentityHandler};
@@ -38,7 +37,7 @@ impl IdentityHandler {
         //   1. Decode target_hash + optional reason from request.
         //   2. Load target attestation from index.
         //   3. Validate target is identity-context kind.
-        //   4. Walk chain from target back to its trusted quorum.
+        //   4. The revoking quorum: this reader's anchor for the target (item 56).
         //   5. Build revocation AttestationData with attesting=quorum_id.
         //   6. Persist at the target's same-tier path.
         let map = match decode_map(&ctx.params.data) {
@@ -56,55 +55,26 @@ impl IdentityHandler {
             None => {
                 return Ok(error(
                     STATUS_NOT_FOUND,
-                    "target_not_found",
+                    "attestation_not_found",
                     &format!("attestation {:?} not in index", target_hash),
                 ));
             }
         };
 
-        // §3.6 chain walk back to the trusted quorum. Identity revoke
-        // requires a quorum-rooted target so the revocation entity's
-        // `attesting` field is the quorum_id.
+        // ⛔ **The revoking quorum is this reader's anchor for the target's
+        // identity, never the root of the target's chain** (companion DRAFT
+        // 16 item 56). A root is not an authority (item 55), and a revocation
+        // authored by one would not count here — item 56 judges it by the
+        // same anchor. This walked the chain and took its root.
         let actx = self.ctx(&ctx.included);
-        let attestation_actx = actx.attestation_ctx();
-        let resolver_registry = &self.resolver_registry;
-        let signer_set_cache = &self.signer_set_cache;
-        let chain = entity_attestation::walk_attesting_chain_with(
-            &target_hash,
-            &target,
-            |a, c| {
-                is_quorum_id(
-                    &a.attesting,
-                    &QuorumCtx {
-                        attestation_index: c.index,
-                        content_store: c.content_store,
-                        location_index: c.location_index,
-                        included: c.included,
-                        resolver_registry,
-                        signer_set_cache,
-                    },
-                )
-            },
-            entity_attestation::DEFAULT_MAX_DEPTH,
-            &attestation_actx,
-            // ⛔ IDENTITY's `admissible` (companion DRAFT 8 item 18 step 5):
-            // the walk traverses only links identity would accept. Under the
-            // substrate default (single-sig as `attesting`) a quorum's K-of-N
-            // controller cert is never a candidate, and every chain through
-            // one stopped short of the quorum.
-            &|h, a| crate::validation::identity_statement_verified(h, a, &actx),
-        );
-        let chain = match chain {
-            Some(c) if !c.is_empty() => c,
-            _ => {
-                return Ok(error(
-                    STATUS_BAD_REQUEST,
-                    "chain_to_quorum_not_found",
-                    "target's chain does not terminate at a known quorum",
-                ));
-            }
+        let named = crate::lifecycle::named_handle(&target_hash, &target, &actx);
+        let Some(quorum_id) = crate::lifecycle::reader_anchor_for(&named, &actx) else {
+            return Ok(error(
+                STATUS_BAD_REQUEST,
+                "invalid_request",
+                "this peer holds no anchor for the target's identity",
+            ));
         };
-        let quorum_id = chain.last().expect("non-empty chain").1.attesting;
 
         // Build revocation properties (kind=revocation + optional reason),
         // ECF-sorted.
@@ -124,7 +94,7 @@ impl IdentityHandler {
         };
         let rev_entity = match rev_att.to_entity() {
             Ok(e) => e,
-            Err(e) => return Ok(error(STATUS_BAD_REQUEST, "encode_failed", &e.to_string())),
+            Err(e) => return Ok(error(STATUS_BAD_REQUEST, "invalid_request", &e.to_string())),
         };
         let rev_hash = rev_entity.content_hash;
 
@@ -153,7 +123,7 @@ impl IdentityHandler {
                     None => {
                         return Ok(error(
                             STATUS_BAD_REQUEST,
-                            "embedded_target_no_revocation_path",
+                            "invalid_request",
                             "cannot revoke an embedded-mode target (no tree path)",
                         ));
                     }
@@ -169,14 +139,19 @@ impl IdentityHandler {
             }
         };
 
-        if let Err(e) = persist_attestation(
-            &self.content_store,
-            &self.location_index,
-            &self.attestation_index,
-            &path,
-            rev_att,
-        ) {
-            return Ok(error(STATUS_BAD_REQUEST, "store_failed", &e.to_string()));
+        // Item 45: the revocation's same-tier path is derived here. ATTESTATION
+        // leaves paths to its consumers (§7), so the frame is IDENTITY's.
+        if let Err(e) = self.check_derived_path(ctx, "system/identity", "revoke_attestation", &path)
+        {
+            return Ok(e);
+        }
+        if let Err(e) = self.persist_kept(ctx, &path, rev_att.clone()) {
+            return Ok(error(STATUS_BAD_REQUEST, "invalid_request", &e.to_string()));
+        }
+        // §6.3 phase 1 on a local create (companion DRAFT 15 item 52). A
+        // revocation that does not verify revokes nothing, so no cascade.
+        if let Some(refused) = self.local_create_refused(&rev_hash, &rev_att) {
+            return Ok(refused);
         }
 
         // Side effect: if the target was a controller-cert, revoke the

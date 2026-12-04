@@ -1087,13 +1087,17 @@ async fn quorum_update_keeps_its_entitled_signers_carried_signatures() {
         caller_capability: None,
         principal_capability: None,
         serve_bound: None,
-        peer_root: false,
+        // No capability is the PEER'S OWN ACT (§6.8 row 3): a wire dispatch
+        // always carries one. `event_binding` checks a caller's authority over
+        // the derived event path, so a context with neither is one production
+        // cannot build.
+        peer_root: true,
         execute: entity_entity::Entity::new("test/execute", vec![0xa0]).unwrap(),
         params,
         pattern: String::new(),
         suffix: String::new(),
         resource_target: Some(entity_capability::ResourceTarget {
-            targets: vec![format!("/test/{}", path_quorum_event(&q, &u_hash))],
+            targets: vec![format!("/test/{}", path_quorum(&q))],
             exclude: vec![],
         }),
         author: None,
@@ -1220,7 +1224,8 @@ fn quorum_op_ctx(
         caller_capability: None,
         principal_capability: None,
         serve_bound: None,
-        peer_root: false,
+        // The peer's own act (§6.8 row 3) — see the fixture above.
+        peer_root: true,
         execute: entity_entity::Entity::new("test/execute", vec![0xa0]).unwrap(),
         params: entity_entity::Entity::new("test/params", entity_ecf::to_ecf(&Value::Map(params)))
             .unwrap(),
@@ -1333,11 +1338,685 @@ async fn a_fork_is_a_reason_on_verify_and_409_on_publish() {
             ),
             (text("threshold"), entity_ecf::integer(1)),
         ],
-        Some(format!("/test/{}", path_quorum_event(&q, &Hash::zero()))),
+        Some(format!("/test/{}", path_quorum(&q))),
     );
     let refused = handler.handle(&publish).await.unwrap();
     assert_eq!(refused.status, 409);
     let err: Value = ciborium::from_reader(refused.result.data.as_slice()).unwrap();
     let em = err.into_map().unwrap();
     assert_eq!(field(&em, "code"), Some(&text("quorum_chain_forked")));
+}
+
+/// Bind and index a `quorum-publish` of `q` naming `signers` (keys) at
+/// `threshold`, superseding `supersedes`, signed by `sign_with`.
+fn add_publish(
+    h: &mut Harness,
+    q: Hash,
+    signers: &[&str],
+    threshold: u64,
+    supersedes: Option<Hash>,
+    sign_with: &[&str],
+) -> (Hash, AttestationData) {
+    add_publish_naming(h, q, signers, threshold, supersedes, None, sign_with)
+}
+
+/// [`add_publish`] with a `published_handle` — two publishes that differ in
+/// it alone are two entities.
+fn add_publish_naming(
+    h: &mut Harness,
+    q: Hash,
+    signers: &[&str],
+    threshold: u64,
+    supersedes: Option<Hash>,
+    published_handle: Option<Hash>,
+    sign_with: &[&str],
+) -> (Hash, AttestationData) {
+    let mut props = vec![
+        (text("kind"), text(crate::KIND_QUORUM_PUBLISH)),
+        (
+            text("signers"),
+            Value::Array(
+                signers
+                    .iter()
+                    .map(|n| Value::Bytes(h.peer(n).to_bytes().to_vec()))
+                    .collect(),
+            ),
+        ),
+        (text("threshold"), entity_ecf::integer(threshold as i64)),
+    ];
+    if let Some(handle) = published_handle {
+        props.push((
+            text("published_handle"),
+            Value::Bytes(handle.to_bytes().to_vec()),
+        ));
+    }
+    props.sort_by(|a, b| a.0.as_text().unwrap_or("").cmp(b.0.as_text().unwrap_or("")));
+    let att = AttestationData {
+        attesting: q,
+        attested: q,
+        properties: props,
+        supersedes,
+        not_before: None,
+        expires_at: None,
+    };
+    let entity = att.to_entity().unwrap();
+    let hash = entity.content_hash;
+    h.content_store.put(entity).unwrap();
+    h.location_index
+        .set(&format!("/test/{}", path_quorum_event(&q, &hash)), hash);
+    h.attestation_index.insert(hash, att.clone());
+    h.sign_with(&hash, sign_with);
+    (hash, att)
+}
+
+/// ⛔ **A first publish is judged by the CURRENT set** (companion DRAFT 13
+/// item 41; §4's row). Q = [F], U → [N] signed by F; a first publish naming
+/// [N], signed by N → valid through item 26's verifier. **Control:** the same
+/// publish signed by F → not valid. A first publish is about none of Q's own
+/// events, so it takes `current_signer_set`, never the entity's set (go's and
+/// py's DRAFT 12 reading, arch `-11-03-a` §2a).
+#[test]
+fn a_first_publish_is_judged_by_the_current_set() {
+    let run = |signer: &str| {
+        let mut h = Harness::new();
+        h.add_peer("f");
+        h.add_peer("n");
+        let q = h.add_quorum(&["f"], 1, None);
+        h.add_quorum_update(q, &["n"], 1, None, &["f"]);
+        let (p, att) = add_publish(&mut h, q, &["n"], 1, None, &[signer]);
+        entity_attestation::verify_attestation_signature(&p, &att, &h.ctx().attestation_ctx())
+    };
+    assert!(
+        run("n"),
+        "a first publish signed by the current set verifies"
+    );
+    assert!(
+        !run("f"),
+        "control: signed by the entity's set, which U replaced → not valid"
+    );
+}
+
+/// ⛔ **The initial publish compares SETS** (companion DRAFT 13 item 41,
+/// A-R33-1; §4's row). Q = [A, B], K = 2: `quorum:publish` naming `[B, A]`, 2
+/// → `200`. **Control:** `[A]` → `400 invalid_request` (item 38's default
+/// code); so is the right set at the wrong threshold. Before this, every
+/// initial publish was bound whatever it named.
+#[tokio::test]
+async fn the_initial_publish_compares_sets() {
+    use entity_handler::Handler;
+    let mut h = Harness::new();
+    h.add_peer("a");
+    h.add_peer("b");
+    let q = h.add_quorum(&["a", "b"], 2, None);
+    let handler = crate::QuorumHandler::new(
+        h.content_store.clone(),
+        h.location_index.clone(),
+        h.attestation_index.clone(),
+        h.resolver_registry.clone(),
+        h.signer_set_cache.clone(),
+        "test".to_string(),
+    );
+    let publish = |names: &[&str], k: i64| {
+        quorum_op_ctx(
+            "publish",
+            vec![
+                (text("quorum_id"), Value::Bytes(q.to_bytes().to_vec())),
+                (
+                    text("signers"),
+                    Value::Array(
+                        names
+                            .iter()
+                            .map(|n| Value::Bytes(h.peer(n).to_bytes().to_vec()))
+                            .collect(),
+                    ),
+                ),
+                (text("threshold"), entity_ecf::integer(k)),
+            ],
+            Some(format!("/test/{}", path_quorum(&q))),
+        )
+    };
+    let code = |r: &entity_handler::HandlerResult| {
+        let v: Value = ciborium::from_reader(r.result.data.as_slice()).unwrap();
+        field(&v.into_map().unwrap(), "code").and_then(|c| c.as_text().map(str::to_string))
+    };
+    let permuted = handler.handle(&publish(&["b", "a"], 2)).await.unwrap();
+    assert_eq!(permuted.status, 200, "a permutation of the set is the set");
+    for (names, k, why) in [
+        (&["a"][..], 2, "a subset"),
+        (&["a", "b"][..], 1, "the set at another threshold"),
+    ] {
+        let refused = handler.handle(&publish(names, k)).await.unwrap();
+        assert_eq!(
+            (refused.status, code(&refused).as_deref()),
+            (400, Some("invalid_request")),
+            "control: {why} → 400 with the default code"
+        );
+    }
+}
+
+/// ⛔ **A self-event binds at its own path, never at the resource** (QUORUM
+/// §3.2 / §3.3 *"Stored at"*). `quorum:publish` and `quorum:update` naming
+/// the QUORUM's path as resource — go's validator and our own SDK do — bound
+/// the event over the quorum entity, and nothing verified as Q again. After
+/// both: Q is still bound at its path, `is_quorum_id` holds, and each event is
+/// at `system/quorum/{q}/event/{hash}`. And a caller whose capability does not
+/// cover the derived event path is `403 capability_denied` (§6.8 row 1).
+#[tokio::test]
+async fn a_self_event_binds_at_its_own_path_never_over_the_quorum() {
+    use entity_handler::Handler;
+    let mut h = Harness::new();
+    h.add_peer("a");
+    let q = h.add_quorum(&["a"], 1, None);
+    // The local peer is A, a real peer-id, so §6.3's frame is computed as
+    // in production; Q is bound where the harness binds it.
+    let pid = h.keypairs["a"].peer_id().to_string();
+    let bound_at = format!("/test/{}", path_quorum(&q));
+    let q_bound = h.location_index.get(&bound_at);
+    let q_path = format!("/{pid}/{}", path_quorum(&q));
+    let handler = crate::QuorumHandler::new(
+        h.content_store.clone(),
+        h.location_index.clone(),
+        h.attestation_index.clone(),
+        h.resolver_registry.clone(),
+        h.signer_set_cache.clone(),
+        pid.clone(),
+    );
+    let a = Value::Array(vec![Value::Bytes(h.peer("a").to_bytes().to_vec())]);
+    let qid = || (text("quorum_id"), Value::Bytes(q.to_bytes().to_vec()));
+    let publish = quorum_op_ctx(
+        "publish",
+        vec![
+            qid(),
+            (text("signers"), a.clone()),
+            (text("threshold"), entity_ecf::integer(1)),
+        ],
+        Some(q_path.clone()),
+    );
+    let update = quorum_op_ctx(
+        "update",
+        vec![
+            qid(),
+            (text("new_signers"), a),
+            (text("new_threshold"), entity_ecf::integer(1)),
+        ],
+        Some(q_path.clone()),
+    );
+    for (ctx, field_name) in [(publish, "publish_hash"), (update, "update_hash")] {
+        let r = handler.handle(&ctx).await.unwrap();
+        assert_eq!(r.status, 200, "{field_name}");
+        let m = result_map(&r);
+        let e = Hash::from_bytes(field(&m, field_name).unwrap().as_bytes().unwrap()).unwrap();
+        assert_eq!(
+            h.location_index
+                .get(&format!("/{pid}/{}", path_quorum_event(&q, &e))),
+            Some(e),
+            "the event is at its own path"
+        );
+        assert_eq!(
+            h.location_index.get(&bound_at),
+            q_bound,
+            "Q is still bound at its path"
+        );
+        assert_eq!(
+            h.location_index.get(&q_path),
+            None,
+            "nothing is bound at the resource"
+        );
+        assert!(is_quorum_id(&q, &h.ctx()), "Q is still a quorum");
+    }
+
+    // A caller holding `resources` = `covers`, with a granter that resolves
+    // (from the envelope), so a refusal is the path's and nothing else's.
+    let a_id = h.content_store.get(&h.peer("a")).unwrap();
+    let as_caller = |covers: &str, n: i64| {
+        let cap = entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: vec![entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(vec!["system/quorum".into()]),
+                resources: entity_capability::PathScope::new(vec![covers.to_string()]),
+                operations: entity_capability::IdScope::new(vec!["publish".into()]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            }],
+            granter: entity_capability::Granter::Single(a_id.content_hash),
+            grantee: Hash::zero(),
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+        };
+        let mut ctx = quorum_op_ctx(
+            "publish",
+            vec![
+                qid(),
+                (
+                    text("signers"),
+                    Value::Array(vec![Value::Bytes(h.peer("a").to_bytes().to_vec())]),
+                ),
+                (text("threshold"), entity_ecf::integer(1)),
+                (
+                    text("properties"),
+                    Value::Map(vec![(text("n"), entity_ecf::integer(n))]),
+                ),
+            ],
+            Some(q_path.clone()),
+        );
+        ctx.peer_root = false;
+        ctx.principal_capability = Some(cap.clone());
+        ctx.caller_capability = Some(cap);
+        ctx.included.insert(a_id.content_hash, a_id.clone());
+        // The serve bound dispatch builds: the handler's OWN declaration over
+        // an empty own grant — never one the fixture supplies, which is how
+        // an undeclared bound (row 1 admits nothing) stayed invisible here.
+        ctx.serve_bound = Some(entity_capability::ServeBound::for_handler(
+            handler.max_scope(),
+            &entity_capability::CapabilityToken {
+                minted_under: None,
+                grants: Vec::new(),
+                granter: entity_capability::Granter::Single(Hash::zero()),
+                grantee: Hash::zero(),
+                parent: None,
+                created_at: 0,
+                expires_at: None,
+                not_before: None,
+                delegation_caveats: None,
+            },
+        ));
+        ctx
+    };
+    let refused = handler.handle(&as_caller(&q_path, 2)).await.unwrap();
+    assert_eq!(
+        refused.status, 403,
+        "a capability over the quorum's path alone does not cover the derived event path"
+    );
+    let control = handler
+        .handle(&as_caller(&format!("{q_path}/*"), 3))
+        .await
+        .unwrap();
+    assert_eq!(
+        control.status, 200,
+        "control: one that covers the event path → 200"
+    );
+}
+
+// ===========================================================================
+// Companion DRAFT 14 item 41 — a publish is anchored or continues one that
+// verifies; two heads are a fork
+// ===========================================================================
+
+fn publish_ok(h: &Harness, p: &(Hash, AttestationData)) -> bool {
+    entity_attestation::verify_attestation_signature(&p.0, &p.1, &h.ctx().attestation_ctx())
+}
+
+/// ⛔ **A first publish, after an update** (DRAFT 14 §4). Q = [F]; P names [F],
+/// signed by F → verifies. U → [N], signed by F → P does not verify at a
+/// reader that holds U. P′ supersedes P, names [N], signed by F and N →
+/// verifies and is the head. **Control:** P″ supersedes P, names [N] with a
+/// different `published_handle`, signed by F only → does not verify: C's
+/// fields without C's signatures carry the retired set's payload (hole A).
+#[test]
+fn item41_a_first_publish_after_an_update() {
+    let mut h = Harness::new();
+    h.add_peer("f");
+    h.add_peer("n");
+    let q = h.add_quorum(&["f"], 1, None);
+    let p = add_publish(&mut h, q, &["f"], 1, None, &["f"]);
+    assert!(
+        publish_ok(&h, &p),
+        "anchored at the entity's set, before any update"
+    );
+    h.add_quorum_update(q, &["n"], 1, None, &["f"]);
+    assert!(!publish_ok(&h, &p), "after U, P names a set that is not C");
+    let p1 = add_publish(&mut h, q, &["n"], 1, Some(p.0), &["f", "n"]);
+    assert!(publish_ok(&h, &p1), "P′ names C and C signs it");
+    match crate::publish_head(&q, None, &h.ctx()) {
+        crate::PublishHead::Head(head, _) => assert_eq!(head, p1.0, "P′ is the head"),
+        other => panic!("expected P′ as the head, got {other:?}"),
+    }
+    let handle_f = h.peer("f");
+    let p2 = add_publish_naming(&mut h, q, &["n"], 1, Some(p.0), Some(handle_f), &["f"]);
+    assert!(
+        !publish_ok(&h, &p2),
+        "control: names C, signed only by the retired set → not valid"
+    );
+}
+
+/// ⛔ **A retired set's chain does not verify** (DRAFT 14 §4; the DRAFT 13
+/// hole). After U → [N], F signs a first publish naming [F] and a successor of
+/// it naming [X] → neither verifies at a reader that holds U. **DRAFT 13
+/// verified the successor** over its predecessor's keys, whether or not the
+/// predecessor verified. **Control:** at a reader that holds no update, both
+/// verify — first-contact trust, pinned rather than hidden.
+#[test]
+fn item41_a_retired_sets_chain_does_not_verify() {
+    let run = |holds_update: bool| {
+        let mut h = Harness::new();
+        h.add_peer("f");
+        h.add_peer("n");
+        h.add_peer("x");
+        let q = h.add_quorum(&["f"], 1, None);
+        if holds_update {
+            h.add_quorum_update(q, &["n"], 1, None, &["f"]);
+        }
+        let first = add_publish(&mut h, q, &["f"], 1, None, &["f"]);
+        let next = add_publish(&mut h, q, &["x"], 1, Some(first.0), &["f"]);
+        (publish_ok(&h, &first), publish_ok(&h, &next))
+    };
+    assert_eq!(
+        run(true),
+        (false, false),
+        "a reader that holds U accepts neither"
+    );
+    assert_eq!(
+        run(false),
+        (true, true),
+        "control: no update held → both verify"
+    );
+}
+
+/// ⛔ **Two heads determine nothing** (DRAFT 14 §4) — two verifying publishes
+/// that supersede one publish, including when both name the same set.
+#[test]
+fn item41_two_heads_are_a_fork() {
+    let mut h = Harness::new();
+    h.add_peer("f");
+    let q = h.add_quorum(&["f"], 1, None);
+    let p = add_publish(&mut h, q, &["f"], 1, None, &["f"]);
+    match crate::publish_head(&q, None, &h.ctx()) {
+        crate::PublishHead::Head(head, _) => assert_eq!(head, p.0),
+        other => panic!("one publish is the head, got {other:?}"),
+    }
+    let handle_f = h.peer("f");
+    let a = add_publish_naming(&mut h, q, &["f"], 1, Some(p.0), Some(handle_f), &["f"]);
+    let b = add_publish(&mut h, q, &["f"], 1, Some(p.0), &["f"]);
+    assert!(publish_ok(&h, &a) && publish_ok(&h, &b), "both verify");
+    match crate::publish_head(&q, None, &h.ctx()) {
+        crate::PublishHead::Forked(heads) => {
+            let mut want = vec![a.0, b.0];
+            want.sort_by_key(|x| x.to_bytes());
+            assert_eq!(heads, want);
+        }
+        other => panic!("two heads naming the same set are a fork, got {other:?}"),
+    }
+}
+
+/// ⛔ **A publish continues only an UNREVOKED predecessor** (item 41 clause
+/// 2, item 33). Q = [F]; P0 names [F] (anchored); P1 supersedes P0, names [X],
+/// signed by F → verifies by continuing. Q revokes P0, signed by P0's keys →
+/// P1 no longer verifies.
+#[test]
+fn item41_a_revoked_predecessor_continues_nothing() {
+    let mut h = Harness::new();
+    h.add_peer("f");
+    h.add_peer("x");
+    let q = h.add_quorum(&["f"], 1, None);
+    let p0 = add_publish(&mut h, q, &["f"], 1, None, &["f"]);
+    let p1 = add_publish(&mut h, q, &["x"], 1, Some(p0.0), &["f"]);
+    assert!(
+        publish_ok(&h, &p1),
+        "continues an anchored, unrevoked publish"
+    );
+    add_revocation(&mut h, q, p0.0, &["f"]);
+    assert!(
+        !publish_ok(&h, &p1),
+        "its predecessor is revoked → not valid"
+    );
+}
+
+/// ⛔ **A revoked publish verifies and is NOT a head** (companion DRAFT 15
+/// item 50). Q = [F]; P1 names [F]; P2 supersedes P1, naming [X] (a different
+/// set, or P3 below would BE P2 — go's trap); Q revokes P2 → P2 still
+/// verifies, P1 stays superseded, and the chain has no head. P3 continuing
+/// P1 then IS the head — not a fork, because the revoked P2 is not a head.
+#[test]
+fn item50_a_revoked_publish_is_not_a_head() {
+    let mut h = Harness::new();
+    h.add_peer("f");
+    h.add_peer("x");
+    h.add_peer("y");
+    let q = h.add_quorum(&["f"], 1, None);
+    let p1 = add_publish(&mut h, q, &["f"], 1, None, &["f"]);
+    let p2 = add_publish(&mut h, q, &["x"], 1, Some(p1.0), &["f"]);
+    match crate::publish_head(&q, None, &h.ctx()) {
+        crate::PublishHead::Head(head, _) => assert_eq!(head, p2.0, "control: P2 heads"),
+        other => panic!("P2 is the head before it is revoked, got {other:?}"),
+    }
+    assert!(
+        !crate::publish_is_revoked(&p2.0, &h.ctx()),
+        "control: not revoked yet"
+    );
+    // Revoking a publish takes K of its own snapshot (items 26, 33): P2's [X].
+    add_revocation(&mut h, q, p2.0, &["x"]);
+    assert!(crate::publish_is_revoked(&p2.0, &h.ctx()), "Q revoked P2");
+    assert!(publish_ok(&h, &p2), "a revoked publish still verifies");
+    assert!(
+        matches!(
+            crate::publish_head(&q, None, &h.ctx()),
+            crate::PublishHead::None
+        ),
+        "P2 is not a head and P1 stays superseded: no head"
+    );
+    let p3 = add_publish(&mut h, q, &["y"], 1, Some(p1.0), &["f"]);
+    assert_ne!(p3.0, p2.0, "fixture: P3 is not P2");
+    match crate::publish_head(&q, None, &h.ctx()) {
+        crate::PublishHead::Head(head, _) => assert_eq!(head, p3.0),
+        other => panic!("P3 continuing P1 is the head, not a fork, got {other:?}"),
+    }
+}
+
+/// ⛔ **The keeper keeps the predecessor's keys and, for a publish naming C,
+/// C's** (item 41, *"who reads it"*). After U → [N]: a successor of P naming
+/// [N] entitles F (P's keys) and N (C); a first publish naming a set that is
+/// not C entitles nobody.
+#[test]
+fn item41_a_keeper_keeps_both_sets_for_a_successor_naming_c() {
+    let mut h = Harness::new();
+    h.add_peer("f");
+    h.add_peer("n");
+    let q = h.add_quorum(&["f"], 1, None);
+    let p = add_publish(&mut h, q, &["f"], 1, None, &["f"]);
+    h.add_quorum_update(q, &["n"], 1, None, &["f"]);
+    let (_, successor) = add_publish(&mut h, q, &["n"], 1, Some(p.0), &[]);
+    let mut got = crate::helpers::entitled_signers(&successor, &h.ctx());
+    got.sort_by_key(|x| x.to_bytes());
+    let mut want = vec![h.peer("f"), h.peer("n")];
+    want.sort_by_key(|x| x.to_bytes());
+    assert_eq!(got, want);
+    let handle_n = h.peer("n");
+    let (_, stale) = add_publish_naming(&mut h, q, &["f"], 1, None, Some(handle_n), &[]);
+    // Its `published_handle` only (companion DRAFT 15 item 54): the handle's
+    // signature is what seeds a contact, and the keeper runs before anyone
+    // knows whether this publish heads its chain.
+    assert_eq!(
+        crate::helpers::entitled_signers(&stale, &h.ctx()),
+        vec![handle_n],
+        "a first publish not naming C entitles nobody but its handle"
+    );
+}
+
+// ===========================================================================
+// Companion DRAFT 14 items 44 and 47 — what `:update`/`:publish` name, and
+// QUORUM's two new rows
+// ===========================================================================
+
+fn handler_for(h: &Harness) -> crate::QuorumHandler {
+    crate::QuorumHandler::new(
+        h.content_store.clone(),
+        h.location_index.clone(),
+        h.attestation_index.clone(),
+        h.resolver_registry.clone(),
+        h.signer_set_cache.clone(),
+        "test".to_string(),
+    )
+}
+
+fn status_code(r: &entity_handler::HandlerResult) -> (u32, Option<String>) {
+    let v: Value = ciborium::from_reader(r.result.data.as_slice()).unwrap();
+    let code = v
+        .into_map()
+        .ok()
+        .and_then(|m| field(&m, "code").and_then(|c| c.as_text().map(str::to_string)));
+    (r.status, code)
+}
+
+fn update_params(q: &Hash, to: &Hash) -> Vec<(Value, Value)> {
+    vec![
+        (
+            text("new_signers"),
+            Value::Array(vec![Value::Bytes(to.to_bytes().to_vec())]),
+        ),
+        (text("new_threshold"), entity_ecf::integer(1)),
+        (text("quorum_id"), Value::Bytes(q.to_bytes().to_vec())),
+    ]
+}
+
+/// ⛔ **`:update` and `:publish` name the quorum, and the handler compares**
+/// (item 44). A resource naming another quorum → `400 invalid_request`, and
+/// nothing binds. **Control:** naming Q → `200`.
+#[tokio::test]
+async fn item44_update_and_publish_refuse_a_resource_naming_another_quorum() {
+    use entity_handler::Handler;
+    let mut h = Harness::new();
+    h.add_peer("f");
+    h.add_peer("n");
+    let q = h.add_quorum(&["f"], 1, None);
+    let other = h.add_quorum(&["n"], 1, None);
+    let handler = handler_for(&h);
+    let before = h.location_index.list("/").len();
+    let wrong = quorum_op_ctx(
+        "update",
+        update_params(&q, &h.peer("n")),
+        Some(format!("/test/{}", path_quorum(&other))),
+    );
+    let r = handler.handle(&wrong).await.unwrap();
+    assert_eq!(status_code(&r), (400, Some("invalid_request".into())));
+    let publish = quorum_op_ctx(
+        "publish",
+        vec![
+            (text("quorum_id"), Value::Bytes(q.to_bytes().to_vec())),
+            (
+                text("signers"),
+                Value::Array(vec![Value::Bytes(h.peer("f").to_bytes().to_vec())]),
+            ),
+            (text("threshold"), entity_ecf::integer(1)),
+        ],
+        Some(format!("/test/{}", path_quorum(&other))),
+    );
+    let r = handler.handle(&publish).await.unwrap();
+    assert_eq!(status_code(&r), (400, Some("invalid_request".into())));
+    assert_eq!(h.location_index.list("/").len(), before, "nothing bound");
+    let right = quorum_op_ctx(
+        "update",
+        update_params(&q, &h.peer("n")),
+        Some(format!("/test/{}", path_quorum(&q))),
+    );
+    assert_eq!(handler.handle(&right).await.unwrap().status, 200, "control");
+}
+
+/// ⛔ **`404 quorum_not_found`** (item 47) — `:update`, `:publish` and
+/// `:verify` naming a quorum this peer does not hold. `:update` answered
+/// `200` and BOUND an event under the absent quorum (go's DRAFT 14 row,
+/// measured at our `32f0a32`).
+#[tokio::test]
+async fn item47_an_absent_quorum_is_404_quorum_not_found() {
+    use entity_handler::Handler;
+    let mut h = Harness::new();
+    h.add_peer("f");
+    let handler = handler_for(&h);
+    let absent = Hash::from_bytes(&[[0u8].as_slice(), &[7u8; 32]].concat()).unwrap();
+    let at = Some(format!("/test/{}", path_quorum(&absent)));
+    let want = (404, Some("quorum_not_found".to_string()));
+    let r = handler
+        .handle(&quorum_op_ctx(
+            "update",
+            update_params(&absent, &h.peer("f")),
+            at.clone(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(status_code(&r), want, ":update");
+    assert!(
+        h.location_index.list("/").is_empty(),
+        "nothing bound under it"
+    );
+    let publish = vec![
+        (text("quorum_id"), Value::Bytes(absent.to_bytes().to_vec())),
+        (
+            text("signers"),
+            Value::Array(vec![Value::Bytes(h.peer("f").to_bytes().to_vec())]),
+        ),
+        (text("threshold"), entity_ecf::integer(1)),
+    ];
+    let r = handler
+        .handle(&quorum_op_ctx("publish", publish, at))
+        .await
+        .unwrap();
+    assert_eq!(status_code(&r), want, ":publish");
+    let verify = vec![
+        (
+            text("entity_hash"),
+            Value::Bytes(Hash::zero().to_bytes().to_vec()),
+        ),
+        (text("quorum_id"), Value::Bytes(absent.to_bytes().to_vec())),
+    ];
+    let r = handler
+        .handle(&quorum_op_ctx("verify", verify, None))
+        .await
+        .unwrap();
+    assert_eq!(status_code(&r), want, ":verify");
+}
+
+/// ⛔ **`quorum_resolver_unavailable`** (item 47): a quorum in an unregistered
+/// mode — `:publish` → `400 quorum_resolver_unavailable`; `:verify` → `200
+/// {valid: false, signed_by: [], reason: "quorum_resolver_unavailable"}`, a
+/// read, as it answers a fork.
+#[tokio::test]
+async fn item47_an_unregistered_mode_is_quorum_resolver_unavailable() {
+    use entity_handler::Handler;
+    let mut h = Harness::new();
+    h.add_peer("f");
+    let q = h.add_quorum(&["f"], 1, Some("no-such-mode"));
+    let handler = handler_for(&h);
+    let publish = vec![
+        (text("quorum_id"), Value::Bytes(q.to_bytes().to_vec())),
+        (
+            text("signers"),
+            Value::Array(vec![Value::Bytes(h.peer("f").to_bytes().to_vec())]),
+        ),
+        (text("threshold"), entity_ecf::integer(1)),
+    ];
+    let r = handler
+        .handle(&quorum_op_ctx(
+            "publish",
+            publish,
+            Some(format!("/test/{}", path_quorum(&q))),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        status_code(&r),
+        (400, Some("quorum_resolver_unavailable".into()))
+    );
+    let verify = vec![
+        (
+            text("entity_hash"),
+            Value::Bytes(Hash::zero().to_bytes().to_vec()),
+        ),
+        (text("quorum_id"), Value::Bytes(q.to_bytes().to_vec())),
+    ];
+    let r = handler
+        .handle(&quorum_op_ctx("verify", verify, None))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "a read, not a refusal");
+    let m = result_map(&r);
+    assert_eq!(field(&m, "valid"), Some(&Value::Bool(false)));
+    assert_eq!(field(&m, "signed_by"), Some(&Value::Array(vec![])));
+    assert_eq!(
+        field(&m, "reason"),
+        Some(&text("quorum_resolver_unavailable"))
+    );
 }

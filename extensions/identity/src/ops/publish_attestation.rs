@@ -11,8 +11,8 @@ use entity_hash::Hash;
 use crate::data::{decode_map, field_hash, field_hash_opt, field_string};
 use crate::handler::{error, publish_attestation_result, IdentityHandler};
 use crate::kinds::{Function, Mode};
-use crate::paths::canonical_cert_path;
-use crate::validation::{read_function, read_mode};
+use crate::paths::{canonical_cert_path, path_internal_cert, path_public_cert};
+use crate::validation::read_function;
 
 impl IdentityHandler {
     pub(crate) async fn handle_publish_attestation(
@@ -36,28 +36,23 @@ impl IdentityHandler {
         };
         let new_mode = match Mode::parse(&new_mode_str) {
             Ok(m) => m,
-            Err(e) => return Ok(error(STATUS_BAD_REQUEST, "invalid_mode", &e.to_string())),
+            Err(e) => return Ok(error(STATUS_BAD_REQUEST, "invalid_request", &e.to_string())),
         };
         let contact_id = match field_hash_opt(&map, "contact_id") {
             Ok(v) => v,
             Err(e) => return Ok(error(STATUS_BAD_REQUEST, "invalid_params", &e.to_string())),
         };
-        let cert = match self.attestation_index.get(&attestation_hash) {
-            Some(c) => c,
-            None => return Ok(error(STATUS_NOT_FOUND, "cert_not_found", "")),
-        };
-        let function = read_function(&cert).and_then(Function::parse_optional);
-        if !matches!(function, Some(Function::Agent)) {
+        if matches!(new_mode, Mode::Embedded) {
             return Ok(error(
                 STATUS_BAD_REQUEST,
-                "publish_only_for_agents",
-                "only function=agent certs may be promoted across modes",
+                "invalid_target_mode",
+                "embedded mode has no tree path; use envelope ingestion",
             ));
         }
         if matches!(new_mode, Mode::PerRelationship) && contact_id.is_none() {
             return Ok(error(
                 STATUS_BAD_REQUEST,
-                "missing_contact_id",
+                "invalid_request",
                 "per-relationship mode requires contact_id",
             ));
         }
@@ -66,11 +61,32 @@ impl IdentityHandler {
             None => {
                 return Ok(error(
                     STATUS_BAD_REQUEST,
-                    "embedded_no_path",
+                    "invalid_target_mode",
                     "embedded mode has no tree path; use envelope ingestion",
                 ))
             }
         };
+        // ⛔ **`new_path` is §6.8 row 1 BEFORE phase 1 answers** (companion
+        // DRAFT 15 item 51): it is computable from the hash and the mode, so a
+        // caller whose grant does not reach the target tier gets `403` whether
+        // or not the attestation exists.
+        if let Err(e) =
+            self.check_derived_path(ctx, "system/identity", "publish_attestation", &new_path)
+        {
+            return Ok(e);
+        }
+        let cert = match self.attestation_index.get(&attestation_hash) {
+            Some(c) => c,
+            None => return Ok(error(STATUS_NOT_FOUND, "attestation_not_found", "")),
+        };
+        let function = read_function(&cert).and_then(Function::parse_optional);
+        if !matches!(function, Some(Function::Agent)) {
+            return Ok(error(
+                STATUS_BAD_REQUEST,
+                "not_publishable_kind",
+                "only function=agent certs may be promoted across modes",
+            ));
+        }
 
         // PI-3 (PROPOSAL-IDENTITY-COMPOSITION-CLEANUP §PI-3, Rev 3):
         // publish is a path-MOVE per spec §4.2a + Go's reference
@@ -92,23 +108,29 @@ impl IdentityHandler {
         // branches activate if a future fallible primitive is wired in;
         // we additionally emit a recovery_signal as a defense-in-depth
         // post-condition check (orphaned old-path binding).
-        let cert_mode_str = read_mode(&cert);
-        let cert_contact_id = cert
-            .properties
-            .iter()
-            .find_map(|(k, v)| {
-                if k.as_text() == Some("contact_id") {
-                    v.as_bytes()
-                } else {
-                    None
-                }
-            })
-            .and_then(|b| Hash::from_bytes(b).ok());
-        let old_path: Option<String> = cert_mode_str
-            .and_then(|s| Mode::parse(s).ok())
-            .and_then(|m| canonical_cert_path(m, cert_contact_id.as_ref(), &attestation_hash))
-            .map(|bare| self.qualify(&bare));
+        //
+        // ⚠ **`old_path` is where the cert is bound NOW**, not where its
+        // `mode` property puts it: after one move those differ, and a move
+        // back to the declared tier read as the same path and was a no-op
+        // while the cert sat elsewhere (go `-11-04-c` §4 found it at go).
+        let old_path = self.current_cert_path(&attestation_hash);
 
+        // ⛔ **The same mode is a no-op** (item 51): `200`, nothing bound or
+        // unbound. Phase 3 as written binds the path and then unbinds it.
+        if old_path.as_deref() == Some(new_path.as_str()) {
+            return Ok(publish_attestation_result(attestation_hash, &new_path));
+        }
+        // ⛔ **`unbind(old_path)` is the caller's write too** (item 51): row
+        // 1, checked before phase 3 binds anything, so a refusal leaves both
+        // paths as they were. Without it a caller granted only the target
+        // tier removed a binding from a tier its grant does not reach.
+        if let Some(op) = &old_path {
+            if let Err(e) =
+                self.check_derived_path(ctx, "system/identity", "publish_attestation", op)
+            {
+                return Ok(e);
+            }
+        }
         // (1) bind new — entity itself is unchanged; only its tree
         // binding moves.
         self.location_index.set(&new_path, attestation_hash);
@@ -142,5 +164,22 @@ impl IdentityHandler {
             }
         }
         Ok(publish_attestation_result(attestation_hash, &new_path))
+    }
+
+    /// Where `h` is bound now among its tier paths — internal, public, or
+    /// under any relationship — or `None` when it is bound at none of them.
+    fn current_cert_path(&self, h: &Hash) -> Option<String> {
+        for bare in [path_internal_cert(h), path_public_cert(h)] {
+            let p = self.qualify(&bare);
+            if self.location_index.get(&p) == Some(*h) {
+                return Some(p);
+            }
+        }
+        let suffix = format!("/cert/{}", entity_attestation::hex_segment(h));
+        self.location_index
+            .list(&self.qualify("system/identity/relationships/"))
+            .into_iter()
+            .find(|e| e.hash == *h && e.path.ends_with(&suffix))
+            .map(|e| e.path)
     }
 }

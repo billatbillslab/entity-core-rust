@@ -3048,3 +3048,148 @@ async fn p2_a_readable_grant_and_an_absent_grants_key_both_still_configure() {
 // group definition could no longer hash to each other's path. Both outlive the
 // feature.
 // ---------------------------------------------------------------------------
+
+/// A wide capability link from `granter` (seed) to [`caller_author_hash`],
+/// with `parent`, signed by the granter: `(link, its signature, the granter's
+/// identity)`.
+fn signed_link(seed: u8, parent: Option<Hash>, created_at: u64) -> (Entity, Entity, Entity) {
+    let kp = Keypair::from_seed([seed; 32]);
+    let identity = kp.peer_entity().unwrap();
+    let link = CapabilityToken {
+        minted_under: None,
+        grants: entity_capability::unrestricted_handler_scope(),
+        granter: Granter::Single(identity.content_hash),
+        grantee: caller_author_hash(),
+        parent,
+        created_at,
+        expires_at: None,
+        not_before: None,
+        delegation_caveats: None,
+    }
+    .to_entity()
+    .unwrap();
+    let sig = entity_types::SignatureData {
+        target: link.content_hash,
+        signer: identity.content_hash,
+        signature: kp.sign(&link.content_hash.to_bytes()).to_vec(),
+    }
+    .to_entity()
+    .unwrap();
+    (link, sig, identity)
+}
+
+/// ⛔ **A core retention ends at its event — `configure` at one key**
+/// (post-`0.8.3.30` C DRAFT 10 §6, item 3c; go's `signature_keep_core_
+/// retention_ends_at_removal_or_replacement`). `configure` under a link L
+/// nothing else holds → `keep` of L's signature succeeds; the entry's removal
+/// by a plain write (CAP-3) → `target_not_held`; a `configure` at the same key
+/// whose chain does not contain L → not held; one whose chain contains L → held;
+/// replacing THAT by a configure without L → not held. Driven through a
+/// notifying index carrying the peer's `RetentionEndHook`, because the removal
+/// is a write this handler never sees.
+#[tokio::test]
+async fn a_policy_entrys_retention_ends_at_removal_and_replacement() {
+    let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+    let inner: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+    let kp = Keypair::generate();
+    let identity_entity = kp.peer_entity().unwrap();
+    let pid = kp.peer_id().as_str().to_string();
+    let retentions = Arc::new(entity_store::Retentions::new());
+    let notifying = Arc::new(entity_store::NotifyingLocationIndex::new(
+        inner,
+        Arc::new(|_| {}),
+    ));
+    notifying.register_hook(Arc::new(entity_store::RetentionEndHook::new(
+        retentions.clone(),
+        store.clone(),
+        &pid,
+    )));
+    let li: Arc<dyn LocationIndex> = notifying;
+    let handler = CapabilityHandler::new(
+        store.clone(),
+        li.clone(),
+        pid.clone(),
+        identity_entity.content_hash,
+        identity_entity,
+        entity_crypto::IdentityKeypair::Ed25519(kp.clone_inner()),
+    )
+    .with_retentions(retentions.clone());
+
+    let key = "00".to_string() + &"cd".repeat(32);
+    let path = format!("/{pid}/system/capability/policy/{key}");
+    let grants = vec![GrantEntry {
+        readable: true,
+        handlers: PathScope::new(vec!["system/tree".into()]),
+        resources: PathScope::new(vec![canonicalize("data/*", &pid)]),
+        operations: IdScope::new(vec!["get".into()]),
+        peers: None,
+        constraints: None,
+        allowances: None,
+    }];
+    let (l, l_sig, granter) = signed_link(41, None, 1);
+    let (other, other_sig, other_granter) = signed_link(42, None, 2);
+    let (child, child_sig, child_granter) = signed_link(43, Some(l.content_hash), 3);
+    let configure = |leaf: &Entity, carried: &[&Entity]| {
+        let mut ctx = make_ctx(
+            "configure",
+            policy_entry_params(&key, &grants),
+            Some(CapabilityToken::from_entity(leaf).unwrap()),
+            caller_author_hash(),
+            None,
+        );
+        ctx.included = std::iter::once(leaf)
+            .chain(carried.iter().copied())
+            .map(|e| (e.content_hash, e.clone()))
+            .collect();
+        ctx
+    };
+    let held = || {
+        entity_handler::keep_with_identity(
+            &l_sig,
+            &granter,
+            store.as_ref(),
+            li.as_ref(),
+            &retentions,
+        )
+        .is_ok()
+    };
+    let ok = |r: HandlerResult| assert_eq!(r.status, STATUS_OK, "configure answered {}", r.status);
+
+    ok(handler
+        .handle(&configure(&l, &[&l_sig, &granter]))
+        .await
+        .unwrap());
+    assert!(held(), "the entry configured under L is bound: L is held");
+    li.remove(&path);
+    assert!(
+        !held(),
+        "the entry's removal by a plain write ended its retention"
+    );
+    ok(handler
+        .handle(&configure(&other, &[&other_sig, &other_granter]))
+        .await
+        .unwrap());
+    assert!(
+        !held(),
+        "a configure whose chain does not contain L holds nothing of it"
+    );
+    ok(handler
+        .handle(&configure(
+            &child,
+            &[&child_sig, &child_granter, &l, &l_sig, &granter],
+        ))
+        .await
+        .unwrap());
+    assert!(
+        held(),
+        "a configure whose chain contains L holds it (per target)"
+    );
+    ok(handler
+        .handle(&configure(&other, &[&other_sig, &other_granter]))
+        .await
+        .unwrap());
+    assert!(
+        !held(),
+        "a configure at the same key replaced the entry that relied on L"
+    );
+}

@@ -14,7 +14,7 @@
 pub mod root_tracker;
 pub mod trie;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -1441,6 +1441,14 @@ impl TreeHandler {
                 "tree put: stored"
             );
 
+            // ⛔ **A `put` is an ARRIVAL too** (IDENTITY §6.3, *"regardless of
+            // source"*; identity repair set §7.3, R-5). Only a merge ran the
+            // arrival passes, so a cert written by `put` stayed bound
+            // unjudged — a bypass of the road that is judged. Its one binding
+            // is judged as a one-binding write, after it commits.
+            self.location_index
+                .merge_committed(&[(path.clone(), stored_hash)]);
+
             // ⛔ **Carrying persists nothing — no exception** (post-`0.8.3.30` C
             // §2 item 3). S-10 rev 9 bound the verified signatures `included`
             // carried over the entity this put binds; that wrote in the SIGNER's
@@ -2015,12 +2023,11 @@ impl TreeHandler {
         } else {
             // EXTENSION-TREE §5.2: "When neither [source_prefix nor
             // target_prefix] is provided, bindings use relative paths as-is."
-            // The validator's `merge_dry_run_no_apply` WARN (Applied=1 vs 0)
-            // stems from this spec'd behavior — TreeMerge with no prefix
-            // can't recover the snapshot's original prefix, so target_path
-            // = bare rel_path which never matches the qualified live entry.
-            // Matches Go's behavior; cross-impl WARN is observation-level,
-            // not a spec violation.
+            // As-is is PEER-RELATIVE: each path is qualified to this peer's
+            // namespace (`target_of`, below), as go's namespaced index does.
+            // A merge with no prefix cannot recover the snapshot's original
+            // prefix, so an extract of `src/` lands at `/{peer}/a`, not at
+            // `/{peer}/src/a`.
             String::new()
         };
 
@@ -2047,9 +2054,26 @@ impl TreeHandler {
         // §12.1's MUST is atomicity: a denial on binding 40 of 50 must leave
         // zero writes, not 39. `dry_run` is checked too — a dry run discloses
         // which paths would conflict, which is the §6.7 read half.
+        // ⛔ **No prefix: a relative path is PEER-RELATIVE** (EXTENSION-TREE
+        // §5.2, *"bindings use relative paths as-is"*; core §3.2's
+        // peer-relative paths, which go's namespaced index qualifies). This
+        // wrote the bare relative key, which the boundary check below refuses
+        // `400 invalid_path`, so no prefix-less merge could succeed at a peer
+        // serving a peer-id namespace — go's DRAFT 13 keeper row was the first
+        // to send one (`quorum_keeper_selects_from_what_the_merge_binds`,
+        // `fixture: tree:merge answered 400 "invalid_path"`, at this commit's
+        // parent too). One function names every target, so the authorization
+        // pre-pass, the bind set and the loop cannot disagree.
+        let target_of = |rel_path: &str| -> String {
+            if apply_prefix.is_empty() {
+                qualify(rel_path)
+            } else {
+                format!("{}{}", apply_prefix, rel_path)
+            }
+        };
         let merge_targets: Vec<String> = source_bindings
             .keys()
-            .map(|rel_path| format!("{}{}", apply_prefix, rel_path))
+            .map(|rel_path| target_of(rel_path))
             .collect();
         // ⛔ **Path validation is a property of the BOUNDARY, not of the
         // channel** (§5.4 — 0.8.2.21). These write paths are built by
@@ -2096,9 +2120,36 @@ impl TreeHandler {
         let mut skipped: u64 = 0;
         let mut conflicts: BTreeMap<String, (Hash, Hash, String)> = BTreeMap::new();
         let merge_emit_ctx = Self::build_execution_context(ctx);
+        // What this merge bound, in bind order — the arrival passes' input.
+        let mut bound: Vec<(String, Hash)> = Vec::new();
+
+        // ⛔ **What this merge BINDS, decided before it binds anything**
+        // (companion DRAFT 13 item 42). The keepers select from bound state
+        // and from this set — never from `carried`, which is in the content
+        // store before any binding, so presence there is *carried*. A merge
+        // that carries a quorum or a predecessor and does not bind it gives a
+        // keeper nothing to select by; one that binds it does, in either
+        // order. The arms mirror the loop below: an unbound path, or a
+        // differing binding under `source-wins`.
+        let binds: HashSet<Hash> = if dry_run {
+            HashSet::new()
+        } else {
+            source_bindings
+                .iter()
+                .filter(|(rel_path, source_h)| {
+                    match self.location_index.get(&target_of(rel_path)) {
+                        None => true,
+                        Some(existing_h) => {
+                            existing_h != **source_h && strategy.as_str() == "source-wins"
+                        }
+                    }
+                })
+                .map(|(_, source_h)| *source_h)
+                .collect()
+        };
 
         for (rel_path, source_h) in &source_bindings {
-            let target_path = format!("{}{}", apply_prefix, rel_path);
+            let target_path = target_of(rel_path);
 
             let existing = self.location_index.get(&target_path);
 
@@ -2110,7 +2161,9 @@ impl TreeHandler {
                             *source_h,
                             merge_emit_ctx.clone(),
                             &carried,
+                            &binds,
                         );
+                        bound.push((target_path.clone(), *source_h));
                     }
                     applied += 1;
                 }
@@ -2126,7 +2179,9 @@ impl TreeHandler {
                                     *source_h,
                                     merge_emit_ctx.clone(),
                                     &carried,
+                                    &binds,
                                 );
+                                bound.push((target_path.clone(), *source_h));
                             }
                             conflicts.insert(
                                 target_path,
@@ -2152,6 +2207,14 @@ impl TreeHandler {
                     }
                 }
             }
+        }
+
+        // ⛔ **The arrival passes run over the whole merge, once, after its last
+        // binding** (`entity_store::PostMergeHook`; IDENTITY §6.3). This loop
+        // binds in path order, so a pass judging each binding as it landed
+        // would judge a cert before the quorum it names was reachable.
+        if !bound.is_empty() {
+            self.location_index.merge_committed(&bound);
         }
 
         // Build merge result
@@ -3315,11 +3378,13 @@ mod tests {
             assert_eq!(cbor_map_get(map, "code").as_text(), Some("hash_mismatch"));
         }
 
-        // Row 4 — rows 2 and 3 at once (F200; companion DRAFT 12, arch's
-        // A-K42-4 ruling: *"After admission, `put` checks in this order"*): a
-        // tampered entity with a STALE `expected_hash` is `400`, not `409` —
-        // admission runs before the precondition. A row failing one step
-        // passes under every ordering, so this is the one that pins it.
+        // Row 4 — rows 2 and 3 at once (post-`0.8.3.30` D DRAFT 3 item 2:
+        // *"the path check (§5.4), then, for a write, `put` admission …, then
+        // the `expected_hash` precondition"*; F200's *admission first* reading
+        // is withdrawn, so row 5 below pins the other half): a tampered entity
+        // with a STALE `expected_hash` is `400`, not `409` — admission runs
+        // before the precondition. A row failing one step passes under every
+        // ordering, so this is the one that pins it.
         {
             let tree = make_tree();
             tree.put(&qp("cas/tampered"), make_entity("test", "v1"))
@@ -3354,6 +3419,79 @@ mod tests {
             let val = decode_cbor(&result.result.data);
             let map = val.as_map().unwrap();
             assert_eq!(cbor_map_get(map, "code").as_text(), Some("hash_mismatch"));
+        }
+
+        // Row 5 — the path check before admission (D DRAFT 3 item 2 and its
+        // §4 row; go `-11-03-c` §4: in-process by necessity, since no stock
+        // peer narrows `system/tree`'s serve bound below a dispatch grant). A
+        // caller the path check refuses sends a TAMPERED entity → `403`
+        // whatever it sent. **Control:** a caller that may write P sends the
+        // same → `400 hash_mismatch`. This failed at go (`46467aa`), which had
+        // followed F200 and admitted first.
+        {
+            use entity_capability::{GrantEntry, Granter, IdScope, PathScope};
+            let tampered = || {
+                let e = make_entity("test", "v1");
+                let wrong = Hash::compute("test", &entity_ecf::to_ecf(&entity_ecf::text("x")));
+                let inner: ciborium::Value = ciborium::from_reader(e.data.as_slice()).unwrap();
+                entity_ecf::Value::Map(vec![(
+                    entity_ecf::text("entity"),
+                    entity_ecf::Value::Map(vec![
+                        (
+                            entity_ecf::text("content_hash"),
+                            entity_ecf::Value::Bytes(wrong.to_bytes().to_vec()),
+                        ),
+                        (entity_ecf::text("data"), inner),
+                        (entity_ecf::text("type"), entity_ecf::text(&e.entity_type)),
+                    ]),
+                )])
+            };
+            let tree = make_tree();
+            // A granter the path check can resolve (from the envelope): this
+            // peer's own identity.
+            let owner = entity_crypto::Keypair::from_seed([42u8; 32])
+                .peer_entity()
+                .unwrap();
+            let owner_hash = owner.content_hash;
+            let writer_of = |resource: &str| entity_capability::CapabilityToken {
+                minted_under: None,
+                grants: vec![GrantEntry {
+                    readable: true,
+                    handlers: PathScope::new(vec!["system/tree".into()]),
+                    resources: PathScope::new(vec![qp(resource)]),
+                    operations: IdScope::new(vec!["put".into()]),
+                    peers: None,
+                    constraints: None,
+                    allowances: None,
+                }],
+                granter: Granter::Single(owner_hash),
+                grantee: Hash::zero(),
+                parent: None,
+                created_at: 0,
+                expires_at: None,
+                not_before: None,
+                delegation_caveats: None,
+            };
+            let answer = |resource: &str| {
+                let mut ctx =
+                    make_handler_context("put", Some(tampered()), Some(vec![qp("order/p")]));
+                arm_as_wire_caller(&mut ctx, writer_of(resource));
+                ctx.included.insert(owner_hash, owner.clone());
+                ctx
+            };
+            let refused = tree.handle(&answer("elsewhere/*")).await.unwrap();
+            assert_eq!(
+                refused.status, STATUS_FORBIDDEN,
+                "the path check before admission: a caller that may not write P gets 403 \
+                 whatever entity it sent"
+            );
+            let control = tree.handle(&answer("order/*")).await.unwrap();
+            assert_eq!(control.status, STATUS_BAD_REQUEST, "control: may write P");
+            let val = decode_cbor(&control.result.data);
+            assert_eq!(
+                cbor_map_get(val.as_map().unwrap(), "code").as_text(),
+                Some("hash_mismatch")
+            );
         }
     }
 
@@ -5712,10 +5850,14 @@ mod tests {
     /// keeper row that calls `set_with_context_carrying` itself cannot
     /// witness this call site — `merge` could bind with `set_with_context`
     /// and every keeper row would stay green — so this one drives `merge`.
+    /// ⛔ And the keeper is told what the merge BINDS (DRAFT 13 item 42): the
+    /// envelope's entity, which it binds, and not the request's marker, which
+    /// it only carries.
     #[tokio::test]
     async fn merge_binds_carrying_the_envelope_and_the_request() {
+        #[allow(clippy::type_complexity)]
         struct Probe {
-            seen: Arc<std::sync::Mutex<Vec<(String, bool, bool)>>>,
+            seen: Arc<std::sync::Mutex<Vec<(String, bool, bool, bool)>>>,
             marker: Hash,
             index: Arc<dyn LocationIndex>,
         }
@@ -5728,11 +5870,13 @@ mod tests {
                 path: &str,
                 hash: Hash,
                 carried: &HashMap<Hash, Entity>,
+                binds: &HashSet<Hash>,
             ) -> Option<entity_store::PreBindRelease> {
                 self.seen.lock().unwrap().push((
                     path.to_string(),
                     carried.contains_key(&hash) && carried.contains_key(&self.marker),
                     self.index.get(path).is_none(),
+                    binds.contains(&hash) && !binds.contains(&self.marker),
                 ));
                 None
             }
@@ -5774,8 +5918,204 @@ mod tests {
         assert_eq!(res.status, STATUS_OK);
         assert_eq!(
             *seen.lock().unwrap(),
-            [(qp("dest/a"), true, true)],
-            "one keeper call, before the bind, carrying the envelope's entity and the request's"
+            [(qp("dest/a"), true, true, true)],
+            "one keeper call, before the bind, carrying the envelope's entity and the request's, \
+             told it binds the first and not the second"
+        );
+    }
+
+    /// ⛔ **The arrival passes run ONCE per merge, after its LAST binding**
+    /// (`entity_store::PostMergeHook`; IDENTITY §6.3). A probe records each
+    /// call's `applied` and whether every path in it was already bound when
+    /// it ran: one call, both paths, both bound. A per-binding pass would have
+    /// judged `dest/a` before `dest/b` — the cert before its quorum. **And a
+    /// dry run binds nothing and fires nothing.**
+    #[tokio::test]
+    async fn a_merge_runs_its_arrival_passes_once_after_every_binding() {
+        #[allow(clippy::type_complexity)]
+        struct Probe {
+            seen: Arc<std::sync::Mutex<Vec<(Vec<String>, bool)>>>,
+            index: Arc<dyn LocationIndex>,
+        }
+        impl entity_store::PostMergeHook for Probe {
+            fn name(&self) -> &str {
+                "probe"
+            }
+            fn after_merge(&self, applied: &[(String, Hash)]) {
+                self.seen.lock().unwrap().push((
+                    applied.iter().map(|(p, _)| p.clone()).collect(),
+                    applied.iter().all(|(p, h)| self.index.get(p) == Some(*h)),
+                ));
+            }
+        }
+        let source = make_tree();
+        source.put(&qp("src/a"), make_entity("test", "a")).unwrap();
+        source.put(&qp("src/b"), make_entity("test", "b")).unwrap();
+        let ex = source
+            .handle(&make_handler_context(
+                "extract",
+                None,
+                Some(vec![qp("src/")]),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ex.status, STATUS_OK);
+
+        let inner: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let notifying = Arc::new(entity_store::NotifyingLocationIndex::new(
+            inner.clone(),
+            Arc::new(|_| {}),
+        ));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        notifying.register_post_merge_hook(Arc::new(Probe {
+            seen: seen.clone(),
+            index: inner,
+        }));
+        let target = TreeHandler::new(
+            Arc::new(MemoryContentStore::new()),
+            notifying,
+            test_peer_id(),
+        );
+        let dry = entity_wire::cbor_map_set_raw(
+            &merge_params_raw(&ex.result, "src/", "dest/"),
+            "dry_run",
+            &entity_ecf::to_ecf(&entity_ecf::bool_val(true)),
+        )
+        .unwrap();
+        let res = target
+            .handle(&make_handler_context_raw_params("merge", dry))
+            .await
+            .unwrap();
+        assert_eq!(res.status, STATUS_OK);
+        assert!(seen.lock().unwrap().is_empty(), "a dry run fires nothing");
+
+        let res = target
+            .handle(&make_handler_context_raw_params(
+                "merge",
+                merge_params_raw(&ex.result, "src/", "dest/"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status, STATUS_OK);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [(vec![qp("dest/a"), qp("dest/b")], true)],
+            "one call, after the merge's last binding, naming every path it bound"
+        );
+    }
+
+    /// ⛔ **A `put` is an arrival too** (IDENTITY §6.3 *"regardless of
+    /// source"*; identity repair set §7.3, R-5). A binding `put` runs the
+    /// arrival passes once, naming its one path, after it is bound; a removal
+    /// binds nothing and fires nothing. Only a merge fired them, so a cert
+    /// written by `put` stayed bound unjudged.
+    #[tokio::test]
+    async fn a_put_that_binds_runs_its_arrival_passes_once() {
+        #[allow(clippy::type_complexity)]
+        struct Probe {
+            seen: Arc<std::sync::Mutex<Vec<(Vec<String>, bool)>>>,
+            index: Arc<dyn LocationIndex>,
+        }
+        impl entity_store::PostMergeHook for Probe {
+            fn name(&self) -> &str {
+                "probe"
+            }
+            fn after_merge(&self, applied: &[(String, Hash)]) {
+                self.seen.lock().unwrap().push((
+                    applied.iter().map(|(p, _)| p.clone()).collect(),
+                    applied.iter().all(|(p, h)| self.index.get(p) == Some(*h)),
+                ));
+            }
+        }
+        let inner: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let notifying = Arc::new(entity_store::NotifyingLocationIndex::new(
+            inner.clone(),
+            Arc::new(|_| {}),
+        ));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        notifying.register_post_merge_hook(Arc::new(Probe {
+            seen: seen.clone(),
+            index: inner,
+        }));
+        let tree = TreeHandler::new(
+            Arc::new(MemoryContentStore::new()),
+            notifying,
+            test_peer_id(),
+        );
+        let ent = make_entity("test/doc", "arrives by put");
+        let data: ciborium::Value = ciborium::from_reader(ent.data.as_slice()).unwrap();
+        let params = entity_ecf::Value::Map(vec![(
+            entity_ecf::text("entity"),
+            entity_ecf::Value::Map(vec![
+                (
+                    entity_ecf::text("content_hash"),
+                    entity_ecf::Value::Bytes(ent.content_hash.to_bytes()),
+                ),
+                (entity_ecf::text("data"), data),
+                (entity_ecf::text("type"), entity_ecf::text(&ent.entity_type)),
+            ]),
+        )]);
+        let res = tree
+            .handle(&make_handler_context(
+                "put",
+                Some(params),
+                Some(vec![qp("in/a")]),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status, STATUS_OK);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [(vec![qp("in/a")], true)],
+            "one call, after the put bound, naming its path"
+        );
+        let res = tree
+            .handle(&make_handler_context(
+                "put",
+                Some(entity_ecf::Value::Map(vec![])),
+                Some(vec![qp("in/a")]),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status, STATUS_OK);
+        assert_eq!(seen.lock().unwrap().len(), 1, "a removal fires nothing");
+    }
+
+    /// ⛔ **A merge with no prefix binds its relative paths PEER-RELATIVE**
+    /// (EXTENSION-TREE §5.2). It wrote the bare relative key, which the
+    /// boundary check refused `400 invalid_path`, so no prefix-less merge
+    /// succeeded at a peer serving a peer-id namespace (go's DRAFT 13 keeper
+    /// row, `fixture: tree:merge answered 400 "invalid_path"`).
+    #[tokio::test]
+    async fn a_merge_with_no_prefix_binds_its_relative_paths_in_this_peers_namespace() {
+        let ent = make_entity("test/synced", "rel");
+        let source = make_tree();
+        source.put(&qp("src/a"), ent.clone()).unwrap();
+        let ex = source
+            .handle(&make_handler_context(
+                "extract",
+                None,
+                Some(vec![qp("src/")]),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ex.status, STATUS_OK);
+        let target = make_tree();
+        let res = target
+            .handle(&make_handler_context_raw_params(
+                "merge",
+                merge_params_raw(&ex.result, "", ""),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status, STATUS_OK,
+            "a prefix-less merge is not an invalid path"
+        );
+        assert_eq!(
+            target.location_index.get(&qp("a")),
+            Some(ent.content_hash),
+            "the relative path bound in this peer's namespace"
         );
     }
 

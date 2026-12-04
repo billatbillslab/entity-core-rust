@@ -157,12 +157,22 @@ in the context, not a signature change.
   disabled → removal rows red only (wire too); one effect per path → replacement red only (wire
   too); authority = entity hash → frozen row red only. ⚠ **A new stored-authority keeper owes a
   reader AND `begin_bound`**; one that retains under a bare `effect_at` is the DRAFT 8 shape.
+  ⛔ **And PERSISTING is not RETAINING** (post-`0.8.3.30` C DRAFT 10 item 3c, 2026-11-03):
+  `register` and `configure` wrote the caller's chain into the content store for S-10 and
+  retained none of it, so after either, `keep` of a link's signature answered `404
+  target_not_held` — *held* never reads the content store. Both now take a generation at the
+  grant / entry path (`grant_authority`, `policy_entry_authority`; `unregister` releases; §6.9a.1
+  canonicalization moves it, `Retentions::move_bound`). go had the identical gap. Rows:
+  `a_registrations_retention_ends_at_unregister_and_holds_per_target`,
+  `a_policy_entrys_retention_ends_at_removal_and_replacement` (retention off → step 1 red;
+  `unregister` release off → step 2 red; measured). **Grep a new `content_store.put` of
+  something a later reader relies on: is a generation begun beside it?**
 - **The order is retain, keep, bind — and `keep_bound_statement` is the reversed one.** Every
   keeper of this peer's own statements called it after binding; all now `keep_ahead` under a local
   window and bind after. Gate: `signature_bind_sites.rs`'s
   `no_keeper_binds_its_statement_before_keeping_it` (no call site outside `signature.rs`).
 
-## A sync keeper runs BEFORE the merge has bound what selects its set
+## A sync keeper runs BEFORE the merge has bound what selects its set (ratified 2026-11-05)
 
 - ⛔ **`tree:merge` binds a sync's entities one path at a time, so a pre-bind keeper can run
   before the merge binds the quorum entity or the predecessor event that decides WHOSE signatures
@@ -171,11 +181,33 @@ in the context, not a signature change.
   bind, release). But a keeper that resolves its entitled set from bound state alone
   (`load_quorum`, the attestation index) gets nothing, or the wrong set, for a statement whose
   quorum or predecessor arrived in the same merge. It then keeps no signature a reader counts, and
-  the synced update silently never takes effect. **The fix is local to SELECTION:**
-  `entitled_signers_arriving` also reads the arriving entity from the content store by hash.
-  ⚠ **Never widen a verifier that way:** `keep` verifies every signature it stores, and readers
-  judge over bound state only. A verifier that read unbound content would let anyone's stored but
-  unbound event name the set. **Enforcement:** the wrapper half is gated
-  (`core/store/tests/carrying_write_delegation.rs`). The selection half is
-  `item_34_a_sync_carrying_the_quorum_and_its_chain_keeps_in_any_bind_order`: Q, U1 and U2 in
-  one sync, bound U2 → U1 → Q. It goes red with selection from bound state only, measured.
+  the synced update silently never takes effect. **The fix is local to SELECTION, and it selects
+  from what the same write BINDS** (companion DRAFT 13 item 42, *binds, not carries*): `tree:merge`
+  computes its bind set before its loop and hands it to every keeper (`PreBindHook::before_bind`'s
+  `binds`); `entitled_signers_arriving` reads the content store **only for a hash in it**.
+  ⛔ **Our first fix (`5f161da`) read the content store by hash, and that was the defect**: a
+  merge's envelope is stored before anything binds, so *in the content store* means *carried*,
+  and a caller could carry a predecessor it never binds and choose whose signatures were kept.
+  go's `46467aa` had it too; arch's packet called both seats *"check"*. ⚠ **Never widen a verifier
+  either way:** `keep` verifies every signature it stores, and readers judge over bound state
+  only. **Enforcement:** the wrapper half is gated (`core/store/tests/carrying_write_delegation.rs`).
+  The selection half is `item_34_a_sync_carrying_the_quorum_and_its_chain_keeps_in_any_bind_order`
+  (bound U2 → U1 → Q; red with selection from bound state only) and
+  `item_42_a_keeper_selects_from_what_the_merge_binds_not_what_it_carries` (U1 carried, not bound
+  → X's signature over U2 not kept; red with the content-store read, measured 2026-11-03);
+  `merge_binds_carrying_the_envelope_and_the_request` asserts the call site hands `binds` over.
+- ⛔ **RATIFIED 2026-11-05 — second shape: `binds` reached the selector, and a PREDICATE asked
+  first did not see it.** R-G-05f-1, measured by go's
+  `identity_d17_two_peer_one_merge_is_judged_after_its_last_binding` arm 1. The sync keeper
+  dispatches on `identity_topology_for`. That asked `is_quorum_id(attesting)`, which reads bound
+  state, and only then would it reach quorum's `entitled_signers_arriving`, which does read
+  `binds`. A controller cert merged together with its Q binds first (identity paths sort before
+  `system/quorum/…`). The predicate said *not a quorum*, the topology became single-sig by Q, the
+  keeper kept nothing, and the arrival pass unbound a correct cert. **The rule, stated once: every
+  predicate on a keeper's selection path decides over bound state ∪ `binds`, not only the
+  selector at the end.** A predicate that answers *no* from bound state routes around the selector
+  that would have answered *yes*. **Enforcement:**
+  `a_controller_cert_merged_with_its_quorum_keeps_its_signers_and_stays_bound` (both bind orders;
+  red at the parent). **Grep before adding a branch to `sync_keeper.rs`:** any `is_quorum_id`,
+  `identity_is_quorum_link`, `load_quorum` or `attestation_index.get` there that is not paired
+  with a `binds.contains` is this defect.

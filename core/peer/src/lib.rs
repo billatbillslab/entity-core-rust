@@ -2154,13 +2154,16 @@ impl PeerBuilder {
         // so its self-grant is created alongside the others.
         #[cfg(feature = "handlers")]
         {
-            let handlers_handler = Arc::new(entity_handler_ops::HandlersHandler::new(
-                content_store.clone(),
-                notifying_li.clone(),
-                pid.clone(),
-                identity_hash,
-                keypair.clone_identity(),
-            ));
+            let handlers_handler = Arc::new(
+                entity_handler_ops::HandlersHandler::new(
+                    content_store.clone(),
+                    notifying_li.clone(),
+                    pid.clone(),
+                    identity_hash,
+                    keypair.clone_identity(),
+                )
+                .with_retentions(retentions.clone()),
+            );
             handler_registry.register(handlers_handler);
             bootstrap_handler(
                 &content_store,
@@ -2233,14 +2236,17 @@ impl PeerBuilder {
             let identity_entity = keypair
                 .peer_entity()
                 .map_err(|e| PeerError::BuildError(e.to_string()))?;
-            let capability_handler = Arc::new(entity_capability_handler::CapabilityHandler::new(
-                content_store.clone(),
-                notifying_li.clone(),
-                pid.clone(),
-                identity_hash,
-                identity_entity,
-                keypair.clone_identity(),
-            ));
+            let capability_handler = Arc::new(
+                entity_capability_handler::CapabilityHandler::new(
+                    content_store.clone(),
+                    notifying_li.clone(),
+                    pid.clone(),
+                    identity_hash,
+                    identity_entity,
+                    keypair.clone_identity(),
+                )
+                .with_retentions(retentions.clone()),
+            );
             handler_registry.register(capability_handler);
             bootstrap_handler(
                 &content_store,
@@ -2364,6 +2370,9 @@ impl PeerBuilder {
             // Item 34: IDENTITY keeps a synced cert's entitled signatures
             // BEFORE it binds (IDENTITY §8, companion item 22).
             emit_dispatcher.register_pre_bind_hook(identity_handler.clone());
+            // IDENTITY §6.3 on the sync road: one arrival pass after each
+            // committed merge (companion DRAFT 15 item 54, DRAFT 17 item 59).
+            emit_dispatcher.register_post_merge_hook(identity_handler.clone());
             handler_registry.register(identity_handler);
             // EXTENSION-IDENTITY v3.2 — 7 generic ops (preserved from v3.0).
             bootstrap_handler(

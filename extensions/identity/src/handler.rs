@@ -9,14 +9,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use entity_attestation::{AttestationData, AttestationIndex};
+use entity_attestation::{persist_attestation, AttestationData, AttestationIndex};
 use entity_capability::{CapabilityToken, GrantEntry, Granter};
 use entity_crypto::IdentityKeypair;
 use entity_ecf::{text, to_ecf, Value};
 use entity_entity::{Entity, TYPE_SIGNATURE};
 use entity_handler::{
     error_entity, Handler, HandlerContext, HandlerError, HandlerResult, STATUS_BAD_REQUEST,
-    STATUS_NOT_SUPPORTED, STATUS_OK,
+    STATUS_FORBIDDEN, STATUS_NOT_SUPPORTED, STATUS_OK,
 };
 use entity_hash::Hash;
 use entity_quorum::{ResolverRegistry, SignerSetCache};
@@ -80,6 +80,7 @@ impl IdentityHandler {
             included,
             resolver_registry: &self.resolver_registry,
             signer_set_cache: &self.signer_set_cache,
+            local_peer_id: &self.local_peer_id,
         }
     }
 
@@ -109,6 +110,86 @@ impl IdentityHandler {
             &self.local_peer_id,
             what,
         )
+    }
+
+    /// ⛔ **§6.8 ROW 1 for a path IDENTITY binds in service of its caller**
+    /// (companion DRAFT 14 item 45; core §6.8, *"derivation is not the
+    /// discriminator"*). Every IDENTITY write bound with no caller check: the
+    /// tier path a `create_attestation` with no resource derives, the
+    /// supersede, revoke and publish paths, and — worst — `create_quorum`'s
+    /// quorum, which a grant on `system/identity` `create_quorum` alone
+    /// created, a second grant of quorum creation QUORUM's own grants cannot
+    /// see. **The CALL SITE names the frame**: the extension that owns the
+    /// namespace the binding lands in, with its operation that makes the
+    /// binding — `system/identity` and the operation invoked for IDENTITY's
+    /// own paths, `system/quorum` `create` for a quorum. The ceiling is
+    /// `max_scope`'s entry in the same frame. A peer-root dispatch takes no
+    /// check (§6.8 row 3).
+    // A refusal is a response, carried as the `Err` arm on a cold path.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn check_derived_path(
+        &self,
+        ctx: &HandlerContext,
+        frame: &str,
+        operation: &str,
+        path: &str,
+    ) -> Result<(), HandlerResult> {
+        if ctx.peer_root {
+            return Ok(());
+        }
+        ctx.check_caller_path(operation, path, frame, &self.local_peer_id)
+            .map_err(|denial| {
+                tracing::debug!(path, frame, operation, refusal = ?denial, "identity derived path refused");
+                error(STATUS_FORBIDDEN, "capability_denied", denial.message())
+            })
+    }
+
+    /// ⛔ **Retain, keep, bind** for a LOCAL create, supersede or revoke:
+    /// the entitled signers' carried signatures are kept before `att` binds
+    /// at `path` (item 22, [`Self::keep_entitled_carried`]). Returns the
+    /// attestation's hash.
+    pub(crate) fn persist_kept(
+        &self,
+        ctx: &HandlerContext,
+        path: &str,
+        att: AttestationData,
+    ) -> Result<Hash, entity_attestation::AttestationError> {
+        let hash = att.to_entity()?.content_hash;
+        let window = entity_store::Retentions::new();
+        self.keep_entitled_carried(
+            &hash,
+            &att,
+            &ctx.included,
+            &std::collections::HashSet::new(),
+            &window,
+        );
+        persist_attestation(
+            &self.content_store,
+            &self.location_index,
+            &self.attestation_index,
+            path,
+            att,
+        )
+    }
+
+    /// ⛔ **§6.3 phase 1 on a LOCAL create** — `create_attestation`,
+    /// `supersede_attestation`, `revoke_attestation` (companion DRAFT 15 item
+    /// 52; landed phase 2a: *"MUST return the validation error to the caller
+    /// without unbinding the entity"*). [`Self::judge_bound`] — the one phase
+    /// 1 every road calls: `400 attestation_not_verified`, or
+    /// `404 attestation_not_found` for an absent lifecycle target. **The
+    /// binding stays**; the caller re-submits with its signatures carried, or
+    /// rolls back. Judged over what was KEPT, never over what was only
+    /// carried: carrying persists nothing. None of the three ran phase 1, so
+    /// each answered `200` whatever its signatures.
+    pub(crate) fn local_create_refused(
+        &self,
+        hash: &Hash,
+        att: &AttestationData,
+    ) -> Option<HandlerResult> {
+        let kept_only = HashMap::new();
+        let actx = self.ctx(&kept_only);
+        self.judge_bound(hash, att, &actx).err()
     }
 
     /// Same derivation, for the three identity ops whose `resource` is
@@ -171,6 +252,29 @@ impl Handler for IdentityHandler {
             "publish_attestation",
             "process_attestation",
         ]
+    }
+
+    /// ⛔ **IDENTITY serves paths its CALLER causes** (item 45), so it declares
+    /// a serve bound — without one the bound is the empty own grant and every
+    /// `check_derived_path` refuses (go's `06dc70d`; QUORUM's `max_scope`
+    /// here, 2026-11-03). Two frames: its own derived paths under the
+    /// operations that bind them, and `system/quorum/*` under `system/quorum`
+    /// `create` for `create_quorum`. A ceiling, not authority.
+    fn max_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
+        let mut scope = entity_capability::serve_bound_scope(
+            &["system/identity"],
+            &[
+                "create_attestation",
+                "supersede_attestation",
+                "revoke_attestation",
+                "publish_attestation",
+            ],
+        );
+        scope.extend(entity_capability::serve_bound_scope(
+            &["system/quorum"],
+            &["create"],
+        ));
+        Some(scope)
     }
 }
 
@@ -235,10 +339,37 @@ impl IdentityHandler {
                     })
                     .and_then(|b| Hash::from_bytes(b).ok())
                     .ok_or_else(|| HandlerError::Internal("missing target_cert".into()))?;
-                let target = self
+                let mut target = self
                     .attestation_index
                     .get(&target_hash)
                     .ok_or_else(|| HandlerError::Internal("target_cert not indexed".into()))?;
+                // ⛔ **A rotation has no `mode`; its tier is its cert's** —
+                // follow `target_cert` through handoffs and recoveries to the
+                // cert (go `-11-05-d` §2 shape 3, its reading of a §5.3 that is
+                // silent; `SPEC-AMBIGUITIES.md`). This read the handoff's own
+                // `mode`, so a recovery or retirement OF A HANDOFF — the shape
+                // items 55 and 60 bind — failed here as an internal error.
+                for _ in 0..entity_attestation::DEFAULT_MAX_DEPTH {
+                    if !matches!(
+                        target.kind(),
+                        Some(KIND_IDENTITY_ROTATION_HANDOFF | KIND_IDENTITY_ROTATION_RECOVERY)
+                    ) {
+                        break;
+                    }
+                    let Some(next) = target
+                        .properties
+                        .iter()
+                        .find_map(|(k, v)| {
+                            (k.as_text() == Some("target_cert")).then(|| v.as_bytes())
+                        })
+                        .flatten()
+                        .and_then(|b| Hash::from_bytes(b).ok())
+                        .and_then(|h| self.attestation_index.get(&h))
+                    else {
+                        break;
+                    };
+                    target = next;
+                }
                 let target_mode = read_mode(&target)
                     .ok_or_else(|| HandlerError::Internal("target cert missing mode".into()))?;
                 let target_mode_enum =
@@ -761,7 +892,7 @@ pub(crate) fn require_resource(
         Some(p) if p == expected => Ok(()),
         Some(p) => Err(error(
             STATUS_BAD_REQUEST,
-            "resource_target_mismatch",
+            "invalid_request",
             &format!("expected {}, got {}", expected, p),
         )),
         None => Err(error(

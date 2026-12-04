@@ -226,6 +226,39 @@ impl Retentions {
         self.release_bound_except(path, None);
     }
 
+    /// Move every generation at `from` to `to`, unchanged but for the path —
+    /// a stored authority whose binding moves without changing (a policy
+    /// entry canonicalized from its Base58 key to its hex key, CAPABILITY
+    /// §6.9a.1). Call it BEFORE the writes that move the binding, so neither
+    /// commit ends what moved.
+    pub fn move_bound(&self, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
+        let mut inner = self.inner.write().unwrap();
+        let Some(effects) = inner.bound_at.remove(from) else {
+            return;
+        };
+        let prefix = bound_effect(from, "");
+        for effect in effects {
+            let Some(mut retained) = inner.by_effect.remove(&effect) else {
+                continue;
+            };
+            let authority = effect.strip_prefix(&prefix).unwrap_or(&effect);
+            let moved = bound_effect(to, authority);
+            retained.bound_path = Some(to.to_string());
+            let entry = inner.by_effect.entry(moved.clone()).or_default();
+            entry.hashes.extend(retained.hashes);
+            entry.until_ms = retained.until_ms;
+            entry.bound_path = retained.bound_path;
+            inner
+                .bound_at
+                .entry(to.to_string())
+                .or_default()
+                .insert(moved);
+        }
+    }
+
     /// Settle `path` against what it binds NOW: the generation naming the
     /// bound entity's authority survives, every other ends.
     pub fn settle_bound(&self, path: &str, now_bound: Option<&Entity>) {
@@ -410,6 +443,28 @@ mod tests {
         r.settle_bound(p, None);
         assert!(!r.retains(&h("P")));
         assert!(!r.has_bound_at(p));
+    }
+
+    /// A binding that MOVES unchanged (CAPABILITY §6.9a.1's Base58 → hex
+    /// canonicalization) takes its generation with it: the write at the new
+    /// key, then the removal at the old one, end nothing — and a later removal
+    /// at the new key ends it there (C DRAFT 10 item 3c).
+    #[test]
+    fn a_moved_binding_keeps_its_generation() {
+        let r = Retentions::new();
+        r.register_authority("t", Arc::new(authority_by_data));
+        let from = "/12D3KooWExampleExampleExampleExampleExampleExa/policy/b58";
+        let to = "/12D3KooWExampleExampleExampleExampleExampleExa/policy/hex";
+        let g = r.begin_bound(from, "a");
+        r.retain(g.effect(), h("L"));
+        g.bound();
+        r.move_bound(from, to);
+        r.settle_bound(to, Some(&authority("a", "")));
+        r.settle_bound(from, None);
+        assert!(r.retains(&h("L")), "the move ended nothing");
+        assert!(!r.has_bound_at(from) && r.has_bound_at(to));
+        r.settle_bound(to, None);
+        assert!(!r.retains(&h("L")), "a removal at the new key ends it");
     }
 
     #[test]

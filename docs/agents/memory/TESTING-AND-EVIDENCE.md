@@ -26,6 +26,8 @@ lives here). Each is a gate that **passed** while the defect it exists for was l
 | F160 needles written over **identities** | blind to a selected **capability token** — the reentry grant, 2026-10-21 |
 | a signature-pointer writer spelled `set_with_context(`, `put_at(`, `signature_pointer_path(`, a `format!` path, or a path held in a **local** | **seven** direct writers `signature_bind_sites.rs` passed, one binding unverified bundle data — post-`0.8.3.30` C, 2026-10-29 |
 | a bare `(status, code)` **match-arm tuple**, and a local `refused(status, code, …)` | `keep`'s two new codes, and a pre-existing `500 ingest_io_error` defined nowhere — `status_code_vocabulary.rs`'s seventh carrier, 2026-10-29 |
+| a `CODE_*` constant **defined in more than one crate**, resolved tree-wide **by name, first match** | QUORUM's own `CODE_INVALID_REQUEST` respelled `"invalid_quorum"` and every gate stayed green, reading relay's `"invalid_request"` instead. Found only by mutating the new per-crate slot gate (companion DRAFT 14 item 47, 2026-11-04); a file's own constant now wins in `codes_at_sites` |
+| a **build lane** that names the crates it compiles, and a crate whose cross-target half no lane named | `entity-local-files`' vocabulary became wasm32-portable (K-12, 2026-11-05) and `make wasm` never built it: a native import planted in `types.rs` left the old lane green. The lane now names the crate; mutation-checked both ways |
 
 ⚠ **A widening can silently narrow.** Bounding `rsplit("::")` to the whole remainder rather than
 to the token took **twelve** frozen codes out of the scan in one run — the edit read as a
@@ -236,6 +238,18 @@ before and after and put the floor in the gate.
   Keystone's cause B (*an input nobody pictured*) and its rule — **an adversarial input carries
   every property but the one under test** — are the general form; this is the instance where the
   tree had written down, in prose, the reason not to look.
+
+- ⛔ **A comment can say a MUST RUNS when nothing implements it** *(2026-11-04, companion DRAFT 14
+  item 46; go found the same shape in its own tree the same day, go `-11-03-g` §3).*
+  `process_attestation`'s publish arm said *"the substrate validates K-of-N for quorum entities
+  itself; we just cache"*, and `seed_contact_quorum_publish_cache`'s doc named *"the fail-closed
+  K-of-N gate as the trust anchor that catches divergence"*. **Nothing verified the publish, and
+  nothing tied its quorum to the handle**: any quorum seeded any handle, last write won, and §9.4
+  then accepted that quorum's recovery. go's comments claimed §9.4 ran *"via fail-closed"*, and
+  go had no `seed_contacts_cache` at all. **What to take:** answering *"check yours"* means
+  **opening the function and tracing the value** (A1), never reading its doc. A comment naming a
+  protection is a claim with the same expiry as a deferral. Enforcement: `item46_*` rows, each
+  confirmed red against its planted defect.
 
 - **A comment explaining why a surface is UNTESTED is a standing instruction not to try, and it
   never expires on its own — re-price it before you believe it.** *(**Ratified 2026-09-11**: bit
@@ -752,6 +766,14 @@ before and after and put the floor in the gate.
   a good fixture into an unauthorable one overnight, silently, from outside the
   repo.
 
+- ⚠ **Same shape, 2026-11-04: an `assert_ne!(status, 200)` row stayed green through a REQUEST
+  change.** `rotation_recovery_fails_closed_without_cached_quorum_publish` asserted only *not 200*;
+  when item 59 made `process_attestation` read its path, the params-only request was refused
+  `400 path_required` before anything was judged, and the row went on passing while measuring
+  nothing. It now asserts `(400, attestation_not_verified)` and that the path was unbound. The
+  ratified *assert the pair* is the enforcement; `status_code(&r)` in the identity tests is the
+  helper.
+
 ## A claim that holds by coincidence of a default reads exactly like one that holds by construction
 
 **Mechanism.** A rule is pinned to a constant (*"authored at the ECFv1-SHA-256 floor"*) and the
@@ -1172,6 +1194,19 @@ The honest sequence, and all four steps are load-bearing:
 
 **Provenance.** post-`0.8.3.29` D-16 build, 2026-10-19; first shape at `0.8.3.29`.
 
+**Hit again 2026-11-04 (companion DRAFT 15/16), twice in one session, and the remedy splits.**
+Two of twenty planted defects left their row green, and both times a SECOND enforcement point
+answered:
+
+- *A handoff of a recovered target is not applied* (item 55): deleting that check, the handoff
+  was refused anyway — its chain runs through the recovered cert, which item 57 excludes from the
+  walk. **Remedy: an input only the mutated site refuses** — a second, unrecovered cert of the
+  same key keeps the chain alive, and the row then went red (`item55_a_lifecycle_event_binds_its_target`).
+- *A move to the current mode is a no-op* (item 51): `publish_attestation` already guarded the
+  unbind with `op != new_path`, so the hazard the ruling names never existed here. **No input
+  separates the two guards; the honest report is "held already, the new branch is redundant"**,
+  never "the row caught it".
+
 ---
 
 ## A mid-file `#[cfg(test)]` blinds every scanner that truncates at the first one
@@ -1332,3 +1367,47 @@ on, and pair it with the negative that differs by exactly that signature
 without verifying it, and the row pairs in `extensions/{identity,role}/src/tests.rs` move under
 the plant of removing each verify (measured 2026-11-02).
 
+
+## ⛔ A rule every row reaches by INVOKING the op is not built on the SYNC road
+
+*(2026-11-05; the second shape of AGENTS.md's "a step wired into the post-establishment
+dispatcher does not run on the handshake", so the class is the same: one rule, two entry points,
+every row through one of them.)* IDENTITY §6.3 is *"the convergence point … regardless of source
+(sync, …)"*. Ours ran only when someone invoked `process_attestation`: a `tree:merge` ran the
+keeper and nothing else. So a synced cert that did not verify stayed bound, a synced publish seeded
+nothing, and a synced retirement applied nothing, while **every in-round row, ours and go's, was
+green**, because every one of them invoked the op over a path. go's two-peer rows (DRAFT 17 §4,
+statements delivered by `extract` + `merge`) were the first instrument on the other road. They
+found the arrival gap's last trace in the keeper: a recovery's second-anchor signatures were never
+kept (`item49_a_synced_recovery_keeps_the_cached_publishs_set_too`).
+
+⚠ **And the obvious fix was wrong in a way no single-binding row shows.** A `SyncTreeHook` judges
+per binding, and a merge binds in path order (`system/identity/…` before `system/quorum/…`), so
+fail-closed per binding would unbind every cert synced together with its quorum. The pass runs once,
+after the whole merge (`entity_store::PostMergeHook`).
+
+**Do:** for a rule the spec says holds *regardless of source*, name every road into the store (an
+invoked op, a local create, a merge) and give each one a row. **Enforcement:**
+`core/tree`'s `a_merge_runs_its_arrival_passes_once_after_every_binding` (FAILs when called per
+binding) and `extensions/identity`'s `an_arrival_that_does_not_verify_is_unbound_and_one_that_does_stays`,
+`item54_on_arrival_a_publish_seeds_before_a_recovery_in_the_same_merge_is_judged`,
+`item55_on_arrival_a_retirement_by_another_quorum_is_unbound_and_revokes_no_cap`, each
+mutation-verified. go's `identity_d17_two_peer_*` rows are the wire measurement.
+
+## A pass that judges each statement ONCE, in bind order, lets one statement's side effect go stale under another's verdict
+
+- ⛔ **Judging once in order makes the verdict a function of the order whenever accepting one
+  statement changes what another reads.** *(2026-11-05, repair set §7.2, R-G-05h-1; candidate.)*
+  The arrival pass seeded publishes first and then judged each identity statement once. Item 54's
+  entry move is a side effect that another recovery's §9.4 verdict reads. X (naming
+  `old_handle = k1`) judged first passed against Q′'s entry. R then moved the entry for k1, and
+  nothing judged X again. With R first, X was refused. Our in-process arrival rows each carried
+  **one** statement reading an entry, so none could see it. **The fix is a fixed point:** judge
+  every statement every pass; run the side effect a verdict reads on first acceptance; unbind
+  only at the fixed point; run the side effects no verdict reads once, at the end, for what is
+  still accepted. **Enforcement:**
+  `two_statements_reading_one_entry_have_one_verdict_in_both_bind_orders` (both orders; red at the
+  parent). The residue, a moved entry that a later refusal does not undo, is `A-R38-1`.
+- ⚠ **Phase 1 had been stated twice** (`local_create_refused` and `process_bound`), so §9.2 would
+  have landed on one road. It is now one function, `judge_bound`, that every road calls. That is
+  AGENTS.md's *one rule, every statement* applied before the drift instead of after it.

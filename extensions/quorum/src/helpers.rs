@@ -327,8 +327,10 @@ fn publish_set(att: &AttestationData) -> Option<(Vec<Hash>, u64)> {
 /// statement — for a successor or a revocation of one of Q's own events, the
 /// set **that event** puts in effect, read from its fields (item 29: never
 /// `current_signer_set`, whose answer depends on whether this statement
-/// counts); a first update over the entity's own set; otherwise
-/// `current_signer_set(attesting, as_of)`. A fork verifies nothing.
+/// counts), a publish's `signers` as written (item 41: keys, never resolved
+/// again); a first update over the entity's own set; otherwise — a first
+/// publish among them (item 41) — `current_signer_set(attesting, as_of)`. A
+/// fork verifies nothing.
 pub fn verify_as_quorum(
     att_hash: &Hash,
     att: &AttestationData,
@@ -342,14 +344,247 @@ pub fn verify_as_quorum(
     let Ok(quorum) = load_quorum(q, ctx) else {
         return false;
     };
+    if att.kind() == Some(crate::KIND_QUORUM_PUBLISH) {
+        return publish_verifies(att_hash, att, as_of, ctx);
+    }
     if let Some(set) = own_event_set(att, &quorum, ctx) {
         let at = att.not_before.or(as_of);
-        return verifies_k_of_n_over(q, &quorum, att_hash, &set, at, ctx);
+        return match set.resolved(q, &quorum, at, ctx) {
+            Ok((signers, k)) => verify_k_of_n_signatures(att_hash, &signers, k, ctx),
+            Err(_) => false,
+        };
     }
     match current_signer_set_as_of(q, as_of, ctx) {
         Ok(set) => verify_k_of_n_signatures(att_hash, &set.signers, set.threshold, ctx),
         Err(_) => false,
     }
+}
+
+// ===========================================================================
+// Item 41 (companion DRAFT 14) — what judges a publish is the chain it is in
+// ===========================================================================
+
+/// ⛔ **A `quorum-publish` P of Q verifies iff it is ANCHORED or CONTINUES a
+/// chain that verifies** (companion DRAFT 14 item 41). Let C be
+/// `current_signer_set(Q)` at the reader's `as_of`:
+///
+/// 1. **anchored** — P's `signers`, as a set, and `threshold` equal C's, **and
+///    K of C sign P**. C's fields without C's signatures carry a retired set's
+///    payload (the reviewer's hole A);
+/// 2. **continuing** — P supersedes a publish of Q that verifies and that Q
+///    has not revoked (item 33), and K of that predecessor's `signers` and
+///    `threshold`, as written, sign P (§3.3's pinning).
+///
+/// **DRAFT 13 judged a superseding publish over its predecessor's keys whether
+/// or not the predecessor verified** (`own_event_set`'s `Keys` arm, here until
+/// DRAFT 14): a retired set forged a first publish naming itself and a
+/// successor of it naming any set, and a reader new to Q accepted the
+/// successor. Walked back iteratively: P verifies iff some publish on its
+/// `supersedes` chain is anchored and every link above it continues. C is
+/// taken once; publishes are not in its walk (§4.2's `kind` filter), so this
+/// never recurses into itself. `supersedes` is a content hash, so the chain
+/// cannot cycle; `seen` keeps the walk total over a store that lies.
+pub fn publish_verifies(
+    p_hash: &Hash,
+    p: &AttestationData,
+    as_of: Option<u64>,
+    ctx: &QuorumCtx,
+) -> bool {
+    let q = p.attesting;
+    if !is_publish_of(&q, p) {
+        return false;
+    }
+    // A fork or an unavailable resolver determines no set, so nothing is
+    // anchored — a continuing chain still has to reach an anchor.
+    let c = current_signer_set_as_of(&q, as_of, ctx).ok();
+    let anchored = |h: &Hash, a: &AttestationData| {
+        c.as_ref().is_some_and(|c| {
+            names_set(a, c) && verify_k_of_n_signatures(h, &c.signers, c.threshold, ctx)
+        })
+    };
+    let (mut h, mut a) = (*p_hash, p.clone());
+    let mut seen = HashSet::new();
+    loop {
+        if !seen.insert(h) {
+            return false;
+        }
+        if anchored(&h, &a) {
+            return true;
+        }
+        let Some((pred_hash, pred)) = publish_predecessor(&q, &a, ctx) else {
+            return false;
+        };
+        if !publish_continues(&h, &pred, ctx) || publish_revoked(&q, &pred_hash, as_of, ctx) {
+            return false;
+        }
+        (h, a) = (pred_hash, pred);
+    }
+}
+
+/// The head of Q's publish chain at `as_of` (item 41).
+#[derive(Debug, Clone)]
+pub enum PublishHead {
+    /// No publish of Q verifies.
+    None,
+    /// The one verifying publish that no verifying publish supersedes.
+    Head(Hash, Box<AttestationData>),
+    /// ⛔ **More than one head is a fork and determines nothing** — whatever
+    /// the heads name, first publishes included (item 31's rule for updates).
+    Forked(Vec<Hash>),
+}
+
+/// [`PublishHead`] for `quorum_id`: a reader that relies on the publish chain,
+/// a seeding contact included (IDENTITY §6.3, item 46), uses the head.
+pub fn publish_head(quorum_id: &Hash, as_of: Option<u64>, ctx: &QuorumCtx) -> PublishHead {
+    let actx = ctx.attestation_ctx();
+    let verified: HashMap<Hash, AttestationData> =
+        find_attestations_targeting(quorum_id, |a| is_publish_of(quorum_id, a), &actx)
+            .into_iter()
+            .filter(|(h, a)| publish_verifies(h, a, as_of, ctx))
+            .collect();
+    // ⛔ **A revoked publish still verifies and still supersedes, and it is
+    // not a head** (companion DRAFT 15 item 50). So P1 ← P2, P2 revoked, has
+    // no head, and a later publish continuing P1 is the head, not a fork.
+    let mut heads: Vec<(Hash, AttestationData)> = verified
+        .iter()
+        .filter(|(h, _)| !publish_revoked(quorum_id, h, as_of, ctx))
+        .filter(|(h, _)| !verified.values().any(|s| s.supersedes.as_ref() == Some(*h)))
+        .map(|(h, a)| (*h, a.clone()))
+        .collect();
+    match heads.len() {
+        0 => PublishHead::None,
+        1 => {
+            let (h, a) = heads.pop().expect("one head");
+            PublishHead::Head(h, Box::new(a))
+        }
+        _ => {
+            let mut hs: Vec<Hash> = heads.into_iter().map(|(h, _)| h).collect();
+            hs.sort_by_key(|h| h.to_bytes());
+            PublishHead::Forked(hs)
+        }
+    }
+}
+
+/// `true` when P's `supersedes` chain runs back to the publish `to`, every
+/// link verifying K-of-N over its predecessor's `signers` and `threshold` as
+/// written (§3.3's continuity). How a cached anchor MOVES (item 46): along its
+/// own chain, never by agreement with a contact's current set.
+pub fn publish_links_back(p_hash: &Hash, p: &AttestationData, to: &Hash, ctx: &QuorumCtx) -> bool {
+    let q = p.attesting;
+    let (mut h, mut a) = (*p_hash, p.clone());
+    let mut seen = HashSet::new();
+    loop {
+        if h == *to {
+            return true;
+        }
+        if !seen.insert(h) {
+            return false;
+        }
+        let Some((pred_hash, pred)) = publish_predecessor(&q, &a, ctx) else {
+            return false;
+        };
+        if !publish_continues(&h, &pred, ctx) {
+            return false;
+        }
+        (h, a) = (pred_hash, pred);
+    }
+}
+
+/// A `quorum-publish`'s `published_handle`, when it names one.
+pub fn published_handle(att: &AttestationData) -> Option<Hash> {
+    att.properties
+        .iter()
+        .find_map(|(k, v)| (k.as_text() == Some("published_handle")).then(|| v.as_bytes()))
+        .flatten()
+        .and_then(|b| Hash::from_bytes(b).ok())
+}
+
+/// `att` is a `quorum-publish` that Q states.
+fn is_publish_of(q: &Hash, att: &AttestationData) -> bool {
+    att.kind() == Some(crate::KIND_QUORUM_PUBLISH) && att.attesting == *q
+}
+
+/// `att`'s `signers`, as a set, and `threshold` equal `c`'s.
+fn names_set(att: &AttestationData, c: &SignerSet) -> bool {
+    publish_set(att).is_some_and(|(signers, k)| {
+        k == c.threshold
+            && signers.iter().collect::<HashSet<_>>() == c.signers.iter().collect::<HashSet<_>>()
+    })
+}
+
+/// The publish of Q that `att` supersedes, when it is one.
+fn publish_predecessor(
+    q: &Hash,
+    att: &AttestationData,
+    ctx: &QuorumCtx,
+) -> Option<(Hash, AttestationData)> {
+    let pred_hash = att.supersedes?;
+    let pred = ctx.attestation_index.get(&pred_hash)?;
+    is_publish_of(q, &pred).then_some((pred_hash, pred))
+}
+
+/// The link alone: K of `pred`'s `signers` and `threshold`, as written, sign
+/// `p_hash`. Whether `pred` verifies is the caller's question.
+fn publish_continues(p_hash: &Hash, pred: &AttestationData, ctx: &QuorumCtx) -> bool {
+    publish_set(pred).is_some_and(|(signers, k)| verify_k_of_n_signatures(p_hash, &signers, k, ctx))
+}
+
+/// ⛔ **`p` is a `quorum-publish` its own quorum has revoked** (item 33, so
+/// final). A contacts entry naming it is DEAD, not absent (companion DRAFT 15
+/// item 50): every recovery against it is refused. `false` for anything that
+/// is not a publish this peer holds.
+pub fn publish_is_revoked(p_hash: &Hash, ctx: &QuorumCtx) -> bool {
+    ctx.attestation_index.get(p_hash).is_some_and(|p| {
+        is_publish_of(&p.attesting, &p) && publish_revoked(&p.attesting, p_hash, None, ctx)
+    })
+}
+
+/// Q revoked `pred`: a revocation by Q, in effect at `as_of`, verified as Q's
+/// — over the keys `pred` names (item 29, `own_event_set`'s `Keys` arm). Once
+/// verified it is final (item 33).
+fn publish_revoked(q: &Hash, pred_hash: &Hash, as_of: Option<u64>, ctx: &QuorumCtx) -> bool {
+    let now = as_of.unwrap_or_else(now_epoch_ms);
+    find_revocations_for(pred_hash, &ctx.attestation_ctx())
+        .iter()
+        .any(|(rh, r)| {
+            r.attesting == *q
+                && r.not_before.is_none_or(|nb| now >= nb)
+                && r.expires_at.is_none_or(|exp| now < exp)
+                && verify_as_quorum(rh, r, as_of, ctx)
+        })
+}
+
+/// ⛔ **What a keeper keeps for a `quorum-publish`** (item 41, *"who reads
+/// it"*): for a superseding publish, its predecessor's `signers` as written;
+/// for any publish that names C, C's as well — the successor §3.3 requires
+/// after an update is signed by both. A publish that names neither entitles
+/// nobody. `pred` is the publish it supersedes, looked up by the caller.
+fn publish_entitled(
+    att: &AttestationData,
+    pred: Option<&AttestationData>,
+    c: Option<&SignerSet>,
+) -> Vec<Hash> {
+    let mut out: Vec<Hash> = pred
+        .filter(|p| is_publish_of(&att.attesting, p))
+        .and_then(publish_set)
+        .map(|(signers, _)| signers)
+        .unwrap_or_default();
+    // And its `published_handle`'s (companion DRAFT 15 item 54): only a
+    // publish the handle signed seeds an empty contacts entry, so the
+    // publishing side carries that signature and a seeding contact keeps it.
+    if let Some(h) = published_handle(att) {
+        if !out.contains(&h) {
+            out.push(h);
+        }
+    }
+    if let Some(c) = c.filter(|c| names_set(att, c)) {
+        for s in &c.signers {
+            if !out.contains(s) {
+                out.push(*s);
+            }
+        }
+    }
+    out
 }
 
 /// The ENTITLED signers of `att`, a statement attesting a quorum: the members
@@ -364,10 +599,15 @@ pub fn entitled_signers(att: &AttestationData, ctx: &QuorumCtx) -> Vec<Hash> {
     let Ok(quorum) = load_quorum(q, ctx) else {
         return Vec::new();
     };
+    if att.kind() == Some(crate::KIND_QUORUM_PUBLISH) {
+        let pred = att.supersedes.and_then(|h| ctx.attestation_index.get(&h));
+        return publish_entitled(att, pred.as_ref(), current_signer_set(q, ctx).ok().as_ref());
+    }
     match own_event_set(att, &quorum, ctx) {
-        Some((signers, _)) => {
-            resolve_set(q, &quorum, &signers, att.not_before, ctx).unwrap_or_default()
-        }
+        Some(set) => set
+            .resolved(q, &quorum, att.not_before, ctx)
+            .map(|(signers, _)| signers)
+            .unwrap_or_default(),
         None => current_signer_set(q, ctx)
             .map(|s| s.signers)
             .unwrap_or_default(),
@@ -376,22 +616,33 @@ pub fn entitled_signers(att: &AttestationData, ctx: &QuorumCtx) -> Vec<Hash> {
 
 /// ⛔ **Item 34's keeper: the entitled signers of a statement arriving by
 /// sync**, which may arrive with what selects them — the quorum entity, or the
-/// event a successor or revocation is about — in the same merge, stored but
-/// not yet bound. **Keeping is not trusting**: this only SELECTS whose carried
+/// event a successor or revocation is about — in the same merge, not yet
+/// bound. **Keeping is not trusting**: this only SELECTS whose carried
 /// signatures are kept, `keep` verifies each, and a reader judges the
-/// statement afterwards over bound state alone. So this, and nothing that
-/// verifies, may read the arriving entity from the content store (a quorum id
-/// is its entity's content hash; an event is named by its hash). Members are
-/// resolved by the quorum's mode, as [`entitled_signers`] resolves them — a
-/// keeper that keeps for the unresolved set keeps nothing a reader counts.
-pub fn entitled_signers_arriving(att: &AttestationData, ctx: &QuorumCtx) -> Vec<Hash> {
+/// statement afterwards over bound state alone.
+///
+/// ⛔ **Binds, not carries** (companion DRAFT 13 item 42). It selects from
+/// bound state and from `binds`, the hashes the same write binds, and reads
+/// the content store only for a hash in `binds` (a quorum id is its entity's
+/// content hash; an event is named by its hash). The content store alone was
+/// *carried*: a merge's envelope is stored before anything binds, so a caller
+/// could carry a predecessor it never binds and choose whose signatures were
+/// kept — go's `46467aa`, and ours at `5f161da`. Members are resolved by the
+/// quorum's mode, as [`entitled_signers`] resolves them — a keeper that keeps
+/// for the unresolved set keeps nothing a reader counts.
+pub fn entitled_signers_arriving(
+    att: &AttestationData,
+    ctx: &QuorumCtx,
+    binds: &HashSet<Hash>,
+) -> Vec<Hash> {
     let q = &att.attesting;
     if is_about_a_final_revocation(att, ctx) {
         return Vec::new();
     }
+    let bound_by_this_write = |h: &Hash| binds.contains(h).then(|| ctx.content_store.get(h))?;
     let arriving = |h: &Hash| -> Option<AttestationData> {
         ctx.attestation_index.get(h).or_else(|| {
-            let e = ctx.content_store.get(h)?;
+            let e = bound_by_this_write(h)?;
             (e.entity_type == entity_types::TYPE_ATTESTATION)
                 .then(|| AttestationData::from_entity(&e).ok())
                 .flatten()
@@ -399,9 +650,7 @@ pub fn entitled_signers_arriving(att: &AttestationData, ctx: &QuorumCtx) -> Vec<
     };
     let quorum = match load_quorum(q, ctx) {
         Ok(quorum) => quorum,
-        Err(_) => match ctx
-            .content_store
-            .get(q)
+        Err(_) => match bound_by_this_write(q)
             .filter(|e| e.entity_type == TYPE_QUORUM)
             .and_then(|e| QuorumData::from_entity(&e).ok())
         {
@@ -409,17 +658,28 @@ pub fn entitled_signers_arriving(att: &AttestationData, ctx: &QuorumCtx) -> Vec<
             None => return Vec::new(),
         },
     };
+    // The set in effect: the walk's when Q is bound; a quorum arriving in this
+    // same sync is not bound yet, so it has no walk and its entity's set is it.
+    let in_effect = || {
+        current_signer_set(q, ctx).ok().or_else(|| {
+            resolve_set(q, &quorum, &quorum.signers, att.not_before, ctx)
+                .ok()
+                .map(|signers| SignerSet {
+                    signers,
+                    threshold: quorum.threshold,
+                })
+        })
+    };
+    if att.kind() == Some(crate::KIND_QUORUM_PUBLISH) {
+        let pred = att.supersedes.and_then(|h| arriving(&h));
+        return publish_entitled(att, pred.as_ref(), in_effect().as_ref());
+    }
     match own_event_set_via(att, &quorum, &arriving) {
-        Some((signers, _)) => {
-            resolve_set(q, &quorum, &signers, att.not_before, ctx).unwrap_or_default()
-        }
-        // A quorum arriving in this same sync is not bound yet, so it has no
-        // walk: its entity's own set is the one in effect.
-        None => current_signer_set(q, ctx)
-            .map(|s| s.signers)
-            .unwrap_or_else(|_| {
-                resolve_set(q, &quorum, &quorum.signers, att.not_before, ctx).unwrap_or_default()
-            }),
+        Some(set) => set
+            .resolved(q, &quorum, att.not_before, ctx)
+            .map(|(signers, _)| signers)
+            .unwrap_or_default(),
+        None => in_effect().map(|s| s.signers).unwrap_or_default(),
     }
 }
 
@@ -452,24 +712,53 @@ fn is_about_a_final_revocation(att: &AttestationData, ctx: &QuorumCtx) -> bool {
         })
 }
 
+/// The set one of Q's own events puts in effect, and whether its members are
+/// still to be resolved.
+enum EventSet {
+    /// A `quorum-update`'s `new_signers`, or the entity's `signers`: members,
+    /// resolved by the quorum's mode (item 29).
+    Members((Vec<Hash>, u64)),
+    /// A `quorum-publish`'s `signers`: **keys, used as written** (companion
+    /// DRAFT 13 item 41). They are what `current_signer_set` resolved at
+    /// publication, so resolving them again asks for the controller of a
+    /// controller (item 39).
+    Keys((Vec<Hash>, u64)),
+}
+
+impl EventSet {
+    /// The resolved signers and the threshold.
+    fn resolved(
+        self,
+        q: &Hash,
+        quorum: &QuorumData,
+        as_of: Option<u64>,
+        ctx: &QuorumCtx,
+    ) -> Result<(Vec<Hash>, u64), QuorumError> {
+        match self {
+            EventSet::Members((signers, k)) => {
+                Ok((resolve_set(q, quorum, &signers, as_of, ctx)?, k))
+            }
+            EventSet::Keys(set) => Ok(set),
+        }
+    }
+}
+
 /// Item 29: `Some(set)` when `att` (attesting Q) is a successor or a
 /// revocation of one of Q's own events — the set that event installed — or a
-/// first update — the entity's set. `None` for any other statement.
-fn own_event_set(
-    att: &AttestationData,
-    quorum: &QuorumData,
-    ctx: &QuorumCtx,
-) -> Option<(Vec<Hash>, u64)> {
+/// first update — the entity's set. `None` for any other statement, **a first
+/// publish included** (item 41: it is about none of Q's own events, so it is
+/// judged by `current_signer_set`).
+fn own_event_set(att: &AttestationData, quorum: &QuorumData, ctx: &QuorumCtx) -> Option<EventSet> {
     own_event_set_via(att, quorum, &|h| ctx.attestation_index.get(h))
 }
 
 /// [`own_event_set`] with the event looked up by `event_of` — the index for
-/// every verifier; the arriving sync as well for item 34's keeper alone.
+/// every verifier; what the same write binds as well for item 34's keeper.
 fn own_event_set_via(
     att: &AttestationData,
     quorum: &QuorumData,
     event_of: &dyn Fn(&Hash) -> Option<AttestationData>,
-) -> Option<(Vec<Hash>, u64)> {
+) -> Option<EventSet> {
     let q = &att.attesting;
     let about = if att.kind() == Some(entity_attestation::KIND_REVOCATION) {
         Some(att.attested)
@@ -478,15 +767,15 @@ fn own_event_set_via(
     };
     let Some(event_hash) = about else {
         return (att.kind() == Some(KIND_QUORUM_UPDATE) && att.attested == *q)
-            .then(|| (quorum.signers.clone(), quorum.threshold));
+            .then(|| EventSet::Members((quorum.signers.clone(), quorum.threshold)));
     };
     let event = event_of(&event_hash)?;
     if event.attesting != *q || event.attested != *q {
         return None;
     }
     match event.kind() {
-        Some(KIND_QUORUM_UPDATE) => update_set(&event),
-        Some(crate::KIND_QUORUM_PUBLISH) => publish_set(&event),
+        Some(KIND_QUORUM_UPDATE) => update_set(&event).map(EventSet::Members),
+        Some(crate::KIND_QUORUM_PUBLISH) => publish_set(&event).map(EventSet::Keys),
         _ => None,
     }
 }
@@ -627,10 +916,9 @@ fn load_quorum(quorum_id: &Hash, ctx: &QuorumCtx) -> Result<QuorumData, QuorumEr
         }
         return QuorumData::from_entity(&entity);
     }
-    Err(QuorumError::Invalid(format!(
-        "quorum_not_found: {}",
-        hex_segment(quorum_id)
-    )))
+    Err(QuorumError::NotFound {
+        quorum_id_hex: hex_segment(quorum_id),
+    })
 }
 
 // ===========================================================================

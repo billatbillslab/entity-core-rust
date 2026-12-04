@@ -13,6 +13,166 @@ release. Published numbers are oracle-pinned and reproducible.
 
 Development lands on `dev`; `master` carries the last release.
 
+### Changed — identity repair set §7: a write is judged to a fixed point, `put` is an arrival, and §9.2 confines non-handle controllers
+
+**Breaking: yes, on the wire.** Four behaviours change. Nothing is removed from the crate surface. `entity_store::PostMergeHook` now
+also fires once for a `system/tree:put` that binds, with its one binding.
+
+- **A controller cert merged together with its quorum was removed.** The merge bound the cert
+  before the quorum, and the sync keeper read the cert as single-signed by an unknown party. It
+  kept none of its signatures, and the arrival pass then found the cert unsigned. The keeper now
+  treats a quorum bound by the same write as a quorum.
+- **A merge's bind order could decide a verdict.** A recovery judged against a contacts entry
+  that another recovery in the same merge then moved was never judged again. Every identity
+  statement in a write is now judged until no verdict changes. A refused statement is removed
+  only at that point. Capability side effects run once, for what is still accepted.
+- **A `system/tree:put` of an identity statement is now judged as an arrival** (IDENTITY §6.3,
+  *"regardless of source"*). Only a merge was judged before.
+- **IDENTITY §9.2, as scoped by the repair set.** At an identity's own agent, a statement bound
+  under `system/identity/public/` is refused `400 attestation_not_verified` if one of its
+  counted signers is a controller that is not the handle. That covers a non-handle controller
+  certified under this agent's own anchor, or a sub-controller of one, and still applies after
+  the controller is retired. The three-key default, where the controller is the handle, is
+  unaffected.
+
+### Changed — `local/files`' vocabulary builds for wasm32
+
+**Breaking: no.** `entity-local-files` was empty on `wasm32` (a crate-level cfg). Its vocabulary —
+`types` (the `*Data` structs and `TYPE_*` tags) and `domain_types` (`all_domain_types`) — now
+compiles on every target, so a browser host can name `local/files`' types rather than respell
+them. The handler, watcher, reverse write, atomic rename, stat cache and config helpers stay
+native-only. Nothing changes on native targets.
+
+### Changed — signature companion DRAFT 17: an invoked `process_attestation` removes nothing, and a synced statement is judged
+
+**Breaking: yes.** On the wire: `identity:process_attestation` that refuses a statement (`400
+attestation_not_verified`, or a lifecycle event that cannot apply) leaves the binding at the
+named path in place — it removed it. A `system/tree:merge` now runs IDENTITY's §6.3 over what it
+bound, once, after its last binding: an identity statement that arrived and does not verify is
+removed, a publish that arrived seeds the contacts entry for its handle, and a lifecycle event
+that arrived is applied. Revocations are not judged on arrival. A recovery or retirement whose
+target is a rotation (a handoff or a recovery) takes the tier of the cert its chain ends at; it
+was an internal error. In the crate surface, additive: `entity_store::PostMergeHook`,
+`LocationIndex::merge_committed` (a default no-op), `NotifyingLocationIndex::register_post_merge_hook`.
+
+- **A merge judged no synced identity statement** (§6.3). It ran only the pre-bind keeper, so a
+  synced cert that did not verify stayed bound and a synced publish seeded nothing.
+- **An agent trusting one quorum minted its controller capability to another quorum's
+  controller.** Any controller cert that verified was enough; it must now terminate at this
+  agent's own anchor.
+- **A synced recovery after a quorum update was refused at every contact.** The keeper kept the
+  signatures for the quorum's current set, never the set the contact's cached publish names,
+  which §9.4 also counts.
+- **A caller granted `process_attestation` could delete a kept create** still waiting for its
+  signatures (item 59).
+
+**Cross-impl evidence.** `entity-core-go`'s `scripts/validate-complete.sh rust`, at the oracle
+cut carrying companion DRAFT 17's two-peer rows: **10 of eleven passes ran and exited 0** (pass 5,
+`serving_cap_scope`, did not run); pass 1 `1843 · 1824 P · 19 W · 0 F · 0 S`, pass 7 (multi-peer)
+`244 · 244 P`. The rows these changes answer deliver by extract and merge between two peers —
+`convergence.identity_d16_an_invoked_process_attestation_unbinds_nothing` and the five
+`convergence.identity_d17_two_peer_*` rows — and all six pass. Against this tree before the
+cached-publish keeper, the recovery row was red on its control.
+
+### Changed — signature companion DRAFTS 15 and 16: a lifecycle event answers to the reader's own anchor, a handle names its quorum, a recovered target holds nothing, and a local create verifies
+
+**Breaking: yes.** On the wire: `identity:process_attestation`'s request is the attestation's stored
+path as its resource, and params are ignored (it required `params.attestation_hash`; a path-only
+request was `400 invalid_params`), and an unbound path is `404 attestation_not_found`; a statement
+that does not verify answers `400 attestation_not_verified` in `process_attestation` (was `400
+invalid_request`) and now also in `create_attestation`, `supersede_attestation` and
+`revoke_attestation`, which answered `200` whatever their signatures — the binding stays, and a
+create carrying its entitled signers' signatures keeps them before it binds; a recovery,
+retirement or revocation by a quorum is applied only where this peer's own anchor for the target
+is that quorum (`trusts_quorum` at the identity's agents, and the contacts entry the target names
+at a contact), and a lifecycle event whose `target_cert` is not found is `404
+attestation_not_found`; a recovered or retired cert is no longer enumerated as a live controller,
+so `configure` mints no cap for it and the identity-resolved controller is the recovery's key; a
+contacts entry is seeded only by a publish its `published_handle` signed, follows a recovery only
+where the new key signed it, and is dead (refusing every recovery) once its publish is revoked; a
+revoked `quorum-publish` is not its chain's head; `publish_attestation` checks the path it leaves
+as well as the one it binds (`403 capability_denied`), checks the new path before looking the
+attestation up, and a move to the current mode is a no-op. `revoke_attestation` authors under this
+peer's anchor for the target, not under the root of the target's chain. In the crate surface:
+**`entity_identity::IdentityCtx` gains a public field, `local_peer_id`**; `identity_is_authorized_revoker`
+no longer walks the target's chain. Additive: `entity_attestation::walk_attesting_chain_excluding`,
+`entity_quorum::{publish_is_revoked, published_handle}`.
+
+- **A lifecycle event answers to the reader's own anchor** (items 55, 56, 58–60). Another quorum's
+  retirement of an identity's controller cert verified over that quorum's own set and revoked the
+  identity's local controller cap at its own agent; a quorum certifying a victim's controller key
+  with a cert that sorted first could revoke every agent cert under it.
+- **A recovered target holds nothing** (item 57). Both the recovered cert and the recovery stayed
+  live, and the lowest hash between them answered the compromised key about half the time.
+- **A handle names its quorum** (item 54). Any quorum could certify a victim's handle and seed
+  every contact that held no entry for it.
+- **A local create runs phase 1** (item 52), and **a revocation verifies as its quorum's
+  statement** — it was refused as not an identity attestation.
+
+### Changed — signature companion DRAFT 14: a publish is anchored or continues one that verifies, a cached anchor is its handle's quorum's, and a derived path is checked in its owner's frame
+
+**Breaking: yes.** On the wire: a `quorum-publish` verifies only when it names the reader's current
+signer set and that set signs it, or when it supersedes an unrevoked publish that verifies and is
+signed by that predecessor's keys — a superseding publish over a predecessor that does not verify
+no longer verifies; `quorum:update` and `quorum:publish` refuse a resource other than
+`system/quorum/{hex(quorum_id)}` with `400 invalid_request`; `quorum:update`, `:publish` and
+`:verify` naming a quorum this peer does not hold answer `404 quorum_not_found` (`:update` bound
+and answered `200`); a quorum in an unregistered mode is `400 quorum_resolver_unavailable` on
+`:publish` and `200 {valid: false, reason: "quorum_resolver_unavailable"}` on `:verify`;
+`identity:process_attestation` seeds a contact's cached publish only for the handle's own quorum,
+never overwrites it except along its chain, and refuses a recovery against another quorum's cached
+publish; `identity:create_quorum` is authorized as `system/quorum` `create`, and IDENTITY's
+derived tier, supersede, revoke and publish paths are checked against the caller (`403
+capability_denied`); a `create_attestation` naming a `target_cert` this peer does not hold is `404
+attestation_not_found`; twenty IDENTITY codes defined in no table now carry their status's default
+or the table code for the same condition. In the crate surface: **`QuorumError::NotFound` is a new
+variant** of an exhaustively matched enum. Additive: `entity_quorum::{publish_verifies,
+publish_head, publish_links_back, PublishHead}`; `IdentityHandler` declares `max_scope`.
+
+- **A publish is anchored or continues a chain that verifies** (item 41). A set the chain has
+  replaced could forge a first publish naming itself and a successor naming any set, and a reader
+  new to the quorum accepted the successor.
+- **A cached anchor is its handle's quorum's, set once, and moved only along its chain** (item 46).
+  The contacts cache was keyed by `published_handle` alone and overwritten by any publish, so any
+  quorum could seed any handle and §9.4 would accept its recovery.
+- **A derived path is checked in the frame of the namespace it lands in** (item 45). A grant on
+  `system/identity` `create_quorum` created quorums that QUORUM's own grants could not see.
+- **QUORUM and IDENTITY emit only their code tables and core's rows** (item 47), gated per crate.
+
+### Changed — signature companion DRAFT 13, core C DRAFT 10 and D DRAFT 3: a publish names keys, a keeper selects from what the write binds, and a core retention ends
+
+**Breaking: yes.** On the wire: an initial `quorum:publish` whose `signers` and `threshold` do not
+match the resolved current set, compared as a set, answers `400 invalid_request` (it was bound);
+QUORUM's undefined `400` codes `invalid_threshold`, `signer_set_failed`, `encode_failed` and
+`store_failed` are now `invalid_request`, the status's default; no reader resolves a
+`quorum-publish`'s `signers` again; `quorum:update` and `quorum:publish` bind their event at
+`system/quorum/{q}/event/{hash}` whatever the resource names (a resource naming the quorum's path
+replaced the quorum entity), and a caller whose capability does not cover that path is refused
+`403 capability_denied`; a `tree:merge` with neither prefix binds its relative paths in this
+peer's namespace (it answered `400 invalid_path`); after `register` or `configure` at a caller's
+request, `system/signature:keep` of a link of the presented chain is accepted while the grant or
+entry is bound and refused `404 target_not_held` after `unregister`, removal or replacement. In
+the crate surface (unreleased since the previous entry): `PreBindHook::before_bind`,
+`LocationIndex::set_with_context_carrying`, `entity_quorum::helpers::entitled_signers_arriving` and
+`entity_identity::sync_keeper::identity_entitled_signers_arriving` take the write's bind set.
+Additive: `Retentions::move_bound`, `HandlersHandler::with_retentions`,
+`CapabilityHandler::with_retentions`.
+
+- **A keeper selects from what the write binds, never what it only carries** (item 42). `tree:merge`
+  computes its bind set before binding. The sync keeper read the content store, which holds
+  everything a merge carries, so a caller could choose whose signatures were kept.
+- **A publish names keys** (item 41): the initial publish matches the resolved set; a superseding
+  publish, and a revocation of one, is judged K-of-N over its predecessor's `signers` as written; a
+  first publish is judged by the current set. IDENTITY's §9.4 anchor already checked the cached
+  publish as written.
+- **A core retention ends when its authority is no longer bound** (C DRAFT 10 item 3c): `register`
+  and `configure` persisted the caller's chain and retained none of it. Both now hold it under a
+  generation per grant or entry, released at `unregister`, removal or replacement, per target;
+  §6.9a.1's canonicalization moves it with the entry.
+- **`put` checks the path, then admission, then the precondition** (D DRAFT 3): unchanged here,
+  now pinned in-process for a tampered entity at a path the caller may not write.
+- QUORUM declares a serve bound (`max_scope`), so a caller-serving path check can admit anything.
+
 ### Changed — signature companion DRAFT 12: a quorum's own revocation is final, `configure` ignores an unverified controller, and a forked chain is named on the wire
 
 **Breaking: yes.** On the wire: `quorum:verify` now always carries `signed_by` (§6.4 requires it;
